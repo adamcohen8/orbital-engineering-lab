@@ -13,6 +13,17 @@ from typing import Any
 
 from .contracts import MAX_BYTES, DataIOError
 
+_ALLOWED_XML_ATTRIBUTES = {
+    "id",
+    "version",
+    "units",
+    "unit",
+    "count",
+    "parameter",
+    "noNamespaceSchemaLocation",
+    "schemaLocation",
+}
+
 
 def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
@@ -27,8 +38,12 @@ def read_bytes(path: str | Path, *, limit: int = MAX_BYTES) -> bytes:
 
 
 def read_text(path: str | Path) -> str:
+    return decode_text(read_bytes(path))
+
+
+def decode_text(raw: bytes) -> str:
     try:
-        return read_bytes(path).decode("utf-8-sig")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise DataIOError("Input must be UTF-8.") from exc
 
@@ -62,7 +77,11 @@ def json_bytes(value: Any) -> bytes:
 
 
 def xml_root(raw: str) -> ET.Element:
-    if len(raw.encode()) > MAX_BYTES or "<!DOCTYPE" in raw.upper() or "<!ENTITY" in raw.upper():
+    byte_length = len(raw) if raw.isascii() else len(raw.encode())
+    if byte_length > MAX_BYTES:
+        raise DataIOError("XML exceeds limits or contains a forbidden DTD/entity declaration.")
+    upper = raw.upper()
+    if "<!DOCTYPE" in upper or "<!ENTITY" in upper:
         raise DataIOError("XML exceeds limits or contains a forbidden DTD/entity declaration.")
     try:
         root = ET.fromstring(raw)
@@ -76,20 +95,7 @@ def xml_root(raw: str) -> ET.Element:
         if depth > 20 or count > 2_000_000:
             raise DataIOError("XML structural limit exceeded.")
         node.tag = node.tag.split("}")[-1]
-        if any(
-            key.split("}")[-1]
-            not in {
-                "id",
-                "version",
-                "units",
-                "unit",
-                "count",
-                "parameter",
-                "noNamespaceSchemaLocation",
-                "schemaLocation",
-            }
-            for key in node.attrib
-        ):
+        if node.attrib and any(key.split("}")[-1] not in _ALLOWED_XML_ATTRIBUTES for key in node.attrib):
             raise DataIOError(f"Unsupported XML attributes on {node.tag}.")
         stack.extend((child, depth + 1) for child in node)
     return root

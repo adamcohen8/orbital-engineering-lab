@@ -7,6 +7,8 @@ import json
 import sys
 from dataclasses import asdict, is_dataclass
 
+from sim.review.precision import add_precision_arguments, parse_column_places
+
 from .common import publish, read_text, source_receipt, strict_json
 from .contracts import AttitudeHistory, DataIOError, Trajectory
 
@@ -45,6 +47,7 @@ def build_parser():
     table.add_argument("--query", required=True)
     table.add_argument("--format", choices=("csv", "json", "parquet"), default="json")
     table.add_argument("--max-rows", type=int, default=200_000)
+    add_precision_arguments(table)
     materialize = commands.add_parser(
         "materialize", help="Write and validate an ordinary ONP or OGP scenario; never execute it."
     )
@@ -229,7 +232,8 @@ def main(argv=None):
             from .tables import export_review_table
 
             result = export_review_table(
-                args.completed_run, args.output, query=args.query, format=args.format, max_rows=args.max_rows
+                args.completed_run, args.output, query=args.query, format=args.format, max_rows=args.max_rows,
+                decimal_places=args.decimal_places, column_decimal_places=parse_column_places(args.column_decimal_places),
             )
         elif args.command == "materialize":
             from .catalog import read_catalog

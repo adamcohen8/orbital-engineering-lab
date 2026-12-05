@@ -9,7 +9,11 @@ from sim.config.scenario_yaml import scenario_config_from_dict as _parse_scenari
 from sim.core.models import StateTruth
 from sim.dynamics.attitude.disturbances import DisturbanceTorqueConfig, DisturbanceTorqueModel
 from sim.dynamics.orbit.environment import SOLAR_PRESSURE_N_M2
-from sim.dynamics.spacecraft_geometry import GeometryAreaProfile, RectangularPrismGeometry
+from sim.dynamics.spacecraft_geometry import (
+    GeometryAreaProfile,
+    RectangularPrismGeometry,
+    fibonacci_sphere_directions,
+)
 from sim.presets import build_sim_object_from_presets
 from sim.runtime_support import _create_satellite_runtime
 
@@ -75,6 +79,24 @@ class TestRectangularPrismCoupling(unittest.TestCase):
         u = np.array([1.0, 1.0, 0.0], dtype=float) / np.sqrt(2.0)
         expected = (12.0 + 8.0) / np.sqrt(2.0)
         self.assertAlmostEqual(g.projected_area_m2(u), expected, places=12)
+
+    def test_projected_area_preserves_subclass_face_dispatch(self):
+        class FaceOverride(RectangularPrismGeometry):
+            def face_normals_body(self):
+                normals = super().face_normals_body()
+                normals[1] = 0.0
+                return normals
+
+        geometry = FaceOverride(lx_m=2.0, ly_m=3.0, lz_m=4.0)
+
+        self.assertEqual(geometry.projected_area_m2(np.array([1.0, 0.0, 0.0])), 0.0)
+
+    def test_fibonacci_directions_are_deterministic_and_unique(self):
+        directions = fibonacci_sphere_directions(642)
+
+        self.assertEqual(directions.shape, (648, 3))
+        np.testing.assert_allclose(np.linalg.norm(directions, axis=1), 1.0, rtol=0.0, atol=1e-14)
+        self.assertEqual(np.unique(np.round(directions, decimals=14), axis=0).shape[0], directions.shape[0])
 
     def test_geometry_area_profile_from_box_mesh_matches_prism_axes(self):
         directions = np.array(

@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import sys
+from collections.abc import Iterable
 from typing import Any, TextIO
 
 from integrations.oel_mcp.approval_grants import OperationConflictError, UnknownOperationOutcome
 from integrations.oel_mcp.base_handlers import BaseOELMCPHandlers
+from integrations.oel_mcp.contracts import ToolContract
 from integrations.oel_mcp.recovery import reconciliation_error_data
 
 MCP_PROTOCOL_VERSION = "2025-06-18"
@@ -74,6 +76,13 @@ class OELMCPServer:
 
 def tool_definitions(handlers: BaseOELMCPHandlers) -> list[dict[str, Any]]:
     return [contract.mcp_definition() for contract in handlers.contracts.values()]
+
+
+def legacy_contract_map(
+    contracts: Iterable[ToolContract], tool_ids: tuple[str, ...],
+) -> dict[str, ToolContract]:
+    allowed = frozenset(tool_ids)
+    return {contract.tool_id: contract for contract in contracts if contract.tool_id in allowed}
 
 
 def _error(request_id: Any, code: int, message: str, *, data: dict[str, Any] | None = None) -> dict[str, Any]:

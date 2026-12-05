@@ -63,14 +63,21 @@ def validate_mass_properties(
     inertia = _array3x3_or_error(mp.get("inertia_kg_m2"), f"{path}.inertia_kg_m2", errors)
     if inertia is not None:
         sym_tol = float(mp.get("symmetry_tolerance", 1e-9) or 1e-9)
-        if not np.allclose(inertia, inertia.T, rtol=1e-9, atol=sym_tol):
+        with np.errstate(over="ignore"):
+            symmetric = np.allclose(inertia, inertia.T, rtol=1e-9, atol=sym_tol)
+        if not symmetric:
             errors.append(f"{path}.inertia_kg_m2: must be symmetric within tolerance.")
-        inertia_sym = 0.5 * (inertia + inertia.T)
-        eigvals = np.linalg.eigvalsh(inertia_sym)
-        if np.any(eigvals <= 0.0):
-            errors.append(f"{path}.inertia_kg_m2: principal moments must be positive.")
-        elif not _satisfies_triangle_inequality(eigvals):
-            errors.append(f"{path}.inertia_kg_m2: principal moments must satisfy inertia triangle inequalities.")
+        try:
+            eigvals = np.linalg.eigvalsh(_symmetric_inertia(inertia))
+        except np.linalg.LinAlgError:
+            errors.append(f"{path}.inertia_kg_m2: principal moments could not be computed.")
+        else:
+            if not np.all(np.isfinite(eigvals)):
+                errors.append(f"{path}.inertia_kg_m2: principal moments must be finite.")
+            elif np.any(eigvals <= 0.0):
+                errors.append(f"{path}.inertia_kg_m2: principal moments must be positive.")
+            elif not _satisfies_triangle_inequality(eigvals):
+                errors.append(f"{path}.inertia_kg_m2: principal moments must satisfy inertia triangle inequalities.")
 
     _vector3_or_error(mp.get("center_of_mass_body_m"), f"{path}.center_of_mass_body_m", errors, required=False)
     _finite_float_or_error(mp.get("mass_kg"), f"{path}.mass_kg", errors, required=False, min_value=0.0)
@@ -127,8 +134,12 @@ def _validate_object_mass_fields(specs: dict[str, Any], path: str) -> list[str]:
             errors,
             required="fuel_mass_kg" in specs,
         )
-        if dry is not None and fuel is not None and dry + fuel <= 0.0:
-            errors.append(f"{object_path}: dry_mass_kg + fuel_mass_kg must be > 0.")
+        if dry is not None and fuel is not None:
+            total = dry + fuel
+            if not np.isfinite(total):
+                errors.append(f"{object_path}: dry_mass_kg + fuel_mass_kg must be finite.")
+            elif total <= 0.0:
+                errors.append(f"{object_path}: dry_mass_kg + fuel_mass_kg must be > 0.")
     elif "mass_kg" in specs:
         mass = _mass_component_or_error(specs.get("mass_kg"), f"{object_path}.mass_kg", errors, required=True)
         if mass is not None and mass <= 0.0:
@@ -147,7 +158,7 @@ def resolve_inertia_kg_m2(specs: dict[str, Any], *, default: np.ndarray | None =
     if "inertia_kg_m2" not in mp:
         return np.array(DEFAULT_SATELLITE_INERTIA_KG_M2 if default is None else default, dtype=float)
     inertia = np.array(mp.get("inertia_kg_m2"), dtype=float).reshape(3, 3)
-    return 0.5 * (inertia + inertia.T)
+    return _symmetric_inertia(inertia)
 
 
 def resolve_center_of_mass_body_m(specs: dict[str, Any], *, default: np.ndarray | None = None) -> np.ndarray:
@@ -173,13 +184,17 @@ def audit_mass_properties(specs: dict[str, Any]) -> MassPropertyAudit:
     axes = None
     if "inertia_kg_m2" in mp and not validation.errors:
         inertia = np.array(mp.get("inertia_kg_m2"), dtype=float).reshape(3, 3)
-        inertia = 0.5 * (inertia + inertia.T)
+        inertia = _symmetric_inertia(inertia)
         moments, axes = np.linalg.eigh(inertia)
+    center_of_mass = _vector3_or_error(
+        mp.get("center_of_mass_body_m"),
+        "specs.mass_properties.center_of_mass_body_m",
+        [],
+        required=False,
+    )
     return MassPropertyAudit(
         mass_kg=_object_mass_kg(specs),
-        center_of_mass_body_m=None
-        if mp.get("center_of_mass_body_m") is None
-        else _vector3(mp.get("center_of_mass_body_m")),
+        center_of_mass_body_m=center_of_mass,
         inertia_kg_m2=inertia,
         principal_moments_kg_m2=moments,
         principal_axes_body=axes,
@@ -409,16 +424,15 @@ def _mass_component_or_error(value: Any, path: str, errors: list[str], *, requir
         if required:
             errors.append(f"{path}: must be a finite number.")
         return None
-    if isinstance(value, (bool, np.bool_)):
-        errors.append(f"{path}: must be a finite number.")
-        return None
     return _finite_float_or_error(value, path, errors, required=required, min_value=0.0)
 
 
 def _finite_float(value: Any) -> float | None:
+    if isinstance(value, (bool, np.bool_)):
+        return None
     try:
         parsed = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     if not np.isfinite(parsed):
         return None
@@ -438,13 +452,19 @@ def _object_mass_kg(specs: dict[str, Any]) -> float | None:
         fuel = _finite_float(specs.get("fuel_mass_kg", 0.0))
         if dry is None or fuel is None:
             return None
-        return dry + fuel
+        return _finite_float(dry + fuel)
     return _finite_float(specs.get("mass_kg"))
 
 
+def _symmetric_inertia(inertia: np.ndarray) -> np.ndarray:
+    # Halve the terms before adding to avoid overflow at large magnitudes.
+    # Preserve entries that already agree, including subnormal values.
+    return np.where(inertia == inertia.T, inertia, 0.5 * inertia + 0.5 * inertia.T)
+
+
 def _satisfies_triangle_inequality(moments: np.ndarray, *, tolerance: float = 1e-9) -> bool:
-    vals = np.sort(np.array(moments, dtype=float).reshape(3))
-    return bool(vals[0] + vals[1] + tolerance >= vals[2])
+    smallest, middle, largest = np.sort(np.array(moments, dtype=float).reshape(3))
+    return bool(largest - middle <= smallest + tolerance)
 
 
 def _first_present(data: dict[str, Any], keys: tuple[str, ...]) -> Any | None:

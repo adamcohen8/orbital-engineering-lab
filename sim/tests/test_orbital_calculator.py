@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import math
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
+from sim.dynamics.orbit.elements import rv_to_coe_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
+from sim.orbital_calculator import interactive
 from sim.orbital_calculator.core import (
     altitude_from_period,
     apogee_perigee_from_elements,
@@ -152,6 +159,16 @@ def test_plane_change_delta_v_uses_chord_formula() -> None:
     assert result.delta_v_m_s == pytest.approx(1307.34, abs=0.01)
 
 
+@pytest.mark.parametrize("angle_deg", [0.0, 1e-7, 180.0])
+def test_small_and_boundary_turns_preserve_equal_speed_chord(angle_deg: float) -> None:
+    speed = 7.5
+    expected = 2.0 * speed * math.sin(math.radians(angle_deg) / 2.0)
+    assert plane_change_delta_v(speed, angle_deg).delta_v_km_s == pytest.approx(expected, abs=0.0)
+    assert combined_speed_plane_change_delta_v(speed, speed, angle_deg).delta_v_km_s == pytest.approx(
+        expected, abs=0.0
+    )
+
+
 def test_inclination_change_from_altitude_uses_circular_speed() -> None:
     circular = circular_orbit_from_altitude(400.0)
     result = inclination_change_from_altitude(altitude_km=400.0, angle_deg=10.0)
@@ -166,6 +183,14 @@ def test_combined_speed_plane_change_delta_v_uses_vector_law() -> None:
     expected = math.sqrt(7.5**2 + 7.7**2 - 2.0 * 7.5 * 7.7 * math.cos(math.radians(10.0)))
     assert result.delta_v_km_s == pytest.approx(expected)
     assert result.delta_v_m_s == pytest.approx(1339.67, abs=0.01)
+
+
+def test_combined_speed_plane_change_retains_small_speed_difference_at_zero_angle() -> None:
+    initial_speed = 7.5
+    final_speed = 7.500000001
+    result = combined_speed_plane_change_delta_v(initial_speed, final_speed, 0.0)
+
+    assert result.delta_v_km_s == final_speed - initial_speed
 
 
 def test_sun_synchronous_inclination_from_altitude_matches_first_order_j2_estimate() -> None:
@@ -241,8 +266,8 @@ def test_ground_track_drift_and_repeat_track_approximation() -> None:
     assert drift.orbits_per_sidereal_day == pytest.approx(15.51493, abs=1.0e-5)
     assert repeat.repeat_days == 2
     assert repeat.repeat_orbits == 31
-    assert repeat.ground_track_error_deg == pytest.approx(10.74943, abs=1.0e-5)
-    assert repeat.ground_track_error_km == pytest.approx(1196.621, abs=0.001)
+    assert repeat.ground_track_error_deg == pytest.approx(0.692843958, abs=1.0e-9)
+    assert repeat.ground_track_error_km == pytest.approx(77.127, abs=0.001)
     assert repeat.exact_repeat_altitude_km == pytest.approx(404.352, abs=0.001)
 
 
@@ -420,6 +445,18 @@ def test_rv_to_robust_elements_reports_circular_equatorial_alternate_angle() -> 
     assert "Use true longitude" in " ".join(elements.notes)
 
 
+@pytest.mark.parametrize("inclination_deg", [1.0e-7, 180.0 - 1.0e-7])
+def test_state_to_elements_resolves_nearly_equatorial_inclination(inclination_deg: float) -> None:
+    state = classical_coe_to_rv(7000.0, 0.1, inclination_deg, 35.0, 40.0, 60.0)
+    elements = rv_to_robust_elements(*state.position_eci_km, *state.velocity_eci_km_s)
+    internal = rv_to_coe_eci(np.asarray(state.position_eci_km), np.asarray(state.velocity_eci_km_s))
+
+    assert elements.inclination_deg == pytest.approx(inclination_deg, rel=0.0, abs=1.0e-12)
+    assert elements.raan_deg == pytest.approx(35.0)
+    assert internal.inc_deg == pytest.approx(inclination_deg, rel=0.0, abs=1.0e-12)
+    assert internal.raan_deg == pytest.approx(35.0)
+
+
 def test_circular_inclined_elements_to_rv_reports_argument_of_latitude() -> None:
     state = circular_inclined_elements_to_rv(
         semi_major_axis_km=7000.0,
@@ -520,6 +557,41 @@ def test_calculator_rejects_invalid_inputs() -> None:
         circular_eclipse_estimate(altitude_km=400.0, beta_angle_deg=91.0)
     with pytest.raises(ValueError, match="interface_altitude_km"):
         entry_interface_estimate(apogee_altitude_km=400.0, perigee_altitude_km=200.0, interface_altitude_km=120.0)
+
+
+@pytest.mark.parametrize("answers", ["", "1\n1\n", "1\n1\n400\n"])
+def test_calculator_cli_exits_cleanly_when_piped_input_ends(answers: str) -> None:
+    root = Path(__file__).resolve().parents[2]
+    result = subprocess.run(
+        [sys.executable, "orbital_calculator.py"],
+        cwd=root,
+        input=answers,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+
+    assert result.returncode == 0
+    assert result.stdout.rstrip().endswith("Goodbye.")
+    assert result.stderr == ""
+
+
+@pytest.mark.parametrize(("key", "error"), [("", EOFError), ("\x04", EOFError), ("\x03", KeyboardInterrupt)])
+def test_calculator_raw_menu_restores_terminal_after_input_ends(monkeypatch, key, error) -> None:
+    termios = pytest.importorskip("termios")
+    tty = pytest.importorskip("tty")
+    terminal_state = object()
+    restore_calls = []
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(fileno=lambda: 0, read=lambda _size: key))
+    monkeypatch.setattr(termios, "tcgetattr", lambda _fd: terminal_state)
+    monkeypatch.setattr(termios, "tcsetattr", lambda *args: restore_calls.append(args))
+    monkeypatch.setattr(tty, "setraw", lambda _fd: None)
+
+    with pytest.raises(error):
+        interactive._arrow_menu(["Circular Orbit"], heading="Menu", question="Choose", cancel_label="quit", quit_hint="")
+
+    assert restore_calls == [(0, termios.TCSADRAIN, terminal_state)]
 
 
 def test_interactive_menu_contains_requested_public_calculators() -> None:

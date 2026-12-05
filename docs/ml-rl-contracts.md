@@ -5,17 +5,17 @@ reward, safety, and provenance contracts are explicit.
 
 ## Observation Contract
 
-Default Gym observations are observer-owned belief state:
-
-- `belief.<agent>.state[...]` for the controlled object's own estimate
-- `knowledge.<observer>.<target>.state[...]` for observer-owned target tracks
+The default Gym observation is the six-component estimate at
+`belief.<agent>.state[...]`. To expose an observer-owned target track,
+explicitly add `knowledge.<observer>.<target>.state[...]` fields.
 
 Truth-state observations are allowed only for explicit oracle baselines:
 
 - `truth.*` fields expose simulator internal truth.
 - Policies using `truth.*` must be labeled `oracle_baseline`.
-- Simulator metrics such as `metrics.range_km` are also privileged unless a
-  scenario demonstrates that the same value is produced by an onboard observer.
+- The policy card classifies `metrics.*` paths as privileged simulator
+  metrics, including when a scenario exposes the corresponding value as a
+  separate observer-owned field.
 
 ## Policy Cards
 
@@ -55,5 +55,6 @@ write_policy_card(card, "outputs/policy_cards/rpo_chaser_belief_policy.json")
 write_policy_card(card, "outputs/policy_cards/rpo_chaser_belief_policy.md")
 ```
 
-If the card reports `oracle_baseline: true`, use the result for debugging or
-upper-bound comparison only.
+If the card reports `privileged_data.oracle_baseline: true`, use the result
+for debugging or upper-bound comparison only. This flag covers both explicit
+truth and simulator metric observations.

@@ -28,6 +28,15 @@ def adapt_optical_ra_dec_observations(
 
     if len(observations) < 3:
         raise ValueError("Optical RA/Dec adaptation requires at least three observations.")
+    fast_packet = _try_adapt_explicit_optical_rows(
+        observations,
+        object_id=object_id,
+        initial_jd_utc=initial_jd_utc,
+        frame_context=frame_context,
+        default_sigma_arcsec=default_sigma_arcsec,
+    )
+    if fast_packet is not None:
+        return fast_packet
     default_sigma_deg = float(default_sigma_arcsec) / 3600.0
     if not np.isfinite(default_sigma_deg) or default_sigma_deg <= 0.0:
         raise ValueError("default_sigma_arcsec must be finite and positive.")
@@ -103,6 +112,169 @@ def adapt_optical_ra_dec_observations(
         "observations": rows,
         "observer_ids": sorted({str(row["observer_id"]) for row in rows}),
         "arc_length_s": float(times[-1] - times[0]),
+        "frame_context": context.metadata(),
+        "claim_boundary": "inertial optical direction observations with governed observer geometry; no range information",
+    }
+
+
+def _try_adapt_explicit_optical_rows(
+    observations: Sequence[Mapping[str, Any]],
+    *,
+    object_id: str,
+    initial_jd_utc: float | None,
+    frame_context: FrameContext | None,
+    default_sigma_arcsec: float,
+) -> dict[str, Any] | None:
+    """Use a vectorized path for the common explicit-observer packet shape.
+
+    The general adapter deliberately accepts station metadata, per-row
+    covariance and provenance fields.  Large telescope tracklets commonly
+    already carry ECI observer vectors and default angular uncertainty.  That
+    shape needs no per-row frame conversion or covariance validation, so the
+    trigonometric and array work can be done once while retaining the exact
+    normalized packet contract.
+    """
+    if initial_jd_utc is None:
+        return None
+    try:
+        epoch_jd = float(initial_jd_utc)
+        default_sigma_deg = float(default_sigma_arcsec) / 3600.0
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not np.isfinite(epoch_jd) or not np.isfinite(default_sigma_deg) or default_sigma_deg <= 0.0:
+        return None
+    rows = list(observations)
+    # Custom Mapping implementations may have observable access semantics.
+    # Keep them on the scalar path, whose validation order is the contract.
+    if any(type(row) is not dict for row in rows):
+        return None
+    optional_fields = {
+        "time_jd_utc",
+        "station_metadata",
+        "angular_covariance_deg2",
+        "ra_sigma_arcsec",
+        "dec_sigma_arcsec",
+        "observer_metadata",
+        "bias_metadata",
+        "quality_flags",
+    }
+    try:
+        context = frame_context or frame_context_from_mapping(
+            {}, jd_utc_start=epoch_jd, source="optical_ra_dec_adapter"
+        )
+        _require_frame_context_epoch(context, epoch_jd)
+    except Exception:
+        return None
+    measurement_ids = []
+    times_list = []
+    jd_values = []
+    ra_list = []
+    dec_list = []
+    observer_list = []
+    seen: set[str] = set()
+    for index, raw in enumerate(rows):
+        try:
+            if optional_fields.intersection(raw):
+                return None
+            if "time_s" not in raw or "observer_eci_km" not in raw:
+                return None
+            if (
+                ("frame" in raw and str(raw["frame"]).strip().upper() != "ECI")
+                or ("time_system" in raw and str(raw["time_system"]).strip().upper() != "UTC")
+            ):
+                return None
+            measurement_id = str(raw.get("measurement_id") or f"optical:{index:06d}").strip()
+            if not measurement_id or measurement_id in seen:
+                raise ValueError("Optical measurement_id values must be non-empty and unique.")
+            seen.add(measurement_id)
+            time_s = float(raw["time_s"])
+            jd_utc = epoch_jd + time_s / _DAY_S
+            if not np.isfinite(time_s) or not np.isfinite(jd_utc):
+                return None
+            ra_value = float(raw["ra_deg"]) % 360.0
+            dec_value = float(raw["dec_deg"])
+            if not np.isfinite(ra_value) or not np.isfinite(dec_value) or not -90.0 <= dec_value <= 90.0:
+                raise ValueError(
+                    "Optical RA/Dec values must be finite and declination must be within [-90, 90]."
+                )
+            partition = str(raw.get("partition", "unassigned") or "unassigned").strip().lower()
+            if partition not in {"fit", "holdout", "excluded", "unassigned"}:
+                raise ValueError(f"Unsupported optical partition {partition!r}.")
+        except Exception:
+            # Re-run malformed or unusual rows through the scalar adapter so
+            # its established error ordering and messages remain authoritative.
+            return None
+        measurement_ids.append(measurement_id)
+        times_list.append(time_s)
+        jd_values.append(jd_utc)
+        ra_list.append(ra_value)
+        dec_list.append(dec_value)
+        observer_list.append(raw["observer_eci_km"])
+    times = np.asarray(times_list, dtype=float)
+    jd_array = np.asarray(jd_values, dtype=float)
+    ra_deg = np.asarray(ra_list, dtype=float)
+    dec_deg = np.asarray(dec_list, dtype=float)
+    try:
+        observers = np.asarray(observer_list, dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if (
+        observers.shape != (len(rows), 3)
+        or not np.all(np.isfinite(observers))
+        or not np.all(np.isfinite(jd_array))
+    ):
+        return None
+    los_ra = np.deg2rad(ra_deg)
+    los_dec = np.deg2rad(dec_deg)
+    cos_dec = np.cos(los_dec)
+    los = np.column_stack((cos_dec * np.cos(los_ra), cos_dec * np.sin(los_ra), np.sin(los_dec)))
+    variance = default_sigma_deg * default_sigma_deg
+    if np.all(times[1:] > times[:-1]):
+        order = range(len(rows))
+    else:
+        order = sorted(range(len(rows)), key=lambda index: (float(times[index]), measurement_ids[index]))
+        if np.any(np.diff(times[order]) <= 0.0):
+            return None
+    normalized = []
+    for index in order:
+        raw = rows[index]
+        time_s = float(times[index])
+        observer_id = str(raw.get("observer_id") or "observer")
+        normalized.append(
+            {
+                "measurement_id": measurement_ids[index],
+                "measurement_type": "optical_ra_dec",
+                "measurement_contract": OPTICAL_ANGLE_CONTRACT,
+                "object_id": str(object_id),
+                "observer_id": observer_id,
+                "time_s": time_s,
+                "time_jd_utc": float(jd_array[index]),
+                "time_system": "UTC",
+                "frame": "ECI",
+                "ra_deg": float(ra_deg[index]),
+                "dec_deg": float(dec_deg[index]),
+                "los_eci": los[index].tolist(),
+                "observer_eci_km": observers[index].tolist(),
+                "observer_metadata": {"source": "explicit_observer_eci_km", "frame": "ECI"},
+                "angular_covariance_deg2": [[variance, 0.0], [0.0, variance]],
+                "partition": "unassigned",
+                "bias_metadata": {},
+                "quality_flags": {},
+            }
+        )
+    normalized_times = times[order]
+    return {
+        "schema_version": OPTICAL_ANGLE_PACKET_SCHEMA_VERSION,
+        "kind": "oel.optical_angle_packet",
+        "measurement_contract": OPTICAL_ANGLE_CONTRACT,
+        "object_id": str(object_id),
+        "initial_jd_utc": epoch_jd,
+        "time_system": "UTC",
+        "frame": "ECI",
+        "measurement_count": len(normalized),
+        "observations": normalized,
+        "observer_ids": sorted({str(row["observer_id"]) for row in normalized}),
+        "arc_length_s": float(normalized_times[-1] - normalized_times[0]),
         "frame_context": context.metadata(),
         "claim_boundary": "inertial optical direction observations with governed observer geometry; no range information",
     }
@@ -204,7 +376,8 @@ def _observer_eci(
 ) -> tuple[np.ndarray, dict[str, Any]]:
     if raw.get("observer_eci_km") is not None:
         observer = np.asarray(raw["observer_eci_km"], dtype=float).reshape(3)
-        metadata = deepcopy(dict(raw.get("observer_metadata", {}) or {}))
+        raw_metadata = raw.get("observer_metadata")
+        metadata = {} if not raw_metadata else deepcopy(dict(raw_metadata))
         metadata.setdefault("source", "explicit_observer_eci_km")
         metadata.setdefault("frame", "ECI")
     else:
@@ -241,4 +414,7 @@ def _angular_covariance(raw: Mapping[str, Any], *, default_sigma_deg: float) -> 
     dec_sigma = float(raw.get("dec_sigma_arcsec", default_sigma_deg * 3600.0)) / 3600.0
     if not np.isfinite(ra_sigma) or not np.isfinite(dec_sigma) or ra_sigma <= 0.0 or dec_sigma <= 0.0:
         raise ValueError("Optical RA/Dec sigmas must be finite and positive.")
-    return np.diag([ra_sigma * ra_sigma, dec_sigma * dec_sigma])
+    return np.array(
+        ((ra_sigma * ra_sigma, 0.0), (0.0, dec_sigma * dec_sigma)),
+        dtype=float,
+    )

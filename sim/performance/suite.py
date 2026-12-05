@@ -275,9 +275,6 @@ def _merged_case_profile(
     warmups: int | None,
     repeats: int | None,
 ) -> dict[str, Any]:
-    if profile not in manifest.profile_defaults:
-        choices = ", ".join(sorted(manifest.profile_defaults))
-        raise ValueError(f"Unknown performance profile {profile!r}; expected one of: {choices}.")
     merged = dict(manifest.profile_defaults[profile])
     merged.update(case.profiles.get(profile, {}))
     merged["warmups"] = int(merged.get("warmups", 0) if warmups is None else warmups)
@@ -872,6 +869,26 @@ def run_performance_suite(
 ) -> dict[str, Any]:
     manifest = load_performance_manifest(manifest_path)
     profile_name = str(profile or manifest.default_profile)
+    if profile_name not in manifest.profile_defaults:
+        choices = ", ".join(sorted(manifest.profile_defaults))
+        raise ValueError(f"Unknown performance profile {profile_name!r}; expected one of: {choices}.")
+    selected_names = set(case_names or ())
+    selected_categories = set(categories or ())
+    unknown_names = selected_names - {case.name for case in manifest.cases}
+    if unknown_names:
+        raise ValueError(f"Unknown performance cases: {', '.join(sorted(unknown_names))}")
+    unknown_categories = selected_categories - {case.category for case in manifest.cases}
+    if unknown_categories:
+        raise ValueError(f"Unknown performance categories: {', '.join(sorted(unknown_categories))}")
+    selected_cases = [
+        case
+        for case in manifest.cases
+        if (not selected_names or case.name in selected_names)
+        and (not selected_categories or case.category in selected_categories)
+    ]
+    if not selected_cases:
+        raise ValueError("No performance cases match the requested selection.")
+
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     root = (
         Path(output_dir).expanduser().resolve()
@@ -883,18 +900,9 @@ def run_performance_suite(
     matplotlib_config_dir.mkdir(parents=True, exist_ok=True)
     os.environ.setdefault("MPLCONFIGDIR", str(matplotlib_config_dir))
     os.environ.setdefault("MPLBACKEND", "Agg")
-    selected_names = set(case_names or ())
-    selected_categories = set(categories or ())
-    unknown = selected_names - {case.name for case in manifest.cases}
-    if unknown:
-        raise ValueError(f"Unknown performance cases: {', '.join(sorted(unknown))}")
 
     results: list[dict[str, Any]] = []
-    for case in manifest.cases:
-        if selected_names and case.name not in selected_names:
-            continue
-        if selected_categories and case.category not in selected_categories:
-            continue
+    for case in selected_cases:
         base = {
             "name": case.name,
             "description": case.description,
@@ -968,23 +976,26 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--json", action="store_true", help="Print the machine-readable result payload.")
     parser.add_argument("--fail-on-skip", action="store_true")
     args = parser.parse_args(argv)
-    manifest = load_performance_manifest(args.manifest)
     if args.list:
+        manifest = load_performance_manifest(args.manifest)
         for case in manifest.cases:
             external = " external" if case.external else ""
             optional = " optional" if case.optional else ""
             print(f"{case.name:32s} {case.category:14s} {case.kind}{external}{optional}")
         return 0
-    payload = run_performance_suite(
-        args.manifest,
-        profile=args.profile,
-        case_names=set(args.case),
-        categories=set(args.category),
-        include_external=bool(args.include_external),
-        warmups=args.warmups,
-        repeats=args.repeats,
-        output_dir=args.output_dir,
-    )
+    try:
+        payload = run_performance_suite(
+            args.manifest,
+            profile=args.profile,
+            case_names=set(args.case),
+            categories=set(args.category),
+            include_external=bool(args.include_external),
+            warmups=args.warmups,
+            repeats=args.repeats,
+            output_dir=args.output_dir,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     if args.json:
         print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=True))
     else:

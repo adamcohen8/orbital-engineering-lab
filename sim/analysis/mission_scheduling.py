@@ -9,7 +9,8 @@ import json
 import math
 import os
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -515,6 +516,7 @@ class MissionSchedulingArtifacts:
     deliveries_csv: Path
 
 
+@lru_cache(maxsize=4096)
 def _transition_required_s(
     previous: MissionOpportunity,
     following: MissionOpportunity,
@@ -664,8 +666,11 @@ def _evaluate_selection(
             "payload_duty_cycle": observation_duration / horizon,
             "data_downlinked_bytes": data_downlinked,
         }
+    # The activity rows are already validated dataclass instances.  Replacing
+    # only the sequence avoids recursively copying every row for every feasible
+    # subset during the bounded exact search.
     ordered_activities = tuple(
-        ScheduledActivity(**{**asdict(activities_by_id[item.opportunity_id]), "sequence": sequence})
+        replace(activities_by_id[item.opportunity_id], sequence=sequence)
         for sequence, item in enumerate(chosen)
     )
     return _Evaluation(

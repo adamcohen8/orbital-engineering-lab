@@ -7,8 +7,18 @@ import pytest
 
 from sim.dynamics.orbit.elements import coe_to_rv_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
-from sim.dynamics.orbit.lambert import solve_lambert_universal_variable
+from sim.dynamics.orbit.lambert import solve_lambert_universal_variable, solve_lambert_universal_variable_batch
 from sim.dynamics.orbit.two_body import propagate_two_body_rk4
+
+
+@pytest.mark.parametrize("revolutions", [0.5, -0.5, True, "0"])
+def test_lambert_rejects_noninteger_revolutions(revolutions):
+    position_a = np.array([7000.0, 0.0, 0.0])
+    position_b = np.array([0.0, 7000.0, 0.0])
+    with pytest.raises(ValueError, match="revolutions must be an integer"):
+        solve_lambert_universal_variable(position_a, position_b, 1800.0, revolutions=revolutions)
+    with pytest.raises(ValueError, match="revolutions must be an integer"):
+        solve_lambert_universal_variable_batch([position_a], [position_b], [1800.0], revolutions=revolutions)
 
 
 def _mean_anomaly_from_true(nu_rad: float, ecc: float) -> float:

@@ -16,6 +16,26 @@ def normalize_quaternion(q: np.ndarray) -> np.ndarray:
     return x / n
 
 
+def _sign_continuous_quaternion_history(attitudes: np.ndarray, *, copy: bool = True) -> np.ndarray:
+    """Choose quaternion signs for continuity between adjacent samples.
+
+    Quaternions ``q`` and ``-q`` encode the same attitude, but a sign flip in
+    a retained history is still observable to interpolation and finite
+    differences.  Normalize the representative of each sample against the
+    preceding sample so a passive attitude history follows the short arc and
+    remains continuous at exact sample epochs.
+    """
+
+    values = np.array(attitudes, dtype=float, copy=copy)
+    if values.ndim != 2 or values.shape[1] != 4:
+        raise ValueError("attitude history must have shape (samples, 4).")
+    if values.shape[0] > 1:
+        adjacent_dots = np.sum(values[:-1] * values[1:], axis=1)
+        signs = np.concatenate(([1.0], np.cumprod(np.where(adjacent_dots < 0.0, -1.0, 1.0))))
+        values *= signs[:, None]
+    return values
+
+
 def omega_matrix(w_body_rad_s: np.ndarray) -> np.ndarray:
     wx, wy, wz = w_body_rad_s
     return np.array(
@@ -85,13 +105,61 @@ def quaternion_to_dcm_bn(q_bn: np.ndarray) -> np.ndarray:
     )
 
 
+def quaternion_to_dcm_bn_batch(q_bn: np.ndarray) -> np.ndarray:
+    """Convert a finite quaternion history to body-from-navigation DCMs.
+
+    The formula and scalar-first convention match :func:`quaternion_to_dcm_bn`.
+    Batch normalization is performed once across the history so callers that
+    retain many attitude samples avoid a Python call per sample.
+    """
+    values = np.asarray(q_bn, dtype=float)
+    if values.ndim != 2 or values.shape[1] != 4 or not np.all(np.isfinite(values)):
+        raise ValueError("q_bn must be a finite array with shape (samples, 4).")
+    norms = np.linalg.norm(values, axis=1)
+    if np.any(~np.isfinite(norms)) or np.any(norms <= 0.0):
+        raise ValueError("q_bn must contain finite, nonzero quaternion norms.")
+    q0, q1, q2, q3 = (values / norms[:, None]).T
+    result = np.empty((values.shape[0], 3, 3), dtype=float)
+    result[:, 0, 0] = 1.0 - 2.0 * (q2**2 + q3**2)
+    result[:, 0, 1] = 2.0 * (q1 * q2 + q0 * q3)
+    result[:, 0, 2] = 2.0 * (q1 * q3 - q0 * q2)
+    result[:, 1, 0] = 2.0 * (q1 * q2 - q0 * q3)
+    result[:, 1, 1] = 1.0 - 2.0 * (q1**2 + q3**2)
+    result[:, 1, 2] = 2.0 * (q2 * q3 + q0 * q1)
+    result[:, 2, 0] = 2.0 * (q1 * q3 + q0 * q2)
+    result[:, 2, 1] = 2.0 * (q2 * q3 - q0 * q1)
+    result[:, 2, 2] = 1.0 - 2.0 * (q1**2 + q2**2)
+    return result
+
+
 def dcm_to_quaternion_bn(c_bn: np.ndarray) -> np.ndarray:
-    if c_bn.shape != (3, 3):
+    try:
+        raw_matrix = np.asarray(c_bn)
+        if np.iscomplexobj(raw_matrix):
+            raise ValueError("Complex values cannot represent a real rotation.")
+        matrix = np.asarray(raw_matrix, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("c_bn must be a finite 3x3 matrix.") from exc
+    if matrix.shape != (3, 3):
         raise ValueError("c_bn must be a 3x3 matrix.")
+    if not np.all(np.isfinite(matrix)):
+        raise ValueError("c_bn must contain finite values.")
+    # Preserve the published 1e-10 double-precision contract while accepting
+    # the ~1e-7 orthogonality round-off inherent in a float32 DCM.
+    dtype_tolerance = (
+        8.0 * float(np.finfo(raw_matrix.dtype).eps)
+        if np.issubdtype(raw_matrix.dtype, np.floating)
+        else 0.0
+    )
+    rotation_tolerance = max(1.0e-10, dtype_tolerance)
+    if not np.allclose(matrix @ matrix.T, np.eye(3), rtol=0.0, atol=rotation_tolerance) or not np.isclose(
+        np.linalg.det(matrix), 1.0, rtol=0.0, atol=rotation_tolerance
+    ):
+        raise ValueError("c_bn must be a proper orthonormal rotation.")
 
     # The closed-form extraction below expects the transpose convention relative
     # to quaternion_to_dcm_bn, so solve on C_nb and return q_bn.
-    m = c_bn.T
+    m = matrix.T
     tr = float(np.trace(m))
     if tr > 0.0:
         s = np.sqrt(tr + 1.0) * 2.0

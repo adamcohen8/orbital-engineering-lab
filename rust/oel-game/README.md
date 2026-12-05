@@ -1,8 +1,9 @@
 # OEL Rust game numerical core
 
-`oel_rust_game` ABI 1 wheel for the default Trainer backend. Physics
-continues through the separate `oel_rust_orbit` backend. See
-`../../docs/rust-game-backend.md` for selection, build, and tested scope.
+`oel_rust_game` provides the numerical kernels for the default Trainer
+backend. The wheel exposes ABI 1. OEL orbit physics uses the separate
+`oel_rust_orbit` backend. See the [RPO Trainer guide](../../docs/rpo-trainer.md)
+for the supported game workflow.
 
 The FSW kernels receive onboard state/measurements and typed command values
 packed by `sim.flight_software.rust_game_*`. Separate display and scoring

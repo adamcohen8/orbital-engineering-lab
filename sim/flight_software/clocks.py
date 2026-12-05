@@ -103,7 +103,9 @@ class AffineClockModel:
             raise TypeError("sim_time_ns must be an integer")
         if sim_time_ns < 0:
             raise ValueError("sim_time_ns must be nonnegative")
-        modeled_ns = self.bias_ns + int(round(sim_time_ns * (1.0 + float(self.drift_fraction))))
+        drift = float(self.drift_fraction)
+        modeled_elapsed_ns = sim_time_ns if drift == 0.0 else int(round(sim_time_ns * (1.0 + drift)))
+        modeled_ns = self.bias_ns + modeled_elapsed_ns
         if modeled_ns < 0:
             return ClockTag(
                 clock_id=self.clock_id,
@@ -130,5 +132,6 @@ class AffineClockModel:
             or tag.reset_counter != self.reset_counter
         ):
             raise ValueError("clock tag does not belong to this clock model")
-        modeled_ns = clock_tag_elapsed_ns(tag)
-        return int(round((modeled_ns - self.bias_ns) / (1.0 + float(self.drift_fraction))))
+        modeled_elapsed_ns = clock_tag_elapsed_ns(tag) - self.bias_ns
+        drift = float(self.drift_fraction)
+        return modeled_elapsed_ns if drift == 0.0 else int(round(modeled_elapsed_ns / (1.0 + drift)))

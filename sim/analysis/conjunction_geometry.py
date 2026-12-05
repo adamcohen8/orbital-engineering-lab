@@ -104,7 +104,7 @@ def _interpolate_prepared(history: StateHistory, times: np.ndarray, states: np.n
                           time_s: float, *, side: str = "right") -> np.ndarray:
     """Use operation-local snapshots without changing public arrays() copy semantics."""
     query = float(time_s)
-    if query < times[0] or query > times[-1]:
+    if not math.isfinite(query) or query < times[0] or query > times[-1]:
         raise ConjunctionGeometryError("Interpolation time lies outside the supplied history.")
     if side not in {"left", "right"}:
         raise ConjunctionGeometryError("Interpolation side must be 'left' or 'right'.")

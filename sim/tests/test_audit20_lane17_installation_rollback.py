@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import stat
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -40,6 +43,32 @@ def test_activate_rollback_does_not_write_through_preexisting_verifier_symlink(
     assert external.read_text(encoding="utf-8") == "outside"
     assert not bundle_file.is_symlink()
     assert bundle_file.read_text(encoding="utf-8") == "outside"
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX launcher execute-permission contract")
+@pytest.mark.parametrize("descriptor_bound", [False, True])
+def test_failed_activation_keeps_prior_posix_launcher_executable(tmp_path, monkeypatch, descriptor_bound):
+    if descriptor_bound and not state.secure_state_write_available():
+        pytest.skip("Descriptor-relative replacement unavailable on this host")
+    if not descriptor_bound:
+        monkeypatch.setattr(manager, "secure_state_write_available", lambda: False)
+    locations = InstallationPaths(tmp_path / "data", tmp_path / "config")
+    locations.ensure()
+    launcher = locations.launcher / "oel"
+    launcher.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    launcher.chmod(0o751)
+    monkeypatch.setattr(manager, "verify_installation", lambda *_args, **_kwargs: {"status": "official"})
+
+    def fail_after_replacing_launcher(_version, *, paths):
+        state.atomic_write_text(paths.launcher / "oel", "incomplete")
+        raise RuntimeError("activation interrupted")
+
+    monkeypatch.setattr(manager, "write_launchers", fail_after_replacing_launcher)
+    with pytest.raises(RuntimeError, match="activation interrupted"):
+        manager.activate("1.2.3", paths=locations)
+
+    assert stat.S_IMODE(launcher.stat().st_mode) == 0o751
+    assert subprocess.run([str(launcher)], check=False).returncode == 0
 
 
 def test_desktop_publish_rejects_linked_application_parent(tmp_path: Path) -> None:

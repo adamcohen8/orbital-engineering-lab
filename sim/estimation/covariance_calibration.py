@@ -159,6 +159,8 @@ def innovation_diagnostics(
     covariances = np.asarray(innovation_covariances, dtype=float)
     if values.ndim != 3 or values.shape[1] < 3 or covariances.shape != (*values.shape, values.shape[-1]):
         raise ValueError("innovations require (members, epochs>=3, components) and matching covariances")
+    if not np.all(np.isfinite(values)):
+        raise ValueError("innovations must be finite")
     report = assess_covariance(
         values[:, -1],
         covariances[:, -1],
@@ -167,21 +169,71 @@ def innovation_diagnostics(
         alpha=alpha,
         minimum_members=minimum_members,
     )
-    whitened = np.stack(
-        [np.linalg.solve(np.linalg.cholesky(c), v[..., None])[..., 0] for v, c in zip(values, covariances, strict=True)]
+    dimension = values.shape[-1]
+    # Terminal blocks were checked by assess_covariance. Cholesky reads only
+    # one triangle, so validate each remaining block before whitening the arc.
+    for arc in covariances[:, :-1]:
+        for covariance in arc:
+            validate_covariance(covariance, dimension, name="innovation covariance")
+    try:
+        factors = np.linalg.cholesky(covariances)
+    except np.linalg.LinAlgError as exc:
+        raise ValueError("innovation whitening requires nonsingular covariance at each epoch") from exc
+    whitened = np.linalg.solve(factors, values[..., None])[..., 0]
+    # Pairs never bridge separate runs.  Center each run independently;
+    # centering the concatenated array would turn persistent per-arc biases
+    # into a spurious temporal correlation.  Reuse the centered lagged dot
+    # products for both per-member and pooled diagnostics.
+    left = whitened[:, :-1, :]
+    right = whitened[:, 1:, :]
+    left_centered = left - np.mean(left, axis=1, keepdims=True)
+    right_centered = right - np.mean(right, axis=1, keepdims=True)
+    member_numerator = np.sum(left_centered * right_centered, axis=1)
+    member_left_energy = np.sum(left_centered * left_centered, axis=1)
+    member_right_energy = np.sum(right_centered * right_centered, axis=1)
+    member_denominator = np.sqrt(member_left_energy * member_right_energy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        member_acfs = member_numerator / member_denominator
+    pooled_numerator = np.sum(member_numerator, axis=0)
+    pooled_left_energy = np.sum(member_left_energy, axis=0)
+    pooled_right_energy = np.sum(member_right_energy, axis=0)
+    pooled_denominator = np.sqrt(pooled_left_energy * pooled_right_energy)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        pooled_acfs = pooled_numerator / pooled_denominator
+
+    # The pooled and per-member diagnostics are two whiteness families.  Split
+    # the declared alpha between them, then apply Bonferroni within each family
+    # (components for pooled; independent members and components per member).
+    pooled_limit = float(
+        norm.ppf(1 - alpha / (4 * values.shape[-1]))
+        / np.sqrt(len(values) * (values.shape[1] - 1))
     )
-    # Pairs never bridge separate runs. Record per-run ACF so one persistently
-    # correlated arc is not disguised by cancellation across unrelated arcs.
-    acfs = []
-    for member in whitened:
-        acfs.append([float(np.corrcoef(member[:-1, j], member[1:, j])[0, 1]) for j in range(values.shape[-1])])
-    pooled = [
-        float(np.corrcoef(whitened[:, :-1, j].ravel(), whitened[:, 1:, j].ravel())[0, 1])
-        for j in range(values.shape[-1])
-    ]
-    limit = float(norm.ppf(1 - alpha / (2 * values.shape[-1])) / np.sqrt(len(values) * (values.shape[1] - 1)))
-    report.update(statistic="NIS", per_member_lag1=acfs, pooled_lag1=pooled, lag1_limit=limit)
-    report["checks"]["innovation_whiteness"] = bool(np.all(np.isfinite(pooled)) and max(map(abs, pooled)) <= limit)
+    member_limit = float(
+        norm.ppf(1 - alpha / (4 * len(values) * values.shape[-1]))
+        / np.sqrt(values.shape[1] - 1)
+    )
+    finite_pooled = np.isfinite(pooled_acfs)
+    finite_member = np.isfinite(member_acfs)
+
+    def _json_float(value: float) -> float | None:
+        return float(value) if np.isfinite(value) else None
+
+    report.update(
+        statistic="NIS",
+        per_member_lag1=[[_json_float(value) for value in row] for row in member_acfs],
+        pooled_lag1=[_json_float(value) for value in pooled_acfs],
+        lag1_limit=pooled_limit,
+        per_member_lag1_limit=member_limit,
+        whiteness_family_alpha=float(alpha),
+        pooled_whiteness_alpha=float(alpha / 2),
+        per_member_whiteness_alpha=float(alpha / 2),
+    )
+    report["checks"]["innovation_whiteness"] = bool(
+        np.all(finite_pooled)
+        and np.max(np.abs(pooled_acfs)) <= pooled_limit
+        and np.all(finite_member)
+        and np.max(np.abs(member_acfs)) <= member_limit
+    )
     report["passed"] = all(report["checks"].values())
     return report
 

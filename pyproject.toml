@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbital-engineering-lab"
-version = "1.1.0"
+version = "1.2.0"
 description = "Integrated spacecraft simulation and analysis platform for rendezvous, control, validation, and mission prototyping."
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
@@ -154,6 +154,9 @@ sim = [
   "interchange/examples/*.omm",
   "installation/schemas/*.json",
   "installation/data/*.md",
+  "installation/data/trainer-icon.ico",
+  "installation/data/trainer-icon.icns",
+  "installation/data/trainer-icon.png",
   "execution/run_lifecycle/schemas/*.json",
   "fsw_authoring/schemas/*.json",
   "fswdk/schemas/*.json",

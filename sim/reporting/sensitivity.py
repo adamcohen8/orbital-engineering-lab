@@ -14,6 +14,7 @@ from sim.config import SimulationScenarioConfig
 from sim.execution.metrics import (
     extract_study_metric,
     normalize_study_metric_specs,
+    pearson_correlation,
 )
 from sim.plotting.style import artifact_metadata, save_oel_figure
 from sim.reporting.output_index import write_output_index
@@ -171,14 +172,7 @@ def build_lhs_parameter_summaries(
                     y_vals.append(float(value))
                 else:
                     y_vals.append(float("nan"))
-            y = np.array(y_vals, dtype=float)
-            finite = finite_x & np.isfinite(y)
-            corr = float("nan")
-            if int(np.sum(finite)) >= 3:
-                x_ok = x[finite]
-                y_ok = y[finite]
-                if not np.allclose(np.std(x_ok), 0.0) and not np.allclose(np.std(y_ok), 0.0):
-                    corr = float(np.corrcoef(x_ok, y_ok)[0, 1])
+            corr = pearson_correlation(x, np.array(y_vals, dtype=float))
             abs_corr = abs(corr) if np.isfinite(corr) else float("nan")
             if np.isfinite(abs_corr):
                 max_abs_corr = max(max_abs_corr, abs_corr)

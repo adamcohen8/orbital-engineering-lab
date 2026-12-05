@@ -77,6 +77,18 @@ def test_entry_onboarding_docs_keep_explicit_windows_and_posix_paths() -> None:
         assert "source .venv/bin/activate" in text
 
 
+def test_source_quickstart_builds_both_local_native_wheels_before_installing() -> None:
+    text = _read("docs/quickstart.md")
+    for interpreter, constraints in (
+        (r".\.venv\Scripts\python.exe", r"constraints\py314.txt"),
+        (".venv/bin/python", "constraints/py314.txt"),
+    ):
+        install = text.index(f'{interpreter} -m pip install -c {constraints} --find-links dist/native ".[dev]"')
+        for crate in ("oel-orbit", "oel-game"):
+            build = f"{interpreter} -m maturin build --release --locked --manifest-path rust/{crate}/Cargo.toml"
+            assert text.index(build) < install
+
+
 def test_public_readme_leads_with_the_managed_release_installation() -> None:
     # The export installs this maintained source as its root README.
     readme = _read("docs/public-readme.md" if (ROOT / "docs/public-readme.md").is_file() else "README.md")

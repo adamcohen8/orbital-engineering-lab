@@ -18,6 +18,7 @@ from sim.study_planning import (
     verify_bound_plan,
 )
 from sim.study_planning.cli import _load_object
+from sim.study_planning.cli import main as planning_main
 from sim.study_planning.config_validation import validate_config_path
 from sim.study_planning.contracts import (
     STUDY_COMPLAINT_RESOLUTION_SCHEMA_ID,
@@ -45,8 +46,9 @@ def _bind_plan(request: dict, proposal: dict) -> dict:
 
 
 def _valid_result() -> dict:
+    scenario_path = ROOT / "configs" / "automation_smoke.yaml"
     receipt, normalized = validate_config_path(
-        "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
+        "scenario_main", scenario_path, workspace_root=ROOT, content=scenario_path.read_bytes()
     )
     assert normalized is not None
     return preflight_study_plan(
@@ -56,6 +58,32 @@ def _valid_result() -> dict:
         normalized_configs={"scenario_main": normalized},
         config_receipts=[receipt],
     )
+
+
+def test_capability_catalog_reuses_validated_static_registry_without_sharing_serialized_data() -> None:
+    first = discovery_capability_catalog()
+    second = discovery_capability_catalog()
+
+    assert first is not second
+    serialized = first.to_list()
+    serialized[0]["title"] = "caller mutation"
+    assert second.to_list()[0]["title"] != "caller mutation"
+
+    first.scope = "caller mutation"
+    first._by_id.clear()
+    assert second.scope == "public_agent_discovery"
+    assert second.get("oel.review.query.v1") is not None
+    assert deepcopy(second).available_ids() == second.available_ids()
+
+    capability = second.require("oel.review.query.v1")
+    with pytest.raises(AttributeError):
+        capability.title = "caller mutation"
+    with pytest.raises(AttributeError):
+        capability.input_kinds = ()
+    schema = capability.parameter_schema
+    schema["properties"]["injected"] = {"type": "string"}
+    assert "injected" not in capability.parameter_schema["properties"]
+    assert second.available_ids()
 
 
 def test_request_plan_and_review_are_content_bound_and_not_authorized() -> None:
@@ -85,6 +113,19 @@ def test_request_plan_and_review_are_content_bound_and_not_authorized() -> None:
     assert review["user_review_required"] is True
     assert review["execution_authorized"] is False
     assert review["agent_may_authorize"] is False
+
+
+def test_plan_review_rejects_request_edited_after_preflight(tmp_path: Path, capsys) -> None:
+    result = _valid_result()
+    result["request"]["question"] += " This was edited after preflight."
+    result_path = tmp_path / "stored-result.json"
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+
+    with pytest.raises(StudyContractError, match=r"request\.request_sha256.*canonical request content"):
+        build_plan_review(result)
+
+    assert planning_main(["plan-review", "--planning-result", str(result_path)]) == 2
+    assert "canonical request content" in json.loads(capsys.readouterr().err)["error"]
 
 
 def test_closed_contract_rejects_unknown_fields_and_dependency_cycles() -> None:

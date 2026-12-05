@@ -35,6 +35,10 @@ The narrower OEL import profile accepts exactly one continuous segment with:
 - `TIME_SYSTEM = UTC`; and
 - no `REF_FRAME_EPOCH`.
 
+An imported mission-input packet retains any supplied accelerations, their
+epochs and units, and the declared interpolation method and degree in its
+source metadata. Its replay samples contain position and velocity.
+
 An import-ready EME2000 state is mapped to the OEL `OEL/ECI/J2000`
 `frames-v1` convention without a numerical rotation. Generic `ECI`, TEME,
 GCRF, ITRF, or another frame is never silently relabeled as EME2000.
@@ -101,8 +105,16 @@ python -m sim.ccsds export-oem outputs/my_completed_run \
 
 Export requires a stable review store, a verified source configuration with an
 absolute `simulator.initial_jd_utc`, strictly increasing state samples, and
-canonical ECI review-state evidence. When a matching
-`object_state_covariance` row is present, export also requires the complete
+canonical ECI review-state evidence. The legacy command exports a single
+continuous arc. For a history with an impulsive maneuver, use
+`oel io export-review` to select a continuous interval on one side of the
+velocity jump. When the source review omits its optional generation timestamp,
+the OEM header uses the export time and the receipt records that basis.
+Saved review epochs use the simulator's scalar UTC clock. Select a review
+arc on one side of a known UTC leap transition, where the scalar UTC timeline
+and the OEM elapsed SI-time basis agree. Use `oel io export-review` to select
+a continuous arc within one side of the transition.
+When a matching `object_state_covariance` row is present, export also requires the complete
 ECI `[x,y,z,vx,vy,vz]` matrix, declared units, mathematical-validity status,
 and calibration scope. It emits both the OEM and
 `<name>.oem.receipt.json`. The receipt binds the source review-store hash,
@@ -114,13 +126,14 @@ non-claims. Export does not propagate or execute anything.
 The retained public fixture manifest is
 `sim/interchange/examples/ccsds_oem_validation_manifest.json`. It binds:
 
-- a complete synthetic OEM 3.0 KVN positive fixture;
+- a complete synthetic OEM 3.0 KVN positive fixture
 - an official CCSDS 502.0-B-3 Annex G covariance example used for positive
-  parse, round-trip, and independent-consumer checks;
+  parse, round-trip, and independent-consumer checks
 - parser, serializer, malformed-input, resource-boundary, semantic-comparison,
-  import, and completed-run-export tests; and
-- an offline Orekit 13.1.7 cross-read report, bound to the current OEM
-  implementation, with pinned JAR and Orekit-data identities.
+  import, and completed-run-export tests
+- the historical 2026-08-29 offline Orekit 13.1.7 cross-read report, with the
+  archived OEL implementation digest and pinned JAR and Orekit-data identities
+- the current OEM implementation used by local replay
 
 The external cross-reader checks message/segment/state counts, selected object
 and frame/time metadata, the first and last fixtures' `X` and `VY` values, and

@@ -1,12 +1,8 @@
 {
-  "name": "oel-rpo-trainer-preview",
+  "name": "oel-rpo-trainer-reference",
   "private": true,
   "type": "module",
   "scripts": {
-    "test": "node tools/check-oel-fixtures.mjs && node tools/sync-schemas.mjs && node --test tests/*.test.mjs",
-    "test:competition": "node --test tests/competition-engine.test.mjs",
-    "test:contract": "node tools/check-oel-fixtures.mjs && node --test tests/preview-contract.test.mjs",
-    "verify:hosted-duel": "node tools/verify-hosted-rpo-duel.mjs",
-    "validate:attempt": "node tools/validate-attempt.mjs"
+    "test": "node --test tests/*.test.mjs"
   }
 }

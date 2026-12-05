@@ -7,7 +7,7 @@ import sqlite3
 import numpy as np
 
 
-def make_review(root, *, times=None, states=None, frame="ECI", covariance=False):
+def make_review(root, *, times=None, states=None, frame="ECI", covariance=False, initial_jd_utc=2460310.5):
     root.mkdir(parents=True)
     review = root / "review"
     review.mkdir()
@@ -18,7 +18,7 @@ def make_review(root, *, times=None, states=None, frame="ECI", covariance=False)
     config = json.dumps(
         {
             "scenario_name": "io-test",
-            "simulator": {"initial_jd_utc": 2460310.5, "dynamics": {"attitude": {"enabled": True}}},
+            "simulator": {"initial_jd_utc": initial_jd_utc, "dynamics": {"attitude": {"enabled": True}}},
         },
         sort_keys=True,
     )

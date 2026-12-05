@@ -110,6 +110,7 @@ def harris_priester_density(
 
     r_sat = np.asarray(r_eci_km, dtype=float).reshape(3)
     r_eval = r_sat
+    rbpn = None
     frame_model = str(env_local.get("density_frame_model", env_local.get("drag_frame_model", ""))).strip().lower()
     eop_path = env_local.get("density_eop_path", env_local.get("drag_eop_path"))
     if normalize_frame_model(frame_model) == FRAME_MODEL_IAU76_80_EOP:
@@ -121,9 +122,11 @@ def harris_priester_density(
         )
         r_eval = rbpn @ r_sat
     r_norm = float(np.linalg.norm(r_eval))
-    if r_norm <= 0.0:
+    strict_domain = bool(env_local.get("_harris_priester_strict_domain", False))
+    if r_norm <= 0.0 and not strict_domain:
         return 0.0
-    if str(env_local.get("geodetic_model", "")).lower() == "wgs84":
+    geodetic_altitude = str(env_local.get("geodetic_model", "")).lower() == "wgs84"
+    if geodetic_altitude:
         _, _, altitude_km = ecef_to_geodetic_deg_km(r_eval)
         altitude_km = max(float(altitude_km), 0.0)
     else:
@@ -132,6 +135,12 @@ def harris_priester_density(
     lower_limit_km = float(env_local.get("harris_priester_lower_limit_km", 110.0))
     upper_limit_km = float(env_local.get("harris_priester_upper_limit_km", 2000.0))
     if altitude_km <= lower_limit_km or altitude_km >= upper_limit_km:
+        if strict_domain:
+            altitude_kind = "WGS84 geodetic" if geodetic_altitude else "geocentric"
+            raise ValueError(
+                f"Harris-Priester {altitude_kind} altitude {altitude_km:.9g} km at elapsed time {t_s:.9g} s "
+                f"is outside the open model domain ({lower_limit_km:g}, {upper_limit_km:g}) km."
+            )
         return 0.0
 
     altitudes = table[:, 0]
@@ -144,16 +153,18 @@ def harris_priester_density(
     rho_max0 = float(table[idx, 2])
     rho_max1 = float(table[idx + 1, 2])
 
-    h_min = (h0 - h1) / np.log(rho_min1 / rho_min0)
-    h_max = (h0 - h1) / np.log(rho_max1 / rho_max0)
-    d_min = rho_min0 * np.exp((h0 - altitude_km) / h_min)
-    d_max = rho_max0 * np.exp((h0 - altitude_km) / h_max)
+    fraction = (altitude_km - h0) / (h1 - h0)
+    d_min = rho_min0 * (rho_min1 / rho_min0) ** fraction
+    d_max = rho_max0 * (rho_max1 / rho_max0) ** fraction
 
     jd_utc = env_local.get("jd_utc")
     if jd_utc is None:
         jd_start = env_local.get("jd_utc_start")
         jd_utc = None if jd_start is None else float(jd_start) + float(t_s) / 86400.0
     r_sun = _sun_position_from_env(None if jd_utc is None else float(jd_utc), env_local)
+    # The bulge lag and position comparison use the same equator of date.
+    if rbpn is not None:
+        r_sun = rbpn @ r_sun
     sun_norm = float(np.linalg.norm(r_sun))
     if sun_norm <= 0.0:
         return float(max(d_min, 0.0) * 1.0e-9)

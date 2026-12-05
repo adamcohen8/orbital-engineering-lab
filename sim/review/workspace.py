@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
 import stat
-from contextlib import closing
+import threading
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +19,7 @@ from sim.review.evidence_capsule import (
     EvidenceCapsuleError,
     MaterializedEvidence,
     _capsule_original_identity,
+    _legacy_compressed_entry,
     _safe_logical_path,
     evidence_file_mtime_ns,
     materialize_evidence,
@@ -219,12 +222,24 @@ class ReviewWorkspace:
     _frozen_db_snapshot: bytes | None = field(default=None, repr=False, compare=False)
     _frozen_schema_bytes: bytes | None = field(default=None, repr=False, compare=False)
     _frozen_db_mtime_ns: int | None = field(default=None, repr=False, compare=False)
+    _frozen_capsule_identity: tuple[str, int, int] | None = field(default=None, repr=False, compare=False)
     _frozen_db_records: dict[str, dict[str, int | str] | None] = field(
         default_factory=dict,
         repr=False,
         compare=False,
     )
     _frozen_schema_record: dict[str, int | str] | None = field(default=None, repr=False, compare=False)
+    _frozen_query_connections: dict[int, sqlite3.Connection] = field(default_factory=dict, repr=False, compare=False)
+    _frozen_query_lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
+    _frozen_query_condition: threading.Condition = field(
+        default_factory=threading.Condition,
+        repr=False,
+        compare=False,
+    )
+    _frozen_query_active: int = field(default=0, repr=False, compare=False)
+    _frozen_query_batch_depth: int = field(default=0, repr=False, compare=False)
+    _frozen_query_closing: bool = field(default=False, repr=False, compare=False)
+    _frozen_query_owner_thread_id: int | None = field(default=None, repr=False, compare=False)
     # Direct dataclass construction is retained for compatibility with local
     # callers.  ``open`` sets this explicitly so all public review handlers
     # use the descriptor-bound path.
@@ -371,6 +386,14 @@ class ReviewWorkspace:
             raise ReviewStoreNotFoundError(f"Review store could not be opened securely: {db_path}") from exc
 
     def close(self) -> None:
+        with self._frozen_query_condition:
+            self._frozen_query_closing = True
+            while self._frozen_query_active:
+                self._frozen_query_condition.wait()
+            with self._frozen_query_lock:
+                for connection in self._frozen_query_connections.values():
+                    connection.close()
+                self._frozen_query_connections.clear()
         if self._db_reader is not None:
             self._db_reader.close()
             self._db_reader = None
@@ -385,7 +408,7 @@ class ReviewWorkspace:
             self._materialized = None
 
     def freeze_source(self) -> None:
-        """Bind protected reads to one bounded source snapshot for this workspace.
+        """Bind reads to one bounded source snapshot for this workspace.
 
         Protected review queries already hydrate from retained directory
         descriptors.  Exporters that need to bind provenance to the same
@@ -396,6 +419,8 @@ class ReviewWorkspace:
 
         if self._source_frozen:
             return
+        owner_thread_id = threading.get_ident()
+        self._frozen_capsule_identity = self._current_capsule_identity()
         if self._protected:
             if self._db_reader is None:
                 raise ReviewStoreNotFoundError(
@@ -458,13 +483,19 @@ class ReviewWorkspace:
             # Public/protected callers take the descriptor-bound branch above.
             try:
                 db_records_before = self._capture_source_records()
-                self._frozen_db_snapshot = self.db_path.read_bytes()
-                self._frozen_db_mtime_ns = int(self.db_path.stat().st_mtime_ns)
+                main_record = db_records_before[self._db_name]
+                if main_record is None:
+                    raise FileNotFoundError(self.db_path)
+                if db_records_before[f"{self._db_name}-journal"] is not None:
+                    raise SecureReadChanged("Review store has an active rollback journal.")
+                self._frozen_db_snapshot = _legacy_sqlite_snapshot_bytes(self.db_path)
+                wal_record = db_records_before[f"{self._db_name}-wal"] or main_record
+                self._frozen_db_mtime_ns = max(int(main_record["mtime_ns"]), int(wal_record["mtime_ns"]))
                 db_records_after = self._capture_source_records()
                 if db_records_after != db_records_before:
                     raise SecureReadChanged("Review store changed while its source snapshot was captured.")
                 self._frozen_db_records = db_records_before
-            except OSError as exc:
+            except (OSError, sqlite3.DatabaseError) as exc:
                 raise ReviewStoreNotFoundError(
                     f"Review store source snapshot could not be read: {self.db_path}"
                 ) from exc
@@ -490,7 +521,28 @@ class ReviewWorkspace:
                 raise ReviewStoreNotFoundError(
                     f"Review schema source snapshot could not be read: {self.schema_path}"
                 ) from exc
+        if self._frozen_capsule_identity is not None:
+            sha256, size, mtime_ns = self._frozen_capsule_identity
+            payload = self._frozen_db_snapshot
+            if payload is None or len(payload) != size or hashlib.sha256(payload).hexdigest() != sha256:
+                raise SecureReadChanged("Review capsule snapshot no longer matches the retained source.")
+            self._frozen_db_mtime_ns = mtime_ns
         self._source_frozen = True
+        self._frozen_query_owner_thread_id = owner_thread_id
+
+    def _current_capsule_identity(self) -> tuple[str, int, int] | None:
+        if self._materialized is None or not self._materialized.hydrated:
+            return None
+        try:
+            if self._review_reader is not None:
+                return _capsule_original_identity(
+                    self._review_reader.path / self._db_name,
+                    reader=self._review_reader,
+                )
+            _, entry = _legacy_compressed_entry(self.logical_db_path, verify_compressed=True)
+            return str(entry["original_sha256"]), int(entry["original_bytes"]), int(entry["original_mtime_ns"])
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SecureReadChanged("Review capsule source changed or could not be verified.") from exc
 
     def source_schema_bytes(self) -> bytes | None:
         """Return the exact schema bytes bound to this workspace, if present."""
@@ -539,6 +591,8 @@ class ReviewWorkspace:
         """
 
         self.freeze_source()
+        if self._current_capsule_identity() != self._frozen_capsule_identity:
+            raise SecureReadChanged("Review capsule changed after its source snapshot was captured.")
         current_db_records = self._capture_source_records()
         if current_db_records != self._frozen_db_records:
             raise SecureReadChanged("Review store changed after its source snapshot was captured.")
@@ -549,11 +603,7 @@ class ReviewWorkspace:
                 max_bytes=DEFAULT_MAX_READ_BYTES,
             )
         else:
-            current_schema_record = (
-                None
-                if self._frozen_schema_record is None
-                else _legacy_file_record(self.schema_path, max_bytes=DEFAULT_MAX_READ_BYTES)
-            )
+            current_schema_record = _legacy_optional_file_record(self.schema_path, max_bytes=DEFAULT_MAX_READ_BYTES)
         if current_schema_record != self._frozen_schema_record:
             raise SecureReadChanged("Review schema changed after its source snapshot was captured.")
 
@@ -579,6 +629,9 @@ class ReviewWorkspace:
                 max_bytes=MAX_REVIEW_HYDRATION_BYTES,
             )
             for name in names
+            # A trusted local WAL read can update shared-memory read marks
+            # without changing any committed data in the main file or WAL.
+            if name != f"{self._db_name}-shm"
         }
 
     @property
@@ -637,7 +690,7 @@ class ReviewWorkspace:
             digest, size_bytes = _sqlite_evidence_digest(self.db_path)
             mtime_ns = int(evidence_file_mtime_ns(logical, secure=False))
         wal_name = f"{self._db_name}-wal"
-        if self._protected and self._db_reader is not None and not (
+        if not self._source_frozen and self._protected and self._db_reader is not None and not (
             self._materialized is not None and self._materialized.hydrated
         ):
             try:
@@ -661,6 +714,33 @@ class ReviewWorkspace:
 
     def __exit__(self, *_args: object) -> None:
         self.close()
+
+    @contextmanager
+    def frozen_query_batch(self):
+        """Own frozen-query connections for one bounded read batch.
+
+        The source is frozen before the batch starts. Every thread that reads
+        during the batch receives its own authorizer-bound connection, and the
+        outermost batch closes all of those connections after active queries
+        have drained. Nested batches share the outer ownership boundary.
+        """
+        self.freeze_source()
+        with self._frozen_query_condition:
+            if self._frozen_query_closing:
+                raise ReviewStoreNotFoundError("Review workspace is closed.")
+            self._frozen_query_batch_depth += 1
+        try:
+            yield self
+        finally:
+            with self._frozen_query_condition:
+                self._frozen_query_batch_depth -= 1
+                if self._frozen_query_batch_depth == 0:
+                    while self._frozen_query_active:
+                        self._frozen_query_condition.wait()
+                    with self._frozen_query_lock:
+                        for connection in self._frozen_query_connections.values():
+                            connection.close()
+                        self._frozen_query_connections.clear()
 
     def tables(self) -> list[str]:
         with closing(self._connect()) as conn:
@@ -766,11 +846,16 @@ class ReviewWorkspace:
         statement = _validate_select_sql(sql)
         limit = int(max(max_rows, 1))
         step_budget = int(max(max_vm_steps, 1))
+        value_limit: int | None = None
+        result_limit: int | None = None
+        value_limit_enabled = max_value_bytes is not None
+        result_limit_enabled = max_result_bytes is not None
         params = () if parameters is None else parameters
         try:
-            with closing(self._connect(authorize=True)) as conn:
-                if max_value_bytes is not None and hasattr(conn, "setlimit"):
-                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max(1, int(max_value_bytes)))
+            with self._query_connection() as conn:
+                if value_limit_enabled and hasattr(conn, "setlimit"):
+                    value_limit = int(max_value_bytes)
+                    conn.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, max(1, value_limit))
                 steps = 0
 
                 def _abort_long_query() -> int:
@@ -785,6 +870,7 @@ class ReviewWorkspace:
                     raise ReviewQueryError(
                         "Review query column names must be unique; use explicit aliases for duplicate columns."
                     )
+                column_name_bytes = [len(column.encode("utf-8")) for column in columns]
                 rows: list[dict[str, Any]] = []
                 result_bytes = 0
                 truncated = False
@@ -801,12 +887,18 @@ class ReviewWorkspace:
                         # lookup preserves distinct aliases such as Range/range.
                         value = row[column_index]
                         value_bytes = _value_size_bytes(value)
-                        if max_value_bytes is not None and value_bytes > int(max_value_bytes):
-                            raise ReviewQueryError("Review query value exceeds the per-value byte budget.", code="retrieval_incomplete")
-                        result_bytes += len(column.encode("utf-8")) + value_bytes
-                        if max_result_bytes is not None and result_bytes > int(max_result_bytes):
-                            raise ReviewQueryError("Review query result exceeds the response-size budget (aggregate bytes).",
-                                                   code="retrieval_incomplete")
+                        if value_limit_enabled:
+                            if value_limit is None:
+                                value_limit = int(max_value_bytes)
+                            if value_bytes > value_limit:
+                                raise ReviewQueryError("Review query value exceeds the per-value byte budget.", code="retrieval_incomplete")
+                        result_bytes += column_name_bytes[column_index] + value_bytes
+                        if result_limit_enabled:
+                            if result_limit is None:
+                                result_limit = int(max_result_bytes)
+                            if result_bytes > result_limit:
+                                raise ReviewQueryError("Review query result exceeds the response-size budget (aggregate bytes).",
+                                                       code="retrieval_incomplete")
                         converted[column] = value
                     rows.append(converted)
                 conn.set_progress_handler(None, 0)
@@ -827,6 +919,70 @@ class ReviewWorkspace:
             truncated=truncated,
         )
 
+    @contextmanager
+    def _query_connection(self):
+        """Reuse the immutable snapshot connection for frozen query batches.
+
+        ``freeze_source`` already binds the workspace to a verified SQLite
+        snapshot. Re-deserializing that same snapshot for every query adds
+        avoidable startup cost to export and review workflows that issue a
+        sequence of reads. The connection remains private to this workspace
+        and is closed with it. Live workspaces keep the historical one-query
+        connection lifecycle.
+        """
+        if self._source_frozen:
+            thread_id = threading.get_ident()
+            with self._frozen_query_condition:
+                if self._frozen_query_closing:
+                    raise ReviewStoreNotFoundError("Review workspace is closed.")
+                persistent = (
+                    self._frozen_query_batch_depth > 0
+                    or thread_id == self._frozen_query_owner_thread_id
+                )
+                if persistent:
+                    with self._frozen_query_lock:
+                        connection = self._frozen_query_connections.get(thread_id)
+                        if connection is None:
+                            connection = self._connect(authorize=True)
+                            self._frozen_query_connections[thread_id] = connection
+                else:
+                    # A frozen query outside an explicit batch retains the
+                    # historical one-query lifecycle. This avoids holding one
+                    # full SQLite snapshot per transient worker thread.
+                    connection = self._connect(authorize=True)
+                self._frozen_query_active += 1
+            previous_value_limit = (
+                connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+                if hasattr(connection, "getlimit")
+                else None
+            )
+            try:
+                yield connection
+            finally:
+                # A failed query can leave its progress callback installed.
+                # Clear it before the connection is reused by the next query.
+                connection.set_progress_handler(None, 0)
+                if previous_value_limit is not None:
+                    connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_value_limit)
+                if not persistent:
+                    connection.close()
+                with self._frozen_query_condition:
+                    self._frozen_query_active -= 1
+                    self._frozen_query_condition.notify_all()
+            return
+        with closing(self._connect(authorize=True)) as connection:
+            previous_value_limit = (
+                connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+                if hasattr(connection, "getlimit")
+                else None
+            )
+            try:
+                yield connection
+            finally:
+                connection.set_progress_handler(None, 0)
+                if previous_value_limit is not None:
+                    connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_value_limit)
+
     def _connect(
         self,
         *,
@@ -835,8 +991,8 @@ class ReviewWorkspace:
     ) -> sqlite3.Connection:
         if authorize and integrity:
             raise ValueError("Review connections cannot combine public and internal authorizers.")
-        if self._protected:
-            if self._db_reader is None:
+        if self._protected or self._source_frozen:
+            if self._protected and self._db_reader is None:
                 raise ReviewStoreNotFoundError(
                     "Protected review access requires a retained database directory descriptor."
                 )
@@ -845,6 +1001,7 @@ class ReviewWorkspace:
                 if self._source_frozen and self._frozen_db_snapshot is not None:
                     payload = self._frozen_db_snapshot
                 else:
+                    assert self._db_reader is not None
                     payload = sqlite_snapshot_bytes(
                         self._db_reader,
                         self._db_name,
@@ -857,7 +1014,10 @@ class ReviewWorkspace:
                 # the normal read-only/query authorizer setup below still
                 # applies and missing tables become the bounded query error
                 # expected by review callers.
-                conn = sqlite_connection_from_snapshot(payload)
+                conn = sqlite_connection_from_snapshot(
+                    payload,
+                    check_same_thread=not self._source_frozen,
+                )
             except (SecureReadError, sqlite3.DatabaseError) as exc:
                 if conn is not None:
                     conn.close()
@@ -908,6 +1068,29 @@ def _sqlite_evidence_digest(db_path: Path) -> tuple[str, int]:
             return digest.hexdigest(), int(snapshot_path.stat().st_size)
 
 
+def _legacy_sqlite_snapshot_bytes(db_path: Path) -> bytes:
+    """Capture a standalone snapshot for the trusted local read route."""
+
+    with db_path.open("rb") as stream:
+        header = stream.read(20)
+        if header[18:20] != b"\x02\x02":
+            stream.seek(0)
+            payload = stream.read(MAX_REVIEW_HYDRATION_BYTES + 1)
+            if len(payload) > MAX_REVIEW_HYDRATION_BYTES:
+                raise SecureReadError("SQLite snapshot exceeds its read budget.")
+            return payload
+    with TemporaryDirectory(prefix="oel-review-snapshot-") as temporary_dir:
+        snapshot_path = Path(temporary_dir) / "snapshot.sqlite"
+        uri = f"{db_path.resolve().as_uri()}?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True)) as source, closing(sqlite3.connect(":memory:")) as memory:
+            source.backup(memory)
+            target = memory.execute("SELECT quote(?)", (str(snapshot_path),)).fetchone()[0]
+            memory.execute(f"VACUUM INTO {target}")
+        if snapshot_path.stat().st_size > MAX_REVIEW_HYDRATION_BYTES:
+            raise SecureReadError("SQLite snapshot exceeds its read budget.")
+        return snapshot_path.read_bytes()
+
+
 def _sqlite_evidence_digest_from_reader(
     reader: SecureReadRoot,
     name: str,
@@ -920,6 +1103,13 @@ def _sqlite_evidence_digest_from_reader(
         max_bytes=MAX_REVIEW_HYDRATION_BYTES,
     )
     return hashlib.sha256(payload).hexdigest(), len(payload)
+
+
+def json_safe_query_number(value: Any) -> Any:
+    """Preserve non-finite floats in JSON without conflating them with SQL NULL."""
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"type": "nonfinite_float", "value": str(value)}
+    return value
 
 
 def _value_size_bytes(value: Any) -> int:
@@ -1072,6 +1262,7 @@ def _first_sql_token(statement: str) -> str:
 
 def _read_only_authorizer(action_code: int, param1: str | None, param2: str | None, *_args: Any) -> int:
     dangerous = {
+        getattr(sqlite3, "SQLITE_ANALYZE", -1),
         getattr(sqlite3, "SQLITE_ALTER_TABLE", -1),
         getattr(sqlite3, "SQLITE_ATTACH", -1),
         getattr(sqlite3, "SQLITE_CREATE_INDEX", -1),
@@ -1082,6 +1273,7 @@ def _read_only_authorizer(action_code: int, param1: str | None, param2: str | No
         getattr(sqlite3, "SQLITE_CREATE_TEMP_VIEW", -1),
         getattr(sqlite3, "SQLITE_CREATE_TRIGGER", -1),
         getattr(sqlite3, "SQLITE_CREATE_VIEW", -1),
+        getattr(sqlite3, "SQLITE_CREATE_VTABLE", -1),
         getattr(sqlite3, "SQLITE_DELETE", -1),
         getattr(sqlite3, "SQLITE_DETACH", -1),
         getattr(sqlite3, "SQLITE_DROP_INDEX", -1),
@@ -1092,6 +1284,7 @@ def _read_only_authorizer(action_code: int, param1: str | None, param2: str | No
         getattr(sqlite3, "SQLITE_DROP_TEMP_VIEW", -1),
         getattr(sqlite3, "SQLITE_DROP_TRIGGER", -1),
         getattr(sqlite3, "SQLITE_DROP_VIEW", -1),
+        getattr(sqlite3, "SQLITE_DROP_VTABLE", -1),
         getattr(sqlite3, "SQLITE_INSERT", -1),
         getattr(sqlite3, "SQLITE_PRAGMA", -1),
         getattr(sqlite3, "SQLITE_REINDEX", -1),

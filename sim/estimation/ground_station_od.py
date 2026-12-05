@@ -33,6 +33,7 @@ from sim.numeric_backend import normalize_numeric_backend
 from sim.review import write_workflow_review
 from sim.scenarios import ScenarioArtifact
 from sim.security.output_writes import mkdir_output, staged_output_file, write_output_text
+from sim.tracking_data import _validate_epoch_consistency
 from sim.utils.geodesy import ecef_to_enu_rotation, enu_to_ecef_rotation, geodetic_to_ecef_km
 from sim.utils.vector_math import dot3, norm3
 
@@ -109,7 +110,9 @@ def _predict_ground_station_measurement(
         range_rate_km_s = 0.0
     else:
         azimuth_deg = float(np.rad2deg(np.arctan2(enu[0], enu[1])) % 360.0)
-        elevation_deg = float(np.rad2deg(np.arcsin(np.clip(enu[2] / slant_range_km, -1.0, 1.0))))
+        elevation_deg = float(
+            np.rad2deg(np.arctan2(float(enu[2]), float(np.hypot(enu[0], enu[1]))))
+        )
         los_eci = (state[:3] - station_eci) / max(norm3(state[:3] - station_eci), 1.0e-12)
         range_rate_km_s = dot3(state[3:6] - station_vel_eci, los_eci)
     return {
@@ -724,11 +727,13 @@ def _normalize_measurements(measurements: Sequence[Mapping[str, Any]]) -> list[d
         if not np.isfinite(epoch):
             raise ValueError(f"measurement row {idx} epoch must be finite.")
         raw_epochs.append(epoch)
+        exact_identity = None
         if exact_epoch_flags[idx]:
             exact_identity = float(raw["time_tai_seconds"])
             if not np.isfinite(exact_identity):
                 raise ValueError(f"measurement row {idx} exact epoch identity must be finite.")
             raw_epoch_identities.append(exact_identity)
+        _validate_epoch_consistency(raw, epoch_jd_utc=epoch, epoch_tai_seconds=exact_identity)
     first_jd = min(raw_epochs)
     first_epoch_identity = min(raw_epoch_identities) if raw_epoch_identities else None
     seen_measurement_ids: set[str] = set()

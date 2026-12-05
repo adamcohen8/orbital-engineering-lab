@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from numbers import Real
 
 import numpy as np
 
@@ -12,28 +14,90 @@ from .contracts import DataIOError, Trajectory
 from .time import at, format_time, parse_time
 
 
+def _sp3_missing_clock(field: str) -> bool:
+    """Return whether a fixed-width SP3 clock field is its positive sentinel."""
+
+    # SP3 reserves 999999[.9…] only for unavailable clock and clock-rate
+    # values.  Position/velocity records use an all-zero vector for an absent
+    # value, and a negative clock value near this magnitude remains data.
+    value = field.strip()
+    if value.startswith("+"):
+        value = value[1:]
+    if value in {"999999", "999999."}:
+        return True
+    whole, separator, fraction = value.partition(".")
+    return whole == "999999" and bool(separator) and bool(fraction) and set(fraction) == {"9"}
+
+
+def _validate_sp3_clock_records(metadata, sample_count):
+    """Validate optional source clock records before formatting fixed-width fields."""
+
+    records = metadata.get("sp3_clock_records")
+    if records is None:
+        return None
+    if not isinstance(records, (list, tuple)):
+        raise DataIOError("SP3 clock records must be a sequence when supplied.")
+    if not records:
+        return None
+    if len(records) != sample_count:
+        raise DataIOError("SP3 clock records require one record per sample.")
+    allowed = {"clock_microseconds", "clock_rate_1e4_microseconds_s"}
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            raise DataIOError(f"SP3 clock record {index} must be an object.")
+        unknown = set(record) - allowed
+        if unknown:
+            raise DataIOError(f"SP3 clock record {index} has unsupported fields: {sorted(map(str, unknown))}.")
+        for key, value in record.items():
+            if value is None:
+                continue
+            if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+                raise DataIOError(f"SP3 clock record {index} field {key} must be finite numeric data or null.")
+            try:
+                finite = np.isfinite(float(value))
+            except OverflowError:
+                finite = False
+            if not finite:
+                raise DataIOError(f"SP3 clock record {index} field {key} must be finite numeric data or null.")
+    return records
+
+
 def _epoch(fields, scale):
     if len(fields) < 6:
         raise DataIOError("Incomplete precise-orbit epoch.")
-    y, m, d, h, minute = map(int, fields[:5])
-    seconds = Decimal(fields[5])
-    if not 0 <= seconds < 61:
+    try:
+        y, m, d, h, minute = map(int, fields[:5])
+        seconds = Decimal(fields[5])
+    except (ValueError, InvalidOperation) as exc:
+        raise DataIOError("Invalid precise-orbit epoch fields.") from exc
+    if not seconds.is_finite() or not 0 <= seconds < 61:
         raise DataIOError("Invalid precise-orbit epoch seconds.")
-    second_text = format(seconds, "f")
+    bounded_seconds = seconds.quantize(Decimal("0.000001"))
+    if bounded_seconds != seconds:
+        raise DataIOError("Precise-orbit epochs must be representable to microsecond precision.")
+    second_text = format(bounded_seconds, "f")
     whole, _, fraction = second_text.partition(".")
     fraction = fraction.rstrip("0")
     value = f"{y:04}-{m:02}-{d:02}T{h:02}:{minute:02}:{int(whole):02}" + ("." + fraction if fraction else "")
     return parse_time(value, scale)
 
 
+def _sp3_calendar(epoch, time_system):
+    stamp = format_time(epoch, time_system).removesuffix("Z")
+    if stamp[17:19] == "60":
+        raise DataIOError("SP3 UTC output cannot represent a leap-second sample in this profile; select GPS or TAI.")
+    return datetime.fromisoformat(stamp)
+
+
 def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=False) -> Trajectory:
-    lines = read_text(path).splitlines()
+    lines = read_text(path).rstrip().splitlines()
     if not lines or lines[0][:2] not in {"#c", "#d"} or lines[0][2:3] not in {"P", "V"}:
         raise DataIOError("Expected an SP3-c/d position or PV file.")
-    if not any(line.rstrip() == "EOF" for line in lines):
-        raise DataIOError("Truncated SP3 file: missing EOF.")
+    if lines[-1] != "EOF":
+        raise DataIOError("Truncated SP3 file: missing EOF at the end.")
+    if any(line.rstrip() == "EOF" for line in lines[:-1]):
+        raise DataIOError("SP3 EOF must occur only at the end.")
     scale = None
-    declared = []
     for line in lines:
         if line.startswith("%c"):
             candidates = [word for word in line.split() if word in {"UTC", "GPS", "TAI"}]
@@ -41,8 +105,6 @@ def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=
                 if scale and scale != candidates[0]:
                     raise DataIOError("Conflicting SP3 time-system declarations.")
                 scale = candidates[0]
-        if line.startswith("+ "):
-            declared.extend(line[i : i + 3] for i in range(9, len(line), 3) if line[i : i + 3].strip() not in {"", "0"})
     if scale is None:
         raise DataIOError("SP3 requires UTC, GPS, or TAI in its header.")
     if object_id is None:
@@ -53,31 +115,49 @@ def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=
     epochs, positions, velocities, clocks, flags, breaks = [], [], [], [], [], []
     current = None
     epoch_seen = set()
+    velocity_seen = False
     for line in lines:
         if line.startswith("*"):
             current = _epoch(line[1:].split(), scale)
         elif line[:1] in {"P", "V"} and line[1:4] == object_id:
             if current is None or len(line) < 60:
                 raise DataIOError("SP3 record lacks epoch or required columns.")
-            values = [float(line[4 + 14 * i : 18 + 14 * i]) for i in range(4)]
+            fields = [line[4 + 14 * i : 18 + 14 * i] for i in range(4)]
+            try:
+                values = [float(field) for field in fields]
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DataIOError("SP3 state records require finite numeric fields.") from exc
+            if any(not math.isfinite(value) for value in values):
+                raise DataIOError("SP3 state records require finite numeric fields.")
             if line[0] == "P":
                 if current.tai_seconds in epoch_seen:
                     raise DataIOError("Duplicate SP3 object/epoch position record.")
                 epoch_seen.add(current.tai_seconds)
-                if any(abs(v) >= 999999 for v in values[:3]) or all(v == 0 for v in values[:3]):
+                if all(v == 0 for v in values[:3]):
                     raise DataIOError("SP3 missing/invalid position records cannot become states.")
                 epochs.append(current)
                 positions.append(values[:3])
                 velocities.append(None)
-                clocks.append({"clock_microseconds": values[3], "clock_rate_1e4_microseconds_s": None})
+                velocity_seen = False
+                clocks.append(
+                    {
+                        "clock_microseconds": None if _sp3_missing_clock(fields[3]) else values[3],
+                        "clock_rate_1e4_microseconds_s": None,
+                    }
+                )
                 flags.append(line[60:])
                 if len(line) > 78 and line[78:79] == "M":
                     breaks.append(len(epochs) - 1)
             else:
-                if not epochs or epochs[-1].tai_seconds != current.tai_seconds or velocities[-1] is not None:
+                if not epochs or epochs[-1].tai_seconds != current.tai_seconds or velocity_seen:
                     raise DataIOError("SP3 velocity must follow its unique position record.")
-                velocities[-1] = np.asarray(values[:3]) * 1e-4
-                clocks[-1]["clock_rate_1e4_microseconds_s"] = values[3]
+                velocity_seen = True
+                # SP3 reserves the all-zero vector for a bad or absent PV record.
+                if any(value != 0 for value in values[:3]):
+                    velocities[-1] = np.asarray(values[:3]) * 1e-4
+                clocks[-1]["clock_rate_1e4_microseconds_s"] = (
+                    None if _sp3_missing_clock(fields[3]) else values[3]
+                )
         elif line.startswith(("EP", "EV")):
             raise DataIOError("SP3 correlation records require a separately supported covariance profile.")
     if not epochs:
@@ -123,20 +203,27 @@ def encode_sp3(trajectory: Trajectory, *, satellite_id: str, time_system="GPS", 
         raise DataIOError("SP3 covariance mapping is outside this profile; use OEM/trajectory JSON.")
     if not 1 <= len(coordinate_system) <= 5:
         raise DataIOError("SP3 coordinate-system identifier must fit five columns.")
+    time_system = time_system.upper() if isinstance(time_system, str) else ""
+    if time_system not in {"UTC", "GPS", "TAI"}:
+        raise DataIOError("SP3 output time system must be UTC, GPS, or TAI.")
+    flags = t.metadata.get("sp3_flags", [])
+    if flags and (len(flags) != len(t.times_s) or not all(isinstance(flag, str) for flag in flags)):
+        raise DataIOError("SP3 requires one source flag string per sample.")
+    maneuver_indices = {i for i, flag in enumerate(flags) if flag[18:19] == "M"}
+    if any(index not in maneuver_indices for index in t.metadata.get("discontinuity_sample_indices", [])):
+        raise DataIOError("SP3 cannot preserve a trajectory discontinuity without a matching source maneuver flag.")
     intervals = np.diff(t.times_s)
     if intervals.size and not np.allclose(intervals, intervals[0], atol=1e-6, rtol=0):
         raise DataIOError("SP3 output requires regular samples.")
     epoch = at(t.epoch, t.times_s[0])
-    stamp = format_time(epoch, time_system).removesuffix("Z")
-    dt = datetime.fromisoformat(stamp)
+    dt = _sp3_calendar(epoch, time_system)
     sec = dt.second + dt.microsecond / 1e6
     date = f"{dt.year:4} {dt.month:02} {dt.day:02} {dt.hour:02} {dt.minute:02} {sec:11.8f}"
     gps_origin = parse_time("1980-01-06T00:00:00", "GPS")
     gps_seconds = epoch.tai_seconds - gps_origin.tai_seconds
     week, sow = int(gps_seconds // 604800), gps_seconds % 604800
     # SP3 MJD and fractional day use the declared file time system.
-    naive = datetime.fromisoformat(format_time(epoch, time_system).removesuffix("Z"))
-    days = (naive - datetime(1858, 11, 17)).total_seconds() / 86400
+    days = (dt - datetime(1858, 11, 17)).total_seconds() / 86400
     lines = [
         f"#dV{date} {len(t.times_s):7d} ORBIT {coordinate_system:5s} FIT OEL ",
         f"## {week:4d} {sow:15.8f} {(intervals[0] if intervals.size else 0):14.8f} {int(days):5d} {days % 1:15.13f}",
@@ -154,23 +241,31 @@ def encode_sp3(trajectory: Trajectory, *, satellite_id: str, time_system="GPS", 
     ]
     lines += ["/* OEL bounded sampled PV export; clock absent unless preserved from source."]
     lines += ["/* No orbit accuracy or clock accuracy is implied." for _ in range(3)]
-    clocks = t.metadata.get("sp3_clock_records", [])
-    flags = t.metadata.get("sp3_flags", [])
+    clocks = _validate_sp3_clock_records(t.metadata, len(t.times_s))
+    previous_epoch = None
     for i, (time, pv) in enumerate(zip(t.times_s, t.states)):
-        dt = datetime.fromisoformat(format_time(at(t.epoch, time), time_system).removesuffix("Z"))
+        dt = _sp3_calendar(at(t.epoch, time), time_system)
+        if previous_epoch is not None and dt <= previous_epoch:
+            raise DataIOError("SP3 output precision cannot preserve distinct sample epochs.")
+        previous_epoch = dt
         lines.append(
             f"*  {dt.year:4d} {dt.month:02} {dt.day:02} {dt.hour:02} {dt.minute:02} {dt.second + dt.microsecond / 1e6:11.8f}"
         )
-        clock = clocks[i] if clocks else {}
+        clock = clocks[i] if clocks is not None else {}
+        clock_microseconds = clock.get("clock_microseconds")
         clock_rate = clock.get("clock_rate_1e4_microseconds_s")
         for key, values, offset in (
-            ("P", pv[:3], clock.get("clock_microseconds", 999999.999999)),
-            ("V", pv[3:] * 1e4, 999999.999999 if clock_rate is None else clock_rate),
+            ("P", pv[:3], clock_microseconds),
+            ("V", pv[3:] * 1e4, clock_rate),
         ):
-            numbers = [*values, offset]
+            numbers = [*values, 999999.999999 if offset is None else offset]
             formatted = [f"{v:14.6f}" for v in numbers]
             if any(len(v) != 14 for v in formatted):
                 raise DataIOError("SP3 field width overflow.")
+            if offset is not None and _sp3_missing_clock(formatted[3]):
+                raise DataIOError(f"SP3 clock field for {key} rounds to the missing-data marker.")
+            if all(float(value) == 0 for value in formatted[:3]):
+                raise DataIOError(f"SP3 {key} vector rounds to the missing-data marker.")
             lines.append(key + satellite_id + "".join(formatted) + (flags[i] if flags and key == "P" else ""))
     return ("\n".join([*lines, "EOF"]) + "\n").encode()
 
@@ -196,8 +291,15 @@ def read_sentinel_eof(path, *, frame: str, object_id: str) -> Trajectory:
         required = {"UTC", "X", "Y", "Z", "VX", "VY", "VZ"}
         if not required <= fields.keys() or set(fields) - required - {"TAI", "UT1", "Absolute_Orbit", "Quality"}:
             raise DataIOError("Incomplete/unsupported EOF state fields.")
-        epochs.append(parse_time(fields["UTC"].removeprefix("UTC=")))
-        records.append([float(fields[k]) / 1000 for k in ("X", "Y", "Z", "VX", "VY", "VZ")])
+        try:
+            epoch = parse_time(fields["UTC"].removeprefix("UTC="))
+            record = [float(fields[k]) / 1000 for k in ("X", "Y", "Z", "VX", "VY", "VZ")]
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise DataIOError("EOF state records require finite numeric fields and a valid UTC epoch.") from exc
+        if any(not math.isfinite(value) for value in record):
+            raise DataIOError("EOF state records require finite numeric fields.")
+        epochs.append(epoch)
+        records.append(record)
         auxiliary.append({k: value for k, value in fields.items() if k not in {"X", "Y", "Z", "VX", "VY", "VZ"}})
     if not epochs or int(nodes[0].get("count", -1)) != len(epochs):
         raise DataIOError("EOF orbit count mismatch.")

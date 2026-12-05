@@ -8,6 +8,8 @@ remain part of the import and CLI contracts.
 | --- | --- |
 | Single scenario, Monte Carlo, sensitivity, or covariance study | `oel-sim --config SCENARIO.yaml` |
 | Config queue | `oel-sim --campaign QUEUE.yaml` |
+| Bounded object and campaign workers | [Scenario execution controls](scenario-yaml.md#dynamics-and-timing) |
+| Same-epoch spacecraft-relay access chains | [Scenario and completed-run analysis](coverage-link-scenario-analysis.md#access-chains) |
 | Controller Bench and tuning | `oel-sim --controller-bench SUITE.yaml`; `python -m sim.controller_lab --help` |
 | Catalog, screening, OD, and campaigns | `python -m sim.scale --help` |
 | Conjunction, covariance sensitivity, and avoidance | `python -m sim.pro_conjunction --help` |
@@ -18,12 +20,12 @@ remain part of the import and CLI contracts.
 | Flight software authoring and FSWDK | `oel fswdk --help` |
 | Experimental cooperative docking | [Docking scenarios and review](models/docking.md) |
 | Experimental rocket touchdown and landing gear | [Synthetic drop and review](scenario-yaml.md#deployable-rocket-landing-gear) |
-| Generic spacecraft twin authoring | `oel-mcp` and `sim.spacecraft_twin` |
+| Generic spacecraft twin authoring | `oel-mcp` and the `sim.spacecraft_twin` Python API |
 | cFS/SIL | [Bridge and mock endpoint](../integrations/cfs_sil/README.md) |
 | Deterministic report preparation and audit | [Local MCP reporting](oel-mcp.md) |
 | Experimental simulated operations adapter | `python -m sim.agent_operations --help` |
 
-Use `--safe-validate` to inspect unfamiliar scenario or queue configs before
+Use `--safe-validate` to inspect unfamiliar scenario, queue, or bench configs before
 trusting plugins. Validate trusted inputs before execution and use new output
 directories. For controlled execution budgets, declare the resource profile
 and worker policy in the scenario. Compare runs using the same seed, inputs,

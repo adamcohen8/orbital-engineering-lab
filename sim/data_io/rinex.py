@@ -80,6 +80,18 @@ def parse_rinex(raw: str) -> RinexDocument:
         line = lines[i]
         if file_type == "O":
             parts = line.split()
+            # The one-column flag and three-column count touch when the
+            # count fills its field. Keep the fixed-column boundary before
+            # interpreting the optional receiver clock offset.
+            flag_and_count = line[31:35]
+            if (
+                len(parts) in (8, 9)
+                and len(flag_and_count) == 4
+                and parts[7] == flag_and_count
+                and flag_and_count.isascii()
+                and flag_and_count.isdigit()
+            ):
+                parts[7:8] = [flag_and_count[0], flag_and_count[1:]]
             if not line.startswith(">") or not 9 <= len(parts) <= 10:
                 raise DataIOError("Expected a RINEX 3 observation epoch.")
             y, m, d, h, minute = map(int, parts[1:6])
@@ -108,6 +120,7 @@ def parse_rinex(raw: str) -> RinexDocument:
                 raise DataIOError("RINEX observation epochs must increase strictly.")
             previous_epoch = native_identity
             satellites = []
+            satellite_ids = set()
             i += 1
             for _ in range(count):
                 if i >= len(lines) or len(lines[i]) < 3:
@@ -131,8 +144,9 @@ def parse_rinex(raw: str) -> RinexDocument:
                     if field[14:15] not in " 01234567" or field[15:16] not in " 0123456789":
                         raise DataIOError("Invalid RINEX LLI/SSI digit.")
                     observations[code] = {"value": _number(field[:14]), "lli": field[14], "ssi": field[15]}
-                if any(item["satellite"] == sat for item in satellites):
+                if sat in satellite_ids:
                     raise DataIOError("Duplicate satellite in RINEX epoch.")
+                satellite_ids.add(sat)
                 satellites.append({"satellite": sat, "observations": observations})
             records.append(
                 {
@@ -221,4 +235,6 @@ def encode_rinex(document: RinexDocument) -> bytes:
         raise DataIOError(
             "RINEX serialization would change native values or timetags beyond the supported fixed-column precision."
         )
+    if recovered != document:
+        raise DataIOError("RINEX document metadata disagrees with its native header.")
     return raw.encode()

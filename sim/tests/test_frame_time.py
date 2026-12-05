@@ -4,6 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
+import erfa
 import numpy as np
 import pytest
 
@@ -29,6 +30,7 @@ from sim.frame_time import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+FINALS2000A_EXCERPT = REPO_ROOT / "sim/dynamics/orbit/data/finals2000a_2024_01_01_04_excerpt.txt"
 
 
 def _context(epoch_text: str = "2024-01-01T00:00:00") -> FrameTransformContext:
@@ -96,6 +98,26 @@ def test_utc_tai_tt_and_sampled_ut1_conversion_round_trip() -> None:
     assert receipt["dut1_s"] == 0.0087572
 
 
+def test_repeated_epoch_conversions_use_bounded_pure_function_caches() -> None:
+    import sim.dynamics.orbit.frame_time as frame_time_module
+
+    frame_time_module._parse_epoch_cached.cache_clear()
+    frame_time_module._format_epoch_cached.cache_clear()
+    frame_time_module._epoch_julian_date_cached.cache_clear()
+    frame_time_module._tai_minus_utc_cached.cache_clear()
+    text = "2024-01-01T00:00:00.125"
+    epoch = parse_epoch(text, TimeScale.UTC)
+
+    assert parse_epoch(text, TimeScale.UTC) is epoch
+    assert format_epoch(epoch, TimeScale.UTC) == format_epoch(epoch, TimeScale.UTC)
+    assert epoch_julian_date(epoch, TimeScale.UTC) == epoch_julian_date(epoch, TimeScale.UTC)
+    assert tai_minus_utc(epoch) == tai_minus_utc(epoch)
+    assert frame_time_module._parse_epoch_cached.cache_info().hits == 1
+    assert frame_time_module._format_epoch_cached.cache_info().hits == 1
+    assert frame_time_module._epoch_julian_date_cached.cache_info().hits == 1
+    assert frame_time_module._tai_minus_utc_cached.cache_info().hits == 1
+
+
 def test_frame_names_reject_generic_or_unvalidated_aliases() -> None:
     assert normalize_canonical_frame("OEL/ECI/J2000") is CanonicalFrame.EME2000
     assert normalize_canonical_frame("OEL/ECEF/IAU76_80_EOP") is CanonicalFrame.ITRF
@@ -125,6 +147,51 @@ def test_gcrf_itrf_state_and_covariance_round_trip() -> None:
     np.testing.assert_allclose(recovered[0], position, rtol=0.0, atol=2.0e-12)
     np.testing.assert_allclose(recovered[1], velocity, rtol=0.0, atol=2.0e-12)
     np.testing.assert_allclose(recovered_covariance, covariance, rtol=2.0e-12, atol=2.0e-18)
+
+
+@pytest.mark.parametrize(
+    ("utc", "dut1", "stencil_utc"),
+    [
+        (
+            "2016-12-31T23:59:55",
+            -0.4,
+            ((2016, 12, 31, 23, 59, 45.0, -0.4), (2017, 1, 1, 0, 0, 4.0, 0.6)),
+        ),
+        (
+            "2016-12-31T23:59:50",
+            -0.4,
+            ((2016, 12, 31, 23, 59, 40.0, -0.4), (2016, 12, 31, 23, 59, 60.0, -0.4)),
+        ),
+    ],
+)
+def test_gcrf_itrf_velocity_is_continuous_across_utc_leap_second(utc: str, dut1: float, stencil_utc: tuple) -> None:
+    context = FrameTransformContext(
+        epoch=parse_epoch(utc, "UTC"),
+        earth_orientation=EarthOrientation(dut1, 0.0, 0.0, "synthetic leap-second EOP sample"),
+    )
+    rotations = []
+    for *stamp, sample_dut1 in stencil_utc:
+        utc_parts = erfa.dtf2d("UTC", *stamp)
+        rotation = erfa.c2t06a(
+            *erfa.taitt(*erfa.utctai(*utc_parts)),
+            *erfa.utcut1(*utc_parts, sample_dut1),
+            0.0,
+            0.0,
+        )
+        rotations.append(rotation)
+    expected = (rotations[1] - rotations[0]) / 20.0
+
+    transform = state_transform_matrix("GCRF", "ITRF", context=context)
+
+    np.testing.assert_allclose(transform[3:, :3], expected, rtol=0.0, atol=1.0e-12)
+
+
+def test_gcrf_itrf_transform_works_at_a_covered_epoch_near_table_cutoff() -> None:
+    context = _context("2026-12-31T23:59:55")
+
+    transform = state_transform_matrix("GCRF", "ITRF", context=context)
+
+    assert np.linalg.norm(transform[3:, :3]) == pytest.approx(1.03126e-4, rel=1.0e-5)
 
 
 def test_eme2000_itrf_state_transform_round_trips_position_and_velocity() -> None:
@@ -216,26 +283,63 @@ def test_itrf_transform_requires_epoch_matched_eop() -> None:
 
 
 def test_packaged_finals2000a_excerpt_loads_interpolates_and_audits() -> None:
-    source = REPO_ROOT / "sim/dynamics/orbit/data/finals2000a_2024_01_01_04_excerpt.txt"
-    series = load_iers_eop(source)
+    series = load_iers_eop(FINALS2000A_EXCERPT)
     exact = series.sample(parse_epoch("2024-01-01T00:00:00", "UTC"))
     middle = series.sample(parse_epoch("2024-01-01T12:00:00", "UTC"))
 
     assert exact.xp_arcsec == pytest.approx(0.136894)
     assert exact.yp_arcsec == pytest.approx(0.202185)
     assert exact.dut1_s == pytest.approx(0.0087572)
-    assert exact.dx_mas == pytest.approx(0.295)
-    assert exact.dy_mas == pytest.approx(-0.095)
-    mas_to_rad = np.pi / (180.0 * 3600.0 * 1000.0)
-    assert exact.ddpsi_rad == pytest.approx(0.283 * mas_to_rad)
-    assert exact.ddeps_rad == pytest.approx(-0.183 * mas_to_rad)
+    assert exact.dx_mas == pytest.approx(0.283)
+    assert exact.dy_mas == pytest.approx(-0.183)
+    assert exact.ddpsi_rad == 0.0
+    assert exact.ddeps_rad == 0.0
+    assert middle.dx_mas == pytest.approx((0.283 + 0.353) / 2)
+    assert middle.dy_mas == pytest.approx((-0.183 - 0.139) / 2)
     assert middle.xp_arcsec == pytest.approx((series.records[0].xp_arcsec + series.records[1].xp_arcsec) / 2)
 
     audit = audit_eop_series(series, as_of=parse_datetime("2024-01-03T00:00:00Z"))
     assert audit["status"] == "pass"
-    assert audit["eop"]["source_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert audit["eop"]["source_sha256"] == hashlib.sha256(FINALS2000A_EXCERPT.read_bytes()).hexdigest()
     with pytest.raises(EopError, match="outside source coverage"):
         series.sample(parse_epoch("2024-01-05T00:00:00", "UTC"))
+
+
+@pytest.mark.parametrize(("offset_flag", "quality"), [("I", "observed-rapid"), ("P", "predicted")])
+def test_finals2000a_uses_rapid_offsets_when_final_offsets_are_missing(
+    tmp_path: Path, offset_flag: str, quality: str
+) -> None:
+    first, second, *_ = FINALS2000A_EXCERPT.read_text(encoding="utf-8").splitlines()[2:]
+    first = first[:95] + offset_flag + first[96:175]
+    source = tmp_path / "finals2000A.all"
+    source.write_text(f"{first}\n{second[:134]}\n", encoding="utf-8")
+
+    first_record, second_record = load_iers_eop(source).records
+
+    assert first_record.dx_mas == pytest.approx(0.283)
+    assert first_record.dy_mas == pytest.approx(-0.095)
+    assert first_record.quality == quality
+    assert second_record.dx_mas == pytest.approx(0.306)
+    assert second_record.dy_mas == pytest.approx(-0.093)
+    assert second_record.quality == "observed-rapid"
+
+
+def test_finals2000a_placeholders_do_not_extend_coverage(tmp_path: Path) -> None:
+    source = tmp_path / "finals2000A.all"
+    excerpt = FINALS2000A_EXCERPT.read_text(encoding="utf-8")
+    placeholder = "24 1 5 60314.00".ljust(185)
+    source.write_text(excerpt + placeholder + "\n", encoding="utf-8")
+
+    series = load_iers_eop(source)
+
+    assert len(series.records) == 4
+    assert series.stop_mjd_utc == 60313.0
+    with pytest.raises(EopError, match="outside source coverage"):
+        series.sample(parse_epoch("2024-01-05T00:00:00", "UTC"))
+
+    source.write_text(excerpt + placeholder[:16] + "I\n", encoding="utf-8")
+    with pytest.raises(EopError, match="Invalid finals2000A numeric field"):
+        load_iers_eop(source)
 
 
 def test_c04_csv_aliases_and_expiry_are_bounded(tmp_path: Path) -> None:

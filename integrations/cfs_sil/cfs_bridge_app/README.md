@@ -14,8 +14,10 @@ configured OEL endpoint.
 
 | Direction | UDP packet | Software Bus message |
 |---|---|---:|
-| OEL to cFS | v2 boot/input batch | `OEL_SIL_SENSOR_MID` (`0x0900`) |
-| cFS to OEL | v2 acknowledgement/output | `OEL_SIL_ACTUATOR_MID` (`0x1901`) |
+| OEL to cFS | v2 input batch | `OEL_SIL_SENSOR_MID` (`0x0900`) |
+| cFS to OEL | v2 output | `OEL_SIL_ACTUATOR_MID` (`0x1901`) |
+
+The UDP bridge acknowledges boot and shutdown packets directly.
 
 The defaults are in `config/oel_sil_bridge_msgids.h`. Network settings and
 queue/task settings are in `config/oel_sil_bridge_platform_cfg.h`.
@@ -45,9 +47,10 @@ native cFS process with a stack fault during bridge startup.
 The app intentionally defaults to loopback. Non-loopback operation requires a
 mission-reviewed configuration change and the corresponding OEL opt-in.
 
-`tools/install_cfs_sil_bridge.py` performs the app-list and generated-startup
-updates automatically for the pinned cFS bundle. `--startup-script` additionally
-updates a mission-maintained static startup script when one is used.
+In the full OEL source checkout, `tools/install_cfs_sil_bridge.py` installs the
+bridge and reference ADCS app and performs the app-list and generated-startup
+updates for the pinned cFS bundle. `--startup-script` also updates a
+mission-maintained static startup script when one is used.
 
 ## Flight application contract
 

@@ -2,14 +2,14 @@
 
 Orbital Engineering Lab models actuator output as the force and torque actually
 applied to the vehicle after actuator limits, allocation, and device dynamics.
-Controllers may still emit the simple command shape:
+In satellite scenarios, a GNC v2 stack sends typed device commands to its
+selected hardware profile. Standalone controller components use `Command`:
 
 - `thrust_eci_km_s2`: desired translational acceleration in ECI.
 - `torque_body_nm`: desired body torque.
 - `mode_flags`: optional actuator context and telemetry.
 
-The public actuator package turns those desired commands into achievable
-commands.
+The standalone actuator package accepts this component interface.
 
 V2 force-producing hardware depletes vehicle mass using its configured
 specific impulse. If a scenario gives the abstract ideal-wrench reference
@@ -21,10 +21,10 @@ actual Isp (directly or through a preset).
 
 ## Public Actuator Presets
 
-Scenarios can now use public actuator presets instead of hand-authoring the full
-`specs.actuators` block. Put the preset at either `specs.actuator_preset` or
-`specs.actuators.preset`; explicit fields in `specs.actuators` override the
-preset.
+Set `specs.actuator_preset` or `specs.actuators.preset` to declare preset
+parameters. Explicit `specs.actuators` fields override the preset when the
+component resolver expands it. A v2 hardware profile determines which physical
+devices and limits the satellite runtime uses.
 
 Available presets:
 
@@ -62,7 +62,7 @@ limits, may be written as one scalar value or as a three-element vector.
 
 ## Orbital And Translation Actuators
 
-`OrbitalActuator` supports:
+The standalone `OrbitalActuator` supports:
 
 - fixed body-mounted thrusters with thrust, Isp, min impulse bit, throttle-rate
   limits, lag, mass depletion, attitude coupling, and mount torque;
@@ -94,7 +94,7 @@ before producing achieved thrust and mount torque.
 
 ## Attitude Actuators
 
-`AttitudeActuator` supports:
+The standalone `AttitudeActuator` supports:
 
 - reaction wheels with wheel axes, torque limits, momentum limits, speed limits,
   inertia, motor lag, and friction;
@@ -148,42 +148,16 @@ include those actuator diagnostics in control/resource data sources.
 
 ## Scenario Configuration
 
-Satellite objects may opt into the runtime actuator stack with
-`specs.actuators`. Existing scenarios that omit this block keep the legacy
-net-force/net-torque behavior.
-
-Example:
-
-```yaml
-objects:
-  chaser:
-    enabled: true
-    kind: satellite
-    specs:
-      mass_kg: 500.0
-      actuators:
-        enabled: true
-        orbital:
-          electric_propulsion:
-            max_thrust_n: 0.5
-            isp_s: 1600.0
-            max_power_w: 100.0
-            power_per_newton_w: 200.0
-          gimbaled_thruster:
-            neutral_direction_body: [-1.0, 0.0, 0.0]
-            max_gimbal_angle_deg: 5.0
-            max_gimbal_rate_deg_s: 1.0
-        attitude:
-          magnetorquers:
-            # Scalar values expand to equal authority on all three axes.
-            max_dipole_a_m2: 10.0
-          control_moment_gyros:
-            max_torque_nm: [0.2, 0.2, 0.2]
-            momentum_nms: [1.0, 1.0, 1.0]
-            gimbal_rate_limit_rad_s: [0.1, 0.1, 0.1]
-        faults:
-          thrust_scale: 0.95
-```
+Set `flight_software.stack` and its compatible
+`flight_software.hardware_profile` to select a satellite's typed actuator
+runtime. The hardware profile determines which settings it reads from
+`specs` and which it takes from the stack's `params`. A satellite without
+a flight-software selection uses the passive reference profile by default.
+The [electric propulsion example](../configs/controller_electric_propulsion_smoke.yaml)
+selects `hardware.continuous_engine.v1`, sets the device's `params.max_force_n`
+and supplies Isp. Its `max_power_w` and `power_per_newton_w` fields belong to the
+standalone electric-propulsion model. The v2 continuous engine realizes thrust
+and mass flow from its force limit and Isp.
 
 
 ## Actuator-Aware Controllers
@@ -211,27 +185,27 @@ control and allocation and publish typed device commands. Use the Controller
 Bench to exercise or adapt these components; use a `flight_software` stack and
 compatible `hardware_profile` for a physical scenario.
 
-Physical v2 actuator smokes:
+V2 actuator examples:
 
 - `configs/actuator_lab_presets_smoke.yaml`
 - `configs/controller_rcs_allocation_smoke.yaml`
 - `configs/controller_electric_propulsion_smoke.yaml`
 - `configs/controller_gimbaled_thruster_smoke.yaml`
 
-The magnetorquer B-dot, wheel-desaturation, and CMG controller fixtures remain
-component-level checks until physical v2 hardware profiles and their telemetry
-feedback contracts are promoted. Their scenario files validate hardware
-metadata and the attitude reference stack, but do not claim physical execution
-of those three component controllers.
+The magnetorquer B-dot, wheel-desaturation, and CMG steering component
+controllers have their own component checks. Separately, the
+`hardware.reaction_wheels_magnetorquer.v1` profile has a maintained
+simulation gate for closed-loop momentum unloading by the attitude reference
+stack.
 
 
 ## Optional Rust pipeline for built-in v2 stacks
 
-This experimental parallel backend requires `oel-rust-orbit >=0.12.0` and
-a compatible `oel-rust-game` wheel in the simulation's Python environment.
-Version 0.5.0 enables batched validation; older compatible packet wheels retain
-per-record native validation. Runtime-built stacks default to Rust. Select a
-backend per object under the maintained flight-software params:
+This experimental native pipeline uses compatible `oel-rust-orbit` and
+`oel-rust-game` wheels in the simulation's Python environment. See
+[Numeric Backends](acceleration.md) for the current version bounds.
+Runtime-built stacks default to Rust. Select a backend per object under the
+maintained flight-software params:
 
 ```yaml
 objects:

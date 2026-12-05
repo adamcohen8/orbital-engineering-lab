@@ -55,7 +55,9 @@ oel runs await RUN_ID \
 ```
 
 `terminal` means OEL verified a terminal manifest already committed in the run
-output. `still_running` is a normal timeout, not a failed run. `not_found`,
+output. The result includes the matching event when available and leaves
+`event` null when its publication is missing or cannot be verified.
+`still_running` is a normal timeout, not a failed run. `not_found`,
 `identity_mismatch`, `malformed_state`, and `observer_error` remain distinct.
 If the foreground process exits before terminal commit, `await` returns
 `owner_lost` while leaving state unchanged. Reconcile that verified local
@@ -71,10 +73,12 @@ Successful reconciliation commits terminal state `interrupted` and event
 `interrupted`. Repeating it is safe and returns `already_terminal`. A live,
 missing, or non-local owner is never converted to `interrupted`.
 
-Read current state or ordered events without waiting:
+Read current state using the accepted handle's identity, or read ordered events without waiting.
 
 ```bash
-oel runs inspect RUN_ID
+oel runs inspect RUN_ID \
+  --expect-manifest-ref MANIFEST_REF \
+  --expect-config-sha256 CONFIG_SHA256
 oel runs events RUN_ID --after-sequence 2
 ```
 

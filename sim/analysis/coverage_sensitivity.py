@@ -10,7 +10,11 @@ from typing import Any
 
 import numpy as np
 
-from sim.analysis.coverage_queries import CoverageProduct, validate_global_coverage_product
+from sim.analysis.coverage_queries import (
+    CoverageProduct,
+    _coverage_reference_epoch,
+    validate_global_coverage_product,
+)
 
 COVERAGE_SENSITIVITY_CONTRACT_VERSION = "oel.coverage-sensitivity-evidence.v0.2"
 
@@ -123,6 +127,10 @@ def evaluate_coverage_sensitivity(
         raise ValueError("Sensitivity products must use distinct analysis IDs.")
     if baseline.summary.get("domain_disposition") != refined.summary.get("domain_disposition"):
         raise ValueError("Sensitivity products must have the same global domain disposition.")
+    if _coverage_reference_epoch(baseline) != _coverage_reference_epoch(refined):
+        raise ValueError(
+            "Sensitivity products must use matching UTC reference epochs or a shared relative-only convention."
+        )
     if baseline.times_s[0] != refined.times_s[0] or baseline.times_s[-1] != refined.times_s[-1]:
         raise ValueError("Sensitivity products must share the exact evaluated horizon.")
     baseline_assumptions = _matched_assumption_record(baseline)

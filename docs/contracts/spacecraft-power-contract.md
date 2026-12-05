@@ -12,7 +12,9 @@ load timeline. The machine-readable records are defined by
 epoch, a horizon no longer than seven days, an integration step no larger than
 60 seconds, transition-refinement settings, array and battery parameters, base
 load, and at most 1,000 bounded activities. Unknown, missing, non-finite, or
-out-of-horizon values fail validation.
+out-of-horizon values fail validation. The base integration grid, combined
+grid, and final grid after transition refinement each have a 200,000-sample
+limit.
 
 `oel.spacecraft_power_history.v1` retains at most 200,000 strictly increasing
 samples in ECI kilometres and kilometres per second. `sun_tracking_ideal`

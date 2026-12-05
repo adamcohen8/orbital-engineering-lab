@@ -124,8 +124,17 @@ def spice_body_position_eci_km(body_name: str, jd_utc: float, env: dict) -> np.n
     frame = str(env.get("spice_frame", "J2000"))
     abcorr = str(env.get("spice_abcorr", "NONE"))
     observer = str(env.get("spice_observer", "EARTH"))
-    target_map = dict(_DEFAULT_TARGETS)
-    target_map.update({str(k).strip().lower(): str(v) for k, v in env.get("spice_body_target_map", {}).items()})
+    if "spice_body_target_map" not in env:
+        target_map = _DEFAULT_TARGETS
+    else:
+        custom_targets = env["spice_body_target_map"]
+        # Preserve the historical .items() failure for explicitly malformed
+        # values while avoiding a copy for the common literal empty mapping.
+        if type(custom_targets) is dict and not custom_targets:
+            target_map = _DEFAULT_TARGETS
+        else:
+            target_map = dict(_DEFAULT_TARGETS)
+            target_map.update({str(k).strip().lower(): str(v) for k, v in custom_targets.items()})
     target = target_map.get(name)
     if target is None:
         raise RuntimeError(f"Unsupported SPICE body name '{body_name}'.")

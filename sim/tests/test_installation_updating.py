@@ -13,19 +13,30 @@ import sys
 import tarfile
 import venv
 import zipfile
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 import pytest
 import yaml
 
 from sim.installation import manager as installation_manager
+from sim.installation import workspace as installation_workspace
 from sim.installation.archive import UnsafeArchiveError, safe_extract
-from sim.installation.cli import _build_parser, _dispatch, _engine_lease, _source_from_record, _split_dispatch_argv
+from sim.installation.cli import (
+    _build_parser,
+    _dispatch,
+    _engine_lease,
+    _source_from_record,
+    _split_dispatch_argv,
+    _write_workspace_pin,
+    main,
+)
 from sim.installation.contracts import (
     CHANNEL_INDEX_SCHEMA,
     RELEASE_MANIFEST_SCHEMA,
     ContractError,
+    canonical_json_bytes,
     sha256_file,
     validate_release_manifest,
     version_satisfies,
@@ -36,6 +47,7 @@ from sim.installation.manager import (
     _validate_offline_runtime_compatibility,
     activate,
     check_channel,
+    cleanup,
     configure_channel,
     configured_channel_url,
     download_release,
@@ -69,6 +81,7 @@ from sim.installation.workspace import (
     plan_migration,
     plan_template_sync,
     register_workspace,
+    registered_workspace_versions,
 )
 from sim.schema_versions import SCENARIO_SCHEMA_VERSION
 from tools.build_installable_release import (
@@ -100,12 +113,23 @@ def _paths(tmp_path: Path, public: dict[str, RSAPublicKey] | None = None) -> Ins
     return paths
 
 
+def _public_boundary_checker_available() -> bool:
+    """Report whether the owner-side public-boundary checker is installed."""
+
+    try:
+        importlib.import_module("tools.check_public_export")
+    except ModuleNotFoundError as exc:
+        if exc.name != "tools.check_public_export":
+            raise
+        return False
+    return True
+
+
 @pytest.mark.parametrize(
     "script",
     [
         "tools/build_installable_release.py",
         "tools/generate_release_signing_key.py",
-        "tools/generate_license_signing_key.py",
     ],
 )
 def test_release_tools_support_direct_invocation(script: str) -> None:
@@ -324,12 +348,162 @@ def test_version_range_grammar_is_bounded() -> None:
     assert not version_satisfies("0.25.0", "~=0.25")
 
 
+def test_qualified_version_pins_match_only_the_named_build() -> None:
+    assert version_satisfies("1.2.0+preview.1", "==1.2.0+preview.1")
+    assert version_satisfies("1.2.0-preview.1", ">=1.2,==1.2.0-preview.1")
+    assert version_satisfies("1.2.0+preview.1", ">=1.2,<1.3")
+    assert not version_satisfies("1.2.0", "==1.2.0+preview.1")
+    assert not version_satisfies("1.2.0+preview.2", "==1.2.0+preview.1")
+    assert not version_satisfies("1.2.0+preview.2", ">=1.2.0+preview.1")
+
+
 def test_launcher_preserves_downstream_flags() -> None:
     head, downstream = _split_dispatch_argv(
         ["--workspace", "workspace with spaces", "sim", "--quickstart", "--validate-only"]
     )
     assert head == ["--workspace", "workspace with spaces", "sim"]
     assert downstream == ["--quickstart", "--validate-only"]
+
+
+def test_workspace_cli_preserves_operands_named_like_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    paths = _paths(tmp_path)
+    cli = ["--data-root", str(paths.data_root), "--config-root", str(paths.config_root), "workspace"]
+
+    assert main([*cli, "init", "review", "--id", "named_review"]) == 0
+    assert json.loads(capsys.readouterr().out)["workspace"]["workspace_id"] == "named_review"
+    assert main([*cli, "status", "review"]) == 0
+    assert json.loads(capsys.readouterr().out)["workspace"]["root"] == str(tmp_path / "review")
+
+
+def test_duplicate_workspace_id_keeps_the_registered_pin(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    paths = _paths(tmp_path)
+    original = tmp_path / "project-a" / "workspace"
+    duplicate = tmp_path / "project-b" / "workspace"
+    init_workspace(original, engine_version="1.0.0")
+    register_workspace(original, registry_path=paths.workspaces_state)
+    old_registry = paths.workspaces_state.read_bytes()
+    cli = ["--data-root", str(paths.data_root), "--config-root", str(paths.config_root), "workspace", "init"]
+
+    assert main([*cli, str(duplicate), "--engine-version", "1.1.0", "--id", " workspace "]) == 2
+    assert "already registered" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert not duplicate.exists()
+
+    init_workspace(duplicate, engine_version="1.1.0")
+    old_manifest = (duplicate / "oel-workspace.yaml").read_bytes()
+    with pytest.raises(ContractError, match="already registered"):
+        register_workspace(duplicate, registry_path=paths.workspaces_state)
+    with pytest.raises(ContractError, match="already registered"):
+        _write_workspace_pin(duplicate, "1.2.0", paths=paths)
+    assert paths.workspaces_state.read_bytes() == old_registry
+    assert (duplicate / "oel-workspace.yaml").read_bytes() == old_manifest
+    assert not (duplicate / ".oel" / "pins.json").exists()
+
+    assert _write_workspace_pin(original, "1.1.0", paths=paths)["current"] == "1.1.0"
+    assert read_state(paths.workspaces_state)["workspaces"]["workspace"]["path"] == str(original)
+
+
+@pytest.mark.parametrize("entry", [{}, None, {"path": None}])
+def test_workspace_register_rejects_malformed_registry_entry(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], entry,
+) -> None:
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    paths.workspaces_state.parent.mkdir(parents=True, exist_ok=True)
+    registry_json = json.dumps({"workspaces": {"workspace": entry}})
+    paths.workspaces_state.write_text(registry_json, encoding="utf-8")
+
+    code = main([
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "workspace", "register", str(workspace),
+    ])
+
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["type"] == "ContractError"
+    assert "malformed" in payload["error"]["message"]
+    assert paths.workspaces_state.read_text() == registry_json
+
+
+def test_missing_workspace_reports_initialization_command(tmp_path, capsys) -> None:
+    assert main(["--workspace", str(tmp_path), "version"]) == 2
+    error = json.loads(capsys.readouterr().out)["error"]
+    assert "oel workspace init" in error["message"]
+    assert str(tmp_path.resolve() / "oel-workspace.yaml") in error["message"]
+
+
+def test_workspace_status_reports_directory_manifest_path_as_structured_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths = _paths(tmp_path)
+    manifest_path = tmp_path / "oel-workspace.yaml"
+    manifest_path.mkdir()
+
+    code = main([
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "workspace", "status", str(manifest_path),
+    ])
+
+    assert code == 2
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"]["type"] == "IsADirectoryError"
+
+
+@pytest.mark.parametrize(
+    "invalid_arguments",
+    [
+        ["--id", "invalid.id"],
+        ["--engine-requirement", ">=99.0"],
+        ["--quickstart-config", "invalid.yaml"],
+        ["--quickstart-config", "invalid-outputs.yaml"],
+    ],
+)
+def test_workspace_cli_validates_initialization_before_writing(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    invalid_arguments: list[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    paths = _paths(tmp_path)
+    (tmp_path / "invalid.yaml").write_text("objects: [\n", encoding="utf-8")
+    (tmp_path / "invalid-outputs.yaml").write_text("outputs: 12\n", encoding="utf-8")
+    cli = ["--data-root", str(paths.data_root), "--config-root", str(paths.config_root), "workspace", "init", "model.v2"]
+
+    assert main([*cli, *invalid_arguments]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["type"] == "ContractError"
+    assert not (tmp_path / "model.v2").exists()
+
+    assert main(cli) == 0
+    assert json.loads(capsys.readouterr().out)["workspace"]["workspace_id"] == "model_v2"
+
+
+def test_launcher_records_workspace_provenance_from_relative_workspace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    paths = _paths(tmp_path)
+    workspace = Path("relative workspace")
+    receipt = init_workspace(workspace, example_configs=(ROOT / "configs" / "acceptance_relative_coast.yaml",))
+    config = workspace / "configs" / "acceptance_relative_coast.yaml"
+    scenario = yaml.safe_load(config.read_text(encoding="utf-8"))
+    scenario["simulator"]["duration_s"] = 10.0
+    config.write_text(yaml.safe_dump(scenario), encoding="utf-8")
+
+    code = main([
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "--workspace", str(workspace), "runs", "start", "--jsonl",
+        "--config", "configs/acceptance_relative_coast.yaml", "--output-dir", "run",
+    ])
+    captured = capfd.readouterr()
+    assert code == 0, captured.out + captured.err
+    summary = json.loads((workspace / "outputs" / "run" / "master_run_summary.json").read_text(encoding="utf-8"))
+    provenance = summary["installation_provenance"]["workspace"]
+    assert provenance["workspace_id"] == receipt["workspace"]["workspace_id"]
+    assert provenance["manifest_sha256"] == receipt["workspace"]["manifest_sha256"]
 
 
 def test_launcher_advertises_fswdk_only_when_edition_contains_it(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -544,6 +718,72 @@ def test_workspace_audit_preserves_user_source_and_does_not_import_candidates(tm
     assert {path: path.read_bytes() for path in before} == before
 
 
+@pytest.mark.parametrize(
+    "scenario_text, message",
+    [
+        ("simulator:\n  unrecognized_field: 1\n", "unrecognized_field"),
+        ("scenario_name: first\nscenario_name: second\n", "Duplicate"),
+    ],
+)
+def test_invalid_legacy_scenario_cannot_be_migrated(tmp_path: Path, scenario_text: str, message: str) -> None:
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.1.0")
+    scenario = workspace / "configs" / "legacy.yaml"
+    scenario.write_text(scenario_text, encoding="utf-8")
+
+    plan = plan_migration(workspace, target_version="1.2.0")
+
+    assert plan["status"] == "invalid"
+    report = json.loads(Path(plan["compatibility_report"]).read_text(encoding="utf-8"))
+    assert message.casefold() in report["configs"][0]["error"].casefold()
+    assert plan["changes"] == []
+    assert scenario.read_text(encoding="utf-8") == scenario_text
+    assert load_workspace(workspace)["engine"]["locked_version"] == "1.1.0"
+
+
+def test_workspace_audit_matches_target_release_identity_and_contracts(tmp_path: Path, signing_keys) -> None:
+    private, _ = signing_keys
+    manifest_path, _ = _release(tmp_path, "1.2.0", private)
+    release = json.loads(manifest_path.read_text(encoding="utf-8"))
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.1.0")
+
+    matching = audit_workspace(workspace, target_version="1.2.0", release_manifest=release)
+    assert matching["status"] == "compatible"
+    assert matching["target"]["release_manifest_sha256"] == hashlib.sha256(canonical_json_bytes(release)).hexdigest()
+
+    mismatch = plan_migration(workspace, target_version="1.3.0", release_manifest=release)
+    assert mismatch["status"] == "blocked"
+    report = json.loads(Path(mismatch["compatibility_report"]).read_text(encoding="utf-8"))
+    assert [issue["code"] for issue in report["issues"]] == ["target_release_version"]
+
+    contracts = {**release["contracts"], "workspace": "oel.workspace.v2", "fsw": "oel.fsw.boundary.v3"}
+    report = audit_workspace(workspace, target_version="1.2.0", release_manifest={**release, "contracts": contracts})
+    assert report["status"] == "blocked"
+    assert [(issue["code"], issue["severity"]) for issue in report["issues"]] == [
+        ("target_workspace_contract", "blocked"),
+        ("target_fsw_contract", "manual_review"),
+    ]
+
+
+def test_migration_plan_rejects_scenario_changed_after_audit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.1.0")
+    scenario = workspace / "configs" / "legacy.yaml"
+    scenario.write_text("scenario_name: reviewed\n", encoding="utf-8")
+
+    def audit_then_edit(*args, **kwargs):
+        report = audit_workspace(*args, **kwargs)
+        scenario.write_text("scenario_name: edited\n", encoding="utf-8")
+        return report
+
+    monkeypatch.setattr(installation_workspace, "audit_workspace", audit_then_edit)
+
+    with pytest.raises(ContractError, match="changed after the compatibility audit"):
+        plan_migration(workspace, target_version="1.2.0")
+    assert not any((workspace / ".oel" / "migrations").glob("*/migration-plan.json"))
+
+
 def test_workspace_manifest_symlink_is_rejected_before_resolution(tmp_path: Path) -> None:
     target = tmp_path / "target"
     init_workspace(target, engine_version="0.25.0")
@@ -555,12 +795,81 @@ def test_workspace_manifest_symlink_is_rejected_before_resolution(tmp_path: Path
         load_workspace(alias)
 
 
+@pytest.mark.parametrize("text", ["[absolute]", "configs/../tests", r"C:\project\files", r"C:files", r"folder\..\files"])
+def test_workspace_rejects_nonrelative_or_parent_paths(tmp_path: Path, text: str) -> None:
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.1.0")
+    manifest = workspace / "oel-workspace.yaml"
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    raw["paths"]["configs"] = str(workspace / "configs") if text == "[absolute]" else text
+    manifest.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ContractError, match="must be a relative path without parent components"):
+        load_workspace(workspace)
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "value", "message"),
+    [
+        ("engine", "channel", "development", "engine.channel"),
+        ("policy", "network", "always_on", "policy.network"),
+        ("policy", "trust_user_code", "false", "policy.trust_user_code"),
+    ],
+)
+def test_workspace_rejects_values_outside_manifest_schema(
+    tmp_path: Path, section: str, field: str, value: object, message: str
+) -> None:
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.1.0")
+    manifest = workspace / "oel-workspace.yaml"
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    raw[section][field] = value
+    manifest.write_text(yaml.safe_dump(raw), encoding="utf-8")
+
+    with pytest.raises(ContractError, match=message):
+        load_workspace(workspace)
+
+
+@pytest.mark.parametrize("windows", [False, True])
+def test_workspace_nested_paths_preserve_legacy_v1_identity(tmp_path: Path, monkeypatch, windows: bool) -> None:
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.1.0")
+    manifest = workspace / "oel-workspace.yaml"
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    raw["paths"]["configs"] = "project files/configs"
+    raw["dependencies"]["lock"] = "project files/requirements.lock"
+    manifest.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    native_path = PureWindowsPath if windows else Path
+    if windows:
+        resolve_path = installation_workspace._workspace_relative_path
+
+        def windows_path(*args, **kwargs):
+            return PureWindowsPath(resolve_path(*args, **kwargs))
+
+        monkeypatch.setattr(installation_workspace, "_workspace_relative_path", windows_path)
+    legacy = {**raw, "paths": {key: str(native_path(value)) for key, value in raw["paths"].items()}}
+    expected = hashlib.sha256(canonical_json_bytes(legacy)).hexdigest()
+    loaded = load_workspace(workspace)
+
+    assert loaded["paths"]["configs"] == "project files/configs"
+    assert loaded["dependencies"]["lock"] == "project files/requirements.lock"
+    assert loaded["manifest_sha256"] == expected
+
+
 def test_migration_is_explicit_recoverable_and_idempotent(tmp_path: Path) -> None:
     workspace_root = tmp_path / "workspace"
     init_workspace(workspace_root, engine_version="0.25.0")
-    config = workspace_root / "configs" / "legacy.yaml"
+    manifest = workspace_root / "oel-workspace.yaml"
+    raw = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    raw["paths"]["configs"] = "project files/configs"
+    manifest.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    config = workspace_root / raw["paths"]["configs"] / "legacy.yaml"
+    config.parent.mkdir(parents=True)
     original = b"scenario_name: user_owned\n"
     config.write_bytes(original)
+    if os.name != "nt":
+        config.chmod(0o644)
+        manifest.chmod(0o640)
 
     plan = plan_migration(workspace_root, target_version="0.26.0")
     assert config.read_bytes() == original
@@ -568,11 +877,159 @@ def test_migration_is_explicit_recoverable_and_idempotent(tmp_path: Path) -> Non
     receipt = apply_migration(plan["plan_path"])
 
     assert yaml.safe_load(config.read_text(encoding="utf-8"))["schema_version"] == SCENARIO_SCHEMA_VERSION
-    backup = Path(next(item["backup"] for item in receipt["applied"] if item["path"] == "configs/legacy.yaml"))
+    backup = Path(next(item["backup"] for item in receipt["applied"] if item["path"] == "project files/configs/legacy.yaml"))
     assert backup.read_bytes() == original
+    if os.name != "nt":
+        assert config.stat().st_mode & 0o777 == 0o644
+        assert manifest.stat().st_mode & 0o777 == 0o640
     repeated = apply_migration(plan["plan_path"])
     assert repeated["idempotent"] is True
     assert load_workspace(workspace_root)["engine"]["locked_version"] == "0.26.0"
+
+
+def _apply_managed_migration(paths: InstallationPaths, plan_path: str) -> int:
+    return main([
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "workspace", "migrate", "--apply-plan", plan_path,
+    ])
+
+
+def test_managed_migration_updates_the_registered_pin_and_preserves_receipt(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    register_workspace(workspace, registry_path=paths.workspaces_state)
+    prior = read_state(paths.workspaces_state)["workspaces"]["workspace"]
+    plan = plan_migration(workspace, target_version="1.1.0")
+
+    assert _apply_managed_migration(paths, plan["plan_path"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    receipt = Path(result["receipt_path"])
+    receipt_bytes = receipt.read_bytes()
+    loaded = load_workspace(workspace)
+    current = read_state(paths.workspaces_state)["workspaces"]["workspace"]
+    assert current == {**prior, "locked_version": "1.1.0", "manifest_sha256": loaded["manifest_sha256"]}
+    assert uninstall("1.1.0", paths=paths)["blockers"]["workspaces"] == ["workspace"]
+
+    assert _apply_managed_migration(paths, plan["plan_path"]) == 0
+    assert json.loads(capsys.readouterr().out)["idempotent"] is True
+    assert receipt.read_bytes() == receipt_bytes
+
+
+def test_workspace_registry_resolves_legacy_path_spellings_for_live_pins(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    legacy_path = workspace.parent / "unmaterialized" / ".." / workspace.name
+    registry = {"workspaces": {"workspace": {"path": str(legacy_path)}}}
+
+    assert registered_workspace_versions(registry) == {"1.0.0": ["workspace"]}
+
+
+def test_managed_migration_updates_registration_with_legacy_path_spelling(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    register_workspace(workspace, registry_path=paths.workspaces_state)
+    registry = read_state(paths.workspaces_state)
+    registry["workspaces"]["workspace"]["path"] = str(workspace.parent / "unmaterialized" / ".." / workspace.name)
+    atomic_write_json(paths.workspaces_state, registry)
+
+    plan = plan_migration(workspace, target_version="1.1.0")
+    apply_migration(plan["plan_path"], registry_path=paths.workspaces_state)
+
+    assert read_state(paths.workspaces_state)["workspaces"]["workspace"]["locked_version"] == "1.1.0"
+
+
+def test_managed_migration_preserves_unregistered_workspace_status(tmp_path, capsys):
+    paths = _paths(tmp_path)
+    registered = tmp_path / "registered"
+    workspace = tmp_path / "unregistered"
+    init_workspace(registered, workspace_id="shared", engine_version="1.0.0")
+    register_workspace(registered, registry_path=paths.workspaces_state)
+    init_workspace(workspace, workspace_id="shared", engine_version="1.0.0")
+    old_registry = paths.workspaces_state.read_bytes()
+    plan = plan_migration(workspace, target_version="1.1.0")
+
+    assert _apply_managed_migration(paths, plan["plan_path"]) == 0
+    assert json.loads(capsys.readouterr().out)["target"]["version"] == "1.1.0"
+    assert load_workspace(workspace)["engine"]["locked_version"] == "1.1.0"
+    assert paths.workspaces_state.read_bytes() == old_registry
+
+
+@pytest.mark.parametrize("failure", ["registry", "receipt"])
+def test_managed_migration_rolls_back_workspace_and_registry_on_publish_failure(tmp_path, capsys, monkeypatch, failure):
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    register_workspace(workspace, registry_path=paths.workspaces_state)
+    manifest = workspace / "oel-workspace.yaml"
+    scenario = workspace / "configs" / "legacy.yaml"
+    scenario.write_bytes(b"scenario_name: old_example\r\n")
+    plan = plan_migration(workspace, target_version="1.1.0")
+    receipt = Path(plan["plan_path"]).with_name("migration-receipt.json")
+    original = {path: path.read_bytes() for path in (manifest, scenario, paths.workspaces_state)}
+
+    def fail_publication(path, payload):
+        if Path(path) == (paths.workspaces_state if failure == "registry" else receipt):
+            assert paths.transaction_lock.is_file()
+            raise RuntimeError("simulated publication failure")
+        return atomic_write_json(path, payload)
+
+    monkeypatch.setattr(installation_workspace, "atomic_write_json", fail_publication)
+    assert _apply_managed_migration(paths, plan["plan_path"]) == 2
+    assert json.loads(capsys.readouterr().out)["error"]["message"] == "simulated publication failure"
+    assert not receipt.exists()
+    assert {path: path.read_bytes() for path in original} == original
+
+
+def test_cleanup_and_uninstall_protect_live_pins_from_legacy_stale_registrations(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    register_workspace(workspace, registry_path=paths.workspaces_state)
+    plan = plan_migration(workspace, target_version="1.1.0")
+    apply_migration(plan["plan_path"])
+    assert read_state(paths.workspaces_state)["workspaces"]["workspace"]["locked_version"] == "1.0.0"
+    versions = ("1.0.0", "1.1.0", "1.2.0")
+    for version in versions:
+        paths.version_root(version).mkdir(parents=True)
+    atomic_write_json(paths.installations_state, {"installations": {version: {} for version in versions}})
+    monkeypatch.setattr(installation_manager, "verify_installation", lambda version, **_kwargs: {"version": version})
+
+    assert uninstall("1.1.0", paths=paths)["blockers"]["workspaces"] == ["workspace"]
+    with pytest.raises(RuntimeError, match="Cannot uninstall referenced OEL 1.1.0"):
+        uninstall("1.1.0", paths=paths, dry_run=False)
+    assert cleanup(paths=paths, keep=0)["candidates"] == ["1.2.0"]
+    assert cleanup(paths=paths, keep=0, dry_run=False)["removed"] == ["1.2.0"]
+    assert paths.version_root("1.0.0").exists()
+    assert paths.version_root("1.1.0").exists()
+
+
+@pytest.mark.parametrize("operation", ["cleanup", "uninstall"])
+def test_removal_rechecks_live_pins_under_the_update_lock(tmp_path, monkeypatch, operation):
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    register_workspace(workspace, registry_path=paths.workspaces_state)
+    target = "1.1.0"
+    plan = plan_migration(workspace, target_version=target)
+    paths.version_root(target).mkdir(parents=True)
+    atomic_write_json(paths.installations_state, {"installations": {target: {}}})
+    monkeypatch.setattr(installation_manager, "verify_installation", lambda version, **_kwargs: {"version": version})
+
+    class LockWithMigration(StateLock):
+        def __enter__(self):
+            lock = super().__enter__()
+            apply_migration(plan["plan_path"])
+            return lock
+
+    monkeypatch.setattr(installation_manager, "StateLock", LockWithMigration)
+    if operation == "cleanup":
+        assert cleanup(paths=paths, keep=0, dry_run=False)["removed"] == []
+    else:
+        with pytest.raises(RuntimeError, match="Cannot uninstall referenced OEL 1.1.0"):
+            uninstall(target, paths=paths, dry_run=False)
+    assert paths.version_root(target).is_dir()
 
 
 def test_side_by_side_install_activation_rollback_integrity_and_uninstall(
@@ -878,6 +1335,27 @@ def test_bootstrap_host_admission_normalizes_architecture_aliases(monkeypatch, e
     bootstrap._validate_host_compatibility({"version": "0.35.0", "platforms": ["Linux"], "architecture": expected})
 
 
+def test_bootstrap_uses_canonical_provider_for_symlinked_python(tmp_path, monkeypatch):
+    from tools.installers import bootstrap_install
+
+    provider = tmp_path / "provider" / "python3.11"
+    provider.parent.mkdir()
+    provider.touch()
+    alias = tmp_path / "bin" / "python3.11"
+    alias.parent.mkdir()
+    alias.symlink_to(provider)
+    monkeypatch.setattr(bootstrap_install.sys, "version_info", (3, 11, 0))
+    monkeypatch.setattr(bootstrap_install.sys, "_base_executable", str(alias))
+    calls = []
+    monkeypatch.setattr(bootstrap_install.os, "execv", lambda path, args: calls.append((path, args)))
+    manifest = {"artifacts": [{"kind": "wheel"}], "supply_chain": {"offline_runtime_qualification": {"python": "3.11"}}}
+    bootstrap_install._use_qualified_python(manifest)
+    assert calls == [(str(provider), [str(provider), str(Path(bootstrap_install.__file__).resolve()), *sys.argv[1:]])]
+    monkeypatch.setattr(bootstrap_install.sys, "_base_executable", str(provider))
+    bootstrap_install._use_qualified_python(manifest)
+    assert len(calls) == 1
+
+
 def test_bootstrap_selects_signed_qualified_python_before_install(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -985,6 +1463,22 @@ def test_engine_lease_checks_selected_version_while_holding_transaction_lock(
     with pytest.raises(RuntimeError, match="disappeared before it could be leased"):
         with _engine_lease(paths, "0.26.0", "official"):
             pytest.fail("missing selected engine must not be dispatched")
+
+
+def test_engine_lease_exits_during_another_state_transaction(tmp_path: Path) -> None:
+    paths = _paths(tmp_path)
+    version = "1.1.0"
+    version_root = paths.version_root(version)
+    version_root.mkdir(parents=True)
+    lease_root = version_root / "leases"
+
+    with ExitStack() as run:
+        run.enter_context(_engine_lease(paths, version, "official"))
+        assert len(list(lease_root.iterdir())) == 1
+        with StateLock(paths.transaction_lock, operation="concurrent workspace registration"):
+            run.close()
+            assert list(lease_root.iterdir()) == []
+            assert paths.transaction_lock.is_file()
 
 
 def test_install_latest_uses_configured_channel_without_activation(
@@ -1123,6 +1617,25 @@ def test_release_build_is_reproducible_signed_and_contains_evidence(
     wheelhouse = tmp_path / "wheelhouse"
     wheelhouse.mkdir()
 
+    if not _public_boundary_checker_available():
+        with pytest.raises(ValueError, match="private release workspace"):
+            build_release(
+                source_root=source,
+                output_dir=tmp_path / "public-boundary-rejected",
+                edition="public",
+                channel="stable",
+                version="0.25.0",
+                private_key=private_path,
+                public_keys=public_path,
+                base_url="https://downloads.example.test/oel/0.25.0",
+                channel_url="https://downloads.example.test/oel/stable/channel.json",
+                developer_unsigned=False,
+                epoch=315532800,
+                supply_chain_evidence=evidence,
+                wheelhouse=wheelhouse,
+            )
+        return
+
     def write_valid_wheel(path: Path, *, distribution: str) -> None:
         """Create a tiny wheel whose RECORD authenticates every member."""
 
@@ -1254,7 +1767,6 @@ def test_release_build_is_reproducible_signed_and_contains_evidence(
         "tools.build_installable_release._verify_offline_runtime_install",
         lambda **_kwargs: qualification,
     )
-    monkeypatch.setattr("tools.check_public_export.check_public_export", lambda _root: [])
 
     first_output = tmp_path / "build-one"
     stale_evidence = first_output / "release-evidence" / "supply-chain-gate.json"
@@ -1414,7 +1926,6 @@ def test_developer_unsigned_build_does_not_require_trusted_keys(
         encoding="utf-8",
     )
     (source / "README.md").write_text("public fixture\n", encoding="utf-8")
-    monkeypatch.setattr("tools.check_public_export.check_public_export", lambda _root: [])
 
     receipt = build_release(
         source_root=source,
@@ -1507,6 +2018,22 @@ def test_release_source_inventory_uses_only_tracked_files_in_git_checkout(tmp_pa
     relative_files = {path.relative_to(source).as_posix() for path in _source_files(source)}
 
     assert relative_files == {".gitignore", "tracked.py"}
+
+
+def test_release_source_inventory_rejects_linked_source_directory(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    module = source / "module"
+    module.mkdir(parents=True)
+    tracked = module / "tracked.py"
+    tracked.write_text("tracked = True\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q", str(source)], check=True)
+    subprocess.run(["git", "-C", str(source), "add", "module/tracked.py"], check=True)
+    actual_module = source / "local-module"
+    module.rename(actual_module)
+    module.symlink_to(actual_module, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="Release source may not contain symbolic links"):
+        _source_files(source)
 
 
 def test_wheelhouse_rejects_non_wheel_bytes(tmp_path: Path) -> None:

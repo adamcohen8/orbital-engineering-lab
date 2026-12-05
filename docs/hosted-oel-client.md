@@ -16,11 +16,12 @@ recommended zero-fee venue. The client contract describes controlled Hosted
 offers, but its offer and approval commands do not establish service
 availability.
 
-This client is a local black-box reference implementation. Its transport
-launches a user-configured argv command, sends one JSON request on standard
-input, and reads one JSON response. It never invokes a shell. The local profile
-link command is implemented; authenticated HTTPS, remote file transfer, and a
-qualified deployed service boundary remain separate deployment work.
+The client supports two transports. The local subprocess transport launches a
+user-configured argv command, sends one JSON request on standard input, and
+reads one JSON response without invoking a shell. The bounded private-pilot
+HTTPS transport exchanges an operator-provisioned key for a scoped session and
+transfers supported inputs and results in verified chunks. Deployment and
+second-host qualification require separate operator evidence.
 
 ## Agent-visible flow
 
@@ -40,15 +41,14 @@ a short-lived user-scoped session whose signed subject matches
 `--authorized-by`, plus the exact `APPROVE <offer_sha256>` confirmation after
 the user reviews the offer.
 
-Scenario offers now obtain free validation receipts from the exact tenant-scoped
+Scenario offers obtain free validation receipts from the exact tenant-scoped
 staged YAML before quoting. The service derives config-ref bindings from typed
 scenario input edges, checks source hashes, and performs safe validation without
 importing plugins or advancing simulation state. It never accepts a client
 filesystem path or client-supplied validation receipt as scenario authority.
 Invalid YAML, conflicting config-ref bindings and changed staged bytes cannot
-produce an executable offer. This closes the scenario offer path for controlled
-local Manifold/reference-service integration; production transport remains
-separate work.
+produce an executable offer. This is implemented in the reference service for
+controlled integrations.
 
 Before staging, Public OEL can validate a complete local or Hosted-only
 analysis package without importing hosted code or uploading bytes:
@@ -68,10 +68,11 @@ validation receipt and quote from the exact sealed bytes.
 
 ## Link a scoped local profile
 
-The profile stores a signed, scope-limited Hosted OEL session token and one
-argv transport command. It does not store frontier-model provider credentials.
-Treat the transport command as trusted local configuration. Linking a profile
-does not establish that the Hosted service is available or authorize a study.
+Both profile types store a signed, scope-limited Hosted OEL session token.
+Subprocess profiles store a trusted local argv transport command. HTTPS profiles
+store the service origin and optional CA identity. Provider credentials stay in
+the model host. Linking a profile does not establish general service
+availability or authorize a study.
 
 ```bash
 oel hosted profile link \
@@ -88,6 +89,22 @@ oel hosted profile link \
   "command": ["hosted-oel-transport"]
 }
 ```
+
+For an operator-provisioned HTTPS pilot, use the exact HTTPS origin and an
+owner-only account key file supplied by the operator. Request only the scopes
+needed for the intended actions. For instance, an inspection-only profile uses:
+
+```bash
+oel hosted profile link-https \
+  --profile .oel/hosted/pilot-profile.json \
+  --service-label hosted-oel-pilot \
+  --service-url https://PILOT_HOST:8443 \
+  --account-key-file hosted-account-key.json \
+  --scope inspect
+```
+
+Pass `--ca-file` if the operator supplies a private CA. The profile retains
+the scoped session, and the account key file stays separate.
 
 ## Discover and route
 
@@ -117,6 +134,9 @@ exact synthetic acceptance run and data scope.
 Only exact user-selected files are staged. Their content digests must already
 be bound by the validated package, request, and plan. Do not infer permission
 for customer or proprietary data from a package receipt, profile, or offer.
+The `completed_run` example below uses the subprocess reference transport. The
+HTTPS pilot accepts only `scenario_config` uploads of at most 1 MiB, sent in
+256 KiB chunks.
 
 ```bash
 oel hosted stage \
@@ -141,8 +161,9 @@ oel hosted approve \
   --confirmation "APPROVE OFFER_SHA256"
 ```
 
-Session tokens are issuer- and audience-bound, expire within eight hours, and
-can be revoked by the service operator. Hosted profiles must remain mode 0600.
+Session tokens are issuer- and audience-bound, expire within eight hours
+(15 minutes by default for HTTPS account-key sessions), and can be revoked by
+the service operator. Hosted profiles must remain mode 0600 on POSIX.
 Upload grants are tenant-scoped, expiring, single-use records subject to both
 per-object and cumulative tenant quotas.
 
@@ -170,7 +191,7 @@ oel hosted pull-review-slice JOB_ID \
 The client verifies the result-transfer identity, every file size and digest,
 and all relative paths before atomically creating the destination. It writes a
 content-bound `result_import_receipt.json` beside the imported evidence.
-`pull-review-slice` requires one completed single-run review store in the
+`pull-review-slice` uses the subprocess transport and requires one completed single-run review store in the
 hosted result. It creates the partial store on the service and transfers only
 `review_slice.sqlite` and `slice_manifest.json` to the new local destination;
 the complete result stays on the service. The imported slice is in the
@@ -178,9 +199,9 @@ the complete result stays on the service. The imported slice is in the
 `python -m sim.review slice query <slice-directory> --sql <SELECT-query>`.
 The slice is explicitly partial review evidence, not a replacement for the
 completed run or a continuation source; see [`docs/review-store.md`](review-store.md).
-The local black-box transport still sends each selected file as one verified
-base64 response; production HTTPS and chunked remote transfer remain separate
-deployment work.
+The subprocess transport sends each selected file as one verified base64
+response. The HTTPS pilot supports `pull` with 256 KiB chunks and a 64 MiB
+per-file limit.
 
 ## Transaction ledger
 

@@ -1,0 +1,46 @@
+{
+  "analysis_id": "coastal_sar_spotlight",
+  "object_id": "coastal_imager",
+  "payload_id": "coastal_sar",
+  "view_kind": "simulated_acquisitions",
+  "payload": {
+    "mode": "spotlight",
+    "wavelength_m": 0.031,
+    "range_bandwidth_hz": 200000000.0,
+    "minimum_aperture_duration_s": 4.0,
+    "minimum_aperture_angle_rad": 0.01,
+    "maximum_squint_rad": 0.20,
+    "minimum_off_nadir_rad": 0.05,
+    "maximum_off_nadir_rad": 0.35,
+    "look_side": "either",
+    "fov": {"kind": "axisymmetric_hard_cone", "half_angle_rad": 0.08}
+  },
+  "pointing": {"mode": "spotlight_center"},
+  "scene": {
+    "kind": "rectilinear",
+    "center": {"latitude_deg": 16.0, "longitude_deg": -95.0},
+    "latitudes_deg": [15.6, 15.8, 16.0, 16.2, 16.4],
+    "longitudes_deg": [-95.4, -95.2, -95.0, -94.8, -94.6],
+    "sigma0_db": [[-12.0, -11.0, -10.0, -11.0, -12.0], [-11.0, -8.5, -7.5, -8.5, -11.0], [-10.0, -7.5, -5.0, -7.5, -10.0], [-11.0, -8.5, -7.5, -8.5, -11.0], [-12.0, -11.0, -10.0, -11.0, -12.0]],
+    "clutter_sigma0_db": [[-17.0, -16.0, -15.0, -16.0, -17.0], [-16.0, -14.5, -13.5, -14.5, -16.0], [-15.0, -13.5, -11.5, -13.5, -15.0], [-16.0, -14.5, -13.5, -14.5, -16.0], [-17.0, -16.0, -15.0, -16.0, -17.0]]
+  },
+  "sensitivity": {"kind": "constant", "nesz_db": -22.0},
+  "minimum_snr_db": 0.0,
+  "minimum_cnr_db": 0.0,
+  "minimum_scr_db": 0.0,
+  "acquisitions": [
+    {"acquisition_id": "spotlight_coastal_dwell_01", "start_s": 84.0, "end_s": 98.0},
+    {"acquisition_id": "spotlight_coastal_dwell_02", "start_s": 102.0, "end_s": 116.0}
+  ],
+  "grid": {
+    "order": 9,
+    "bounds": {
+      "latitude_min_deg": 15.0,
+      "latitude_max_deg": 17.0,
+      "longitude_min_deg": -96.0,
+      "longitude_max_deg": -94.0
+    },
+    "max_cells": 512,
+    "chunk_size": 128
+  }
+}

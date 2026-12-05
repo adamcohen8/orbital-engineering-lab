@@ -85,50 +85,19 @@ def srp_acceleration_kernel(
     if shadow_model != 0:
         if r_norm <= earth_radius_km:
             shadow = 0.0
-        elif rho_norm > 0.0:
-            has_sun_direction = sun_norm > 0.0
-            s_hat = np.zeros(3, dtype=np.float64)
-            sunward = False
-            if has_sun_direction:
-                s_hat = sun_pos_eci_km / sun_norm
-                sunward = float(np.dot(r_sc_eci_km, s_hat)) >= 0.0
-            if not sunward:
-                if shadow_model == 1:
-                    if not has_sun_direction:
-                        s_hat = sun_pos_eci_km / max(sun_norm, 1.0e-12)
-                    r_sc_along_sun = float(np.dot(r_sc_eci_km, s_hat))
-                    if r_sc_along_sun >= 0.0:
-                        shadow = 1.0
-                    else:
-                        cross_track2 = max(
-                            0.0,
-                            float(np.dot(r_sc_eci_km, r_sc_eci_km))
-                            - r_sc_along_sun * r_sc_along_sun,
-                        )
-                        shadow = (
-                            0.0
-                            if cross_track2 < earth_radius_km * earth_radius_km
-                            else 1.0
-                        )
-                else:
-                    earth_ratio = max(-1.0, min(1.0, earth_radius_km / r_norm))
-                    sun_ratio = max(-1.0, min(1.0, sun_radius_km / rho_norm))
-                    alpha = float(math.asin(earth_ratio))
-                    beta = float(math.asin(sun_ratio))
-                    u_earth = -r_sc_eci_km / r_norm
-                    cosine_separation = max(
-                        -1.0,
-                        min(1.0, float(np.dot(u_earth, sun_dir_sc_eci))),
-                    )
-                    gamma = float(math.acos(cosine_separation))
-                    if gamma >= alpha + beta:
-                        shadow = 1.0
-                    elif alpha > beta and gamma <= alpha - beta:
-                        shadow = 0.0
-                    elif beta > alpha and gamma <= beta - alpha:
-                        shadow = max(0.0, 1.0 - (alpha * alpha) / (beta * beta))
-                    else:
-                        shadow = _finite_disc_illumination(alpha, beta, gamma)
+        elif shadow_model == 1 and sun_norm > 0.0:
+            along = float(np.dot(r_sc_eci_km, sun_pos_eci_km / sun_norm))
+            if along < 0.0 and r_norm2 - along * along < earth_radius_km * earth_radius_km:
+                shadow = 0.0
+        elif shadow_model != 1 and rho_norm >= r_norm:
+            earth_ratio = earth_radius_km / r_norm
+            sun_ratio = sun_radius_km / rho_norm
+            cosine = float(-np.dot(r_sc_eci_km / r_norm, sun_dir_sc_eci))
+            if cosine > 0.0 or earth_ratio**2 + sun_ratio**2 > 1.0:
+                alpha = math.asin(max(-1.0, min(1.0, earth_ratio)))
+                beta = math.asin(max(-1.0, min(1.0, sun_ratio)))
+                gamma = math.acos(max(-1.0, min(1.0, cosine)))
+                shadow = _finite_disc_illumination(alpha, beta, gamma)
 
     if mass_kg <= 0.0 or area_m2 <= 0.0 or shadow <= 0.0:
         return np.zeros(3, dtype=np.float64)

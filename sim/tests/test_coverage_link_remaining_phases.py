@@ -904,6 +904,54 @@ def test_constellation_aggregation_has_exact_union_overlap_and_failed_cells(tmp_
         )
 
 
+def test_constellation_aggregation_checks_absolute_epochs(tmp_path) -> None:
+    mask = np.zeros((3, healpix_npix(5)), dtype=bool)
+    mask[:, 0] = True
+    member_a = _synthetic_coverage("member_a", mask)
+    member_b = _synthetic_coverage("member_b", mask)
+    epoch = 2461041.5
+    member_a.frame_metadata = {"jd_utc_start": epoch}
+    member_config = ConstellationCoverageConfig(
+        analysis_id="first_constellation",
+        member_analysis_ids=("member_a", "member_b"),
+        order=5,
+        service_definition_id="synthetic_geometric_coverage_v1",
+        numeric_backend="python",
+    )
+
+    with pytest.raises(ValueError, match="identical analysis epochs"):
+        evaluate_constellation_coverage(member_config, [member_a, member_b])
+    member_b.frame_metadata = {"jd_utc_start": epoch + 1}
+    with pytest.raises(ValueError, match="identical analysis epochs"):
+        evaluate_constellation_coverage(member_config, [member_a, member_b])
+
+    member_b.frame_metadata = {"jd_utc_start": epoch}
+    first = evaluate_constellation_coverage(member_config, [member_a, member_b])
+    assert first.summary["epoch_jd_utc"] == epoch
+    artifact = write_constellation_coverage_artifacts(first, tmp_path / "constellation")
+    assert json.loads(artifact.summary_json.read_text())["epoch_jd_utc"] == epoch
+
+    member_a.frame_metadata = member_b.frame_metadata = {"jd_utc_start": epoch + 1}
+    second = evaluate_constellation_coverage(
+        replace(member_config, analysis_id="second_constellation"), [member_a, member_b]
+    )
+    nested_config = replace(
+        member_config,
+        analysis_id="nested_constellation",
+        member_analysis_ids=("first_constellation", "second_constellation"),
+    )
+    with pytest.raises(ValueError, match="identical analysis epochs"):
+        evaluate_constellation_coverage(nested_config, [first, second])
+
+    member_a.frame_metadata = member_b.frame_metadata = {"jd_utc_start": epoch}
+    second = evaluate_constellation_coverage(
+        replace(member_config, analysis_id="second_constellation"), [member_a, member_b]
+    )
+    nested = evaluate_constellation_coverage(nested_config, [first, second])
+    assert nested.summary["epoch_jd_utc"] == epoch
+    np.testing.assert_array_equal(nested.maximum_multiplicity_by_sample, [2, 2, 2])
+
+
 def _opportunity(
     opportunity_id: str,
     kind: str,

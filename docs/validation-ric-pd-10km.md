@@ -45,9 +45,9 @@ Selected examples also appear in the [Plot Gallery](plot-gallery.md).
 ## Validation Claim
 
 Under the checked-in assumptions, the scenario should run deterministically to
-completion, close to a sub-10 m terminal range, keep terminal relative speed
-below 0.01 m/s, use less than 10 m/s total delta-v, avoid attitude guardrail
-events, and preserve finite chaser-target knowledge.
+completion, reach a terminal range of 10 m or less, keep terminal relative
+speed at or below 0.01 m/s, use at most 10 m/s total delta-v, avoid attitude
+guardrail events, and preserve finite chaser-target knowledge.
 
 This is a scenario-level regression claim. It is not flight qualification,
 external truth-model validation, operational safety evidence, or proof of
@@ -71,8 +71,8 @@ envelope.
 | Chaser-target knowledge update rate | `>= 0.99` |
 | Chaser-target knowledge position-error RMS | `<= 1e-9 km` |
 
-The private release-blocking harness runs only plugin validation and this
-deterministic scenario.
+The private release gate selects plugin validation and this deterministic
+scenario with the harness options `--suite ric_pd_10km --tag release`.
 
 The private three-run perturbation envelope is an optional exploratory check.
 It varies initial in-track separation
@@ -91,7 +91,8 @@ The public path writes the run index, summary, review store, figures, and custom
 metrics. The private deterministic harness additionally writes its report,
 content-bound evidence manifest, attitude and estimation summaries,
 truth/measurement/estimate plot, and single-run copy under
-`outputs/validation_harness_ric_pd_10km/`.
+`outputs/validation_harness_ric_pd_10km/`. The release selection names its
+manifest `validation_harness_report_filtered_evidence_manifest.json`.
 An explicitly requested exploratory Monte Carlo run writes its checkpoints in
 the same output area.
 

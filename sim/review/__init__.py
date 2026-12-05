@@ -8,6 +8,7 @@ consumer requests their public facade symbol.
 from __future__ import annotations
 
 import importlib
+import importlib.util
 from typing import Any
 
 from sim.runtime_environment import configure_headless_runtime, configure_runtime_caches
@@ -73,6 +74,28 @@ _EXPORTS = {
     "workflow_manifest_path": "sim.review.manifest",
     "write_workflow_review": "sim.review.manifest",
 }
+
+# Imaging is intentionally omitted from generated public exports. Discover
+# the optional local package before exposing its facade symbols so a complete
+# source install retains the typed capability without leaving public imports
+# that cannot resolve in the exported runtime.
+if importlib.util.find_spec("sim.imaging") is not None:
+    _EXPORTS.update({
+        "derive_imaging": "sim.review.imaging",
+        "query_imaging": "sim.review.imaging",
+        "query_imaging_map": "sim.review.imaging",
+        "plot_imaging_map": "sim.review.imaging",
+        "write_imaging_inspection": "sim.review.imaging",
+        "query_imaging_fleet": "sim.review.imaging",
+        "analyze_fleet_windows": "sim.review.imaging",
+        "analyze_fleet_variants": "sim.review.imaging",
+        "evaluate_imaging_point": "sim.review.imaging",
+        "validate_imaging_request": "sim.review.imaging",
+        "validate_imaging_map_request": "sim.review.imaging",
+        "derive_imaging_intervals": "sim.review.imaging",
+        "query_imaging_intervals": "sim.review.imaging",
+        "plot_imaging_intervals": "sim.review.imaging",
+    })
 
 __all__ = list(_EXPORTS)
 

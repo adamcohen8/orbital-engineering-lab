@@ -75,6 +75,29 @@ def test_history_memory_guard_uses_caller_cap_even_if_config_requests_more(
         create_single_run_engine(cfg)
 
 
+@pytest.mark.parametrize("limit", [float("nan"), float("inf"), float("-inf")])
+def test_history_memory_guard_rejects_nonfinite_config_cap(tmp_path: Path, limit: float) -> None:
+    root = _single_target_config(tmp_path / "guarded")
+    root["outputs"]["resource_limits"] = {"max_history_memory_mb": limit}
+
+    with pytest.raises(ValueError, match=r"outputs\.resource_limits\.max_history_memory_mb.*finite"):
+        scenario_config_from_dict(root)
+
+
+@pytest.mark.parametrize("limit", ["nan", "inf", "-inf"])
+def test_history_memory_guard_rejects_nonfinite_environment_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    outdir = tmp_path / "guarded"
+    cfg = scenario_config_from_dict(_single_target_config(outdir))
+    monkeypatch.setenv("OEL_MAX_HISTORY_MEMORY_MB", limit)
+
+    with pytest.raises(ValueError, match="OEL_MAX_HISTORY_MEMORY_MB.*finite"):
+        create_single_run_engine(cfg)
+
+    assert not outdir.exists()
+
+
 def test_history_memory_guard_allows_run_under_budget(tmp_path: Path) -> None:
     root = _single_target_config(tmp_path / "ok", duration_s=2.0)
     root["outputs"]["resource_limits"] = {"max_history_memory_mb": 10.0}

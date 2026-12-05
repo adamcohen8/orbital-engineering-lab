@@ -385,10 +385,7 @@ pub fn ecef_to_geodetic_deg_km(position: [f64; 3]) -> Result<[f64; 3], String> {
     for _ in 0..8 {
         let sin_lat = lat.sin();
         let prime_vertical = WGS84_A_KM / (1.0 - WGS84_E2 * sin_lat * sin_lat).max(1.0e-15).sqrt();
-        let altitude = p / lat.cos().abs().max(1.0e-15) - prime_vertical;
-        let next = z.atan2(
-            p * (1.0 - WGS84_E2 * prime_vertical / (prime_vertical + altitude).max(1.0e-15)),
-        );
+        let next = (z + WGS84_E2 * prime_vertical * sin_lat).atan2(p);
         if (next - lat).abs() <= 1.0e-13 {
             lat = next;
             break;
@@ -396,8 +393,8 @@ pub fn ecef_to_geodetic_deg_km(position: [f64; 3]) -> Result<[f64; 3], String> {
         lat = next;
     }
     let sin_lat = lat.sin();
-    let prime_vertical = WGS84_A_KM / (1.0 - WGS84_E2 * sin_lat * sin_lat).max(1.0e-15).sqrt();
-    let altitude = p / lat.cos().abs().max(1.0e-15) - prime_vertical;
+    let altitude = p * lat.cos() + z * sin_lat
+        - WGS84_A_KM * (1.0 - WGS84_E2 * sin_lat * sin_lat).sqrt();
     Ok([lat.to_degrees(), lon.to_degrees(), altitude])
 }
 
@@ -1231,6 +1228,20 @@ mod tests {
         assert!(result[0].abs() < 1.0e-12);
         assert!(result[1].abs() < 1.0e-12);
         assert!(result[2].abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn geodetic_uses_normal_altitude_near_poles() {
+        for (lat_deg, altitude) in [(89.999_999_99_f64, 400.0), (-90.0, 35_786.0)] {
+            let lat = lat_deg.to_radians();
+            let sin_lat = lat.sin();
+            let n = super::WGS84_A_KM / (1.0 - super::WGS84_E2 * sin_lat * sin_lat).sqrt();
+            let x = (n + altitude) * lat.cos();
+            let z = (n * (1.0 - super::WGS84_E2) + altitude) * sin_lat;
+            let result = ecef_to_geodetic_deg_km([x, 0.0, z]).unwrap();
+            assert!((result[0] - lat_deg).abs() < 1.0e-10);
+            assert!((result[2] - altitude).abs() < 1.0e-9);
+        }
     }
 
     #[test]

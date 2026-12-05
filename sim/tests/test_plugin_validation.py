@@ -249,6 +249,25 @@ class TestPluginValidation(unittest.TestCase):
 
         self.assertTrue(any("propagation_method: general" in err and "general.model: sgp4" in err for err in errs))
 
+    def test_special_tle_validates_lines_and_epoch_flag_without_importing_plugins(self):
+        valid_tle = {"lines": [DEEP_SPACE_LINE1, DEEP_SPACE_LINE2]}
+        validation_cases = [
+            ({}, "invalid TLE for initialization"),
+            ({"lines": [DEEP_SPACE_LINE1, DEEP_SPACE_LINE2[:-1] + "1"]}, "checksum validation failed"),
+            ({**valid_tle, "propagate_to_initial_epoch": "false"}, "propagate_to_initial_epoch: must be a boolean"),
+            ({**valid_tle, "propagate_to_initial_epoch": None}, "propagate_to_initial_epoch: must be a boolean"),
+            (valid_tle, None),
+            ({**valid_tle, "propagate_to_initial_epoch": False}, None),
+        ]
+        for tle, error in validation_cases:
+            with self.subTest(tle=tle):
+                cfg = scenario_config_from_dict({"objects": {"sat": {"initial_state": {"tle": tle}}}})
+                errors = validate_scenario_plugins(cfg, import_plugins=False)
+                if error is None:
+                    self.assertEqual(errors, [])
+                else:
+                    self.assertTrue(any(error in item for item in errors), errors)
+
     def test_knowledge_sensor_block_is_rejected_as_unsupported_modeled_sensor(self):
         cfg = scenario_config_from_dict(
             {
@@ -427,6 +446,7 @@ class TestPluginValidation(unittest.TestCase):
                 "rocket": {"enabled": False},
                 "chaser": {
                     "enabled": True,
+                    "initial_state": {"tle": {"lines": [DEEP_SPACE_LINE1, DEEP_SPACE_LINE2]}},
                     "flight_software": {
                         "module": "module_that_must_not_be_imported_for_safe_validation",
                         "class_name": "StackShapeOnly",

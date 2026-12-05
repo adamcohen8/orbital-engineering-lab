@@ -6,6 +6,7 @@ import math
 import os
 from copy import deepcopy
 from datetime import datetime, timezone
+from numbers import Integral, Real
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -36,6 +37,7 @@ _STATE_COLUMNS = (
 _KINEMATIC_COLUMNS = _STATE_COLUMNS[3:9]
 _STATE_COMPONENT_ORDER = ["x", "y", "z", "vx", "vy", "vz"]
 _STATE_UNITS = ["km", "km", "km", "km/s", "km/s", "km/s"]
+_SQLITE_MAX_INTEGER = (1 << 63) - 1
 
 
 class CompletedRunStateExportError(ValueError):
@@ -157,7 +159,7 @@ def _build_completed_run_state_product_from_workspace(
         time_s=time_s,
         event=event,
     )
-    selected_sample_index = int(state_row["sample_index"])
+    selected_sample_index = state_row["sample_index"]
     selected_time_s = _finite_float(state_row["time_s"], "selected time_s")
     if event is not None:
         _verify_event_association(event, state_row)
@@ -549,8 +551,8 @@ def _validate_selector_arguments(
         raise CompletedRunStateExportError(f"The {selector} selector requires {expected}.")
     if expected is not None and sum(bool(value) for value in supplied.values()) != 1:
         raise CompletedRunStateExportError("Exactly one selector value may be supplied.")
-    if sample_index is not None and (isinstance(sample_index, bool) or int(sample_index) < 0):
-        raise CompletedRunStateExportError("sample_index must be a non-negative integer.")
+    if sample_index is not None:
+        _sample_index_value(sample_index, "sample_index", allow_integral_real=False)
     if time_s is not None and _finite_float(time_s, "time_s") < 0.0:
         raise CompletedRunStateExportError("time_s must be non-negative.")
 
@@ -566,7 +568,9 @@ def _selected_event(workspace: ReviewWorkspace, event_id: str | None) -> dict[st
     row = _one_row(result, f"event_id {event_key!r}")
     if row.get("sample_index") is None:
         raise CompletedRunStateExportError(f"Event {event_key!r} is not associated with a sample_index.")
-    row["sample_index"] = int(row["sample_index"])
+    row["sample_index"] = _sample_index_value(
+        row.get("sample_index"), f"event {event_key!r} sample_index"
+    )
     row["time_s"] = _finite_float(row.get("time_s"), f"event {event_key!r} time_s")
     row["object_id"] = None if row.get("object_id") in {None, ""} else str(row["object_id"])
     row["event_row_sha256"] = hashlib.sha256(canonical_json_bytes(row)).hexdigest()
@@ -664,7 +668,7 @@ def _select_state_row(
         label = f"final state for {object_id!r}"
     elif selector == "sample_index":
         sql = f"SELECT {columns} FROM object_state WHERE object_id = ? AND sample_index = ?"
-        params = (object_id, int(sample_index))
+        params = (object_id, sample_index)
         label = f"sample_index {sample_index} for {object_id!r}"
     elif selector == "time_s":
         sql = f"SELECT {columns} FROM object_state WHERE object_id = ? AND time_s = ?"
@@ -672,13 +676,15 @@ def _select_state_row(
         label = f"time_s {time_s} for {object_id!r}"
     else:
         sql = f"SELECT {columns} FROM object_state WHERE object_id = ? AND sample_index = ?"
-        params = (object_id, int(dict(event or {})["sample_index"]))
+        params = (object_id, dict(event or {})["sample_index"])
         label = f"event-associated sample for {object_id!r}"
-    return _one_row(workspace.query(sql, params, max_rows=2), label)
+    row = _one_row(workspace.query(sql, params, max_rows=2), label)
+    row["sample_index"] = _sample_index_value(row.get("sample_index"), f"{label} sample_index")
+    return row
 
 
 def _verify_event_association(event: Mapping[str, Any], state: Mapping[str, Any]) -> None:
-    if int(event["sample_index"]) != int(state["sample_index"]):
+    if event["sample_index"] != state["sample_index"]:
         raise CompletedRunStateExportError("Selected event and object state do not share a sample_index.")
     if not math.isclose(float(event["time_s"]), float(state["time_s"]), rel_tol=0.0, abs_tol=1.0e-9):
         raise CompletedRunStateExportError("Selected event and object state do not share the same sample time.")
@@ -859,6 +865,34 @@ def _finite_float(value: Any, label: str) -> float:
     if not math.isfinite(out):
         raise CompletedRunStateExportError(f"{label} must be a finite number.")
     return out
+
+
+def _sample_index_value(
+    value: Any,
+    label: str,
+    *,
+    allow_integral_real: bool = True,
+) -> int:
+    """Validate a sample index without truncating malformed values."""
+
+    if isinstance(value, bool):
+        raise CompletedRunStateExportError(f"{label} must be a non-negative integer.")
+    if isinstance(value, Integral):
+        index = int(value)
+    elif (
+        allow_integral_real
+        and isinstance(value, Real)
+        and math.isfinite(float(value))
+        and float(value).is_integer()
+    ):
+        index = int(value)
+    else:
+        raise CompletedRunStateExportError(f"{label} must be a non-negative integer.")
+    if index < 0:
+        raise CompletedRunStateExportError(f"{label} must be a non-negative integer.")
+    if index > _SQLITE_MAX_INTEGER:
+        raise CompletedRunStateExportError(f"{label} exceeds SQLite's signed 64-bit integer range.")
+    return index
 
 
 def _json_list(value: Any, label: str) -> list[Any]:

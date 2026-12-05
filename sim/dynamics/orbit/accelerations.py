@@ -45,7 +45,10 @@ class OrbitContext:
 
 
 def accel_two_body(r_eci_km: np.ndarray, mu_km3_s2: float) -> np.ndarray:
-    r2 = dot3(r_eci_km, r_eci_km)
+    # Preserve dot3's deterministic scalar reduction without paying its helper
+    # call and iterator setup on every numerical-integrator stage.
+    rx, ry, rz = map(float, r_eci_km)
+    r2 = rx * rx + ry * ry + rz * rz
     if r2 == 0.0:
         return np.zeros(3)
     r = float(np.sqrt(r2))
@@ -56,7 +59,7 @@ def accel_j2(
     r_eci_km: np.ndarray, mu_km3_s2: float, j2: float = EARTH_J2, re_km: float = EARTH_RADIUS_KM
 ) -> np.ndarray:
     x, y, z = r_eci_km
-    r2 = dot3(r_eci_km, r_eci_km)
+    r2 = float(x) * float(x) + float(y) * float(y) + float(z) * float(z)
     r = float(np.sqrt(r2))
     if r == 0.0:
         return np.zeros(3)

@@ -146,7 +146,8 @@ that guide.
   identity-verified review evidence through `oel io export-review`,
   `oel io object export`, or `oel io export-table`. Keep source inputs and
   completed outputs unchanged. Review-to-OGP/TLE fitting is a separate
-  action; format conversion cannot turn an osculating state into mean elements.
+  estimation action through `oel io fit-review`. Use the fit and untouched
+  holdout residuals to evaluate the encoded catalog product before accepting it.
 - Explain orbital mechanics, equations, controllers, and outputs from public
   source and public docs only.
 - Before claiming profile support, inspect effective maturity with

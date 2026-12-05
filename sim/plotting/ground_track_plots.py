@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -10,7 +11,13 @@ from matplotlib.patches import Polygon, Rectangle
 
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
 from sim.dynamics.orbit.frames import FrameContext
-from sim.plotting.animation_quality import STRICT_AGENT_ANIMATION_QUALITY, save_animation_with_quality
+from sim.plotting.animation_quality import (
+    animation_time_decimal_places,
+    fixed_time_text_width,
+    format_animation_time,
+    save_animation_with_quality,
+    select_bounded_animation_frames,
+)
 from sim.plotting.capability_common import _object_role_color
 from sim.plotting.style import (
     OEL_DARK_PALETTE,
@@ -19,7 +26,7 @@ from sim.plotting.style import (
     role_color,
 )
 from sim.utils.figure_size import cap_figsize
-from sim.utils.ground_track import ground_track_from_eci_history, split_ground_track_dateline
+from sim.utils.ground_track import _split_ground_track_dateline, ground_track_from_eci_history
 
 try:
     import cartopy.crs as ccrs  # type: ignore
@@ -189,6 +196,18 @@ def _setup_ground_track_axes(
         ax.axhline(yv, color=colors["grid"], linewidth=0.35, alpha=0.35, zorder=0)
     return fig, ax, False
 
+def _ground_track_time_label(
+    time_s: float, *, jd_utc_start: float | None, decimal_places: int, width: int,
+) -> str:
+    value = format_animation_time(time_s, decimal_places=decimal_places, width=width)
+    sim_time = f"Sim t: {value} s"
+    if jd_utc_start is None:
+        return sim_time
+    dt_utc = julian_date_to_datetime(jd_utc_start) + timedelta(seconds=float(time_s))
+    dt_utc += timedelta(microseconds=500_000)
+    return f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')}\n{sim_time}"
+
+
 def animate_ground_track(
     lon_deg: np.ndarray,
     lat_deg: np.ndarray,
@@ -202,10 +221,12 @@ def animate_ground_track(
     draw_earth_map: bool = True,
     frame_stride: int = 1,
 ) -> None:
-    lon_p, lat_p = split_ground_track_dateline(lon_deg=lon_deg, lat_deg=lat_deg, jump_threshold_deg=180.0)
-    t_arr = np.array(t_s, dtype=float).reshape(-1) if t_s is not None else np.arange(len(lon_deg), dtype=float)
-    if t_arr.size < len(lon_deg):
-        t_arr = np.pad(t_arr, (0, len(lon_deg) - t_arr.size), mode="edge")
+    lon_p, lat_p, sample_indices = _split_ground_track_dateline(lon_deg, lat_deg)
+    if not sample_indices.size:
+        return
+    t_arr = np.array(t_s, dtype=float).reshape(-1) if t_s is not None else np.arange(sample_indices.size, dtype=float)
+    if t_arr.size != sample_indices.size:
+        raise ValueError("t_s length must match the longitude and latitude sample count.")
     fig, ax, is_cartopy = _setup_ground_track_axes(title="Ground Track Animation", draw_earth_map=draw_earth_map)
     if is_cartopy:
         (line,) = ax.plot(
@@ -236,30 +257,29 @@ def animate_ground_track(
         va="top",
         ha="left",
         fontsize=9,
+        family="monospace",
         bbox={"facecolor": "white", "alpha": 0.75, "edgecolor": "none"},
         zorder=10,
     )
 
     requested_stride = int(max(frame_stride, 1))
-    allowed_frames = min(
-        STRICT_AGENT_ANIMATION_QUALITY.max_frames,
-        max(2, int(np.floor(STRICT_AGENT_ANIMATION_QUALITY.max_duration_s * max(float(fps), 1.0)))),
+    frame_ids, stride = select_bounded_animation_frames(
+        sample_indices.size, fps=float(fps), frame_stride=requested_stride
     )
-    stride = max(requested_stride, int(np.ceil(max(len(lon_p), 1) / allowed_frames)))
-    frame_ids = np.arange(0, len(lon_p), stride, dtype=int)
-    if frame_ids.size == 0 or frame_ids[-1] != (len(lon_p) - 1):
-        frame_ids = np.append(frame_ids, len(lon_p) - 1)
+    frame_times_s = tuple(float(t_arr[sample]) for sample in frame_ids)
+    time_decimals = animation_time_decimal_places(frame_times_s)
+    time_width = fixed_time_text_width(frame_times_s, decimal_places=time_decimals)
 
     def update(i: int):
-        idx = int(frame_ids[i])
+        sample = frame_ids[i]
+        idx = sample_indices[sample]
         line.set_data(lon_p[: idx + 1], lat_p[: idx + 1])
         dot.set_data([lon_p[idx]], [lat_p[idx]])
-        t_now = float(t_arr[min(idx, t_arr.size - 1)])
-        if jd_utc_start is not None:
-            dt_utc = julian_date_to_datetime(float(jd_utc_start) + t_now / 86400.0)
-            time_text.set_text(f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')}\nSim t: {t_now:.1f} s")
-        else:
-            time_text.set_text(f"Sim t: {t_now:.1f} s")
+        time_text.set_text(
+            _ground_track_time_label(
+                frame_times_s[i], jd_utc_start=jd_utc_start, decimal_places=time_decimals, width=time_width,
+            )
+        )
         return [line, dot, time_text]
 
     interval_ms = 1000.0 / max(float(fps) * max(speed_multiple, 1e-6), 1e-3)
@@ -267,26 +287,25 @@ def animate_ground_track(
         # Explicit interactive loop is more reliable than backend animation playback in IDE windows.
         plt.ion()
         fig.show()
-        for i in range(int(frame_ids.size)):
+        for i in range(len(frame_ids)):
             update(i)
             fig.canvas.draw_idle()
             plt.pause(interval_ms / 1000.0)
         plt.ioff()
         plt.show()
     if mode in ("save", "both"):
-        ani = animation.FuncAnimation(fig, update, frames=int(frame_ids.size), interval=interval_ms, blit=False)
+        ani = animation.FuncAnimation(fig, update, frames=len(frame_ids), interval=interval_ms, blit=False)
         if out_path is None:
             raise ValueError("out_path is required when mode is 'save' or 'both'.")
         p = Path(out_path)
         try:
-            selected_times = tuple(float(t_arr[min(int(index), t_arr.size - 1)]) for index in frame_ids)
             save_animation_with_quality(
                 ani,
                 fig,
                 p,
                 update=update,
-                frame_values=tuple(range(int(frame_ids.size))),
-                frame_times_s=selected_times,
+                frame_values=tuple(range(len(frame_ids))),
+                frame_times_s=frame_times_s,
                 fps=fps,
                 camera_policy="fixed",
                 artifact_id=p.stem,
@@ -316,9 +335,8 @@ def animate_multi_ground_track(
     frame_stride: int = 1,
     frame_context: FrameContext | None = None,
 ) -> None:
-    tracks: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-    tracks_t: dict[str, np.ndarray] = {}
-    n_frames = 0
+    tracks: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    t_arr = np.array(t_s, dtype=float).reshape(-1)
     for oid, hist in truth_hist_by_object.items():
         arr = np.array(hist, dtype=float)
         if arr.ndim != 2 or arr.shape[0] == 0 or arr.shape[1] < 3:
@@ -328,21 +346,11 @@ def animate_multi_ground_track(
             continue
         lat, lon, _ = ground_track_from_eci_history(
             arr[:, :3],
-            t_s=t_s,
+            t_s=t_arr,
             jd_utc_start=jd_utc_start,
             frame_context=frame_context,
         )
-        lon_p, lat_p = split_ground_track_dateline(lon_deg=lon, lat_deg=lat, jump_threshold_deg=180.0)
-        tracks[oid] = (lon_p, lat_p)
-        t_local = np.array(t_s, dtype=float).reshape(-1)
-        if t_local.size < arr.shape[0]:
-            t_local = np.pad(t_local, (0, arr.shape[0] - t_local.size), mode="edge")
-        # For inserted NaNs at dateline splits, approximate expanded time vector linearly.
-        if lon_p.size == t_local.size:
-            tracks_t[oid] = t_local
-        else:
-            tracks_t[oid] = np.linspace(float(t_local[0]), float(t_local[-1]), num=lon_p.size, endpoint=True)
-        n_frames = max(n_frames, int(lon_p.size))
+        tracks[oid] = _split_ground_track_dateline(lon, lat)
 
     if not tracks:
         return
@@ -373,37 +381,32 @@ def animate_multi_ground_track(
         va="top",
         ha="left",
         fontsize=9,
+        family="monospace",
         bbox={"facecolor": "white", "alpha": 0.75, "edgecolor": "none"},
         zorder=10,
     )
 
     requested_stride = int(max(frame_stride, 1))
-    allowed_frames = min(
-        STRICT_AGENT_ANIMATION_QUALITY.max_frames,
-        max(2, int(np.floor(STRICT_AGENT_ANIMATION_QUALITY.max_duration_s * max(float(fps), 1.0)))),
+    frame_ids, stride = select_bounded_animation_frames(
+        t_arr.size, fps=float(fps), frame_stride=requested_stride
     )
-    stride = max(requested_stride, int(np.ceil(max(n_frames, 1) / allowed_frames)))
-    frame_ids = np.arange(0, max(n_frames, 1), stride, dtype=int)
-    if frame_ids.size == 0 or frame_ids[-1] != (max(n_frames, 1) - 1):
-        frame_ids = np.append(frame_ids, max(n_frames, 1) - 1)
+    frame_times_s = tuple(float(t_arr[sample]) for sample in frame_ids)
+    time_decimals = animation_time_decimal_places(frame_times_s)
+    time_width = fixed_time_text_width(frame_times_s, decimal_places=time_decimals)
 
     def update(i: int):
         artists = []
-        frame_i = int(frame_ids[i])
-        t_now = 0.0
-        for oid, (lon_p, lat_p) in tracks.items():
-            idx = min(frame_i, lon_p.size - 1)
+        sample = frame_ids[i]
+        for oid, (lon_p, lat_p, sample_indices) in tracks.items():
+            idx = sample_indices[sample]
             line_by_obj[oid].set_data(lon_p[: idx + 1], lat_p[: idx + 1])
             dot_by_obj[oid].set_data([lon_p[idx]], [lat_p[idx]])
-            t_track = tracks_t.get(oid)
-            if t_track is not None and t_track.size > 0:
-                t_now = max(t_now, float(t_track[min(idx, t_track.size - 1)]))
             artists.extend([line_by_obj[oid], dot_by_obj[oid]])
-        if jd_utc_start is not None:
-            dt_utc = julian_date_to_datetime(float(jd_utc_start) + t_now / 86400.0)
-            time_text.set_text(f"UTC: {dt_utc.strftime('%Y-%m-%d %H:%M:%S')}\nSim t: {t_now:.1f} s")
-        else:
-            time_text.set_text(f"Sim t: {t_now:.1f} s")
+        time_text.set_text(
+            _ground_track_time_label(
+                frame_times_s[i], jd_utc_start=jd_utc_start, decimal_places=time_decimals, width=time_width,
+            )
+        )
         artists.append(time_text)
         return artists
 
@@ -412,34 +415,25 @@ def animate_multi_ground_track(
         # Explicit interactive loop is more reliable than backend animation playback in IDE windows.
         plt.ion()
         fig.show()
-        for i in range(int(frame_ids.size)):
+        for i in range(len(frame_ids)):
             update(i)
             fig.canvas.draw_idle()
             plt.pause(interval_ms / 1000.0)
         plt.ioff()
         plt.show()
     if mode in ("save", "both"):
-        ani = animation.FuncAnimation(fig, update, frames=int(frame_ids.size), interval=interval_ms, blit=False)
+        ani = animation.FuncAnimation(fig, update, frames=len(frame_ids), interval=interval_ms, blit=False)
         if out_path is None:
             raise ValueError("out_path is required when mode is 'save' or 'both'.")
         p = Path(out_path)
         try:
-            selected_times: list[float] = []
-            for frame_i in frame_ids:
-                t_now = 0.0
-                for oid, (lon_p, _lat_p) in tracks.items():
-                    index = min(int(frame_i), lon_p.size - 1)
-                    t_track = tracks_t.get(oid)
-                    if t_track is not None and t_track.size > 0:
-                        t_now = max(t_now, float(t_track[min(index, t_track.size - 1)]))
-                selected_times.append(t_now)
             save_animation_with_quality(
                 ani,
                 fig,
                 p,
                 update=update,
-                frame_values=tuple(range(int(frame_ids.size))),
-                frame_times_s=tuple(selected_times),
+                frame_values=tuple(range(len(frame_ids))),
+                frame_times_s=frame_times_s,
                 fps=fps,
                 camera_policy="fixed",
                 artifact_id=p.stem,

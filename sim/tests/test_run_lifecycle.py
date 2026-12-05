@@ -11,8 +11,10 @@ from typing import Any
 
 import pytest
 
+from sim.execution.run_lifecycle import store as lifecycle_store
 from sim.execution.run_lifecycle.models import (
     InvalidTransitionError,
+    MalformedRunStateError,
     RunIdentity,
     RunPhase,
     RunPolicyError,
@@ -169,6 +171,28 @@ def test_manifest_transitions_are_ordered_and_terminal_is_immutable(tmp_path: Pa
         )
 
 
+@pytest.mark.parametrize("cursor", [-1, 1.5, True])
+def test_event_cursor_requires_a_nonnegative_integer(tmp_path: Path, cursor: object) -> None:
+    store = _store(tmp_path)
+    run_id, _ = _create(store)
+    with pytest.raises(ValueError, match="after_sequence"):
+        store.read_events(run_id, after_sequence=cursor)  # type: ignore[arg-type]
+
+
+def test_inspection_reports_root_replacement_as_observer_error(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    run_id, output = _create(store)
+    lifecycle = output / "lifecycle"
+    lifecycle.rename(output / "lifecycle-old")
+    lifecycle.mkdir()
+
+    result = inspect_run(store, run_id)
+
+    assert result.outcome == "observer_error"
+    assert result.error is not None
+    assert result.error["code"] == "observer_error"
+
+
 def test_invalid_transition_is_rejected_without_mutation(tmp_path: Path) -> None:
     store = _store(tmp_path)
     run_id, _ = _create(store)
@@ -198,6 +222,20 @@ def test_await_timeout_is_bounded_and_does_not_mutate_state(tmp_path: Path) -> N
         await_run(store, run_id, timeout_s=3600.1)
 
 
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
+def test_await_rejects_nonfinite_wait_parameters(tmp_path: Path, value: float) -> None:
+    store = _store(tmp_path)
+    run_id, _ = _create(store)
+
+    def unexpected_sleep(_: float) -> None:
+        pytest.fail("Invalid wait parameters must be rejected before sleeping")
+
+    with pytest.raises(ValueError, match="between 0 and 3600"):
+        await_run(store, run_id, timeout_s=value, sleep=unexpected_sleep)
+    with pytest.raises(ValueError, match="poll_interval_s must be finite"):
+        await_run(store, run_id, timeout_s=1.0, poll_interval_s=value, sleep=unexpected_sleep)
+
+
 def test_await_wakes_after_terminal_manifest_commit(tmp_path: Path) -> None:
     store = _store(tmp_path)
     run_id, _ = _create(store)
@@ -215,6 +253,27 @@ def test_await_wakes_after_terminal_manifest_commit(tmp_path: Path) -> None:
     assert result.state["state"] == "completed"
     assert result.event is not None
     assert result.event["manifest_sha256"] == result.state["manifest_sha256"]
+
+
+def test_terminal_await_omits_notification_bound_to_another_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path)
+    run_id, _ = _create(store)
+    append_event = lifecycle_store._append_event
+
+    def append_with_wrong_digest(path, event):
+        if event.state is RunState.COMPLETED:
+            event = replace(event, manifest_sha256="0" * 64)
+        append_event(path, event)
+
+    monkeypatch.setattr(lifecycle_store, "_append_event", append_with_wrong_digest)
+    _complete(store, run_id)
+
+    result = await_run(store, run_id, timeout_s=0.0)
+    assert result.outcome == "terminal"
+    assert result.state["state"] == "completed"
+    assert result.event is None
 
 
 def test_any_event_uses_sequence_cursor(tmp_path: Path) -> None:
@@ -541,6 +600,75 @@ def _prepared(tmp_path: Path, name: str) -> tuple[LifecycleStore, object]:
         resource_estimator=_safe_estimate,
     )
     return store, prepared
+
+
+def test_terminal_await_survives_failed_event_publication(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store, prepared = _prepared(tmp_path, "event-publication-failure")
+    append_event = lifecycle_store._append_event
+
+    def append_with_one_failure(path, event):
+        if event.state is RunState.RUNNING:
+            raise OSError("synthetic notification write failure")
+        append_event(path, event)
+
+    monkeypatch.setattr(lifecycle_store, "_append_event", append_with_one_failure)
+    result = run_foreground(prepared, store=store, execution_service=_SuccessfulExecution())
+
+    identity = result.handle.identity
+    assert result.terminal_manifest.state is RunState.FAILED
+    awakened = await_run(
+        store,
+        identity.run_id,
+        timeout_s=0.0,
+        expected_manifest_ref=identity.manifest_ref,
+        expected_normalized_config_sha256=identity.normalized_config_sha256,
+    )
+    assert awakened.outcome == "terminal"
+    assert awakened.state == result.terminal_manifest.state_dict()
+    assert awakened.event is None
+    with pytest.raises(MalformedRunStateError, match="event ordering"):
+        store.read_events(identity.run_id)
+
+
+@pytest.mark.parametrize(("blocked_modes", "error_type"), [("a", "RuntimeError"), ("aw", "OSError")])
+def test_unavailable_execution_log_does_not_prevent_failed_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, blocked_modes: str, error_type: str,
+) -> None:
+    store, prepared = _prepared(tmp_path, "log-failure")
+    original_open = Path.open
+
+    def selective_open(path, mode="r", *args, **kwargs):
+        if path.name == "execution.log" and mode in blocked_modes:
+            raise OSError("synthetic diagnostic log failure")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", selective_open)
+
+    result = run_foreground(prepared, store=store, execution_service=_FailingExecution(), capture_execution_output=True)
+
+    run_id = result.handle.identity.run_id
+    manifest = store.read_manifest(run_id)
+    assert manifest.state is RunState.FAILED
+    assert manifest.error["type"] == error_type
+    assert store.read_owner(run_id).status == "exited"
+
+
+def test_foreground_interrupt_releases_heartbeat_without_committing_terminal_state(tmp_path: Path) -> None:
+    class InterruptingExecution(_FailingExecution):
+        def run_single(self, config: Any, *, step_callback: Any = None) -> dict[str, object]:
+            raise KeyboardInterrupt()
+
+    store, prepared = _prepared(tmp_path, "interrupt")
+    handles = []
+    with pytest.raises(KeyboardInterrupt):
+        run_foreground(prepared, store=store, execution_service=InterruptingExecution(), on_handle=handles.append)
+
+    run_id = handles[0].identity.run_id
+    assert store.read_manifest(run_id).state is RunState.RUNNING
+    assert store.read_owner(run_id).status == "exited"
+    assert reconcile_stale_run(store, run_id, process_alive=lambda _: False).outcome == "interrupted"
 
 
 def test_lifecycle_rejects_duplicate_yaml_mapping_keys(tmp_path: Path) -> None:

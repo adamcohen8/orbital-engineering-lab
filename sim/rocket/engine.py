@@ -6,7 +6,6 @@ import numpy as np
 
 from sim.dynamics.attitude.rigid_body import propagate_attitude_exponential_map
 from sim.dynamics.orbit.accelerations import OrbitContext
-from sim.dynamics.orbit.atmosphere import atmosphere_state_from_model
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.frames import frame_context_from_environment, transform_position, transform_state
 from sim.dynamics.orbit.propagator import OrbitPropagator, drag_plugin, j2_plugin, j3_plugin, j4_plugin, srp_plugin
@@ -22,7 +21,7 @@ from sim.rocket.models import (
     RocketState,
     RocketVehicleConfig,
 )
-from sim.rocket.navigation import _clip_scalar, _cross3, _norm3, rocket_air_relative_state_eci_m_s
+from sim.rocket.navigation import _clip_scalar, _cross3, _norm3, rocket_air_relative_state_eci_m_s, rocket_atmosphere_at
 from sim.rocket.touchdown import RocketTouchdown, locate_touchdown
 from sim.utils.geodesy import ecef_to_geodetic_deg_km, geodetic_to_ecef_km
 from sim.utils.quaternion import normalize_quaternion, quaternion_to_dcm_bn
@@ -588,15 +587,7 @@ class RocketAscentSimulator:
         mass_for_forces_kg = max(mass_start_kg, 1e-9)
         stage_separated = False
         pending_stage_separation = False
-        env = {"atmosphere_model": self.sim_cfg.atmosphere_model, **dict(self.sim_cfg.atmosphere_env)}
-        if self.sim_cfg.use_wgs84_geodesy:
-            env["geodetic_model"] = "wgs84"
-        atmos = atmosphere_state_from_model(
-            model=str(self.sim_cfg.atmosphere_model).lower(),
-            r_eci_km=s.position_eci_km,
-            t_s=s.t_s,
-            env=env,
-        )
+        env, atmos = rocket_atmosphere_at(s.position_eci_km, s.t_s, self.sim_cfg)
         ambient_pressure_pa = float(atmos["pressure_pa"])
 
         if stage_i < len(self._stage_dry):

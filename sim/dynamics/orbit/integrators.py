@@ -52,10 +52,12 @@ def combine_adaptive_step_info(method: str, items: list[AdaptiveStepInfo]) -> Ad
 
 
 def rk4_step_state(deriv_fn, t_s: float, x: np.ndarray, dt_s: float) -> np.ndarray:
-    k1 = deriv_fn(t_s, x)
+    x = np.asarray(x, dtype=float)
+    k1 = np.asarray(deriv_fn(t_s, x), dtype=float)
     k2 = deriv_fn(t_s + 0.5 * dt_s, x + 0.5 * dt_s * k1)
-    k3 = deriv_fn(t_s + 0.5 * dt_s, x + 0.5 * dt_s * k2)
-    k4 = deriv_fn(t_s + dt_s, x + dt_s * k3)
+    k2 = np.asarray(k2, dtype=float)
+    k3 = np.asarray(deriv_fn(t_s + 0.5 * dt_s, x + 0.5 * dt_s * k2), dtype=float)
+    k4 = np.asarray(deriv_fn(t_s + dt_s, x + dt_s * k3), dtype=float)
     return x + (dt_s / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
 
@@ -64,7 +66,7 @@ def rkf78_stage_trace(deriv_fn, t_s: float, x: np.ndarray, dt_s: float) -> list[
     stages: list[dict[str, np.ndarray | float | str]] = []
 
     def record(name: str, stage_t: float, stage_x: np.ndarray) -> np.ndarray:
-        k = deriv_fn(stage_t, stage_x)
+        k = np.asarray(deriv_fn(stage_t, stage_x), dtype=float)
         stages.append(
             {
                 "name": name,
@@ -349,28 +351,47 @@ def integrate_rkf78_hpop(
             return y_out, float(h_out), info
         return y_out, float(h_out)
 
-    dt_s = float(dt_s)
+    try:
+        dt_s = float(dt_s)
+        t_s = float(t_s)
+        y = np.asarray(x, dtype=float).copy()
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("HPOP RKF78 requires finite numeric time and state inputs.") from exc
     if not np.isfinite(dt_s):
         raise ValueError("dt_s must be finite.")
     if dt_s < 0.0:
         raise ValueError("dt_s must be non-negative.")
+    if not np.isfinite(t_s):
+        raise ValueError("t_s must be finite.")
+    if not np.all(np.isfinite(y)):
+        raise ValueError("HPOP RKF78 state must be finite.")
+    x_end = float(t_s + dt_s)
+    if not np.isfinite(x_end):
+        raise ValueError("HPOP RKF78 integration endpoint must be finite.")
+    if dt_s > 0.0 and x_end == t_s:
+        raise ValueError("HPOP RKF78 integration interval is below the time resolution at t_s.")
     tolerance = float(tolerance)
     if not np.isfinite(tolerance) or tolerance <= 0.0:
         raise ValueError("HPOP RKF78 tolerance must be positive and finite.")
     max_attempt_count = _validated_positive_integer(max_attempts, "max_attempts")
+    def _initial_step(value: float | None) -> float:
+        if value is None:
+            return 0.01
+        try:
+            candidate = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0.01
+        return candidate if np.isfinite(candidate) and candidate > 0.0 else 0.01
+
+    h = _initial_step(h_init)
     if dt_s == 0.0:
-        return _finish(np.array(x, dtype=float, copy=True), float(h_init if h_init is not None else 0.01), 0.0)
+        return _finish(y, h, 0.0)
 
     min_scale = 0.125
     max_scale = 4.0
     err_exponent = 1.0 / 7.0
 
     x_now = float(t_s)
-    x_end = float(t_s + dt_s)
-    h = float(h_init if h_init is not None else 0.01)
-    if h <= 0.0:
-        h = 0.01
-    y = np.array(x, dtype=float, copy=True)
     if h > (x_end - x_now):
         h = x_end - x_now
 
@@ -382,6 +403,10 @@ def integrate_rkf78_hpop(
             attempted_steps += 1
             h_attempt = float(h)
             y_trial, err_vec = rkf78_step(deriv_fn, x_now, y, h)
+            if not np.all(np.isfinite(y_trial)) or not np.all(np.isfinite(err_vec)):
+                raise ValueError(
+                    f"HPOP RKF78 produced a non-finite state or error at t={x_now:.9f}s."
+                )
             err = float(np.linalg.norm(err_vec))
             if err == 0.0:
                 scale = max_scale
@@ -412,7 +437,10 @@ def integrate_rkf78_hpop(
             )
 
         y = y_trial
-        x_now += h
+        x_next_time = x_now + h
+        if x_next_time == x_now:
+            raise ValueError("HPOP RKF78 step is below the time resolution at t_s.")
+        x_now = x_next_time
         h *= scale
         h_next = h
         if x_now >= x_end:
@@ -426,21 +454,37 @@ def integrate_rkf78_hpop(
 
 
 def dopri45_step(deriv_fn, t_s: float, x: np.ndarray, dt_s: float) -> tuple[np.ndarray, np.ndarray]:
-    k1 = deriv_fn(t_s, x)
-    k2 = deriv_fn(t_s + dt_s * 1 / 5, x + dt_s * (1 / 5) * k1)
-    k3 = deriv_fn(t_s + dt_s * 3 / 10, x + dt_s * (3 / 40 * k1 + 9 / 40 * k2))
-    k4 = deriv_fn(t_s + dt_s * 4 / 5, x + dt_s * (44 / 45 * k1 - 56 / 15 * k2 + 32 / 9 * k3))
-    k5 = deriv_fn(
-        t_s + dt_s * 8 / 9,
-        x + dt_s * (19372 / 6561 * k1 - 25360 / 2187 * k2 + 64448 / 6561 * k3 - 212 / 729 * k4),
+    x = np.asarray(x, dtype=float)
+    k1 = np.asarray(deriv_fn(t_s, x), dtype=float)
+    k2 = np.asarray(deriv_fn(t_s + dt_s * 1 / 5, x + dt_s * (1 / 5) * k1), dtype=float)
+    k3 = np.asarray(
+        deriv_fn(t_s + dt_s * 3 / 10, x + dt_s * (3 / 40 * k1 + 9 / 40 * k2)),
+        dtype=float,
     )
-    k6 = deriv_fn(
-        t_s + dt_s,
-        x + dt_s * (9017 / 3168 * k1 - 355 / 33 * k2 + 46732 / 5247 * k3 + 49 / 176 * k4 - 5103 / 18656 * k5),
+    k4 = np.asarray(
+        deriv_fn(t_s + dt_s * 4 / 5, x + dt_s * (44 / 45 * k1 - 56 / 15 * k2 + 32 / 9 * k3)),
+        dtype=float,
     )
-    k7 = deriv_fn(
-        t_s + dt_s,
-        x + dt_s * (35 / 384 * k1 + 500 / 1113 * k3 + 125 / 192 * k4 - 2187 / 6784 * k5 + 11 / 84 * k6),
+    k5 = np.asarray(
+        deriv_fn(
+            t_s + dt_s * 8 / 9,
+            x + dt_s * (19372 / 6561 * k1 - 25360 / 2187 * k2 + 64448 / 6561 * k3 - 212 / 729 * k4),
+        ),
+        dtype=float,
+    )
+    k6 = np.asarray(
+        deriv_fn(
+            t_s + dt_s,
+            x + dt_s * (9017 / 3168 * k1 - 355 / 33 * k2 + 46732 / 5247 * k3 + 49 / 176 * k4 - 5103 / 18656 * k5),
+        ),
+        dtype=float,
+    )
+    k7 = np.asarray(
+        deriv_fn(
+            t_s + dt_s,
+            x + dt_s * (35 / 384 * k1 + 500 / 1113 * k3 + 125 / 192 * k4 - 2187 / 6784 * k5 + 11 / 84 * k6),
+        ),
+        dtype=float,
     )
 
     x5 = x + dt_s * (35 / 384 * k1 + 500 / 1113 * k3 + 125 / 192 * k4 - 2187 / 6784 * k5 + 11 / 84 * k6)
@@ -480,6 +524,11 @@ def integrate_adaptive(
         raise ValueError("dt_s must be non-negative.")
     if not np.all(np.isfinite(x)):
         raise ValueError("Adaptive integrator state must be finite.")
+    t_end = float(t_s + dt_s)
+    if not np.isfinite(t_end):
+        raise ValueError("Adaptive integrator integration endpoint must be finite.")
+    if dt_s > 0.0 and t_end == t_s:
+        raise ValueError("Adaptive integrator interval is below the time resolution at t_s.")
 
     method_name = str(method).strip().lower()
     if method_name not in {"rkf78", "dopri5", "dopri45"}:
@@ -508,7 +557,11 @@ def integrate_adaptive(
     xk = x
     remain = dt_s
     h = min(dt_s, float(h_init if h_init is not None and h_init > 0.0 else 1.0))
-    min_h = max(1e-12, 1e-12 * max(1.0, abs(dt_s)))
+    # The lower bound is an absolute representable interval, not a fraction
+    # of the requested horizon.  Scaling it by ``dt_s`` can reject a valid
+    # long-arc integration merely because its local error controller needs a
+    # sub-second step near a high-curvature segment.
+    min_h = 1e-12
     steps = 0
     accepted_steps = 0
     rejected_steps = 0
@@ -521,13 +574,18 @@ def integrate_adaptive(
     while remain > 0.0 and steps < max_substep_count:
         h = min(h, remain)
         x_next, err = step_fn(deriv_fn, t, xk, h)
+        if not np.all(np.isfinite(x_next)) or not np.all(np.isfinite(err)):
+            raise ValueError(f"Adaptive integrator produced a non-finite state or error at t={t:.9f}s.")
         attempted_steps += 1
         scale = atol + rtol * np.maximum(np.abs(xk), np.abs(x_next))
         err_ratio = float(np.max(np.abs(err) / np.maximum(scale, 1e-14)))
         max_error_ratio = max(max_error_ratio, err_ratio)
 
         if err_ratio <= 1.0:
-            t += h
+            t_next = t + h
+            if t_next == t:
+                raise ValueError("Adaptive integrator step is below the time resolution at t_s.")
+            t = t_next
             xk = x_next
             remain -= h
             accepted_steps += 1
@@ -547,7 +605,7 @@ def integrate_adaptive(
                 )
         steps += 1
 
-    if remain > max(min_h, 1e-9 * max(1.0, abs(dt_s))):
+    if remain > 0.0:
         raise RuntimeError(
             f"Adaptive integrator exhausted {max_substep_count} internal substeps with {remain:.9e}s remaining."
         )

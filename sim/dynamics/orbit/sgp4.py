@@ -20,6 +20,13 @@ except Exception:  # pragma: no cover
 
 SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN = 225.0
 SGP4_DEEP_SPACE_MEAN_MOTION_THRESHOLD_REV_DAY = 1440.0 / SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN
+# Match the Vallado kernel's near-circular drag and propagation guards.
+_ECCENTRICITY_DRAG_THRESHOLD = 1.0e-4
+_MIN_PROPAGATED_ECCENTRICITY = 1.0e-6
+_PROPAGATED_ECCENTRICITY_ERROR_LIMIT = -1.0e-3
+_KEPLER_CORRECTION_TOLERANCE = 1.0e-12
+_KEPLER_CORRECTION_LIMIT = 0.95
+_DECAY_ERROR = "SGP4 error code 6: the satellite has decayed (corrected radius below one Earth radius)."
 
 
 @dataclass(frozen=True)
@@ -499,7 +506,10 @@ def sgp4_orbital_period_min(elements: TLEElements) -> float:
     theta2 = math.cos(math.radians(float(elements.inclination_deg))) ** 2
     beta2 = 1.0 - eccentricity * eccentricity
     beta = math.sqrt(beta2)
-    ck2 = 1.0826158e-3 / 2.0
+    # WGS-72 J2, matching the authoritative SGP4/SDP4 implementation and
+    # the native OGP backend. The previous rounded value (1.0826158e-3)
+    # produces material secular phase drift for high-eccentricity elements.
+    ck2 = 1.082616e-3 / 2.0
     x3thm1 = 3.0 * theta2 - 1.0
     del1 = 1.5 * ck2 * x3thm1 / ((a1 * a1) * beta * beta2)
     ao = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
@@ -559,10 +569,9 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
     ae = 1.0
     tothrd = 2.0 / 3.0
     xj3 = -2.53881e-6
-    e6a = 1.0e-6
     xkmper = 6378.135
     ge = 398600.8
-    ck2 = 1.0826158e-3 / 2.0
+    ck2 = 1.082616e-3 / 2.0
     ck4 = -3.0 * -1.65597e-6 / 8.0
 
     unsupported = sgp4_unsupported_reason(elements)
@@ -585,15 +594,14 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
     betao2 = 1.0 - eosq
     betao = math.sqrt(betao2)
     del1 = 1.5 * ck2 * x3thm1 / ((a1 * a1) * betao * betao2)
-    ao = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
-    delo = 1.5 * ck2 * x3thm1 / ((ao * ao) * betao * betao2)
+    a0 = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
+    delo = 1.5 * ck2 * x3thm1 / ((a0 * a0) * betao * betao2)
     xnodp = satdata["xno"] / (1.0 + delo)
-    aodp = ao / (1.0 - delo)
-
-    isimp = (aodp * (1.0 - satdata["eo"]) / ae) < (220.0 / xkmper + ae)
+    ao = (xke / xnodp) ** (2.0 / 3.0)
+    isimp = (ao * (1.0 - satdata["eo"]) / ae) < (220.0 / xkmper + ae)
     s4 = s
     qoms24 = qoms2t
-    perige = (aodp * (1.0 - satdata["eo"]) - ae) * xkmper
+    perige = (ao * (1.0 - satdata["eo"]) - ae) * xkmper
     if perige < 156.0:
         s4 = perige - 78.0
         if perige <= 98.0:
@@ -601,30 +609,31 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
         qoms24 = ((120.0 - s4) * ae / xkmper) ** 4
         s4 = s4 / xkmper + ae
 
-    pinvsq = 1.0 / ((aodp * aodp) * (betao2 * betao2))
-    tsi = 1.0 / (aodp - s4)
-    eta = aodp * satdata["eo"] * tsi
+    pinvsq = 1.0 / ((ao * ao) * (betao2 * betao2))
+    tsi = 1.0 / (ao - s4)
+    eta = ao * satdata["eo"] * tsi
     etasq = eta * eta
     eeta = satdata["eo"] * eta
     psisq = abs(1.0 - etasq)
     coef = qoms24 * (tsi**4)
     coef1 = coef / (psisq**3.5)
     c2 = coef1 * xnodp * (
-        aodp * (1.0 + 1.5 * etasq + eeta * (4.0 + etasq))
+        ao * (1.0 + 1.5 * etasq + eeta * (4.0 + etasq))
         + 0.75 * ck2 * tsi / psisq * x3thm1 * (8.0 + 3.0 * etasq * (8.0 + etasq))
     )
     c1 = satdata["bstar"] * c2
     sinio = math.sin(satdata["xincl"])
     a3ovk2 = -xj3 / ck2 * (ae**3)
-    c3 = 0.0 if abs(satdata["eo"]) < 1.0e-12 else coef * tsi * a3ovk2 * xnodp * ae * sinio / satdata["eo"]
+    nonsingular_drag = satdata["eo"] > _ECCENTRICITY_DRAG_THRESHOLD
+    c3 = coef * tsi * a3ovk2 * xnodp * ae * sinio / satdata["eo"] if nonsingular_drag else 0.0
     x1mth2 = 1.0 - theta2
-    c4 = 2.0 * xnodp * coef1 * aodp * betao2 * (
+    c4 = 2.0 * xnodp * coef1 * ao * betao2 * (
         eta * (2.0 + 0.5 * etasq)
         + satdata["eo"] * (0.5 + 2.0 * etasq)
         - 2.0
         * ck2
         * tsi
-        / (aodp * psisq)
+        / (ao * psisq)
         * (
             -3.0 * x3thm1 * (1.0 - 2.0 * eeta + etasq * (1.5 - 0.5 * eeta))
             + 0.75
@@ -633,7 +642,7 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
             * math.cos(2.0 * satdata["omegao"])
         )
     )
-    c5 = 2.0 * coef1 * aodp * betao2 * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
+    c5 = 2.0 * coef1 * ao * betao2 * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
     theta4 = theta2 * theta2
     temp1 = 3.0 * ck2 * pinvsq * xnodp
     temp2 = temp1 * ck2 * pinvsq
@@ -644,7 +653,7 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
     xhdot1 = -temp1 * cosio
     xnodot = xhdot1 + (0.5 * temp2 * (4.0 - 19.0 * theta2) + 2.0 * temp3 * (3.0 - 7.0 * theta2)) * cosio
     omgcof = satdata["bstar"] * c3 * math.cos(satdata["omegao"])
-    xmcof = 0.0 if abs(eeta) < 1.0e-12 else -(2.0 / 3.0) * coef * satdata["bstar"] * ae / eeta
+    xmcof = -(2.0 / 3.0) * coef * satdata["bstar"] * ae / eeta if nonsingular_drag else 0.0
     xnodcf = 3.5 * betao2 * xhdot1 * c1
     t2cof = 1.5 * c1
     xlcof_denominator = 1.0 + cosio
@@ -658,10 +667,10 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
     d2 = d3 = d4 = t3cof = t4cof = t5cof = 0.0
     if not isimp:
         c1sq = c1 * c1
-        d2 = 4.0 * aodp * tsi * c1sq
+        d2 = 4.0 * ao * tsi * c1sq
         temp = d2 * tsi * c1 / 3.0
-        d3 = (17.0 * aodp + s4) * temp
-        d4 = 0.5 * temp * aodp * tsi * (221.0 * aodp + 31.0 * s4) * c1
+        d3 = (17.0 * ao + s4) * temp
+        d4 = 0.5 * temp * ao * tsi * (221.0 * ao + 31.0 * s4) * c1
         t3cof = d2 + 2.0 * c1sq
         t4cof = 0.25 * (3.0 * d3 + c1 * (12.0 * d2 + 10.0 * c1sq))
         t5cof = 0.2 * (3.0 * d4 + 12.0 * c1 * d3 + 6.0 * d2 * d2 + 15.0 * c1sq * (2.0 * d2 + c1sq))
@@ -688,10 +697,11 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
         tempe = tempe + satdata["bstar"] * c5 * (math.sin(xmp) - sinmo)
         templ = templ + t3cof * tcube + tfour * (t4cof + tsince * t5cof)
 
-    a = aodp * (tempa * tempa)
+    a = ao * (tempa * tempa)
     e = satdata["eo"] - tempe
-    if a <= 0.0 or e < 0.0 or e >= 1.0:
+    if a <= 0.0 or e < _PROPAGATED_ECCENTRICITY_ERROR_LIMIT or e >= 1.0:
         return SGP4State(np.zeros(3), np.zeros(3), "SGP4 propagated orbit became invalid.")
+    e = max(e, _MIN_PROPAGATED_ECCENTRICITY)
     xl = xmp + omega + xnode + xnodp * templ
     beta = math.sqrt(1.0 - e * e)
     xn = xke / (a**1.5)
@@ -704,7 +714,6 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
 
     capu = _fmod2p(xlt - xnode)
     epw = capu
-    sinepw = cosepw = temp3 = temp4 = temp5 = temp6 = 0.0
     for _ in range(10):
         sinepw = math.sin(epw)
         cosepw = math.cos(epw)
@@ -712,13 +721,17 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
         temp4 = ayn * cosepw
         temp5 = axn * cosepw
         temp6 = ayn * sinepw
-        next_epw = (capu - temp4 + temp3 - epw) / (1.0 - temp5 - temp6) + epw
-        prev_epw = epw
-        epw = next_epw
-        if abs(next_epw - prev_epw) <= e6a:
+        correction = (capu - temp4 + temp3 - epw) / (1.0 - temp5 - temp6)
+        if abs(correction) >= _KEPLER_CORRECTION_LIMIT:
+            correction = math.copysign(_KEPLER_CORRECTION_LIMIT, correction)
+        epw += correction
+        if abs(correction) <= _KEPLER_CORRECTION_TOLERANCE:
             break
-    ecose = temp5 + temp6
-    esine = temp3 - temp4
+    # Evaluate the state at the accepted Kepler iterate.
+    sinepw = math.sin(epw)
+    cosepw = math.cos(epw)
+    ecose = axn * cosepw + ayn * sinepw
+    esine = axn * sinepw - ayn * cosepw
     elsq = axn * axn + ayn * ayn
     temp = 1.0 - elsq
     pl = a * temp
@@ -740,6 +753,8 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
     temp1 = ck2 * temp
     temp2 = temp1 * temp
     rk = r * (1.0 - 1.5 * temp2 * betal * x3thm1) + 0.5 * temp1 * x1mth2 * cos2u
+    if rk < 1.0:
+        return SGP4State(np.zeros(3), np.zeros(3), _DECAY_ERROR)
     uk = u - 0.25 * temp2 * x7thm1 * sin2u
     xnodek = xnode + 1.5 * temp2 * cosio * sin2u
     xinck = satdata["xincl"] + 1.5 * temp2 * cosio * sinio * cos2u
@@ -885,6 +900,7 @@ _SGP4_NUMBA_ERROR_MESSAGES = {
     3: "SGP4 eccentricity must be in [0, 1).",
     4: "SGP4 propagated orbit became invalid.",
     5: "SGP4 semi-latus rectum became invalid.",
+    6: _DECAY_ERROR,
 }
 
 
@@ -908,10 +924,9 @@ if njit is not None:
         ae = 1.0
         tothrd = 2.0 / 3.0
         xj3 = -2.53881e-6
-        e6a = 1.0e-6
         xkmper = 6378.135
         ge = 398600.8
-        ck2 = 1.0826158e-3 / 2.0
+        ck2 = 1.082616e-3 / 2.0
         ck4 = -3.0 * -1.65597e-6 / 8.0
         if xno <= 0.0:
             return 2
@@ -930,18 +945,17 @@ if njit is not None:
         betao2 = 1.0 - eosq
         betao = math.sqrt(betao2)
         del1 = 1.5 * ck2 * x3thm1 / ((a1 * a1) * betao * betao2)
-        ao = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
-        delo = 1.5 * ck2 * x3thm1 / ((ao * ao) * betao * betao2)
+        a0 = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
+        delo = 1.5 * ck2 * x3thm1 / ((a0 * a0) * betao * betao2)
         xnodp = xno / (1.0 + delo)
+        ao = (xke / xnodp) ** (2.0 / 3.0)
         period_min = (2.0 * math.pi) / xnodp
         if period_min >= SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN:
             return 1
-        aodp = ao / (1.0 - delo)
-
-        isimp = (aodp * (1.0 - eo) / ae) < (220.0 / xkmper + ae)
+        isimp = (ao * (1.0 - eo) / ae) < (220.0 / xkmper + ae)
         s4 = s
         qoms24 = qoms2t
-        perige = (aodp * (1.0 - eo) - ae) * xkmper
+        perige = (ao * (1.0 - eo) - ae) * xkmper
         if perige < 156.0:
             s4 = perige - 78.0
             if perige <= 98.0:
@@ -949,36 +963,37 @@ if njit is not None:
             qoms24 = ((120.0 - s4) * ae / xkmper) ** 4
             s4 = s4 / xkmper + ae
 
-        pinvsq = 1.0 / ((aodp * aodp) * (betao2 * betao2))
-        tsi = 1.0 / (aodp - s4)
-        eta = aodp * eo * tsi
+        pinvsq = 1.0 / ((ao * ao) * (betao2 * betao2))
+        tsi = 1.0 / (ao - s4)
+        eta = ao * eo * tsi
         etasq = eta * eta
         eeta = eo * eta
         psisq = abs(1.0 - etasq)
         coef = qoms24 * (tsi**4)
         coef1 = coef / (psisq**3.5)
         c2 = coef1 * xnodp * (
-            aodp * (1.0 + 1.5 * etasq + eeta * (4.0 + etasq))
+            ao * (1.0 + 1.5 * etasq + eeta * (4.0 + etasq))
             + 0.75 * ck2 * tsi / psisq * x3thm1 * (8.0 + 3.0 * etasq * (8.0 + etasq))
         )
         c1 = bstar * c2
         sinio = math.sin(xincl)
         a3ovk2 = -xj3 / ck2 * (ae**3)
-        c3 = 0.0 if abs(eo) < 1.0e-12 else coef * tsi * a3ovk2 * xnodp * ae * sinio / eo
+        nonsingular_drag = eo > _ECCENTRICITY_DRAG_THRESHOLD
+        c3 = coef * tsi * a3ovk2 * xnodp * ae * sinio / eo if nonsingular_drag else 0.0
         x1mth2 = 1.0 - theta2
-        c4 = 2.0 * xnodp * coef1 * aodp * betao2 * (
+        c4 = 2.0 * xnodp * coef1 * ao * betao2 * (
             eta * (2.0 + 0.5 * etasq)
             + eo * (0.5 + 2.0 * etasq)
             - 2.0
             * ck2
             * tsi
-            / (aodp * psisq)
+            / (ao * psisq)
             * (
                 -3.0 * x3thm1 * (1.0 - 2.0 * eeta + etasq * (1.5 - 0.5 * eeta))
                 + 0.75 * x1mth2 * (2.0 * etasq - eeta * (1.0 + etasq)) * math.cos(2.0 * omegao)
             )
         )
-        c5 = 2.0 * coef1 * aodp * betao2 * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
+        c5 = 2.0 * coef1 * ao * betao2 * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
         theta4 = theta2 * theta2
         temp1 = 3.0 * ck2 * pinvsq * xnodp
         temp2 = temp1 * ck2 * pinvsq
@@ -995,7 +1010,7 @@ if njit is not None:
         xhdot1 = -temp1 * cosio
         xnodot = xhdot1 + (0.5 * temp2 * (4.0 - 19.0 * theta2) + 2.0 * temp3 * (3.0 - 7.0 * theta2)) * cosio
         omgcof = bstar * c3 * math.cos(omegao)
-        xmcof = 0.0 if abs(eeta) < 1.0e-12 else -(2.0 / 3.0) * coef * bstar * ae / eeta
+        xmcof = -(2.0 / 3.0) * coef * bstar * ae / eeta if nonsingular_drag else 0.0
         xnodcf = 3.5 * betao2 * xhdot1 * c1
         t2cof = 1.5 * c1
         xlcof_denominator = 1.0 + cosio
@@ -1014,10 +1029,10 @@ if njit is not None:
         t5cof = 0.0
         if not isimp:
             c1sq = c1 * c1
-            d2 = 4.0 * aodp * tsi * c1sq
+            d2 = 4.0 * ao * tsi * c1sq
             temp = d2 * tsi * c1 / 3.0
-            d3 = (17.0 * aodp + s4) * temp
-            d4 = 0.5 * temp * aodp * tsi * (221.0 * aodp + 31.0 * s4) * c1
+            d3 = (17.0 * ao + s4) * temp
+            d4 = 0.5 * temp * ao * tsi * (221.0 * ao + 31.0 * s4) * c1
             t3cof = d2 + 2.0 * c1sq
             t4cof = 0.25 * (3.0 * d3 + c1 * (12.0 * d2 + 10.0 * c1sq))
             t5cof = 0.2 * (3.0 * d4 + 12.0 * c1 * d3 + 6.0 * d2 * d2 + 15.0 * c1sq * (2.0 * d2 + c1sq))
@@ -1044,10 +1059,11 @@ if njit is not None:
             tempe = tempe + bstar * c5 * (math.sin(xmp) - sinmo)
             templ = templ + t3cof * tcube + tfour * (t4cof + tsince * t5cof)
 
-        a = aodp * (tempa * tempa)
+        a = ao * (tempa * tempa)
         e = eo - tempe
-        if a <= 0.0 or e < 0.0 or e >= 1.0:
+        if a <= 0.0 or e < _PROPAGATED_ECCENTRICITY_ERROR_LIMIT or e >= 1.0:
             return 4
+        e = max(e, _MIN_PROPAGATED_ECCENTRICITY)
         xl = xmp + omega + xnode + xnodp * templ
         beta = math.sqrt(1.0 - e * e)
         xn = xke / (a**1.5)
@@ -1060,12 +1076,6 @@ if njit is not None:
 
         capu = (xlt - xnode) % (2.0 * math.pi)
         epw = capu
-        sinepw = 0.0
-        cosepw = 0.0
-        temp3 = 0.0
-        temp4 = 0.0
-        temp5 = 0.0
-        temp6 = 0.0
         for _ in range(10):
             sinepw = math.sin(epw)
             cosepw = math.cos(epw)
@@ -1073,13 +1083,16 @@ if njit is not None:
             temp4 = ayn * cosepw
             temp5 = axn * cosepw
             temp6 = ayn * sinepw
-            next_epw = (capu - temp4 + temp3 - epw) / (1.0 - temp5 - temp6) + epw
-            prev_epw = epw
-            epw = next_epw
-            if abs(next_epw - prev_epw) <= e6a:
+            correction = (capu - temp4 + temp3 - epw) / (1.0 - temp5 - temp6)
+            if abs(correction) >= _KEPLER_CORRECTION_LIMIT:
+                correction = math.copysign(_KEPLER_CORRECTION_LIMIT, correction)
+            epw += correction
+            if abs(correction) <= _KEPLER_CORRECTION_TOLERANCE:
                 break
-        ecose = temp5 + temp6
-        esine = temp3 - temp4
+        sinepw = math.sin(epw)
+        cosepw = math.cos(epw)
+        ecose = axn * cosepw + ayn * sinepw
+        esine = axn * sinepw - ayn * cosepw
         elsq = axn * axn + ayn * ayn
         temp = 1.0 - elsq
         pl = a * temp
@@ -1101,6 +1114,8 @@ if njit is not None:
         temp1 = ck2 * temp
         temp2 = temp1 * temp
         rk = r * (1.0 - 1.5 * temp2 * betal * x3thm1) + 0.5 * temp1 * x1mth2 * cos2u
+        if rk < 1.0:
+            return 6
         uk = u - 0.25 * temp2 * x7thm1 * sin2u
         xnodek = xnode + 1.5 * temp2 * cosio * sin2u
         xinck = xincl + 1.5 * temp2 * cosio * sinio * cos2u

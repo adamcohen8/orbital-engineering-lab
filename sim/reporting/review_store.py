@@ -20,7 +20,7 @@ from sim.plotting.style import get_oel_version
 from sim.review.generated_artifacts import clear_generated_review_artifacts
 from sim.utils.frames import eci_relative_to_ric_rect
 
-REVIEW_SCHEMA_VERSION = "0.13"
+REVIEW_SCHEMA_VERSION = "0.14"
 REVIEW_SCHEMA_COMPATIBILITY_POLICY = "stable_1_x_additive"
 REVIEW_SCHEMA_STABLE_TABLES = (
     "run_metadata",
@@ -98,8 +98,16 @@ def write_single_run_review_store(
     cfg = context.cfg
     if cfg.simulator.central_body != "earth":
         from sim.reporting.planetary_review import write_review
-        return write_review(payload=payload,context=context,artifacts=artifacts,
-                            config_json=config_json,config_sha256=config_sha256)
+
+        return write_review(
+            payload=payload,
+            context=context,
+            artifacts=artifacts,
+            config_json=config_json,
+            config_sha256=config_sha256,
+            writer=writer,
+            logical_output_dir=logical_output_dir,
+        )
     review_cfg = cfg.outputs.review
     if not bool(review_cfg.enabled):
         return {}
@@ -910,6 +918,43 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX idx_coverage_transitions_analysis_cell ON coverage_transitions(analysis_id, cell_index, time_s);
 
+        CREATE TABLE access_chain_summary (
+            analysis_id TEXT PRIMARY KEY,
+            available_duration_s REAL,
+            redundant_duration_s REAL,
+            available_fraction REAL,
+            path_count INTEGER,
+            horizon_start_s REAL,
+            horizon_end_s REAL
+        );
+
+        CREATE TABLE access_chain_windows (
+            analysis_id TEXT,
+            path_id TEXT,
+            start_s REAL,
+            end_s REAL,
+            start_evidence_json TEXT,
+            end_evidence_json TEXT,
+            PRIMARY KEY (analysis_id, path_id, start_s)
+        );
+
+        CREATE TABLE access_chain_segments (
+            analysis_id TEXT,
+            start_s REAL,
+            end_s REAL,
+            path_count INTEGER,
+            path_ids_json TEXT,
+            PRIMARY KEY (analysis_id, start_s)
+        );
+
+        CREATE TABLE access_chain_ranked_samples (
+            analysis_id TEXT,
+            time_s REAL,
+            path_id TEXT,
+            weakest_leg_margin_db REAL,
+            PRIMARY KEY (analysis_id, time_s)
+        );
+
         CREATE TABLE link_summary (
             analysis_id TEXT PRIMARY KEY,
             link_id TEXT,
@@ -1289,6 +1334,21 @@ def _insert_object_state_frame(conn: sqlite3.Connection, *, payload: dict[str, A
 
 
 def _insert_time_samples(conn: sqlite3.Connection, *, t_s: np.ndarray) -> None:
+    # Simulation histories use a one-dimensional float64 time vector.  Turn
+    # that common case into Python scalars in one conversion, while retaining
+    # the per-value validation path for unusual or malformed callers.
+    if (
+        type(t_s) is np.ndarray
+        and t_s.dtype == np.dtype(np.float64)
+        and t_s.ndim == 1
+        and np.all(np.isfinite(t_s))
+    ):
+        conn.executemany(
+            "INSERT INTO time_samples VALUES (?, ?)",
+            enumerate(t_s.tolist()),
+        )
+        return
+
     rows = []
     for i, t in enumerate(t_s):
         value = _finite_float(t)
@@ -1307,29 +1367,19 @@ def _insert_object_state(
     rows = []
     for object_id, hist in truth_hist.items():
         n = int(min(t_s.size, hist.shape[0]))
-        for i in range(n):
-            row = hist[i]
-            rows.append(
-                (
-                    i,
-                    _finite_float(t_s[i]),
-                    object_id,
-                    _state_value(row, 0),
-                    _state_value(row, 1),
-                    _state_value(row, 2),
-                    _state_value(row, 3),
-                    _state_value(row, 4),
-                    _state_value(row, 5),
-                    _state_value(row, 6),
-                    _state_value(row, 7),
-                    _state_value(row, 8),
-                    _state_value(row, 9),
-                    _state_value(row, 10),
-                    _state_value(row, 11),
-                    _state_value(row, 12),
-                    _state_value(row, 13),
-                )
-            )
+        if not (type(hist) is np.ndarray and hist.dtype == np.float64 and hist.ndim == 2):
+            for i in range(n):
+                row = hist[i]
+                rows.append((i, _finite_float(t_s[i]), object_id, *(_state_value(row, j) for j in range(14))))
+            continue
+        # Convert float64 slices in batches to bound temporary list storage.
+        # Nonfinite values and missing columns still serialize as SQL NULL.
+        padding = (None,) * max(0, 14 - hist.shape[1])
+        batch_size = 8_192
+        for start in range(0, n, batch_size):
+            for i, values in enumerate(hist[start : min(start + batch_size, n), :14].tolist(), start):
+                state_values = [value if math.isfinite(value) else None for value in values]
+                rows.append((i, _finite_float(t_s[i]), object_id, *state_values, *padding))
     conn.executemany(
         """
         INSERT INTO object_state VALUES (
@@ -1440,52 +1490,45 @@ def _batched_orbital_elements(states: np.ndarray) -> list[tuple[float, ...] | No
     if not bool(np.any(ordinary)):
         return output
 
-    with np.errstate(divide="ignore", invalid="ignore"):
-        inclination = np.arccos(np.clip(h[:, 2] / h_norm, -1.0, 1.0))
+    inclination = np.arctan2(node_norm, h[:, 2])
     raan = np.zeros(indices.size, dtype=float)
-    node_mask = node_norm > 1.0e-12
-    raan[node_mask] = np.arccos(np.clip(node[node_mask, 0] / node_norm[node_mask], -1.0, 1.0))
-    raan[node_mask & (node[:, 1] < 0.0)] = 2.0 * np.pi - raan[node_mask & (node[:, 1] < 0.0)]
+    node_mask = node_norm > 1.0e-12 * h_norm
+    raan[node_mask] = np.arctan2(node[node_mask, 1], node[node_mask, 0])
 
     argp = np.zeros(indices.size, dtype=float)
     argp_mask = node_mask & (eccentricity > 1.0e-10)
-    argp[argp_mask] = np.arccos(
-        np.clip(
-            np.sum(node[argp_mask] * eccentricity_vector[argp_mask], axis=1)
-            / (node_norm[argp_mask] * eccentricity[argp_mask]),
-            -1.0,
-            1.0,
-        )
+    argp_x = np.sum(node * eccentricity_vector, axis=1)
+    argp_y = np.zeros_like(h_norm)
+    np.divide(
+        np.sum(np.cross(node, eccentricity_vector) * h, axis=1),
+        h_norm,
+        out=argp_y,
+        where=h_norm > 0.0,
     )
-    argp[argp_mask & (eccentricity_vector[:, 2] < 0.0)] = (
-        2.0 * np.pi - argp[argp_mask & (eccentricity_vector[:, 2] < 0.0)]
-    )
+    argp[argp_mask] = np.arctan2(argp_y[argp_mask], argp_x[argp_mask])
 
     true_anomaly = np.zeros(indices.size, dtype=float)
     eccentric_mask = eccentricity > 1.0e-10
-    true_anomaly[eccentric_mask] = np.arccos(
-        np.clip(
-            np.sum(eccentricity_vector[eccentric_mask] * r[eccentric_mask], axis=1)
-            / (eccentricity[eccentric_mask] * radius[eccentric_mask]),
-            -1.0,
-            1.0,
-        )
+    true_anomaly_x = np.sum(eccentricity_vector * r, axis=1)
+    eccentric_cross_r = np.cross(eccentricity_vector, r)
+    true_anomaly_y = np.zeros_like(h_norm)
+    np.divide(
+        eccentric_cross_r[:, 0] * h[:, 0]
+        + eccentric_cross_r[:, 1] * h[:, 1]
+        + eccentric_cross_r[:, 2] * h[:, 2],
+        h_norm,
+        out=true_anomaly_y,
+        where=h_norm > 0.0,
     )
-    radial_velocity = np.sum(r * v, axis=1)
-    true_anomaly[eccentric_mask & (radial_velocity < 0.0)] = (
-        2.0 * np.pi - true_anomaly[eccentric_mask & (radial_velocity < 0.0)]
+    true_anomaly[eccentric_mask] = np.arctan2(
+        true_anomaly_y[eccentric_mask], true_anomaly_x[eccentric_mask]
     )
     circular_inclined = (~eccentric_mask) & node_mask
-    true_anomaly[circular_inclined] = np.arccos(
-        np.clip(
-            np.sum(node[circular_inclined] * r[circular_inclined], axis=1)
-            / (node_norm[circular_inclined] * radius[circular_inclined]),
-            -1.0,
-            1.0,
-        )
-    )
-    true_anomaly[circular_inclined & (r[:, 2] < 0.0)] = (
-        2.0 * np.pi - true_anomaly[circular_inclined & (r[:, 2] < 0.0)]
+    circular_true_anomaly_x = np.sum(node * r, axis=1)
+    circular_true_anomaly_y = h_norm * r[:, 2]
+    true_anomaly[circular_inclined] = np.arctan2(
+        circular_true_anomaly_y[circular_inclined],
+        circular_true_anomaly_x[circular_inclined],
     )
     circular_equatorial = (~eccentric_mask) & (~node_mask)
     true_anomaly[circular_equatorial] = np.arctan2(
@@ -2437,21 +2480,30 @@ def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload:
             reasons = list(object_payload.get("reason", []) or [])
             n = max(len(access), len(los), len(ranges), len(elevations), len(reasons))
             n = int(min(n, t_s.size))
+            if n <= 0:
+                continue
+            station_text = str(station_id)
+            object_text = str(object_id)
+            row_start = len(rows)
+            access_flags = []
             for i in range(n):
+                access_value = access[i] if i < len(access) else None
+                los_value = los[i] if i < len(los) else None
+                reason_value = reasons[i] if i < len(reasons) else None
+                access_flags.append(bool(access_value))
                 rows.append(
                     (
                         i,
                         _finite_float(t_s[i]),
-                        str(station_id),
-                        str(object_id),
-                        _bool_int(_list_get(access, i)),
-                        _bool_int(_list_get(los, i)),
-                        _float_or_none(_list_get(ranges, i)),
-                        _float_or_none(_list_get(elevations, i)),
-                        None if _list_get(reasons, i) is None else str(_list_get(reasons, i)),
+                        station_text,
+                        object_text,
+                        _bool_int(access_value),
+                        _bool_int(los_value),
+                        _float_or_none(ranges[i] if i < len(ranges) else None),
+                        _float_or_none(elevations[i] if i < len(elevations) else None),
+                        None if reason_value is None else str(reason_value),
                     )
                 )
-            access_flags = [bool(_list_get(access, i)) for i in range(n)]
             window_index = 0
             i = 0
             while i < n:
@@ -2462,10 +2514,18 @@ def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload:
                 while i + 1 < n and access_flags[i + 1]:
                     i += 1
                 end_i = i
-                window_ranges = [_float_or_none(_list_get(ranges, j)) for j in range(start_i, end_i + 1)]
-                window_elevations = [_float_or_none(_list_get(elevations, j)) for j in range(start_i, end_i + 1)]
-                finite_ranges = [value for value in window_ranges if value is not None]
-                finite_elevations = [value for value in window_elevations if value is not None]
+                finite_ranges = (
+                    rows[row_start + j][6]
+                    for j in range(start_i, end_i + 1)
+                    if rows[row_start + j][6] is not None
+                )
+                finite_elevations = (
+                    rows[row_start + j][7]
+                    for j in range(start_i, end_i + 1)
+                    if rows[row_start + j][7] is not None
+                )
+                minimum_range = min(finite_ranges, default=None)
+                maximum_elevation = max(finite_elevations, default=None)
                 start_s = _finite_float(t_s[start_i])
                 end_s = _finite_float(t_s[end_i])
                 first_no_access_s = _finite_float(t_s[end_i + 1]) if end_i + 1 < n else None
@@ -2476,16 +2536,16 @@ def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload:
                 )
                 window_rows.append(
                     (
-                        str(station_id),
-                        str(object_id),
+                        station_text,
+                        object_text,
                         window_index,
                         start_s,
                         end_s,
                         credited_duration_s,
                         int(start_i == 0),
                         int(end_i == n - 1),
-                        min(finite_ranges) if finite_ranges else None,
-                        max(finite_elevations) if finite_elevations else None,
+                        minimum_range,
+                        maximum_elevation,
                         (
                             "start_s/end_s are first/last retained access samples; duration_s is the "
                             "left-endpoint credited duration through first_no_access_sample_s when present"
@@ -2599,6 +2659,28 @@ def _insert_orbital_analysis(conn: sqlite3.Connection, *, payload: dict[str, Any
     conn.executemany("INSERT INTO link_samples VALUES (?, ?, ?, ?, ?, ?, ?)", link_sample_rows)
     conn.executemany("INSERT INTO link_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", link_window_rows)
     conn.executemany("INSERT INTO link_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", link_transition_rows)
+    for result in root.get("access_chains", []):
+        analysis_id = result["analysis_id"]
+        summary = result["summary"]
+        conn.execute("INSERT INTO access_chain_summary VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            analysis_id, summary["available_duration_s"], summary["redundant_duration_s"],
+            summary["available_fraction"], summary["path_count"],
+            summary["horizon_start_s"], summary["horizon_end_s"],
+        ))
+        conn.executemany("INSERT INTO access_chain_windows VALUES (?, ?, ?, ?, ?, ?)", (
+            (analysis_id, path["path_id"], row["start_s"], row["end_s"],
+             json.dumps(row["start_evidence"], sort_keys=True), json.dumps(row["end_evidence"], sort_keys=True))
+            for path in result["paths"] for row in path["windows"]
+        ))
+        conn.executemany("INSERT INTO access_chain_segments VALUES (?, ?, ?, ?, ?)", (
+            (analysis_id, row["start_s"], row["end_s"], len(row["path_ids"]), json.dumps(row["path_ids"]))
+            for row in result["segments"]
+        ))
+        conn.executemany("INSERT INTO access_chain_ranked_samples VALUES (?, ?, ?, ?)", (
+            (analysis_id, row["time_s"], row["path_id"], row["weakest_leg_margin_db"])
+            for row in result["ranked_samples"]
+        ))
+
 
 
 def _insert_impulsive_maneuvers(conn: sqlite3.Connection, *, payload: dict[str, Any]) -> None:
@@ -3088,6 +3170,10 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
             "coverage_samples": {"description": "Time-indexed whole-Earth covered-cell counts and fractions."},
             "coverage_intervals": {"description": "Sample-bounded, provider-refined, or censored cell coverage intervals."},
             "coverage_transitions": {"description": "Coverage acquisition/loss brackets and provider-refinement evidence."},
+            "access_chain_summary": {"description": "End-to-end access and redundancy duration by chain."},
+            "access_chain_windows": {"description": "Feasible per-path windows with limiting boundary evidence."},
+            "access_chain_segments": {"description": "Intervals with the same active path set, including outages."},
+            "access_chain_ranked_samples": {"description": "Best available path by weakest-leg margin at each ranked epoch."},
             "link_summary": {"description": "One provenance-bound summary row per directed link analysis."},
             "link_samples": {"description": "Time-indexed directed-link range, margin, availability, and reason."},
             "link_windows": {"description": "Directed-link availability windows with margin and volume evidence."},

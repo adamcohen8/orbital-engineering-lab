@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 from dataclasses import replace
 from typing import Any
 
@@ -20,7 +21,14 @@ from integrations.oel_mcp.execution import M4_RESOURCE_PROFILES
 from integrations.oel_mcp.fsw_authoring_registry import FSW_AUTHORING_TOOL_CONTRACTS, FSW_AUTHORING_TOOL_IDS
 from sim.review.animation_recipes import list_review_animation_recipes
 from sim.review.plot_recipes import list_review_plot_recipes
+from sim.review.precision import MAX_DECIMAL_PLACES
 from sim.review.scientific import operation_schema as scientific_operation_schema
+
+# Advertise imaging review when the local installation includes the evaluator.
+if importlib.util.find_spec("sim.imaging") is not None:
+    from sim.imaging.query import imaging_point_query_schema
+else:  # pragma: no cover - partial installation
+    imaging_point_query_schema = None
 
 PUBLIC_PROFILES = ("public_local", "direct_frontier_restricted")
 M4_LOCAL_PROFILES = ("public_local",)
@@ -163,10 +171,22 @@ INSPECT_RUN_RESULT_SCHEMA: dict[str, Any] = object_schema(
     ),
 )
 
+DECIMAL_PLACES_SCHEMA = {"type": "integer", "minimum": 0, "maximum": MAX_DECIMAL_PLACES}
+QUERY_PRECISION_PROPERTIES = {
+    "decimal_places": {
+        **DECIMAL_PLACES_SCHEMA,
+        "description": "Truncate floating-point output toward zero after SQL evaluation.",
+    },
+    "column_decimal_places": {"type": "object", "additionalProperties": DECIMAL_PLACES_SCHEMA,
+                              "description": "Decimal-place overrides keyed by exact output column name or alias."},
+}
+
 QUERY_REVIEW_RESULT_SCHEMA: dict[str, Any] = object_schema(
     {
         "output_dir": {"type": "string"},
         "review_store": {"const": "review/run.sqlite"},
+        "precision": object_schema({**QUERY_PRECISION_PROPERTIES, "mode": {"const": "truncate_toward_zero"}},
+                                   required=("mode", "column_decimal_places")),
         "sql": {"type": "string"},
         "columns": {"type": "array", "items": {"type": "string"}},
         "rows": {"type": "array", "items": {"type": "object"}},
@@ -189,6 +209,21 @@ QUERY_REVIEW_RESULT_SCHEMA: dict[str, Any] = object_schema(
         "units_semantics",
     ),
 )
+
+IMAGING_REVIEW_REQUEST_SCHEMA: dict[str, Any] | None = (
+    imaging_point_query_schema() if imaging_point_query_schema is not None else None
+)
+if IMAGING_REVIEW_REQUEST_SCHEMA is not None:
+    IMAGING_REVIEW_REQUEST_SCHEMA["description"] = (
+        "Typed read-only imaging point selection. Coordinates are WGS84 degrees; "
+        "time and quality selectors are evaluated against one derived product."
+    )
+
+IMAGING_REVIEW_RESULT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "description": "Content-bound imaging review result with point, collection, metric, and provenance fields.",
+    "additionalProperties": True,
+}
 
 INSPECT_STUDY_RESULT_SCHEMA: dict[str, Any] = object_schema(
     {
@@ -849,6 +884,7 @@ PUBLIC_TOOL_CONTRACTS: tuple[ToolContract, ...] = (
             handling_properties(
                 {
                     "output_dir": {"type": "string", "minLength": 1},
+                    **QUERY_PRECISION_PROPERTIES,
                     "sql": {"type": "string", "minLength": 1, "maxLength": 100_000},
                     "max_rows": {"type": "integer", "minimum": 1, "maximum": MAX_ROWS, "default": 100},
                     "max_vm_steps": {
@@ -889,6 +925,32 @@ PUBLIC_TOOL_CONTRACTS: tuple[ToolContract, ...] = (
                                       "receipt_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"}}},
         limits={"max_review_store_bytes": MAX_REVIEW_STORE_BYTES},
     ),
+    *((
+        ToolContract(
+            tool_id="oel.review_imaging.v1",
+            title="Query OEL imaging evidence",
+            description=(
+                "Read typed EO or SAR imaging evidence from a completed-run derived product, "
+                "including literal-point best-resolution selections."
+            ),
+            risk_class="R0_read",
+            oel_api="sim.review.query_imaging",
+            maturity="supported",
+            install_profile="mcp",
+            deployment_profiles=M4_LOCAL_PROFILES,
+            data_classes=("run_evidence", "imaging_evidence"),
+            writes=False,
+            input_schema=object_schema(
+                handling_properties({
+                    "output_dir": {"type": "string", "minLength": 1},
+                    "request": IMAGING_REVIEW_REQUEST_SCHEMA,
+                }),
+                required=("output_dir", "request", "handling"),
+            ),
+            result_schema=IMAGING_REVIEW_RESULT_SCHEMA,
+            limits={"max_review_store_bytes": MAX_REVIEW_STORE_BYTES, "read_only": True},
+        ),
+    ) if IMAGING_REVIEW_REQUEST_SCHEMA is not None else ()),
     ToolContract(
         tool_id="oel.plan_run.v1",
         title="Plan a bounded OEL scenario run",

@@ -40,6 +40,7 @@ def reentry_scalar_metrics_kernel(
     dt_s: float,
     previous_heat_load_j_m2: float,
     earth_rotation_rad_s: float = EARTH_ROT_RATE_RAD_S,
+    previous_heat_rate_w_m2: float = np.nan,
 ) -> np.ndarray:
     v_rel = atmosphere_relative_velocity_eci_km_s_kernel(r_eci_km, v_eci_km_s, earth_rotation_rad_s)
     speed_m_s = 1000.0 * np.sqrt(np.dot(v_rel, v_rel))
@@ -49,7 +50,9 @@ def reentry_scalar_metrics_kernel(
     drag_decel_m_s2 *= speed_m_s * speed_m_s
     heat_rate_w_m2 = heat_rate_coefficient * np.sqrt(rho / max(nose_radius_m, 1e-9)) * speed_m_s**3
     prev_heat = previous_heat_load_j_m2 if np.isfinite(previous_heat_load_j_m2) else 0.0
-    heat_load_j_m2 = prev_heat + max(dt_s, 0.0) * max(heat_rate_w_m2, 0.0)
+    end_rate = max(heat_rate_w_m2, 0.0)
+    start_rate = max(previous_heat_rate_w_m2, 0.0) if np.isfinite(previous_heat_rate_w_m2) else end_rate
+    heat_load_j_m2 = prev_heat + max(dt_s, 0.0) * 0.5 * (start_rate + end_rate)
     out = np.empty(6, dtype=np.float64)
     out[0] = speed_m_s
     out[1] = q_dyn_pa

@@ -132,6 +132,19 @@ def test_problem_rejects_unknown_sites_and_unbounded_work() -> None:
         ConstellationDesignProblem.from_mapping(invalid_longitude)
 
 
+@pytest.mark.parametrize("integration_step_s", [0.001, 5.0e-324])
+def test_integration_budget_covers_all_members_and_applies_before_solving(integration_step_s: float) -> None:
+    problem = _problem()
+    normalized = ConstellationDesignProblem.from_mapping(problem)
+    problem["propagation"]["integration_step_s"] = integration_step_s
+    with pytest.raises(ConstellationDesignError, match="public bound.*RK4 integration steps"):
+        ConstellationDesignProblem.from_mapping(problem)
+
+    normalized.propagation["integration_step_s"] = integration_step_s
+    with pytest.raises(ConstellationDesignError, match="public bound.*RK4 integration steps"):
+        solve_constellation_design(normalized)
+
+
 def test_solve_is_deterministic_and_retains_transparent_ranking_evidence() -> None:
     problem = ConstellationDesignProblem.from_mapping(_problem())
     first = solve_constellation_design(problem)

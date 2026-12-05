@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 
 from sim.dynamics.orbit.integrators import AdaptiveStepInfo
@@ -20,12 +22,17 @@ class PlanetaryForcePlan:
         cr=0.0,
         srp_area_m2=0.0,
         numeric_backend="rust",
+        object_id=None,
     ):
         if numeric_backend != "rust":
             raise ValueError(
                 "Planetary ONP uses the Rust backend; select numeric_backend=rust"
             )
         self.environment = environment
+        materials = environment.selections.get("yarkovsky", {})
+        if materials and object_id is None:
+            raise ValueError("PlanetaryForcePlan requires object_id for a per-object Yarkovsky selection")
+        self.yarkovsky = materials.get(object_id)
         self.mass_kg, self.cd, self.drag_area_m2, self.cr, self.srp_area_m2 = map(
             float, (mass_kg, cd, drag_area_m2, cr, srp_area_m2)
         )
@@ -42,6 +49,13 @@ class PlanetaryForcePlan:
             f"third_body_{b['target_center_id']}"
             for b in self.environment.selections["third_bodies"]
         ]
+        if "schwarzschild" in self.environment.selections:
+            names.append("schwarzschild")
+        if self.yarkovsky is not None:
+            if self.yarkovsky.get("diurnal", True):
+                names.append("yarkovsky")
+            if self.yarkovsky.get("seasonal", False):
+                names.append("seasonal_yarkovsky")
         if self.environment.additional_gravity is not None:
             names += [f"additional_gravity_{b['target_center_id']}" for b in self.environment.additional_gravity.sources]
         return np.asarray(total), {
@@ -62,11 +76,14 @@ class PlanetaryPropagator:
     def __init__(self, plan, settings):
         self.plan = plan
         self.integrator = settings.get("integrator", "rk4")
-        self.atol, self.rtol = settings.get("adaptive_atol", 1.0e-10), settings.get(
-            "adaptive_rtol", 1.0e-10
-        )
+        atol, rtol = settings.get("adaptive_atol"), settings.get("adaptive_rtol")
+        self.atol = 1.0e-10 if atol is None else float(atol)
+        self.rtol = 1.0e-10 if rtol is None else float(rtol)
         self.last_adaptive_info = None
-        self.substep_s = settings.get("orbit_substep_s")
+        substep = settings.get("orbit_substep_s")
+        self.substep_s = None if substep is None else float(substep)
+        if self.substep_s is not None and (not math.isfinite(self.substep_s) or self.substep_s <= 0.0):
+            raise ValueError("Planetary orbit_substep_s must be positive and finite")
 
     def propagate(self, x, dt_s, t_s):
         if self.substep_s is not None and dt_s > self.substep_s:
@@ -74,7 +91,7 @@ class PlanetaryPropagator:
             state = np.asarray(x, dtype=float)
             time = float(t_s)
             while remaining > 1e-10:
-                step = min(float(self.substep_s), remaining)
+                step = min(self.substep_s, remaining)
                 state = self._propagate_segment(state, step, time)
                 time += step
                 remaining -= step
@@ -87,8 +104,8 @@ class PlanetaryPropagator:
             float(t_s),
             float(dt_s),
             self.integrator,
-            float(self.atol),
-            float(self.rtol),
+            self.atol,
+            self.rtol,
         )
         if self.integrator != "rk4":
             self.last_adaptive_info = AdaptiveStepInfo(

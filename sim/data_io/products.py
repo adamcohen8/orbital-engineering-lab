@@ -11,7 +11,7 @@ from sim.interchange.ccsds_odm import OdmCovariance, OdmHeader, OdmMetadata, Opm
 from .common import digest, read_text, source_receipt, strict_json
 from .contracts import DataIOError, Trajectory
 from .properties import physical_at_sample
-from .time import at, creation_time, format_time, parse_time
+from .time import at, creation_time, format_time, parse_time, review_elapsed_si_seconds
 
 
 def opm_from_trajectory(t: Trajectory, *, sample_index: int, maneuvers=()) -> OpmMessage:
@@ -294,12 +294,13 @@ def opm_from_review_maneuvers(completed_run, *, object_id, sample_index=0):
         if workspace.evidence_identity()["sha256"] != before["sha256"]:
             raise DataIOError("Review changed during maneuver selection.")
     maneuvers = []
-    for row in result.rows:
+    event_times = review_elapsed_si_seconds(selection.trajectory.epoch, [row["time_s"] for row in result.rows])
+    for row, event_time in zip(result.rows, event_times, strict=True):
         if row["frame"] not in {"ECI", "eci"}:
             raise DataIOError("Impulsive review maneuver requires canonical ECI vectors.")
         maneuvers.append(
             {
-                "MAN_EPOCH_IGNITION": format_time(at(selection.trajectory.epoch, row["time_s"])),
+                "MAN_EPOCH_IGNITION": format_time(at(selection.trajectory.epoch, event_time)),
                 "MAN_DURATION": "0",
                 "MAN_DELTA_MASS": "0",
                 "MAN_REF_FRAME": "EME2000",

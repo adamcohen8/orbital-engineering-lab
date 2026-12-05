@@ -2,11 +2,13 @@ from __future__ import annotations
 
 import numpy as np
 
-from sim.utils.vector_math import dot3
-
 
 def _two_body_accel(r: np.ndarray, mu_km3_s2: float, accel_cmd_eci_km_s2: np.ndarray) -> np.ndarray:
-    r2 = dot3(r, r)
+    # Keep the fixed three-term reduction local to this hot stage evaluator.
+    # It has the same scalar conversion and operation order as ``dot3`` while
+    # avoiding a Python helper call and the second pass over the vector.
+    rx, ry, rz = map(float, r)
+    r2 = rx * rx + ry * ry + rz * rz
     if r2 == 0.0:
         return np.array(accel_cmd_eci_km_s2, dtype=float)
     r_norm = float(np.sqrt(r2))

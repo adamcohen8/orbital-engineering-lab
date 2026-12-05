@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 
 from sim.acceleration.settings import acceleration_context_from_config, acceleration_settings_from_config
-from sim.aero import resolve_vehicle_aero_properties
+from sim.aero import AeroState, resolve_vehicle_aero_properties
 from sim.config import (
     SimulationScenarioConfig,
     configured_objects,
@@ -32,10 +32,13 @@ from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping
 from sim.dynamics.orbit.spherical_harmonics import configure_spherical_harmonics_env
 from sim.dynamics.orbit.tle import tle_block_initialization_metadata
 from sim.dynamics.reentry import (
+    HEATING_METRIC_KEYS,
     REENTRY_METRIC_KEYS,
     ReentryObjectProperties,
+    atmospheric_flow_for_state,
+    heating_object_ids,
+    record_atmospheric_sample,
     reentry_config_from_dynamics,
-    reentry_metrics_for_state,
 )
 from sim.execution.collisions import SphericalCollisionStepper
 from sim.execution.object_step_coordinator import ObjectStepCoordinator
@@ -54,12 +57,18 @@ from sim.numeric_backend import normalize_numeric_backend
 from sim.reporting.run_payload_assembly import SingleRunPayloadAssembler, _SingleRunPayloadParts
 from sim.resource_limits import (
     HistoryMemoryEstimate,
+    SimulationMemoryBudgetError,
     _planned_step_count,
     _simulation_completion_tolerance_s,
     enforce_history_memory_budget,
     estimate_history_memory_from_config,
 )
-from sim.rocket.navigation import build_rocket_nav_state
+from sim.rocket.navigation import (
+    atmosphere_relative_velocity_rocket_eci_m_s,
+    build_rocket_nav_state,
+    rocket_atmosphere_at,
+    rocket_atmosphere_environment,
+)
 from sim.runtime_support import (
     AgentRuntime,
     _apply_relative_cislunar_init_from_reference,
@@ -76,6 +85,7 @@ from sim.runtime_support import (
 )
 from sim.single_run_support import (
     _BudgetedControllerProxy,
+    _check_reentry_or_impact,
     _DecisionContext,
     _DecisionContextBuilder,
     _KnowledgeSynchronizer,
@@ -95,6 +105,14 @@ logger = logging.getLogger(__name__)
 OBJECT_WORKER_BUDGET_ENV = "OEL_OBJECT_WORKER_BUDGET"
 CAMPAIGN_WORKER_COUNT_ENV = "OEL_CAMPAIGN_WORKER_COUNT"
 TOTAL_PROCESS_BUDGET_ENV = "OEL_TOTAL_PROCESS_BUDGET"
+
+
+class _StepInputError(ValueError):
+    """An invalid step argument rejected before advancing runtime state."""
+
+
+class _StepHistoryBudgetError(SimulationMemoryBudgetError):
+    """A history growth request rejected before advancing runtime state."""
 
 
 def _effective_propagation_method(cfg: SimulationScenarioConfig, agent_cfg: Any) -> str:
@@ -530,6 +548,10 @@ class _SingleRunEngine:
             if self.rocket is not None
             else {}
         )
+        self.heating_metric_hists = {
+            aid: {key: np.full(self.n, np.nan) for key in HEATING_METRIC_KEYS}
+            for aid in heating_object_ids(dynamics_cfg, self.agents.keys())
+        }
         self.reentry_metric_hists = {
             aid: {key: np.full(self.n, np.nan) for key in REENTRY_METRIC_KEYS}
             for aid in self.reentry_object_ids
@@ -722,34 +744,43 @@ class _SingleRunEngine:
         )
 
     def _record_reentry_metrics(self, *, aid: str, truth: StateTruth, sample_index: int, dt_s: float) -> None:
-        if aid not in self.reentry_metric_hists:
+        entry = self.reentry_metric_hists.get(aid)
+        heating = self.heating_metric_hists.get(aid)
+        if entry is None and heating is None:
             return
-        altitude_km = altitude_km_from_eci(truth.position_eci_km, truth.t_s, env=self.base_environment)
-        active = bool(altitude_km <= self.reentry_cfg.begin_altitude_km)
-        self.reentry_active_by_object[aid] = bool(self.reentry_active_by_object.get(aid, False) or active)
-        prev_heat = 0.0
-        prev_heat_rate: float | None = None
-        if sample_index > 0:
-            prev_heat = float(self.reentry_metric_hists[aid]["heat_load_j_m2"][sample_index - 1])
-            prev_heat_rate = float(self.reentry_metric_hists[aid]["heat_rate_w_m2"][sample_index - 1])
-        metrics = reentry_metrics_for_state(
-            r_eci_km=truth.position_eci_km,
-            v_eci_km_s=truth.velocity_eci_km_s,
-            t_s=truth.t_s,
-            dt_s=dt_s,
-            cfg=self.reentry_cfg,
-            props=self._reentry_properties_for_agent(aid, self.agents[aid], truth),
-            env=self.base_environment,
-            active=active,
-            previous_heat_load_j_m2=prev_heat,
-            previous_heat_rate_w_m2=prev_heat_rate,
-        )
-        for key, value in metrics.items():
-            if key in self.reentry_metric_hists[aid]:
-                self.reentry_metric_hists[aid][key][sample_index] = float(value)
+        agent = self.agents[aid]
+        env = self.base_environment
+        altitude = altitude_km_from_eci(truth.position_eci_km, truth.t_s, env=env)
+        entry_active = entry is not None and altitude <= self.reentry_cfg.begin_altitude_km
+        flow = None
+        if entry_active or heating is not None:
+            sim_cfg = None if agent.rocket_sim is None else agent.rocket_sim.sim_cfg
+            if sim_cfg is not None and sim_cfg.aero.enabled:
+                _, atmos = rocket_atmosphere_at(truth.position_eci_km, truth.t_s, sim_cfg)
+                velocity = atmosphere_relative_velocity_rocket_eci_m_s(
+                    position_eci_km=truth.position_eci_km, velocity_eci_km_s=truth.velocity_eci_km_s,
+                    t_s=truth.t_s, sim_cfg=sim_cfg, state=agent.rocket_state,
+                )
+                flow = AeroState.from_air_velocity(atmos["density_kg_m3"], velocity)
+            else:
+                # A rocket using the orbital drag plugin follows the rotating
+                # atmosphere (without rocket wind) and its density override.
+                flow_env = rocket_atmosphere_environment(sim_cfg) if sim_cfg is not None else env
+                flow = atmospheric_flow_for_state(
+                    truth.position_eci_km, truth.velocity_eci_km_s, truth.t_s, self.reentry_cfg, flow_env,
+                    model=flow_env.get("atmosphere_model"),
+                )
 
-    def _estimate_history_memory(self) -> HistoryMemoryEstimate:
-        return estimate_history_memory_from_config(self.cfg, samples=int(max(self.n, 0)))
+        if entry is not None:
+            self.reentry_active_by_object[aid] |= entry_active
+        record_atmospheric_sample(
+            altitude_km=altitude, entry_active=entry_active, flow=flow, cfg=self.reentry_cfg,
+            props=self._reentry_properties_for_agent(aid, agent, truth), dt_s=dt_s, index=sample_index,
+            entry=entry, heating=heating,
+        )
+
+    def _estimate_history_memory(self, *, samples: int | None = None) -> HistoryMemoryEstimate:
+        return estimate_history_memory_from_config(self.cfg, samples=self.n if samples is None else samples)
 
     @property
     def total_steps(self) -> int:
@@ -1424,18 +1455,35 @@ class _SingleRunEngine:
 
         k = int(self.current_index)
         t = float(self.t_s[k])
-        if self.ground_segment is not None and dt_s is not None and float(dt_s) != self.dt:
-            raise ValueError("ground_segment requires the configured fixed simulator.dt_s")
         step_dt = self.dt if dt_s is None else float(dt_s)
+        if self.ground_segment is not None and step_dt != self.dt:
+            raise _StepInputError("ground_segment requires the configured fixed simulator.dt_s")
         if not np.isfinite(step_dt) or step_dt <= 0.0:
-            raise ValueError("step dt_s must be positive.")
+            raise _StepInputError("step dt_s must be positive.")
         remaining_s = max(float(self.cfg.simulator.duration_s) - t, 0.0)
         step_dt = min(step_dt, remaining_s)
         if step_dt <= 0.0:
             return self.snapshot(include_flight_software=False)
+        # A regular run owns a nominal ``dt`` grid.  Advancing that grid by
+        # repeated ``t + dt`` additions can accumulate a few ulps of drift;
+        # when an attitude/orbit owner then splits the interval, the drift is
+        # exposed as a spurious sub-ulp final segment.  Use the exact planned
+        # grid endpoint when the current sample is still on that grid.  A
+        # caller-supplied interval (including deployment boundaries) breaks
+        # the grid and deliberately keeps the cumulative-clock path below.
         t_next = float(t + step_dt)
+        if dt_s is None:
+            global_step = int(self.sample_offset + k)
+            nominal_t = float(global_step * self.dt)
+            nominal_next = min(
+                float(self.cfg.simulator.duration_s),
+                float((global_step + 1) * self.dt),
+            )
+            if t == nominal_t and nominal_next > t:
+                t_next = nominal_next
+                step_dt = t_next - t
         if not t_next > t:
-            raise ValueError("step dt_s is too small to advance simulation time at the current epoch.")
+            raise _StepInputError("step dt_s is too small to advance simulation time at the current epoch.")
 
         step_wall_t0 = perf_counter()
         compact_t0 = perf_counter()
@@ -1464,7 +1512,10 @@ class _SingleRunEngine:
                 # propagated during the interval that follows it.
                 return self.step(dt_s=min(deployment_times) - t)
         capacity_t0 = perf_counter()
-        self._ensure_sample_capacity(k + 1)
+        try:
+            self._ensure_sample_capacity(k + 1)
+        except SimulationMemoryBudgetError as exc:
+            raise _StepHistoryBudgetError(str(exc)) from exc
         self.runtime_profiler.record_stage("history_capacity", perf_counter() - capacity_t0)
         self.t_s[k + 1] = t_next
         self._time_dependent_env_cache = {}
@@ -1477,6 +1528,8 @@ class _SingleRunEngine:
                         _deploy_from_rocket(agent, self.rocket, t)
                         if agent.active and agent.truth is not None:
                             _write_state_truth(self.truth_hist[agent.object_id][k, :], agent.truth)
+                            if agent.truth.resource_state is not None:
+                                self.resource_hist.setdefault(agent.object_id, []).append(dict(agent.truth.resource_state))
                             if agent.belief is not None:
                                 self._ensure_belief_hist_width(agent.object_id, agent.belief.state.size)
                                 self.belief_hist[agent.object_id][k, : agent.belief.state.size] = agent.belief.state
@@ -1661,14 +1714,8 @@ class _SingleRunEngine:
                 t_s=t_next, object_id=touchdown_result.object_id, contact=touchdown_result.rocket_touchdown,
             )
             self._emit_step_callback(self.current_index)
-        elif self.termination_monitor.check_reentry(t_s=t_next):
-            self.runtime_profiler.record_stage("termination_check", perf_counter() - termination_check_t0)
-            self.runtime_profiler.record_stage("step_wall", perf_counter() - step_wall_t0)
-            return self.snapshot(include_flight_software=False) if return_snapshot else {}
-        elif self.termination_monitor.check_earth_impact(t_s=t_next):
-            self.runtime_profiler.record_stage("termination_check", perf_counter() - termination_check_t0)
-            self.runtime_profiler.record_stage("step_wall", perf_counter() - step_wall_t0)
-            return self.snapshot(include_flight_software=False) if return_snapshot else {}
+        else:
+            _check_reentry_or_impact(self.termination_monitor, t_s=t_next)
         self.runtime_profiler.record_stage("termination_check", perf_counter() - termination_check_t0)
         self.runtime_profiler.record_stage("step_wall", perf_counter() - step_wall_t0)
         return self.snapshot(include_flight_software=False) if return_snapshot else {}

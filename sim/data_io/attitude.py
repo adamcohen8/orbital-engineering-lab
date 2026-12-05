@@ -62,6 +62,10 @@ def _flatten_apm(raw):
             continue
         if value and not value.startswith("COMMENT") and "=" in value:
             key, item = (part.strip() for part in value.split("=", 1))
+            if key in {"Q1", "Q2", "Q3", "QC"} and section != "QUAT":
+                raise DataIOError("APM quaternion components belong inside the QUAT block.")
+            if key in {"ANGVEL_FRAME", "ANGVEL_X", "ANGVEL_Y", "ANGVEL_Z"} and section != "ANGVEL":
+                raise DataIOError("APM angular velocity fields belong inside the ANGVEL block.")
             if key in {"REF_FRAME_A", "REF_FRAME_B"}:
                 if section not in {"QUAT", "ANGVEL"}:
                     raise DataIOError("APM endpoint frames belong inside an attitude data block.")

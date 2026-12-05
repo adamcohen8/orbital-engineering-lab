@@ -2,6 +2,9 @@ from __future__ import annotations
 
 import math
 import sys
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
+from numbers import Integral
 from typing import Any
 
 from sim.config.scenario.models import (
@@ -37,6 +40,75 @@ def _as_dict(value: Any, section_name: str) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError(f"Section '{section_name}' must be a mapping/object.")
     return dict(value)
+
+
+def _load_unique_yaml(text: str) -> Any:
+    try:
+        import yaml
+    except Exception as exc:
+        raise RuntimeError(
+            "PyYAML is required to load simulation YAML configs. Install with `pip install pyyaml`."
+        ) from exc
+
+    merge_tag = "tag:yaml.org,2002:merge"
+    value_tag = "tag:yaml.org,2002:value"
+    merge_key = object()
+
+    # PyYAML's pure-Python SafeLoader spends most of its time in the scanner
+    # and parser for the many small mappings in a scenario.  The C-backed
+    # loader implements the same SafeConstructor and resolver contracts, so
+    # retain our duplicate/merge guard while using the native parser when the
+    # optional extension is available.  The pure-Python loader remains the
+    # portable fallback for minimal installations and for preserving the
+    # established exception type and message on malformed input.
+    class _UniqueKeyLoaderMixin:
+        def __init__(self, stream: str) -> None:
+            super().__init__(stream)
+            self.checked_mappings: set[Any] = set()
+
+        def flatten_mapping(self, node: Any) -> None:
+            # Check each authored mapping before PyYAML expands merges, including
+            # inline sources and anchors already visited in another mapping.
+            if node not in self.checked_mappings:
+                self.checked_mappings.add(node)
+                authored_keys: set[Any] = set()
+                for key_node, _ in node.value:
+                    if key_node.tag == merge_tag:
+                        key = merge_key
+                    elif key_node.tag == value_tag:
+                        key = key_node.value
+                    else:
+                        key = self.construct_object(key_node)
+                    try:
+                        duplicate = key in authored_keys
+                    except TypeError as exc:
+                        raise ValueError("YAML mapping keys must be hashable.") from exc
+                    if duplicate:
+                        label = key_node.value if key is merge_key else key
+                        mark = key_node.start_mark
+                        location = "" if mark is None else f" at line {mark.line + 1}, column {mark.column + 1}"
+                        raise ValueError(f"Duplicate YAML mapping key {label!r}{location}.")
+                    authored_keys.add(key)
+            super().flatten_mapping(node)
+
+    class _UniqueKeySafeLoader(_UniqueKeyLoaderMixin, yaml.SafeLoader):
+        pass
+
+    c_loader = getattr(yaml, "CSafeLoader", None)
+    if c_loader is None:
+        return yaml.load(text, Loader=_UniqueKeySafeLoader)
+
+    class _UniqueKeyCSafeLoader(_UniqueKeyLoaderMixin, c_loader):
+        pass
+
+    try:
+        return yaml.load(text, Loader=_UniqueKeyCSafeLoader)
+    except (yaml.YAMLError, ValueError, TypeError):
+        # C and Python loaders share the public SafeConstructor contract, but
+        # parser/composer failures can differ across PyYAML builds.  Re-run
+        # through the historical loader so invalid configurations keep the
+        # exact exception class and message that callers already receive.
+        return yaml.load(text, Loader=_UniqueKeySafeLoader)
 
 
 _UnsupportedAliasMap = dict[str, tuple[str, str]]
@@ -108,6 +180,7 @@ def _parse_bool(value: Any, field_name: str) -> bool:
     raise ValueError(f"{field_name} must be a boolean true/false value, not {value!r}.")
 
 
+@lru_cache(maxsize=256)
 def _is_bool_like_key(key: str) -> bool:
     normalized = key.strip().lower()
     if normalized in {
@@ -176,7 +249,7 @@ def _parse_float(value: Any, field_name: str) -> float:
         raise ValueError(f"{field_name} must be a finite number, not {value!r}.")
     try:
         out = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{field_name} must be a finite number.") from exc
     if not math.isfinite(out):
         raise ValueError(f"{field_name} must be a finite number.")
@@ -187,10 +260,19 @@ def _parse_int(value: Any, field_name: str) -> int:
     """Parse an integer-valued scalar without silently truncating fractions."""
     if isinstance(value, bool):
         raise ValueError(f"{field_name} must be an integer, not {value!r}.")
-    out = _parse_float(value, field_name)
-    if not out.is_integer():
-        raise ValueError(f"{field_name} must be an integer, not {value!r}.")
-    return int(out)
+    if isinstance(value, Integral):
+        return int(value)
+    numeric = _parse_float(value, field_name)
+    if isinstance(value, str):
+        try:
+            exact = Decimal(value)
+        except InvalidOperation as exc:
+            raise ValueError(f"{field_name} must be an integer, not {value!r}.") from exc
+        if exact == exact.to_integral_value():
+            return int(exact)
+    elif numeric.is_integer():
+        return int(numeric)
+    raise ValueError(f"{field_name} must be an integer, not {value!r}.")
 
 
 def _parse_optional_float(value: Any, field_name: str) -> float | None:
@@ -205,6 +287,7 @@ def _validate_integer_multiple(
     denominator: float,
     numerator_name: str,
     denominator_name: str,
+    hint: str = "",
 ) -> None:
     ratio = numerator / denominator
     if not math.isfinite(ratio):
@@ -222,10 +305,10 @@ def _validate_integer_multiple(
     # with the magnitude of the quotient.  A relative tolerance can accept a
     # genuine half-step once sample counts become large.
     tol = min(0.25, max(1.0e-12, 8.0 * math.ulp(max(1.0, abs(ratio)))))
-    if abs(ratio - nearest) > tol:
+    if nearest < 1 or abs(ratio - nearest) > tol:
         raise ValueError(
             f"{numerator_name} must be an integer multiple of {denominator_name}; "
-            f"got {numerator_name}={numerator:g}, {denominator_name}={denominator:g}."
+            f"got {numerator_name}={numerator:g}, {denominator_name}={denominator:g}.{hint}"
         )
 
 
@@ -234,12 +317,14 @@ def _validate_sim_timing(out: SimulatorSection) -> None:
         raise ValueError("simulator.dt_s must be positive.")
     if out.duration_s <= 0.0:
         raise ValueError("simulator.duration_s must be positive.")
-    _validate_integer_multiple(
-        numerator=out.duration_s,
-        denominator=out.dt_s,
-        numerator_name="simulator.duration_s",
-        denominator_name="simulator.dt_s",
-    )
+    if out.end_jd_utc is None:
+        _validate_integer_multiple(
+            numerator=out.duration_s,
+            denominator=out.dt_s,
+            numerator_name="simulator.duration_s",
+            denominator_name="simulator.dt_s",
+            hint=" For a fixed UTC stop, use simulator.initial_jd_utc and simulator.end_jd_utc instead of duration_s.",
+        )
 
     dynamics = dict(out.dynamics or {})
     timing_fields = (

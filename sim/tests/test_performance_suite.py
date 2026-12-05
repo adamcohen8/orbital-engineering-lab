@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 import yaml
 
 from sim.performance import load_performance_manifest, physics_payload_hash, run_performance_suite
@@ -16,6 +17,7 @@ from sim.performance.suite import (
     _reset_scenario_measurement_caches,
     _scenario_work_counts,
     _simulated_duration_s,
+    main,
 )
 
 
@@ -44,6 +46,57 @@ def test_full_path_manifest_covers_distinct_runtime_families() -> None:
             "adaptive_high_fidelity",
             "monte_carlo_orchestration",
         } <= names
+
+
+def test_performance_suite_rejects_nonmatching_filters_without_writing_output(tmp_path: Path) -> None:
+    output = tmp_path / "benchmark"
+    manifest = load_performance_manifest()
+    case = manifest.cases[0]
+    other_category = next(item.category for item in manifest.cases if item.category != case.category)
+
+    with pytest.raises(ValueError, match="Unknown performance cases"):
+        run_performance_suite(case_names={"missing_case"}, output_dir=output)
+    with pytest.raises(ValueError, match="Unknown performance categories"):
+        run_performance_suite(categories={"missing_category"}, output_dir=output)
+    with pytest.raises(ValueError, match="No performance cases match"):
+        run_performance_suite(case_names={case.name}, categories={other_category}, output_dir=output)
+
+    assert not output.exists()
+
+
+def test_performance_cli_returns_nonzero_for_unknown_category(tmp_path: Path, capsys) -> None:
+    output = tmp_path / "benchmark"
+
+    with pytest.raises(SystemExit) as error:
+        main(["--category", "missing_category", "--output-dir", str(output)])
+
+    assert error.value.code == 2
+    assert "Unknown performance categories: missing_category" in capsys.readouterr().err
+    assert not output.exists()
+
+
+def test_performance_suite_preserves_explicitly_skipped_cases(tmp_path: Path) -> None:
+    source = tmp_path / "performance.yaml"
+    source.write_text(
+        yaml.safe_dump(
+            {
+                "default_profile": "smoke",
+                "profiles": {"smoke": {}},
+                "cases": [{"name": "external_reference", "external": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    output = tmp_path / "benchmark"
+
+    with pytest.raises(ValueError, match="Unknown performance profile"):
+        run_performance_suite(source, profile="missing_profile", output_dir=output)
+    assert not output.exists()
+
+    report = run_performance_suite(source, case_names={"external_reference"}, output_dir=output)
+
+    assert report["cases_skipped"] == 1
+    assert report["cases"][0]["status"] == "skipped"
 
 
 def test_cr3bp_performance_case_is_explicitly_trajectory_only() -> None:

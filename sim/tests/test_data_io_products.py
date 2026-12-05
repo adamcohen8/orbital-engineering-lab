@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -110,3 +111,122 @@ def test_historical_review_impulses_become_a_new_opm(tmp_path):
     message, receipt = opm_from_review_maneuvers(run, object_id="SAT")
     assert float(message.maneuvers[0]["MAN_DV_1"]) == 0.001
     assert receipt["maneuver_ids"] == ["impulse-1"]
+
+
+def _civil_review_engine(run, *, initial_jd_utc=2460310.5, duration_s=40):
+    from sim.config import scenario_config_from_dict
+    from sim.single_run import _SingleRunEngine
+
+    config = scenario_config_from_dict(
+        {
+            "scenario_name": "civil_oem_review",
+            "objects": {
+                "satellite": {
+                    "kind": "satellite",
+                    "runtime_profile": "trajectory_only",
+                    "initial_state": {"position_eci_km": [7000, 0, 0], "velocity_eci_km_s": [0, 7.5, 0]},
+                }
+            },
+            "simulator": {
+                "initial_jd_utc": initial_jd_utc,
+                "duration_s": duration_s,
+                "dt_s": 10,
+                "dynamics": {"orbit": {"numeric_backend": "python"}, "attitude": {"enabled": False}},
+            },
+            "outputs": {
+                "output_dir": str(run),
+                "review": {"enabled": True, "detail": "standard"},
+                "plots": {"enabled": False},
+                "stats": {"save_full_log": False, "print_summary": False},
+            },
+        }
+    )
+    return _SingleRunEngine(config)
+
+
+def test_review_oem_export_requires_a_single_continuous_orbit_arc(tmp_path):
+    from sim.ccsds import CcsdsOemError, export_completed_run_oem
+    from sim.data_io.api import export_review, read_data
+    from sim.data_io.review import read_review
+    from sim.data_io.trajectory import TrajectorySampler
+
+    run = tmp_path / "run"
+    engine = _civil_review_engine(run)
+    engine.step()
+    engine.step()
+    impulse = engine.apply_impulse("satellite", [0, 2, 0], maneuver_id="test-impulse")
+    engine.run()
+
+    trajectory = read_review(run).trajectory
+    assert trajectory.metadata["discontinuity_sample_indices"] == [2]
+    sampler = TrajectorySampler(trajectory, max_gap_s=10)
+    assert sampler.state_at(20) == pytest.approx(impulse["post_state_eci"])
+    with pytest.raises(DataIOError, match="declared trajectory discontinuity"):
+        sampler.state_at(19)
+    with pytest.raises(CcsdsOemError, match="cannot span an impulsive maneuver"):
+        export_completed_run_oem(run, output_path=tmp_path / "legacy.oem")
+    assert not (tmp_path / "legacy.oem").exists()
+
+    for format in ("oem-kvn", "oem-xml"):
+        target = tmp_path / f"{format}.oem"
+        with pytest.raises(DataIOError, match="continuous trajectory segments"):
+            export_review(run, target, format=format, start_s=10, stop_s=20)
+        assert not target.exists()
+        before = tmp_path / f"{format}-before.oem"
+        export_review(run, before, format=format, stop_s=10)
+        assert len(read_data(before, format=format).segments[0].states) == 2
+        after = tmp_path / f"{format}-after.oem"
+        export_review(run, after, format=format, start_s=20)
+        assert read_data(after, format=format).segments[0].states[0].velocity_km_s == pytest.approx(
+            impulse["post_state_eci"][3:]
+        )
+        export_review(run, target, format=format, sample_index=2)
+        selected = read_data(target, format=format).segments[0].states
+        assert len(selected) == 1
+        assert selected[0].velocity_km_s == pytest.approx(impulse["post_state_eci"][3:])
+
+
+def test_review_oem_preserves_scalar_utc_on_either_side_of_a_leap_second(tmp_path):
+    from sim.ccsds import CcsdsOemError, export_completed_run_oem, read_oem_kvn
+    from sim.data_io.api import export_review, read_data
+    from sim.data_io.time import parse_time
+    from sim.dynamics.orbit.epoch import datetime_to_julian_date
+
+    initial_jd_utc = datetime_to_julian_date(datetime(2016, 12, 31, 23, 59, 45, tzinfo=timezone.utc))
+    after_jd_utc = datetime_to_julian_date(datetime(2017, 1, 1, 0, 0, 5, tzinfo=timezone.utc))
+    across = tmp_path / "across"
+    _civil_review_engine(across, initial_jd_utc=initial_jd_utc).run()
+    legacy = tmp_path / "legacy.oem"
+    with pytest.raises(CcsdsOemError, match="cannot span a UTC leap second"):
+        export_completed_run_oem(across, output_path=legacy)
+    assert not legacy.exists()
+
+    before = tmp_path / "before"
+    after = tmp_path / "after"
+    _civil_review_engine(before, initial_jd_utc=initial_jd_utc, duration_s=10).run()
+    _civil_review_engine(after, initial_jd_utc=after_jd_utc, duration_s=20).run()
+    legacy_before = tmp_path / "legacy-before.oem"
+    legacy_after = tmp_path / "legacy-after.oem"
+    export_completed_run_oem(before, output_path=legacy_before)
+    export_completed_run_oem(after, output_path=legacy_after)
+    before_epochs = [parse_time(row.epoch).tai_seconds for row in read_oem_kvn(legacy_before).segments[0].states]
+    after_epochs = [parse_time(row.epoch).tai_seconds for row in read_oem_kvn(legacy_after).segments[0].states]
+    assert before_epochs[-1] - before_epochs[0] == 10
+    assert after_epochs[-1] - after_epochs[0] == 20
+
+    for format in ("oem-kvn", "oem-xml"):
+        output = tmp_path / f"{format}.oem"
+        with pytest.raises(DataIOError, match="cannot span a UTC leap second"):
+            export_review(across, output, format=format, start_s=10, stop_s=20)
+        assert not output.exists()
+        export_review(across, output, format=format, stop_s=10)
+        rows = read_data(output, format=format).segments[0].states
+        assert [parse_time(row.epoch).tai_seconds for row in rows] == before_epochs
+        output = tmp_path / f"{format}-after.oem"
+        export_review(across, output, format=format, start_s=20)
+        rows = read_data(output, format=format).segments[0].states
+        assert [parse_time(row.epoch).tai_seconds for row in rows] == pytest.approx(after_epochs, rel=0, abs=5e-5)
+        output = tmp_path / f"{format}-singleton.oem"
+        export_review(across, output, format=format, sample_index=2)
+        rows = read_data(output, format=format).segments[0].states
+        assert [parse_time(row.epoch).tai_seconds for row in rows] == pytest.approx(after_epochs[:1], rel=0, abs=5e-5)

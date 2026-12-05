@@ -12,8 +12,8 @@ the documented domain workflow first.
 
 ## Run the canonical example
 
-This example runs all three real public workflows and creates one lifecycle
-bundle per capability:
+This example runs trajectory targeting, conjunction assessment, and mission
+scheduling, then creates a lifecycle bundle for each capability.
 
 ```bash
 .venv/bin/python examples/python/study_lifecycle_three_domains.py \
@@ -230,4 +230,4 @@ The versioned records, strict local CLI/Python API, identity replay,
 comparison, schema, and small canonical studies are public. The lifecycle does
 not provide managed execution, team review/signoff, customer data governance,
 or hosted collaboration. Local campaign workflows remain separate producers.
-Hosted service infrastructure and the Manifold remain private.
+Hosted service infrastructure and the OEL Manifold remain private.

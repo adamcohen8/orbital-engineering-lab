@@ -5,6 +5,8 @@ import json
 import sqlite3
 import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -472,6 +474,103 @@ def test_review_store_supports_workspace_paths_with_spaces(tmp_path: Path) -> No
         workspace.query("UPDATE run_metadata SET scenario_name = 'changed'")
 
 
+def test_frozen_workspace_reuses_query_snapshot_and_recovers_after_failure(tmp_path: Path) -> None:
+    review_dir = tmp_path / "review"
+    review_dir.mkdir()
+    with sqlite3.connect(review_dir / "run.sqlite") as connection:
+        connection.execute("CREATE TABLE run_metadata (scenario_name TEXT, detail TEXT)")
+        connection.execute("INSERT INTO run_metadata VALUES ('frozen-query', 'long-review-value')")
+    (review_dir / "schema.json").write_text("{}", encoding="utf-8")
+
+    with ReviewWorkspace.open(tmp_path, protected=False) as workspace:
+        workspace.freeze_source()
+        owner_result = workspace.query("SELECT scenario_name FROM run_metadata")
+        owner_connection = workspace._frozen_query_connections.get(threading.get_ident())
+        assert owner_connection is not None
+        with workspace.frozen_query_batch():
+            first = workspace.query("SELECT scenario_name FROM run_metadata")
+            connection = workspace._frozen_query_connections.get(threading.get_ident())
+            second = workspace.query("SELECT scenario_name FROM run_metadata")
+
+            assert connection is not None
+            assert workspace._frozen_query_connections[threading.get_ident()] is connection
+            assert first == second
+            assert first.rows == owner_result.rows
+            with pytest.raises(ReviewQueryError):
+                workspace.query("SELECT detail FROM run_metadata", max_value_bytes=4)
+            assert workspace.query("SELECT detail FROM run_metadata").rows == [
+                {"detail": "long-review-value"}
+            ]
+            with pytest.raises(ReviewQueryError):
+                workspace.query(
+                    "WITH RECURSIVE loop(value) AS (SELECT 1 UNION ALL SELECT value + 1 FROM loop) "
+                    "SELECT value FROM loop",
+                    max_vm_steps=1_000,
+                )
+            assert workspace.query("SELECT scenario_name FROM run_metadata").rows == first.rows
+
+        assert not workspace._frozen_query_connections
+
+        assert connection is not None
+        with pytest.raises(sqlite3.ProgrammingError):
+            connection.execute("SELECT 1")
+
+
+def test_frozen_query_batch_owns_connections_for_concurrent_readers(tmp_path: Path) -> None:
+    review_dir = tmp_path / "review"
+    review_dir.mkdir()
+    with sqlite3.connect(review_dir / "run.sqlite") as connection:
+        connection.execute("CREATE TABLE run_metadata (scenario_name TEXT)")
+        connection.execute("INSERT INTO run_metadata VALUES ('threaded-frozen-query')")
+    (review_dir / "schema.json").write_text("{}\n", encoding="utf-8")
+    barrier = threading.Barrier(2)
+
+    with ReviewWorkspace.open(tmp_path, protected=False) as workspace:
+        with workspace.frozen_query_batch():
+            def read() -> list[dict[str, object]]:
+                barrier.wait(timeout=2.0)
+                return workspace.query("SELECT scenario_name FROM run_metadata").rows
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                rows = list(pool.map(lambda _: read(), range(2)))
+
+            assert rows == [[{"scenario_name": "threaded-frozen-query"}]] * 2
+            assert len(workspace._frozen_query_connections) == 2
+        assert not workspace._frozen_query_connections
+
+
+def test_workspace_close_waits_for_active_frozen_query(tmp_path: Path) -> None:
+    review_dir = tmp_path / "review"
+    review_dir.mkdir()
+    with sqlite3.connect(review_dir / "run.sqlite") as connection:
+        connection.execute("CREATE TABLE run_metadata (scenario_name TEXT)")
+        connection.execute("INSERT INTO run_metadata VALUES ('active-frozen-query')")
+    (review_dir / "schema.json").write_text("{}\n", encoding="utf-8")
+    entered = threading.Event()
+    release = threading.Event()
+    closed = threading.Event()
+
+    workspace = ReviewWorkspace.open(tmp_path, protected=False)
+    def hold_query() -> None:
+        with workspace.frozen_query_batch():
+            with workspace._query_connection() as _connection:
+                entered.set()
+                release.wait(timeout=2.0)
+
+    reader = threading.Thread(target=hold_query)
+    reader.start()
+    assert entered.wait(timeout=2.0)
+    closer = threading.Thread(target=lambda: (workspace.close(), closed.set()))
+    closer.start()
+    assert not closed.wait(timeout=0.05)
+    release.set()
+    reader.join(timeout=2.0)
+    closer.join(timeout=2.0)
+    assert not reader.is_alive()
+    assert not closer.is_alive()
+    assert closed.is_set()
+
+
 def test_single_run_review_store_writes_all_configured_relative_pairs(tmp_path: Path) -> None:
     raw = _review_store_config(tmp_path)
     raw["scenario_name"] = "review_store_multi_pair"
@@ -582,6 +681,37 @@ def test_saved_review_queries_have_machine_readable_contract() -> None:
         assert "read-only SELECT/WITH" in str(exc)
     else:  # pragma: no cover - defensive assertion branch
         raise AssertionError("SavedReviewQuery accepted mutating SQL")
+
+
+@pytest.mark.parametrize("frame_source", ["recorded", "missing_row", "legacy"])
+def test_saved_state_queries_bind_recorded_frame_and_preserve_legacy_columns(tmp_path, capsys, frame_source):
+    from sim.review.__main__ import main
+    from sim.tests.data_io_helpers import make_review
+
+    run = make_review(tmp_path / "run", frame="cr3bp_rotating")
+    if frame_source != "recorded":
+        with sqlite3.connect(run / "review" / "run.sqlite") as conn:
+            if frame_source == "legacy":
+                conn.execute("DROP TABLE object_state_frame")
+            else:
+                conn.execute("DELETE FROM object_state_frame")
+
+    with ReviewWorkspace.open(run) as workspace:
+        for name in ("object_final_state", "passive_final_state", "object_state_first_last"):
+            query = SAVED_REVIEW_QUERIES[name]
+            original = workspace.query(query.sql)
+            qualified = query.for_workspace(workspace)
+            assert main([str(run), "--saved-query", name, "--json"]) == 0
+            result = json.loads(capsys.readouterr().out)
+            if frame_source == "legacy":
+                assert qualified == query
+                assert result["columns"] == original.columns
+                assert result["rows"] == original.rows
+            else:
+                frame = "cr3bp_rotating" if frame_source == "recorded" else None
+                assert result["columns"] == [*original.columns, "state_frame"]
+                assert result["rows"] == [{**row, "state_frame": frame} for row in original.rows]
+                assert "object_state_frame" in qualified.source_tables
 
 
 def test_review_burn_events_use_applied_interval_boundaries() -> None:
@@ -784,6 +914,22 @@ def test_review_store_writes_attitude_error_history_and_saved_query(tmp_path: Pa
             "FROM attitude_error ORDER BY time_s LIMIT 1"
         ).fetchone()
     assert desired == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+
+def test_attitude_error_first_last_orders_by_time_with_sample_tiebreaker() -> None:
+    with sqlite3.connect(":memory:") as connection:
+        _create_schema(connection)
+        connection.executemany(
+            "INSERT INTO attitude_error VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                (2, 2.0, "sat", 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 20.0, 20.0),
+                (0, 0.0, "sat", 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                (1, 1.0, "sat", 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 10.0, 10.0),
+            ],
+        )
+        rows = connection.execute(SAVED_REVIEW_QUERIES["attitude_error_first_last"].sql).fetchall()
+
+    assert [(row[1], row[2], row[3]) for row in rows] == [(0, 0.0, 0.0), (2, 2.0, 20.0)]
 
 
 def test_review_store_writes_frame_provenance(tmp_path: Path) -> None:
@@ -1182,6 +1328,31 @@ def test_capsule_only_plot_plan_and_evidence_manifest_use_logical_identity(tmp_p
     assert manifest["compressed_exists"] is True
     assert manifest["capsule_manifest_exists"] is True
     assert len(manifest["logical_sha256"]) == 64
+
+
+def test_rerun_without_review_retires_only_the_prior_owned_review_capsule(tmp_path: Path) -> None:
+    from sim.review.workspace import ReviewStoreNotFoundError
+
+    cfg = _review_store_config(tmp_path)
+    SimulationSession.from_config(SimulationConfig.from_dict(cfg)).run()
+    review_dir = tmp_path / "review"
+    database = review_dir / "run.sqlite"
+    create_evidence_capsule(database, remove_original=True)
+    note = review_dir / "independent.txt"
+    note.write_text("separately archived evidence")
+    create_evidence_capsule(note, remove_original=True)
+
+    cfg["scenario_name"] = "rerun_without_review"
+    cfg["outputs"]["review"]["enabled"] = False
+    result = SimulationSession.from_config(SimulationConfig.from_dict(cfg)).run()
+
+    assert result.summary["scenario_name"] == "rerun_without_review"
+    with pytest.raises(ReviewStoreNotFoundError):
+        ReviewWorkspace.open(tmp_path)
+    assert not (review_dir / "run.sqlite.gz").exists()
+    manifest = json.loads((review_dir / "evidence_capsule.json").read_text())
+    assert [entry["logical_path"] for entry in manifest["artifacts"]] == ["independent.txt"]
+    assert (review_dir / "independent.txt.gz").is_file()
 
 
 def test_evidence_plotter_histogram_heatmap_and_helpful_errors(tmp_path: Path) -> None:

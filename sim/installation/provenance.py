@@ -6,11 +6,16 @@ import os
 from pathlib import Path
 from typing import Any
 
-from sim.project_version import source_project_version
+from sim.project_version import installed_project_version, source_project_version
 
 
 def execution_provenance() -> dict[str, Any]:
-    version = os.environ.get("OEL_ENGINE_VERSION", "").strip() or source_project_version() or "unknown"
+    version = (
+        os.environ.get("OEL_ENGINE_VERSION", "").strip()
+        or source_project_version()
+        or installed_project_version()
+        or "unknown"
+    )
     disposition = os.environ.get("OEL_INSTALLATION_DISPOSITION", "").strip() or "developer"
     payload: dict[str, Any] = {
         "schema_version": "oel.execution-provenance.v1",

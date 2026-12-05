@@ -15,6 +15,7 @@ from sim.estimation.covariance_calibration import (
 )
 from sim.estimation.orbit_od_covariance import consider_parameter_covariance, propagate_joint_covariance
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
+from sim.estimation.residual_audit import build_residual_audit
 
 
 def test_svd_preserves_weak_full_rank_direction_and_rejects_nullspace():
@@ -45,6 +46,36 @@ def test_degenerate_fit_has_no_finite_covariance():
     )
     assert result.covariance_native is None
     assert result.covariance_evidence["status"] == "unavailable_rank_deficient"
+
+
+def test_residual_scaled_covariance_requires_positive_data_degrees_of_freedom():
+    parameters = ParameterSet([EstimatedParameter("a", 0), EstimatedParameter("b", 0)])
+    target = np.array([1.0, 2.0])
+
+    def residual(x):
+        return x - target
+
+    scaled = solve_batch_least_squares(parameters, residual, covariance_scale_policy="residual")
+    absolute = solve_batch_least_squares(parameters, residual, covariance_scale_policy="absolute")
+
+    assert scaled.success and absolute.success
+    np.testing.assert_allclose(scaled.x_native, target)
+    np.testing.assert_allclose(absolute.covariance_native, np.eye(2))
+    assert scaled.covariance_native is None
+    assert scaled.data_covariance_native is None
+    assert scaled.covariance_evidence["status"] == "unavailable_insufficient_residual_dof"
+    with pytest.raises(ValueError, match="positive residual degrees of freedom"):
+        covariance_from_jacobian(np.eye(2), np.zeros(2), scale_policy="residual")
+
+
+def test_underdetermined_fit_does_not_report_a_finite_condition_number():
+    parameters = ParameterSet([EstimatedParameter("a", 0), EstimatedParameter("b", 0)])
+    result = solve_batch_least_squares(parameters, lambda x: np.array([x[0] - 1.0]))
+    observability = result.diagnostics["observability"]
+
+    assert observability["data_rank"] == 1
+    assert observability["data_condition_number"] is None
+    assert observability["augmented_condition_number"] is None
 
 
 def test_noise_multiplier_does_not_inflate_the_prior():
@@ -178,6 +209,88 @@ def test_innovation_checks_detect_correlations_even_with_correct_terminal_nis():
         values[:, t] = 0.8 * values[:, t - 1] + 0.6 * values[:, t]
     report = innovation_diagnostics(values, np.ones((300, 40, 1, 1)), trial_ids=range(300))
     assert not report["checks"]["innovation_whiteness"]
+
+
+def test_innovation_whiteness_does_not_hide_one_colored_arc_in_pooled_summary():
+    rng = np.random.default_rng(301)
+    values = rng.normal(size=(100, 100, 1))
+    innovations = rng.normal(size=100)
+    values[0, 0, 0] = innovations[0]
+    for index in range(1, 100):
+        values[0, index, 0] = 0.95 * values[0, index - 1, 0] + np.sqrt(1.0 - 0.95**2) * innovations[index]
+
+    report = innovation_diagnostics(
+        values,
+        np.broadcast_to(np.eye(1), (100, 100, 1, 1)),
+        trial_ids=range(100),
+        minimum_members=2,
+    )
+
+    # The pooled correlation is diluted by the 99 white arcs, but the
+    # independent-member family gate must still expose the colored arc.
+    assert report["pooled_lag1"][0] < report["lag1_limit"]
+    assert report["per_member_lag1"][0][0] > report["per_member_lag1_limit"]
+    assert not report["checks"]["innovation_whiteness"]
+
+
+def test_residual_summary_surfaces_nonfinite_values_instead_of_dropping_them():
+    audit = build_residual_audit(
+        [
+            {"whitened_residual": 1.0},
+            {"whitened_residual": float("nan")},
+            {"whitened_residual": 2.0},
+        ]
+    )
+
+    overall = audit["overall"]
+    assert overall["residual_count"] == 2
+    assert overall["nonfinite_count"] == 1
+    assert overall["whiteness_status"] == "nonfinite_values"
+    assert overall["lag1_autocorrelation"] is None
+    assert overall["durbin_watson"] is None
+
+
+def test_innovation_whiteness_reports_degenerate_arc_as_json_null_and_fails():
+    values = np.random.default_rng(302).normal(size=(2, 4, 1))
+    values[0, :, 0] = 1.0
+    report = innovation_diagnostics(
+        values,
+        np.broadcast_to(np.eye(1), (2, 4, 1, 1)),
+        trial_ids=["constant", "random"],
+        minimum_members=2,
+    )
+
+    assert report["per_member_lag1"][0][0] is None
+    assert not report["checks"]["innovation_whiteness"]
+    import json
+
+    json.dumps(report, allow_nan=False)
+
+
+@pytest.mark.parametrize(
+    ("invalid_covariance", "message"),
+    [
+        ([[1.0, 4.0], [0.0, 1.0]], "innovation covariance must be symmetric"),
+        ([[1.0, np.nan], [0.0, 1.0]], "innovation covariance must be a finite"),
+        ([[1.0, 0.0], [0.0, 0.0]], "requires nonsingular covariance at each epoch"),
+    ],
+)
+def test_innovation_diagnostics_rejects_invalid_nonterminal_covariance(invalid_covariance, message):
+    values = np.random.default_rng(20).normal(size=(2, 4, 2))
+    covariances = np.broadcast_to(np.eye(2), (2, 4, 2, 2)).copy()
+    covariances[0, 0] = invalid_covariance
+
+    with pytest.raises(ValueError, match=message):
+        innovation_diagnostics(values, covariances, trial_ids=range(2), minimum_members=2)
+
+
+def test_innovation_diagnostics_rejects_nonfinite_nonterminal_innovation():
+    values = np.random.default_rng(20).normal(size=(2, 4, 2))
+    values[0, 0, 0] = np.inf
+    covariances = np.broadcast_to(np.eye(2), (2, 4, 2, 2))
+
+    with pytest.raises(ValueError, match="innovations must be finite"):
+        innovation_diagnostics(values, covariances, trial_ids=range(2), minimum_members=2)
 
 
 @pytest.mark.parametrize("use_process_noise", [False, True])

@@ -6,7 +6,7 @@ from typing import Any, Literal
 import matplotlib.pyplot as plt
 import numpy as np
 
-from sim.dynamics.orbit.frames import frame_context_from_mapping
+from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping
 from sim.plotting.single_run_context import _payload_arrays, _save_show_close
 from sim.plotting.style import tight_layout_oel_figure
 from sim.utils.figure_size import cap_figsize
@@ -27,6 +27,7 @@ def plot_ground_track_from_payload(
     t_s: np.ndarray | None = None,
     truth_by_object: ArrayMap | None = None,
     jd_utc_start: float | None = None,
+    frame_context: FrameContext | None = None,
     object_id: str | None = None,
     draw_earth_map: bool = False,
     out_path: str | Path | None = None,
@@ -36,13 +37,12 @@ def plot_ground_track_from_payload(
 ) -> plt.Figure:
     if payload is not None:
         t_s, truth_by_object, _, _, _, _ = _payload_arrays(payload)
+    if frame_context is None:
         frame_context = frame_context_from_mapping(
-            dict(payload.get("frame_provenance", {}) or {}),
+            (payload or {}).get("frame_provenance"),
             jd_utc_start=jd_utc_start,
-            source="payload",
+            source="payload" if payload is not None else "plot",
         )
-    else:
-        frame_context = frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source="plot")
     t = np.array([] if t_s is None else t_s, dtype=float).reshape(-1)
     truth = dict(truth_by_object or {})
     ids = [object_id] if object_id and object_id in truth else sorted(truth.keys())

@@ -1,4 +1,4 @@
-"""Single thermal node and bounded battery; SI except orbit km and battery Wh.
+"""Spacecraft thermal models and bounded battery; SI except orbit km and battery Wh.
 
 Earth radiation uses deterministic apparent-disk quadrature of a uniform
 Lambertian sphere. Panels are electrically connected, thermally external to
@@ -8,8 +8,9 @@ the body node. This is an engineering model, not hardware qualification.
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from functools import lru_cache
+from bisect import bisect_right
+from dataclasses import dataclass, replace
+from functools import cached_property, lru_cache
 from typing import Any
 
 import numpy as np
@@ -17,9 +18,10 @@ import numpy as np
 from sim.dynamics.orbit.eclipse import resolve_srp_geometry, srp_shadow_factor
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.dynamics.orbit.epoch import AU_KM
+from sim.spacecraft_resources.fields import _mapping, _normal_body, _number
+from sim.spacecraft_resources.network import SIGMA, ThermalNetwork, validate_network
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
-SIGMA = 5.670374419e-8
 ENERGY_RATES = {
     "solar_generation": "solar_generation_w",
     "load_served": "load_served_w",
@@ -37,30 +39,10 @@ ENERGY_RATES = {
 }
 
 
-def _mapping(value, path, allowed):
-    if not isinstance(value, dict):
-        raise ValueError(f"{path} must be a mapping")
-    unknown = set(value) - set(allowed)
-    if unknown:
-        raise ValueError(f"{path}: unknown fields {sorted(unknown)}")
-    return dict(value)
-
-
-def _number(data, key, path, default=None, *, low=0.0, high=None, positive=False):
-    value = data.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{path}.{key} must be a finite number")
-    value = float(value)
-    if value < low or (positive and value <= low) or (high is not None and value > high):
-        raise ValueError(f"{path}.{key} outside allowed range")
-    data[key] = value
-    return value
-
-
 def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
     """Validate without loading geometry, plugins, or executing a scenario."""
     numeric_backend = specs.get("numeric_backend", "rust")
-    if numeric_backend not in {"python", "rust"}:
+    if not isinstance(numeric_backend, str) or numeric_backend not in {"python", "rust"}:
         raise ValueError(f"{path}.numeric_backend must be python or rust")
     thermal = _mapping(
         specs.get("thermal", {}),
@@ -80,6 +62,7 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
             "solar_irradiance_w_m2",
             "max_step_s",
             "earth_quadrature_order",
+            "network",
         },
     )
     power = _mapping(
@@ -89,6 +72,9 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
             "enabled",
             "panels",
             "baseline_load_w",
+            "housekeeping_load_w",
+            "housekeeping_reserve_wh",
+            "load_schedule",
             "load_heat_fraction",
             "conversion_efficiency",
             "battery_capacity_wh",
@@ -112,18 +98,26 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
         _number(data, "max_step_s", f"{path}.{name}", 1.0, positive=True)
     if thermal.get("enabled"):
         p = f"{path}.thermal"
-        for key in ("initial_temperature_k", "heat_capacity_j_k", "radiating_area_m2"):
-            _number(thermal, key, p, positive=True)
-        for key in ("solar_absorptivity", "infrared_emissivity"):
-            _number(thermal, key, p, high=1.0)
-        mode = thermal.setdefault("area_mode", "constant")
-        if mode not in {"constant", "geometry"}:
-            raise ValueError(f"{p}.area_mode must be constant or geometry")
-        if mode == "constant":
-            _number(thermal, "projected_area_m2", p, positive=True)
-        elif "projected_area_m2" in thermal:
-            raise ValueError(f"{p}: geometry and projected_area_m2 are mutually exclusive")
-        _number(thermal, "internal_heat_w", p, 0.0)
+        if "network" in thermal:
+            shared = {"enabled", "network", "earth_albedo", "earth_ir_w_m2",
+                      "earth_quadrature_order", "solar_irradiance_w_m2", "max_step_s"}
+            extra = set(thermal) - shared
+            if extra:
+                raise ValueError(f"{p}: network and single-node fields cannot be mixed: {sorted(extra)}")
+            thermal["network"] = validate_network(thermal["network"], p + ".network", power.get("enabled", False))
+        else:
+            for key in ("initial_temperature_k", "heat_capacity_j_k", "radiating_area_m2"):
+                _number(thermal, key, p, positive=True)
+            for key in ("solar_absorptivity", "infrared_emissivity"):
+                _number(thermal, key, p, high=1.0)
+            mode = thermal.setdefault("area_mode", "constant")
+            if not isinstance(mode, str) or mode not in {"constant", "geometry"}:
+                raise ValueError(f"{p}.area_mode must be constant or geometry")
+            if mode == "constant":
+                _number(thermal, "projected_area_m2", p, positive=True)
+            elif "projected_area_m2" in thermal:
+                raise ValueError(f"{p}: geometry and projected_area_m2 are mutually exclusive")
+            _number(thermal, "internal_heat_w", p, 0.0)
         _number(thermal, "earth_albedo", p, 0.3, high=1.0)
         _number(thermal, "earth_ir_w_m2", p, 237.0)
         order = thermal.setdefault("earth_quadrature_order", 8)
@@ -131,8 +125,31 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
             raise ValueError(f"{p}.earth_quadrature_order must be an integer in [4, 64]")
     if power.get("enabled"):
         p = f"{path}.power"
-        _number(power, "baseline_load_w", p)
+        baseline = _number(power, "baseline_load_w", p)
+        housekeeping = _number(power, "housekeeping_load_w", p) if "housekeeping_load_w" in power else 0.0
+        if not math.isfinite(baseline + housekeeping):
+            raise ValueError(f"{p}.baseline_load_w plus housekeeping_load_w must be finite")
+        if "load_schedule" in power:
+            schedule = power["load_schedule"]
+            if not isinstance(schedule, list):
+                raise ValueError(f"{p}.load_schedule must be a list")
+            points = []
+            for i, item in enumerate(schedule):
+                pp = f"{p}.load_schedule[{i}]"
+                point = _mapping(item, pp, {"time_s", "load_w"})
+                _number(point, "time_s", pp)
+                load = _number(point, "load_w", pp)
+                if not math.isfinite(load + housekeeping):
+                    raise ValueError(f"{pp}.load_w plus housekeeping_load_w must be finite")
+                if points and points[-1]["time_s"] >= point["time_s"]:
+                    raise ValueError(f"{pp}.time_s must increase strictly")
+                points.append(point)
+            power["load_schedule"] = points
         _number(power, "battery_capacity_wh", p, positive=True)
+        if "housekeeping_reserve_wh" in power:
+            _number(power, "housekeeping_reserve_wh", p, high=power["battery_capacity_wh"])
+            if power["housekeeping_reserve_wh"] and not housekeeping:
+                raise ValueError(f"{p}.housekeeping_reserve_wh requires a positive housekeeping_load_w")
         _number(power, "initial_soc", p, high=1.0)
         _number(power, "load_heat_fraction", p, 1.0, high=1.0)
         for key, default in (
@@ -152,10 +169,7 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
             panel = _mapping(item, pp, {"area_m2", "normal_body", "efficiency"})
             _number(panel, "area_m2", pp, positive=True)
             _number(panel, "efficiency", pp, high=1.0)
-            n = np.asarray(panel.get("normal_body"), dtype=float)
-            if n.shape != (3,) or not np.all(np.isfinite(n)) or np.linalg.norm(n) <= 0.0:
-                raise ValueError(f"{pp}.normal_body must be a finite nonzero 3-vector")
-            panel["normal_body"] = (n / np.linalg.norm(n)).tolist()
+            panel["normal_body"] = _normal_body(panel.get("normal_body"), f"{pp}.normal_body")
             normalized.append(panel)
         power["panels"] = normalized
     if thermal.get("enabled") and power.get("enabled"):
@@ -189,7 +203,11 @@ def earth_radiation(position, sun_position, order, *, numeric_backend="rust"):
         raise ValueError("spacecraft resource numeric_backend must be python or rust")
     r = position_array
     distance = float(np.linalg.norm(r))
-    if distance <= EARTH_RADIUS_KM:
+    # ``np.linalg.norm`` can overflow for a finite input vector.  Reject the
+    # resulting non-finite geometry before normalizing the Earth-facing basis;
+    # otherwise the Python backend returns NaN rays while the Rust backend
+    # correctly rejects the spacecraft position.
+    if not math.isfinite(distance) or distance <= EARTH_RADIUS_KM:
         raise ValueError("spacecraft resources require position above the Earth surface")
     axis = -r / distance
     helper = np.array([0.0, 0.0, 1.0]) if abs(axis[2]) < 0.9 else np.array([0.0, 1.0, 0.0])
@@ -210,6 +228,12 @@ def earth_radiation(position, sun_position, order, *, numeric_backend="rust"):
     normals = points / EARTH_RADIUS_KM
     to_sun = sun_array - points
     ds = np.linalg.norm(to_sun, axis=1)
+    # A finite Sun vector can still coincide with a quadrature point (or
+    # overflow the distance computation).  In either case inverse-square
+    # illumination is undefined; fail before dividing rather than emitting
+    # NaNs/infinities from the Python backend.
+    if not np.all(np.isfinite(ds)) or np.any(ds <= 0.0):
+        raise ValueError("sun position must not coincide with a quadrature point")
     illumination = np.maximum(0.0, np.sum(normals * to_sun / ds[:, None], axis=1)) * (AU_KM / ds) ** 2
     return rays, weights, illumination
 
@@ -233,17 +257,53 @@ class SpacecraftResources:
             raise ValueError("specs.thermal.area_mode=geometry requires spacecraft geometry")
         return cls(thermal, power, geometry, numeric_backend)
 
+    @cached_property
+    def network(self):
+        spec = self.thermal.get("network")
+        return ThermalNetwork(spec) if spec is not None else None
+
+    @cached_property
+    def load_change_times(self):
+        return tuple(point["time_s"] for point in self.power.get("load_schedule", ()))
+
+    def demand_at(self, time_s):
+        index = bisect_right(self.load_change_times, time_s)
+        if index:
+            scheduled = self.power["load_schedule"][index - 1]["load_w"]
+        else:
+            scheduled = self.power["baseline_load_w"]
+        return scheduled + self.power.get("housekeeping_load_w", 0.0)
+
+    def discharge_limit(self, energy_wh, generation_w, h):
+        maximum = self.power["max_discharge_w"]
+        reserve = self.power.get("housekeeping_reserve_wh", 0.0)
+        if not reserve:
+            return maximum
+        available = max(0.0, energy_wh - reserve) * 3600 * self.power["discharge_efficiency"] / h
+        essential_deficit = max(0.0, self.power["housekeeping_load_w"] - generation_w)
+        return min(maximum, max(available, essential_deficit))
+
+    def record_housekeeping(self, result, old, h):
+        if self.power.get("housekeeping_load_w", 0.0):
+            served = min(self.power["housekeeping_load_w"], result["load_served_w"])
+            result["housekeeping_served_w"] = served
+            result["housekeeping_served_energy_j"] = old.get("housekeeping_served_energy_j", 0.0) + h * served
+
     @property
     def max_step_s(self):
         return min(d["max_step_s"] for d in (self.thermal, self.power) if d.get("enabled"))
 
     def initial_state(self):
         result = {}
-        if self.thermal.get("enabled"):
+        if self.network is not None:
+            result.update(self.network.initial_state())
+        elif self.thermal.get("enabled"):
             result["temperature_k"] = self.thermal["initial_temperature_k"]
         if self.power.get("enabled"):
             result["battery_energy_wh"] = self.power["battery_capacity_wh"] * self.power["initial_soc"]
             result["battery_soc"] = self.power["initial_soc"]
+            if self.power.get("housekeeping_load_w", 0.0):
+                result["housekeeping_served_energy_j"] = 0.0
         for key in ENERGY_RATES:
             owner = self.thermal if "heat" in key else self.power
             if owner.get("enabled"):
@@ -259,6 +319,42 @@ class SpacecraftResources:
         return np.array([method(-u) for u in directions_body])
 
     def advance(self, start, end, environment, dt_s):
+        dt_s = float(dt_s)
+        if not math.isfinite(dt_s) or dt_s <= 0.0:
+            raise ValueError("resource timestep must be finite and positive")
+        endpoint_span = end.t_s - start.t_s
+        if not 0.0 < endpoint_span < math.inf or not math.isclose(
+            endpoint_span, dt_s, abs_tol=max(math.ulp(start.t_s), math.ulp(end.t_s)),
+        ):
+            raise ValueError("resource interval must match endpoint times")
+        # Resolve discontinuities inside the resource step without changing orbit
+        # or attitude propagation. Evidence rates describe the final subinterval.
+        times = self.load_change_times
+        index = bisect_right(times, start.t_s)
+        if index == len(times) or times[index] >= end.t_s:
+            return self._advance_interval(start, end, environment, dt_s)
+        # Subtracting late timestamps can round the span. Use that span to
+        # place changes between the endpoints and preserve the step's duration.
+        seconds_per_endpoint_second = dt_s / endpoint_span
+        current = start
+        end_q = end.attitude_quat_bn
+        if np.dot(start.attitude_quat_bn, end_q) < 0.0:
+            end_q = -end_q
+        while index < len(times) and times[index] < end.t_s:
+            t = times[index]
+            f = (t - start.t_s) / endpoint_span
+            q = (1 - f) * start.attitude_quat_bn + f * end_q
+            boundary = replace(start, t_s=t,
+                               position_eci_km=(1 - f) * start.position_eci_km + f * end.position_eci_km,
+                               attitude_quat_bn=q / np.linalg.norm(q))
+            step_s = (t - current.t_s) * seconds_per_endpoint_second
+            boundary.resource_state = self._advance_interval(current, boundary, environment, step_s)
+            current = boundary
+            index += 1
+        step_s = (end.t_s - current.t_s) * seconds_per_endpoint_second
+        return self._advance_interval(current, end, environment, step_s)
+
+    def _advance_interval(self, start, end, environment, dt_s):
         if self.numeric_backend == "rust":
             from sim.rust_spacecraft_backend import advance as rust_advance
 
@@ -301,22 +397,24 @@ class SpacecraftResources:
                 for panel in p["panels"]
             )
             generation = raw * p["conversion_efficiency"]
-            demand = p["baseline_load_w"]
+            demand = self.demand_at(start.t_s)
             energy = old["battery_energy_wh"]
+            capacity = p["battery_capacity_wh"]
             charge = min(
                 max(generation - demand, 0.0),
                 p["max_charge_w"],
-                max(0.0, p["battery_capacity_wh"] - energy) * 3600.0 / (h * p["charge_efficiency"]),
+                max(0.0, capacity - energy) * 3600.0 / (h * p["charge_efficiency"]),
             )
             discharge = min(
                 max(demand - generation, 0.0),
-                p["max_discharge_w"],
+                self.discharge_limit(energy, generation, h),
                 max(0.0, energy) * 3600.0 * p["discharge_efficiency"] / h,
             )
             served = min(demand, generation + discharge)
             curtailed = max(0.0, generation - served - charge)
             battery_rate = charge * p["charge_efficiency"] - discharge / p["discharge_efficiency"]
-            new_energy = energy + h * battery_rate / 3600.0
+            # The rate limits enforce capacity, but integrating the rate can round past it.
+            new_energy = min(max(energy + h * battery_rate / 3600.0, 0.0), capacity)
             battery_loss = charge * (1.0 - p["charge_efficiency"]) + discharge * (1.0 / p["discharge_efficiency"] - 1.0)
             conversion_loss = (generation - curtailed) * (1.0 / p["conversion_efficiency"] - 1.0)
             electrical_heat = served * p["load_heat_fraction"] + battery_loss + conversion_loss
@@ -329,13 +427,16 @@ class SpacecraftResources:
                 battery_charge_w=charge,
                 battery_discharge_w=discharge,
                 battery_energy_wh=new_energy,
-                battery_soc=new_energy / p["battery_capacity_wh"],
+                battery_soc=new_energy / capacity,
                 battery_loss_w=battery_loss,
                 conversion_loss_w=conversion_loss,
                 electrical_heat_w=electrical_heat,
                 power_balance_residual_w=generation + discharge - served - charge - curtailed,
             )
-        if self.thermal.get("enabled"):
+            self.record_housekeeping(result, old, h)
+        if self.network is not None:
+            self.advance_network(result, old, position, geometry, c_bn, sun_body, h)
+        elif self.thermal.get("enabled"):
             th = self.thermal
             direct = solar * self._area(np.array([sun_body]))[0] * th["solar_absorptivity"]
             rays, weights, surface_sun = earth_radiation(
@@ -379,3 +480,11 @@ class SpacecraftResources:
             if rate in result:
                 result[key + "_energy_j"] = old.get(key + "_energy_j", 0.0) + h * result[rate]
         return result
+
+    def advance_network(self, result, old, position, geometry, c_bn, sun_body, h):
+        rays, weights, surface_sun = earth_radiation(
+            position, geometry["sun_pos_eci_km"], self.thermal["earth_quadrature_order"],
+            numeric_backend=self.numeric_backend,
+        )
+        self.network.advance(result, old, self.thermal, self.power, sun_body, rays @ c_bn.T,
+                             weights / math.pi, surface_sun, h)

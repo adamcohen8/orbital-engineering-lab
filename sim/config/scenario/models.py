@@ -72,6 +72,8 @@ def _plain_config_data(value: Any) -> Any:
         return data
     if isinstance(value, SimulatorSection):
         data = {item.name: _plain_config_data(getattr(value, item.name)) for item in fields(value)}
+        if value.end_jd_utc is None:
+            data.pop("end_jd_utc")
         # The omitted and explicit Earth cases retain their established digest.
         if value.central_body == "earth":
             data.pop("central_body", None)
@@ -298,6 +300,7 @@ class SimulatorSection:
     planetary: dict[str, Any] | None = None
     additional_gravity: dict[str, Any] | None = None
     docking: dict[str, Any] = field(default_factory=dict)
+    end_jd_utc: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "acceleration", SimulatorAccelerationSection(self.acceleration))
@@ -547,6 +550,7 @@ class OutputOrbitalAnalysisSection(_TypedConfigDict):
         "enabled": False,
         "coverage": [],
         "directed_links": [],
+        "imaging": [],
     }
 
     @property
@@ -558,8 +562,16 @@ class OutputOrbitalAnalysisSection(_TypedConfigDict):
         return [dict(value or {}) for value in list(self.get("coverage", []) or [])]
 
     @property
+    def access_chains(self) -> list[dict[str, Any]]:
+        return [dict(value) for value in self.get("access_chains", [])]
+
+    @property
     def directed_links(self) -> list[dict[str, Any]]:
         return [dict(value or {}) for value in list(self.get("directed_links", []) or [])]
+
+    @property
+    def imaging(self) -> list[dict[str, Any]]:
+        return [dict(value or {}) for value in list(self.get("imaging", []) or [])]
 
 
 @dataclass(frozen=True)

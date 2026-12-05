@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
 from dataclasses import asdict
 from datetime import datetime, timezone
@@ -105,6 +106,7 @@ from sim.review import (
 )
 from sim.review import render_review_animation as render_planned_review_animation
 from sim.review import render_review_plot as render_planned_review_plot
+from sim.review.precision import format_query_rows
 from sim.security.input_reads import SecureReadError
 from sim.security.output_writes import bind_output_writer
 from sim.study import compare_study_bundles, inspect_study_bundle, replay_study_bundle
@@ -151,6 +153,10 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
 
     def query_review(self, **arguments: Any) -> dict[str, Any]:
         return self.call("oel.query_review.v1", arguments)
+
+    if importlib.util.find_spec("sim.imaging") is not None:
+        def review_imaging(self, **arguments: Any) -> dict[str, Any]:
+            return self.call("oel.review_imaging.v1", arguments)
 
     def plan_run(self, **arguments: Any) -> dict[str, Any]:
         return self.call("oel.plan_run.v1", arguments)
@@ -259,6 +265,8 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
             return self._query_review(contract, arguments)
         if contract.tool_id == "oel.review_scientific.v1":
             return self._scientific_review(contract, arguments)
+        if contract.tool_id == "oel.review_imaging.v1":
+            return self._imaging_review(contract, arguments)
         if contract.tool_id == "oel.plan_run.v1":
             return self._plan_run(contract, arguments)
         if contract.tool_id == "oel.validate_scenario.v1":
@@ -602,21 +610,26 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
         def operation() -> dict[str, Any]:
             path = self.path_policy.resolve_read(arguments["output_dir"], kind="directory")
             _authorize_review_inputs(self.path_policy, path, require_store=True)
-            workspace = ReviewWorkspace.open(path, protected=True)
-            _require_review_store_budget(workspace.db_path)
-            result = workspace.query(
-                str(arguments["sql"]),
-                max_rows=int(arguments.get("max_rows", 100)),
-                max_vm_steps=int(arguments.get("max_vm_steps", 250_000)),
-                max_value_bytes=MAX_REVIEW_VALUE_BYTES,
-                max_result_bytes=min(MAX_REVIEW_RESULT_BYTES, self.max_response_bytes),
+            with ReviewWorkspace.open(path, protected=True) as workspace:
+                _require_review_store_budget(workspace.db_path)
+                result = workspace.query(
+                    str(arguments["sql"]),
+                    max_rows=int(arguments.get("max_rows", 100)),
+                    max_vm_steps=int(arguments.get("max_vm_steps", 250_000)),
+                    max_value_bytes=MAX_REVIEW_VALUE_BYTES,
+                    max_result_bytes=min(MAX_REVIEW_RESULT_BYTES, self.max_response_bytes),
+                )
+            rows, precision = format_query_rows(
+                result, decimal_places=arguments.get("decimal_places"),
+                column_decimal_places=arguments.get("column_decimal_places"),
             )
             return {
                 "output_dir": str(workspace.output_dir),
                 "review_store": "review/run.sqlite",
                 "sql": str(arguments["sql"]),
                 "columns": result.columns,
-                "rows": result.rows,
+                "rows": rows,
+                **precision,
                 "row_count": result.row_count,
                 "empty_result": result.row_count == 0,
                 "empty_result_semantics": "No matching review evidence was recorded for this query.",
@@ -659,6 +672,56 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
             outcome_status=lambda result: "completed" if result["status"] == "available" else "partial",
             evidence=lambda result: {"complete": result["status"] == "available",
                                      "empty": not result["rows"], "truncated": False},
+        )
+
+    def _imaging_review(self, contract: ToolContract, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Read a derived imaging product through the bounded MCP review route."""
+
+        def operation() -> dict[str, Any]:
+            path = self.path_policy.resolve_read(arguments["output_dir"], kind="directory")
+            manifest_path = path / "imaging_manifest.json"
+            database_path = path / "imaging_review.sqlite"
+            if not _authorized_optional_file(self.path_policy, manifest_path, maximum=MAX_MANIFEST_BYTES):
+                raise FileNotFoundError(f"Imaging manifest is missing: {manifest_path}")
+            if not _authorized_optional_file(self.path_policy, database_path, maximum=MAX_REVIEW_STORE_BYTES):
+                raise FileNotFoundError(f"Imaging review database is missing: {database_path}")
+            _require_review_store_budget(database_path)
+            from sim.review import query_imaging
+
+            result = query_imaging(
+                str(path),
+                arguments["request"],
+                protected=True,
+                max_value_bytes=MAX_REVIEW_VALUE_BYTES,
+                max_result_bytes=min(MAX_REVIEW_RESULT_BYTES, self.max_response_bytes),
+            )
+            if not isinstance(result, dict):
+                raise ValueError("Imaging review returned a non-object result.")
+            return result
+
+        return self._envelope(
+            contract=contract,
+            arguments=arguments,
+            operation=operation,
+            outcome_status=lambda result: "completed" if str(result.get("status", "available"))
+            in {"available", "completed", "qualifying", "no_qualifying_observation"}
+            else "partial",
+            evidence=lambda result: {
+                "complete": str(result.get("status", "available"))
+                in {"available", "completed", "qualifying", "no_qualifying_observation"},
+                # Point review returns ``winner``/``candidates`` rather than
+                # the generic review route's ``rows`` field.  Preserve the
+                # envelope's empty-result semantics for a successful whole-run
+                # query (where candidates may be intentionally omitted).
+                "empty": not bool(
+                    result.get("winner")
+                    or result.get("candidates")
+                    or result.get("rows")
+                    or result.get("observations")
+                    or result.get("groups")
+                ),
+                "truncated": bool(result.get("truncated", False)),
+            },
         )
 
     def _prepared(self, arguments: dict[str, Any]) -> Any:

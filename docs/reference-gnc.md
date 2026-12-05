@@ -55,9 +55,11 @@ bounded comparison orchestration, not additional runtime authority.
 
 For prebuilt application-level selections, see
 [Flight-Software Use-Case Profiles](flight-software-profiles.md). These
-versioned profiles resolve to the stacks above while retaining independent
-per-version, envelope-bounded Supported maturity and review provenance. The
-underlying stacks remain Experimental for arbitrary composition.
+versioned profiles resolve to the stacks above and have their own
+envelope-bounded review provenance and maturity records. Inspect effective
+maturity in the installed environment with
+`python -m sim.flight_software list --kind profile --json`. The v1.2 preview
+baseline reports all included profiles as Experimental.
 
 ## Units, frames, timing, and safety
 
@@ -73,9 +75,11 @@ underlying stacks remain Experimental for arbitrary composition.
   `fsw_task_timing.detail_json`. Modeled duration, execution budget, deadline,
   and missed-deadline disposition are separate columns; host profiling is
   distinct from modeled onboard timing.
-- The attitude substep may be smaller than the orbit substep and never larger.
-  Quaternion propagation retains the exponential-map evolution inside the
-  stage-consistent coupled integrator.
+- The attitude substep may be smaller than the orbit substep and never larger
+  when attitude propagation is enabled. For Earth ECI propagation with
+  attitude enabled and nonzero realized force or positive mass flow, the
+  stage-consistent coupled integrator advances attitude by quaternion
+  exponential-map increments.
 - The stack owns recovery behavior. OEL records configured safety requirements
   and post-run violations; it does not inject a global satellite safety policy.
 

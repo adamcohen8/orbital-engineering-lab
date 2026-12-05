@@ -65,7 +65,10 @@ differently, drop a series, change evidence, or alter physics.
 
 ## Encoding And Quality Evidence
 
-Version 1 supports MP4 and GIF. A successful render produces:
+Version 1 supports MP4 and GIF. GIF uses fixed delays in hundredths of a
+second. The planner rejects rates the encoder cannot match within the
+recorded frame-rate tolerance. Use a compatible GIF rate such as 10, 20, or
+25 fps, or select MP4 for other rates. A successful render produces:
 
 - the encoded movie;
 - a `.quality.json` receipt;

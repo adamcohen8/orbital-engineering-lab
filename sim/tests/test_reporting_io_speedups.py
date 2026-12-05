@@ -63,25 +63,34 @@ def test_review_identity_includes_uncheckpointed_wal_content(tmp_path: Path) -> 
         writer.execute("CREATE TABLE evidence(value TEXT)")
         writer.commit()
         writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        workspace = ReviewWorkspace.open(tmp_path)
-        initial_raw_hash = sha256_file(db_path)
-        initial_identity = workspace.evidence_identity()
         spec = ReviewPlotSpec(sql="SELECT rowid, value FROM evidence", x_column="rowid", y_columns=[])
-        initial_plan_id = review_plot_plan_id(workspace, spec)
+        with ReviewWorkspace.open(tmp_path) as workspace:
+            initial_raw_hash = sha256_file(db_path)
+            initial_identity = workspace.evidence_identity()
+            initial_plan_id = review_plot_plan_id(workspace, spec)
 
-        writer.execute("INSERT INTO evidence VALUES ('new-wal-row')")
-        writer.commit()
-        wal_path = db_path.with_name(db_path.name + "-wal")
-        wal_hash = sha256_file(wal_path)
-        updated_identity = workspace.evidence_identity()
+            writer.execute("INSERT INTO evidence VALUES ('new-wal-row')")
+            writer.commit()
+            wal_path = db_path.with_name(db_path.name + "-wal")
+            wal_hash = sha256_file(wal_path)
 
-        assert sha256_file(db_path) == initial_raw_hash
-        assert sha256_file(wal_path) == wal_hash
-        assert updated_identity["sha256"] != initial_identity["sha256"]
-        assert review_plot_plan_id(workspace, spec) != initial_plan_id
-        assert workspace.evidence_identity() == updated_identity
-        assert workspace.query("SELECT value FROM evidence").rows == [{"value": "new-wal-row"}]
-        workspace.close()
+            # A planned workspace is bound to its captured source.  Its
+            # identity remains stable and subsequent planning rejects the
+            # changed WAL rather than silently mixing evidence generations.
+            assert sha256_file(db_path) == initial_raw_hash
+            assert sha256_file(wal_path) == wal_hash
+            assert workspace.evidence_identity() == initial_identity
+            with pytest.raises(ValueError, match="review store changed while the plot was being planned"):
+                review_plot_plan_id(workspace, spec)
+
+        # A newly opened workspace must include committed rows that still
+        # reside in the uncheckpointed WAL in both its identity and plan ID.
+        with ReviewWorkspace.open(tmp_path) as updated_workspace:
+            updated_identity = updated_workspace.evidence_identity()
+            assert updated_identity["sha256"] != initial_identity["sha256"]
+            assert review_plot_plan_id(updated_workspace, spec) != initial_plan_id
+            assert updated_workspace.evidence_identity() == updated_identity
+            assert updated_workspace.query("SELECT value FROM evidence").rows == [{"value": "new-wal-row"}]
 
 
 def test_precomputed_config_identity_must_match_configuration(tmp_path: Path) -> None:

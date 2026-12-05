@@ -31,7 +31,9 @@ AtmosphereModelName = Literal[
 
 _USSA1976_G0_M_S2 = 9.80665
 _USSA1976_R_AIR_J_KG_K = 287.05287
-_USSA1976_HB_M = np.array([0.0, 11.0, 20.0, 32.0, 47.0, 51.0, 71.0, 86.0], dtype=float) * 1e3
+_USSA1976_GEOPOTENTIAL_RADIUS_KM = 6356.766
+_USSA1976_HB_M = np.array([0.0, 11.0, 20.0, 32.0, 47.0, 51.0, 71.0, 84.852], dtype=float) * 1e3
+_USSA1976_HB_M_SCALAR = tuple(float(value) for value in _USSA1976_HB_M)
 _USSA1976_LB_K_M = np.array([-0.0065, 0.0, 0.0010, 0.0028, 0.0, -0.0028, -0.0020], dtype=float)
 _USSA1976_TB_K = np.array([288.15, 216.65, 216.65, 228.65, 270.65, 270.65, 214.65], dtype=float)
 _USSA1976_PB_PA = np.empty(_USSA1976_LB_K_M.size + 1, dtype=float)
@@ -451,6 +453,15 @@ def _nrlmsise00_local_solar_time_hr(lon_deg: float, dt_utc: datetime, t_s: float
     return float((12.0 + hour_angle * 12.0 / math.pi) % 24.0)
 
 
+def _check_lifetime_atmosphere_ceiling(altitude_km: float, t_s: float, env: dict | None) -> None:
+    ceiling_km = None if env is None else env.get("_lifetime_atmosphere_ceiling_km")
+    if ceiling_km is not None and altitude_km > ceiling_km:
+        raise ValueError(
+            f"WGS84 geodetic altitude {altitude_km:.9g} km at elapsed time {t_s:.9g} s "
+            f"exceeds the lifetime atmosphere upper limit of {ceiling_km:g} km."
+        )
+
+
 def density_ussa1976(r_eci_km: np.ndarray, t_s: float, env: dict | None = None) -> float:
     """
     Approximate US Standard Atmosphere 1976 density profile.
@@ -462,10 +473,15 @@ def density_ussa1976(r_eci_km: np.ndarray, t_s: float, env: dict | None = None) 
         alt_km = _altitude_km_from_eci(r_eci_km, t_s, env=env)
     else:
         alt_km = _radial_altitude_km_from_eci(r_eci_km)
+    _check_lifetime_atmosphere_ceiling(alt_km, t_s, env)
 
     if alt_km <= 86.0:
+        # Section 1.3 defines the lower layers in geopotential altitude.
+        radius_km = _USSA1976_GEOPOTENTIAL_RADIUS_KM
         h = alt_km * 1e3
-        i = int(np.searchsorted(_USSA1976_HB_M, h, side="right") - 1)
+        if alt_km >= 0.0:
+            h *= radius_km / (radius_km + alt_km)
+        i = bisect_right(_USSA1976_HB_M_SCALAR, h) - 1
         i = max(0, min(i, _USSA1976_LB_K_M.size - 1))
         h0 = float(_USSA1976_HB_M[i])
         lapse = float(_USSA1976_LB_K_M[i])
@@ -525,6 +541,7 @@ def density_nrlmsise00(r_eci_km: np.ndarray, t_s: float, env: dict | None = None
     """
     env_source = {} if env is None else env
     alt_km, lat_deg, lon_deg = _altitude_lat_lon_deg_from_eci(r_eci_km, t_s, env=env_source)
+    _check_lifetime_atmosphere_ceiling(alt_km, t_s, env_source)
 
     dt_utc = _datetime_from_env_t_s(env_source, t_s)
 

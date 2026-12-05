@@ -813,6 +813,9 @@ impl Constants {
             // rₖ = r (1 - ³/₂ p₄₆ β p₃₆) + ¹/₂ (¹/₂ J₂ / pₗ) p₃₃ p₄₅
             let rk = r * (1.0 - 1.5 * p46 * b * p36)
                 + 0.5 * (0.5 * self.geopotential.j2 / pl) * p33 * p45;
+            if rk < 1.0 {
+                return Err(gp::Error::Decayed { radius: rk, t: t.0 });
+            }
 
             // uₖ = u - ¹/₄ p₄₆ p₃₄ p₄₄
             let uk = u - 0.25 * p46 * p34 * p44;

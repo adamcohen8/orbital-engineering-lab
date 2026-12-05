@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import keyword
 import re
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from textwrap import dedent
@@ -57,11 +58,21 @@ def _scaffold_stack_workbench(request: ScaffoldRequest, *, kind: str) -> Scaffol
         request.output_dir or project_root / "local_experiments" / "gnc_workbench" / f"{slug}{suffix}"
     ).expanduser().resolve()
     _ensure_within_project(root_dir, project_root)
+    package_parts = root_dir.relative_to(project_root).parts
+    invalid_parts = [
+        part
+        for part in package_parts
+        if not part.isidentifier() or keyword.iskeyword(part) or unicodedata.normalize("NFKC", part) != part
+    ]
+    if invalid_parts:
+        raise ValueError(
+            "Workbench output path must use importable Python identifiers; invalid component(s): "
+            + ", ".join(invalid_parts)
+        )
     if request.writer is not None and Path(
         getattr(request.writer, "logical_root", request.writer.path)
     ).expanduser().resolve() != root_dir:
         raise PermissionError("GNC scaffold writer must be bound to the logical candidate output directory.")
-    package_parts = root_dir.relative_to(project_root).parts
     module_path = ".".join((*package_parts, "stacks", f"{slug}{suffix}_stack"))
     stack_path = root_dir / "stacks" / f"{slug}{suffix}_stack.py"
     scenario_path = root_dir / "configs" / f"{slug}_smoke.yaml"

@@ -8,7 +8,13 @@ and time seconds. The OEL
 two-body RK4 propagator evaluates each trial and a finer-step repropagation
 checks the accepted result. This is not a general mission-sequence solver.
 
-Run either maintained demonstration with a new, empty evidence directory:
+The experimental local CLI is included in the public source release. Its
+YAML demonstration configs and GMAT comparison tools below are retained in the
+development checkout. For a bundled public example, see the
+[event-driven apoapsis quick start](trajectory-targeting.md#quick-start).
+
+From the development checkout, run either demonstration with a new, empty
+evidence directory:
 
 ```bash
 .venv/bin/python -m sim.trajectory_targeting \
@@ -152,7 +158,7 @@ point-mass dynamics and the two named one-impulse families. It does not solve
 finite burns, J2, drag, resource feasibility, keep-out zones, RPO, general
 optimization, or flight decisions.
 
-## GMAT reference
+## GMAT reference in the development checkout
 
 The comparison generator creates a GMAT Earth-point-mass target sequence with
 `Vary` → `Maneuver` → `Propagate` to the named apsis → `Achieve`. It compares
@@ -186,7 +192,3 @@ with two `Vary` controls, two impulsive `Maneuver` commands, propagation to
 first apogee, and two `Achieve` goals. It compares both solved burn magnitudes,
 apogee time/radius, and post-burn circular speed. A generated script alone is
 pending evidence until `GmatConsole` executes successfully.
-
-This initial surface is private/experimental. The draft plan in
-`Future_Capabilities.md` proposes a public mission-sequence primitive and Pro
-optimization later, subject to validation and export review.

@@ -142,7 +142,10 @@ impl ForcePlan {
                 ),
                 SUN => third_body(r, stage.sun_eci_km, self.scalars[12]),
                 MOON => third_body(r, stage.moon_eci_km, self.scalars[13]),
-                J2..=J4 => zonal::component(code - 4, r, self.scalars[14]),
+                // Zonal terms belong to the central-body field.  Slot 14 is
+                // reserved for a harmonic model's coefficient-set mu and
+                // may intentionally differ from the central mu in slot 0.
+                J2..=J4 => zonal::component(code - 4, r, self.scalars[0]),
                 crate::precision_plan::RADIATION..=crate::precision_plan::ECOM2 => {
                     let index = precision_index;
                     precision_index += 1;
@@ -200,7 +203,7 @@ fn drag(stage: &StageInputs, mass: f64, cd: f64, area: f64) -> [f64; 3] {
     std::array::from_fn(|i| scale * v[i])
 }
 
-pub(crate) fn illumination(alpha: f64, beta: f64, gamma: f64) -> f64 {
+fn illumination(alpha: f64, beta: f64, gamma: f64) -> f64 {
     if beta <= 0.0 || gamma >= alpha + beta {
         return 1.0;
     }
@@ -233,6 +236,8 @@ pub(crate) fn illumination(alpha: f64, beta: f64, gamma: f64) -> f64 {
         .clamp(0.0, 1.0)
 }
 
+const WGS84_FLATTENING: f64 = 1.0 / 298.257223563;
+
 fn ellipsoid_limb_angle(r: [f64; 3], sun: [f64; 3], radius: f64) -> f64 {
     let distance = dot(r, r).sqrt();
     let u = r.map(|x| x / distance);
@@ -243,7 +248,7 @@ fn ellipsoid_limb_angle(r: [f64; 3], sun: [f64; 3], radius: f64) -> f64 {
     }
     let norm = dot(v, v).sqrt();
     v = v.map(|x| x / norm);
-    let q = [1., 1., (1.0_f64 - 1. / 298.257223563).powi(-2)].map(|x| x / radius.powi(2));
+    let q = [1., 1., (1.0 - WGS84_FLATTENING).powi(-2)].map(|x| x / radius.powi(2));
     let a: f64 = (0..3).map(|i| u[i] * q[i] * u[i]).sum();
     let b: f64 = (0..3).map(|i| u[i] * q[i] * v[i]).sum();
     let c: f64 = (0..3).map(|i| v[i] * q[i] * v[i]).sum();
@@ -251,6 +256,68 @@ fn ellipsoid_limb_angle(r: [f64; 3], sun: [f64; 3], radius: f64) -> f64 {
     let y = ((1. - 1. / (a * distance.powi(2))) / (c - b * b / a)).sqrt();
     let x = (1. / distance - b * y) / a;
     y.atan2(distance - x)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ForcePlan, J2};
+    use crate::force_plan::StageInputs;
+    use crate::zonal;
+
+    #[test]
+    fn zonal_uses_central_mu_not_harmonic_mu_slot() {
+        let central_mu = 398_600.4415;
+        let harmonic_mu = 123_456.789;
+        let plan = ForcePlan {
+            codes: vec![J2],
+            scalars: [
+                central_mu,
+                6_378.137,
+                300.0,
+                2.2,
+                1.0,
+                7.292_115_146_706_98e-5,
+                1.0,
+                1.2,
+                4.56e-6,
+                149_597_870.7,
+                6_378.137,
+                695_700.0,
+                1.327_124_400_18e11,
+                4_902.800066,
+                harmonic_mu,
+            ],
+            shadow_model: 0,
+            harmonics: None,
+            precision: Vec::new(),
+        };
+        let stage = StageInputs::from_flat([
+            1.0, 0.0, 0.0,
+            0.0, 1.0, 0.0,
+            0.0, 0.0, 1.0,
+            0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+            0.0, 0.0, 0.0, 0.0,
+        ])
+        .expect("identity stage inputs are valid");
+        let state = [7_000.0, 200.0, 300.0, 0.0, 7.5, 1.0];
+        let actual = plan
+            .acceleration(state, &stage, [0.0; 3])
+            .expect("valid force plan evaluates");
+        let position = [state[0], state[1], state[2]];
+        let radius_squared = position.iter().copied().map(|value| value * value).sum::<f64>();
+        let radius = radius_squared.sqrt();
+        let central: [f64; 3] = position
+            .map(|value| -central_mu * value / (radius * radius_squared));
+        let j2 = zonal::component(J2 - 4, position, central_mu);
+        let expected: [f64; 3] = std::array::from_fn(|axis| central[axis] + j2[axis]);
+        assert!(
+            actual
+                .iter()
+                .zip(expected.iter())
+                .all(|(got, want)| (*got - *want).abs() < 1.0e-18),
+            "actual={actual:?}, expected={expected:?}"
+        );
+    }
 }
 
 fn srp(r: [f64; 3], sun: [f64; 3], s: &[f64; 15], shadow_model: u8, mass_kg: f64, rotation: [f64; 9]) -> [f64; 3] {
@@ -261,30 +328,87 @@ fn srp(r: [f64; 3], sun: [f64; 3], s: &[f64; 15], shadow_model: u8, mass_kg: f64
     if rho_norm == 0.0 || mass_kg <= 0.0 || s[6] <= 0.0 {
         return [0.0; 3];
     }
-    let mut shadow = 1.0;
-    if shadow_model != 0 {
-        if r_norm <= s[10] {
-            shadow = 0.0;
-        } else if sun_norm > 0.0 {
-            let sunward = dot(r, sun) / sun_norm >= 0.0;
-            if !sunward {
-                if shadow_model == 1 {
-                    let along = dot(r, sun) / sun_norm;
-                    if along < 0.0 && (dot(r, r) - along * along).max(0.0) < s[10] * s[10] {
-                        shadow = 0.0;
-                    }
-                } else {
-                    let alpha = if shadow_model == 3 {
-                        let rotate = |v: [f64; 3]| std::array::from_fn(|i| rotation[i*3]*v[0]+rotation[i*3+1]*v[1]+rotation[i*3+2]*v[2]);
-                        ellipsoid_limb_angle(rotate(r), rotate(sun), s[10])
-                    } else { (s[10] / r_norm).clamp(-1.0, 1.0).asin() };
-                    let beta = (s[11] / rho_norm).clamp(-1.0, 1.0).asin();
-                    let separation = (-dot(r, rho) / (r_norm * rho_norm)).clamp(-1.0, 1.0).acos();
-                    shadow = illumination(alpha, beta, separation);
-                }
+    let shadow = match shadow_model {
+        0 => 1.0,
+        1 => {
+            let along = dot(r, sun) / sun_norm;
+            if r_norm <= s[10] || (along < 0.0 && dot(r, r) - along * along < s[10] * s[10]) {
+                0.0
+            } else {
+                1.0
             }
         }
-    }
+        3 => oblate_shadow(r, sun, rho, r_norm, sun_norm, rho_norm, s, rotation),
+        _ => spherical_conical_shadow(r, rho, r_norm, rho_norm, s[10], s[11]),
+    };
     let scale = -s[8] * (s[9] / rho_norm).powi(2) * s[7] * s[6] / mass_kg / 1.0e3 * shadow;
     std::array::from_fn(|i| scale * rho[i] / rho_norm)
+}
+
+
+pub(crate) fn spherical_conical_shadow(
+    r: [f64; 3],
+    rho: [f64; 3],
+    r_norm: f64,
+    rho_norm: f64,
+    radius: f64,
+    sun_radius: f64,
+) -> f64 {
+    if r_norm <= radius {
+        return 0.0;
+    }
+    if rho_norm < r_norm {
+        return 1.0;
+    }
+    let earth_ratio = radius / r_norm;
+    let sun_ratio = sun_radius / rho_norm;
+    let cos_gamma = -dot(r, rho) / (r_norm * rho_norm);
+    if cos_gamma <= 0.0 && earth_ratio * earth_ratio + sun_ratio * sun_ratio <= 1.0 {
+        return 1.0;
+    }
+    let alpha = earth_ratio.clamp(-1.0, 1.0).asin();
+    let beta = sun_ratio.clamp(-1.0, 1.0).asin();
+    illumination(alpha, beta, cos_gamma.clamp(-1.0, 1.0).acos())
+}
+
+fn oblate_shadow(
+    r: [f64; 3],
+    sun: [f64; 3],
+    rho: [f64; 3],
+    r_norm: f64,
+    sun_norm: f64,
+    rho_norm: f64,
+    s: &[f64; 15],
+    rotation: [f64; 9],
+) -> f64 {
+    let radius = s[10];
+    let rotate = |v: [f64; 3]| {
+        std::array::from_fn(|i| {
+            rotation[i * 3] * v[0] + rotation[i * 3 + 1] * v[1] + rotation[i * 3 + 2] * v[2]
+        })
+    };
+    let mut fixed = None;
+    if r_norm <= radius {
+        let r_fixed = rotate(r);
+        let polar_radius = radius * (1.0 - WGS84_FLATTENING);
+        let scaled = [r_fixed[0] / radius, r_fixed[1] / radius, r_fixed[2] / polar_radius];
+        if dot(scaled, scaled) <= 1.0 {
+            return 0.0;
+        }
+        fixed = Some(r_fixed);
+    }
+    if rho_norm < r_norm || sun_norm == 0.0 {
+        return 1.0;
+    }
+
+    // The enclosing sphere bounds the oblate disc for the no-overlap shortcut.
+    let earth_ratio = radius / r_norm;
+    let sun_ratio = s[11] / rho_norm;
+    let cos_gamma = -dot(r, rho) / (r_norm * rho_norm);
+    if cos_gamma <= 0.0 && earth_ratio * earth_ratio + sun_ratio * sun_ratio <= 1.0 {
+        return 1.0;
+    }
+    let alpha = ellipsoid_limb_angle(fixed.unwrap_or_else(|| rotate(r)), rotate(sun), radius);
+    let beta = sun_ratio.clamp(-1.0, 1.0).asin();
+    illumination(alpha, beta, cos_gamma.clamp(-1.0, 1.0).acos())
 }

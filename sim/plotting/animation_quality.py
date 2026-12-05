@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -63,6 +64,46 @@ class AnimationQualityPolicy:
 
 
 STRICT_AGENT_ANIMATION_QUALITY = AnimationQualityPolicy()
+
+
+def select_bounded_animation_frames(
+    source_frame_count: int,
+    *,
+    fps: float,
+    frame_stride: int,
+) -> tuple[tuple[int, ...], int]:
+    """Keep both endpoint samples within the strict frame and duration budgets."""
+
+    policy = STRICT_AGENT_ANIMATION_QUALITY
+    maximum_frames = min(policy.max_frames, max(2, math.floor(policy.max_duration_s * fps)))
+    # Reserve one frame for the final sample before calculating how many
+    # strided steps can fit between the endpoints.
+    last_index = source_frame_count - 1
+    stride = max(1, frame_stride, math.ceil(last_index / (maximum_frames - 1)))
+    if source_frame_count <= 0:
+        return (), stride
+    indices = (*range(0, last_index, stride), last_index)
+    return indices, stride
+
+
+def validate_animation_encoding_fps(file_format: str, fps: float) -> None:
+    """Reject GIF frame rates that the constant-delay writer cannot match."""
+
+    if file_format.lower().lstrip(".") != "gif":
+        return
+    # PillowWriter supplies whole milliseconds to Pillow. The GIF format
+    # stores each frame delay in centiseconds, with fractional parts dropped.
+    delay_centiseconds = int(1000.0 / fps) // 10
+    encoded_fps = 100.0 / delay_centiseconds if delay_centiseconds > 0 else math.inf
+    if abs(encoded_fps - fps) > _encoding_fps_tolerance(fps):
+        raise ValueError(
+            f"GIF cannot represent {fps:g} fps within the animation timing tolerance. "
+            "Choose a compatible rate such as 10, 20, or 25 fps, or use MP4."
+        )
+
+
+def _encoding_fps_tolerance(fps: float) -> float:
+    return max(0.1, 0.05 * fps)
 
 
 @dataclass(frozen=True)
@@ -134,23 +175,18 @@ class AnimationQualityReport:
         }
 
 
-def animation_time_decimal_places(times_s: Sequence[float], *, maximum: int = 3) -> int:
-    """Choose one fixed time resolution for every frame annotation."""
+def animation_time_decimal_places(times_s: Sequence[float], *, maximum: int | None = None) -> int:
+    """Use one fixed precision sufficient for each recorded time to round trip."""
 
     values = np.asarray(times_s, dtype=float).reshape(-1)
     finite = np.unique(values[np.isfinite(values)])
-    if finite.size < 2:
-        return 1
-    steps = np.diff(finite)
-    positive = steps[steps > 0.0]
-    if positive.size == 0:
-        return 1
-    step = float(np.min(positive))
-    for decimal_places in range(0, int(maximum) + 1):
-        scaled = step * (10.0**decimal_places)
-        if abs(scaled - round(scaled)) <= 1e-9 * max(abs(scaled), 1.0):
-            return max(1, decimal_places)
-    return int(maximum)
+    # The shortest round-trip decimal for each time preserves fractional
+    # offsets and irregular intervals that cannot be inferred from the cadence.
+    places = max(
+        (max(1, -Decimal(str(float(value))).as_tuple().exponent) for value in finite),
+        default=1,
+    )
+    return places if maximum is None else min(places, max(1, int(maximum)))
 
 
 def format_animation_time(value_s: float, *, decimal_places: int, width: int | None = None) -> str:
@@ -240,6 +276,7 @@ def save_animation_with_quality(
     fps_value = float(fps)
     if not np.isfinite(fps_value) or fps_value <= 0.0:
         raise ValueError("Animation fps must be positive and finite.")
+    validate_animation_encoding_fps(target.suffix, fps_value)
     duration_s = len(values) / fps_value
     if duration_s > policy.max_duration_s + 1e-9:
         raise ValueError(
@@ -603,7 +640,7 @@ def _animation_checks(
     times = np.asarray(frame_times_s, dtype=float)
     monotonic = bool(times.size <= 1 or np.all(np.diff(times) >= 0.0))
     duration = float(encoding.duration_s or (frame_count / max(float(encoding.fps or 1.0), 1e-9)))
-    fps_tolerance = max(0.1, 0.05 * float(expected_fps))
+    fps_tolerance = _encoding_fps_tolerance(float(expected_fps))
     return [
         {"check_id": "frame_count_within_policy", "passed": frame_count <= policy.max_frames, "value": frame_count},
         {"check_id": "frame_times_monotonic", "passed": monotonic, "value": monotonic},
@@ -667,7 +704,8 @@ def _write_contact_sheet(
         labeled.paste(tile, (0, label_height))
         draw = ImageDraw.Draw(labeled)
         time_value = float(frame_times_s[min(ordinal, len(frame_times_s) - 1)])
-        draw.text((6, 5), f"frame {ordinal}   t={time_value:g} s", fill="#111827")
+        time_label = "0.0" if time_value == 0.0 else repr(time_value)
+        draw.text((6, 5), f"frame {ordinal}   t={time_label} s", fill="#111827")
         tiles.append(ImageOps.expand(labeled, border=1, fill="#94A3B8"))
     columns = min(3, len(tiles))
     rows = int(math.ceil(len(tiles) / columns))
@@ -734,6 +772,8 @@ __all__ = [
     "fixed_time_text_width",
     "format_animation_time",
     "save_animation_with_quality",
+    "select_bounded_animation_frames",
     "select_contact_sheet_frames",
+    "validate_animation_encoding_fps",
     "verify_animation_encoding",
 ]

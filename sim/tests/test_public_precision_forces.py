@@ -2,6 +2,7 @@
 
 import builtins
 import importlib.util
+import shutil
 import sys
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import numpy as np
 import pytest
 import yaml
 
+from sim import ScenarioArtifact
 from sim.config import scenario_config_from_dict
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.frames import FrameContext
@@ -72,6 +74,26 @@ def test_public_demo_builds_all_four_forces_and_preserves_disabled_path():
         orbit[key]["enabled"] = False
     disabled = _build_orbit_propagator(scenario_config_from_dict(raw))
     assert disabled.plugins == []
+
+
+def test_public_ocean_coefficients_resolve_from_external_scenario(tmp_path, monkeypatch):
+    scenario_dir = tmp_path / "scenario"
+    scenario_dir.mkdir()
+    coefficients = scenario_dir / "ocean_coefficients.txt"
+    shutil.copyfile(ROOT / "sim/dynamics/orbit/data/ocean_tide_synthetic.txt", coefficients)
+    raw = yaml.safe_load((ROOT / "configs/precision_forces_demo.yaml").read_text())
+    raw["simulator"]["dynamics"]["orbit"]["ocean_tides"]["coeff_path"] = coefficients.name
+    scenario_path = scenario_dir / "scenario.yaml"
+    scenario_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    artifact = ScenarioArtifact.from_yaml(scenario_path)
+    saved = artifact.write(scenario_dir / "exported.yaml")
+    for config in (artifact.to_config(), ScenarioArtifact.from_yaml(saved).to_config()):
+        orbit = config.to_dict()["simulator"]["dynamics"]["orbit"]
+        assert orbit["ocean_tides"]["coeff_path"] == str(coefficients.resolve())
+        propagator = _build_orbit_propagator(config.to_scenario_config())
+        assert any(isinstance(plugin, OceanTides) for plugin in propagator.plugins)
 
 
 def _load_precision_adapter():

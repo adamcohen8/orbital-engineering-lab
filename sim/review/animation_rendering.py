@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 import os
 import shutil
 from dataclasses import asdict, dataclass, replace
@@ -21,7 +20,7 @@ from sim.plotting.animation_quality import (
     save_animation_with_quality,
 )
 from sim.plotting.style import artifact_metadata, oel_plot_context
-from sim.review.animation_planning import ReviewAnimationSpec, review_animation_frame_plan
+from sim.review.animation_planning import ReviewAnimationSpec, _finite_ric_sample, review_animation_frame_plan
 from sim.review.animation_recipes import ReviewAnimationRecipe
 from sim.review.plotting import _lexical_relative_path, _logical_artifact_path
 from sim.review.workspace import ReviewQueryResult, ReviewWorkspace
@@ -370,18 +369,10 @@ def record_generated_animation(
 def _group_ric_evidence(result: ReviewQueryResult) -> dict[str, np.ndarray]:
     grouped: dict[str, list[tuple[float, float, float, float]]] = {}
     for row in result.rows:
-        try:
-            values = (
-                float(row["time_s"]),
-                float(row["r_radial_km"]),
-                float(row["i_intrack_km"]),
-                float(row["c_crosstrack_km"]),
-            )
-        except (KeyError, TypeError, ValueError):
+        sample = _finite_ric_sample(row)
+        if sample is None:
             continue
-        if not all(math.isfinite(value) for value in values):
-            continue
-        grouped.setdefault(str(row.get("pair_id") or "relative trajectory"), []).append(values)
+        grouped.setdefault(str(row.get("pair_id") or "relative trajectory"), []).append(sample)
     return {
         pair_id: np.asarray(sorted(rows, key=lambda row: row[0]), dtype=float)
         for pair_id, rows in sorted(grouped.items())
@@ -428,8 +419,11 @@ def _camera_plan(
         format_limits[-1] = ((-0.5 * x_span, 0.5 * x_span), (-0.5 * y_span, 0.5 * y_span))
         dynamic: list[tuple[tuple[float, float], tuple[float, float]]] = []
         for points in current_by_frame:
-            center_x = float(np.mean(points[:, 0]))
-            center_y = float(np.mean(points[:, 1]))
+            # Center the fixed span on the extent, since a cluster of markers
+            # can pull the mean far enough to clip an outlying marker.
+            minimum = np.min(points, axis=0)
+            maximum = np.max(points, axis=0)
+            center_x, center_y = minimum + 0.5 * (maximum - minimum)
             dynamic.append(
                 (
                     (center_x - 0.5 * x_span, center_x + 0.5 * x_span),

@@ -15,6 +15,7 @@ from sim.dynamics.orbit.frames import (
     eci_to_ecef_rotation_hpop_like,
     normalize_frame_model,
 )
+from sim.dynamics.orbit.space_weather_data import _load_swdata
 from sim.utils.geodesy import geodetic_to_ecef_km
 
 _BDATA = np.array([28.15204, -0.085586, 0.0001284, -0.000010056, -0.00001021, 0.0000015044, 0.000000099826])
@@ -51,22 +52,6 @@ for _order in _GAUSS_W:
 _BDATA_FLOATS = tuple(float(coeff) for coeff in _BDATA)
 
 
-@lru_cache(maxsize=4)
-def _load_swdata(path: str) -> np.ndarray:
-    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
-    if arr.ndim != 2 or arr.shape[1] < 30:
-        raise ValueError(f"Unexpected SW-All shape {arr.shape} from {path}")
-    arr.setflags(write=False)
-    return arr
-
-
-@lru_cache(maxsize=4096)
-def _sw_day_index(path: str, year: int, month: int, day: int) -> int:
-    sw = _load_swdata(path)
-    matches = np.where((sw[:, 0] == year) & (sw[:, 1] == month) & (sw[:, 2] == day))[0]
-    return -1 if matches.size == 0 else int(matches[0])
-
-
 @lru_cache(maxsize=8)
 def _resolve_table_path(raw: str) -> str:
     p = Path(str(raw)).expanduser()
@@ -94,8 +79,8 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
     sw_path = env.get("jacchia70_sw_path")
     if sw_path not in (None, "") and (f10_direct is None or f10b_direct is None or gi_direct is None):
         resolved_sw_path = _resolve_table_path(str(sw_path))
-        sw = _load_swdata(resolved_sw_path)
-        i = _sw_day_index(resolved_sw_path, dt_utc.year, dt_utc.month, dt_utc.day)
+        sw, date_index = _load_swdata(resolved_sw_path)
+        i = date_index.get((dt_utc.year, dt_utc.month, dt_utc.day), -1)
         if i < 0:
             raise RuntimeError(f"Jacchia-70 SW data missing day {dt_utc.year}-{dt_utc.month}-{dt_utc.day}")
         slot = max(0, min(int(math.floor(dt_utc.hour / 3.0)), 7))

@@ -182,7 +182,18 @@ class AccessModel:
             assert self.cfg.ground_site is not None
             assert ground_zenith is not None
             zenith = ground_zenith
-            elevation = float(np.arcsin(np.clip(np.dot(zenith, los / max(rng, 1.0e-12)), -1.0, 1.0)))
+            if rng <= 0.0:
+                # Preserve the existing zero-range convention: a coincident
+                # target has a zero direction vector and therefore a zero
+                # elevation for the mask decision.
+                elevation = 0.0
+            else:
+                # Use the horizontal component as the second ``atan2``
+                # argument so near-zenith angles do not collapse to 90 deg
+                # when ``dot(zenith, los / range)`` rounds to one.
+                up = float(np.dot(zenith, los))
+                horizontal = float(np.linalg.norm(los - up * zenith))
+                elevation = float(np.arctan2(up, horizontal))
             if elevation < self.cfg.ground_site.min_elevation_rad:
                 return False, "ground_elevation"
 

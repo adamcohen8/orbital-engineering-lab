@@ -284,10 +284,15 @@ def parse_tdm_kvn(text: str, *, source_sha256: str | None = None) -> TdmMessage:
     if len(lines) > MAX_TDM_LINES:
         raise CcsdsTdmError(f"TDM KVN input exceeds the {MAX_TDM_LINES}-line limit.")
     for line_number, raw_line in enumerate(lines, start=1):
-        try:
-            raw_line.encode("ascii")
-        except UnicodeEncodeError as exc:
-            raise CcsdsTdmError(f"line {line_number}: TDM KVN requires printable ASCII text.") from exc
+        if not raw_line.isascii():
+            # ``str.isascii`` avoids allocating an encoded copy for every
+            # valid line.  Keep the exception chain for the rejecting path so
+            # callers still receive the same bounded-profile failure.
+            try:
+                raw_line.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise CcsdsTdmError(f"line {line_number}: TDM KVN requires printable ASCII text.") from exc
+            raise AssertionError("non-ASCII text unexpectedly encoded as ASCII")
         if "\t" in raw_line or len(raw_line) > 254:
             raise CcsdsTdmError(f"line {line_number}: TDM lines must be tab-free and at most 254 characters.")
 
@@ -497,11 +502,20 @@ def validate_tdm(message: TdmMessage) -> None:
     for index, segment in enumerate(message.segments):
         _validate_segment(dict(segment.metadata.values), segment.observations, segment_index=index)
         for observation in segment.observations:
+            # Parsing already cached this epoch, and _validate_segment above
+            # has verified the cache against the source text.  Reuse it for
+            # the cross-segment identity check; programmatic messages without
+            # a cache retain the previous parse-and-validate behavior.
+            epoch = (
+                float(observation.epoch_tai_seconds)
+                if observation.epoch_tai_seconds is not None
+                else _epoch_tai_seconds(observation.epoch_utc, field=f"segment {index} data epoch")
+            )
             identity = (
                 segment.metadata.station_id,
                 segment.metadata.object_id,
                 observation.keyword,
-                _epoch_tai_seconds(observation.epoch_utc, field=f"segment {index} data epoch"),
+                epoch,
             )
             if identity in seen_observations:
                 raise CcsdsTdmError(

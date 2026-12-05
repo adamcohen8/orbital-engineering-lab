@@ -20,11 +20,11 @@ contended GS-1 downlink, storage and energy limits, duty-cycle limits, and
 direct slew-plus-settling bounds. The optimum delivers both observations while
 rejecting the contended downlink in favor of SAT-B's later GS-2 opportunity.
 
-Python callers may select `solve_mission_schedule(problem, numeric_backend="rust")`
-for native exact subset evaluation. Python retains
-the normalized problem, winning schedule details, rejection reasons, hashes,
-and independent replay. Native score comparisons retain the Python solver's
-compensated-sum and deterministic tie semantics. The default is Rust.
+`solve_mission_schedule(problem)` defaults to native exact subset evaluation.
+Python callers can select `numeric_backend="python"` for reference subset
+evaluation. Both backends use compensated score sums and deterministic tie
+rules. Python builds the winning resource ledger, rejection reasons, and
+evidence packets.
 
 ## Build Directly From OEL Evidence
 
@@ -97,9 +97,9 @@ delivered, and remaining bytes for every selected observation. Rejections name
 the first constraint found when adding an unselected opportunity to the
 optimum, or state that a feasible opportunity lost on the global objective.
 
-An infeasible result means no subset met the declared minimum observation
-count and all other constraints. It does not mean the underlying mission is
-impossible outside the supplied opportunity set.
+An infeasible result means no subset satisfied every declared constraint,
+including the minimum observation count. The result applies to the supplied
+opportunity set and horizon.
 
 ## Validation Without Paid Services
 
@@ -118,5 +118,5 @@ checks.
 
 See [the frozen contract](contracts/mission-scheduling-contract.md) for exact
 solver semantics and [the source-adapter contract](contracts/mission-scheduling-source-adapter-contract.md)
-for product conversion. The local v1 edition includes these bounded workflows;
-Hosted service infrastructure and the Manifold remain private.
+for product conversion. The local v1 edition includes these bounded workflows.
+Hosted service infrastructure and the OEL Manifold remain private.

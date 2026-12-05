@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import math
 import os
 from functools import lru_cache
 from pathlib import Path
 
+import erfa
 import numpy as np
 
 from sim.acceleration.settings import acceleration_enabled_from_mode
+from sim.dynamics.orbit.frame_time import (
+    _DAY_S,
+    _JD_UNIX_EPOCH,
+    _UNIX_EPOCH,
+    FrameTimeError,
+    _leap_table,
+    _utc_offset_for_seconds,
+)
 from sim.dynamics.orbit.frames import _interp_eop
 
 _EMRAT = 81.3005682214972154
@@ -356,15 +366,33 @@ def mjd_tt_to_mjd_tdb(mjd_tt: float) -> float:
     )
 
 
+def _de440_tai_minus_utc(jd_utc: float, eop_path: str | None, tai_utc_s: float | None) -> float:
+    if tai_utc_s is not None:
+        return float(tai_utc_s)
+    if eop_path:
+        _xp, _yp, _dut1, dat_s = _interp_eop(jd_utc - 2400000.5, eop_path)
+        return float(dat_s)
+
+    # The legacy DE440 forecast holds the latest published offset past table coverage.
+    if not math.isfinite(jd_utc):
+        raise FrameTimeError("UTC Julian date must be finite.")
+    utc_seconds = (jd_utc - _JD_UNIX_EPOCH) * _DAY_S
+    table = _leap_table()
+    if utc_seconds >= (table.valid_through_exclusive - _UNIX_EPOCH).total_seconds():
+        return float(table.entries[-1].tai_minus_utc_s)
+    if utc_seconds >= table.entries[0].effective_utc_seconds:
+        return float(_utc_offset_for_seconds(utc_seconds))
+
+    year, month, day, fraction = erfa.jd2cal(_JD_UNIX_EPOCH, jd_utc - _JD_UNIX_EPOCH)
+    if year < 1960:
+        raise FrameTimeError("DE440 UTC dates before 1960 require an explicit TAI–UTC offset.")
+    return float(erfa.dat(year, month, day, fraction))
+
+
 def jd_utc_to_jd_tdb(jd_utc: float, eop_path: str | None = None, tai_utc_s: float | None = None) -> float:
-    mjd_utc = float(jd_utc) - 2400000.5
-    if tai_utc_s is None:
-        if eop_path:
-            _xp, _yp, _dut1, dat_s = _interp_eop(mjd_utc, eop_path)
-            tai_utc_s = float(dat_s)
-        else:
-            tai_utc_s = 37.0
-    tt_utc_s = 32.184 + float(tai_utc_s)
+    jd_utc = float(jd_utc)
+    mjd_utc = jd_utc - 2400000.5
+    tt_utc_s = 32.184 + _de440_tai_minus_utc(jd_utc, eop_path, tai_utc_s)
     mjd_tt = mjd_utc + tt_utc_s / 86400.0
     mjd_tdb = mjd_tt_to_mjd_tdb(mjd_tt)
     return float(mjd_tdb + 2400000.5)
@@ -482,13 +510,7 @@ def hpop_de440_sun_moon_positions_km(jd_utc: float, env: dict) -> tuple[np.ndarr
     body_set = light.get("body_set", light["bodies"])
     if not {"earthmoon", "moon", "sun"}.issubset(body_set):
         raise RuntimeError("OEL DE440 light file must include earthmoon, moon, and sun for geocentric ephemerides.")
-    if tai_utc_raw is None:
-        if eop_path:
-            _xp, _yp, _dut1, tai_utc_s = _interp_eop(float(jd_utc) - 2400000.5, eop_path)
-        else:
-            tai_utc_s = 37.0
-    else:
-        tai_utc_s = float(tai_utc_raw)
+    tai_utc_s = _de440_tai_minus_utc(float(jd_utc), eop_path, tai_utc_raw)
     native_context = env.get("_rust_environment_context")
     if native_context is not None:
         from sim.rust_environment_backend import try_context_de440_sun_moon_km

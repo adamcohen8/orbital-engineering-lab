@@ -15,6 +15,7 @@ from scipy.integrate import solve_ivp
 from scipy.special import lpmv
 
 from sim.config.scenario_yaml import scenario_config_from_dict
+from sim.dynamics.planetary.definitions import BODIES
 from sim.dynamics.planetary.preparation import prepare_environment
 from sim.dynamics.planetary.propagation import PlanetaryForcePlan, PlanetaryPropagator
 from sim.dynamics.planetary.runtime import initial_truth
@@ -176,6 +177,58 @@ def test_circular_kepler(body, method):
     np.testing.assert_allclose(x[3:], expected[3:], atol=2e-9, rtol=0.0)
 
 
+@pytest.mark.parametrize("body,gravity", [(body, "point_mass") for body in BODIES] + [("mars", "gmm2b_static")])
+def test_schwarzschild_uses_selected_gravity_and_primary_relative_state(body, gravity):
+    raw = scenario(body, planetary={"gravity": {"model": gravity}})
+    orbit = raw["simulator"]["dynamics"]["orbit"]
+    orbit["schwarzschild"] = {"enabled": True}
+    _, env, plan = prepared(raw)
+    mu = env.gravity.mu_km3_s2
+    radius = 3 * env.body.reference_radius_km
+    pos = np.array([0.6, 0.8, 0.0]) * radius
+    vel = np.array([0.3, -0.6, 0.8]) * math.sqrt(mu / radius)
+    state = np.r_[pos, vel]
+    expected = mu / (299792.458**2 * radius**3) * (
+        (4 * mu / radius - vel @ vel) * pos + 4 * (pos @ vel) * vel
+    )
+    total, diag = plan.stage(37.0, state)
+    np.testing.assert_allclose(diag["forces_km_s2"]["schwarzschild"], expected, rtol=3e-15, atol=0)
+    assert env.metadata()["forces"]["schwarzschild"]["enabled"]
+    orbit["schwarzschild"]["enabled"] = False
+    _, off_env, off = prepared(raw)
+    off_total, off_diag = off.stage(37.0, state)
+    assert "schwarzschild" not in off_diag["forces_km_s2"]
+    np.testing.assert_array_equal(total, off_total + diag["forces_km_s2"]["schwarzschild"])
+    del orbit["schwarzschild"]
+    _, legacy_env, legacy = prepared(raw)
+    assert legacy_env.digest == off_env.digest != env.digest
+    np.testing.assert_array_equal(off_total, legacy.stage(37.0, state)[0])
+
+
+def test_solar_schwarzschild_advances_periapsis_during_propagation():
+    mu = BODIES["sun"].mu_km3_s2
+    a, e = 5.8e7, 0.2
+    period = 2 * math.pi * math.sqrt(a**3 / mu)
+    raw = scenario("sun", duration=math.ceil(period))
+    raw["simulator"]["dt_s"] = 1.0
+    settings = raw["simulator"]["dynamics"]["orbit"]
+    settings.update(adaptive_atol=1e-13, adaptive_rtol=1e-13)
+    angles = []
+    for enabled in (False, True):
+        settings["schwarzschild"] = {"enabled": enabled}
+        _, _, plan = prepared(raw)
+        prop = PlanetaryPropagator(plan, settings)
+        state = np.array([a * (1-e), 0, 0, 0, math.sqrt(mu * (1+e) / (a * (1-e))), 0])
+        for i in range(128):
+            state = prop.propagate(state, period / 128, i * period / 128)
+        r, v = state[:3], state[3:]
+        ecc = np.cross(v, np.cross(r, v)) / mu - r / np.linalg.norm(r)
+        angles.append(math.atan2(ecc[1], ecc[0]))
+    predicted = 6 * math.pi * mu / (a * (1 - e**2) * 299792.458**2)
+    assert abs(angles[0]) < 1e-4 * predicted
+    assert angles[1] - angles[0] == pytest.approx(predicted, rel=2e-4)
+
+
 def test_atmosphere_original_samples_and_boundaries():
     _, env, _ = prepared(
         scenario(
@@ -325,6 +378,33 @@ def test_combined_reference_trajectory_and_repeatability():
     )
 
 
+@pytest.mark.parametrize(
+    "override",
+    [{"orbit_substep_s": "2.5"}, {"adaptive_atol": None, "adaptive_rtol": None}],
+    ids=["numeric-substep-string", "null-adaptive-tolerances"],
+)
+def test_planetary_session_steps_with_valid_optional_integrator_settings(tmp_path, override):
+    from sim.api import SimulationSession
+    from sim.config.scenario.planetary import validate_planetary_scenario
+
+    def advance(settings, output_dir):
+        raw = scenario(duration=5.0)
+        raw["simulator"]["dynamics"]["orbit"].update(settings)
+        raw["outputs"]["output_dir"] = str(output_dir)
+        cfg = scenario_config_from_dict(raw)
+        validate_planetary_scenario(cfg)
+        session = SimulationSession(cfg)
+        session.reset()
+        snapshot = session.step()
+        assert snapshot.time_s == 5.0
+        return snapshot.truth["probe"]
+
+    settings = {"orbit_substep_s": 2.5}
+    reference = advance(settings, tmp_path / "reference")
+    actual = advance({**settings, **override}, tmp_path / "actual")
+    np.testing.assert_array_equal(actual, reference)
+
+
 def test_config_roundtrip_and_consumer_boundaries(tmp_path):
     from sim.api import SimulationSession
 
@@ -458,6 +538,10 @@ def test_generic_lunar_gravity_and_ephemeris(tmp_path):
         atol=3e-11,
         rtol=0.0,
     )
+    raw["simulator"]["duration_s"] = 150.0
+    with pytest.raises(ValueError, match=r"ephem.json.*requested interval.*supported interval"):
+        prepared(raw)
+    raw["simulator"]["duration_s"] = 120.0
     document = json.loads(table.read_text())
     document["states_by_target_center"]["010"] = document["states_by_target_center"][
         "10"
@@ -748,3 +832,325 @@ def test_sun_external_planet_uses_differential_geometry(tmp_path):
         forces["third_body_299"], expected, atol=1e-23, rtol=1e-13
     )
     assert forces["srp"][0] > 0.0
+
+
+def test_planetary_catalog_matches_selected_force_and_gm():
+    from sim.dynamics.planetary.preparation import planetary_model_catalog
+
+    catalog = planetary_model_catalog()
+    profiles = {(p["central_body"], p["gravity_model"]): p for p in catalog["profiles"]}
+    assert set(primary for primary, _ in profiles) == set(BODIES)
+    settings = catalog["schwarzschild"]
+    assert settings["native_supported"] and settings["default"] is False
+    raw = scenario("mars", planetary={"gravity": {"model": "gmm2b_static"}})
+    section = raw
+    *fields, switch = settings["setting_path"].split(".")
+    for field in fields:
+        section = section.setdefault(field, {})
+    section[switch] = True
+    _, env, _ = prepared(raw)
+    assert env.selections["schwarzschild"]["enabled"]
+    profile = profiles["mars", "gmm2b_static"]
+    assert profile["mu_km3_s2"] == env.gravity.mu_km3_s2
+    assert profile["mu_km3_s2"] != profiles["mars", "point_mass"]["mu_km3_s2"]
+    assert set(profile["rotation_datasets"]) == {"mars_iau1991_rotation.json", "mars_iau2000_rotation.json"}
+
+
+def test_century_solar_error_names_dataset_and_both_tdb_intervals():
+    raw = scenario("sun", duration=36525 * 86400.0)
+    raw["simulator"].update(initial_jd_utc=2451545.0, dt_s=86400.0)
+    with pytest.raises(ValueError) as error:
+        scenario_config_from_dict(raw)
+    message = str(error.value)
+    assert "sun_iau2000_rotation.json" in message and "IAU2000_SUN" in message
+    for date in ("2000-01-01", "2100-01-01"):
+        assert date in message
+    assert "1972-01-01T00:00:00 to 2031-01-01T12:00:00 TDB" in message
+
+
+def test_lunar_custom_coverage_includes_endpoints_and_identifies_limiter(tmp_path):
+    from sim.dynamics.planetary.frames import prepare_rotation
+    from sim.dynamics.planetary.resources import DATA_ROOT
+
+    epoch = 2457065.5
+    frame = prepare_rotation("moon", {}, epoch)
+    document = json.loads((DATA_ROOT / "moon_iau2000_rotation.json").read_text())
+    document["valid_tdb_seconds"] = [frame.elapsed_tdb_s(0), frame.elapsed_tdb_s(120)]
+    path = tmp_path / "lunar_short_window.json"
+    path.write_text(json.dumps(document))
+    raw = scenario("moon", planetary={"atmosphere_frame": {"model": "resource", "data_path": str(path)}})
+    scenario_config_from_dict(raw)
+    raw["simulator"]["duration_s"] += 5
+    with pytest.raises(ValueError, match=r"lunar_short_window.json.*requested interval.*supported interval"):
+        scenario_config_from_dict(raw)
+
+
+def sphere_plan(pole=(0, 0, 1), *, radius=1., conductivity=.0015, absorptivity=.9, seasonal=False, diurnal=True):
+    from sim.dynamics.planetary.runtime import PlanetaryDynamics
+
+    mass = 1500 * (4 * math.pi / 3) * radius**3
+    cfg = scenario("sun", duration=366 * 86400, planetary={"yarkovsky": {"probe": {
+        "radius_m": radius, "conductivity_w_m_k": conductivity, "specific_heat_j_kg_k": 680,
+        "rotation_period_s": 1000, "absorptivity": absorptivity, "emissivity": .9,
+        "spin_axis_j2000": list(pole),
+    }}})
+    if seasonal:
+        material = cfg["simulator"]["planetary"]["yarkovsky"]["probe"]
+        material.update(seasonal=True, diurnal=diurnal)
+        if not diurnal:
+            del material["rotation_period_s"]
+    cfg["objects"]["probe"]["specs"]["mass_kg"] = mass
+    normalized = scenario_config_from_dict(cfg)
+    env = prepare_environment(normalized)
+    return PlanetaryDynamics(env, normalized.objects["probe"], {"integrator": "rk4"}).orbit_propagator
+
+
+@pytest.mark.parametrize("size", [.001, .049, 1., 30., 500.])
+@pytest.mark.parametrize("distance_au", [.3, 1., 5.])
+def test_yarkovsky_finite_sphere_complex_dipole(size, distance_au):
+    # Independent special-function solution of the regular spherical radial ODE.
+    from scipy.special import spherical_jn
+
+    conductivity = .0015
+    skin_depth = math.sqrt(conductivity * 1000 / (1500 * 680 * 2 * math.pi))
+    radius = size * skin_depth
+    pole = np.array([.6, 0., .8])
+    plan = sphere_plan(pole, radius=radius, conductivity=conductivity).plan
+    state = [distance_au * 149597870.7, 0, 0, 0, 0, 0]
+    _, diag = plan.stage(0, state)
+    z = (1-1j) * size / math.sqrt(2)
+    admittance = conductivity/radius * z * spherical_jn(1, z, derivative=True)/spherical_jn(1, z)
+    flux = .9 * 1361 / distance_au**2
+    temperature = (flux / (4 * .9 * 5.670374419e-8))**.25
+    boundary = 4 * .9 * 5.670374419e-8 * temperature**3
+    response = boundary / (boundary + admittance)
+    axial = pole * pole[0]
+    equator = np.array([1.,0.,0.]) - axial
+    vector = (equator * response.real - np.cross(pole, equator) * response.imag
+              + axial * boundary/(boundary + conductivity/radius))
+    scale = (4/9) * flux * math.pi * radius**2 / (299792458 * plan.mass_kg * 1000)
+    np.testing.assert_allclose(diag["forces_km_s2"]["yarkovsky"], scale*vector,
+                               rtol=1e-8, atol=abs(scale)*2e-13)
+
+
+@pytest.mark.parametrize("pole,sign", [((0,0,1),1), ((0,0,-1),-1), ((1,0,0),0)])
+def test_propagated_yarkovsky_circular_drift(pole, sign):
+    plan = sphere_plan(pole)
+    control = sphere_plan(pole, absorptivity=0)
+    a = 149597870.7
+    mu = plan.plan.environment.gravity.mu_km3_s2
+    n = math.sqrt(mu/a**3)
+    state = np.array([a,0.,0.,0.,a*n,0.])
+    period = math.tau/n
+    along = sphere_plan().plan.stage(0., state)[1]["forces_km_s2"]["yarkovsky"][1]
+    expected = 2 * along/n * period
+
+    def final_axis(prop, count):
+        x = state.copy()
+        for i in range(count):
+            x = prop.propagate(x, period/count, period*i/count)
+        return 1/(2/np.linalg.norm(x[:3]) - np.dot(x[3:], x[3:])/mu)
+
+    for count in (360, 720):
+        measured = final_axis(plan, count) - final_axis(control, count)
+        assert abs(measured - sign * expected) < abs(expected)*2e-5
+
+
+@pytest.mark.parametrize("radius", [.001, .12, 1., 6., 30., 600.])
+def test_seasonal_dipole_against_complex_spherical_bessel(radius):
+    from scipy.special import spherical_jn
+
+    pole = np.array([.6, .8, 0.])
+    k, density, cp = 2., 1500., 680.
+    plan = sphere_plan(pole, radius=radius, conductivity=k, seasonal=True, diurnal=False).plan
+    for au in (.8, 1.52):
+        distance = au * 149597870.7
+        n = math.sqrt(plan.environment.gravity.mu_km3_s2 / distance**3)
+        state = [distance, 0, 0, 0, n*distance, 0]
+        diag = plan.stage(0, state)[1]["forces_km_s2"]
+        assert "yarkovsky" not in diag
+        z = (1-1j) * radius * math.sqrt(density*cp*n/(2*k))
+        admittance = k/radius * z * spherical_jn(1,z,derivative=True)/spherical_jn(1,z)
+        flux = .9 * 1361 / au**2
+        boundary = 4 * (.9*5.670374419e-8)**.25 * (flux/4)**.75
+        response = boundary / (boundary + admittance)
+        scale = (4/9)*flux*math.pi*radius**2/(299792458*plan.mass_kg*1000)
+        expected = scale * (response.real*pole[0] + response.imag*pole[1])*pole
+        np.testing.assert_allclose(diag["seasonal_yarkovsky"], expected, rtol=4e-9, atol=0)
+
+
+def test_seasonal_orbital_work_and_combined_axial_accounting():
+    r = 149597870.7
+    reference = sphere_plan((0,1,0), seasonal=True, diurnal=False)
+    n = math.sqrt(reference.plan.environment.gravity.mu_km3_s2/r**3)
+    initial = np.array([r,0.,0.,0.,r*n,0.])
+    perpendicular = reference.plan.stage(0., initial)[1]["forces_km_s2"]["seasonal_yarkovsky"][1]
+    assert perpendicular < 0
+    for pole, factor in (((0,0,1),0), ((0,1,0),1), ((0,-1,0),1), ((0,.6,.8),.36)):
+        prop = sphere_plan(pole, seasonal=True, diurnal=False)
+        along = prop.plan.stage(0.,initial)[1]["forces_km_s2"]["seasonal_yarkovsky"][1]
+        if factor:
+            assert along == pytest.approx(factor * perpendicular, rel=1e-12, abs=0.)
+        else:
+            assert along == 0.
+        period = math.tau/n
+        control = sphere_plan(pole, seasonal=True, diurnal=False, absorptivity=0)
+        def final_axis(propagator, period=period):
+            state = initial.copy()
+            for j in range(720):
+                state = propagator.propagate(state, period/720, j*period/720)
+            return 1/(2/np.linalg.norm(state[:3]) - np.dot(state[3:],state[3:])/propagator.plan.environment.gravity.mu_km3_s2)
+        # Along-track acceleration varies as cos²(orbital phase) for these poles.
+        assert final_axis(prop)-final_axis(control) == pytest.approx(period*along/n, abs=3e-6, rel=3e-5)
+    axial = sphere_plan((1,0,0), seasonal=True).plan.stage(0, initial)[1]["forces_km_s2"]
+    np.testing.assert_allclose(axial["yarkovsky"], 0., atol=1e-24)
+    assert axial["seasonal_yarkovsky"][0] > 0.
+    with pytest.raises(ValueError, match="bound orbit"):
+        prop.plan.stage(0., [r,0,0,1,0,0])
+
+
+def test_yarkovsky_rejects_inapplicable_selection():
+    with pytest.raises(ValueError, match="central_body=sun"):
+        scenario_config_from_dict(scenario("mars", planetary={"yarkovsky": {"probe": {}}}))
+    with pytest.raises(ValueError, match="unit vector"):
+        sphere_plan(pole=(0,0,2))
+
+
+def test_public_force_sample_projects_off_axis_srp_and_total():
+    from sim.api import sample_planetary_forces
+
+    state = [9e7, 12e7, 0., 0., 0., 30.]
+    raw = scenario("sun", planetary={"srp": {"enabled": True}}, state={
+        "position_inertial_km": state[:3], "velocity_inertial_km_s": state[3:]})
+    cfg = scenario_config_from_dict(raw)
+    j2000 = sample_planetary_forces(cfg, "probe")
+    rtn = sample_planetary_forces(cfg, "probe", frame="RTN", t_s=2., state_j2000=state)
+    expected = 1361/299792458 * (149597870.7/15e7)**2 * 1.3 * 2
+    np.testing.assert_allclose(j2000["components"]["srp"]["force_N"], expected*np.array([.6,.8,0.]))
+    np.testing.assert_allclose(rtn["components"]["srp"]["force_N"], [expected,0,0], atol=1e-18)
+    np.testing.assert_allclose(rtn["total"]["force_N"],
+                               np.sum([c["force_N"] for c in rtn["components"].values()], axis=0), atol=1e-12)
+    assert rtn["axes"] == ["R","T","N"] and rtn["elapsed_tai_s"] == 2
+    with pytest.raises(ValueError, match="noninitial"):
+        sample_planetary_forces(cfg, "probe", t_s=1.)
+    with pytest.raises(ValueError, match="angular momentum"):
+        sample_planetary_forces(cfg, "probe", state_j2000=[1e8,0,0,1,0,0], frame="RTN")
+
+
+def test_force_sampler_preserves_per_object_thermal_selection():
+    from copy import deepcopy
+
+    from sim.api import sample_planetary_forces
+
+    raw = scenario("sun", planetary={"yarkovsky": {"probe": {
+        "radius_m": 1., "conductivity_w_m_k": .0015, "specific_heat_j_kg_k": 680.,
+        "rotation_period_s": 1000., "spin_axis_j2000": [0,0,1], "absorptivity": .9, "emissivity": .9,
+    }}}, state={"position_inertial_km": [149597870.7,0,0], "velocity_inertial_km_s": [0,30,0]})
+    raw["objects"]["probe"]["specs"]["mass_kg"] = 2000 * math.pi
+    raw["objects"]["control"] = deepcopy(raw["objects"]["probe"])
+    cfg = scenario_config_from_dict(raw)
+    sample = sample_planetary_forces(cfg, "probe", frame="RTN")
+    assert sample["components"]["yarkovsky"]["force_N"][1] == pytest.approx(1.14059838321028e-6, rel=1e-12)
+    assert "yarkovsky" not in sample_planetary_forces(cfg, "control")["components"]
+
+
+def _rotation_resource_document():
+    return {
+        "body_id": "mars",
+        "frame_id": "TEST_MARS",
+        "inertial_axes": "J2000",
+        "source": "synthetic test frame",
+        "kind": "euler_series",
+        "axes": [2],
+        "angles": [{"offset_deg": 0.0, "rate_deg_day": 0.0}],
+        "valid_tdb_seconds": [-10.0, 10.0],
+    }
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        ({"kind": "unsupported"}, "Unsupported planetary rotation kind"),
+        ({"axes": [1]}, "Invalid planetary rotation axes"),
+        ({"angles": []}, "Invalid planetary rotation angles"),
+        ({"angles": [{"offset_deg": 0.0, "rate_deg_day": "nan"}]}, "Invalid planetary rotation"),
+        ({"angles": [{"offset_deg": 0.0, "rate_deg_day": "1"}]}, "Invalid planetary rotation"),
+    ],
+)
+def test_rotation_resource_rejects_malformed_definition(tmp_path, change, match):
+    from sim.dynamics.planetary.frames import rotation_resource
+
+    document = _rotation_resource_document()
+    document.update(change)
+    path = tmp_path / "rotation.json"
+    path.write_text(json.dumps(document))
+    with pytest.raises(ValueError, match=match):
+        rotation_resource("mars", {"model": "resource", "data_path": str(path)})
+
+
+def test_ephemeris_rejects_non_mapping_target_states(tmp_path):
+    from sim.dynamics.planetary.ephemerides import prepare_ephemeris
+
+    path = tmp_path / "ephemeris.json"
+    path.write_text(
+        json.dumps(
+            {
+                "observer_center_id": 499,
+                "inertial_axes": "J2000",
+                "aberration": "NONE",
+                "position_units": "km",
+                "velocity_units": "km/s",
+                "time_scale": "TDB",
+                "source": "synthetic test ephemeris",
+                "tdb_seconds_past_j2000": [0.0, 1.0],
+                "states_by_target_center": [],
+            }
+        )
+    )
+
+    class Frame:
+        @staticmethod
+        def elapsed_tdb_s(value):
+            return float(value)
+
+    class Body:
+        center_id = 499
+
+    with pytest.raises(ValueError, match="states_by_target_center mapping"):
+        prepare_ephemeris(
+            Body(), {"data_path": str(path)}, Frame(), 0.0, 1.0, {10}
+        )
+
+
+def test_time_coverage_rejects_nonfinite_and_invalid_intervals():
+    from sim.dynamics.planetary.resources import require_time_coverage, tdb_interval
+
+    with pytest.raises(ValueError, match="non-finite"):
+        require_time_coverage("fixture", [0.0, 10.0], [0.0, float("nan")])
+    with pytest.raises(ValueError, match="invalid time coverage"):
+        require_time_coverage("fixture", [10.0, 0.0], [0.0, 1.0])
+    assert tdb_interval(float("nan"), float("inf")) == [
+        "nan seconds past J2000",
+        "inf seconds past J2000",
+    ]
+
+
+def test_planetary_result_reads_legacy_run_metadata():
+    from sim.public_api.results import SimulationResult
+
+    result = SimulationResult(
+        config=None,
+        payload={
+            "run": {"central_body": "mars", "origin_center_id": 499, "inertial_axes": "J2000"},
+            "time_s": [0.0],
+            "truth_by_object": {"a": [[4000, 0, 0, 0, 3, 0]], "b": [[4001, 0, 0, 0, 3, 0]]},
+        },
+    )
+    absolute = result.to_records(object_id="a")[0]
+    assert absolute["x_inertial_km"] == 4000
+    assert absolute["origin_center_id"] == 499
+    relative = result.relative_records("a", "b", frame="inertial")[0]
+    assert relative["dx_inertial_km"] == -1
+    assert relative["inertial_axes"] == "J2000"
+    with pytest.raises(ValueError, match="frame='inertial'"):
+        result.relative_state("a", "b", frame="eci")

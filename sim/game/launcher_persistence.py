@@ -1,4 +1,8 @@
 # ruff: noqa: F401,F403,F405,I001
+import errno
+
+from sim.installation.state import atomic_write_text as _atomic_write_text
+
 from .launcher_common import *
 from .launcher_models import *
 from .scenario_catalog import *
@@ -78,17 +82,25 @@ def _user_state_path(filename: str) -> Path:
     return legacy if not current.exists() and legacy.exists() else current
 
 
-def _load_game_settings() -> GameSettings:
-    path = _game_settings_path()
-    if not path.exists():
-        return GameSettings()
+def _read_game_state(path: Path) -> dict[str, Any]:
     try:
         with path.open("r", encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
-    except OSError:
-        return GameSettings()
-    if not isinstance(raw, dict):
-        return GameSettings()
+            raw = yaml.safe_load(f)
+    except (OSError, ValueError, yaml.YAMLError):
+        return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _write_game_state(path: Path, payload: dict[str, Any]) -> None:
+    destination = path.resolve()
+    # Atomic replacement can succeed even when the existing file is read-only.
+    if destination.exists() and not os.access(destination, os.W_OK):
+        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(destination))
+    _atomic_write_text(destination, yaml.safe_dump(payload, sort_keys=False))
+
+
+def _load_game_settings() -> GameSettings:
+    raw = _read_game_state(_game_settings_path())
     try:
         presentation_mode = normalize_presentation_mode(raw.get("presentation_mode") or "auto")
     except ValueError:
@@ -103,8 +115,6 @@ def _load_game_settings() -> GameSettings:
 
 
 def _save_game_settings(settings: GameSettings) -> None:
-    path = _game_settings_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
         "frame_convention": frame_convention_to_yaml(settings.frame_convention),
         "presentation_mode": normalize_presentation_mode(settings.presentation_mode),
@@ -117,8 +127,7 @@ def _save_game_settings(settings: GameSettings) -> None:
             str(scenario_id): _operator_burn_plan_to_yaml(plan)
             for scenario_id, plan in sorted(settings.operator_burn_scripts.items())
         }
-    with path.open("w", encoding="utf-8") as f:
-        yaml.safe_dump(payload, f, sort_keys=False)
+    _write_game_state(_game_settings_path(), payload)
 
 
 def _game_mode_or_none(value: Any) -> str | None:
@@ -213,19 +222,16 @@ def _operator_burn_plan_from_yaml(raw: Any) -> OperatorBurnPlan | None:
             if len(delta_v_values) != 3:
                 return None
             delta_v_ric_m_s = tuple(float(value) for value in delta_v_values)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         burns.append(OperatorBurn(time_s=time_s, delta_v_ric_m_s=delta_v_ric_m_s))
     return OperatorBurnPlan(burns=tuple(sorted(burns, key=lambda burn: burn.time_s)))
 
 
 def _load_game_progress() -> dict[str, dict[str, GameProgressRecord]]:
-    path = _game_progress_path()
-    if not path.exists():
+    scenarios = _read_game_state(_game_progress_path()).get("scenarios")
+    if not isinstance(scenarios, dict):
         return {}
-    with path.open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
-    scenarios = dict(raw.get("scenarios", {}) or {}) if isinstance(raw, dict) else {}
     progress: dict[str, dict[str, GameProgressRecord]] = {}
     for scenario_id, item in scenarios.items():
         if not isinstance(item, dict):
@@ -235,8 +241,6 @@ def _load_game_progress() -> dict[str, dict[str, GameProgressRecord]]:
 
 
 def _save_game_progress(progress: dict[str, dict[str, GameProgressRecord]]) -> None:
-    path = _game_progress_path()
-    path.parent.mkdir(parents=True, exist_ok=True)
     scenarios = {}
     for scenario_id, by_mode in sorted(progress.items()):
         scenarios[scenario_id] = {}
@@ -247,14 +251,13 @@ def _save_game_progress(progress: dict[str, dict[str, GameProgressRecord]]) -> N
                 "completed_difficulties": [item for item in DIFFICULTY_OPTIONS if item in completed_set],
                 "high_score": int(max(record.high_score, 0)),
             }
-    with path.open("w", encoding="utf-8") as f:
-        yaml.safe_dump({"scenarios": scenarios}, f, sort_keys=False)
+    _write_game_state(_game_progress_path(), {"scenarios": scenarios})
 
 
 def _progress_modes_from_yaml_item(item: dict[str, Any]) -> dict[str, GameProgressRecord]:
     if any(mode in item for mode in GAME_MODE_OPTIONS):
         return {
-            mode: _progress_record_from_yaml_item(dict(item.get(mode, {}) or {}))
+            mode: _progress_record_from_yaml_item(item.get(mode))
             for mode in GAME_MODE_OPTIONS
         }
     return {
@@ -263,14 +266,22 @@ def _progress_modes_from_yaml_item(item: dict[str, Any]) -> dict[str, GameProgre
     }
 
 
-def _progress_record_from_yaml_item(item: dict[str, Any]) -> GameProgressRecord:
+def _progress_record_from_yaml_item(item: Any) -> GameProgressRecord:
+    if not isinstance(item, dict):
+        return GameProgressRecord()
     completed = item.get("completed_difficulties", ())
     if isinstance(completed, str):
         completed = (completed,)
+    elif not isinstance(completed, (list, tuple, set)):
+        completed = ()
     completed_set = {_normalize_difficulty(value) for value in completed}
+    try:
+        high_score = int(item.get("high_score", 0) or 0)
+    except (TypeError, ValueError, OverflowError):
+        high_score = 0
     return GameProgressRecord(
         completed_difficulties=tuple(value for value in DIFFICULTY_OPTIONS if value in completed_set),
-        high_score=max(int(item.get("high_score", 0) or 0), 0),
+        high_score=max(high_score, 0),
     )
 
     return tuple(item for item in DIFFICULTY_OPTIONS if item in values)

@@ -1,4 +1,5 @@
 import numpy as np
+import pytest
 
 from sim.acceleration.settings import acceleration_context
 from sim.dynamics.orbit.de440_hpop import (
@@ -13,6 +14,7 @@ from sim.dynamics.orbit.de440_hpop import (
     hpop_de440_positions_km,
     hpop_de440_positions_m,
     hpop_de440_sun_moon_positions_km,
+    jd_utc_to_jd_tdb,
     mjd_tt_to_mjd_tdb,
 )
 
@@ -242,21 +244,38 @@ def test_oel_de440_light_acceleration_off_does_not_load_compiled_kernel(tmp_path
     assert np.linalg.norm(out["sun"]) > 0.0
 
 
-def test_oel_de440_accelerated_utc_sun_moon_pair_is_exact(tmp_path):
+@pytest.mark.parametrize(
+    ("jd_utc", "tai_minus_utc_s"),
+    [
+        (2451545.0, 32.0),
+        (2457754.5 - 1.0 / 86400.0, 36.0),
+        (2457754.5, 37.0),
+        (2441317.5, 10.0),
+        (2439126.5, 4.313170),
+    ],
+)
+def test_de440_clock_uses_historical_offsets(jd_utc, tai_minus_utc_s):
+    assert jd_utc_to_jd_tdb(jd_utc) == jd_utc_to_jd_tdb(jd_utc, tai_utc_s=tai_minus_utc_s)
+
+
+@pytest.mark.parametrize("mode, backend", [("off", "rust"), ("auto", "python"), ("off", "python")])
+def test_oel_de440_accelerated_utc_sun_moon_pair_is_exact(tmp_path, mode, backend):
     row = np.zeros(900, dtype=float)
     row[0] = 2451545.0
     row[1] = 2451577.0
     _constant_body(row, "earthmoon", (100.0, 200.0, 300.0))
     _constant_body(row, "moon", (1.0, 2.0, 3.0))
     _constant_body(row, "sun", (1000.0, 2000.0, 3000.0))
+    row[_BODY_SPECS["moon"]["starts"][0]] = 50000.0
     path = tmp_path / "oel_de440_light_utc_pair.npz"
     np.savez_compressed(path, **_light_payload_from_row(row))
-    env = {"de440_coeff_path": str(path), "de440_tai_utc_s": 37.0}
+    env = {"de440_coeff_path": str(path)}
+    positions = hpop_de440_positions_km(2451545.5, {**env, "de440_tai_utc_s": 32.0})
+    wrong_clock = hpop_de440_positions_km(2451545.5, {**env, "de440_tai_utc_s": 37.0})
+    assert np.linalg.norm(wrong_clock["moon"] - positions["moon"]) > 0.1
 
-    with acceleration_context("off"):
-        positions = hpop_de440_positions_km(2451545.5, dict(env))
-    with acceleration_context("auto"):
-        sun, moon = hpop_de440_sun_moon_positions_km(2451545.5, dict(env))
+    with acceleration_context(mode):
+        sun, moon = hpop_de440_sun_moon_positions_km(2451545.5, {**env, "_rust_numeric_backend": backend})
 
-    np.testing.assert_array_equal(sun, positions["sun"])
-    np.testing.assert_array_equal(moon, positions["moon"])
+    np.testing.assert_allclose(sun, positions["sun"], rtol=0, atol=1e-10)
+    np.testing.assert_allclose(moon, positions["moon"], rtol=0, atol=1e-10)

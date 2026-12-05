@@ -16,7 +16,11 @@ from integrations.oel_mcp.acceptance import run_public_workflow_acceptance
 from integrations.oel_mcp.conformance import SDKStdioConformanceClient, run_conformance
 from integrations.oel_mcp.public_registry import public_contracts_for_profile
 from integrations.oel_mcp.resources import PUBLIC_RESOURCE_URIS
-from integrations.oel_mcp.sdk_protocol import MCP_SDK_PROTOCOL_VERSION, MCP_SDK_REVIEWED_VERSION
+from integrations.oel_mcp.sdk_protocol import (
+    MCP_SDK_PROTOCOL_VERSION,
+    MCP_SDK_REVIEWED_VERSION,
+    interpreter_sdk_version,
+)
 
 INSPECTOR_NPM_SPEC = "@modelcontextprotocol/inspector@2.0.0"
 INSPECTOR_NPM_INTEGRITY = (
@@ -54,11 +58,13 @@ def plot_selection_prompt(output_dir: Path, *, artifact_id: str) -> str:
 
 
 def run_sdk_stdio(root: Path, python_executable: Path) -> dict[str, Any]:
+    env = _server_env(root)
+    sdk_version = interpreter_sdk_version(python_executable, cwd=root, env=env)
     client = SDKStdioConformanceClient(
         command=str(python_executable),
         args=("-m", "integrations.oel_mcp"),
         cwd=root,
-        env=_server_env(root),
+        env=env,
         mode="auto",
     )
     started = time.monotonic()
@@ -79,7 +85,8 @@ def run_sdk_stdio(root: Path, python_executable: Path) -> dict[str, Any]:
         )
     return {
         "status": "passed",
-        "sdk_version": MCP_SDK_REVIEWED_VERSION,
+        "sdk_version": sdk_version,
+        "sdk_reviewed_version": MCP_SDK_REVIEWED_VERSION,
         "protocol_revision": MCP_SDK_PROTOCOL_VERSION,
         "tool_ids": list(PUBLIC_TOOL_IDS),
         "conformance_checks": list(conformance.checks),
@@ -787,12 +794,16 @@ def main(argv: list[str] | None = None) -> int:
         "python_version": platform.python_version(),
         "oel_commit": source_state["commit"],
         "oel_source_state": source_state,
-        "sdk_version": MCP_SDK_REVIEWED_VERSION,
+        "sdk_reviewed_version": MCP_SDK_REVIEWED_VERSION,
         "protocol_revision": MCP_SDK_PROTOCOL_VERSION,
         "checks": {},
     }
     if selected["sdk"]:
-        report["checks"]["official_sdk_stdio"] = run_sdk_stdio(root, python_executable)
+        stdio = run_sdk_stdio(root, python_executable)
+        report["checks"]["official_sdk_stdio"] = stdio
+        report["sdk_version"] = stdio["sdk_version"]
+    else:
+        report["sdk_version"] = interpreter_sdk_version(python_executable, cwd=root, env=_server_env(root))
     if selected["acceptance"]:
         if args.acceptance_work_root:
             report["checks"]["public_workflow_acceptance"] = run_public_workflow_acceptance(

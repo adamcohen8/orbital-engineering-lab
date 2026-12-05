@@ -11,9 +11,10 @@ Unversioned historical configs remain readable as
 schema versions fail closed.
 
 Migration is two-step and explicit. `oel workspace migrate PATH --to VERSION`
-writes a compatibility report, proposed files, semantic unified diffs, original
-and proposed SHA-256 digests, and a migration plan beneath `.oel/migrations/`.
-It does not edit the workspace. Review the plan, then run
+writes a compatibility report and, when migration is available, proposed
+files, unified text diffs, original and proposed SHA-256 digests, and a plan
+under `.oel/migrations/`. The workspace config and manifest are edited only
+during application. Review the plan, then run
 `oel workspace migrate --apply-plan PLAN`.
 
 Apply refuses a plan when the workspace manifest, any target, or any proposed

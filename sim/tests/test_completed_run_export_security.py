@@ -161,3 +161,40 @@ def test_completed_run_export_rejects_in_place_source_mutation(
             object_id="sat",
             selector="final",
         )
+
+
+@pytest.mark.parametrize("sample_index", [1.5, "1", True])
+def test_completed_run_export_rejects_non_integer_sample_selector(
+    tmp_path: Path, sample_index: object
+) -> None:
+    source = _write_completed_run(tmp_path / "source")
+
+    with pytest.raises(
+        review_store_adapter.CompletedRunStateExportError,
+        match="sample_index must be a non-negative integer",
+    ):
+        review_store_adapter.build_completed_run_state_product(
+            source,
+            output_path=tmp_path / "state.json",
+            object_id="sat",
+            selector="sample_index",
+            sample_index=sample_index,  # type: ignore[arg-type]
+        )
+
+
+def test_completed_run_export_rejects_sample_selector_outside_sqlite_integer_range(
+    tmp_path: Path,
+) -> None:
+    source = _write_completed_run(tmp_path / "source")
+
+    with pytest.raises(
+        review_store_adapter.CompletedRunStateExportError,
+        match="SQLite.*integer range",
+    ):
+        review_store_adapter.build_completed_run_state_product(
+            source,
+            output_path=tmp_path / "state.json",
+            object_id="sat",
+            selector="sample_index",
+            sample_index=2**63,
+        )

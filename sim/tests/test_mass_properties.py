@@ -44,6 +44,41 @@ class TestMassProperties(unittest.TestCase):
         self.assertIsNotNone(audit.principal_moments_kg_m2)
         self.assertEqual(audit.source, "cad_export")
 
+    def test_large_finite_inertia_remains_finite_in_audit_and_runtime(self):
+        inertia = np.diag([1e308, 1e308, 1e308])
+        specs = {
+            "mass_properties": {
+                "inertia_kg_m2": inertia.tolist(),
+                "inertia_reference_point": "center_of_mass",
+            }
+        }
+
+        with np.errstate(over="raise"):
+            audit = audit_mass_properties(specs)
+            resolved_inertia = resolve_inertia_kg_m2(specs)
+
+        self.assertEqual(audit.validation.errors, [])
+        np.testing.assert_array_equal(audit.inertia_kg_m2, inertia)
+        np.testing.assert_array_equal(audit.principal_moments_kg_m2, inertia.diagonal())
+        np.testing.assert_array_equal(resolved_inertia, inertia)
+
+    def test_nonfinite_principal_moment_fails_inertia_validation(self):
+        specs = {
+            "mass_properties": {
+                "inertia_kg_m2": [[1.4e308, 0.7e308, 0.0], [0.7e308, 1.4e308, 0.0], [0.0, 0.0, 1.4e308]],
+                "inertia_reference_point": "center_of_mass",
+            }
+        }
+
+        with self.assertRaisesRegex(ValueError, "principal moments must be finite"):
+            resolve_inertia_kg_m2(specs)
+
+    def test_audit_rejects_overflow_of_dry_and_fuel_mass_sum(self):
+        audit = audit_mass_properties({"dry_mass_kg": 1e308, "fuel_mass_kg": 1e308})
+
+        self.assertIn("dry_mass_kg + fuel_mass_kg must be finite", audit.validation.errors[0])
+        self.assertIsNone(audit.mass_kg)
+
     def test_invalid_mass_properties_fail_strict_validation(self):
         cfg = scenario_config_from_dict(
             {
@@ -100,6 +135,19 @@ class TestMassProperties(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "center_of_mass_body_m"):
             resolve_inertia_kg_m2(specs)
+
+    def test_mass_property_audit_reports_malformed_center_of_mass(self):
+        specs = {"mass_properties": {"center_of_mass_body_m": [0.0, 0.0]}}
+
+        audit = audit_mass_properties(specs)
+
+        self.assertIsNone(audit.center_of_mass_body_m)
+        self.assertTrue(any("center_of_mass_body_m" in error for error in audit.validation.errors))
+
+    def test_mass_property_boolean_mass_is_rejected(self):
+        result = validate_mass_properties({"mass_properties": {"mass_kg": True}})
+
+        self.assertTrue(any("mass_kg" in error for error in result.errors))
 
     def test_runtime_retains_mass_properties_block(self):
         cfg = scenario_config_from_dict(

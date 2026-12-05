@@ -108,4 +108,4 @@ retention, exact problem construction, deterministic example, tests, and
 replay. It does not include bulk/live product ingestion, customer data
 governance, rolling replanning, crosslinks and routing, uncertainty,
 disruptions, operational stores, large optimization, or review-ready service
-workflows. Hosted service infrastructure and the Manifold remain private.
+workflows. Hosted service infrastructure and the OEL Manifold remain private.

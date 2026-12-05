@@ -5,7 +5,12 @@ from __future__ import annotations
 import heapq
 from dataclasses import dataclass, field
 from enum import IntEnum
+from numbers import Integral
 from typing import Callable
+
+
+def _is_integer(value: object) -> bool:
+    return isinstance(value, Integral) and not isinstance(value, bool)
 
 
 class SatelliteEventPhase(IntEnum):
@@ -37,6 +42,8 @@ class SatelliteEvent:
             raise TypeError("phase must be SatelliteEventPhase")
         if not self.event_id.strip():
             raise ValueError("event_id must be non-empty")
+        if not _is_integer(self.order) or not _is_integer(self.sequence):
+            raise ValueError("order and sequence must be integers")
         if self.order < 0 or self.sequence < 0:
             raise ValueError("order and sequence must be nonnegative")
 
@@ -58,6 +65,8 @@ class SatelliteEventKernel:
     """Run exact event boundaries without allowing retroactive same-time work."""
 
     def __init__(self, *, start_time_ns: int = 0) -> None:
+        if not _is_integer(start_time_ns):
+            raise ValueError("start_time_ns must be an integer")
         if start_time_ns < 0:
             raise ValueError("start_time_ns must be nonnegative")
         self.current_time_ns = int(start_time_ns)
@@ -96,8 +105,11 @@ class SatelliteEventKernel:
         advance_physics: Callable[[int, int], None],
         handle_event: Callable[[SatelliteEvent], None],
     ) -> tuple[EventTraceEntry, ...]:
+        if not _is_integer(end_time_ns):
+            raise ValueError("end_time_ns must be an integer")
         if end_time_ns < self.current_time_ns:
             raise ValueError("end_time_ns must not precede current time")
+        end_time_ns = int(end_time_ns)
         trace: list[EventTraceEntry] = []
         while self._queue and self._queue[0].event.time_ns <= end_time_ns:
             event_time = self._queue[0].event.time_ns
@@ -129,11 +141,17 @@ class PeriodicSchedule:
     def __post_init__(self) -> None:
         if not self.schedule_id.strip():
             raise ValueError("schedule_id must be non-empty")
+        if not all(_is_integer(value) for value in (self.period_ns, self.first_release_ns, self.order)):
+            raise ValueError("period and release/order values must be integers")
         if self.period_ns <= 0 or self.first_release_ns < 0 or self.order < 0:
             raise ValueError("period must be positive and release/order values nonnegative")
 
     def releases_through(self, end_time_ns: int) -> tuple[int, ...]:
-        if end_time_ns < self.first_release_ns:
+        if not _is_integer(end_time_ns):
+            raise ValueError("end_time_ns must be an integer")
+        first_release_ns = int(self.first_release_ns)
+        period_ns = int(self.period_ns)
+        if end_time_ns < first_release_ns:
             return ()
-        count = (end_time_ns - self.first_release_ns) // self.period_ns
-        return tuple(self.first_release_ns + index * self.period_ns for index in range(count + 1))
+        count = (int(end_time_ns) - first_release_ns) // period_ns
+        return tuple(first_release_ns + index * period_ns for index in range(count + 1))

@@ -931,6 +931,91 @@ def test_launcher_state_paths_preserve_existing_progress_and_settings(tmp_path: 
     assert game_launcher._game_settings_path() == legacy / "game_settings.yaml"
 
 
+@pytest.mark.parametrize("contents", [None, b"frame_convention: [", b"\xff"])
+def test_launcher_recovers_unreadable_state_without_rewriting_it(tmp_path: Path, monkeypatch, contents) -> None:
+    progress_path = tmp_path / "progress.yaml"
+    settings_path = tmp_path / "settings.yaml"
+    monkeypatch.setenv("OEL_GAME_PROGRESS_PATH", str(progress_path))
+    monkeypatch.setenv("OEL_GAME_SETTINGS_PATH", str(settings_path))
+    if contents is not None:
+        for path in (progress_path, settings_path):
+            path.write_bytes(contents)
+            path.chmod(0o444)
+
+    assert game_launcher._load_game_progress() == {}
+    assert game_launcher._load_game_settings() == GameSettings()
+    for path in (progress_path, settings_path):
+        if contents is None:
+            assert not path.exists()
+        else:
+            assert path.read_bytes() == contents
+            assert path.stat().st_mode & 0o222 == 0
+
+
+def test_launcher_preserves_valid_progress_when_other_records_are_damaged(tmp_path: Path, monkeypatch) -> None:
+    progress_path = tmp_path / "progress.yaml"
+    monkeypatch.setenv("OEL_GAME_PROGRESS_PATH", str(progress_path))
+    progress_path.write_text(
+        "scenarios:\n"
+        "  legacy:\n"
+        "    completed_difficulties: normal\n"
+        "    high_score: 54\n"
+        "  current:\n"
+        "    pilot: 7\n"
+        "    operator:\n"
+        "      completed_difficulties: null\n"
+        "      high_score: 90\n"
+        "  partial:\n"
+        "    pilot:\n"
+        "      completed_difficulties: [hard]\n"
+        "      high_score: invalid\n",
+        encoding="utf-8",
+    )
+
+    progress = game_launcher._load_game_progress()
+    assert progress["legacy"]["pilot"] == game_launcher.GameProgressRecord(("medium",), 54)
+    assert progress["current"]["pilot"] == game_launcher.GameProgressRecord()
+    assert progress["current"]["operator"] == game_launcher.GameProgressRecord((), 90)
+    assert progress["partial"]["pilot"] == game_launcher.GameProgressRecord(("hard",), 0)
+
+
+def test_launcher_interrupted_state_replace_keeps_previous_files(tmp_path: Path, monkeypatch) -> None:
+    progress_path = tmp_path / "progress.yaml"
+    settings_path = tmp_path / "settings.yaml"
+    monkeypatch.setenv("OEL_GAME_PROGRESS_PATH", str(progress_path))
+    monkeypatch.setenv("OEL_GAME_SETTINGS_PATH", str(settings_path))
+    game_launcher._save_game_progress({})
+    game_launcher._save_game_settings(GameSettings())
+    previous = {path: path.read_bytes() for path in (progress_path, settings_path)}
+
+    def fail_replace(self, target):
+        raise OSError("replace interrupted")
+
+    monkeypatch.setattr(Path, "replace", fail_replace)
+    with pytest.raises(OSError, match="replace interrupted"):
+        game_launcher._save_game_progress({"pilot-test": {"pilot": game_launcher.GameProgressRecord(("hard",), 7)}})
+    with pytest.raises(OSError, match="replace interrupted"):
+        game_launcher._save_game_settings(GameSettings(last_game_mode="operator"))
+    assert {path: path.read_bytes() for path in previous} == previous
+    assert set(tmp_path.iterdir()) == set(previous)
+
+
+def test_launcher_saves_to_a_linked_settings_file(tmp_path: Path, monkeypatch) -> None:
+    settings_path = tmp_path / "settings.yaml"
+    actual_path = tmp_path / "active-settings.yaml"
+    try:
+        settings_path.symlink_to(actual_path)
+    except OSError:
+        pytest.skip("creating symlinks is unavailable")
+    monkeypatch.setenv("OEL_GAME_SETTINGS_PATH", str(settings_path))
+
+    game_launcher._save_game_settings(GameSettings(last_game_mode="operator"))
+
+    assert settings_path.is_symlink()
+    assert game_launcher._load_game_settings().last_game_mode == "operator"
+    assert yaml.safe_load(actual_path.read_text(encoding="utf-8"))["last_game_mode"] == "operator"
+
+
 def test_launcher_progress_is_separate_for_operator_mode(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("OEL_GAME_PROGRESS_PATH", str(tmp_path / "progress.yaml"))
     config_dir = tmp_path / "configs"

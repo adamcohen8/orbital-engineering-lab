@@ -12,7 +12,8 @@ until explicitly trusted for execution; they are never updater-owned.
 - The initial shell or PowerShell script is transport-fetched and should be
   inspected. It verifies the digest of the larger standalone bootstrap.
 - The bootstrap embeds an offline public release-key registry. Release signing
-  keys are separate from license keys and are never shipped privately.
+  keys are separate from license keys. Distributed artifacts contain only the
+  public verification keys.
 - Signed channel metadata names a signed release manifest; the manifest binds
   edition, version, contracts, artifacts, sizes, hashes, and compatibility.
 - HTTPS update hops pin DNS results and retain certificate/hostname checks.

@@ -108,6 +108,9 @@ impl AdditionalGravity {
             let origin = body.map(|v| -v);
             let d = norm(relative);
             let b = norm(origin);
+            if !d.is_finite() || !b.is_finite() {
+                return Err("nonfinite additional gravity distance".into());
+            }
             if d <= source.radius || b <= source.radius {
                 return Err("additional harmonic gravity requires spacecraft and origin outside the source reference sphere".into());
             }
@@ -158,5 +161,14 @@ mod tests {
         assert_eq!(got[1], 0.);
         assert!(p.components(0., [384400., 0., 0.], &[None]).is_err());
         assert!(p.components(101., [7000., 0., 0.], &[None]).is_err());
+    }
+
+    #[test]
+    fn rejects_overflowed_spacecraft_radius_before_field_evaluation() {
+        let p = plan();
+        assert!(p
+            .components(0., [f64::MAX, 0., 0.], &[None])
+            .unwrap_err()
+            .contains("nonfinite additional gravity distance"));
     }
 }

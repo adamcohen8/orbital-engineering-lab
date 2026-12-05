@@ -1,0 +1,15 @@
+{
+  "analysis_id": "coastal_generated_quality",
+  "thresholds": {
+    "coarser_axis_m": 10.0,
+    "snr_db": 0.0
+  },
+  "resolution_criterion": "ideal",
+  "ground_resolution_convention": "range_projection",
+  "start_s": 0.0,
+  "end_s": 7200.0,
+  "include_end_gaps": true,
+  "cadence_s": 30.0,
+  "tolerance_s": 0.01,
+  "max_evaluations": 100000
+}

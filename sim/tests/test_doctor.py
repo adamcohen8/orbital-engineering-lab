@@ -10,6 +10,7 @@ import pytest
 from sim.doctor import (
     CORE_SPECS,
     DependencySpec,
+    _write_check,
     dependency_is_compatible,
     evaluate_dependencies,
     interpreter_is_supported,
@@ -18,6 +19,15 @@ from sim.doctor import (
 )
 
 ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_doctor_preserves_existing_output_files(tmp_path: Path) -> None:
+    existing = tmp_path / ".doctor_write_test"
+    existing.write_text("keep this\n", encoding="utf-8")
+
+    assert _write_check(tmp_path) == (True, str(tmp_path.resolve()))
+    assert existing.read_text(encoding="utf-8") == "keep this\n"
+    assert list(tmp_path.iterdir()) == [existing]
 
 
 @pytest.mark.parametrize("dependency_version,passed", [("1.5", True), ("0.5", False), (None, False)])

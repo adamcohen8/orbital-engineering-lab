@@ -23,11 +23,13 @@ from sim.public_api.results import (
     SimulationResult,
 )
 from sim.public_api.snapshots import SimulationSnapshot
+from sim.reporting.run_payload_assembly import _DynamicHistoryModeError
 from sim.scenarios import ScenarioArtifact
 from sim.scenarios import ScenarioBuilder as ScenarioBuilder
 from sim.scenarios import ValidationIssue as ValidationIssue
 from sim.security import ConfigPathPolicy
 from sim.security.sealed_mode import SealedModePolicy, validate_sealed_mode
+from sim.single_run import _StepHistoryBudgetError, _StepInputError
 
 
 class SimulationSession:
@@ -52,6 +54,7 @@ class SimulationSession:
         self._step_index = 0
         self._done = False
         self._engine: Any | None = None
+        self._failed_step = False
         self._controller_overrides: dict[tuple[str, str], ControllerFactory] = {}
         self._mission_overrides: dict[tuple[str, str], ControllerFactory] = {}
         self._controller_originals: dict[tuple[str, str], Any] = {}
@@ -133,6 +136,7 @@ class SimulationSession:
         self._step_index = 0
         self._done = False
         self._engine = None
+        self._failed_step = False
         if self._is_batch_analysis(self._active_config.scenario):
             return None
         self._ensure_engine()
@@ -159,9 +163,17 @@ class SimulationSession:
             self._done = True
             return self._result
 
+        self._check_failed_step()
         self._ensure_engine(step_callback=step_callback)
         assert self._engine is not None
-        payload = self._engine.run()
+        try:
+            payload = self._engine.run()
+        except _DynamicHistoryModeError:
+            raise
+        except BaseException:
+            # The engine retires its flight software and workers on a failed run.
+            self._failed_step = True
+            raise
         self._result = SimulationResult(config=self._active_config, payload=payload)
         self._step_index = max(self._result.num_steps - 1, 0)
         self._done = True
@@ -170,14 +182,19 @@ class SimulationSession:
     def step(self, dt_s: float | None = None) -> SimulationSnapshot:
         if self._is_batch_analysis(self._active_config.scenario):
             raise RuntimeError("SimulationSession.step() is only available for single-run scenarios.")
+        self._check_failed_step()
+        step_dt_s = None if dt_s is None else float(dt_s)
         self._ensure_engine()
         assert self._engine is not None
         try:
-            if dt_s is None:
+            if step_dt_s is None:
                 snap = self._engine.step()
             else:
-                snap = self._engine.step(dt_s=float(dt_s))
+                snap = self._engine.step(dt_s=step_dt_s)
+        except (_StepInputError, _StepHistoryBudgetError):
+            raise
         except BaseException:
+            self._failed_step = True
             self._shutdown_engine_workers(suppress_errors=True)
             raise
         self._step_index = int(snap["step_index"])
@@ -195,6 +212,10 @@ class SimulationSession:
             ground_segment=snap.get("ground_segment", {}),
             state_metadata=dict(snap.get("state_metadata", {})),
         )
+
+    def _check_failed_step(self) -> None:
+        if self._failed_step:
+            raise RuntimeError("Reset the simulation session before continuing after a failed run or step.")
 
     def publish_fsw_input(self, object_id: str, event: object) -> None:
         """Publish one typed input event to a satellite's flight-software bus."""

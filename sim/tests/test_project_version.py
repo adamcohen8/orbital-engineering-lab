@@ -3,6 +3,8 @@ from __future__ import annotations
 from pathlib import Path
 
 import sim.project_version as project_version
+from sim.installation.provenance import execution_provenance
+from sim.installation.workspace import init_workspace, load_workspace
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -54,6 +56,34 @@ def test_installed_version_preserves_first_dist_info_discovery_order(monkeypatch
     # The first modern entry is the one discovered on the active sys.path;
     # do not replace that precedence with lexicographic path sorting.
     assert project_version.installed_project_version() == "0.35.0"
+
+
+def test_wheel_version_identifies_run_provenance_and_workspace_pin(tmp_path, monkeypatch) -> None:
+    version = "1.2.0+preview.1"
+    site_packages = tmp_path / "site-packages"
+    dist_info = site_packages / f"orbital_engineering_lab-{version}.dist-info"
+    dist_info.mkdir(parents=True)
+    (dist_info / "METADATA").write_text(
+        f"Metadata-Version: 2.4\nName: orbital-engineering-lab\nVersion: {version}\n", encoding="utf-8"
+    )
+    monkeypatch.setattr(project_version, "__file__", str(site_packages / "sim" / "project_version.py"))
+    monkeypatch.syspath_prepend(str(site_packages))
+    monkeypatch.delenv("OEL_ENGINE_VERSION", raising=False)
+    monkeypatch.delenv("OEL_WORKSPACE_ROOT", raising=False)
+    unrelated_project = tmp_path / "unrelated"
+    unrelated_project.mkdir()
+    (unrelated_project / "pyproject.toml").write_text(
+        '[project]\nname = "unrelated"\nversion = "8.0.0"\n', encoding="utf-8"
+    )
+    monkeypatch.chdir(unrelated_project)
+
+    assert project_version.source_project_version() is None
+    assert execution_provenance()["engine_version"] == version
+    workspace = unrelated_project / "workspace"
+    init_workspace(workspace)
+    loaded = load_workspace(workspace)
+    assert loaded["created_with"] == version
+    assert loaded["engine"]["locked_version"] == version
 
 
 def test_project_version_status_accepts_matching_source_and_metadata(monkeypatch) -> None:

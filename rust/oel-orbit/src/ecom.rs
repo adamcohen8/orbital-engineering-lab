@@ -38,15 +38,7 @@ pub fn acceleration(state: [f64; 6], sun: [f64; 3], c: [f64; 7]) -> Result<[f64;
     let projected = unit(std::array::from_fn(|i| d[i] - dot(d, n) * n[i]))?;
     let cs = dot(radial, projected);
     let sn = dot(radial, cross(n, projected));
-    let mut shadow = 1.;
-    if rn <= 6378.137 {
-        shadow = 0.;
-    } else if dot(r, sun) < 0. {
-        let alpha = (6378.137 / rn).clamp(-1., 1.).asin();
-        let beta = (695700. / distance).clamp(-1., 1.).asin();
-        let sep = (-dot(r, delta) / (rn * distance)).clamp(-1., 1.).acos();
-        shadow = crate::force_plan::illumination(alpha, beta, sep);
-    }
+    let shadow = crate::force_plan::spherical_conical_shadow(r, delta, rn, distance, 6378.137, 695700.);
     let scale = (149597870.7 / distance).powi(2) * shadow;
     Ok(std::array::from_fn(|i| {
         scale

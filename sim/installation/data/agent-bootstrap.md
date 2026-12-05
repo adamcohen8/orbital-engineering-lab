@@ -97,7 +97,9 @@ a separate local action.
   Do not blindly retry an interrupted run or overwrite its evidence.
 - Inspect completion and provenance before answering. With MCP use
   `oel.inspect_run.v1` and `oel://review/saved-queries/v1`; use bounded read-only
-  `SELECT`/`WITH` queries through `oel.query_review.v1` as needed. Discover columns
+  `SELECT`/`WITH` queries through `oel.query_review.v1` as needed. When listed,
+  `oel.review_scientific.v1` supports typed quantity discovery, recorded-sample
+  selection, and bounded derived evidence. Discover columns
   before composing unfamiliar SQL. Empty, partial and truncated evidence have
   different meanings. Raw measurements, navigation belief and truth are distinct.
 - Use OEL review plot/animation recipes and typed plan/render tools for figures;

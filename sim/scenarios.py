@@ -8,6 +8,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from sim.schema_versions import LEGACY_SCENARIO_SCHEMA_VERSION
+
 
 def dump_scenario_yaml(data: Mapping[str, Any]) -> str:
     try:
@@ -51,15 +53,18 @@ def _merge_dict(base: Mapping[str, Any] | None, override: Mapping[str, Any] | No
 
 def _pruned(value: Any) -> Any:
     if isinstance(value, Mapping):
-        out: dict[str, Any] = {}
+        out: dict[Any, Any] = {}
         for key, item in value.items():
-            cleaned = _pruned(item)
+            # Specs and plugin parameters are extension data. Their consumers
+            # can distinguish a present null or empty value from an absent key.
+            cleaned = deepcopy(item) if key in {"params", "specs"} else _pruned(item)
             if cleaned in (None, {}, []):
                 continue
-            out[str(key)] = cleaned
+            out[key] = cleaned
         return out
     if isinstance(value, list):
-        return [item for item in (_pruned(item) for item in value) if item not in (None, {}, [])]
+        # Sequence elements carry position and can be nullable study choices.
+        return deepcopy(value)
     return value
 
 
@@ -86,7 +91,9 @@ def _clean_object_map(value: Mapping[str, Any]) -> dict[str, Any]:
 def _drop_section_defaults(section: Mapping[str, Any], defaults: Mapping[str, Any]) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for key, value in section.items():
-        if key in defaults and value == defaults[key]:
+        if key in defaults:
+            if value != defaults[key]:
+                out[str(key)] = deepcopy(value)
             continue
         cleaned = _pruned(value)
         if cleaned in (None, {}, []):
@@ -113,14 +120,19 @@ def _clean_simulator(value: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
-def _clean_outputs(value: Mapping[str, Any]) -> dict[str, Any]:
+def _clean_outputs(value: Mapping[str, Any], *, planetary: bool) -> dict[str, Any]:
     raw = dict(value)
     out: dict[str, Any] = {}
     for key, item in raw.items():
         if key == "stats" and isinstance(item, Mapping):
             cleaned = _drop_section_defaults(
                 item,
-                {"print_summary": True, "save_json": True, "save_full_log": True, "save_history_npz": False},
+                {
+                    "print_summary": True,
+                    "save_json": True,
+                    "save_full_log": not planetary,
+                    "save_history_npz": False,
+                },
             )
         elif key == "plots" and isinstance(item, Mapping):
             cleaned = _drop_section_defaults(item, {"figure_ids": [], "dpi": 150, "style": "oel_dark"})
@@ -139,11 +151,11 @@ def _clean_outputs(value: Mapping[str, Any]) -> dict[str, Any]:
                 },
             )
         elif key == "review" and isinstance(item, Mapping):
-            if not bool(item.get("enabled", False)):
+            cleaned = dict(item)
+            if cleaned.get("strict") is False:
+                cleaned.pop("strict")
+            if not planetary and cleaned == {"enabled": False, "detail": "standard"}:
                 continue
-            cleaned = _drop_section_defaults(item, {"strict": False})
-            if bool(cleaned.get("enabled", False)) and "detail" not in cleaned:
-                cleaned["detail"] = "standard"
         else:
             cleaned = _pruned(item)
         if cleaned in (None, {}, []):
@@ -154,13 +166,16 @@ def _clean_outputs(value: Mapping[str, Any]) -> dict[str, Any]:
 
 def _clean_artifact_dict(root: Mapping[str, Any]) -> dict[str, Any]:
     raw = dict(root)
+    planetary = dict(raw.get("simulator") or {}).get("central_body", "earth") != "earth"
     out: dict[str, Any] = {}
     for key in (
+        "schema_version",
         "scenario_name",
         "scenario_description",
         "metadata",
         "objects",
         "ground_stations",
+        "ground_segment",
         "simulator",
         "outputs",
         "monte_carlo",
@@ -169,6 +184,8 @@ def _clean_artifact_dict(root: Mapping[str, Any]) -> dict[str, Any]:
         if key not in raw:
             continue
         value = raw[key]
+        if key == "schema_version" and value == LEGACY_SCENARIO_SCHEMA_VERSION:
+            continue
         if key == "scenario_description" and str(value or "") == "":
             continue
         if key == "objects" and isinstance(value, Mapping):
@@ -182,7 +199,7 @@ def _clean_artifact_dict(root: Mapping[str, Any]) -> dict[str, Any]:
                 out[key] = cleaned
             continue
         if key == "outputs" and isinstance(value, Mapping):
-            cleaned = _clean_outputs(value)
+            cleaned = _clean_outputs(value, planetary=planetary)
             if cleaned:
                 out[key] = cleaned
             continue
@@ -195,7 +212,7 @@ def _clean_artifact_dict(root: Mapping[str, Any]) -> dict[str, Any]:
             and not bool(dict(value.get("mission_recovery", {}) or {}).get("enabled", False))
         ):
             continue
-        cleaned = _pruned(value)
+        cleaned = deepcopy(value) if key == "metadata" else _pruned(value)
         if cleaned in (None, {}, []):
             continue
         out[key] = cleaned
@@ -544,6 +561,7 @@ class ScenarioBuilder:
     ) -> ScenarioBuilder:
         simulator = self._root.setdefault("simulator", {})
         simulator["duration_s"] = _float_value(duration_s, field_name="simulator.duration_s")
+        simulator.pop("end_jd_utc", None)
         simulator["dt_s"] = _float_value(dt_s, field_name="simulator.dt_s")
         if initial_jd_utc is not None:
             simulator["initial_jd_utc"] = _float_value(

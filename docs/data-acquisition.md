@@ -216,6 +216,12 @@ not fabricated. Quality flags remain in the original CSV/receipt. JB2008's
 additional indices are not manufactured from this feed. See
 [weather definitions](https://celestrak.org/spacedata/SpaceWx-format.php).
 
+The shared acquisition check uses three preceding calendar days for both
+consumers. For direct NRLMSISE-00 model calls, the current UTC three-hour Ap
+bin and its 19 predecessors require three prior dates before 09:00 UTC and
+two from 09:00 UTC onward. Direct calls to the maintained MSIS-86 profile
+use current-day Ap and the previous-day observed solar flux.
+
 ## Prepare and bind a study
 
 ```bash

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import base64
 import json
+import subprocess
+from collections.abc import Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -38,6 +40,30 @@ def installed_sdk_version() -> str | None:
         return version("mcp")
     except PackageNotFoundError:
         return None
+
+
+def interpreter_sdk_version(
+    python_executable: str | Path, *, cwd: Path, env: Mapping[str, str],
+) -> str:
+    """Measure the dependency in the same Python environment used to serve stdio."""
+
+    try:
+        completed = subprocess.run(
+            [str(python_executable), "-c", 'from importlib.metadata import version; print(version("mcp"))'],
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError("Could not measure the MCP SDK version of the selected Python interpreter.") from exc
+    installed = completed.stdout.strip()
+    if not installed or any(character.isspace() for character in installed):
+        raise RuntimeError("The selected Python interpreter did not report one MCP SDK version.")
+    return installed
 
 
 def build_sdk_server(handlers: BaseOELMCPHandlers) -> Any:
@@ -207,5 +233,6 @@ __all__ = [
     "SDKLifecycleState",
     "build_sdk_server",
     "installed_sdk_version",
+    "interpreter_sdk_version",
     "serve_sdk",
 ]

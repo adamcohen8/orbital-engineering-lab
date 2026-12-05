@@ -205,6 +205,15 @@ def test_frame_context_records_eop_time_scale_provenance(tmp_path: Path) -> None
     assert meta["polar_motion_applied"] is True
 
 
+def test_missing_eop_warns_and_preserves_legacy_rotation() -> None:
+    from sim.dynamics.orbit.frames import eci_to_ecef_rotation
+
+    epoch = 2460500.5
+    with pytest.warns(RuntimeWarning, match="simple_gmst fallback"):
+        matrix = eci_to_ecef_rotation_hpop_like(13.5, epoch)
+    np.testing.assert_array_equal(matrix, eci_to_ecef_rotation(13.5, epoch))
+
+
 def test_manual_eop_frame_context_affects_rotation_without_eop_path() -> None:
     base = frame_context_from_mapping({"model": "iau76_80_eop"}, jd_utc_start=2460310.5)
     manual = frame_context_from_mapping(

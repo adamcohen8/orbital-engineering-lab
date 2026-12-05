@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from sim.config import SimulationScenarioConfig, iter_object_sections, object_parameter_prefix
-from sim.execution.metrics import evaluate_study_metric_gates
+from sim.execution.metrics import evaluate_study_metric_gates, pearson_correlation
 from sim.presets.thrusters import BASIC_CHEMICAL_BOTTOM_Z
 
 
@@ -208,12 +208,22 @@ def assess_mc_run(
     }
 
 
+def _ranking_map(value: Any) -> dict[str, Any]:
+    """Reuse ordinary dicts while preserving conversion for mapping-like inputs."""
+    if type(value) is dict:
+        return value
+    return dict(value or {})
+
+
 def build_parameter_sensitivity_rankings(run_details: list[dict[str, Any]]) -> list[dict[str, Any]]:
     if not run_details:
         return []
+    sampled_maps = [_ranking_map(d.get("sampled_parameters", {})) for d in run_details]
+    gate_maps = [_ranking_map(d.get("gate_metrics", {})) for d in run_details]
+    study_maps = [_ranking_map(d.get("metrics", {})) for d in run_details]
     all_paths: set[str] = set()
-    for d in run_details:
-        for path in dict(d.get("sampled_parameters", {}) or {}).keys():
+    for sampled in sampled_maps:
+        for path in sampled.keys():
             all_paths.add(str(path))
     rankings: list[dict[str, Any]] = []
     pass_arr = np.array([1.0 if bool(d.get("pass", False)) else 0.0 for d in run_details], dtype=float)
@@ -222,56 +232,45 @@ def build_parameter_sensitivity_rankings(run_details: list[dict[str, Any]]) -> l
     gate_metric_names = sorted(
         {
             str(name)
-            for detail in run_details
-            for name in dict(detail.get("gate_metrics", {}) or {}).keys()
+            for gate_map in gate_maps
+            for name in gate_map.keys()
             if str(name)
         }
     )
     gate_metric_arrays = {
-        name: np.array([safe_float(dict(d.get("gate_metrics", {}) or {}).get(name)) for d in run_details], dtype=float)
+        name: np.array([safe_float(gate_map.get(name)) for gate_map in gate_maps], dtype=float)
         for name in gate_metric_names
     }
     study_metric_names = sorted(
         {
             str(name)
-            for detail in run_details
-            for name in dict(detail.get("metrics", {}) or {}).keys()
+            for study_map in study_maps
+            for name in study_map.keys()
             if str(name)
         }
     )
     study_metric_arrays = {
-        name: np.array([safe_float(dict(d.get("metrics", {}) or {}).get(name)) for d in run_details], dtype=float)
+        name: np.array([safe_float(study_map.get(name)) for study_map in study_maps], dtype=float)
         for name in study_metric_names
     }
 
     for path in sorted(all_paths):
         vals: list[float] = []
-        ok: list[bool] = []
-        for d in run_details:
-            sv = dict(d.get("sampled_parameters", {}) or {}).get(path)
+        for sampled in sampled_maps:
+            sv = sampled.get(path)
             if isinstance(sv, bool):
                 vals.append(1.0 if sv else 0.0)
-                ok.append(True)
             elif isinstance(sv, (int, float, np.integer, np.floating)):
                 vals.append(float(sv))
-                ok.append(np.isfinite(float(sv)))
             else:
                 vals.append(float("nan"))
-                ok.append(False)
         x = np.array(vals, dtype=float)
         finite_x = np.isfinite(x)
         if int(np.sum(finite_x)) < 3:
             continue
 
-        def _abs_corr(y: np.ndarray, *, x_values: np.ndarray = x, finite_x_mask: np.ndarray = finite_x) -> float:
-            finite = finite_x_mask & np.isfinite(y)
-            if int(np.sum(finite)) < 3:
-                return float("nan")
-            x_ok = x_values[finite]
-            y_ok = y[finite]
-            if np.allclose(np.std(x_ok), 0.0) or np.allclose(np.std(y_ok), 0.0):
-                return float("nan")
-            return float(abs(np.corrcoef(x_ok, y_ok)[0, 1]))
+        def _abs_corr(y: np.ndarray, *, x_values: np.ndarray = x) -> float:
+            return abs(pearson_correlation(x_values, y))
 
         corr_pass = _abs_corr(pass_arr)
         corr_ca = _abs_corr(ca_arr)

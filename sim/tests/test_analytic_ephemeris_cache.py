@@ -22,6 +22,28 @@ def test_cached_analytic_positions_match_direct_calculations(mode):
     assert info.misses == 4 and info.hits == 4
 
 
+@pytest.mark.parametrize("mode", ["analytic_simple", "analytic_enhanced"])
+def test_single_sun_analytic_cache_matches_direct_and_is_immutable(mode):
+    epoch._analytic_sun_position.cache_clear()
+    jd = 2461110.5
+    direct = (
+        epoch.sun_position_eci_km_simple(jd)
+        if mode == "analytic_simple"
+        else epoch.sun_position_eci_km_enhanced(jd)
+    )
+
+    first = epoch.resolve_sun_position_eci_km({"jd_utc": jd, "ephemeris_mode": mode}, 0.0)
+    second = epoch.resolve_sun_position_eci_km({"jd_utc": jd, "ephemeris_mode": mode}, 0.0)
+
+    np.testing.assert_array_equal(first, direct)
+    np.testing.assert_array_equal(second, direct)
+    assert first.flags.writeable and second.flags.writeable
+    assert not np.shares_memory(first, second)
+    assert epoch._analytic_sun_position.cache_info().hits == 1
+    cached = epoch._analytic_sun_position(jd, mode == "analytic_simple")
+    assert not cached.flags.writeable
+
+
 def test_analytic_cache_preserves_writable_independent_results():
     epoch._analytic_sun_moon_positions.cache_clear()
     env = {'jd_utc': 2461110.5, 'ephemeris_mode': 'analytic_enhanced'}
@@ -48,6 +70,38 @@ def test_analytic_cache_is_bounded_and_distinguishes_models():
     for mode in ['simple', 'enhanced']:
         epoch.resolve_sun_moon_positions({'jd_utc': 2461110.5, 'ephemeris_mode': mode}, 0.0)
     assert epoch._analytic_sun_moon_positions.cache_info().misses == 2
+
+
+def test_time_dependent_environment_cache_returns_independent_arrays():
+    cache = {}
+    env = {'jd_utc_start': 2451545.0, 'ephemeris_mode': 'analytic_enhanced'}
+    first = epoch.resolve_time_dependent_env(env, 10.0, cache_override=cache)
+    expected = {
+        name: np.array(first[name], copy=True)
+        for name in ('sun_pos_eci_km', 'moon_pos_eci_km', 'sun_dir_eci')
+    }
+
+    # Stage consumers own their resolved environment.  Mutations must not
+    # corrupt the shared cache used by later stages at the same epoch.
+    for name in expected:
+        first[name][:] = 0.0
+
+    second = epoch.resolve_time_dependent_env(env, 10.0, cache_override=cache)
+    for name, value in expected.items():
+        np.testing.assert_array_equal(second[name], value)
+        assert second[name].flags.writeable
+    for value in cache[next(iter(cache))].values():
+        assert not value.flags.writeable
+
+
+@pytest.mark.parametrize('bad_time', [np.nan, np.inf, -np.inf])
+def test_ephemeris_resolvers_reject_nonfinite_time_domain(bad_time):
+    with pytest.raises(ValueError, match='finite'):
+        epoch.resolve_sun_moon_positions({'jd_utc_start': 2451545.0}, bad_time)
+    with pytest.raises(ValueError, match='finite'):
+        epoch.resolve_time_dependent_env({'jd_utc_start': 2451545.0}, bad_time)
+    with pytest.raises(ValueError, match='finite'):
+        epoch.resolve_sun_moon_positions({'jd_utc': bad_time}, 0.0)
 
 
 def test_explicit_positions_and_custom_ephemerides_keep_precedence():

@@ -6,7 +6,7 @@ import numpy as np
 
 from sim.core.interfaces import Controller
 from sim.core.models import Command, StateBelief
-from sim.utils.quaternion import normalize_quaternion
+from sim.utils.quaternion import _sign_continuous_quaternion_history, normalize_quaternion
 
 
 def _quat_slerp(q_from: np.ndarray, q_to: np.ndarray, alpha: float) -> np.ndarray:
@@ -51,7 +51,13 @@ class AttitudeReplayController(Controller):
             raise ValueError("attitude_quat_bn must be an Nx4 array matching times_s.")
         if not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
             raise ValueError("times_s must be finite and strictly increasing.")
-        q = np.vstack([normalize_quaternion(row) for row in q])
+        if not np.all(np.isfinite(q)):
+            raise ValueError("attitude_quat_bn must contain finite values.")
+        norms = np.linalg.norm(q, axis=1)
+        if np.any(~np.isfinite(norms)) or np.any(norms <= 0.0):
+            raise ValueError("attitude_quat_bn must contain nonzero quaternions.")
+        q /= norms[:, None]
+        q = _sign_continuous_quaternion_history(q, copy=False)
         if self.angular_rate_body_rad_s is None:
             w = np.zeros((times.size, 3), dtype=float)
         else:

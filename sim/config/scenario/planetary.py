@@ -31,6 +31,12 @@ def apply_planetary_defaults(root):
     return root
 
 
+def _finite_vector3(value, path):
+    if not isinstance(value, (tuple, list)) or len(value) != 3:
+        raise ValueError(f"{path} requires a three-vector")
+    return [_parse_float(component, path) for component in value]
+
+
 def normalize_planetary(raw, body_id):
     from sim.dynamics.planetary.definitions import body_definition
 
@@ -44,15 +50,57 @@ def normalize_planetary(raw, body_id):
             "inertial_frame",
             "gravity",
             "gravity_frame",
+            "magnetic_field",
             "atmosphere",
             "atmosphere_frame",
             "drag",
             "srp",
+            "yarkovsky",
             "third_bodies",
             "ephemeris",
             "impact",
         },
     )
+    if "yarkovsky" in p:
+        if body_id != "sun":
+            raise ValueError("Planetary yarkovsky requires central_body=sun")
+        materials = _as_dict(p["yarkovsky"], f"{path}.yarkovsky")
+        if not materials:
+            raise ValueError("Planetary yarkovsky requires material keyed by object ID")
+        for oid, raw_material in materials.items():
+            key = f"{path}.yarkovsky.{oid}"
+            material = _as_dict(raw_material, key)
+            for name in ("diurnal", "seasonal"):
+                if name in material:
+                    material[name] = _parse_bool(material[name], f"{key}.{name}")
+            if not material.get("diurnal", True) and not material.get("seasonal", False):
+                raise ValueError(f"{key} must enable diurnal or seasonal recoil")
+            positive = ("radius_m", "specific_heat_j_kg_k", "conductivity_w_m_k", "solar_flux_1au_w_m2")
+            if material.get("diurnal", True) or "rotation_period_s" in material:
+                positive += ("rotation_period_s",)
+            _reject_unknown_fields(material, key, {*positive, "diurnal", "seasonal", "spin_axis_j2000", "absorptivity", "emissivity"})
+            material.setdefault("solar_flux_1au_w_m2", 1361.0)
+            for name in (*positive, "absorptivity", "emissivity"):
+                material[name] = _parse_float(material.get(name), f"{key}.{name}")
+            if any(material[name] <= 0 for name in positive):
+                raise ValueError(f"{key} thermal and size parameters must be positive")
+            if not 0 <= material["absorptivity"] <= 1 or not 0 < material["emissivity"] <= 1:
+                raise ValueError(f"{key} requires absorptivity in [0,1] and emissivity in (0,1]")
+            axis = _finite_vector3(material.get("spin_axis_j2000"), f"{key}.spin_axis_j2000")
+            if abs(np.linalg.norm(axis) - 1) > 1e-10:
+                raise ValueError(f"{key}.spin_axis_j2000 must be a unit vector")
+            material["spin_axis_j2000"] = axis
+            materials[oid] = material
+        p["yarkovsky"] = materials
+    if "magnetic_field" in p:
+        field = _as_dict(p["magnetic_field"], f"{path}.magnetic_field")
+        _reject_unknown_fields(field, f"{path}.magnetic_field", {"model", "body_id", "frame_id", "dipole_t_m3"})
+        if field.get("model") != "centered_dipole" or field.get("body_id") != body_id:
+            raise ValueError("Planetary magnetic_field requires model=centered_dipole and the selected body_id")
+        if not isinstance(field.get("frame_id"), str) or not field["frame_id"]:
+            raise ValueError("Planetary magnetic_field requires the selected gravity frame_id")
+        field["dipole_t_m3"] = _finite_vector3(field.get("dipole_t_m3"), "planetary.magnetic_field.dipole_t_m3")
+        p["magnetic_field"] = field
     p.setdefault("inertial_frame", "J2000")
     if p["inertial_frame"] != "J2000":
         raise ValueError(f"{path}.inertial_frame must be J2000")
@@ -260,6 +308,7 @@ def validate_planetary_scenario(cfg):
         "adaptive_atol",
         "adaptive_rtol",
         "orbit_substep_s",
+        "schwarzschild",
     }
     extras = set(orbit) - shared
     if extras:
@@ -280,10 +329,23 @@ def validate_planetary_scenario(cfg):
             value = _parse_float(orbit[key], f"simulator.dynamics.orbit.{key}")
             if value <= 0:
                 raise ValueError(f"Planetary {key} must be positive")
-    if bool(d.get("attitude", {}).get("enabled", False)):
-        raise ValueError(
-            "Planetary attitude coupling is not qualified; use attitude.enabled=false"
-        )
+    attitude = d.get("attitude", {})
+    enabled = _parse_bool(attitude.get("enabled", False), "simulator.dynamics.attitude.enabled")
+    torques = _as_dict(attitude.get("disturbance_torques"), "attitude.disturbance_torques")
+    _reject_unknown_fields(torques, "attitude.disturbance_torques", {"gravity_gradient", "drag", "srp", "magnetic"})
+    for name, selected in torques.items():
+        if _parse_bool(selected, f"attitude.disturbance_torques.{name}"):
+            if not enabled:
+                raise ValueError("Planetary disturbance torques require attitude.enabled=true")
+            if name in ("drag", "srp") and not s.planetary[name]["enabled"]:
+                raise ValueError(f"Planetary {name} torque requires simulator.planetary.{name}.enabled=true")
+            if name == "magnetic" and "magnetic_field" not in s.planetary:
+                raise ValueError("Planetary magnetic torque requires a body-specific simulator.planetary.magnetic_field")
+    if enabled and attitude.get("numeric_backend", "rust") == "rust":
+        from .validation import _require_rust_symbols
+        _require_rust_symbols("Planetary attitude", ("attitude_rigid_body_derivatives",))
+    if d.get("aerodynamic_heating", {}).get("enabled"):
+        raise ValueError("Aerodynamic heating currently requires Earth atmospheric flight.")
     if any(key in d and d[key] for key in ("rocket", "reentry")):
         raise ValueError("Planetary rockets and reentry diagnostics are unsupported")
     if s.initial_jd_utc is None:
@@ -313,6 +375,10 @@ def validate_planetary_scenario(cfg):
         raise ValueError(
             "Planetary output plots/animations require planetary review recipes; Earth output recipes are unsupported"
         )
+    materials = s.planetary.get("yarkovsky", {})
+    unknown = set(materials) - {obj.object_id for obj in cfg.objects.values() if obj.enabled}
+    if unknown:
+        raise ValueError(f"Planetary yarkovsky references absent or disabled objects: {sorted(unknown)}")
     for oid, obj in cfg.objects.items():
         if not obj.enabled:
             continue
@@ -365,7 +431,6 @@ def validate_planetary_scenario(cfg):
             "resources",
             "geometry",
             "geometry_profile_path",
-            "mass_properties",
             "actuators",
             "thrusters",
             "thermal",
@@ -375,6 +440,17 @@ def validate_planetary_scenario(cfg):
         ):
             if specs.get(key):
                 raise ValueError(f"Planetary objects.{oid}.specs.{key} is unsupported")
+        if specs.get("mass_properties") and not enabled:
+            raise ValueError(f"Planetary objects.{oid}.specs.mass_properties requires attitude.enabled=true")
+        if enabled:
+            from sim.digital_twin.mass_properties import resolve_inertia_kg_m2
+            if "inertia_kg_m2" not in _as_dict(specs.get("mass_properties"), f"objects.{oid}.specs.mass_properties"):
+                raise ValueError(f"Planetary attitude requires objects.{oid}.specs.mass_properties.inertia_kg_m2")
+            resolve_inertia_kg_m2(specs)
+            for name, key in (("drag", "drag_cp_offset_body_m"), ("srp", "srp_cp_offset_body_m"),
+                              ("magnetic", "magnetic_dipole_body_a_m2")):
+                if torques.get(name):
+                    _finite_vector3(specs.get(key), f"objects.{oid}.specs.{key}")
         mass = _parse_float(specs.get("mass_kg"), f"objects.{oid}.specs.mass_kg")
         if mass <= 0:
             raise ValueError("Planetary mass_kg must be positive")
@@ -401,6 +477,7 @@ def validate_planetary_scenario(cfg):
             plan = PlanetaryForcePlan(
                 environment,
                 mass_kg=obj.specs["mass_kg"],
+                object_id=obj.object_id,
                 cd=obj.specs.get("cd", 0.0),
                 drag_area_m2=obj.specs.get("drag_area_m2", 0.0),
                 cr=obj.specs.get("cr", 0.0),

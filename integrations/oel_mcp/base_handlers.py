@@ -21,6 +21,7 @@ from integrations.oel_mcp.execution import ExecutionApprovalPolicy
 from integrations.oel_mcp.frontier_projection import frontier_safe_value
 from integrations.oel_mcp.policy import MCPPathPolicy, validate_handling
 from integrations.oel_mcp.recovery import annotate_error, recovery_details
+from sim.review.workspace import json_safe_query_number
 
 
 class BaseOELMCPHandlers:
@@ -474,7 +475,7 @@ def _json_safe_value(value: Any) -> Any:
         return [_json_safe_value(item) for item in value]
     if isinstance(value, bytes):
         return {"encoding": "hex", "data": value.hex()}
-    return value
+    return json_safe_query_number(value)
 
 
 def _validate_arguments(contract: ToolContract, arguments: dict[str, Any]) -> None:
@@ -583,7 +584,7 @@ def _sha256_json(value: Any) -> str:
 
 
 def _enforce_response_size(result: dict[str, Any], maximum: int) -> None:
-    size = len(json.dumps(result, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8"))
+    size = len(json.dumps(result, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False).encode("utf-8"))
     if size > maximum:
         raise ValueError("Tool result exceeds the configured response-size budget.")
 

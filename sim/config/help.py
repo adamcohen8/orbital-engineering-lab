@@ -170,6 +170,15 @@ def _rocket_preset_options() -> tuple[ConfigOption, ...]:
     )
 
 
+def _central_body_options() -> tuple[ConfigOption, ...]:
+    from sim.dynamics.planetary.definitions import BODIES
+
+    return (
+        _option("earth", "Default origin for Earth-centered ONP and Earth-orbit OGP scenarios."),
+        *(_option(body_id, "Body-centered J2000 passive propagation with Planetary ONP.") for body_id in BODIES),
+    )
+
+
 CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
     ConfigHelpEntry(
         path="simulator.environment.ephemeris_mode",
@@ -223,6 +232,21 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
         ),
     ),
     ConfigHelpEntry(
+        path="simulator.central_body",
+        title="Central Body",
+        description=(
+            "Selects the scenario-wide propagation origin. Non-Earth bodies use the serial Rust Planetary ONP "
+            "path for passive satellite trajectories."
+        ),
+        aliases=("primary body", "non earth orbit", "non-earth orbit", "mars orbit", "planetary orbit", "planetary onp"),
+        option_loader=_central_body_options,
+        example="simulator:\n  central_body: mars\n  initial_jd_utc: 2457065.5",
+        notes=(
+            "Non-Earth scenarios require an absolute epoch, explicit mass, and body-centered J2000 Cartesian state or COEs.",
+            "Set gravity, atmosphere, and related options under simulator.planetary. See docs/planetary-onp.md.",
+        ),
+    ),
+    ConfigHelpEntry(
         path="simulator.dynamics.orbit.model",
         title="Orbit Base Model",
         description=(
@@ -234,19 +258,13 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
             "orbit model",
             "dynamics model",
             "propagation model",
-            "central body",
-            "central-body",
-            "primary body",
-            "non earth orbit",
-            "non-earth orbit",
-            "mars orbit",
             "cislunar",
             "cr3bp",
         ),
         options=(
             _option(
                 "two_body",
-                "Central-body Keplerian gravity baseline. Add j2, drag, SRP, or spherical_harmonics for higher fidelity.",
+                "Central-body Keplerian baseline. Earth scenarios can add j2, drag, SRP, or spherical_harmonics.",
             ),
             _option(
                 "cr3bp",
@@ -255,7 +273,7 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
         ),
         example='simulator:\n  dynamics:\n    orbit:\n      model: "two_body"\n      j2: true\n      drag: false',
         notes=(
-            "Use two_body for Earth-centered public-core propagation.",
+            "Use two_body for Earth-centered ONP and passive Planetary ONP.",
             "Use model: cr3bp only for documented rotating-frame cislunar teaching cases.",
             "Do not set object-level central_body, primary_body, or mu_km3_s2 fields; validation rejects them.",
         ),
@@ -407,6 +425,18 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
         ),
     ),
     ConfigHelpEntry(
+        path="simulator.dynamics.aerodynamic_heating",
+        title="Aerodynamic heating",
+        description="Record stagnation-point heat flux and cumulative heat load across Earth flight phases.",
+        aliases=("ascent heating", "aerodynamic heating", "heat flux"),
+        options=(
+            _option("enabled", "Enable phase-independent heating diagnostics."),
+            _option("object_ids", "Select enabled vehicles by ID. Omit to sample all enabled vehicles."),
+        ),
+        example="simulator:\n  dynamics:\n    aerodynamic_heating:\n      enabled: true",
+        notes=("Use outputs.stats.save_history_npz for compact per-object histories.",),
+    ),
+    ConfigHelpEntry(
         path="simulator.dynamics.reentry",
         title="Re-Entry Diagnostics",
         description=(
@@ -428,7 +458,7 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
         options=(
             _option("enabled", "Turn re-entry diagnostics on for configured objects."),
             _option("begin_altitude_km", "Altitude threshold below which re-entry metrics become active."),
-            _option("object_ids", "Object id or list of ids to track; omit to track all active objects."),
+            _option("object_ids", "Object ID or list of IDs to track. Omit to track satellites."),
             _option("atmosphere_model", "Atmosphere model used for diagnostics, such as exponential or ussa1976."),
             _option("termination", "Optional min-altitude, max-g, heat-load, and dynamic-pressure stop limits."),
         ),
@@ -887,7 +917,12 @@ def load_config_help_context(path: str | Path) -> dict[str, Any]:
 
     config_path = Path(path)
     with config_path.open("r", encoding="utf-8") as f:
-        raw = yaml.safe_load(f) or {}
+        try:
+            raw = yaml.safe_load(f)
+        except yaml.YAMLError as exc:
+            raise ValueError(f"Invalid config YAML: {exc}") from exc
+    if raw is None:
+        return {}
     if not isinstance(raw, dict):
         raise ValueError(f"Config YAML root must be a mapping/object: {config_path}")
     return dict(raw)

@@ -25,6 +25,11 @@ class AeroState:
     dynamic_pressure_pa: float
     relative_velocity_eci_km_s: np.ndarray = field(default_factory=lambda: np.zeros(3))
 
+    @classmethod
+    def from_air_velocity(cls, density_kg_m3: float, velocity_eci_m_s: np.ndarray) -> AeroState:
+        speed = float(np.linalg.norm(velocity_eci_m_s))
+        return cls(density_kg_m3, speed, dynamic_pressure_pa(density_kg_m3, speed), velocity_eci_m_s / 1000.0)
+
 
 @dataclass(frozen=True)
 class AeroLoadScalars:
@@ -219,9 +224,16 @@ def atmosphere_relative_velocity_eci_km_s(
              float(earth_rotation_rad_s) * float(r_frame[0]), 0.0], dtype=float,
         )
         return rot.T @ (v_frame - v_atm_frame)
-    if str(_numeric_backend).strip().lower() == "rust" and model == FRAME_MODEL_SIMPLE_GMST and eop_path in (None, ""):
+    if (
+        str(_numeric_backend).strip().lower() == "rust"
+        and model == FRAME_MODEL_SIMPLE_GMST
+        and eop_path in (None, "")
+        and (jd_utc_start is not None or float(earth_rotation_rad_s) == EARTH_ROT_RATE_RAD_S)
+    ):
         from sim.rust_environment_backend import try_state_batch
 
+        # The older batch kernel shares a single rate for the epoch-free
+        # frame and the atmosphere. The reference keeps those rates separate.
         native = try_state_batch(
             [float(t_s)],
             r.reshape(1, 3),

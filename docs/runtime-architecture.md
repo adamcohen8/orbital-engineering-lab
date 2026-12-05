@@ -36,7 +36,10 @@ Its focused collaborators are:
   eligible attitude-disabled passive objects; ordinary sample, event, knowledge,
   and termination processing still consumes each row in order. Explicit local
   `thread_pool` execution prepares independent two-body/J2 histories in bounded
-  groups without moving Python runtime callbacks or cache mutation to threads
+  groups without moving Python runtime callbacks or cache mutation to threads.
+  ONP and OGP history preparation use the timeline owner's indexed grid at
+  nominal cadence and its cumulative clock for explicit cadence overrides or
+  event-split steps.
 - `sim.reporting.run_payload_assembly`: reporting views, payload construction, and artifact dispatch
 
 Local single-scenario execution retains deterministic owner-side coordination

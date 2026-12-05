@@ -3,11 +3,21 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from sim.review.plotting import EVIDENCE_PLOT_RECIPES, EvidencePlotter, ReviewPlotSpec, _normalize_style_alias
-from sim.review.workspace import ReviewQueryError, ReviewStoreNotFoundError
+from sim.review.plotting import (
+    EVIDENCE_PLOT_RECIPES,
+    EvidencePlotter,
+    ReviewPlotSpec,
+    _dry_run_from_result,
+    _normalize_style_alias,
+    _resolve_output_path,
+    _save_review_plot_from_result,
+    default_plot_spec,
+)
+from sim.review.workspace import ReviewQueryError, ReviewQueryResult, ReviewStoreNotFoundError
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -46,12 +56,19 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         plotter = EvidencePlotter(Path(args.output_dir))
-        spec = _spec_from_args(plotter, args)
+        spec, result = _spec_from_args(plotter, args)
+        if result is None:
+            result = plotter.workspace.query(spec.sql, max_rows=max(int(spec.max_rows), 1))
         if args.dry_run:
-            payload = plotter.dry_run(spec)
+            payload = _dry_run_from_result(spec, result)
             _print_payload(payload, json_mode=True if args.json else False)
             return 0
-        artifact = plotter.save(spec, output=args.output)
+        artifact = _save_review_plot_from_result(
+            plotter.workspace,
+            spec,
+            result=result,
+            path=_resolve_output_path(plotter.workspace, args.output),
+        )
     except (ReviewStoreNotFoundError, ReviewQueryError, ValueError) as exc:
         print(f"review plot failed: {exc}", file=sys.stderr)
         return 2
@@ -68,20 +85,10 @@ def main(argv: list[str] | None = None) -> int:
     return 0
 
 
-def _spec_from_args(plotter: EvidencePlotter, args: argparse.Namespace) -> ReviewPlotSpec:
+def _spec_from_args(
+    plotter: EvidencePlotter, args: argparse.Namespace,
+) -> tuple[ReviewPlotSpec, ReviewQueryResult | None]:
     style = _normalize_style_alias(args.style)
-    common = {
-        "style": style,
-        "title": args.title,
-        "subtitle": args.subtitle,
-        "x_label": args.x_label,
-        "y_label": args.y_label,
-        "artifact_id": args.artifact_id,
-        "file_format": args.format,
-        "dpi": args.dpi,
-        "max_rows": args.max_rows,
-        "extra": {"source": "oel_review_plot_cli"},
-    }
     if args.recipe:
         recipe = EVIDENCE_PLOT_RECIPES.get(args.recipe)
         if recipe is None:
@@ -90,7 +97,7 @@ def _spec_from_args(plotter: EvidencePlotter, args: argparse.Namespace) -> Revie
                 f"Available recipes: {', '.join(sorted(EVIDENCE_PLOT_RECIPES))}."
             )
         plotter._require_tables(recipe.required_tables, recipe_id=recipe.recipe_id)
-        return ReviewPlotSpec(
+        spec = ReviewPlotSpec(
             sql=recipe.sql,
             x_column=args.x or recipe.x_column,
             y_columns=args.y or list(recipe.y_columns),
@@ -112,6 +119,7 @@ def _spec_from_args(plotter: EvidencePlotter, args: argparse.Namespace) -> Revie
                 "recipe_version": recipe.recipe_version,
             },
         )
+        return spec, None
     if args.sql:
         sql = args.sql
     elif args.table:
@@ -126,7 +134,7 @@ def _spec_from_args(plotter: EvidencePlotter, args: argparse.Namespace) -> Revie
         return _auto_spec(plotter, sql=sql, args=args)
     if args.type != "histogram" and not args.x:
         raise ValueError("--x is required unless using --type histogram or a source that can infer columns.")
-    return ReviewPlotSpec(
+    spec = ReviewPlotSpec(
         sql=sql,
         x_column=args.x or "",
         y_columns=list(args.y or []),
@@ -141,8 +149,9 @@ def _spec_from_args(plotter: EvidencePlotter, args: argparse.Namespace) -> Revie
         file_format=args.format,
         dpi=args.dpi,
         max_rows=args.max_rows,
-        extra=common["extra"],
+        extra={"source": "oel_review_plot_cli"},
     )
+    return spec, None
 
 
 def _auto_spec(
@@ -152,22 +161,8 @@ def _auto_spec(
     sql: str = "",
     table: str = "",
     saved_query: str = "",
-) -> ReviewPlotSpec:
-    kwargs = {
-        "x": args.x or "",
-        "y": args.y,
-        "plot_type": args.type,
-        "style": args.style,
-        "title": args.title,
-        "subtitle": args.subtitle,
-        "x_label": args.x_label,
-        "y_label": args.y_label,
-        "artifact_id": args.artifact_id,
-        "file_format": args.format,
-        "dpi": args.dpi,
-        "max_rows": args.max_rows,
-        "extra": {"source": "oel_review_plot_cli"},
-    }
+) -> tuple[ReviewPlotSpec, ReviewQueryResult]:
+    title = args.title
     if table:
         source_sql = f'SELECT * FROM "{table.replace(chr(34), chr(34) + chr(34))}" LIMIT {max(int(args.max_rows), 1)}'
     elif saved_query:
@@ -176,36 +171,28 @@ def _auto_spec(
         saved = get_saved_review_query(saved_query)
         if saved is None:
             raise ValueError(f"Unknown saved review query '{saved_query}'.")
-        source_sql = saved.sql
-        if not kwargs["title"]:
-            kwargs["title"] = saved.description
+        source_sql = saved.for_workspace(plotter.workspace).sql
+        title = title or saved.description
     else:
         source_sql = sql
     result = plotter.workspace.query(source_sql, max_rows=max(int(args.max_rows), 1))
-    from sim.review.plotting import default_plot_spec
-
-    spec = default_plot_spec(source_sql, result, artifact_id=args.artifact_id)
-    updates = {
-        "plot_type": args.type,
-        "style_name": _normalize_style_alias(args.style),
-        "title": kwargs["title"] or spec.title,
-        "subtitle": args.subtitle,
-        "x_label": args.x_label or spec.x_label,
-        "y_label": args.y_label or spec.y_label,
-        "file_format": args.format,
-        "dpi": args.dpi,
-        "max_rows": args.max_rows,
-        "extra": {"source": "oel_review_plot_cli"},
-    }
-    if args.x:
-        updates["x_column"] = args.x
-    if args.y:
-        updates["y_columns"] = list(args.y)
-    if args.group:
-        updates["group_column"] = args.group
-    from dataclasses import replace
-
-    return replace(spec, **updates)
+    spec = default_plot_spec(
+        source_sql, result, x=args.x or "", y=args.y, artifact_id=args.artifact_id
+    )
+    return replace(
+        spec,
+        plot_type=args.type,
+        group_column=args.group,
+        style_name=_normalize_style_alias(args.style),
+        title=title or spec.title,
+        subtitle=args.subtitle,
+        x_label=args.x_label,
+        y_label=args.y_label,
+        file_format=args.format,
+        dpi=args.dpi,
+        max_rows=args.max_rows,
+        extra={"source": "oel_review_plot_cli"},
+    ), result
 
 
 def _recipe_payload(recipe: Any) -> dict[str, Any]:

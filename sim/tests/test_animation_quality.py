@@ -12,14 +12,17 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pytest
 from matplotlib import animation
+from PIL import ImageDraw
 
 from integrations.oel_mcp import PublicOELMCPHandlers
 from integrations.oel_mcp.execution import ExecutionApprovalPolicy
+from sim.plotting import ground_track_plots
 from sim.plotting.animation_quality import (
     animation_time_decimal_places,
     fixed_time_text_width,
     format_animation_time,
     save_animation_with_quality,
+    select_bounded_animation_frames,
     select_contact_sheet_frames,
 )
 from sim.plotting.ground_track_plots import animate_ground_track
@@ -27,6 +30,7 @@ from sim.plotting.style import artifact_metadata, oel_plot_context
 from sim.plotting.trajectory_animations import animate_multi_ric_2d_projections
 from sim.review import (
     ReviewAnimationSpec,
+    animation_rendering,
     plan_review_animation,
     render_review_animation,
 )
@@ -68,6 +72,19 @@ def test_animation_time_format_is_stable_and_suppresses_negative_zero() -> None:
     assert decimals == 2
     assert format_animation_time(-0.0001, decimal_places=decimals, width=width).strip() == "0.00"
     assert len({len(format_animation_time(value, decimal_places=decimals, width=width)) for value in times}) == 1
+
+
+@pytest.mark.parametrize(
+    "times",
+    [[0.0001, 0.0002], [0.0123, 1.0123], [0.0, 1.0, 3.25], [1e-20, 2e-20]],
+)
+def test_animation_time_labels_round_trip(times: list[float]) -> None:
+    decimals = animation_time_decimal_places(times)
+    width = fixed_time_text_width(times, decimal_places=decimals)
+    labels = [format_animation_time(time, decimal_places=decimals, width=width) for time in times]
+
+    assert [float(label) for label in labels] == times
+    assert all(len(label) == width for label in labels)
 
 
 def test_contact_sheet_selection_is_bounded_and_keeps_semantic_frames() -> None:
@@ -171,6 +188,15 @@ def test_quality_save_writes_decodable_portable_mp4(tmp_path: Path) -> None:
 
 def test_review_animation_plan_render_and_stale_plan_boundary(tmp_path: Path) -> None:
     _write_review_store(tmp_path)
+    with sqlite3.connect(tmp_path / "review" / "run.sqlite") as conn:
+        conn.executemany(
+            "INSERT INTO relative_state VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (-1.0, "chaser", "target", None, 1.0, 1.0),
+                (0.5, "chaser", "target", 1.0, None, 1.0),
+                (7.0, "chaser", "target", 1.0, 1.0, None),
+            ],
+        )
     spec = ReviewAnimationSpec(
         recipe_id="relative_position_ric_2d",
         artifact_id="agent_ric",
@@ -184,7 +210,8 @@ def test_review_animation_plan_render_and_stale_plan_boundary(tmp_path: Path) ->
     assert plan["status"] == "planned"
     assert plan["render_ready"] is True
     assert plan["render_authorized"] is False
-    assert plan["render_frame_count"] == 7
+    assert plan["row_count"] == 10
+    assert plan["source_frame_count"] == plan["render_frame_count"] == 7
     artifact = render_review_animation(
         tmp_path,
         spec,
@@ -196,6 +223,7 @@ def test_review_animation_plan_render_and_stale_plan_boundary(tmp_path: Path) ->
     assert artifact.quality_receipt_path.is_file()
     assert artifact.qa["automated_status"] == "passed"
     assert artifact.qa["encoding"]["frame_count"] == 7
+    assert artifact.qa["source"]["frame_plan"]["frame_times_s"] == list(range(7))
     generated = json.loads((tmp_path / "review" / "generated_artifacts.json").read_text(encoding="utf-8"))
     assert generated["artifacts"][-1]["artifact_type"] == "animation"
 
@@ -211,6 +239,95 @@ def test_review_animation_plan_render_and_stale_plan_boundary(tmp_path: Path) ->
             animation_plan_id=plan["animation_plan_id"],
             path=tmp_path / "review" / "animations" / "stale.gif",
         )
+
+
+def test_review_animation_flags_one_complete_ric_sample_as_not_ready(tmp_path: Path) -> None:
+    _write_review_store(tmp_path, samples=1)
+    with sqlite3.connect(tmp_path / "review" / "run.sqlite") as conn:
+        conn.execute(
+            "INSERT INTO relative_state VALUES (?, ?, ?, ?, ?, ?)",
+            (1.0, "chaser", "target", None, 1.0, 1.0),
+        )
+    spec = ReviewAnimationSpec(recipe_id="relative_position_ric_2d", artifact_id="single_sample")
+    plan = plan_review_animation(tmp_path, spec)
+    assert plan["row_count"] == 2
+    assert plan["source_frame_count"] == plan["render_frame_count"] == 1
+    assert plan["render_ready"] is False
+    assert any("two distinct times" in warning for warning in plan["warnings"])
+    path = tmp_path / "review" / "animations" / "single_sample.mp4"
+    with pytest.raises(ValueError, match="two distinct time samples"):
+        render_review_animation(tmp_path, spec, animation_plan_id=plan["animation_plan_id"], path=path)
+    assert not path.exists()
+
+
+def test_review_animation_follow_camera_keeps_markers_visible(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_review_store(tmp_path, samples=0)
+    frame_times = [100000.0123, 100000.0246, 100003.25]
+    rows = [
+        (time, f"survey-{index}", "reference", offset, offset + shift, -offset)
+        for time, shift in zip(frame_times, [0.0, 20.0, -30.0], strict=True)
+        for index, offset in enumerate([0.0, 1.0, 100.0])
+    ]
+    with sqlite3.connect(tmp_path / "review" / "run.sqlite") as conn:
+        conn.executemany("INSERT INTO relative_state VALUES (?, ?, ?, ?, ?, ?)", rows)
+
+    save_animation = animation_rendering.save_animation_with_quality
+    draw_text = ImageDraw.ImageDraw.text
+    captions = []
+
+    def inspect_contact_sheet_caption(draw, position, caption, **kwargs):
+        captions.append(caption)
+        return draw_text(draw, position, caption, **kwargs)
+
+    monkeypatch.setattr(ImageDraw.ImageDraw, "text", inspect_contact_sheet_caption)
+
+    def inspect_and_save(movie, fig, path, **kwargs):
+        camera_spans = []
+        annotations = []
+        for frame in kwargs["frame_values"]:
+            kwargs["update"](frame)
+            fig.canvas.draw()
+            camera_spans.append([])
+            for axis in fig.get_axes():
+                camera_spans[-1].extend([np.ptp(axis.get_xlim()), np.ptp(axis.get_ylim())])
+                markers = [line for line in axis.lines if line.get_marker() == "o"]
+                assert len(markers) == 3
+                for marker in markers:
+                    position = axis.transData.transform((marker.get_xdata()[0], marker.get_ydata()[0]))
+                    assert axis.bbox.contains(*position)
+            time_text = next(text for text in fig.texts if text.get_gid() == "oel_animation_time")
+            annotations.append(time_text.get_text())
+
+        assert np.allclose(camera_spans, camera_spans[0])
+        assert annotations == [
+            "Sim time: 100000.0123 s",
+            "Sim time: 100000.0246 s",
+            "Sim time: 100003.2500 s",
+        ]
+        return save_animation(movie, fig, path, **kwargs)
+
+    monkeypatch.setattr(animation_rendering, "save_animation_with_quality", inspect_and_save)
+    spec = ReviewAnimationSpec(
+        recipe_id="relative_position_ric_2d",
+        artifact_id="follow_survey",
+        style_name="oel_light",
+        file_format="gif",
+        fps=5.0,
+        camera_policy="follow",
+    )
+    plan = plan_review_animation(tmp_path, spec)
+    artifact = render_review_animation(
+        tmp_path,
+        spec,
+        animation_plan_id=plan["animation_plan_id"],
+        path=tmp_path / "follow_survey.gif",
+        record=False,
+    )
+    assert artifact.qa["automated_status"] == "passed"
+    assert artifact.qa["encoding"]["frame_count"] == len(frame_times)
+    assert captions == [f"frame {ordinal}   t={time!r} s" for ordinal, time in enumerate(frame_times)]
 
 
 def test_capsule_only_animation_plan_is_stable_and_provenance_is_durable(tmp_path: Path) -> None:
@@ -240,21 +357,103 @@ def test_capsule_only_animation_plan_is_stable_and_provenance_is_durable(tmp_pat
     assert row["review_store"]["storage"] == "sqlite_gzip_capsule"
 
 
-def test_review_animation_planner_increases_stride_to_resource_limit(tmp_path: Path) -> None:
-    _write_review_store(tmp_path, samples=650)
+@pytest.mark.parametrize(("samples", "fps", "max_frames"), [(650, 10, 300), (600, 10, 300), (1200, 30, 600)])
+def test_review_animation_planner_increases_stride_to_resource_limit(
+    tmp_path: Path, samples: int, fps: int, max_frames: int,
+) -> None:
+    _write_review_store(tmp_path, samples=samples)
     spec = ReviewAnimationSpec(
         recipe_id="relative_position_ric_2d",
         artifact_id="bounded",
-        file_format="gif",
-        fps=10.0,
+        fps=fps,
     )
 
     plan = plan_review_animation(tmp_path, spec)
 
-    assert plan["source_frame_count"] == 650
-    assert plan["render_frame_count"] <= 300
+    assert plan["source_frame_count"] == samples
+    assert plan["render_frame_count"] <= max_frames
     assert plan["effective_frame_stride"] > 1
     assert plan["encoded_duration_s"] <= 30.0
+    indices, stride = select_bounded_animation_frames(samples, fps=fps, frame_stride=1)
+    assert (indices[0], indices[-1]) == (0, samples - 1)
+    assert stride == plan["effective_frame_stride"]
+
+
+@pytest.mark.parametrize("fps", [15, 30, 60])
+def test_review_animation_rejects_gif_rates_outside_encoder_tolerance(fps: int) -> None:
+    with pytest.raises(ValueError, match="GIF cannot represent .* fps"):
+        ReviewAnimationSpec("relative_position_ric_2d", "unsupported_gif", file_format="gif", fps=fps)
+
+
+@pytest.mark.parametrize("fps", [10, 20, 24, 25])
+def test_review_animation_accepts_gif_rates_within_encoder_tolerance(fps: int) -> None:
+    assert ReviewAnimationSpec("relative_position_ric_2d", "supported_gif", file_format="gif", fps=fps).fps == fps
+
+
+@pytest.mark.parametrize("multi_object", [False, True])
+def test_ground_track_dateline_split_preserves_sample_times_and_markers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, multi_object: bool,
+) -> None:
+    times = np.array([0.0123, 0.0246, 7.5])
+    crossing_lon = np.array([179.0, -179.0, -178.0])
+    other_lon = np.array([40.0, 42.0, 47.5])
+    lat = np.array([10.0, 11.0, 12.0])
+    captured: dict[str, object] = {}
+
+    def capture_animation(_animation, _fig, _path, *, update, frame_values, frame_times_s, **_kwargs):
+        captured["times"] = frame_times_s
+        captured["time_labels"] = [update(frame)[-1].get_text() for frame in frame_values]
+        captured["frames"] = [
+            [tuple(artist.get_xdata()) for artist in update(frame) if hasattr(artist, "get_xdata")]
+            for frame in frame_values
+        ]
+
+    monkeypatch.setattr(ground_track_plots.animation, "FuncAnimation", lambda *_a, **_kw: None)
+    monkeypatch.setattr(ground_track_plots, "save_animation_with_quality", capture_animation)
+    kwargs = dict(mode="save", out_path=str(tmp_path / "crossing.gif"), draw_earth_map=False)
+    if multi_object:
+        monkeypatch.setattr(
+            ground_track_plots, "ground_track_from_eci_history",
+            lambda history, **_kwargs: (history[:, 1], history[:, 0], np.zeros(times.size)),
+        )
+        ground_track_plots.animate_multi_ground_track(
+            t_s=times,
+            truth_hist_by_object={
+                "sat_crossing": np.column_stack((crossing_lon, lat, np.zeros(times.size))),
+                "sat_other": np.column_stack((other_lon, lat, np.zeros(times.size))),
+            },
+            **kwargs,
+        )
+    else:
+        animate_ground_track(lon_deg=crossing_lon, lat_deg=lat, t_s=times, **kwargs)
+
+    assert captured["times"] == tuple(times)
+    assert captured["time_labels"] == ["Sim t: 0.0123 s", "Sim t: 0.0246 s", "Sim t: 7.5000 s"]
+    frames = captured["frames"]
+    np.testing.assert_array_equal(frames[1][0], [179.0, np.nan, -179.0])
+    assert [frame[1] for frame in frames] == [(lon,) for lon in crossing_lon]
+    if multi_object:
+        assert [frame[3] for frame in frames] == [(lon,) for lon in other_lon]
+
+
+def test_ground_track_label_rounds_utc_seconds_and_carries_midnight() -> None:
+    from sim.plotting.ground_track_plots import _ground_track_time_label
+
+    # This single-float JD represents the intended 18:57:45 a few microseconds early.
+    start = 2461379.5 + (18 * 3600 + 57 * 60 + 45) / 86400
+    label = _ground_track_time_label(0.0, jd_utc_start=start, decimal_places=1, width=4)
+    assert "18:57:45" in label
+    midnight = _ground_track_time_label(86399.9, jd_utc_start=2460310.5, decimal_places=1, width=4)
+    assert "2024-01-02 00:00:00" in midnight
+
+
+def test_ground_track_animation_rejects_mismatched_sample_times() -> None:
+    with pytest.raises(ValueError, match="t_s length must match"):
+        animate_ground_track(
+            lon_deg=np.array([0.0, 1.0, 2.0]),
+            lat_deg=np.array([0.0, 1.0, 2.0]),
+            t_s=np.array([0.0, 1.0]),
+        )
 
 
 def test_review_animation_refuses_truncated_evidence(tmp_path: Path) -> None:

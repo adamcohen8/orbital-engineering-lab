@@ -960,6 +960,10 @@ class LifecycleStore:
         after_sequence: int = 0,
         limit: int = 100,
     ) -> tuple[RunEvent, ...]:
+        if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
+            raise ValueError("Lifecycle event after_sequence must be a non-negative integer.")
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            raise ValueError("Lifecycle event limit must be an integer between 1 and 1000.")
         if limit < 1 or limit > 1000:
             raise ValueError("Lifecycle event limit must be between 1 and 1000.")
         manifest_path = self._manifest_path(run_id)
@@ -984,7 +988,7 @@ class LifecycleStore:
             if item.run_id != run_id or item.sequence != previous + 1:
                 raise MalformedRunStateError("Lifecycle event ordering or run identity is invalid.")
             previous = item.sequence
-            if item.sequence > int(after_sequence):
+            if item.sequence > after_sequence:
                 events.append(item)
                 if len(events) >= limit:
                     break

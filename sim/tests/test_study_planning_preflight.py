@@ -343,6 +343,48 @@ def test_unknown_capability_and_config_drift_are_honest_refusals() -> None:
     assert result["commercial_status"]["oel_execution_amount"] == 0
 
 
+@pytest.mark.parametrize(
+    ("path", "operator", "expected", "status"),
+    [
+        ("/simulator/dt_s", "equals", True, "UNSUPPORTED"),
+        ("/simulator/dt_s", "one_of", [True], "UNSUPPORTED"),
+        ("/simulator/dt_s", "equals", 1, "PLAN_VALID"),
+        ("/simulator/dt_s", "one_of", [False, 1], "PLAN_VALID"),
+        ("/simulator/dynamics/attitude/enabled", "equals", 1, "UNSUPPORTED"),
+        ("/simulator/dynamics/attitude/enabled", "equals", True, "PLAN_VALID"),
+        ("/objects/target/initial_state/attitude_quat_bn", "equals", [True, 0, 0, 0], "UNSUPPORTED"),
+        ("/objects/target/initial_state/attitude_quat_bn", "equals", [1, 0, 0, 0], "PLAN_VALID"),
+        (
+            "/simulator/dynamics/attitude/disturbance_torques",
+            "equals",
+            {"gravity_gradient": 0, "magnetic": False, "drag": False, "srp": False},
+            "UNSUPPORTED",
+        ),
+    ],
+)
+def test_material_config_constraints_distinguish_booleans_from_numbers(
+    path: str, operator: str, expected: object, status: str
+) -> None:
+    receipt, normalized = validate_config_path(
+        "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
+    )
+    assert normalized is not None
+    plan = _load("passive_plan.json")
+    plan["config_constraints"][0].update(path=path, operator=operator, expected=expected)
+
+    result = preflight_study_plan(
+        _load("passive_request.json"),
+        plan,
+        catalog=discovery_capability_catalog(),
+        normalized_configs={"scenario_main": normalized},
+        config_receipts=[receipt],
+    )
+
+    assert result["status"] == status
+    finding_codes = {item["code"] for item in result["findings"]}
+    assert ("config.intent_constraint_mismatch" in finding_codes) == (status == "UNSUPPORTED")
+
+
 def test_refusal_feedback_is_a_local_sanitized_preview() -> None:
     receipt, normalized = validate_config_path(
         "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT

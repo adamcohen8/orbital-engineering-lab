@@ -6,6 +6,59 @@ This project follows semantic versioning. The notes below retain historical
 pre-1.0 behavior where relevant; v1.0.0 is the first stable public local
 release, and migration-sensitive behavior is called out explicitly.
 
+## 1.2.0 - 2026-12-04
+
+- Add experimental electro-optical framing and pushbroom imaging, stripmap and
+  spotlight SAR, quality-qualified revisit intervals, and constellation design.
+  The coastal examples show how to derive and query imaging products from a
+  completed trajectory.
+- Add configurable decimal precision for review queries and table exports.
+- Add spacecraft thermal networks and scheduled payload loads, and account
+  for atmospheric heating across flight phases.
+- Honor scenario frames in ground-track plots and support fixed UTC stop times.
+- Enumerate both elliptic Lambert solutions at a fixed revolution count and
+  compare observation membership and data treatment between orbit fits.
+
+- Use the correct UTC three-hour geomagnetic indices in NRLMSISE-00
+  atmosphere calculations and honor the daily Ap override in MSIS-86.
+- Keep passive native history samples and scalar stepping on the same time
+  grid, including fractional cadences.
+- Preserve distinct HEALPix cells and ground-track latitudes near the poles.
+  UTC timestamps now round correctly on both sides of a positive leap second.
+- Preserve missing SP3 clock measurements on import and export, clip command
+  records at early termination, and check for SQLite sidecars before restoring
+  a review database.
+
+- Improve Cartesian reconstruction from orbital elements near an apsis and
+  preserve ground-station elevation resolution near zenith and nadir.
+- Use the central body's gravitational parameter for J2, J3, and J4 when a
+  compiled force plan also specifies a separate harmonic coefficient model.
+- Reject incomplete adaptive integrations and invalid coverage masks. Completed
+  run handoffs now reject sample indices that would previously be truncated.
+
+- Align near-Earth Python and Numba OGP propagation with the WGS-72 SGP4
+  constants and recovered mean motion used by the reference implementation.
+
+- Preserve the planetary orbit integration step when passive attitude is
+  uncoupled from translation. Planetary record exports also preserve the
+  primary body when reading older results and convert the time history once.
+- Check retained access-chain evidence during replay and preserve a contact
+  first acquired at the final sample. Attitude review summaries now select
+  the first and last timestamps regardless of database insertion order.
+- Add opt-in seasonal Yarkovsky recoil for homogeneous spheres on nearly
+  circular heliocentric orbits, independently selectable with the diurnal term.
+
+- Sample the native planetary ONP total and component forces at one epoch in
+  J2000 or RTN, with explicit acceleration units, newtons, object mass and epoch.
+
+- Add opt-in heliocentric diurnal Yarkovsky recoil for homogeneous rotating
+  spheres, with per-object material inputs and a named native force component.
+
+- Add experimental access-chain analysis for same-epoch communications paths,
+  optional sensor visibility, and ground-station outage comparisons. Run it
+  from a scenario or replay it against completed-run review evidence without
+  propagating again.
+
 ## 1.1.0 - 2026-11-18
 
 - Add experimental cooperative spacecraft docking with rigid-body contact,

@@ -7,10 +7,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from sim.api import SimulationWorkspace
+from sim.api import SimulationConfig, SimulationWorkspace
 from sim.config.scenario.loader import load_simulation_yaml_bytes
 from sim.resource_limits import estimate_resource_requirements
 from sim.security import ConfigPathPolicy
+from sim.utils.io import SafeReadLimitError, read_regular_file_nofollow
 
 from .contracts import canonical_sha256
 
@@ -40,7 +41,14 @@ def validate_config_path(
         source.relative_to(root)
     except ValueError as exc:
         raise PermissionError("Study configuration must be inside the selected local workspace.") from exc
-    raw = bytes(content) if content is not None else source.read_bytes()
+    try:
+        raw = (
+            bytes(content)
+            if content is not None
+            else read_regular_file_nofollow(source, max_bytes=MAX_CONFIG_BYTES)
+        )
+    except SafeReadLimitError as exc:
+        raise ValueError("Study configuration exceeds the 2 MB validation boundary.") from exc
     if len(raw) > MAX_CONFIG_BYTES:
         raise ValueError("Study configuration exceeds the 2 MB validation boundary.")
 
@@ -51,31 +59,18 @@ def validate_config_path(
         allow_config_dir_writes=True,
     )
     try:
-        if content is None:
-            config = workspace.load(source)
-        else:
-            path_policy = ConfigPathPolicy.default(
-                config_path=source,
-                workspace_root=root,
-                read_roots=(root,),
-                write_roots=(root,),
-                allow_config_dir_writes=True,
-                require_secure_reads=True,
-            )
-            config = load_simulation_yaml_bytes(
-                raw,
-                source_path=source,
-                path_policy=path_policy,
-            )
+        path_policy = ConfigPathPolicy.default(
+            config_path=source,
+            workspace_root=root,
+            read_roots=(root,),
+            write_roots=(root,),
+            allow_config_dir_writes=True,
+            require_secure_reads=content is not None,
+        )
+        scenario = load_simulation_yaml_bytes(raw, source_path=source, path_policy=path_policy)
+        config = SimulationConfig(scenario, source_path=source, path_policy=path_policy)
         validation = workspace.validate(config, import_plugins=False)
         normalized = config.to_dict()
-        # ``SimulationWorkspace.load`` returns the public ``SimulationConfig``
-        # wrapper, while ``load_simulation_yaml_bytes`` returns the underlying
-        # ``SimulationScenarioConfig``.  The resource estimator accepts the
-        # latter directly; calling ``to_scenario_config`` unconditionally makes
-        # the descriptor-bound path fail closed for every valid MCP config.
-        to_scenario_config = getattr(config, "to_scenario_config", None)
-        scenario = to_scenario_config() if callable(to_scenario_config) else config
         estimate = asdict(estimate_resource_requirements(scenario))
         estimate["action"] = (
             "refuse"

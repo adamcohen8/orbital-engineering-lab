@@ -7,6 +7,7 @@ check, and output boundary. Commands or state changes invalidate future rows.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from importlib import import_module
 from time import perf_counter
@@ -49,6 +50,27 @@ class _SampledSchedule:
     ends: list[int]
     intervals: list[tuple[float, float]]
     truth_times: list[float]
+
+
+def _trajectory_only_interval_widths(
+    t_s: float, t_next: float, substep_s: float,
+):
+    """Yield the owner-owned trajectory-only split as exact widths."""
+    current_s = float(t_s)
+    final_s = float(t_next)
+    step_s = max(float(substep_s), 1.0e-12)
+    interval_s = final_s - current_s
+    substep_count = max(1, int(math.ceil(interval_s / step_s - 1.0e-12)))
+    for substep_index in range(substep_count):
+        if substep_index == substep_count - 1:
+            next_s = final_s
+        else:
+            next_s = min(final_s, float(t_s + (substep_index + 1) * step_s))
+        h = next_s - current_s
+        if h <= 0.0:
+            raise RuntimeError("trajectory-only dynamics produced a nonpositive interval")
+        yield h
+        current_s = next_s
 
 
 class PassiveHistoryCache:
@@ -336,49 +358,85 @@ class PassiveHistoryCache:
     def _schedule(
         self, definition: tuple[Any, ...], initial: StateTruth, t_s: float, t_next: float,
     ) -> _SampledSchedule | None:
-        sim_substep, orbit_substep, duration = definition[5:8]
-        # Game speed controls can override the configured outer step. Prepare
-        # future rows at the observed cadence; existing guards handle changes.
-        dt = float(t_next) - float(t_s)
+        sim_substep, orbit_substep, _duration = definition[5:8]
         widths: list[float] = []
         times: list[float] = []
         ends: list[int] = []
-        intervals: list[tuple[float, float]] = []
+        intervals = self._outer_intervals(definition, t_s, t_next)
+        if not intervals:
+            return None
         truth_times = [float(initial.t_s)]
         truth_clock = float(initial.t_s)
-        start, stop = float(t_s), float(t_next)
-        for _ in range(self.max_samples):
+        for start, stop in intervals:
             interval_widths: list[float] = []
             interval_times: list[float] = []
-            current = start
             next_truth_clock = truth_clock
-            while current < stop:
-                h = min(max(sim_substep, 1.0e-12), stop - current)
+            for h in _trajectory_only_interval_widths(start, stop, sim_substep):
                 inner_h = OrbitalAttitudeDynamics._effective_substep(orbit_substep, h)
+                # Bound before asking the helper for a list.  A pathological
+                # orbit_substep can otherwise allocate millions of widths
+                # before the bounded-history guard gets a chance to reject it.
                 if len(widths) + len(interval_widths) + int(h / inner_h) + 1 > self.max_steps:
-                    break
+                    return _SampledSchedule(
+                        widths, times, ends, intervals[:len(ends)], truth_times,
+                    ) if ends else None
+                inner_widths = OrbitalAttitudeDynamics._substep_sequence(h, inner_h)
+                if len(widths) + len(interval_widths) + len(inner_widths) > self.max_steps:
+                    return _SampledSchedule(
+                        widths, times, ends, intervals[:len(ends)], truth_times,
+                    ) if ends else None
                 local_clock = next_truth_clock
-                for inner_width in OrbitalAttitudeDynamics._substep_sequence(h, inner_h):
+                for inner_width in inner_widths:
                     interval_times.append(local_clock)
                     interval_widths.append(inner_width)
                     local_clock += float(inner_width)
-                current += h
                 next_truth_clock += h
-            if current < stop:
-                break
             widths.extend(interval_widths)
             times.extend(interval_times)
             ends.append(len(widths))
-            intervals.append((start, stop))
             truth_clock = next_truth_clock
             truth_times.append(truth_clock)
-            start = stop
-            stop = float(start + min(dt, max(duration - start, 0.0)))
+        return _SampledSchedule(widths, times, ends, intervals, truth_times)
+
+    def _outer_intervals(
+        self, definition: tuple[Any, ...], t_s: float, t_next: float,
+    ) -> list[tuple[float, float]]:
+        """Build the same future owner intervals as ``_SingleRunEngine``.
+
+        A regular owner step follows the preplanned ``dt`` grid. Explicit
+        cadence overrides (and event-split boundaries) follow the cumulative
+        clock instead. Keeping that distinction here is required because a
+        nominal ``t + dt`` and ``(step + 1) * dt`` can differ by one ulp.
+        """
+        duration = float(definition[7])
+        dt = float(t_next) - float(t_s)
+        if not (np.isfinite(duration) and np.isfinite(dt) and dt > 0.0):
+            return []
+
+        engine = self.engine
+        configured_dt = float(definition[4])
+        global_step = int(getattr(engine, "sample_offset", 0)) + int(
+            getattr(engine, "current_index", 0)
+        )
+        nominal_t = float(global_step * configured_dt)
+        nominal_next = min(duration, float((global_step + 1) * configured_dt))
+        nominal = float(t_s) == nominal_t and float(t_next) == nominal_next
+
+        intervals: list[tuple[float, float]] = []
+        start = float(t_s)
+        stop = float(t_next)
+        for offset in range(self.max_samples):
+            if nominal:
+                step = global_step + offset
+                start = min(duration, float(step * configured_dt))
+                stop = min(duration, float((step + 1) * configured_dt))
+            elif offset:
+                start = stop
+                stop = min(duration, float(start + dt))
             if stop <= start:
                 break
-        if not intervals:
-            return None
-        return _SampledSchedule(widths, times, ends, intervals, truth_times)
+            intervals.append((start, stop))
+        return intervals
 
     def _prepare_ogp(
         self, definition: tuple[Any, ...], initial: StateTruth, t_s: float, t_next: float,
@@ -400,18 +458,10 @@ class PassiveHistoryCache:
         self, definition: tuple[Any, ...], initial: StateTruth, t_s: float, t_next: float,
     ) -> tuple[list[tuple[float, float]], list[float]]:
         """Bound OGP lookahead without advancing the scenario timeline."""
-        duration = definition[7]
-        dt = float(t_next) - float(t_s)
-        intervals = []
+        intervals = self._outer_intervals(definition, t_s, t_next)
         truth_times = [float(initial.t_s)]
-        start, stop = float(t_s), float(t_next)
-        for _ in range(self.max_samples):
-            intervals.append((start, stop))
+        for _start, stop in intervals:
             truth_times.append(stop)
-            start = stop
-            stop = float(start + min(dt, max(duration - start, 0.0)))
-            if stop <= start:
-                break
         return intervals, truth_times
 
     def _matching_entry(

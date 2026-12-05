@@ -38,7 +38,20 @@ pub struct NativePlanetaryPlan {
 
 #[pymethods]
 impl NativePlanetaryPlan {
+    #[classattr]
+    #[pyo3(name = "supports_schwarzschild")]
+    const SUPPORTS_SCHWARZSCHILD: bool = true;
+
+    #[classattr]
+    #[pyo3(name = "supports_yarkovsky")]
+    const SUPPORTS_YARKOVSKY: bool = true;
+
+    #[classattr]
+    #[pyo3(name = "supports_seasonal_yarkovsky")]
+    const SUPPORTS_SEASONAL_YARKOVSKY: bool = true;
+
     #[new]
+    #[pyo3(signature = (center, scalars, harmonic_dims, coefficients, gravity_rotation, air_rotation, atmosphere, ephemeris, third_bodies, *, schwarzschild=false, yarkovsky=None, seasonal_yarkovsky=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         center: i64,
@@ -50,21 +63,36 @@ impl NativePlanetaryPlan {
         atmosphere: AtmosphereInput,
         ephemeris: EphemerisInput,
         third_bodies: (Vec<i64>, Vec<f64>),
+        schwarzschild: bool,
+        yarkovsky: Option<crate::planetary::ThermalInput>,
+        seasonal_yarkovsky: Option<crate::planetary::SeasonalInput>,
     ) -> PyResult<Self> {
-        Ok(Self {
-            plan: Plan::new(
-                center,
-                scalars,
-                harmonic_dims,
-                coefficients,
-                gravity_rotation,
-                air_rotation,
-                atmosphere,
-                ephemeris,
-                third_bodies,
-            )
-            .map_err(PyValueError::new_err)?,
-        })
+        let mut plan = Plan::new(
+            center,
+            scalars,
+            harmonic_dims,
+            coefficients,
+            gravity_rotation,
+            air_rotation,
+            atmosphere,
+            ephemeris,
+            third_bodies,
+        )
+        .map_err(PyValueError::new_err)?;
+        plan.schwarzschild = schwarzschild;
+        if let Some(input) = yarkovsky {
+            if center != 10 {
+                return Err(PyValueError::new_err("Yarkovsky requires a heliocentric plan"));
+            }
+            plan.thermal = Some(crate::planetary::ThermalRecoil::new(input).map_err(plan_error)?);
+        }
+        if let Some(input) = seasonal_yarkovsky {
+            if center != 10 {
+                return Err(PyValueError::new_err("Seasonal Yarkovsky requires a heliocentric plan"));
+            }
+            plan.seasonal = Some(crate::planetary::SeasonalRecoil::new(input).map_err(plan_error)?);
+        }
+        Ok(Self { plan })
     }
     fn stage(
         &self,

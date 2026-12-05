@@ -131,9 +131,10 @@ def _grazing_eclipse_history(
     duration_s: float = 60.0,
     *,
     eclipse_center_s: float = 30.0,
+    eclipse_half_duration_s: float = 10.0,
 ) -> AnalysisHistory:
     sun, _ = resolve_sun_moon_positions(
-        {"jd_utc_start": EPOCH_JD, "ephemeris_mode": "analytic_enhanced"}, 0.0
+        {"jd_utc_start": EPOCH_JD, "ephemeris_mode": "analytic_enhanced"}, eclipse_center_s
     )
     sun_direction = sun / np.linalg.norm(sun)
     cross_sun = np.array([0.0, 0.0, 1.0])
@@ -144,7 +145,7 @@ def _grazing_eclipse_history(
     cross_sun /= np.linalg.norm(cross_sun)
     radius_km = 7000.0
     mean_motion_rad_s = np.sqrt(EARTH_MU_KM3_S2 / radius_km**3)
-    half_angle = mean_motion_rad_s * 10.0
+    half_angle = mean_motion_rad_s * eclipse_half_duration_s
     radius_ratio = EARTH_RADIUS_KM / radius_km
     beta_rad = np.arccos(np.sqrt((1.0 - radius_ratio**2) / np.cos(half_angle) ** 2))
     orbit_normal = np.sin(beta_rad) * sun_direction + np.cos(beta_rad) * cross_sun
@@ -187,6 +188,71 @@ def test_constant_sunlight_energy_balance_and_saturation() -> None:
     assert result.summary["battery"]["final_soc_fraction"] == pytest.approx(1.0)
     assert max(abs(value) for value in result.summary["conservation_residuals_wh"].values()) < 1.0e-10
     assert any(event.event_kind == "battery_maximum_soc" for event in result.events)
+
+
+def test_large_activity_schedule_preserves_half_open_loads() -> None:
+    payload = _problem(horizon_s=120.0)
+    payload["integration_step_s"] = 10.0
+    payload["activities"] = [
+        {
+            "activity_id": f"activity-{index}",
+            "category": "payload",
+            "start_s": float(index * 2),
+            "end_s": float(index * 2 + 30),
+            "load_power_w": float(index + 1),
+            "source_product_sha256": None,
+        }
+        for index in range(40)
+    ]
+
+    result = assess_spacecraft_power(payload, _constant_history(horizon_s=120.0))
+
+    for sample in result.samples:
+        expected = payload["base_load_w"] + sum(
+            item["load_power_w"]
+            for item in payload["activities"]
+            if item["start_s"] <= sample.time_s < item["end_s"]
+        )
+        assert sample.load_power_w == pytest.approx(expected)
+
+
+def test_large_dynamic_range_schedule_keeps_small_overlapping_load() -> None:
+    payload = _problem(horizon_s=12.0)
+    payload["integration_step_s"] = 6.0
+    payload["activities"] = [
+        {
+            "activity_id": "large",
+            "category": "payload",
+            "start_s": 0.0,
+            "end_s": 6.0,
+            "load_power_w": 1.0e20,
+            "source_product_sha256": None,
+        },
+        {
+            "activity_id": "small",
+            "category": "payload",
+            "start_s": 0.0,
+            "end_s": 12.0,
+            "load_power_w": 1.0,
+            "source_product_sha256": None,
+        },
+        *[
+            {
+                "activity_id": f"zero-{index}",
+                "category": "payload",
+                "start_s": 0.0,
+                "end_s": 12.0,
+                "load_power_w": 0.0,
+                "source_product_sha256": None,
+            }
+            for index in range(38)
+        ],
+    ]
+
+    result = assess_spacecraft_power(payload, _constant_history(horizon_s=12.0))
+
+    at_boundary = next(sample for sample in result.samples if sample.time_s == 6.0)
+    assert at_boundary.load_power_w == pytest.approx(101.0)
 
 
 def test_discharge_limit_and_reserve_produce_explicit_unmet_load() -> None:
@@ -296,6 +362,44 @@ def test_whole_grazing_eclipse_inside_one_step_is_discovered_and_refined(
         assert result.summary["feasibility"] == "feasible"
 
 
+@pytest.mark.parametrize("eclipse_center_s", (4.0, 56.0))
+def test_whole_grazing_eclipse_near_step_endpoint_is_discovered(eclipse_center_s: float) -> None:
+    payload = _problem(horizon_s=60.0)
+    payload["shadow_model"] = "cylindrical"
+    payload["integration_step_s"] = 60.0
+    payload["battery"]["initial_soc_fraction"] = 0.0
+
+    result = assess_spacecraft_power(
+        payload,
+        _grazing_eclipse_history(eclipse_center_s=eclipse_center_s, eclipse_half_duration_s=3.0),
+    )
+
+    assert [interval.illumination_class for interval in result.intervals] == ["sunlight", "umbra", "sunlight"]
+    umbra = result.intervals[1]
+    assert umbra.start_s == pytest.approx(eclipse_center_s - 3.0, abs=0.06)
+    assert umbra.end_s == pytest.approx(eclipse_center_s + 3.0, abs=0.06)
+    transitions = [item for item in result.events if item.event_kind == "illumination_transition"]
+    assert len(transitions) == 2
+    assert all(item.disposition == "provider_refined" for item in transitions)
+    assert all(item.bracket_end_s - item.bracket_start_s <= 0.01 for item in transitions)
+    if eclipse_center_s == 4.0:
+        assert result.summary["feasibility"] == "infeasible"
+
+
+@pytest.mark.parametrize(("eclipse_center_s", "phases"), ((-5.0, ["umbra", "sunlight"]), (65.0, ["sunlight", "umbra"])))
+def test_monotone_eclipse_crossing_has_one_transition(eclipse_center_s: float, phases: list[str]) -> None:
+    payload = _problem(horizon_s=60.0)
+    payload["shadow_model"] = "cylindrical"
+    payload["integration_step_s"] = 60.0
+
+    result = assess_spacecraft_power(payload, _grazing_eclipse_history(eclipse_center_s=eclipse_center_s))
+
+    assert [interval.illumination_class for interval in result.intervals] == phases
+    transitions = [item for item in result.events if item.event_kind == "illumination_transition"]
+    assert len(transitions) == 1
+    assert transitions[0].disposition == "provider_refined"
+
+
 def test_transition_refinement_fails_if_iteration_limit_cannot_meet_tolerance() -> None:
     payload = _problem(horizon_s=6000.0)
     payload["shadow_model"] = "conical"
@@ -383,6 +487,34 @@ def test_artifacts_replay_and_tamper_fail_closed(tmp_path: Path) -> None:
     artifacts.timeseries_csv.write_text("tampered\n", encoding="utf-8")
     with pytest.raises(SpacecraftPowerError, match="receipt mismatch"):
         verify_spacecraft_power_artifacts(artifacts.output_dir)
+
+
+def test_overlapping_loads_replay_in_canonical_activity_order(tmp_path: Path) -> None:
+    payload = _problem(horizon_s=30.0)
+    payload["numeric_backend"] = "python"
+    payload["base_load_w"] = 0.0
+    # Adding these loads in reverse order can change the rounded sum by one ULP.
+    payload["activities"] = [
+        {
+            "activity_id": f"load-{index}",
+            "category": "observation",
+            "start_s": 0.0,
+            "end_s": 30.0,
+            "load_power_w": load,
+            "source_product_sha256": None,
+        }
+        for index, load in enumerate((1.0, 2.0**-53, 2.0**-106, 2.0**-106))
+    ]
+    history = _constant_history(horizon_s=30.0)
+    canonical_result = assess_spacecraft_power(payload, history)
+    payload["activities"].reverse()
+
+    shuffled_result = assess_spacecraft_power(payload, history)
+    artifacts = write_spacecraft_power_artifacts(shuffled_result, history, tmp_path / "power")
+    replay = verify_spacecraft_power_artifacts(artifacts.output_dir)
+
+    assert shuffled_result.samples == canonical_result.samples
+    assert replay["result_semantic_sha256"] == canonical_result.summary["result_semantic_sha256"]
 
 
 def test_replay_rejects_self_consistent_forged_derived_csv(tmp_path: Path) -> None:

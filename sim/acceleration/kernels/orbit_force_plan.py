@@ -290,7 +290,11 @@ def builtin_force_components_kernel(
                 zonal_r = np.sqrt(zonal_r2) if zonal_r2 > 0.0 else 0.0
             _zonal_acceleration_from_radius_into(
                 r_eci,
-                scalar_parameters[14],
+                # Slot 14 is the harmonic field's own gravitational
+                # constant.  Terrestrial zonals belong to the central-body
+                # field and must use slot 0 even when a harmonic model
+                # overrides its coefficient-set mu.
+                scalar_parameters[0],
                 force_code,
                 zonal_r2,
                 zonal_r,

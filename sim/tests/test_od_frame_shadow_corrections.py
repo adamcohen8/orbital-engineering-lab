@@ -2,6 +2,8 @@
 
 import numpy as np
 import pytest
+from scipy.integrate import quad
+from scipy.optimize import brentq
 
 from sim.dynamics.orbit.eclipse import ellipsoid_limb_angle, srp_shadow_factor
 from sim.dynamics.orbit.frames import (
@@ -104,6 +106,95 @@ def test_oblate_limb_changes_penumbra_without_changing_spherical_option():
     assert srp_shadow_factor(r, 0, env) == sphere
 
 
+def test_grazing_spherical_eclipse_contacts_against_common_tangent_cones():
+    earth, sun, distance = 6378.137, 695700.0, 149597870.7
+    radius = 7000.0
+    period = 2 * np.pi * np.sqrt(radius**3 / 398600.4415)
+    tilt = np.arcsin(earth / radius) + 0.0023
+    in_plane = np.array([-np.cos(tilt), 0.0, np.sin(tilt)])
+    cross_plane = np.array([0.0, 1.0, 0.0])
+    solar_position = np.array([distance, 0.0, 0.0])
+
+    def position(t):
+        phase = 2 * np.pi * t / period
+        return radius * (np.cos(phase) * in_plane + np.sin(phase) * cross_plane)
+
+    # A half-plane tangent to both physical spheres gives each cone without
+    # calculating the apparent disc sizes or their intersection at the observer.
+    def cone_margin(t, sine):
+        x, y, z = position(t)
+        return sine * x + np.sqrt(1 - sine**2) * np.hypot(y, z) - earth
+
+    penumbra_sine = (sun + earth) / distance
+    umbra_sine = -(sun - earth) / distance
+    assert cone_margin(0.0, penumbra_sine) < 0 < cone_margin(0.0, umbra_sine)
+    exit_s = brentq(lambda t: cone_margin(t, penumbra_sine), 0.0, period / 4)
+    env = {"sun_pos_eci_km": solar_position, "srp_shadow_model": "conical"}
+    assert 0.0 < srp_shadow_factor(position(0.0), 0.0, env) < 1.0
+    for sign in (-1, 1):
+        assert srp_shadow_factor(position(sign * (exit_s - 0.005)), 0.0, env) < 1.0
+        assert srp_shadow_factor(position(sign * (exit_s + 0.005)), 0.0, env) == 1.0
+
+
+def _terminator_fraction(r, sun, earth_radius, sun_radius):
+    line = sun - r
+    a = np.arcsin(earth_radius / np.linalg.norm(r))
+    b = np.arcsin(sun_radius / np.linalg.norm(line))
+    separation = np.arctan2(np.linalg.norm(np.cross(-r, line)), -np.dot(r, line))
+    chord = (separation**2 + b**2 - a**2) / (2 * separation)
+
+    def half_height(x):
+        solar = np.sqrt(max(0.0, b**2 - x**2))
+        terrestrial = np.sqrt(max(0.0, a**2 - (x - separation)**2))
+        return min(solar, terrestrial)
+
+    half_area, _ = quad(half_height, max(-b, separation - a), min(b, separation + a), points=[chord], epsabs=1e-16)
+    return 1 - 2 * half_area / (np.pi * b**2)
+
+
+@pytest.mark.parametrize("model", ["conical", "conical_ellipsoid"])
+def test_finite_solar_disc_can_be_partly_hidden_sunward_of_terminator(model):
+    earth, sun_radius = 6378.137, 695700.0
+    r = np.array([1.0, earth + 0.01, 0.0])
+    sun = np.array([149597870.7, 0.0, 0.0])
+    expected = _terminator_fraction(r, sun, earth, sun_radius)
+    assert 0.74 < expected < 0.76
+    assert srp_shadow_factor(r, 0.0, {"sun_pos_eci_km": sun, "srp_shadow_model": model}) == pytest.approx(
+        expected, abs=2e-8, rel=0
+    )
+
+
+@pytest.mark.parametrize("backend, mode", [("python", "off"), ("python", "auto"), ("rust", "off")])
+def test_direct_srp_acceleration_matches_terminator_quadrature(backend, mode):
+    from sim.acceleration.settings import acceleration_context
+    from sim.dynamics.orbit.accelerations import OrbitContext
+    from sim.dynamics.orbit.propagator import srp_plugin
+
+    r = np.array([1.0, 6378.147, 0.0])
+    sun = np.array([149597870.7, 0.0, 0.0])
+    state = np.r_[r, 0.0, 7.5, 0.0]
+    ctx = OrbitContext(398600.4415, 300.0, 4.0, 2.2, 1.2)
+    env = {"sun_pos_eci_km": sun, "_rust_numeric_backend": backend}
+    expected = _terminator_fraction(r, sun, 6378.137, 695700.0)
+    with acceleration_context(mode):
+        light = srp_plugin(0.0, state, {**env, "srp_shadow_model": "none"}, ctx)
+        occulted = srp_plugin(0.0, state, {**env, "srp_shadow_model": "conical"}, ctx)
+    assert np.linalg.norm(occulted) / np.linalg.norm(light) == pytest.approx(expected, abs=2e-8, rel=0)
+
+
+def test_oblate_observer_outside_pole_is_illuminated():
+    env = {"sun_pos_eci_km": np.array([0.0, 0.0, 149597870.7]), "srp_shadow_model": "conical_ellipsoid"}
+    assert srp_shadow_factor(np.array([0.0, 0.0, 6360.0]), 0, env) == 1.0
+    assert srp_shadow_factor(np.array([0.0, 0.0, 6350.0]), 0, env) == 0.0
+    assert srp_shadow_factor(np.array([0.0, 0.0, -6360.0]), 0, env) == 0.0
+
+
+@pytest.mark.parametrize("model", ["conical", "conical_ellipsoid"])
+def test_body_behind_the_sun_cannot_occult_it(model):
+    sun = np.array([149597870.7, 0.0, 0.0])
+    assert srp_shadow_factor(2 * sun, 0.0, {"sun_pos_eci_km": sun, "srp_shadow_model": model}) == 1.0
+
+
 @pytest.mark.parametrize("harmonics", [False, True])
 def test_native_stage_interpolates_eop_and_prepares_shadow_rotation(tmp_path, harmonics):
     native = pytest.importorskip("oel_rust_orbit")
@@ -160,3 +251,25 @@ def test_ellipsoid_srp_plugin_and_native_plan_agree_in_penumbra(backend):
     central = -ctx.mu_km3_s2 * state[:3] / np.linalg.norm(state[:3]) ** 3
     expected = central + srp_plugin(0.0, state, env, ctx)
     np.testing.assert_allclose(actual, expected, atol=2e-18, rtol=0)
+
+
+@pytest.mark.parametrize(("position", "sun", "model", "expected_shadow"), [
+    ([1.0, 6378.147, 0.0], [149597870.7, 0.0, 0.0], "conical", 0.7518915594623126),
+    ([1.0, 6378.147, 0.0], [149597870.7, 0.0, 0.0], "conical_ellipsoid", 0.7518915594623126),
+    ([0.0, 0.0, 6360.0], [0.0, 0.0, 149597870.7], "conical_ellipsoid", 1.0),
+    ([0.0, 0.0, 6350.0], [0.0, 0.0, 149597870.7], "conical_ellipsoid", 0.0),
+])
+def test_native_force_plan_eclipse_near_surface(position, sun, model, expected_shadow):
+    from sim.dynamics.orbit.accelerations import OrbitContext
+    from sim.dynamics.orbit.propagator import OrbitPropagator, srp_plugin
+    from sim.dynamics.orbit.rust_force_plan import make_plan
+
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[srp_plugin])
+    state = np.array([*position, 0.0, 7.5, 0.0])
+    env = {"srp_shadow_model": model, "sun_pos_eci_km": np.array(sun)}
+    ctx = OrbitContext(398600.4415, 300.0, 4.0, 2.2, 1.2)
+    *_, stage, context = make_plan(prop, state, 0.0, env, ctx)
+    native = np.array(context.acceleration(state.tolist(), stage(0.0, state), [0.0, 0.0, 0.0]))
+    central = -ctx.mu_km3_s2 * state[:3] / np.linalg.norm(state[:3]) ** 3
+    full_srp = srp_plugin(0.0, state, {**env, "srp_shadow_model": "none"}, ctx)
+    np.testing.assert_allclose(native, central + expected_shadow * full_srp, atol=1e-16, rtol=0)

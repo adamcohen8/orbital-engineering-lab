@@ -220,7 +220,9 @@ ellipsoidal height zero.
 
 Longitudes are normalized to `[-180, 180)` degrees, so positive 180 degrees is
 represented as negative 180 degrees. Geodetic latitude is in `[-90, 90]`
-degrees. HEALPix's canonical point-to-cell rule resolves cell-edge or vertex
+degrees. The authalic transform uses a pole-distance formulation near the
+poles to retain the distinction between nearby polar cell rows. HEALPix's
+canonical point-to-cell rule resolves cell-edge or vertex
 ties; OEL must not create a second local tie-break rule.
 
 The initially qualified order range and nominal values are:
@@ -452,7 +454,12 @@ canonical query ordering, region-mask semantic hashes, normalized point
 coordinates, and resolved point-cell identities. Individual artifact byte
 hashes additionally protect the materialized JSON and CSV records.
 
-The sparse interval artifact has canonical arrays:
+The sampled-mask API accepts a `(samples, cells)` array of booleans or
+finite numeric `0` and `1` values. Explicit cell indices must be a matching
+non-negative, strictly increasing integer vector. Both numeric backends
+apply these checks before reducing the sampled mask.
+
+The sparse interval artifact has the following canonical arrays.
 
 - `cell_index`: ascending signed 64-bit NESTED indices;
 - `interval_offset`: signed 64-bit offsets of length `len(cell_index) + 1`;

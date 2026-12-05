@@ -31,7 +31,7 @@ inclusion in OEL are licensed under the [Apache License 2.0](LICENSE.txt),
 consistent with its contribution provision. Contributors retain copyright in
 their contributions; submission does not assign copyright to the maintainer.
 
-OEL includes public and private/Pro development. Apache-2.0 permits commercial
+OEL includes public and private development. Apache-2.0 permits commercial
 reuse, including use in proprietary products, subject to its license and notice
 requirements. Contributions do not by themselves create an entitlement to
 payment, royalties, equity, employment, or a maintainer role. Any different
@@ -75,7 +75,8 @@ submission rights, third-party notices, and sign-offs before accepting work.
 Use Python 3.10 through 3.14. Python 3.14 is recommended for a new environment;
 use the matching `constraints/py3XX.txt` file when reproducing a qualified
 dependency graph. See [Installing OEL](docs/installation.md) for the complete
-cross-platform command convention.
+cross-platform command convention. Install Rust/Cargo 1.85 or newer before
+building the two native wheels required by the source checkout.
 
 Windows PowerShell:
 
@@ -83,7 +84,10 @@ Windows PowerShell:
 py --list
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install ".[dev]"
+.\.venv\Scripts\python.exe -m pip install "maturin>=1.10,<2"
+.\.venv\Scripts\python.exe -m maturin build --release --locked --manifest-path rust/oel-orbit/Cargo.toml --interpreter .\.venv\Scripts\python.exe --out dist/native
+.\.venv\Scripts\python.exe -m maturin build --release --locked --manifest-path rust/oel-game/Cargo.toml --interpreter .\.venv\Scripts\python.exe --out dist/native
+.\.venv\Scripts\python.exe -m pip install -c constraints\py314.txt --find-links dist/native ".[dev]"
 .\.venv\Scripts\python.exe run_simulation.py --doctor
 ```
 
@@ -93,7 +97,10 @@ macOS or Linux:
 python3.14 -m venv .venv
 source .venv/bin/activate
 python -m pip install -U pip
-python -m pip install ".[dev]"
+python -m pip install "maturin>=1.10,<2"
+python -m maturin build --release --locked --manifest-path rust/oel-orbit/Cargo.toml --interpreter python --out dist/native
+python -m maturin build --release --locked --manifest-path rust/oel-game/Cargo.toml --interpreter python --out dist/native
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[dev]"
 python run_simulation.py --doctor
 ```
 
@@ -111,7 +118,7 @@ Good bug reports include:
 
 - the OEL version, release, branch, or commit SHA,
 - operating system and Python version,
-- install profile, such as core, dev, gui, game, ml, or full,
+- install profile, such as core, dev, game, ml, or full,
 - the exact command that failed,
 - the smallest scenario YAML, code snippet, or game/trainer step that
   reproduces the issue,
@@ -172,9 +179,10 @@ Good public-core contributions include:
 - documentation and onboarding improvements
 - small validation and smoke-test coverage
 
-Product workflows such as controller benchmarking, optimization, Monte Carlo
-campaign orchestration, sensitivity studies, and campaign reporting are kept in
-the pro layer.
+The [public local workflow guide](docs/v1-local-workflows.md) also covers
+campaigns, sensitivity studies, controller benchmarking, and optimization.
+See the [product boundary](docs/public-vs-pro.md) for private services and
+materials.
 
 ## Style
 

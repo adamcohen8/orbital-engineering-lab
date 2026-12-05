@@ -41,6 +41,30 @@ pub fn sampled_history(
     Ok(rows)
 }
 
+pub(crate) fn validate_adaptive_sample_sequence(
+    times: &[f64],
+    widths: &[f64],
+    sample_ends: &[usize],
+    atol: f64,
+    rtol: f64,
+) -> Result<(), &'static str> {
+    if times.len() != widths.len()
+        || widths.len() > 10_000_000
+        || times.iter().zip(widths).any(|(&t, &h)| {
+            !t.is_finite() || !h.is_finite() || h <= 0.0 || !(t + h).is_finite()
+        })
+        || sample_ends.first().is_some_and(|index| *index == 0)
+        || sample_ends.windows(2).any(|pair| pair[0] >= pair[1])
+        || sample_ends.last().copied().unwrap_or(0) != widths.len()
+    {
+        return Err("invalid adaptive sampled step sequence");
+    }
+    if !atol.is_finite() || atol < 0.0 || !rtol.is_finite() || rtol < 0.0 {
+        return Err("adaptive tolerances must be finite and non-negative");
+    }
+    Ok(())
+}
+
 /// Visit a caller-owned sequence of adaptive zonal intervals, carrying
 /// the suggested next step exactly as the ordinary ONP propagator does.
 pub fn sampled_adaptive_history(
@@ -55,16 +79,11 @@ pub fn sampled_adaptive_history(
     h_init: Option<f64>,
     method: u8,
 ) -> Result<(Vec<f64>, Vec<f64>), String> {
-    if times.len() != widths.len()
-        || sample_ends.first().is_some_and(|value| *value == 0)
-        || sample_ends.windows(2).any(|pair| pair[0] >= pair[1])
-        || sample_ends
-            .last()
-            .is_some_and(|value| *value != widths.len())
-        || method > 1
-    {
+    validate_adaptive_sample_sequence(times, widths, sample_ends, atol, rtol)?;
+    if method > 1 {
         return Err("invalid adaptive sampled step sequence".into());
     }
+    crate::validate_zonal_inputs(0.0, mu, [0.0; 3], force_codes)?;
     let mut states = Vec::with_capacity(6 * (sample_ends.len() + 1));
     let mut infos = Vec::with_capacity(8 * widths.len());
     states.extend(initial.as_array());
@@ -85,7 +104,6 @@ pub fn sampled_adaptive_history(
                 next_h,
             )?
         } else {
-            crate::zonal::validate_codes(force_codes).map_err(str::to_owned)?;
             let (values, info) = crate::adaptive::integrate_dopri5(
                 state.as_array(),
                 time,

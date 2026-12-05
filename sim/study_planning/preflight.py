@@ -709,8 +709,13 @@ def _config_findings(
         matched = (
             (operator == "present" and present)
             or (operator == "absent" and not present)
-            or (operator == "equals" and present and actual == expected)
-            or (operator == "one_of" and present and isinstance(expected, list) and actual in expected)
+            or (operator == "equals" and present and _json_values_equal(actual, expected))
+            or (
+                operator == "one_of"
+                and present
+                and isinstance(expected, list)
+                and any(_json_values_equal(actual, option) for option in expected)
+            )
         )
         if not matched:
             severity = "blocker" if constraint["material"] else "warning"
@@ -726,6 +731,25 @@ def _config_findings(
                 )
             )
     return findings
+
+
+def _json_values_equal(actual: Any, expected: Any) -> bool:
+    """Compare configuration values using JSON types and numeric equality."""
+    if isinstance(actual, bool) or isinstance(expected, bool):
+        return actual is expected
+    if isinstance(expected, Mapping):
+        return (
+            isinstance(actual, Mapping)
+            and actual.keys() == expected.keys()
+            and all(_json_values_equal(actual[key], value) for key, value in expected.items())
+        )
+    if isinstance(expected, (list, tuple)):
+        return (
+            isinstance(actual, (list, tuple))
+            and len(actual) == len(expected)
+            and all(_json_values_equal(left, right) for left, right in zip(actual, expected))
+        )
+    return actual == expected
 
 
 def _evidence_findings(

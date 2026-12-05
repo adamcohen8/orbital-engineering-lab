@@ -86,13 +86,6 @@ def solve_dynamics_orbit_determination(
     times = times - float(times[0])
     positions = np.array([row["position_eci_km"] for row in observations], dtype=float)
     position_sigmas = np.array([float(row.get("position_sigma_km") or 1.0) for row in observations], dtype=float)
-    has_velocity = all("velocity_eci_km_s" in row for row in observations)
-    velocities = np.array([row["velocity_eci_km_s"] for row in observations], dtype=float) if has_velocity else None
-    velocity_sigmas = (
-        np.array([float(row.get("velocity_sigma_km_s") or 1.0e-3) for row in observations], dtype=float)
-        if has_velocity
-        else None
-    )
 
     partition = partition_time_arc(
         times,
@@ -105,6 +98,17 @@ def solve_dynamics_orbit_determination(
     total_duration = max(fit_duration + holdout_duration, fit_duration)
     fit_mask = partition.fit_mask
     holdout_mask = partition.holdout_mask
+    active_mask = fit_mask | holdout_mask
+    active_indices = np.flatnonzero(active_mask)
+    active_observations = [observations[index] for index in active_indices]
+    velocities = velocity_sigmas = None
+    if all("velocity_eci_km_s" in row for row in active_observations):
+        # Retain observation-indexed arrays for the fit and holdout masks.
+        velocities = np.full_like(positions, np.nan)
+        velocity_sigmas = np.full(len(observations), np.nan)
+        velocities[active_mask] = [row["velocity_eci_km_s"] for row in active_observations]
+        velocity_sigmas[active_mask] = [float(row.get("velocity_sigma_km_s") or 1.0e-3)
+                                        for row in active_observations]
     if dt_s is None:
         dt = _default_dt_from_times(times)
     else:
@@ -254,9 +258,6 @@ def solve_dynamics_orbit_determination(
                     attitude_history_rows=attitude_history_rows,
                 )
                 dimensions = [6 if velocities is not None else 3] * len(fit_observations)
-                active_mask = fit_mask | holdout_mask
-                active_indices = np.flatnonzero(active_mask)
-                active_observations = [observations[index] for index in active_indices]
                 factors_by_index = dict(zip(fit_indices, fit_covariance_factors, strict=True))
                 factors_by_index.update(zip(holdout_indices, holdout_covariance_factors, strict=True))
                 active_factors = [factors_by_index[int(index)] for index in active_indices]
@@ -337,8 +338,6 @@ def solve_dynamics_orbit_determination(
                             attitude_controller=attitude_controller,
                             attitude_history_rows=attitude_history_rows,
                         )
-                        active_mask = fit_mask | holdout_mask
-                        active_indices = np.flatnonzero(active_mask)
                         active_factors_by_index = dict(zip(fit_indices, fit_covariance_factors, strict=True))
                         active_factors_by_index.update(zip(holdout_indices, holdout_covariance_factors, strict=True))
                         active_factors = [active_factors_by_index[int(index)] for index in active_indices]
@@ -625,7 +624,7 @@ def solve_dynamics_orbit_determination(
         from sim.estimation.sequential_od import SequentialProcessNoise
 
         if solve.covariance_native is None:
-            covariance_forecast = {"status": "unavailable_rank_deficient", "records": []}
+            covariance_forecast = {"status": solve.covariance_evidence["status"], "records": []}
         elif solve.covariance_evidence["status"] != "formal_local_gaussian":
             covariance_forecast = {"status": "requires_non_gaussian_calibration", "records": [],
                                    "reason": solve.covariance_evidence["status"]}

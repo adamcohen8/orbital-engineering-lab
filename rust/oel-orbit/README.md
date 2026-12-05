@@ -21,7 +21,7 @@ NRLMSISE-00 implementation retain their upstream licenses and provenance in
 `vendor/` and `src/vendor/`. Additional force-model attribution is in
 [NOTICE.txt](NOTICE.txt); repository code is Apache-2.0.
 
-## Planetary ONP (wheel 0.18.2)
+## Planetary ONP
 
 `src/planetary.rs` is a separate Rust force plan for body-centered J2000 states.
 It prepares gravity and atmosphere rotations, normalized static harmonics
@@ -43,7 +43,7 @@ not replace another managed runtime's installed wheel during development.
 See [Planetary ONP](../../docs/planetary-onp.md) for model/data contracts and
 the optional SciPy/CSPICE reference qualification command.
 
-## Extended external fields (wheel 0.18.2)
+## Extended external fields
 
 `src/additional_gravity.rs` composes static external spherical harmonic fields
 through degree 20. Each source owns its GM, radius, normalized coefficients and

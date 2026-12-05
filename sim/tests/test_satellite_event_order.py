@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from sim.flight_software.events import SatelliteEvent, SatelliteEventKernel, SatelliteEventPhase
 
 
@@ -70,3 +72,29 @@ def test_command_generated_at_boundary_never_acts_retroactively() -> None:
     kernel.schedule(SatelliteEvent(100, SatelliteEventPhase.COMMAND_EFFECTIVE, "new-command"))
     kernel.run_until(200, advance_physics=advance, handle_event=handle)
     assert intervals == [(0, 100, "old"), (100, 200, "new")]
+
+
+@pytest.mark.parametrize("invalid_ns", [1.5, True])
+def test_noninteger_kernel_boundaries_are_rejected_without_advancing(invalid_ns) -> None:
+    with pytest.raises(ValueError, match="start_time_ns must be an integer"):
+        SatelliteEventKernel(start_time_ns=invalid_ns)
+
+    kernel = SatelliteEventKernel()
+    kernel.schedule(SatelliteEvent(1, SatelliteEventPhase.OUTPUT_SAMPLE, "sample"))
+    calls = []
+    with pytest.raises(ValueError, match="end_time_ns must be an integer"):
+        kernel.run_until(
+            invalid_ns,
+            advance_physics=lambda *interval: calls.append(interval),
+            handle_event=calls.append,
+        )
+
+    assert calls == []
+    assert kernel.current_time_ns == 0
+    assert kernel.next_event_time_ns == 1
+
+
+@pytest.mark.parametrize("field", ["order", "sequence"])
+def test_event_tie_break_values_require_integers(field: str) -> None:
+    with pytest.raises(ValueError, match="order and sequence must be integers"):
+        SatelliteEvent(0, SatelliteEventPhase.OUTPUT_SAMPLE, "sample", **{field: 0.5})

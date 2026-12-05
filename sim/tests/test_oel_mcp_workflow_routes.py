@@ -40,6 +40,7 @@ def test_public_workflow_routes_cover_registered_public_workflows() -> None:
 
 
 
+
 def test_new_cr3bp_and_od_routes_follow_active_ids() -> None:
     routes = _route_map([
         "oel.plan_cr3bp_render.v1",
@@ -89,3 +90,22 @@ def test_local_workflow_discovery_does_not_advertise_unregistered_tools_or_autho
     active_ids = {contract.tool_id for contract in contracts}
     for route in payload["routes"]:
         assert set(route["tools"]) - set(route["missing_tools"]) <= active_ids
+
+
+def _analysis_workflow_map(profile, contracts):
+    resources = build_public_resource_catalog(profile=profile, tool_contracts=contracts)
+    resource = next(item for item in resources if item.contract.uri == "oel://analysis/workflows/v1")
+    return {item["workflow_id"]: item for item in json.loads(resource.text)["workflows"]}
+
+
+@pytest.mark.parametrize("profile", ["public_local", "direct_frontier_restricted"])
+def test_analysis_workflow_tools_follow_the_active_public_registry(profile: str) -> None:
+    contracts = public_contracts_for_profile(profile)
+    workflows = _analysis_workflow_map(profile, contracts)
+    advertised = {tool_id for item in workflows.values() for tool_id in item["mcp_tools"]}
+    assert advertised <= {contract.tool_id for contract in contracts}
+    if profile == "public_local":
+        assert workflows["scale_catalog"]["mcp_tools"][0] == "oel.inspect_scale_catalog.v1"
+    else:
+        assert workflows["scale_catalog"]["mcp_tools"] == []
+        assert workflows["scale_catalog"]["interfaces"] == ["python -m sim.scale"]

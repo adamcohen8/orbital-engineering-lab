@@ -13,7 +13,7 @@ from sim.dynamics.orbit.cr3bp import cr3bp_system
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.dynamics.orbit.epoch import TIME_DEPENDENT_ENV_CACHE_KEY
 from sim.dynamics.reentry import evaluate_reentry_termination, locate_reentry_termination_crossing
-from sim.execution.passive_history import PassiveHistoryCache
+from sim.execution.passive_history import PassiveHistoryCache, _trajectory_only_interval_widths
 from sim.rocket.navigation import build_rocket_nav_state
 from sim.rocket.touchdown import RocketTouchdown
 from sim.runtime.satellites.flight_software_runtime import SatellitePhysicalCommand
@@ -355,6 +355,7 @@ class _SatelliteStepper:
         }
         missing_forecast_dynamics = object()
         substep_ns = max(1, int(round(float(e.sim_substep_s) * 1.0e9)))
+        resource_dynamics = isinstance(agent.dynamics, OrbitalAttitudeDynamics) and agent.dynamics.resource_model is not None
         while current_ns < final_interval_ns:
             start_ns = current_ns
             maximum_end_ns = min(start_ns + substep_ns, final_interval_ns)
@@ -394,6 +395,11 @@ class _SatelliteStepper:
                 before_time_ns=maximum_end_ns,
             )
             h = (end_ns - start_ns) / 1.0e9
+            if resource_dynamics:
+                # Keep resource schedule lookups on the scheduler's boundaries
+                # and use the exact simulation sample epoch at the final one.
+                end_s = t_next if end_ns == final_interval_ns else end_ns / 1.0e9
+                h = end_s - tr_inner.t_s
             if h <= 0.0:
                 raise RuntimeError("satellite event scheduler produced a nonpositive interval")
             if control_available_ns is not None and start_ns < control_available_ns:
@@ -503,9 +509,6 @@ class _SatelliteStepper:
                 max_accel_km_s2=0.0, burned=False,
             )
         tr_inner = initial_truth
-        current_s = float(t_s)
-        final_s = float(t_next)
-        substep_s = max(float(e.sim_substep_s), 1.0e-12)
         environment = {
             **e.base_environment,
             "object_id": aid,
@@ -517,10 +520,7 @@ class _SatelliteStepper:
         # zero command across internal substeps while retaining the historical
         # fresh-command behavior for third-party dynamics implementations.
         zero_command = Command.zero() if isinstance(agent.dynamics, OrbitalAttitudeDynamics) else None
-        while current_s < final_s:
-            h = min(substep_s, final_s - current_s)
-            if h <= 0.0:
-                raise RuntimeError("trajectory-only dynamics produced a nonpositive interval")
+        for h in _trajectory_only_interval_widths(t_s, t_next, e.sim_substep_s):
             environment["world_truth"] = {**world_truth_decision, aid: tr_inner}
             tr_inner = agent.dynamics.step(
                 state=tr_inner,
@@ -528,7 +528,6 @@ class _SatelliteStepper:
                 env=environment,
                 dt_s=h,
             )
-            current_s += h
         return _SatelliteStepResult(
             truth=tr_inner,
             average_thrust_eci_km_s2=e.zero3.copy(),
@@ -677,6 +676,21 @@ class _KnowledgeSynchronizer:
                 measurement_hist[sample_index, :n] = meas[:n]
 
 
+def _check_reentry_or_impact(monitor: Any, *, t_s: float) -> bool:
+    engine = monitor.engine
+    candidates = []
+    for check in (monitor.check_reentry, monitor.check_earth_impact):
+        if check(t_s=t_s):
+            candidates.append((engine.termination_time_s, engine.termination_reason, engine.termination_object_id))
+    if not candidates:
+        return False
+    # Preserve reentry precedence when the checks agree on the time.
+    engine.termination_time_s, engine.termination_reason, engine.termination_object_id = min(
+        candidates, key=lambda event: event[0],
+    )
+    return True
+
+
 class _TerminationMonitor:
     def __init__(self, engine: Any) -> None:
         self.engine = engine
@@ -690,9 +704,8 @@ class _TerminationMonitor:
         candidates = [(contact.state.t_s, contact.termination_reason, object_id)]
         if e.termination_time_s is not None:
             candidates.append((e.termination_time_s, e.termination_reason, e.termination_object_id))
-        for monitor in (self.check_reentry, self.check_earth_impact):
-            if monitor(t_s=t_s):
-                candidates.append((e.termination_time_s, e.termination_reason, e.termination_object_id))
+        if _check_reentry_or_impact(self, t_s=t_s):
+            candidates.append((e.termination_time_s, e.termination_reason, e.termination_object_id))
         e.termination_time_s, e.termination_reason, e.termination_object_id = min(
             candidates, key=lambda event: event[0],
         )
@@ -710,6 +723,7 @@ class _TerminationMonitor:
         if orbit_model == "cr3bp":
             system = cr3bp_system(str(orbit_config.get("cr3bp_system", "earth_moon")))
             earth_center[0] = -float(system.mu) * float(system.distance_km)
+        earliest_impact: tuple[float, str] | None = None
         for aid, agent in e.agents.items():
             if agent.kind == "rocket" and not include_rockets:
                 continue
@@ -741,17 +755,22 @@ class _TerminationMonitor:
                     impact = bool(impact or crossing_fraction is not None)
             if agent.kind == "rocket" and agent.rocket_sim is not None:
                 impact = bool(_rocket_altitude_km(truth.position_eci_km, truth.t_s, agent.rocket_sim.sim_cfg) <= 0.0)
-            if impact:
-                e.terminated_early = True
-                e.termination_reason = "earth_impact"
-                if crossing_fraction is not None and int(e.current_index) > 0:
-                    t0 = float(e.t_s[int(e.current_index) - 1])
-                    e.termination_time_s = t0 + crossing_fraction * (float(t_s) - t0)
-                else:
-                    e.termination_time_s = float(t_s)
-                e.termination_object_id = aid
-                return True
-        return False
+            if not impact:
+                continue
+            impact_time_s = float(t_s)
+            if crossing_fraction is not None:
+                t0 = float(e.t_s[int(e.current_index) - 1])
+                impact_time_s = t0 + crossing_fraction * (impact_time_s - t0)
+            # Keep the configured object order when crossing times are identical.
+            if earliest_impact is None or impact_time_s < earliest_impact[0]:
+                earliest_impact = (impact_time_s, aid)
+        if earliest_impact is None:
+            return False
+        e.terminated_early = True
+        e.termination_reason = "earth_impact"
+        e.termination_time_s, e.termination_object_id = earliest_impact
+        return True
+
     def check_reentry(self, *, t_s: float) -> bool:
         e = self.engine
         reentry_cfg = getattr(e, "reentry_cfg", None)
@@ -759,40 +778,40 @@ class _TerminationMonitor:
             return False
         metrics_by_object = getattr(e, "reentry_metric_hists", {}) or {}
         sample_index = int(getattr(e, "current_index", 0))
-        for aid, metrics_by_key in dict(metrics_by_object).items():
+        earliest: tuple[float, str, str] | None = None
+        for aid, metrics_by_key in metrics_by_object.items():
             agent = e.agents.get(aid)
             if agent is None or not agent.active:
                 continue
             sample_metrics: dict[str, float] = {}
-            for key, series in dict(metrics_by_key).items():
-                arr = np.array(series, dtype=float).reshape(-1)
+            previous_metrics: dict[str, float] = {}
+            for key, series in metrics_by_key.items():
+                arr = np.asarray(series, dtype=float).reshape(-1)
                 if sample_index < arr.size:
                     sample_metrics[str(key)] = float(arr[sample_index])
+                if 0 < sample_index <= arr.size:
+                    previous_metrics[str(key)] = float(arr[sample_index - 1])
             reason = evaluate_reentry_termination(sample_metrics, reentry_cfg, object_id=aid)
             if reason is None:
                 continue
-            previous_metrics: dict[str, float] = {}
-            if sample_index > 0:
-                for key, series in dict(metrics_by_key).items():
-                    arr = np.array(series, dtype=float).reshape(-1)
-                    if sample_index - 1 < arr.size:
-                        previous_metrics[str(key)] = float(arr[sample_index - 1])
             crossing = locate_reentry_termination_crossing(
                 previous_metrics,
                 sample_metrics,
                 reentry_cfg,
                 object_id=aid,
             )
-            e.terminated_early = True
-            e.termination_reason = reason if crossing is None else crossing[0]
+            event_time = float(t_s)
+            event_reason = reason if crossing is None else crossing[0]
             if crossing is not None and sample_index > 0:
                 t0 = float(e.t_s[sample_index - 1])
-                e.termination_time_s = t0 + float(crossing[1]) * (float(t_s) - t0)
-            else:
-                e.termination_time_s = float(t_s)
-            e.termination_object_id = aid
-            return True
-        return False
+                event_time = t0 + float(crossing[1]) * (event_time - t0)
+            if earliest is None or event_time < earliest[0]:
+                earliest = (event_time, event_reason, aid)
+        if earliest is None:
+            return False
+        e.terminated_early = True
+        e.termination_time_s, e.termination_reason, e.termination_object_id = earliest
+        return True
 
     def update_rocket_insertion(self, *, t_s: float, dt_s: float | None = None) -> None:
         e = self.engine

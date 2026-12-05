@@ -52,13 +52,14 @@ def _validate(value: Any, schema: Mapping[str, Any], *, path: str, issues: list[
         return
 
     if isinstance(value, Mapping):
-        properties = dict(schema.get("properties", {}) or {})
+        raw_properties = schema.get("properties", {}) or {}
+        properties = raw_properties if type(raw_properties) is dict else dict(raw_properties)
         required = tuple(schema.get("required", ()) or ())
         for key in required:
             if key not in value:
                 issues.append(SchemaIssue(f"{path}.{key}", "is required"))
         if schema.get("additionalProperties") is False:
-            for key in sorted(set(value) - set(properties)):
+            for key in sorted(key for key in value if key not in properties):
                 issues.append(SchemaIssue(f"{path}.{key}", "is not an allowed field"))
         for key, item in value.items():
             child = properties.get(key)

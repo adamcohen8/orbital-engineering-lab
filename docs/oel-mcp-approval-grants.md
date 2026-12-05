@@ -50,9 +50,9 @@ The argument digest is canonical JSON over the tool ID and all request
 arguments except `approval` and `trust_approval`. A changed path, option,
 resource request, or payload therefore fails before the operation starts.
 
-For a plan-bound grant, `operation_id` must match exactly when supplied by the
-request. The host may bind the grant to a file with a `content_identities`
-entry such as `{"argument": "config_path", "kind": "file", "sha256":
+A grant bound to a reviewed operation ID requires the request to supply that
+exact `approval.operation_id`. The host may bind the grant to a file with a
+`content_identities` entry such as `{"argument": "config_path", "kind": "file", "sha256":
 "..."}`. OEL reads that file through the authorized read-root policy with
 no-follow checks and computes the digest itself. `review_digest` identities
 are accepted only when the host supplies a trusted resolver; a caller-supplied
@@ -86,9 +86,8 @@ not presented as current evidence.
 
 ### Ledger filesystem boundary
 
-OEL opens the explicit host ledger root once during process initialization and
-retains its directory descriptor for the lifetime of the MCP process. Per
-operation locks, bounded record reads, and new or atomic record publications
+OEL opens the explicit host ledger root when the ledger is initialized and
+retains its directory descriptor until the ledger is closed. Per-operation locks, bounded record reads, and new or atomic record publications
 are relative to that descriptor. Renaming the visible ledger root after
 initialization cannot redirect a live operation's writes or erase an unresolved
 `begun` record. Failed or unknown-outcome temporary records are retained when
@@ -102,9 +101,9 @@ replace a directory entry, and protection from arbitrary code execution or
 same-UID `ptrace` is outside the ledger contract. Callers must continue to
 inspect `UnknownOperationOutcome` and reconcile effects explicitly.
 
-Each retained operation has a zero-data `.<operation-id>.lock` companion that
-is kept for the same lifetime as its durable operation record. OEL does not
-auto-expire or unlink that guard while the ledger is active: retiring lock
+Each retained operation has a zero-data `.<operation-id-sha256>.json.lock`
+companion retained for the lifetime of its durable operation record. OEL does
+not auto-expire or unlink that guard while the ledger is active: retiring lock
 names early would allow an old writer to split from the record's advisory
 serialization. The finite set of one lock companion per retained record is
 ledger metadata, not an independent payload cache. The operator may retire

@@ -37,8 +37,7 @@ may send kinds 5-7 only when its declared identity is checkpointable and the
 endpoint implements the required pairings.
 
 Transport timeouts, process exits, malformed packets, and sequence mismatches
-are recorded as bridge failures. They must never be emitted as modeled sensor,
-actuator, or onboard software faults. An endpoint declares whether snapshot and
-restore are supported before a run begins. Byte-level normative examples and
-rejection cases live in `sim/tests/test_cfs_sil_v2_golden_packets.py` and
-`sim/tests/test_cfs_sil_v2_mock_endpoint.py`.
+are recorded as bridge failures, distinct from modeled sensor, actuator, and
+onboard software faults. The full source checkout includes the byte-level
+golden vectors in `sim/tests/test_cfs_sil_v2_golden_packets.py` and mock
+endpoint rejection cases in `sim/tests/test_cfs_sil_v2_mock_endpoint.py`.

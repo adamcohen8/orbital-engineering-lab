@@ -14,6 +14,7 @@ import shlex
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tarfile
@@ -1397,14 +1398,16 @@ def activate(version: str, *, paths: InstallationPaths | None = None) -> dict[st
             "transaction_id": lock.transaction_id,
         }
         old_state = locations.current_state.read_bytes() if locations.current_state.is_file() else None
+        posix_launcher = locations.launcher / "oel"
         old_launchers = {
             path: path.read_bytes() if path.is_file() else None
             for path in (
-                locations.launcher / "oel",
+                posix_launcher,
                 locations.launcher / "oel.cmd",
                 *_trusted_bundle_paths(locations),
             )
         }
+        old_posix_mode = stat.S_IMODE(posix_launcher.stat().st_mode) if old_launchers[posix_launcher] is not None else None
         try:
             launchers = write_launchers(target, paths=locations)
             atomic_write_json_descriptor_bound(
@@ -1429,16 +1432,18 @@ def activate(version: str, *, paths: InstallationPaths | None = None) -> dict[st
                             path.unlink(missing_ok=True)
                         path.unlink(missing_ok=True)
                 else:
+                    mode = old_posix_mode if path == posix_launcher else None
                     if secure_state_write_available():
                         atomic_write_text_descriptor_bound(
                             path,
                             content.decode("utf-8"),
                             approved_root=locations.data_root,
+                            mode=mode,
                         )
                     else:
                         if path.is_symlink() or (path.exists() and not path.is_file()):
                             path.unlink(missing_ok=True)
-                        atomic_write_text(path, content.decode("utf-8"))
+                        atomic_write_text(path, content.decode("utf-8"), mode=mode)
             if old_state is None:
                 if secure_state_write_available():
                     unlink_descriptor_bound(locations.current_state, approved_root=locations.data_root)
@@ -1494,11 +1499,8 @@ def write_launchers(version: str, *, paths: InstallationPaths | None = None) -> 
         f"--data-root {shlex.quote(str(locations.data_root))} "
         f"--config-root {shlex.quote(str(locations.config_root))} "
         f"--version {shlex.quote(validate_version(version))} -- \"$@\"\n",
+        mode=0o755,
     )
-    try:
-        posix.chmod(0o755)
-    except OSError:
-        pass
     atomic_write_text(
         windows,
         (
@@ -1624,15 +1626,13 @@ def write_support_receipt(output: str | Path, *, paths: InstallationPaths | None
 
 
 def cleanup(*, paths: InstallationPaths | None = None, dry_run: bool = True, keep: int = 2) -> dict[str, Any]:
+    from .workspace import registered_workspace_versions
+
     locations = paths or InstallationPaths.default()
     status = installation_status(paths=locations)
     current = {item for item in (status.get("current"), status.get("previous")) if item}
     workspace_registry = read_state(locations.workspaces_state, default={})
-    referenced = {
-        str(item.get("locked_version"))
-        for item in dict(workspace_registry.get("workspaces", {}) or {}).values()
-        if isinstance(item, dict) and item.get("locked_version")
-    }
+    referenced = set(registered_workspace_versions(workspace_registry))
     all_versions = sorted((item["version"] for item in status["installations"]), key=version_tuple, reverse=True)
     retained = set(all_versions[: max(0, int(keep))]) | current | referenced
     candidates = [version for version in all_versions if version not in retained]
@@ -1650,11 +1650,8 @@ def cleanup(*, paths: InstallationPaths | None = None, dry_run: bool = True, kee
                 item for item in (locked_status.get("current"), locked_status.get("previous")) if item
             }
             locked_registry = read_state(locations.workspaces_state, default={})
-            locked_referenced = {
-                str(item.get("locked_version"))
-                for item in dict(locked_registry.get("workspaces", {}) or {}).values()
-                if isinstance(item, dict) and item.get("locked_version")
-            }
+            locked_referenced = set(registered_workspace_versions(locked_registry))
+            retained.update(locked_current | locked_referenced)
             locked_candidates: list[str] = []
             for version in candidates:
                 lease_root = locations.version_root(version) / "leases"
@@ -1697,16 +1694,14 @@ def uninstall(
 ) -> dict[str, Any]:
     """Remove one unreferenced managed engine while preserving every workspace."""
 
+    from .workspace import registered_workspace_versions
+
     locations = paths or InstallationPaths.default()
     target = validate_version(version)
     current = read_state(locations.current_state, default={})
     protected_by = [name for name in ("current", "previous") if current.get(name) == target]
     registry = read_state(locations.workspaces_state, default={})
-    workspace_refs = [
-        str(workspace_id)
-        for workspace_id, item in dict(registry.get("workspaces", {}) or {}).items()
-        if isinstance(item, dict) and item.get("locked_version") == target
-    ]
+    workspace_refs = registered_workspace_versions(registry).get(target, [])
     lease_root = locations.version_root(target) / "leases"
     active_leases = sorted(path.name for path in lease_root.iterdir()) if lease_root.is_dir() else []
     blockers = {
@@ -1725,11 +1720,7 @@ def uninstall(
             lease_root = locations.version_root(target) / "leases"
             blockers = {
                 "selectors": [name for name in ("current", "previous") if current.get(name) == target],
-                "workspaces": [
-                    str(workspace_id)
-                    for workspace_id, item in dict(registry.get("workspaces", {}) or {}).items()
-                    if isinstance(item, dict) and item.get("locked_version") == target
-                ],
+                "workspaces": registered_workspace_versions(registry).get(target, []),
                 "active_leases": sorted(path.name for path in lease_root.iterdir()) if lease_root.is_dir() else [],
             }
             if any(blockers.values()):

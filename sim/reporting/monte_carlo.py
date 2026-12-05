@@ -19,9 +19,18 @@ def _study_metric_summary(run_details: list[dict[str, Any]], specs: list[dict[st
     from sim.execution.monte_carlo_support import quantile_stats
 
     summary: dict[str, dict[str, Any]] = {}
+    if not specs:
+        return summary
+    # Each metric spec reads the same per-run mapping.  Normalize those
+    # mappings once so campaigns with many study metrics do not rebuild every
+    # mapping once per spec.
+    metrics_by_run = []
+    for detail in run_details:
+        raw_metrics = detail.get("metrics", {}) or {}
+        metrics_by_run.append(raw_metrics if type(raw_metrics) is dict else dict(raw_metrics))
     for spec in specs:
         name = str(spec["name"])
-        values = [dict(detail.get("metrics", {}) or {}).get(name) for detail in run_details]
+        values = [metrics.get(name) for metrics in metrics_by_run]
         numeric: list[float] = []
         category_counts: dict[str, int] = {}
         available = 0
@@ -53,6 +62,23 @@ def _study_metric_summary(run_details: list[dict[str, Any]], specs: list[dict[st
             entry["value_counts"] = dict(sorted(category_counts.items()))
         summary[name] = entry
     return summary
+
+
+def _run_summary_views(
+    runs: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], np.ndarray, np.ndarray]:
+    """Normalize per-run summaries once for aggregate report bookkeeping."""
+
+    run_summaries = []
+    for run in runs:
+        raw_summary = run.get("summary", {}) or {}
+        run_summaries.append(raw_summary if type(raw_summary) is dict else dict(raw_summary))
+    durations_s = np.array([float(summary.get("duration_s", 0.0)) for summary in run_summaries], dtype=float)
+    terminated_early_flags = np.array(
+        [1.0 if bool(summary.get("terminated_early", False)) else 0.0 for summary in run_summaries],
+        dtype=float,
+    )
+    return run_summaries, durations_s, terminated_early_flags
 
 
 def _comparison_summary(
@@ -151,11 +177,7 @@ def build_monte_carlo_report_payload(
     )
 
     legacy_gates = dict(gates if isinstance(gates, dict) else {})
-    durations_s = np.array([float(dict(r.get("summary", {}) or {}).get("duration_s", 0.0)) for r in runs], dtype=float)
-    terminated_early_flags = np.array(
-        [1.0 if bool(dict(r.get("summary", {}) or {}).get("terminated_early", False)) else 0.0 for r in runs],
-        dtype=float,
-    )
+    run_summaries, durations_s, terminated_early_flags = _run_summary_views(runs)
     termination_reason_counts: dict[str, int] = {}
     dv_by_object: dict[str, list[float]] = {}
     burn_samples_by_object: dict[str, list[float]] = {}
@@ -167,8 +189,7 @@ def build_monte_carlo_report_payload(
     max_gimbal_rad_by_object: dict[str, list[float]] = {}
     max_rcs_force_n_by_object: dict[str, list[float]] = {}
     max_ep_thrust_n_by_object: dict[str, list[float]] = {}
-    for entry in runs:
-        summary = dict(entry.get("summary", {}) or {})
+    for summary in run_summaries:
         term_reason = summary.get("termination_reason")
         if term_reason is not None:
             key = str(term_reason)

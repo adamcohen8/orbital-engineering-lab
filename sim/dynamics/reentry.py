@@ -1,19 +1,22 @@
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 
 from sim.aero import (
+    AeroState,
     atmosphere_relative_velocity_eci_km_s,
     compute_aero_load_scalars,
-    dynamic_pressure_pa,
     sutton_graves_heat_rate_w_m2,
 )
 from sim.dynamics.orbit.atmosphere import altitude_km_from_eci, atmosphere_state_from_model
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM, EARTH_ROT_RATE_RAD_S
 from sim.numeric_backend import normalize_numeric_backend
+
+HEATING_METRIC_KEYS = ("density_kg_m3", "relative_speed_m_s", "dynamic_pressure_pa", "heat_rate_w_m2", "heat_load_j_m2")
 
 REENTRY_METRIC_KEYS = (
     "active",
@@ -70,6 +73,14 @@ class ReentryObjectProperties:
     nose_radius_m: float
     lift_area_m2: float | None = None
     cl: float = 0.0
+
+
+def heating_object_ids(dynamics: dict, available_ids: Collection[str]) -> tuple[str, ...]:
+    config = dynamics.get("aerodynamic_heating", {})
+    if not config.get("enabled", False):
+        return ()
+    selected = config.get("object_ids") or available_ids
+    return tuple(oid for oid in available_ids if oid in selected)
 
 
 def reentry_config_from_dynamics(dynamics: dict[str, Any]) -> ReentryConfig:
@@ -234,31 +245,13 @@ def radial_altitude_km(r_eci_km: np.ndarray) -> float:
     return float(r - EARTH_RADIUS_KM)
 
 
-def reentry_metrics_for_state(
-    *,
-    r_eci_km: np.ndarray,
-    v_eci_km_s: np.ndarray,
-    t_s: float,
-    dt_s: float,
-    cfg: ReentryConfig,
-    props: ReentryObjectProperties,
-    env: dict[str, Any],
-    active: bool,
-    previous_heat_load_j_m2: float = 0.0,
-    previous_heat_rate_w_m2: float | None = None,
-) -> dict[str, float]:
-    altitude_km = altitude_km_from_eci(r_eci_km, t_s, env=env)
-    out = {key: float("nan") for key in REENTRY_METRIC_KEYS}
-    out["active"] = 1.0 if active else 0.0
-    out["altitude_km"] = float(altitude_km)
-    prev_heat = 0.0 if not np.isfinite(previous_heat_load_j_m2) else float(previous_heat_load_j_m2)
-    out["heat_load_j_m2"] = prev_heat
-    if not active:
-        return out
-
+def atmospheric_flow_for_state(
+    r_eci_km: np.ndarray, v_eci_km_s: np.ndarray, t_s: float, cfg: ReentryConfig, env: dict[str, Any],
+    *, model: str | None = None,
+) -> AeroState:
     density_override = env.get("density_kg_m3")
     if density_override is None:
-        model = str(cfg.atmosphere_model or env.get("atmosphere_model", "ussa1976")).lower()
+        model = str(model or cfg.atmosphere_model or env.get("atmosphere_model", "ussa1976")).lower()
         atmosphere = atmosphere_state_from_model(model, np.array(r_eci_km, dtype=float), float(t_s), env=env)
         rho = float(max(atmosphere.get("density_kg_m3", 0.0), 0.0))
     else:
@@ -283,7 +276,52 @@ def reentry_metrics_for_state(
         _numeric_backend=cfg.numeric_backend,
     )
     v_rel_m_s = v_rel * 1000.0
-    speed_m_s = float(np.linalg.norm(v_rel_m_s))
+    return AeroState.from_air_velocity(rho, v_rel_m_s)
+
+
+def reentry_metrics_for_state(
+    *,
+    r_eci_km: np.ndarray,
+    v_eci_km_s: np.ndarray,
+    t_s: float,
+    dt_s: float,
+    cfg: ReentryConfig,
+    props: ReentryObjectProperties,
+    env: dict[str, Any],
+    active: bool,
+    previous_heat_load_j_m2: float = 0.0,
+    previous_heat_rate_w_m2: float | None = None,
+) -> dict[str, float]:
+    altitude_km = altitude_km_from_eci(r_eci_km, t_s, env=env)
+    out = {key: float("nan") for key in REENTRY_METRIC_KEYS}
+    out["active"] = 1.0 if active else 0.0
+    out["altitude_km"] = float(altitude_km)
+    prev_heat = 0.0 if not np.isfinite(previous_heat_load_j_m2) else float(previous_heat_load_j_m2)
+    out["heat_load_j_m2"] = prev_heat
+    if not active:
+        return out
+
+    flow = atmospheric_flow_for_state(r_eci_km, v_eci_km_s, t_s, cfg, env)
+    out.update(atmospheric_metrics_for_flow(
+        flow, props, cfg, dt_s=dt_s, previous_heat_load_j_m2=prev_heat,
+        previous_heat_rate_w_m2=previous_heat_rate_w_m2,
+    ))
+    return out
+
+
+def integrated_heat_load(previous_load: float, previous_rate: float | None, rate: float, dt_s: float) -> float:
+    load = float(previous_load) if np.isfinite(previous_load) else 0.0
+    start_rate = rate if previous_rate is None or not np.isfinite(previous_rate) else max(previous_rate, 0.0)
+    return load + max(dt_s, 0.0) * 0.5 * (start_rate + max(rate, 0.0))
+
+
+def atmospheric_metrics_for_flow(
+    flow: AeroState, props: ReentryObjectProperties, cfg: ReentryConfig, *,
+    dt_s: float, previous_heat_load_j_m2: float, previous_heat_rate_w_m2: float | None,
+) -> dict[str, float]:
+    """Evaluate atmospheric loads independently of flight phase or termination policy."""
+    prev_heat = float(previous_heat_load_j_m2) if np.isfinite(previous_heat_load_j_m2) else 0.0
+    rho, speed_m_s = flow.density_kg_m3, flow.relative_speed_m_s
     mass_kg = float(max(props.mass_kg, 1e-12))
     drag_area_m2 = float(max(props.drag_area_m2, 0.0))
     cd = float(max(props.cd, 0.0))
@@ -319,7 +357,7 @@ def reentry_metrics_for_state(
         heat_rate_w_m2 = float(scalar[5])
         heat_load_j_m2 = float(scalar[6])
     else:
-        q_dyn_pa = dynamic_pressure_pa(rho, speed_m_s)
+        q_dyn_pa = flow.dynamic_pressure_pa
         loads = compute_aero_load_scalars(
             density_kg_m3=rho,
             speed_m_s=speed_m_s,
@@ -338,25 +376,55 @@ def reentry_metrics_for_state(
             nose_radius_m=nose_radius_m,
             coefficient=float(cfg.heat_rate_coefficient),
         )
-        prior_rate = (
-            heat_rate_w_m2
-            if previous_rate is None or not np.isfinite(previous_rate)
-            else max(previous_rate, 0.0)
-        )
-        heat_load_j_m2 = prev_heat + max(float(dt_s), 0.0) * 0.5 * (prior_rate + max(heat_rate_w_m2, 0.0))
+        heat_load_j_m2 = integrated_heat_load(prev_heat, previous_rate, heat_rate_w_m2, dt_s)
         g_load = float(np.hypot(drag_decel_m_s2, lift_accel_m_s2)) / G0_M_S2
 
-    out.update(
-        {
-            "density_kg_m3": rho,
-            "relative_speed_m_s": speed_m_s,
-            "dynamic_pressure_pa": q_dyn_pa,
-            "drag_decel_m_s2": drag_decel_m_s2,
-            "lift_accel_m_s2": lift_accel_m_s2,
-            "lift_to_drag": lift_to_drag,
-            "g_load": g_load,
-            "heat_rate_w_m2": heat_rate_w_m2,
-            "heat_load_j_m2": heat_load_j_m2,
-        }
+    return {
+        "density_kg_m3": rho,
+        "relative_speed_m_s": speed_m_s,
+        "dynamic_pressure_pa": q_dyn_pa,
+        "drag_decel_m_s2": drag_decel_m_s2,
+        "lift_accel_m_s2": lift_accel_m_s2,
+        "lift_to_drag": lift_to_drag,
+        "g_load": g_load,
+        "heat_rate_w_m2": heat_rate_w_m2,
+        "heat_load_j_m2": heat_load_j_m2,
+    }
+
+
+def record_atmospheric_sample(
+    *, altitude_km: float, entry_active: bool, flow: AeroState | None,
+    props: ReentryObjectProperties, cfg: ReentryConfig, dt_s: float, index: int,
+    entry: dict[str, np.ndarray] | None, heating: dict[str, np.ndarray] | None,
+) -> None:
+    """Write sample-aligned values; each history accumulates over its own window."""
+    if entry is not None:
+        entry["altitude_km"][index] = altitude_km
+        entry["active"][index] = float(entry_active)
+        if not entry_active:
+            previous = entry["heat_load_j_m2"][index - 1] if index else 0.0
+            entry["heat_load_j_m2"][index] = previous if np.isfinite(previous) else 0.0
+    if flow is None:
+        return
+    # Preserve the selected backend's entry integration and event thresholds
+    # when both observers are active at the same sample.
+    primary = entry if entry_active else heating
+    previous_rate = primary["heat_rate_w_m2"][index - 1] if index else None
+    first_sample = previous_rate is None or not np.isfinite(previous_rate)
+    metrics = atmospheric_metrics_for_flow(
+        flow, props, cfg, dt_s=0.0 if not entry_active and first_sample else dt_s,
+        previous_heat_load_j_m2=primary["heat_load_j_m2"][index - 1] if index else 0.0,
+        previous_heat_rate_w_m2=previous_rate,
     )
-    return out
+    if entry_active:
+        for key, value in metrics.items():
+            entry[key][index] = value
+    if heating is not None:
+        if entry_active:
+            previous_rate = heating["heat_rate_w_m2"][index - 1] if index else None
+            metrics["heat_load_j_m2"] = integrated_heat_load(
+                heating["heat_load_j_m2"][index - 1] if index else 0.0, previous_rate, metrics["heat_rate_w_m2"],
+                dt_s if previous_rate is not None and np.isfinite(previous_rate) else 0.0,
+            )
+        for key in HEATING_METRIC_KEYS:
+            heating[key][index] = metrics[key]

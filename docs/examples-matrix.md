@@ -15,10 +15,9 @@ Then run the scenario:
 .venv/bin/python run_simulation.py --config examples/configs/public_tle_2hr_propagation.yaml
 ```
 
-Most TLE examples use the TLE only to initialize an ECI state, then numerically
-integrate the configured OEL force model. The explicit
-`public_sgp4_passive_propagation.yaml` example uses passive OGP-SGP4 general
-perturbations.
+The two-hour TLE and ground-station access examples use the TLE to initialize
+an ECI state, then integrate the configured ONP force model. Both
+`public_sgp4_passive_*.yaml` examples use passive OGP-SGP4 general perturbations.
 
 ## Public Examples
 
@@ -32,7 +31,7 @@ perturbations.
 | `public_closed_loop_rendezvous_lqr.yaml` | Compact closed-loop chaser/target rendezvous with HCW LQR | run summary and rendezvous metrics | Fastest controller example for reading the YAML shape. |
 | `public_rendezvous_closed_loop.yaml` | Broader RPO artifact review with attitude pointing, sensing, EKF knowledge, and plots | dashboard, control, estimation, sensor-access, ground-track plots, and review store | Best public example for end-to-end closed-loop artifact review; use `public_closed_loop_rendezvous_lqr.yaml` for compact terminal range closure. |
 | `public_orbit_environment_stack.yaml` | Perturbation and environment toggles | summary JSON and optional plots | Use to inspect deterministic force-model configuration. |
-| `public_reentry_interactive_demo.yaml` | 10-day atmospheric re-entry diagnostics with conservative kill thresholds | interactive re-entry summary, aero, and thermal plots plus JSON artifacts | Starts at the 300 km entry threshold with drag and re-entry termination enabled. |
+| `public_reentry_interactive_demo.yaml` | Atmospheric re-entry diagnostics with a ten-day maximum duration | saved re-entry summary, aerodynamic and thermal plots, and standard review store | Starts at the 300 km entry threshold, reports CLI progress, and stops early if a configured termination threshold is reached. |
 | `public_rocket_launch_to_orbit.yaml` | Educational rocket ascent to a low-Earth insertion orbit with GNC, max-Q, TVC, fuel, and orbital-element diagnostics | rocket ascent, GNC, fuel, mission timeline, scorecard, ground-track, and orbital-element plots | Public rocket/ascent example, not a validated launch-vehicle design or operational launch analysis. |
 | `public_attitude_hold_disturbance.yaml` | Five-minute attitude hold under initial error and gravity-gradient disturbance torque | attitude histories, control artifacts, and review store | Headless-safe and useful for attitude-control sanity checks. |
 | `public_actuator_presets_smoke.yaml` | Satellite actuator vocabulary for RCS, electric propulsion, and CMG attitude steering | summary JSON and validated object/control wiring | Trimmed from the local actuator lab so the example stays readable. |
@@ -64,16 +63,20 @@ trainer uses a YA closed-form STM path for that projection with a numerical
 TH-style fallback. The cislunar bonus level uses CR3BP propagation and
 Moon-centered RIC controls around an L2 NRHO target. Completed structured
 training levels save Markdown debrief reports with JSON summaries and
-matplotlib plots under `outputs/game_debriefs/`; Sandbox and web Pursuit Arcade
-skip reports because they are open-ended/replayable modes.
+matplotlib plots under `outputs/game_debriefs/`, relative to the working
+directory for source launches or the application data directory for managed
+launches. Sandbox skips these reports. Web Pursuit Arcade has a replay debrief.
+
+Open RPO Trainer from the managed desktop launcher or run `oel trainer`.
+Use this command from a source checkout with the native wheels and `game`
+extra installed.
 
 ```bash
-.venv/bin/python -m pip install ".[game]"
 .venv/bin/python run_game.py
 ```
 
-Running `run_game.py` without a config opens the level selector. Direct launch
-also works:
+Omitting the config opens the level selector. Pass a config to launch a level
+directly.
 
 ```bash
 .venv/bin/python run_game.py sim/game/configs/game_training_rpo_04_rendezvous.yaml
@@ -82,13 +85,13 @@ also works:
 ## Choosing A Starting Point
 
 - New user: start with `configs/quickstart_5min.yaml`.
-- Flagship review workflow: run `configs/ric_pd_10km_experiment.yaml`, then
-  `examples/python/flagship_analysis.py`.
+- For the flagship review workflow, use `examples/python/flagship_analysis.py`
+  to validate and run `configs/ric_pd_10km_experiment.yaml` and produce custom metrics.
 - TLE-initialized numerical propagation: start with `public_tle_2hr_propagation.yaml`.
 - Ground-station access: start with `public_ground_station_access_from_tle.yaml`.
 - Coverage and directed links: start with `public_coverage_and_link_analysis.yaml`.
 - Atmospheric re-entry: start with `configs/reentry_smoke.yaml`, then use
-  `public_reentry_interactive_demo.yaml` for the longer interactive plot view.
+  `public_reentry_interactive_demo.yaml` for the longer run with saved diagnostic plots.
 - Rocket/ascent dynamics: start with `public_rocket_launch_to_orbit.yaml`.
 - Actuator vocabulary: start with `public_actuator_presets_smoke.yaml`.
 - Orbital-elements control: start with `public_orbital_elements_stationkeeping.yaml`.

@@ -5,13 +5,14 @@ from __future__ import annotations
 import csv
 import io
 import math
+from calendar import isleap
 from dataclasses import dataclass
 
 import numpy as np
 
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
 from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_reference
-from sim.dynamics.orbit.tle import TLEElements, ogp_mean_elements_from_mapping, parse_tle_lines
+from sim.dynamics.orbit.tle import TLEElements, ogp_mean_elements_from_mapping, parse_tle_lines, with_tle_checksum
 from sim.frame_time import epoch_julian_date
 
 from .common import json_bytes, read_text, strict_json
@@ -42,6 +43,15 @@ REQUIRED = {
     "RA_OF_ASC_NODE",
     "ARG_OF_PERICENTER",
     "MEAN_ANOMALY",
+}
+_OPTIONAL_CSV_NUMERIC_FIELDS = {
+    "BSTAR",
+    "ELEMENT_SET_NO",
+    "GM",
+    "MEAN_MOTION_DDOT",
+    "MEAN_MOTION_DOT",
+    "NORAD_CAT_ID",
+    "REV_AT_EPOCH",
 }
 
 
@@ -137,7 +147,15 @@ def parse_catalog(raw: str, *, format: str, provider_profile="celestrak-gp") -> 
         reader = csv.DictReader(io.StringIO(raw))
         if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
             raise DataIOError("Catalog CSV requires unique column names.")
-        values = list(reader)
+        values = []
+        for row in reader:
+            if None in row or any(value is None for value in row.values()):
+                raise DataIOError("Catalog CSV rows must match the header width.")
+            # DictWriter leaves an empty cell when another record supplied an
+            # optional numeric column that this record has no value for.
+            values.append(
+                {key: value for key, value in row.items() if value != "" or key not in _OPTIONAL_CSV_NUMERIC_FIELDS}
+            )
     elif format in {"omm-kvn", "omm-xml"}:
         from .navigation import parse_navigation
 
@@ -242,11 +260,23 @@ def encode_tle(record: CatalogRecord) -> str:
         raise DataIOError("International designator cannot be represented in a TLE.")
     sat.intldesg = designator
     sat.elnum, sat.revnum = e.element_number, e.revolution_number
-    lines = export_tle(sat)
-    parse_tle_lines(*lines, require_checksum=True)
-    if any(len(line) != 69 for line in lines):
+    line1, line2 = export_tle(sat)
+    if len(line1) != 69 or len(line2) != 69:
         raise DataIOError("TLE field width overflow.")
-    return "\n".join(lines) + "\n"
+    days_in_year = 366 if isleap(dt.year) else 365
+    if line1[20:32] == f"{days_in_year + 1:03d}.00000000":
+        next_year = dt.year + 1
+        if next_year > 2056:
+            raise DataIOError("Rounded epoch is outside the unambiguous TLE year window 1957..2056.")
+        line1 = with_tle_checksum(f"{line1[:18]}{next_year % 100:02d}001.00000000{line1[32:]}")
+    # Fixed-width rounding can carry a periodic angle up to a full turn.
+    for start in (17, 34, 43):
+        stop = start + 8
+        if line2[start:stop] == "360.0000":
+            line2 = line2[:start] + "  0.0000" + line2[stop:]
+    line2 = with_tle_checksum(line2)
+    parse_tle_lines(line1, line2, require_checksum=True)
+    return f"{line1}\n{line2}\n"
 
 
 def encode_catalog(records: list[CatalogRecord], *, format: str) -> bytes:
@@ -313,13 +343,14 @@ def encode_catalog(records: list[CatalogRecord], *, format: str) -> bytes:
 def propagate_catalog(record: CatalogRecord, *, start_epoch: str, duration_s: float, step_s: float) -> Trajectory:
     if not np.isfinite(duration_s) or duration_s <= 0 or not np.isfinite(step_s) or step_s <= 0:
         raise DataIOError("duration_s and step_s must be finite and positive.")
-    count = int(np.ceil(duration_s / step_s)) + 1
-    if count > 200_000:
+    intervals = duration_s / step_s
+    if not np.isfinite(intervals) or intervals > 199_999:
         raise DataIOError("Requested OGP history exceeds the sample limit.")
+    count = max(2, int(np.ceil(intervals)) + 1)
     epoch = parse_time(start_epoch)
     times = np.unique(np.minimum(np.arange(count) * step_s, duration_s))
-    jd = epoch_julian_date(epoch, "UTC") + times / 86400
-    result = ogp_propagate_teme_batch_reference([record.elements], (jd - record.elements.epoch_jd_utc) * 1440)
+    start_offset_min = (epoch_julian_date(epoch, "UTC") - record.elements.epoch_jd_utc) * 1440.0
+    result = ogp_propagate_teme_batch_reference([record.elements], start_offset_min + times / 60.0)
     if not np.all(result.success):
         raise DataIOError(f"OGP propagation failed: {result.errors.tolist()}.")
     positions, velocities = result.position_teme_km[0], result.velocity_teme_km_s[0]

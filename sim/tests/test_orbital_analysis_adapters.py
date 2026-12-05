@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 import pytest
@@ -10,6 +10,7 @@ import pytest
 from sim.analysis.global_coverage import GlobalCoverageConfig, evaluate_global_coverage
 from sim.analysis.history_adapters import (
     AnalysisHistory,
+    AnalysisState,
     global_coverage_refinement_evaluator,
     history_from_ogp_product,
 )
@@ -33,6 +34,69 @@ def test_history_adapter_uses_hermite_and_shortest_arc_slerp() -> None:
     np.testing.assert_allclose(midpoint.position_eci_km, [1.0, 0.0, 0.0], atol=1.0e-14)
     np.testing.assert_allclose(midpoint.velocity_eci_km_s, [1.0, 0.0, 0.0], atol=1.0e-14)
     np.testing.assert_allclose(midpoint.attitude_quat_bn, [1.0, 0.0, 0.0, 0.0], atol=1.0e-14)
+    np.testing.assert_allclose(history.attitude_quat_bn[1], [1.0, 0.0, 0.0, 0.0], atol=0.0)
+
+
+def test_history_replay_sign_continuity_survives_provider_backed_refinement() -> None:
+    history = AnalysisHistory(
+        object_id="sat", product_kind="test", state_provider_id="provider", frame="eci",
+        initial_jd_utc=2451545.0, times_s=np.array([0.0, 1.0, 2.0]),
+        position_eci_km=np.zeros((3, 3)), velocity_eci_km_s=np.zeros((3, 3)),
+        refinement_source="provider", evaluator_at_time=lambda time_s: AnalysisState(
+            time_s, np.zeros(3), np.zeros(3), None,
+        ),
+    )
+    replay = history.with_attitude_replay(
+        np.array([
+            [1.0, 0.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [np.cos(0.01), 0.0, 0.0, np.sin(0.01)],
+        ]),
+        attitude_source_kind="replay", attitude_provider_id="replay:sat",
+    )
+
+    q_before = replay.state_at(1.0 - 1.0e-8).attitude_quat_bn
+    q_at = replay.state_at(1.0).attitude_quat_bn
+    q_after = replay.state_at(1.0 + 1.0e-8).attitude_quat_bn
+    assert float(np.dot(q_before, q_at)) > 0.0
+    assert float(np.dot(q_at, q_after)) > 0.0
+    np.testing.assert_allclose(q_at, [1.0, 0.0, 0.0, 0.0], atol=0.0)
+
+
+def test_attitude_replay_preserves_arbitrary_epoch_orbit_state_provider() -> None:
+    def evaluate(time_s: float) -> AnalysisState:
+        phase = 0.5 * np.pi * time_s
+        return AnalysisState(
+            time_s,
+            np.array([7000.0 + np.sin(phase), 7.5 * time_s, 0.0]),
+            np.array([0.5 * np.pi * np.cos(phase), 7.5, 0.0]),
+            None,
+        )
+
+    samples = [evaluate(time_s) for time_s in (0.0, 2.0)]
+    history = AnalysisHistory(
+        object_id="sat", product_kind="test", state_provider_id="provider", frame="eci",
+        initial_jd_utc=2451545.0, times_s=np.array([0.0, 2.0]),
+        position_eci_km=np.array([sample.position_eci_km for sample in samples]),
+        velocity_eci_km_s=np.array([sample.velocity_eci_km_s for sample in samples]),
+        refinement_source="analytic", evaluator_at_time=evaluate,
+    )
+    replay = history.with_attitude_replay(
+        np.array([[1.0, 0.0, 0.0, 0.0], [-np.sqrt(0.5), 0.0, 0.0, -np.sqrt(0.5)]]),
+        attitude_source_kind="replay", attitude_provider_id="replay:sat",
+    )
+
+    state = replay.state_at(1.0)
+
+    np.testing.assert_array_equal(state.position_eci_km, evaluate(1.0).position_eci_km)
+    np.testing.assert_array_equal(state.velocity_eci_km_s, evaluate(1.0).velocity_eci_km_s)
+    expected_attitude = [np.cos(np.pi / 8.0), 0.0, 0.0, np.sin(np.pi / 8.0)]
+    np.testing.assert_allclose(state.attitude_quat_bn, expected_attitude, rtol=0.0, atol=1.0e-14)
+    assert replay.refinement_source == "analytic"
+
+    invalid = replace(history, evaluator_at_time=lambda time_s: replace(evaluate(time_s), time_s=float("nan")))
+    with pytest.raises(ValueError, match="for the requested epoch"):
+        invalid.state_at(1.0)
 
 
 @dataclass

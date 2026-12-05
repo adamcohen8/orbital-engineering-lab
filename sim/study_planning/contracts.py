@@ -88,6 +88,12 @@ def canonical_sha256(value: Any) -> str:
 
 def validate_document(document: Mapping[str, Any], *, expected_schema: str | None = None) -> ContractReport:
     payload = deepcopy(dict(document))
+    return _validate_document_payload(payload, expected_schema=expected_schema)
+
+
+def _validate_document_payload(
+    payload: dict[str, Any], *, expected_schema: str | None = None
+) -> ContractReport:
     schema_id = str(payload.get("schema", "") or "")
     issues: list[ContractIssue] = []
     if expected_schema is not None and schema_id != expected_schema:
@@ -123,7 +129,7 @@ def validate_document(document: Mapping[str, Any], *, expected_schema: str | Non
 
 def require_valid_document(document: Mapping[str, Any], *, expected_schema: str | None = None) -> dict[str, Any]:
     payload = deepcopy(dict(document))
-    report = validate_document(payload, expected_schema=expected_schema)
+    report = _validate_document_payload(payload, expected_schema=expected_schema)
     if not report.valid:
         detail = "; ".join(f"{issue.path}: {issue.message}" for issue in report.issues[:8])
         raise StudyContractError(f"Study contract validation failed: {detail}")
@@ -527,6 +533,17 @@ def _planning_result_semantic_issues(document: Mapping[str, Any]) -> list[Contra
     issues: list[ContractIssue] = []
     status = document.get("status")
     plan = document.get("plan")
+    request = document.get("request")
+    if isinstance(request, Mapping) and request.get("request_sha256") != canonical_sha256(
+        _without_identity(request, "request_sha256")
+    ):
+        issues.append(
+            ContractIssue(
+                "identity.request_digest_mismatch",
+                "$.request.request_sha256",
+                "The declared request digest does not match the canonical request content.",
+            )
+        )
     route = dict(document.get("execution_route", {}) or {})
     review = dict(document.get("review_status", {}) or {})
     blockers = [

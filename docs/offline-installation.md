@@ -13,7 +13,7 @@ wheelhouse fails closed instead of contacting a package index.
 
 On a connected verification host, inspect the bundle inventory, verify the
 published bundle digest through the approved out-of-band channel, and transfer
-it using local policy. On the target host:
+it using local policy.
 
 Before the first direct install on a target, verify the bundled
 `trusted-release-keys.json` through the same approved channel and place it at
@@ -28,6 +28,10 @@ oel update activate <version>
 oel update status --full
 oel doctor
 ```
+
+The target needs the `oel` command on the bundle's qualified Python minor.
+`install-bundle` defaults to the core profile. Use `--profile` with a profile
+covered by the signed bundle to install a different dependency set.
 
 The bundle path performs no network operation. Archive traversal, links,
 devices, duplicate members, excessive expansion, signature failure, hash/size

@@ -29,6 +29,7 @@ from sim.config.scenario_yaml import load_simulation_yaml
 from sim.dynamics.planetary.preparation import prepare_environment
 from sim.dynamics.planetary.propagation import PlanetaryForcePlan
 from sim.dynamics.planetary.runtime import initial_truth
+from sim.rust_orbit_backend import native_extension_path
 
 
 def reference_harmonics(g, r):
@@ -75,6 +76,7 @@ def reference_harmonics(g, r):
 
 
 def qualify(pck2000, pckold, output):
+    native_path = native_extension_path()
     source = json.loads(
         Path("sim/dynamics/planetary/data/mars_iau2000_rotation.json").read_text()
     )["source"]
@@ -213,9 +215,7 @@ Derived from the IAU 1991 old-values section of the supplied pck00005.tpc.
             "host": platform.platform(),
             "python": sys.version,
             "native_version": native.__version__,
-            "native_sha256": hashlib.sha256(
-                Path(native.__file__).read_bytes()
-            ).hexdigest(),
+            "native_sha256": hashlib.sha256(native_path.read_bytes()).hexdigest(),
             "scipy": scipy.__version__,
             "spiceypy": spice.__version__,
             "cspice": spice.tkvrsn("TOOLKIT"),

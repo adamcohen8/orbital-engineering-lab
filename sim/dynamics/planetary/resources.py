@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 DATA_ROOT = Path(__file__).with_name("data")
@@ -63,3 +65,36 @@ def semantic_digest(value) -> str:
             value, sort_keys=True, separators=(",", ":"), allow_nan=False
         ).encode()
     ).hexdigest()
+
+
+def tdb_interval(start, end):
+    """Format TDB coordinates on their own calendar, without a UTC conversion."""
+    def endpoint(seconds):
+        try:
+            value = float(seconds)
+            if not math.isfinite(value):
+                raise ValueError
+            return (datetime(2000, 1, 1, 12) + timedelta(seconds=value)).isoformat()
+        except (OverflowError, TypeError, ValueError):
+            return f"{seconds!s} seconds past J2000"
+    return [endpoint(start), endpoint(end)]
+
+
+def require_time_coverage(dataset, bounds, requested):
+    try:
+        low, high = (float(value) for value in bounds)
+        start, end = (float(value) for value in requested)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{dataset} has non-numeric time coverage") from exc
+    if not all(math.isfinite(value) for value in (low, high, start, end)):
+        raise ValueError(f"{dataset} has non-finite time coverage")
+    if low >= high:
+        raise ValueError(f"{dataset} has an invalid time coverage interval")
+    if low <= start <= end <= high:
+        return
+    raise ValueError(
+        f"{dataset} does not cover the requested interval "
+        f"{' to '.join(tdb_interval(start, end))} TDB; supported interval "
+        f"{' to '.join(tdb_interval(low, high))} TDB "
+        f"([{low!s}, {high!s}] seconds past J2000, inclusive)"
+    )

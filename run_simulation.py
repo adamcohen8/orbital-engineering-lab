@@ -47,10 +47,13 @@ if __name__ == "__main__":
     configure_runtime_caches()
     _HEADLESS_RUNTIME_STATUS = configure_headless_runtime()
 
+from yaml import YAMLError
+
 from sim.config import load_simulation_yaml, validate_scenario_plugins
 from sim.execution import run_simulation_config_file
 from sim.execution.study import analysis_study_type
 from sim.installation.resources import quickstart_config_path
+from sim.resource_limits import _planned_step_count
 from sim.security.sealed_mode import SealedModePolicy, validate_sealed_mode
 
 QUICKSTART_CONFIG = quickstart_config_path()
@@ -87,7 +90,7 @@ def _prepare_cli_output_directory(cfg, *, overwrite: bool) -> None:
     parent.mkdir(parents=True, exist_ok=True)
     free_bytes = int(shutil.disk_usage(parent).free)
     object_count = max(len(list(getattr(cfg, "objects", ()) or ())), 1)
-    samples = max(int(round(float(cfg.simulator.duration_s) / float(cfg.simulator.dt_s))) + 1, 1)
+    samples = _planned_step_count(cfg.simulator.duration_s, cfg.simulator.dt_s) + 1
     estimated_floor = max(64 * 1024 * 1024, samples * object_count * 2048)
     if free_bytes < estimated_floor:
         raise SystemExit(
@@ -290,7 +293,12 @@ def main() -> None:
     if not config_path:
         raise SystemExit("Provide --config PATH or use --quickstart.")
 
-    cfg = load_simulation_yaml(config_path)
+    try:
+        cfg = load_simulation_yaml(config_path)
+    except YAMLError as exc:
+        if not validate_only:
+            raise
+        parser.exit(1, f"OEL config validation failed for {config_path!r}: {exc}\n")
     import_plugins = bool(not args.safe_validate and not args.sealed_mode)
     errors = (
         list(validate_scenario_plugins(cfg, import_plugins=import_plugins))

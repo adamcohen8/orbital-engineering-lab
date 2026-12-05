@@ -47,6 +47,25 @@ class SensorNoiseConfig:
         self.latency_s = latency
 
 
+def _deliver_ready(
+    queue: list[tuple[float, float, np.ndarray]], t_s: float
+) -> Measurement | None:
+    for i, (ready_t, sample_t, vector) in enumerate(queue):
+        if ready_t <= t_s:
+            queue.pop(i)
+            return Measurement(vector=vector, t_s=sample_t)
+    return None
+
+
+def _submit_sample(
+    queue: list[tuple[float, float, np.ndarray]], vector: np.ndarray, t_s: float, latency_s: float
+) -> Measurement | None:
+    if latency_s == 0.0 and not queue:
+        return Measurement(vector=vector, t_s=t_s)
+    queue.append((t_s + latency_s, t_s, vector))
+    return _deliver_ready(queue, t_s)
+
+
 @dataclass
 class OwnStateSensor(SensorModel):
     noise: SensorNoiseConfig
@@ -58,26 +77,16 @@ class OwnStateSensor(SensorModel):
         if self.access_model is not None and not self.access_model.can_update(
             truth.position_eci_km, truth.position_eci_km, t_s
         ):
-            return None
+            return _deliver_ready(self._latency_queue, t_s)
         if self.rng.random() < self.noise.dropout_prob:
-            return None
+            return _deliver_ready(self._latency_queue, t_s)
 
         x = np.hstack((truth.position_eci_km, truth.velocity_eci_km_s))
         bias = self._bias(len(x))
         sigma = self._sigma(len(x))
         z = x + bias + self.rng.normal(0.0, sigma, size=len(x))
 
-        if self.noise.latency_s <= 0.0:
-            return Measurement(vector=z, t_s=t_s)
-
-        acquisition_t = float(t_s)
-        release_t = acquisition_t + self.noise.latency_s
-        self._latency_queue.append((release_t, acquisition_t, z))
-        for i, (ready_t, sample_t, vec) in enumerate(self._latency_queue):
-            if ready_t <= t_s:
-                self._latency_queue.pop(i)
-                return Measurement(vector=vec, t_s=sample_t)
-        return None
+        return _submit_sample(self._latency_queue, z, t_s, self.noise.latency_s)
 
     def _sigma(self, n: int) -> np.ndarray:
         if self.noise.sigma.size == n:
@@ -99,19 +108,20 @@ class RelativeSensor(SensorModel):
     noise: SensorNoiseConfig
     rng: np.random.Generator
     access_model: AccessModel | None = None
+    _latency_queue: list[tuple[float, float, np.ndarray]] = field(default_factory=list, init=False)
 
     def measure(self, truth: StateTruth, env: dict, t_s: float) -> Measurement | None:
         world = env.get("world_truth", {})
         target = world.get(self.target_id)
         if target is None:
-            return None
+            return _deliver_ready(self._latency_queue, t_s)
 
         if self.access_model is not None and not self.access_model.can_update(
             truth.position_eci_km, target.position_eci_km, t_s
         ):
-            return None
+            return _deliver_ready(self._latency_queue, t_s)
         if self.rng.random() < self.noise.dropout_prob:
-            return None
+            return _deliver_ready(self._latency_queue, t_s)
 
         rel_r = target.position_eci_km - truth.position_eci_km
         rel_v = target.velocity_eci_km_s - truth.velocity_eci_km_s
@@ -136,7 +146,7 @@ class RelativeSensor(SensorModel):
         sigma = self._sigma(len(z))
         bias = self._bias(len(z))
         z = z + bias + self.rng.normal(0.0, sigma, size=len(z))
-        return Measurement(vector=z, t_s=t_s)
+        return _submit_sample(self._latency_queue, z, t_s, self.noise.latency_s)
 
     def _sigma(self, n: int) -> np.ndarray:
         if self.noise.sigma.size == n:

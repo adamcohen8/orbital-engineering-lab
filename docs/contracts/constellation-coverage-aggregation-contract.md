@@ -10,6 +10,10 @@ Constellation Coverage Aggregation combines two or more completed global
 coverage products. It does not propagate assets or rerun footprint, service,
 or RF geometry. Every member must use identical analysis epochs, HEALPix NESTED
 order, canonical cell coordinates, and a complete global-Earth disposition.
+Matching relative sample times must have the same UTC reference epoch when
+the source products provide one. Relative-only products can be aggregated
+when every member uses the same caller-supplied relative time convention.
+The evaluator rejects a mix of UTC-referenced and relative-only members.
 
 Members may represent geometric, sensor, rich-service, or communications
 coverage, but one aggregate may contain only a single domain disposition.
@@ -24,7 +28,9 @@ models are scientifically interchangeable.
 The configuration declares a unique aggregate ID, a sorted unique set of
 member analysis IDs, HEALPix order, service-definition ID, required
 multiplicity, and a resource limit. Member order supplied by a caller does not
-change the result.
+change the result. The requested multiplicity must be an integer from one
+through the member count. Multiplicity uses a 16-bit unsigned count, which
+bounds the member inventory to 65,535 before tighter resource limits apply.
 
 Sparse intervals are expanded only inside the bounded evaluator. At each
 sample and cell, multiplicity is the number of available members. The
@@ -34,6 +40,8 @@ interval, dwell, revisit, gap, and censoring rules.
 
 The result retains:
 
+- the common UTC Julian date in summary `epoch_jd_utc` when available, or
+  null for relative-only aggregation;
 - qualified cell count and fraction by sample;
 - maximum multiplicity and active-asset count by sample;
 - mean and maximum multiplicity by cell;

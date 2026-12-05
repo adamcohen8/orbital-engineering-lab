@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
+
 # These owner-aligned tests share deterministic builders and compatibility
 # imports from the adjacent support module.
 # ruff: noqa: F403, F405
@@ -607,11 +610,18 @@ def test_pursuit_arcade_boss_round_music_and_bonuses() -> None:
 def test_web_pursuit_arcade_default_record_matches_desktop_scoring_policy() -> None:
     root = Path(__file__).resolve().parents[2]
     config = SimulationConfig.from_yaml(root / "sim" / "game" / "configs" / "game_training_rpo_arcade_pursuit.yaml")
-    web_record = json.loads(
-        (root / "web" / "rpo-trainer-preview" / "fixtures" / "default-challenge-record.json").read_text(
-            encoding="utf-8"
-        )
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to compare the browser engine with desktop scoring")
+    script = (
+        "import { buildChallengeRecord } from './src/competition/arcade-engine.js';"
+        "console.log(JSON.stringify(buildChallengeRecord()));"
     )
+    web_record = json.loads(subprocess.check_output(
+        [node, "--input-type=module", "--eval", script],
+        cwd=root / "web" / "rpo-trainer-preview",
+        text=True,
+    ))
 
     desktop_arcade = config.scenario.metadata["game"]["arcade"]
     web_arcade = web_record["config"]["arcade"]

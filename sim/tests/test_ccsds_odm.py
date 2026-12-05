@@ -58,11 +58,39 @@ def test_omm_preserves_mean_elements_without_silent_state_conversion() -> None:
 
 def test_opm_import_preserves_maneuver_and_covariance_as_nonexecuted_provenance() -> None:
     packet = opm_to_mission_input_packet(OPM).to_dict()
-    source = packet["objects"]["2024-001A"]["ephemeris"]["source_metadata"]
+    obj = packet["objects"]["2024-001A"]
+    source = obj["ephemeris"]["source_metadata"]
 
     assert source["maneuvers_preserved_not_scheduled"][0]["MAN_DV_2"] == "0.001"
     assert source["covariance_preserved_not_calibrated"][0][0] == pytest.approx(1.0e-6)
-    assert packet["objects"]["2024-001A"]["initial_state"]["position_eci_km"] == [7000.0, 120.0, 30.0]
+    assert source["covariance_ref_frame"] == "EME2000"
+    assert obj["initial_state"]["position_eci_km"] == [7000.0, 120.0, 30.0]
+    assert obj["initial_state"]["epoch_jd_utc"] == 2460310.5
+    assert obj["ephemeris"]["first_jd_utc"] == 2460310.5
+
+
+def test_opm_import_preserves_covariance_frame_separately_from_state_frame() -> None:
+    from sim.data_io.api import as_trajectory
+    from sim.data_io.contracts import DataIOError
+
+    raw = OPM.read_text(encoding="utf-8").replace("COV_REF_FRAME = EME2000", "COV_REF_FRAME = RTN")
+    message = parse_odm_kvn(raw)
+    packet = opm_to_mission_input_packet(message).to_dict()
+    source = packet["objects"]["2024-001A"]["ephemeris"]["source_metadata"]
+
+    assert source["source_ref_frame"] == "EME2000"
+    assert source["covariance_ref_frame"] == "RTN"
+    with pytest.raises(DataIOError, match="covariance frame requires an explicit transform"):
+        as_trajectory(message)
+
+
+def test_opm_leap_second_is_inspectable_but_has_no_scalar_jd_for_mission_input() -> None:
+    raw = OPM.read_text(encoding="utf-8").replace("EPOCH = 2024-01-01T00:00:00", "EPOCH = 2016-12-31T23:59:60")
+    message = parse_odm_kvn(raw)
+
+    assert not inspect_odm(message)["mission_input_ready"]
+    with pytest.raises(CcsdsOdmError, match="scalar JD UTC.*leap-second"):
+        opm_to_mission_input_packet(message)
 
 
 @pytest.mark.parametrize("unit", ["m", "bananas"])

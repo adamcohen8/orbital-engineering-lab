@@ -5,9 +5,11 @@ import math
 
 import numpy as np
 import pytest
-from scipy.integrate import dblquad
+from scipy.integrate import dblquad, quad
+from scipy.special import ndtr
 
 from sim.analysis.conjunction_geometry import (
+    ConjunctionGeometryError,
     StateHistory,
     encounter_frame,
     interpolate_history,
@@ -37,6 +39,13 @@ def test_tca_refinement_recovers_linear_analytic_solution() -> None:
     assert result["time_s"] == pytest.approx(5.0, abs=1.0e-6)
     assert result["miss_distance_km"] == pytest.approx(2.0, abs=1.0e-12)
     assert result["relative_speed_km_s"] == pytest.approx(1.0)
+
+
+def test_history_interpolation_rejects_nonfinite_epoch() -> None:
+    history = StateHistory.from_arrays([0.0, 2.0], [[7000.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                                                   [7000.0, 2.0, 0.0, 0.0, 1.0, 0.0]])
+    with pytest.raises(ConjunctionGeometryError, match="outside the supplied history"):
+        interpolate_history(history, float("nan"))
 
 
 def test_tca_refinement_agrees_with_independent_dense_sampling() -> None:
@@ -172,6 +181,49 @@ def test_2d_pc_resolves_concentrated_probability_mass_inside_hard_body() -> None
     result = collision_probability_2d([0.005, 0.0], np.eye(2) * 1.0e-10, 0.01)
     assert result["collision_probability"] == pytest.approx(1.0, abs=1.0e-12)
     assert result["quadrature"]["absolute_convergence_estimate"] <= result["quadrature"]["acceptance_tolerance"]
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("radius", [0.001, 1.0, 100.0])
+@pytest.mark.parametrize(("offset", "minor_variance"), [(0.0, 2.0e-12), (1.0e-4, 2.0e-15)])
+def test_2d_pc_recovers_narrow_probability_mass_at_grazing_incidence(backend, radius, offset, minor_variance) -> None:
+    scale = radius * radius
+    diagonal = 0.5 * (1.0 + minor_variance) * scale
+    cross = 0.5 * (1.0 - minor_variance) * scale
+    covariance = np.array([[diagonal, cross], [cross, diagonal]])
+    tangent = (1.0 - offset) * radius / math.sqrt(2.0)
+    along = 2.65 * radius / math.sqrt(2.0)
+    mean = np.array([-tangent - along, tangent - along])
+
+    # The chosen covariance is diagonal in the analytic 45-degree basis.
+    # Integrate over its short axis and use the long axis's Gaussian CDF.
+    minor = (mean[1] - mean[0]) / math.sqrt(2.0)
+    major = (mean[0] + mean[1]) / math.sqrt(2.0)
+    minor_sigma = math.sqrt(diagonal - cross)
+    major_sigma = math.sqrt(diagonal + cross)
+
+    def integrand(z: float) -> float:
+        x = minor + minor_sigma * z
+        if abs(x) >= radius:
+            return 0.0
+        half_chord = math.sqrt((radius - abs(x)) * (radius + abs(x)))
+        chord_probability = ndtr((half_chord - major) / major_sigma) - ndtr((-half_chord - major) / major_sigma)
+        return math.exp(-0.5 * z * z) / math.sqrt(2.0 * math.pi) * chord_probability
+
+    limit = min(12.0, (radius - minor) / minor_sigma)
+    reference, reference_error = quad(integrand, -12.0, limit, epsabs=1.0e-13, epsrel=1.0e-10)
+    result = collision_probability_2d(mean, covariance, radius, numeric_backend=backend)
+
+    assert reference_error < 1.0e-12
+    assert reference > 1.0e-5
+    assert result["collision_probability"] == pytest.approx(reference, rel=0.0, abs=2.0e-10)
+    assert result["quadrature"]["seeded_breakpoint_count"] > 0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_2d_pc_rejects_exactly_singular_covariance(backend) -> None:
+    with pytest.raises(ConjunctionProbabilityError, match="positive definite"):
+        collision_probability_2d([0.0, 0.0], [[1.0, 1.0], [1.0, 1.0]], 1.0, numeric_backend=backend)
 
 
 def test_2d_pc_fails_closed_when_adaptive_error_is_not_accepted(monkeypatch: pytest.MonkeyPatch) -> None:

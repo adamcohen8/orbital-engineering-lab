@@ -122,6 +122,7 @@ def publish_trainer(paths: InstallationPaths, *, home: Path | None = None, syste
         _write_launcher_bytes(paths, icon.name, (ICON_ASSETS / "trainer-icon.ico").read_bytes())
         with tempfile.TemporaryDirectory(dir=paths.cache) as temp:
             generator = (
+                "import sys\nsys.path.insert(0, sys.argv.pop(1))\n"
                 "from pathlib import Path\n"
                 "from pip._vendor.distlib.scripts import ScriptMaker, enquote_executable\n"
                 "from sim.installation.windows_icon import launcher_with_icon\n"
@@ -132,7 +133,8 @@ def publish_trainer(paths: InstallationPaths, *, home: Path | None = None, syste
                 # distlib's filename-copy path derives the shebang from it.
                 f'm.make({str(script)!r}, options={{"gui": True}})\n'
             )
-            subprocess.run([str(base_python), "-c", generator], check=True)
+            source_root = Path(__file__).resolve().parents[2]
+            subprocess.run([str(base_python), "-I", "-B", "-c", generator, str(source_root)], check=True)
             _write_launcher_bytes(paths, target.name, (Path(temp) / "rpo-trainer.exe").read_bytes())
         env = dict(os.environ, OEL_TRAINER_LINK=str(shortcut), OEL_TRAINER_EXE=str(target), OEL_TRAINER_ICON=str(icon))
         subprocess.run(

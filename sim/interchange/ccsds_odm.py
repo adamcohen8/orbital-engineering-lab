@@ -14,7 +14,7 @@ import numpy as np
 
 from sim.data_io.common import read_bytes as read_bounded_bytes
 from sim.data_io.contracts import DataIOError
-from sim.frame_time import FrameTimeError, TimeScale, parse_epoch
+from sim.frame_time import FrameTimeError, TimeScale, epoch_julian_date, parse_epoch
 from sim.interchange.public_mission_input import MissionInputPacket, ingest_ephemeris_samples
 
 CCSDS_ODM_PROFILE = "oel.ccsds-opm-omm-kvn.v0.1"
@@ -287,6 +287,11 @@ def inspect_odm(message_or_path: OdmMessage | str | Path) -> dict[str, Any]:
         profile_issues.append("OEL mission-input use requires CENTER_NAME EARTH.")
     if kind == "OPM" and (message.metadata.ref_frame.upper(), message.metadata.time_system.upper()) != ("EME2000", "UTC"):
         profile_issues.append("Direct OPM mission-input use requires EME2000/UTC; convert explicitly first.")
+    if isinstance(message, OpmMessage) and not profile_issues:
+        try:
+            _opm_epoch_jd_utc(message)
+        except FrameTimeError as exc:
+            profile_issues.append(f"OPM state epoch cannot be represented as scalar JD UTC: {exc}")
     return {
         "document_type": f"ccsds_{kind.lower()}_kvn",
         "oel_profile": CCSDS_ODM_PROFILE,
@@ -389,6 +394,10 @@ def compare_odm(left: OdmMessage | str | Path, right: OdmMessage | str | Path) -
     }
 
 
+def _opm_epoch_jd_utc(message: OpmMessage) -> float:
+    return epoch_julian_date(parse_epoch(message.state["EPOCH"], TimeScale.UTC), TimeScale.UTC)
+
+
 def opm_to_mission_input_packet(message_or_path: OpmMessage | str | Path) -> MissionInputPacket:
     message = read_odm_kvn(message_or_path) if not isinstance(message_or_path, OpmMessage) else message_or_path
     if not isinstance(message, OpmMessage):
@@ -396,13 +405,16 @@ def opm_to_mission_input_packet(message_or_path: OpmMessage | str | Path) -> Mis
     validate_odm(message)
     inspection = inspect_odm(message)
     if not inspection["mission_input_ready"]:
-        raise CcsdsOdmError("OPM mission-input conversion requires Earth/EME2000/UTC; use explicit conversion first.")
+        detail = " ".join(inspection["profile_issues"])
+        raise CcsdsOdmError(f"OPM mission-input conversion requires Earth/EME2000/UTC; use explicit conversion first. {detail}")
     state = message.state
+    covariance = message.covariance
     return ingest_ephemeris_samples(
         object_id=message.metadata.object_id,
         role=message.metadata.object_name,
         samples=[{
             "time_s": 0.0,
+            "jd_utc": _opm_epoch_jd_utc(message),
             "position_eci_km": [float(state[key]) for key in ("X", "Y", "Z")],
             "velocity_eci_km_s": [float(state[key]) for key in ("X_DOT", "Y_DOT", "Z_DOT")],
         }],
@@ -415,7 +427,8 @@ def opm_to_mission_input_packet(message_or_path: OpmMessage | str | Path) -> Mis
             "source_ref_frame": message.metadata.ref_frame,
             "time_system": message.metadata.time_system,
             "maneuvers_preserved_not_scheduled": [dict(item) for item in message.maneuvers],
-            "covariance_preserved_not_calibrated": None if message.covariance is None else [list(row) for row in message.covariance.matrix],
+            "covariance_preserved_not_calibrated": None if covariance is None else [list(row) for row in covariance.matrix],
+            "covariance_ref_frame": None if covariance is None else covariance.ref_frame or message.metadata.ref_frame,
         },
     )
 

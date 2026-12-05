@@ -8,6 +8,6 @@ This app exists to prove the live Software Bus path and provide a deterministic
 reference mission. Customer flight applications replace it while retaining the
 same bridge contract or a later mission-defined interface mapping.
 
-Default behavior holds the identity body-to-navigation quaternion, damps body
-rates, limits commanded torque to 0.05 N m, and publishes a 500 ms command
-validity interval. Tuning lives in `fsw/inc/oel_adcs_app.h`.
+Default behavior holds the identity body-from-inertial quaternion, damps body
+rates, limits the commanded body-torque norm to 0.05 N m, and publishes a
+500 ms command validity interval. Tuning lives in `fsw/inc/oel_adcs_app.h`.

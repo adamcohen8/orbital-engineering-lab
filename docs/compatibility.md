@@ -92,14 +92,12 @@ support by extrapolation. Publish or procurement material should name the exact
 retained packets for every row it claims. Controlled local environments are the
 preferred evidence source.
 
-`.github/workflows/compatibility.yml` is an advisory escape hatch for the two
-environments unavailable to the maintainer locally: Windows x64 and Intel
-macOS. It never runs automatically; explicit manual dispatch can select Windows
-or Intel macOS and one Python minor. Each run performs only wheel installation
-plus the platform smoke. It has no pull-request trigger, schedule, matrix, full
-regression, authoritative release acceptance, or dependency audit. The latter
-gates remain local and release-blocking through
-`tools/release_public.py --candidate`.
+The private development repository provides a manually dispatched
+`.github/workflows/compatibility.yml` for Windows x64 and Intel macOS
+diagnostics. A dispatch selects one platform and Python minor and runs wheel
+installation and the platform smoke. The private release candidate separately
+requires local regression, dependency audit, and release acceptance.
+The public export includes the local compatibility-smoke collector.
 
 The smoke collector distinguishes three evidence classes:
 
@@ -122,11 +120,13 @@ can be claimed for a release.
 
 ## Install Profiles
 
+Build both native wheels into `dist/native` following
+[source installation](installation.md#developer-source-installation).
 Use the constraint file matching the interpreter minor for reproducible
 compatibility work. For Python 3.11:
 
 ```bash
-python -m pip install -c constraints/py311.txt ".[cross-platform]"
+python -m pip install -c constraints/py311.txt --find-links dist/native ".[cross-platform]"
 ```
 
 | Profile | Contents | Qualification |
@@ -138,7 +138,7 @@ python -m pip install -c constraints/py311.txt ".[cross-platform]"
 | `.[validation]` | Core plus the OEL-native SGP4 reference dependency | Cross-platform validation |
 | `.[cross-platform]` | Union of dev, game, OEL-native validation, and acceleration where binary wheels are published | Aggregate cross-platform acceptance profile |
 | `.[ml]` | Gymnasium, Torch, and ML support dependencies | Separately qualified combinations only |
-| `.[full]` | Union of optional local capabilities, including ML | Convenience profile; not a universal support claim |
+| `.[full]` | Dev, game, acceleration, validation, ML, MCP, and the acquisition credential backend | Convenience profile for qualified combinations. Install IO and twin extras explicitly as needed. |
 
 Python 3.10 through 3.13 use the upstream `pygame` distribution. Python 3.14
 uses `pygame-ce`, which provides the same `pygame` import surface and publishes
@@ -183,9 +183,10 @@ hash-locked, OS-specific release lockfiles. Each CI or release row must retain:
 - the dependency-audit result; and
 - the SHA-256 digest of the applied constraints file.
 
-Core installation must resolve binary wheels without a compiler. ML and
-external integrations remain outside the universal core claim and may require
-platform-specific overlays.
+Core installation consumes binary wheels. Source checkouts build the two
+required OEL Rust wheels with Cargo first. Signed managed bundles carry the
+qualified wheels. ML and external integrations have separate qualification
+and may require platform-specific overlays.
 
 ## Operating-System Portability Contract
 
@@ -286,8 +287,9 @@ suite before accepting the new graph.
 
 OEL's own release version is retained as provenance but normalized out of the
 physics comparison, and it is not treated as a third-party dependency-graph
-change. For a changed third-party graph, an exact mismatch closes only when all
-named owner suites are present and passing in the candidate acceptance packet.
+change. Compare scenarios with matching normalized configurations. For a changed
+third-party graph, an output mismatch closes only when all named owner suites
+are present and passing in the candidate acceptance packet.
 
 Release maintainers retain one authoritative compatibility packet that
 validates every acceptance scenario before execution and records normalized
@@ -310,8 +312,11 @@ and run `pip-audit` to JSON:
 ```powershell
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install "maturin>=1.10,<2"
+.\.venv\Scripts\python.exe -m maturin build --release --locked --manifest-path rust/oel-orbit/Cargo.toml --interpreter .\.venv\Scripts\python.exe --out dist/native
+.\.venv\Scripts\python.exe -m maturin build --release --locked --manifest-path rust/oel-game/Cargo.toml --interpreter .\.venv\Scripts\python.exe --out dist/native
 .\.venv\Scripts\python.exe -m pip install --only-binary=:all: `
-  -c constraints/py314.txt ".[cross-platform]" `
+  -c constraints/py314.txt --find-links dist/native ".[cross-platform]" `
   --report outputs/desktop-acceptance/pip-install-report.json
 .\.venv\Scripts\python.exe -m pip install "pip-audit>=2.9,<3"
 .\.venv\Scripts\python.exe -m pip_audit --format json `

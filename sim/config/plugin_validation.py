@@ -10,7 +10,7 @@ from sim.actuators.presets import available_actuator_preset_names, resolve_actua
 from sim.config.object_refs import configured_objects, object_parameter_prefix
 from sim.config.plugin_specs import instantiate_plugin_spec, iter_nested_plugin_specs, plugin_spec_field
 from sim.digital_twin.mass_properties import validate_mass_properties
-from sim.dynamics.orbit.tle import ogp_mean_elements_from_mapping, parse_tle_lines
+from sim.dynamics.orbit.tle import _tle_lines_from_block, ogp_mean_elements_from_mapping, parse_tle_lines
 from sim.numeric_backend import normalize_numeric_backend
 
 
@@ -182,7 +182,13 @@ def validate_scenario_plugins(cfg: Any, *, import_plugins: bool = True) -> list[
                 pointer, _CONTRACTS["force_model"], pointer_path, import_plugins=import_plugins
             ))
         errs.extend(_validate_object_mass_properties(getattr(agent, "specs", {}) or {}, f"{path}.specs"))
-        errs.extend(_validate_initial_state(getattr(agent, "initial_state", {}) or {}, f"{path}.initial_state"))
+        errs.extend(
+            _validate_initial_state(
+                getattr(agent, "initial_state", {}) or {},
+                f"{path}.initial_state",
+                validate_tle_lines=propagation_method != "general",
+            )
+        )
         errs.extend(_validate_object_knowledge(getattr(agent, "knowledge", {}) or {}, f"{path}.knowledge"))
         if str(getattr(agent, "kind", "satellite")).strip().lower() == "rocket":
             errs.extend(
@@ -290,18 +296,7 @@ def _validate_object_propagation(agent: Any, propagation_method: str, path: str)
     mean_element_block = initial_state.get("ogp_mean_elements")
     if isinstance(tle_block, dict):
         try:
-            lines = tle_block.get("lines")
-            if isinstance(lines, (list, tuple)) and len(lines) >= 2:
-                line1 = str(lines[0])
-                line2 = str(lines[1])
-            else:
-                line1 = str(tle_block.get("line1", "") or "")
-                line2 = str(tle_block.get("line2", "") or "")
-            elements = parse_tle_lines(line1, line2, require_checksum=bool(tle_block.get("require_checksum", True)))
-            if float(elements.mean_motion_rev_per_day) <= 0.0:
-                errs.append(f"{path}.initial_state.tle: OGP mean motion must be positive.")
-            if float(elements.eccentricity) < 0.0 or float(elements.eccentricity) >= 1.0:
-                errs.append(f"{path}.initial_state.tle: OGP eccentricity must be in [0, 1).")
+            parse_tle_lines(*_tle_lines_from_block(tle_block), require_checksum=bool(tle_block.get("require_checksum", True)))
         except Exception as ex:
             errs.append(f"{path}.initial_state.tle: invalid TLE for OGP propagation: {ex}")
     elif isinstance(mean_element_block, dict):
@@ -514,7 +509,9 @@ def _validate_object_mass_properties(specs: dict[str, Any], path: str) -> list[s
     return errs
 
 
-def _validate_initial_state(initial_state: dict[str, Any], path: str) -> list[str]:
+def _validate_initial_state(
+    initial_state: dict[str, Any], path: str, *, validate_tle_lines: bool = True
+) -> list[str]:
     errs: list[str] = []
     raw = dict(initial_state or {})
     tle = raw.get("tle")
@@ -522,6 +519,13 @@ def _validate_initial_state(initial_state: dict[str, Any], path: str) -> list[st
         if not isinstance(tle, dict):
             errs.append(f"{path}.tle: must be a mapping/object.")
         else:
+            if validate_tle_lines:
+                try:
+                    parse_tle_lines(*_tle_lines_from_block(tle), require_checksum=bool(tle.get("require_checksum", True)))
+                except (ValueError, OverflowError) as exc:
+                    errs.append(f"{path}.tle: invalid TLE for initialization: {exc}")
+            if not isinstance(tle.get("propagate_to_initial_epoch", True), bool):
+                errs.append(f"{path}.tle.propagate_to_initial_epoch: must be a boolean true/false value.")
             allowed_tle_keys = {
                 "line1",
                 "line2",

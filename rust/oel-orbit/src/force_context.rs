@@ -323,16 +323,9 @@ impl NativeForcePlanContext {
         use pyo3::exceptions::PyValueError;
         let times = decode_f64_bytes(step_times)?;
         let widths = decode_f64_bytes(step_widths)?;
-        if times.len() != widths.len()
-            || widths.len() > 10_000_000
-            || times.iter().zip(widths.iter()).any(|(&t, &h)| {
-                !t.is_finite() || !h.is_finite() || h <= 0.0 || !(t + h).is_finite()
-            })
-            || sample_ends.first().is_some_and(|n| *n == 0)
-            || sample_ends.windows(2).any(|p| p[0] >= p[1])
-            || sample_ends.last().is_some_and(|n| *n != widths.len())
-            || !matches!(method.as_str(), "rkf78" | "dopri5")
-        {
+        crate::passive::validate_adaptive_sample_sequence(&times, &widths, &sample_ends, atol, rtol)
+            .map_err(PyValueError::new_err)?;
+        if !matches!(method.as_str(), "rkf78" | "dopri5") {
             return Err(PyValueError::new_err(
                 "invalid adaptive sampled step sequence",
             ));

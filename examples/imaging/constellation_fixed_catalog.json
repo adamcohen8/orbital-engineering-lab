@@ -1,0 +1,27 @@
+{
+  "schema_version": "oel.imaging_constellation_optimization.v1",
+  "analysis_id": "coastal_fixed_catalog_fom",
+  "members": {
+    "stripmap-member": "../../outputs/examples/coastal_three_mode_quality_readme_v2/stripmap",
+    "spotlight-member": "../../outputs/examples/coastal_three_mode_quality_readme_v2/spotlight"
+  },
+  "service": {
+    "window_s": 3600.0,
+    "required_fraction": 0.5,
+    "selector": "same_cells",
+    "semantics": "recorded"
+  },
+  "design_space": {
+    "subset_sizes": [1, 2]
+  },
+  "search": {
+    "method": "exhaustive",
+    "max_evaluations": 3,
+    "max_generated_candidates": 3,
+    "seed": 17
+  },
+  "cost_model": {
+    "fixed_cost": 0.0,
+    "satellite_unit_cost": 1.0
+  }
+}

@@ -13,15 +13,20 @@ from typing import Any, Callable
 
 from integrations.oel_mcp.execution import ExecutionApprovalPolicy
 from integrations.oel_mcp.policy import MCPPathPolicy
-from integrations.oel_mcp.public_registry import public_contracts_for_profile
+from integrations.oel_mcp.protocol import MCP_PROTOCOL_VERSION, legacy_contract_map
+from integrations.oel_mcp.public_registry import M3_PUBLIC_TOOL_IDS, PUBLIC_PROFILES, public_contracts_for_profile
 from integrations.oel_mcp.sdk_protocol import MCP_SDK_PROTOCOL_VERSION, MCP_SDK_REQUIREMENT, installed_sdk_version
 
 
 def doctor_report(*, profile: str, adapter: str) -> dict[str, Any]:
+    profile = profile.strip()
+    contracts = public_contracts_for_profile(profile)
+    if adapter == "legacy":
+        contracts = tuple(legacy_contract_map(contracts, M3_PUBLIC_TOOL_IDS).values())
     return _doctor_report_base(
         profile=profile,
         adapter=adapter,
-        contracts=public_contracts_for_profile(profile),
+        contracts=contracts,
         entitlement_rows=[],
     )
 
@@ -32,23 +37,16 @@ def _doctor_report_base(
     adapter: str,
     contracts: tuple[Any, ...],
     entitlement_rows: list[dict[str, Any]],
+    python_module: str | None = None,
 ) -> dict[str, Any]:
     path_policy = MCPPathPolicy.configured()
     approval_policy = ExecutionApprovalPolicy.configured()
     grant_counts = _grant_counts(approval_policy)
     sdk_version = installed_sdk_version()
-    launch_command, launch_args, launch_source = default_host_launch()
+    launch_command, launch_args, launch_source = default_host_launch(profile, python_module=python_module)
     source_version = _source_project_version()
     distribution_version = _installed_version("orbital-engineering-lab")
-    checks: list[dict[str, Any]] = []
-    _check(checks, "adapter", adapter in {"sdk", "legacy"}, detail={"selected": adapter})
-    _check(
-        checks,
-        "sdk_dependency",
-        adapter == "legacy" or _supported_sdk_version(sdk_version),
-        required=adapter == "sdk",
-        detail={"installed": sdk_version, "requirement": MCP_SDK_REQUIREMENT},
-    )
+    checks = _adapter_checks(adapter, sdk_version)
     _check(
         checks,
         "read_roots",
@@ -127,7 +125,7 @@ def _doctor_report_base(
         "oel_version_source": "source_pyproject" if source_version else "installed_distribution",
         "installed_distribution_version": distribution_version,
         "mcp_sdk_version": sdk_version,
-        "protocol_revision": MCP_SDK_PROTOCOL_VERSION,
+        "protocol_revision": MCP_PROTOCOL_VERSION if adapter == "legacy" else MCP_SDK_PROTOCOL_VERSION,
         "profile": profile,
         "adapter": adapter,
         "transport": "stdio",
@@ -162,14 +160,14 @@ def host_config(
     command_args: tuple[str, ...] = (),
     cwd: Path,
     profile: str,
+    adapter: str = "sdk",
 ) -> str:
     env = {
-        "OEL_MCP_ADAPTER": "sdk",
+        "OEL_MCP_ADAPTER": adapter,
+        "OEL_MCP_PROFILE": profile,
         "OEL_MCP_READ_ROOTS": str(cwd),
         "OEL_MCP_WRITE_ROOTS": str(cwd / "outputs"),
     }
-    if profile != "public_local":
-        env["OEL_MCP_PROFILE"] = profile
     if host == "claude":
         return json.dumps(
             {
@@ -201,17 +199,24 @@ def host_config(
     raise ValueError("Supported host config targets are codex and claude.")
 
 
-def default_host_launch(profile: str = "public_local") -> tuple[str, tuple[str, ...], str]:
-    if str(profile).strip() not in {"public_local", "direct_frontier_restricted"}:
-        return (
-            str(Path(sys.executable).absolute()),
-            ("-m", "integrations.oel_mcp.server"),
-            "private_python_module_entrypoint",
-        )
-    entrypoint = shutil.which("oel-mcp")
+def _python_module_for_profile(profile: str) -> str:
+    if profile.strip() in PUBLIC_PROFILES:
+        return "integrations.oel_mcp"
+    return "integrations.oel_mcp.server"
+
+
+def default_host_launch(
+    profile: str = "public_local", *, python_module: str | None = None, console_entrypoint: str | None = None,
+) -> tuple[str, tuple[str, ...], str]:
+    if python_module is None:
+        python_module = _python_module_for_profile(profile)
+        if profile.strip() in PUBLIC_PROFILES:
+            console_entrypoint = "oel-mcp"
+    entrypoint = shutil.which(console_entrypoint) if console_entrypoint else None
     if entrypoint:
         return str(Path(entrypoint).absolute()), (), "installed_console_entrypoint"
-    return str(Path(sys.executable).absolute()), ("-m", "integrations.oel_mcp"), "python_module_fallback"
+    source = "python_module_fallback" if console_entrypoint else "private_python_module_entrypoint"
+    return str(Path(sys.executable).absolute()), ("-m", python_module), source
 
 
 def run_server_cli(
@@ -220,6 +225,9 @@ def run_server_cli(
     default_profile: str,
     serve: Callable[[str], None],
     doctor: Callable[[str, str], dict[str, Any]] | None = None,
+    python_module: str | None = None,
+    console_entrypoint: str | None = None,
+    validate_profile: Callable[[str], str] | None = None,
 ) -> int:
     parser = argparse.ArgumentParser(description="Run or diagnose the supported local OEL MCP stdio server.")
     parser.add_argument("--doctor", action="store_true", help="Check local MCP readiness without starting a server.")
@@ -235,36 +243,55 @@ def run_server_cli(
     parser.add_argument("--cwd", type=Path, default=Path.cwd())
     parser.add_argument("--profile", default=os.environ.get("OEL_MCP_PROFILE", default_profile))
     args = parser.parse_args(sys.argv[1:] if argv is None else argv)
+    profile = str(args.profile)
+    if validate_profile is not None:
+        try:
+            profile = validate_profile(profile)
+        except PermissionError as exc:
+            parser.error(str(exc))
     adapter = os.environ.get("OEL_MCP_ADAPTER", "sdk").strip().lower()
     if args.doctor:
-        report = (doctor or _default_doctor)(str(args.profile), adapter)
+        report = (doctor or _default_doctor)(profile, adapter)
         print(json.dumps(report, indent=2, sort_keys=True))
         return 1 if report["status"] == "failed" else 0
     if args.print_host_config:
+        if adapter not in {"sdk", "legacy"}:
+            parser.error("OEL_MCP_ADAPTER must be either 'legacy' or 'sdk'.")
         if args.command:
             command = str(args.command)
             command_args = tuple(str(item) for item in args.command_args)
             if not command_args and Path(command).name.lower().startswith("python"):
-                command_args = (
-                    "-m",
-                    "integrations.oel_mcp"
-                    if str(args.profile) in {"public_local", "direct_frontier_restricted"}
-                    else "integrations.oel_mcp.server",
-                )
+                command_args = ("-m", python_module or _python_module_for_profile(profile))
         else:
-            command, command_args, _source = default_host_launch(str(args.profile))
+            command, command_args, _source = default_host_launch(
+                profile, python_module=python_module, console_entrypoint=console_entrypoint,
+            )
         print(
             host_config(
                 host=args.print_host_config,
                 command=command,
                 command_args=command_args,
                 cwd=args.cwd.expanduser().resolve(),
-                profile=str(args.profile),
+                profile=profile,
+                adapter=adapter,
             )
         )
         return 0
-    serve(str(args.profile))
+    serve(profile)
     return 0
+
+
+def _adapter_checks(adapter: str, sdk_version: str | None) -> list[dict[str, Any]]:
+    checks: list[dict[str, Any]] = []
+    _check(checks, "adapter", adapter in {"sdk", "legacy"}, detail={"selected": adapter})
+    _check(
+        checks,
+        "sdk_dependency",
+        adapter == "legacy" or _supported_sdk_version(sdk_version),
+        required=adapter == "sdk",
+        detail={"installed": sdk_version, "requirement": MCP_SDK_REQUIREMENT},
+    )
+    return checks
 
 
 def _supported_sdk_version(value: str | None) -> bool:

@@ -30,15 +30,17 @@ Customer or pilot agreements may define stricter response targets.
 
 ## Supported Versions
 
-This policy accompanies OEL v1.1.0. Security fixes target the
+Security fixes target the
 [latest stable public release](https://github.com/adamcohen8/orbital-engineering-lab/releases/latest).
-The project targets Python
-3.10 through 3.14. The authoritative local release gate exercises the blocking
+The declared CPython compatibility range is 3.10 through 3.14. Python 3.10
+retains legacy functional compatibility. Its pinned dependency set has
+unresolved advisories, so dependency-security qualification requires 3.11 or
+newer. The authoritative local release gate exercises the blocking
 Python 3.11 lane and retains evidence for the wider compatibility matrix
-described in [`docs/compatibility.md`](docs/compatibility.md). Hosted Windows
-and native-Linux cFS workflows are manual advisory diagnostics only: they have
-no pull-request or scheduled trigger and are not release authority. Evaluators should run
-acceptance on their exact target interpreter and operating system.
+described in [`docs/compatibility.md`](docs/compatibility.md). Hosted platform
+and native-Linux cFS workflows are manually dispatched advisory diagnostics.
+Local release evidence determines acceptance. Evaluators should run acceptance
+on their exact target interpreter and operating system.
 Python 3.9 is no longer a supported procurement baseline because several
 vulnerability fixes in the Python packaging and ML/plotting ecosystem require
 Python 3.10 or newer.
@@ -86,15 +88,13 @@ python run_simulation.py --config <path> --sealed-mode --validate-only
 python run_simulation.py --config <path> --sealed-mode
 ```
 
-Sealed mode allows built-in OEL plugin modules, but blocks arbitrary plugin
-module imports, hosted AI providers, custom AI endpoints, full run logs, full review stores, raw Monte Carlo payloads,
-and non-summary AI report packets by default. Each exception requires an
-explicit CLI opt-in such as `--allow-untrusted-plugin-imports`,
-`--allow-hosted-ai`, `--allow-custom-ai-endpoints`, or
-`--allow-high-detail-outputs`. Sealed mode blocks **all** cFS/SIL socket
-networking, including loopback UDP, unless the separately documented isolated
-test policy opt-in is active; ordinary adapter/network scope controls are not
-sealed-mode bypasses by themselves.
+Sealed mode allows built-in OEL plugins that resolve within the trusted
+installation. It blocks arbitrary plugin imports, hosted AI calls, custom AI
+endpoints, implicit gravity-model downloads, full run logs, full review stores,
+raw Monte Carlo payloads, and non-summary AI report packets by default.
+Exceptions require an explicit opt-in for the relevant boundary. The cFS/SIL
+socket block applies to loopback UDP as well. An isolated test requires both
+the sealed-policy exception and any applicable adapter-level authorization.
 
 External paths, external AI prompt files, custom AI endpoints, forwarding hosted
 provider API keys to custom endpoints, and insecure custom AI endpoints all require explicit opt-in flags or environment
@@ -114,6 +114,7 @@ python -m pip_audit
 Generate supply-chain evidence for procurement review with:
 
 ```bash
+mkdir -p outputs/supply_chain
 python -m pip install -c constraints/py311.txt ".[cross-platform]" --report outputs/supply_chain/pip-install-report.json
 python -m pip check > outputs/supply_chain/pip-check.txt
 python tools/generate_dependency_evidence.py --install-report outputs/supply_chain/pip-install-report.json --constraints constraints/py311.txt --output outputs/supply_chain/wheel-inventory.json
@@ -121,6 +122,10 @@ python tools/generate_python_sbom.py --output outputs/supply_chain/sbom.cdx.json
 python -m pip freeze --all > outputs/supply_chain/python-freeze.txt
 python -m pip_audit --format json --output outputs/supply_chain/pip-audit.json
 ```
+
+Run the example in a Python 3.11 environment or select the constraint file for
+the interpreter being evaluated. The release gate separately audits the exact
+resolved full profile in an isolated environment.
 
 See:
 

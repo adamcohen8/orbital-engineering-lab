@@ -226,30 +226,41 @@ def audit_eop_series(
 
 def _parse_finals2000a(lines: Iterable[str]) -> Iterable[EopRecord]:
     for line_number, line in enumerate(lines, start=1):
-        if not line.strip() or len(line) < 68:
+        # The full USNO file ends with date/MJD rows beyond the prediction horizon.
+        if not line[15:].strip():
             continue
         try:
             mjd = float(line[7:15])
         except ValueError:
             continue
-        bulletin_b = len(line) >= 185 and all(line[start:stop].strip() for start, stop in ((134, 144), (144, 154), (154, 165)))
+        if len(line) < 68:
+            raise EopError(f"Invalid finals2000A numeric field on line {line_number}.")
+        final_pole_ut1 = (line[134:144], line[144:154], line[154:165])
+        use_final_pole_ut1 = len(line) >= 165 and all(field.strip() for field in final_pole_ut1)
+        # Both bulletins report IAU 2000A celestial pole offsets in mas.
+        rapid_dx, rapid_dy = line[97:106].strip(), line[116:125].strip()
+        final_dx, final_dy = line[165:175].strip(), line[175:185].strip()
+        uses_rapid_offsets = bool((not final_dx and rapid_dx) or (not final_dy and rapid_dy))
         try:
-            if bulletin_b:
-                xp, yp, dut1 = float(line[134:144]), float(line[144:154]), float(line[154:165])
-                ddpsi = _optional_float(line[165:175], 0.0)
-                ddeps = _optional_float(line[175:185], 0.0)
-                quality = "observed-final"
+            if use_final_pole_ut1:
+                xp, yp, dut1 = map(float, final_pole_ut1)
+                flags = set()
             else:
                 xp, yp, dut1 = float(line[18:27]), float(line[37:46]), float(line[58:68])
-                ddpsi = 0.0
-                ddeps = 0.0
-                flags = {line[index : index + 1] for index in (16, 57, 95)}
-                quality = "predicted" if "P" in flags else "observed-rapid"
-            dx = _optional_float(line[97:106], 0.0)
-            dy = _optional_float(line[116:125], 0.0)
+                flags = {line[16:17], line[57:58]}
+            if uses_rapid_offsets:
+                flags.add(line[95:96])
+            dx = _optional_float(final_dx or rapid_dx, 0.0)
+            dy = _optional_float(final_dy or rapid_dy, 0.0)
             lod = _optional_float(line[79:86], math.nan)
         except ValueError as exc:
             raise EopError(f"Invalid finals2000A numeric field on line {line_number}.") from exc
+        if "P" in flags:
+            quality = "predicted"
+        elif flags:
+            quality = "observed-rapid"
+        else:
+            quality = "observed-final"
         record = EopRecord(
             mjd_utc=mjd,
             xp_arcsec=xp,
@@ -259,8 +270,6 @@ def _parse_finals2000a(lines: Iterable[str]) -> Iterable[EopRecord]:
             dy_mas=dy,
             lod_ms=None if math.isnan(lod) else lod,
             quality=quality,
-            ddpsi_mas=ddpsi,
-            ddeps_mas=ddeps,
         )
         _validate_record(record, line_number)
         yield record

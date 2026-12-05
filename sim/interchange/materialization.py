@@ -857,8 +857,20 @@ def _onp_compatibility_errors(product: Mapping[str, Any]) -> list[dict[str, str]
 
 def _continued_object_specs(payload: Mapping[str, Any]) -> dict[str, Any]:
     specs = deepcopy(dict(payload.get("object_specs", {}) or {}))
-    if any(dict(specs.get(name, {}) or {}).get("enabled", False) for name in ("thermal", "power")):
-        raise ValueError("Thermal/power continuation requires a resource-state handoff; this product cannot restore it.")
+    for name in ("thermal", "power"):
+        block = specs.get(name)
+        if block is None:
+            continue
+        if not isinstance(block, Mapping):
+            raise ValueError(f"{name} resource block must be an object when supplied.")
+        enabled = block.get("enabled", False)
+        if not isinstance(enabled, bool):
+            raise ValueError(f"{name}.enabled must be a boolean when supplied.")
+        if enabled:
+            raise ValueError(
+                "Thermal/power continuation requires a resource-state handoff; "
+                "this product cannot restore it."
+            )
     resource = dict(payload.get("resource_state", {}) or {})
     if not resource:
         return specs

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import pytest
 import yaml
 
 import sim.agent_task.runner as agent_task_runner
-from sim.agent_task import compare_configs, create_plot, inspect_output, list_plot_recipes, run_recipe
+from sim.agent_task import compare_configs, compare_outputs, create_plot, inspect_output, list_plot_recipes, run_recipe
 from sim.agent_task.failures import diagnose_failure
 from sim.agent_task.models import (
     AGENT_TASK_MATURITY_LEVELS,
@@ -22,6 +23,7 @@ from sim.agent_task.models import (
 from sim.agent_task.plot_recipes import get_plot_recipe
 from sim.agent_task.recipes import list_recipes
 from sim.agent_task.semantics import list_semantic_metrics
+from sim.api import SimulationConfig, SimulationWorkspace
 from sim.execution import run_simulation_config_file
 from sim.review.plot_recipes import REVIEW_PLOT_RECIPES
 from sim.review.queries import SAVED_REVIEW_QUERIES, SavedReviewQuery
@@ -167,6 +169,34 @@ def test_agent_task_prepared_config_cache_requires_exact_file_bytes(tmp_path: Pa
 
     with pytest.raises(RuntimeError, match="changed after validation"):
         agent_task_runner._run_prepared_config(task_path)
+
+
+def test_agent_task_materializes_a_source_relative_preset_for_replay(tmp_path: Path) -> None:
+    source_dir = tmp_path / "source"
+    source_dir.mkdir()
+    source = source_dir / "scenario.yaml"
+    data = _review_store_config(source_dir / "outputs")
+    data["objects"]["target"]["preset"] = "local-spacecraft.yaml"
+    del data["objects"]["target"]["specs"]
+    (source_dir / "local-spacecraft.yaml").write_text("specs:\n  mass_kg: 175.0\n", encoding="utf-8")
+    source.write_text(yaml.safe_dump(data), encoding="utf-8")
+
+    prepared = agent_task_runner._prepare_config(source, tmp_path / "prepared", label="base")
+    task_path = Path(prepared["config_path"])
+    try:
+        cached = agent_task_runner._guarded_prepared_config(task_path)
+        assert cached is not None
+        assert SimulationWorkspace().validate_safe(task_path)["ok"]
+        reloaded = SimulationConfig.from_yaml(task_path).to_dict()
+        assert reloaded["objects"]["target"]["specs"]["mass_kg"] == 175.0
+        assert reloaded["outputs"]["review"]["enabled"] is True
+        assert cached.to_dict() == reloaded
+        assert prepared["source_config_sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert prepared["normalized_config_sha256"] == hashlib.sha256(
+            json.dumps(reloaded, sort_keys=True, separators=(",", ":"), allow_nan=False, default=str).encode()
+        ).hexdigest()
+    finally:
+        agent_task_runner._discard_prepared_config(task_path)
 
 
 def test_agent_task_recipe_with_plots_writes_plot_summary(tmp_path: Path, monkeypatch) -> None:
@@ -396,6 +426,47 @@ def test_agent_task_compare_configs_writes_metric_deltas(tmp_path: Path) -> None
     assert (tmp_path / "compare" / "agent_evidence_packet.json").is_file()
 
 
+def test_completed_run_comparison_omits_metrics_from_truncated_queries(tmp_path: Path) -> None:
+    source_config = ROOT / "agents" / "examples" / "public_agent_single_satellite.yaml"
+    scenario = yaml.safe_load(source_config.read_text(encoding="utf-8"))
+    scenario["simulator"]["dynamics"]["orbit"].update(j2=True, numeric_backend="python")
+    configs = []
+    for label, initial_a_km in (("base", 7000.0), ("candidate", 7100.0)):
+        scenario["objects"]["target"]["initial_state"]["coes"]["a_km"] = initial_a_km
+        config_path = tmp_path / f"{label}.yaml"
+        config_path.write_text(yaml.safe_dump(scenario), encoding="utf-8")
+        configs.append(config_path)
+
+    outdir = tmp_path / "comparison"
+    axis_metric = "final_semi_major_axis_km"
+    radius_metric = "final_radius_km"
+    metrics = (axis_metric, radius_metric)
+    full = compare_configs(*configs, output_dir=outdir, metric_names=metrics)
+    assert full["comparison"]["summary"]["complete"] is True
+    for label in ("base", "candidate"):
+        elements = next(
+            query for query in full["review"][label]["queries"]
+            if query["name"] == "object_orbital_elements_first_last"
+        )
+        initial, final = elements["rows"]
+        assert initial["time_s"] < final["time_s"]
+        assert initial["a_km"] != final["a_km"]
+        assert full["comparison"]["metrics"][label][axis_metric] == final["a_km"]
+
+    bounded = compare_outputs(outdir / "base", outdir / "candidate", metric_names=metrics, max_rows=1)
+    assert bounded["status"] == "partial"
+    assert bounded["summary"]["missing_value_metrics"] == [axis_metric]
+    assert axis_metric not in bounded["metrics"]["base"]
+    assert axis_metric not in bounded["metrics"]["candidate"]
+    assert bounded["deltas"] == {radius_metric: full["comparison"]["deltas"][radius_metric]}
+    metric_status = {row["name"]: row for row in bounded["metric_status"]}
+    assert metric_status[axis_metric]["query_status_by_label"] == {
+        "base": "truncated", "candidate": "truncated",
+    }
+    assert metric_status[axis_metric]["reason"] == "source_query_truncated"
+    assert metric_status[axis_metric]["delta_available"] is False
+
+
 def test_agent_task_compare_runs_requested_semantic_query_but_flags_non_scalar_metric(tmp_path: Path) -> None:
     base_cfg = _write_config(tmp_path / "base.yaml", tmp_path / "base_source")
     candidate_cfg = _write_config(tmp_path / "candidate.yaml", tmp_path / "candidate_source")
@@ -479,6 +550,52 @@ def test_agent_task_compare_propagates_partial_inspection(monkeypatch, tmp_path:
     assert payload["comparison"]["summary"]["partial_inspections"] == ["candidate"]
     assert payload["evidence_summary"]["comparison_complete"] is False
     assert payload["evidence_summary"]["ready_to_cite"] is False
+
+
+@pytest.mark.parametrize(
+    ("failed_label", "phase"), [("base", "run"), ("candidate", "run"), ("candidate", "inspection")]
+)
+def test_compare_failure_preserves_attempted_runs_and_cleans_prepared_cache(
+    monkeypatch, tmp_path, failed_label, phase
+):
+    base_cfg = _write_config(tmp_path / "base.yaml", tmp_path / "base_source")
+    candidate_cfg = _write_config(tmp_path / "candidate.yaml", tmp_path / "candidate_source")
+    output = tmp_path / "compare"
+    attempted = []
+
+    def execute(path):
+        label = Path(path).parent.name
+        attempted.append(label)
+        if label == failed_label and phase == "run":
+            raise RuntimeError("injected comparison run failure")
+        return {"summary": {"scenario_name": label}}
+
+    def inspect(path, **_kwargs):
+        if Path(path).name == failed_label and phase == "inspection":
+            raise RuntimeError("injected comparison inspection failure")
+        return {"status": "completed"}
+
+    monkeypatch.setattr(agent_task_runner, "_run_prepared_config", execute)
+    monkeypatch.setattr(agent_task_runner, "inspect_output", inspect)
+    packet = compare_configs(base_cfg, candidate_cfg, output_dir=output)
+
+    assert packet["status"] == "failed"
+    assert attempted == (["base"] if failed_label == "base" else ["base", "candidate"])
+    assert set(packet["run"]) == set(attempted)
+    failed = packet["run"][failed_label]
+    if phase == "run":
+        assert failed == {"error": "injected comparison run failure"}
+    else:
+        assert failed["summary"] == {"scenario_name": failed_label}
+        assert failed["inspection_error"] == "injected comparison inspection failure"
+    if failed_label == "candidate":
+        assert packet["run"]["base"]["summary"] == {"scenario_name": "base"}
+    assert not packet["evidence_summary"]["ready_to_cite"]
+    assert json.loads(Path(packet["packet_path"]).read_text(encoding="utf-8"))["run"] == packet["run"]
+    for label in ("base", "candidate"):
+        path = str(output / label / "agent_task_config.yaml")
+        assert path not in agent_task_runner._PREPARED_CONFIG_CACHE
+        assert path not in agent_task_runner._EXPECTED_PREPARED_CONFIG_DIGESTS
 
 
 def test_saved_query_rows_flag_empty_result_policy(monkeypatch) -> None:

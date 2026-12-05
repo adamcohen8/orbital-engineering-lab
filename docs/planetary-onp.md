@@ -36,6 +36,18 @@ IAU rotation to those coefficients. The GMM-2B radius 3397 km and GM
 are separate from the atmosphere's 3396.19/3376.20 km navigation ellipsoid and
 from the default point-mass GM.
 
+## Inspect a model before authoring
+
+`sim.dynamics.planetary.preparation.planetary_model_catalog()` reports the
+Schwarzschild setting path and whether the installed native extension supports
+it. Select a profile by primary and gravity model to read the effective GM
+(km³/s²), bundled rotation datasets, and their common inclusive date range.
+For example, Mars point mass and Mars GMM-2B have different GMs.
+Dates in the catalog and coverage errors are on the TDB calendar. The scenario
+start epoch is still supplied in UTC. With custom frames or ephemerides,
+validate the selected files to check their actual bounds. A rejected interval
+identifies the limiting dataset and the requested and supported dates.
+
 ## Build and run
 
 Follow [Building public native source](native-source-build.md) to install the
@@ -86,8 +98,9 @@ required. Elliptic COEs require explicit semimajor axis and
 parabolic studies use Cartesian initialization. Existing COE aliases are
 preserved. Earth ECI states, altitude-derived Earth orbit defaults and TLE/OGP
 initialization are rejected. RK4, RKF78, DOPRI5 and the `adaptive` DOPRI5 alias
-are available. `orbit_substep_s` limits segments when supplied; positive
-`adaptive_atol`/`adaptive_rtol` retain existing component units km and km/s.
+are available. `orbit_substep_s` limits segments when supplied. The positive
+scalar `adaptive_atol` is applied in each component's native unit (km or km/s).
+`adaptive_rtol` is a positive dimensionless relative tolerance.
 
 ## Bring your own environment
 
@@ -183,14 +196,66 @@ The archived IAU 1991/2000 definitions are admitted only inside the declared
 claim. Frames use `r_B=R r_I`, `v_B=R v_I+dR/dt r_I`; native regular solid
 harmonics avoid longitude/latitude singularities at the poles.
 
+## Passive attitude around a planetary primary
+
+Every supported primary can advance a rigid body's orientation and spin alongside its
+orbit. Enable `simulator.dynamics.attitude.enabled` and supply the object's body-frame
+inertia about its mass center. For example, these sections enable gravity-gradient
+torque on a Saturn-centered object (moments in kg m²; initial spin in rad/s).
+
+```yaml
+simulator:
+  central_body: saturn
+  dynamics:
+    attitude:
+      enabled: true
+      attitude_substep_s: 5
+      disturbance_torques: {gravity_gradient: true}
+objects:
+  probe:
+    specs:
+      mass_properties:
+        inertia_reference_point: center_of_mass
+        inertia_kg_m2: [[2, 0, 0], [0, 3, 0], [0, 0, 4]]
+    initial_state:
+      attitude_quat_bn: [1, 0, 0, 0]
+      angular_rate_body_rad_s: [0, 0, 0.001]
+```
+
+The scalar-first quaternion maps J2000 inertial vectors into spacecraft body axes.
+Spin components are in spacecraft body axes. Planetary attitude advances the
+quaternion and Euler body rates with RK4 and normalizes the quaternion after
+each attitude substep. With a disturbance enabled, the native orbit supplies
+the start, midpoint and endpoint states for that substep via two half-step
+propagations. Free-spin runs with all disturbances off keep the orbit's
+configured stepping. Reduce the attitude substep to check convergence of spin
+and orbital forcing. All disturbance torques default to off.
+
+| Disturbance switch | Inputs and physical model |
+| --- | --- |
+| `gravity_gradient` | Monopole tide using the selected gravity dataset's effective GM, the instantaneous primary-relative position, and the full inertia tensor. Higher-degree gravity-gradient torques are outside this model. |
+| `drag` | Enable planetary drag and supply `specs.drag_cp_offset_body_m`. Uses the selected atmosphere, wind and rotating frame through the orbit model's drag force. |
+| `srp` | Enable planetary SRP and supply `specs.srp_cp_offset_body_m`. Uses the orbit model's Sun direction, distance and selected eclipse model. In a heliocentric case the Sun is the origin. |
+| `magnetic` | Supply `specs.magnetic_dipole_body_a_m2` and `simulator.planetary.magnetic_field` with `model: centered_dipole`, the matching `body_id`, gravity rotation `frame_id`, and a three-component `dipole_t_m3` in that primary-fixed frame. The field rotates with the primary and falls as inverse radius cubed. Supply coefficients appropriate to the body and epoch. |
+
+Pressure offsets are vectors **from the spacecraft mass center to the center
+of pressure** in body-axis meters. The pressure forces keep the planetary
+model's constant effective areas. The magnetic field is an explicitly supplied
+idealized centered dipole. A measured field map or space-weather model would
+require a different field provider.
+
+A standard review store records `planetary_attitude` for enabled runs. Join
+it to `planetary_state` on `(object_id, sample_index)` for simultaneous orbit,
+quaternion, spin, and individual instantaneous torque vectors in N m. Compact
+review omits sample rows. With attitude disabled, the initial orientation and
+spin in the full state history stay fixed, and there are no propagated attitude rows.
+
 ## Atmosphere and drag
 
 The default atmosphere is `none`. Drag requires an explicit atmosphere and
 positive constant `cd` and `drag_area_m2`; mass is fixed.
 The planetary path requires one fixed total `specs.mass_kg`; it rejects
 `dry_mass_kg` and `fuel_mass_kg` instead of silently ignoring them.
-Initial quaternion and angular-rate values are preserved as fixed state when
-attitude propagation is disabled; no planetary attitude dynamics are implied.
 Wind is Cartesian m/s in the selected rotating body frame. Rotation is included once through `dR/dt`;
 relative flow is `R.T @ (R @ v + dR/dt @ r - wind/1000)`. Native drag converts
 m/s² to km/s² explicitly. Attitude/projected-area coupling, lift, gas-surface
@@ -265,7 +330,15 @@ Cannonball SRP uses 1361 W/m² at 1 au and inverse-square spacecraft–Sun dista
 with positive fixed `cr` and `srp_area_m2`. Shadow choices are `none` or a primary
 reference-sphere cylindrical model. Sun-centered SRP uses a source at zero;
 the Sun cannot eclipse itself. Solar harmonics, neutral drag, corona/plasma,
-relativity and other occulting bodies are explicitly unsupported.
+and other occulting bodies are unsupported.
+
+Set `simulator.dynamics.orbit.schwarzschild.enabled: true` to add the leading
+weak-field relativistic acceleration of the selected primary. Every supported
+primary uses the same setting, which defaults off. Each integrator stage uses
+the primary-relative inertial position and velocity and the GM of the selected
+gravity model, including its dataset GM when using harmonics. The planetary
+review force breakdown records the contribution as `schwarzschild`. Spin,
+relativistic third-body interactions and clock effects are outside this model.
 
 ## Evidence and compatibility
 
@@ -336,3 +409,110 @@ separately using matched baseline and final inputs and deterministic hashes.
 
 Data sources and transformation rules are in
 [the planetary data inventory](../sim/dynamics/planetary/data/README.md).
+
+### Sampling a periapse or apoapse
+
+Given a passive planetary runtime from `create_runtime`, a checkpoint on its
+trajectory, and a short interval bracketing one extremum, sample the selected
+primary's radial-speed zero crossing with the configured orbit and attitude
+dynamics. Each trial starts at the same checkpoint. Its time must be at or
+before the start of the bracket.
+
+```python
+sample = runtime.dynamics.sample_apsis(
+    checkpoint, (t0_s, t1_s), kind="periapse", nominal_time_s=predicted_s,
+)
+if sample is not None:
+    event_time_s = sample.event_time_s
+    signed_shift_s = sample.timing_residual_s  # event minus prediction
+    attitude_at_event = sample.state.attitude_quat_bn
+    spin_at_event = sample.state.angular_rate_body_rad_s
+```
+
+The state contains the simultaneous primary-relative position and velocity,
+native scalar-first quaternion, body angular rate, and mass. A positive residual
+means the event occurred late. Without a prediction the residual is `None`.
+`root_bracket_s` bounds the numerical crossing on this propagated trajectory.
+Check integration error separately by refining the propagation step. Brackets
+use elapsed seconds, exclude their left endpoint, and include their right.
+Scan adjacent intervals short enough to isolate one extremum each. A missing
+crossing or radial speeds unresolved at both endpoints returns `None`. Circular
+orbits have no isolated apsis. Set `radial_noise_floor_km_s` to the radial-speed
+noise level if needed.
+
+For another deterministic primary-centered trajectory, including Earth, use
+`sim.analysis.apsis.sample_apsis(state_at_time, (t0_s, t1_s), kind="apoapse")`
+with a repeatable OEL state evaluator on that trajectory. Always use the same
+inertial origin, native dynamics and clock throughout the bracket.
+
+### Diurnal Yarkovsky acceleration
+
+For a Sun-centered trajectory, select each homogeneous spherical body by its
+object ID. The inertial pole is a fixed right-handed spin direction. Supply the
+sphere's total mass in its ordinary object specs. OEL uses its radius and mass
+to derive the density for heat conduction and the area-to-mass ratio for recoil.
+
+```yaml
+simulator:
+  planetary:
+    yarkovsky:
+      asteroid:
+        radius_m: 1.0
+        conductivity_w_m_k: 0.0015
+        specific_heat_j_kg_k: 680
+        rotation_period_s: 1000
+        spin_axis_j2000: [0, 0, 1]
+        absorptivity: 0.9
+        emissivity: 0.9
+        solar_flux_1au_w_m2: 1361  # optional
+```
+
+The finite-sphere solution uses the steady periodic heat equation, linearized
+surface emission about the global equilibrium temperature, and Lambertian
+thermal emission. It updates the incident inverse-square flux at each
+integration stage. The named force component `yarkovsky` is the thermal recoil
+in J2000 km/s². Direct SRP is selected independently. The model assumes
+slowly varying illumination over a rotation and, in diurnal-only mode, treats the axial illumination as static.
+[Vokrouhlický (1998)](https://astro.mff.cuni.cz/davok/papers/v98_aaI.pdf)
+
+### Seasonal Yarkovsky acceleration
+
+Set `seasonal: true` on the same per-object material to include the seasonal
+thermal dipole. Set `diurnal: false` for a seasonal-only study. The default is
+diurnal only. A rotation period is optional for a seasonal-only body. Use a
+heliocentric bound orbit with a defined orbital plane and a fixed spin pole.
+
+The seasonal solution uses the linear periodic heat equation for a homogeneous
+sphere. At each stage it evaluates the local circular frequency
+`sqrt(GM/r³)`, the local absorbed flux, and the delayed projection of solar
+illumination on the pole. Its separate `seasonal_yarkovsky` component includes
+the full axial response. In combined mode the diurnal component contains the
+equatorial response, so axial heating is counted once. Pole reversal leaves the
+seasonal force unchanged. At zero tilt the seasonal component vanishes.
+
+Use this approximation for circular or slowly migrating nearly circular orbits
+with steady periodic illumination. Eccentric-orbit forcing harmonics, thermal
+transients, eclipses, surface roughness and irregular shapes are outside its
+scope. The model does not require calendar-long propagation to sample a local
+force at another orbital radius. [Rubincam (1998)](https://doi.org/10.1029/97JE03034)
+
+### Sample an object's forces at one epoch
+
+Call the public Python API with a validated planetary config. The sample
+contains the native total and each named acceleration in km/s², its force in
+newtons, and the mass used for conversion. It records the primary, frame,
+ordered axes, initial UTC Julian date, elapsed TAI seconds and evaluation state.
+
+```python
+from sim.api import load_simulation_yaml, sample_planetary_forces
+
+cfg = load_simulation_yaml("configs/sun_centered_srp.yaml")
+sample = sample_planetary_forces(cfg, "probe", frame="RTN")
+radial_force_N = sample["components"]["srp"]["force_N"][0]
+```
+
+The default frame is primary-relative J2000. RTN uses the instantaneous radial
+axis, the orbit normal along position cross velocity, and the transverse axis
+completing the right-handed basis. RTN requires nonzero angular momentum.
+At another epoch pass both `t_s` and `state_j2000=[x, y, z, vx, vy, vz]` in
+km and km/s. The sampler evaluates that state directly.

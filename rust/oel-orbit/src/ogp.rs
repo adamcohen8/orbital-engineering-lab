@@ -477,7 +477,7 @@ mod tests {
         let elements = high_eccentric_resonant_elements();
         let mut reused = Propagator::new(elements).unwrap();
 
-        reused.propagate(0.0).unwrap();
+        reused.propagate(60.0).unwrap();
         let error = reused.propagate(600_000.0).unwrap_err();
         assert!(error.contains("semi-latus rectum is negative"), "{error}");
 
@@ -505,7 +505,7 @@ mod tests {
             elements.mean_anomaly_deg,
             elements.bstar,
         ];
-        let batch = propagate_batch(&values, &[0.0, 600_000.0, 500_000.0], 3).unwrap();
+        let batch = propagate_batch(&values, &[60.0, 600_000.0, 500_000.0], 3).unwrap();
 
         assert_eq!(batch.errors.len(), 1);
         assert_eq!(batch.errors[0].0, 1);

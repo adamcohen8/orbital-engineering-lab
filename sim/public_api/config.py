@@ -10,6 +10,7 @@ from sim.config import (
     load_simulation_yaml,
     scenario_config_from_dict,
 )
+from sim.config.scenario.primitives import _parse_int
 from sim.scenarios import ScenarioBuilder as ScenarioBuilder
 from sim.scenarios import ValidationIssue as ValidationIssue
 from sim.security import ConfigPathPolicy
@@ -43,15 +44,10 @@ def _canonicalize_api_config_dict(data: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("monte_carlo.parallel_enabled must be a boolean true/false value.")
         def _legacy_integer(name: str, default: int) -> int:
             value = legacy_mc.get(name, default)
-            if isinstance(value, bool):
-                raise ValueError(f"monte_carlo.{name} must be an integer.")
             try:
-                parsed = float(value)
-            except (TypeError, ValueError) as exc:
+                return _parse_int(value, f"monte_carlo.{name}")
+            except ValueError as exc:
                 raise ValueError(f"monte_carlo.{name} must be an integer.") from exc
-            if not parsed.is_integer():
-                raise ValueError(f"monte_carlo.{name} must be an integer.")
-            return int(parsed)
         variations = [
             dict(variation) if isinstance(variation, dict) else variation
             for variation in (legacy_mc.get("variations", []) or [])

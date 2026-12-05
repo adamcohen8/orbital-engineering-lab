@@ -188,6 +188,11 @@ J2000 Sun ephemeris into the same Earth-fixed frame used for density longitude.
 Explicit and sampled Sun inputs follow the normal ephemeris precedence and
 coverage rules. `nrlmsise00_lst_hr` overrides this geometry; a custom density
 callable retains ownership of its inputs. Weather day and seconds remain UTC.
+When reading an SW-All table, NRLMSISE-00 uses the current UTC three-hour Ap
+bin, the three previous bins, and the averages for 12–33 and 36–57 hours
+earlier. The maintained MSIS-86 profile uses daily Ap (switch 9 set to +1).
+An explicit `msis86_ap` overrides the table's daily value.
+
 At the rotation axis, solar time follows the longitude convention returned by
 the geodetic conversion. The Python, optional Numba, and optional Rust paths
 share this input contract. MSIS-86 retains its legacy solar-time convention.
@@ -236,12 +241,17 @@ a_srp = -(P_srp * distance_scale * Cr * A / m) *
         shadow_factor * sun_dir_sc_eci
 ```
 
-`P_srp` defaults to solar irradiance divided by the speed of light and can be
-overridden with `srp_pressure_n_m2` or `solar_irradiance_w_m2`. The area is
+With resolved Sun position, the distance scale is `(1 AU / distance)^2`
+using the spacecraft-to-Sun distance. `P_srp` defaults to solar irradiance
+divided by the speed of light and can be overridden with
+`srp_pressure_n_m2` or `solar_irradiance_w_m2`. The area is
 `srp_area_m2` when supplied, otherwise the object reference area. Sun geometry
 comes from explicit environment vectors, configured ephemerides, or analytic
 Sun/Moon models. Shadowing uses `srp_shadow_model`, with `conical` as the
 normal model and `cylindrical` or `none` available for simpler cases.
+The conical model checks the apparent solar disc across the terminator.
+`conical_ellipsoid` evaluates the WGS84 limb and tests the observer against
+the oblate surface. It approximates the overlap using circular apparent discs.
 
 ## Third Bodies And Ephemerides
 
@@ -272,6 +282,30 @@ available local data and dependencies.
 the Sun and Moon booleans. Planetary third bodies require direct API/plugin
 use or workflow-specific wiring.
 
+## Aerodynamic heating
+
+Enable `simulator.dynamics.aerodynamic_heating.enabled` to record convective
+stagnation-point heating throughout an Earth flight. The optional `object_ids`
+selects enabled vehicles and defaults to all of them. Rocket samples use the
+active rocket force model's atmosphere and geodesy at the recorded state and
+timestamp. Detailed rocket aero includes configured wind. The orbital drag
+fallback uses atmospheric rotation and its configured density override. A spacecraft uses its atmospheric drag inputs.
+Set the vehicle nose radius under `objects.<id>.specs.aero.nose_radius_m`.
+
+The full payload's `aerodynamic_heating_by_object` contains density,
+air-relative speed, dynamic pressure, heat flux (`heat_rate_w_m2`) and cumulative
+incident heat per unit area (`heat_load_j_m2`). The compact summary records
+each vehicle's peak flux and final cumulative load. Enable
+`outputs.stats.save_history_npz` for these arrays in a saved compact run.
+The existing re-entry heat coefficient and numeric backend apply to both
+diagnostics. The phase-independent history starts at the vehicle's first sample.
+Enabling re-entry as well gives a second heat load accumulated over its selected
+altitude window. Entry detection and stop conditions use that window.
+
+Heat flux describes energy incident per unit area per second. Material
+temperature requires a separate thermal response and a defined heated surface.
+The spacecraft thermal model does not automatically absorb this flux.
+
 ## Re-Entry Diagnostics
 
 Re-entry diagnostics are configured separately from the orbit force model:
@@ -301,8 +335,12 @@ a_drag_load = q * Cd * A_drag / m
 a_lift_load = q * |Cl| * A_lift / m
 g_load = hypot(a_drag_load, a_lift_load) / g0
 heat_rate = k * sqrt(rho / nose_radius_m) * |v_rel|^3
-heat_load += heat_rate * dt
+heat_load += 0.5 * (previous_heat_rate + heat_rate) * dt
 ```
+
+These diagnostics use SI, including metres per second for `v_rel`. If no
+previous heat-rate sample is available, the current rate supplies both terms
+of the heat-load increment.
 
 Optional termination checks can stop a run on entry, minimum altitude, maximum
 dynamic pressure, drag deceleration, g-load, heat rate, or heat load. These are

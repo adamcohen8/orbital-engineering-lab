@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import signal
 import subprocess
 import sys
 import tempfile
@@ -87,9 +86,15 @@ def main() -> int:
     parser.add_argument("--config", type=str, default="configs/cfs_sil_single_sat.yaml")
     parser.add_argument("--allow-non-loopback", action="store_true")
     args = parser.parse_args()
+    for option, value, compatibility_default in (
+        ("--mock-mode", args.mock_mode, "hold"),
+        ("--accel-mag-km-s2", args.accel_mag_km_s2, 2e-6),
+        ("--desired-quat-bn", args.desired_quat_bn, [1.0, 0.0, 0.0, 0.0]),
+    ):
+        if value != compatibility_default:
+            parser.error(f"{option} cannot override the maintained v2 mock reference controller.")
 
     root = _repo_root()
-    mock_script = root / "integrations" / "cfs_sil" / "mock_cfs_v2_endpoint.py"
     sim_script = root / "run_simulation.py"
     config_path = Path(args.config)
     if not config_path.is_absolute():
@@ -104,22 +109,21 @@ def main() -> int:
         allow_non_loopback=bool(args.allow_non_loopback),
     )
 
-    mock_cmd = _build_cmd(
+    mock_cmd = [
         py,
-        mock_script,
-        [
-            "--bind-host",
-            args.bind_host,
-            "--bind-port",
-            str(args.mock_port),
-            "--att-kp",
-            str(args.att_kp),
-            "--att-kd",
-            str(args.att_kd),
-            "--max-torque-nm",
-            str(args.max_torque_nm),
-        ],
-    )
+        "-m",
+        "integrations.cfs_sil.mock_cfs_v2_endpoint",
+        "--bind-host",
+        args.bind_host,
+        "--bind-port",
+        str(args.mock_port),
+        "--att-kp",
+        str(args.att_kp),
+        "--att-kd",
+        str(args.att_kd),
+        "--max-torque-nm",
+        str(args.max_torque_nm),
+    ]
     sim_cmd = _build_cmd(
         py,
         sim_script,
@@ -129,29 +133,33 @@ def main() -> int:
         ],
     )
 
-    print("Starting mock cFS endpoint...")
-    mock_proc = subprocess.Popen(mock_cmd)
-    time.sleep(0.4)
-
-    print("Starting simulator loop...")
-    sim_rc = 1
+    mock_proc = None
     try:
-        sim_rc = subprocess.call(sim_cmd)
-    finally:
-        if mock_proc.poll() is None:
-            print("Stopping mock cFS endpoint...")
-            mock_proc.terminate()
-            try:
-                mock_proc.wait(timeout=3.0)
-            except subprocess.TimeoutExpired:
-                mock_proc.send_signal(signal.SIGKILL)
-                mock_proc.wait(timeout=2.0)
-        try:
-            sim_config_path.unlink()
-        except OSError:
-            pass
+        print("Starting mock cFS endpoint...")
+        mock_proc = subprocess.Popen(mock_cmd, cwd=root)
+        time.sleep(0.4)
+        mock_rc = mock_proc.poll()
+        if mock_rc is not None:
+            print(f"Mock cFS endpoint exited before simulator startup (status {mock_rc}).", file=sys.stderr)
+            return mock_rc or 1
 
-    return int(sim_rc)
+        print("Starting simulator loop...")
+        return subprocess.call(sim_cmd)
+    finally:
+        try:
+            if mock_proc is not None and mock_proc.poll() is None:
+                print("Stopping mock cFS endpoint...")
+                mock_proc.terminate()
+                try:
+                    mock_proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    mock_proc.kill()
+                    mock_proc.wait(timeout=2.0)
+        finally:
+            try:
+                sim_config_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

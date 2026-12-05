@@ -23,10 +23,15 @@ from sim.analysis.healpix import (
     healpix_npix,
 )
 from sim.analysis.observer_target_geometry import evaluate_surface_targets_ecef
-from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
-from sim.numeric_backend import normalize_numeric_backend
+from sim.dynamics.orbit.frames import (
+    FRAME_MODEL_SIMPLE_GMST,
+    FrameContext,
+    eci_to_ecef_rotation_context,
+    eci_to_ecef_rotation_simple_gmst_batch,
+)
+from sim.numeric_backend import normalize_numeric_backend, validate_binary_mask
 from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM
-from sim.utils.quaternion import quaternion_to_dcm_bn
+from sim.utils.quaternion import quaternion_to_dcm_bn, quaternion_to_dcm_bn_batch
 
 GLOBAL_COVERAGE_CONTRACT_VERSION = "oel.global-earth-coverage-analysis.v0.2"
 _SUPPORTED_ORDERS = frozenset(range(5, 9))
@@ -301,10 +306,13 @@ def estimate_global_coverage_resources(
 
 
 def _validated_sparse_coverage_inputs(covered_by_sample, times_s, cell_indices):
-    mask = np.asarray(covered_by_sample, dtype=bool)
+    mask = validate_binary_mask(
+        covered_by_sample,
+        name="covered_by_sample",
+        expected_ndim=2,
+        shape_description="(samples, cells)",
+    )
     times = np.asarray(times_s, dtype=float)
-    if mask.ndim != 2:
-        raise ValueError("covered_by_sample must have shape (samples, cells).")
     if times.ndim != 1 or times.size != mask.shape[0] or times.size < 2:
         raise ValueError("times_s must match the sample dimension and contain at least two epochs.")
     if not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
@@ -317,6 +325,8 @@ def _validated_sparse_coverage_inputs(covered_by_sample, times_s, cell_indices):
         if cells.shape != (cell_count,) or cells.dtype.kind not in {"i", "u"}:
             raise ValueError("cell_indices must be an integer vector matching the cell dimension.")
         cells = cells.astype(np.int64, copy=False)
+        if np.any(cells < 0):
+            raise ValueError("cell_indices must be non-negative.")
         if cells.size > 1 and np.any(cells[1:] <= cells[:-1]):
             raise ValueError("cell_indices must be unique and strictly increasing.")
 
@@ -435,6 +445,10 @@ def _prepare_ecef_state(
     mounting_quaternion: np.ndarray,
     frame_context: FrameContext,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if frame_context.model == FRAME_MODEL_SIMPLE_GMST:
+        return _prepare_simple_gmst_ecef_state(
+            times, positions_eci, attitudes_quat_bn, mounting_quaternion, frame_context
+        )
     positions_ecef = np.empty_like(positions_eci)
     boresight_ecef = np.empty_like(positions_eci)
     sensor_to_body = quaternion_to_dcm_bn(mounting_quaternion)
@@ -446,6 +460,43 @@ def _prepare_ecef_state(
         boresight_eci = body_from_eci.T @ boresight_body
         positions_ecef[sample_index] = rotation @ positions_eci[sample_index]
         boresight_ecef[sample_index] = rotation @ boresight_eci
+    ellipsoid_level = (
+        (positions_ecef[:, 0] / WGS84_A_KM) ** 2
+        + (positions_ecef[:, 1] / WGS84_A_KM) ** 2
+        + (positions_ecef[:, 2] / WGS84_B_KM) ** 2
+    )
+    invalid = np.flatnonzero(ellipsoid_level <= 1.0)
+    if invalid.size:
+        index = int(invalid[0])
+        raise ValueError(f"Source spacecraft must be outside WGS84; sample {index} is on or inside the ellipsoid.")
+    return positions_ecef, boresight_ecef
+
+
+def _prepare_simple_gmst_ecef_state(
+    times: np.ndarray,
+    positions_eci: np.ndarray,
+    attitudes_quat_bn: np.ndarray,
+    mounting_quaternion: np.ndarray,
+    frame_context: FrameContext,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Prepare simple-GMST evidence in batches.
+
+    The simple frame has no per-sample EOP interpolation or validity boundary,
+    so its rotations and quaternion DCMs can be evaluated as one NumPy batch.
+    This retains the scalar formulas while avoiding one Python call and several
+    temporary matrices for every retained sample.
+    """
+    rotations = eci_to_ecef_rotation_simple_gmst_batch(
+        times, jd_utc_start=frame_context.jd_utc_start
+    )
+    positions_ecef = np.einsum("nij,nj->ni", rotations, positions_eci)
+    body_from_eci = quaternion_to_dcm_bn_batch(attitudes_quat_bn)
+    sensor_to_body = quaternion_to_dcm_bn(mounting_quaternion)
+    boresight_body = sensor_to_body @ np.array([0.0, 0.0, 1.0], dtype=float)
+    boresight_eci = np.einsum(
+        "nij,j->ni", body_from_eci.transpose(0, 2, 1), boresight_body
+    )
+    boresight_ecef = np.einsum("nij,nj->ni", rotations, boresight_eci)
     ellipsoid_level = (
         (positions_ecef[:, 0] / WGS84_A_KM) ** 2
         + (positions_ecef[:, 1] / WGS84_A_KM) ** 2

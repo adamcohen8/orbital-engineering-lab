@@ -456,8 +456,13 @@ def build_sensitivity_campaign(
         sweep_mode=cfg.sensitivity_sweep_mode,
         requested_trial_count=cfg.sensitivity_trial_count,
     )
-    for row in trial_parameters:
-        _apply_derived_parameters(row, cfg.sensitivity_derived_parameters)
+    if trial_parameters and cfg.sensitivity_derived_parameters:
+        compiled_derived_parameters = _compile_derived_parameters(
+            cfg.sensitivity_derived_parameters,
+            template_row=trial_parameters[0],
+        )
+        for row in trial_parameters[1:]:
+            _apply_compiled_derived_parameters(row, compiled_derived_parameters)
     campaign_digest = _digest(
         {
             "workflow_name": cfg.name,
@@ -587,31 +592,64 @@ def _validate_sensitivity_values(values: list[Any], *, name: str) -> None:
 
 
 def _apply_derived_parameters(row: dict[str, Any], derived_parameters: tuple[dict[str, Any], ...]) -> None:
+    """Compatibility wrapper that preserves the original per-row contract."""
+
+    _compile_derived_parameters(derived_parameters, template_row=row)
+
+
+def _compile_derived_parameters(
+    derived_parameters: tuple[dict[str, Any], ...],
+    *,
+    template_row: dict[str, Any],
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+    """Compile invariant additions and materialize the first row once."""
+
+    available_names = set(template_row)
+    compiled: list[tuple[str, tuple[str, ...]]] = []
     for derived in derived_parameters:
         name = str(derived.get("name", "")).strip()
         op = str(derived.get("op", "add") or "add").strip().lower()
-        terms = [str(term).strip() for term in list(derived.get("terms", []) or []) if str(term).strip()]
+        terms = tuple(
+            str(term).strip() for term in list(derived.get("terms", []) or []) if str(term).strip()
+        )
         if not name:
             raise ValueError("Every sensitivity derived parameter requires a non-empty name.")
         if op != "add":
             raise ValueError("Sensitivity derived parameters v1 supports only op: add.")
         if not terms:
             raise ValueError(f"Sensitivity derived parameter {name!r} requires terms.")
-        if name in row:
+        if name in available_names:
             raise ValueError("Sensitivity parameter and derived parameter names must be unique.")
-        missing_terms = [term for term in terms if term not in row]
+        missing_terms = [term for term in terms if term not in available_names]
         if missing_terms:
             raise ValueError(
                 f"Sensitivity derived parameter {name!r} references unknown term(s): "
                 f"{', '.join(missing_terms)}."
             )
-        try:
-            derived_value = float(sum(float(row[term]) for term in terms))
-        except (TypeError, ValueError) as exc:
-            raise ValueError(f"Sensitivity derived parameter {name!r} terms must be numeric.") from exc
-        if not np.isfinite(derived_value):
-            raise ValueError(f"Sensitivity derived parameter {name!r} must be finite.")
-        row[name] = derived_value
+        template_row[name] = _sum_derived_parameter(template_row, name=name, terms=terms)
+        compiled.append((name, terms))
+        available_names.add(name)
+    return tuple(compiled)
+
+
+def _sum_derived_parameter(row: dict[str, Any], *, name: str, terms: tuple[str, ...]) -> float:
+    try:
+        derived_value = float(sum(float(row[term]) for term in terms))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Sensitivity derived parameter {name!r} terms must be numeric.") from exc
+    if not np.isfinite(derived_value):
+        raise ValueError(f"Sensitivity derived parameter {name!r} must be finite.")
+    return derived_value
+
+
+def _apply_compiled_derived_parameters(
+    row: dict[str, Any],
+    compiled_derived_parameters: tuple[tuple[str, tuple[str, ...]], ...],
+) -> None:
+    """Apply prevalidated additions while retaining per-row numeric checks."""
+
+    for name, terms in compiled_derived_parameters:
+        row[name] = _sum_derived_parameter(row, name=name, terms=terms)
 
 
 def needs_numba_chunked_summary(result: CampaignTrialResultRecord) -> bool:

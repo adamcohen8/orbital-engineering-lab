@@ -1,6 +1,7 @@
 
 import io
 
+from sim.estimation.covariance import is_well_conditioned_covariance as _is_covariance_valid
 from sim.numeric_backend import normalize_numeric_backend
 from sim.security.output_writes import staged_output_file, write_output_text
 # ruff: noqa: F401,F403,F405,I001
@@ -1028,23 +1029,6 @@ def _ratio(numerator: float, denominator: float) -> float | None:
     if not np.isfinite(float(numerator)) or not np.isfinite(float(denominator)) or abs(float(denominator)) <= 1.0e-12:
         return None
     return float(numerator) / float(denominator)
-
-
-def _is_covariance_valid(covariance: np.ndarray | None) -> bool:
-    if covariance is None:
-        return False
-    cov = np.asarray(covariance, dtype=float)
-    if cov.ndim != 2 or cov.shape[0] != cov.shape[1] or cov.size == 0:
-        return False
-    if not np.all(np.isfinite(cov)):
-        return False
-    if not np.allclose(cov, cov.T, rtol=1e-8, atol=1e-12):
-        return False
-    eigvals = np.linalg.eigvalsh(0.5 * (cov + cov.T))
-    if np.any(eigvals < -1.0e-12):
-        return False
-    cond = np.linalg.cond(cov)
-    return bool(np.isfinite(cond) and cond < 1.0e16)
 
 
 def _parameter_bound_hits(parameter_metadata: list[dict[str, Any]], *, rel_tol: float = 1.0e-6) -> list[dict[str, Any]]:

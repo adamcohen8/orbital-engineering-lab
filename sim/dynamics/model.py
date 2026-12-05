@@ -90,15 +90,29 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             return self._step_mechanical(state, command, env, dt_s)
         if self.orbit_propagator.state_frame != "eci":
             raise ValueError("spacecraft resources currently require Earth-centered ECI dynamics")
-        count = max(1, int(np.ceil(dt_s / self.resource_model.max_step_s)))
+        substep_ratio = dt_s / self.resource_model.max_step_s
+        if not np.isfinite(substep_ratio):
+            raise ValueError("resource max_step_s is too small to subdivide the dynamics interval")
+        count = max(1, int(np.ceil(substep_ratio)))
         h = dt_s / count
+        start_s = float(state.t_s)
+        end_s = start_s + dt_s
+        clock_error = "resource timestep is too small to advance simulation time at the current epoch"
+        if not np.isfinite(end_s) or start_s + (count - 1) * h >= end_s:
+            raise ValueError(clock_error)
         current = state
         subcommand = Command(
             command.thrust_eci_km_s2, command.torque_body_nm,
             {**command.mode_flags, "delta_mass_kg": float(command.mode_flags.get("delta_mass_kg", 0.0)) / count},
         )
-        for _ in range(count):
+        for index in range(1, count + 1):
+            # Derive each endpoint from the step start so repeated additions
+            # cannot move load changes or the saved state off the owner clock.
+            endpoint_s = end_s if index == count else start_s + index * h
+            if endpoint_s <= current.t_s:
+                raise ValueError(clock_error)
             following = self._step_mechanical(current, subcommand, env, h)
+            following.t_s = endpoint_s
             following.resource_state = self.resource_model.advance(current, following, env, h)
             current = following
         return current

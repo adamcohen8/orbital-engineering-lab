@@ -1,9 +1,18 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from sim.review.workspace import ReviewWorkspace
 
 SAVED_QUERY_MATURITY_LEVELS = frozenset({"supported", "prototype", "experimental"})
+_STATE_FRAME_ORDER = {
+    "passive_final_state": "samples.object_id",
+    "object_final_state": "samples.object_id",
+    "object_state_first_last": "samples.object_id, samples.sample_index",
+}
 
 
 @dataclass(frozen=True)
@@ -26,6 +35,22 @@ class SavedReviewQuery:
             raise ValueError(f"Saved review query {self.name!r} must have a positive VM step budget.")
         if not self.source_tables:
             object.__setattr__(self, "source_tables", _infer_source_tables(self.sql))
+
+    def for_workspace(self, workspace: ReviewWorkspace) -> SavedReviewQuery:
+        """Include the recorded frame on named state queries when available."""
+        order = _STATE_FRAME_ORDER.get(self.name)
+        if order is None or "object_state_frame" in self.source_tables:
+            return self
+        if "object_state_frame" not in workspace.tables():
+            return self
+        return replace(
+            self,
+            sql=(
+                f"SELECT samples.*, frames.state_frame FROM ({self.sql}) AS samples "
+                f"LEFT JOIN object_state_frame AS frames USING (object_id) ORDER BY {order}"
+            ),
+            source_tables=tuple(sorted((*self.source_tables, "object_state_frame"))),
+        )
 
 
 def _infer_source_tables(sql: str) -> tuple[str, ...]:
@@ -61,7 +86,7 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
     ),
     "passive_final_state": SavedReviewQuery(
         name="passive_final_state",
-        description="Compatibility alias for final ECI state; the run may be passive or controlled.",
+        description="Final recorded state for passive or controlled runs, with its frame when available.",
         sql=(
             "WITH bounds AS (SELECT object_id, MAX(sample_index) AS last_i FROM object_state "
             "GROUP BY object_id) SELECT s.object_id, s.time_s, s.pos_x_eci_km, s.pos_y_eci_km, "
@@ -72,7 +97,7 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
     ),
     "object_final_state": SavedReviewQuery(
         name="object_final_state",
-        description="Final ECI state with derived radius and speed for every object.",
+        description="Final recorded state and frame, with derived radius and speed when available.",
         sql=(
             "WITH bounds AS (SELECT object_id, MAX(sample_index) AS last_i FROM object_state "
             "GROUP BY object_id) SELECT s.object_id, s.time_s, s.pos_x_eci_km, s.pos_y_eci_km, "
@@ -139,7 +164,7 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
     ),
     "object_state_first_last": SavedReviewQuery(
         name="object_state_first_last",
-        description="First and final ECI position and velocity samples for each object.",
+        description="First and final position and velocity samples, with their frame when available.",
         sql=(
             "WITH bounds AS (SELECT object_id, MIN(sample_index) AS first_i, "
             "MAX(sample_index) AS last_i FROM object_state GROUP BY object_id) "
@@ -498,6 +523,18 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
             "ORDER BY s.analysis_id"
         ),
     ),
+    "access_chain_summary": SavedReviewQuery(
+        name="access_chain_summary",
+        description="End-to-end access and redundancy durations.",
+        sql="SELECT * FROM access_chain_summary ORDER BY analysis_id",
+        allow_empty=True,
+    ),
+    "access_chain_windows": SavedReviewQuery(
+        name="access_chain_windows",
+        description="Feasible path windows with the link or sensor evidence at each boundary.",
+        sql="SELECT * FROM access_chain_windows ORDER BY analysis_id, path_id, start_s",
+        allow_empty=True,
+    ),
     "directed_link_windows": SavedReviewQuery(
         name="directed_link_windows",
         description="Directed-link availability windows with margin and refinement evidence.",
@@ -524,12 +561,14 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
         name="attitude_error_first_last",
         description="First/final attitude error for each object, from retained desired quaternions or controller telemetry.",
         sql=(
-            "WITH bounds AS (SELECT object_id, MIN(rowid) AS first_rowid, "
-            "MAX(rowid) AS last_rowid FROM attitude_error GROUP BY object_id) "
-            "SELECT a.object_id, a.sample_index, a.time_s, a.pointing_error_deg, "
-            "a.quat_error_angle_deg FROM attitude_error a JOIN bounds b "
-            "ON a.object_id = b.object_id AND a.rowid IN (b.first_rowid, b.last_rowid) "
-            "ORDER BY a.object_id, a.time_s, a.rowid"
+            "WITH ranked AS (SELECT a.object_id, a.sample_index, a.time_s, "
+            "a.pointing_error_deg, a.quat_error_angle_deg, a.rowid AS source_rowid, "
+            "ROW_NUMBER() OVER (PARTITION BY a.object_id ORDER BY a.time_s, a.sample_index, a.rowid) AS first_rank, "
+            "ROW_NUMBER() OVER (PARTITION BY a.object_id ORDER BY a.time_s DESC, a.sample_index DESC, a.rowid DESC) AS last_rank "
+            "FROM attitude_error a) "
+            "SELECT object_id, sample_index, time_s, pointing_error_deg, quat_error_angle_deg "
+            "FROM ranked WHERE first_rank = 1 OR last_rank = 1 "
+            "ORDER BY object_id, time_s, sample_index, source_rowid"
         ),
         allow_empty=True,
     ),

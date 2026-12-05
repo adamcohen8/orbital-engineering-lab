@@ -73,11 +73,13 @@ Start here when you already know the kind of work you want to run.
 | Retrieve catalog/environment data or register licensed files | [Local Data Acquisition](data-acquisition.md) |
 | Inspect completed outputs | [Review Store Contract](review-store.md) |
 | Analyze whole-Earth coverage or directed links | [Coverage And Link Scenario Analysis](coverage-link-scenario-analysis.md) |
+| Evaluate simultaneous paths through spacecraft relays | [Access Chains](coverage-link-scenario-analysis.md#access-chains) |
 | Make custom tables or plots from a run | [Custom Analysis](custom-analysis.md) |
 | Configure built-in figures | [Plotting](plotting.md) |
 | Create and QA agent-native review animations | [Animation Quality Contract](animation-quality-contract.md) |
 | View maintained plot examples | [Plot Gallery](plot-gallery.md) |
 | Understand physics model assumptions | [Physics Model Reference](physics-models.md) |
+| Propagate a passive planetary trajectory or inspect its force components | [Planetary ONP](planetary-onp.md) |
 | Explore actuator models | [Actuators](actuators.md) |
 | Select built-in controllers and command modules | [Built-In Reference GNC Library](reference-gnc.md) |
 | Configure experimental full-state EKF recovery | [Full-state innovation recovery](innovation-recovery.md) |
@@ -111,7 +113,7 @@ Start here when you already know the kind of work you want to run.
 The v1 local edition is open source and does not require a Pro license. The
 development repository also contains private material that is intentionally
 omitted from the public export, including Hosted service infrastructure and
-the Manifold, provider-driven config/report generation, IHE and Frontier/
+the OEL Manifold, provider-driven config/report generation, IHE and Frontier/
 Mendicant evaluation, Community, prototype Trainer levels, and generated
 release evidence. Use the public workflow docs for local execution and the
 Hosted client docs only for the public client/data contract.

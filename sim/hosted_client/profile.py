@@ -134,7 +134,8 @@ def _write_private_json(path: Path, value: Mapping[str, Any]) -> None:
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
             json.dump(value, stream, indent=2, sort_keys=True)
             stream.write("\n")
             stream.flush()

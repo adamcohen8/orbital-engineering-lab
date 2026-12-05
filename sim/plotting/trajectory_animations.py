@@ -9,11 +9,11 @@ from matplotlib import animation
 
 from sim.dynamics.orbit.frames import FrameContext
 from sim.plotting.animation_quality import (
-    STRICT_AGENT_ANIMATION_QUALITY,
     animation_time_decimal_places,
     fixed_time_text_width,
     format_animation_time,
     save_animation_with_quality,
+    select_bounded_animation_frames,
 )
 from sim.plotting.attitude_geometry import _symmetric_limit_from_arrays
 from sim.plotting.capability_common import _object_role_color, _play_interactive_animation
@@ -97,14 +97,9 @@ def animate_multi_ric_2d_projections(
 
     requested_stride = int(max(frame_stride, 1))
     max_frames = max(arr.shape[0] for arr in trajectories.values())
-    allowed_frames = min(
-        STRICT_AGENT_ANIMATION_QUALITY.max_frames,
-        max(2, int(np.floor(STRICT_AGENT_ANIMATION_QUALITY.max_duration_s * max(float(fps), 1.0)))),
+    frame_ids, stride = select_bounded_animation_frames(
+        max_frames, fps=float(fps), frame_stride=requested_stride
     )
-    stride = max(requested_stride, int(np.ceil(max_frames / allowed_frames)))
-    frame_ids = np.arange(0, max_frames, stride, dtype=int)
-    if frame_ids.size == 0 or frame_ids[-1] != (max_frames - 1):
-        frame_ids = np.append(frame_ids, max_frames - 1)
 
     camera_windows: dict[str, list[tuple[tuple[float, float], tuple[float, float]]]] = {}
     format_limits: dict[tuple[int, str], tuple[float, float]] = {}
@@ -178,9 +173,9 @@ def animate_multi_ric_2d_projections(
     dt = float(np.median(np.diff(t_s))) if t_s.size > 1 else 1.0
     interval_ms = 1000.0 * dt * float(stride) / max(speed_multiple, 1e-6)
     if mode in ("interactive", "both"):
-        _play_interactive_animation(fig, update=update, frame_count=int(frame_ids.size), interval_ms=interval_ms)
+        _play_interactive_animation(fig, update=update, frame_count=len(frame_ids), interval_ms=interval_ms)
     if mode in ("save", "both"):
-        ani = animation.FuncAnimation(fig, update, frames=int(frame_ids.size), interval=interval_ms, blit=False)
+        ani = animation.FuncAnimation(fig, update, frames=len(frame_ids), interval=interval_ms, blit=False)
         if out_path is None:
             raise ValueError("out_path is required when mode is 'save' or 'both'.")
         p = Path(out_path)
@@ -190,7 +185,7 @@ def animate_multi_ric_2d_projections(
                 fig,
                 p,
                 update=update,
-                frame_values=tuple(range(int(frame_ids.size))),
+                frame_values=tuple(range(len(frame_ids))),
                 frame_times_s=tuple(float(value) for value in selected_times),
                 fps=fps,
                 camera_policy="follow",

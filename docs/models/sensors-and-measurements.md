@@ -33,8 +33,9 @@ returns no measurement.
 
 Knowledge tracking also supports a body-frame sensor mount offset and
 boresight. The runtime transforms these using spacecraft attitude before its
-synthetic range, LOS/FOV, and dropout gates. See
-`docs/agent-observations.md` for the scenario-facing fields.
+synthetic range, LOS/FOV, and dropout gates. The
+[flight-software observations guide](../flight-software-observations.md)
+shows how to select access conditions and measurement cadence.
 
 ## Composition And Event Timing
 

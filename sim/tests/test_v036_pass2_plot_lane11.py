@@ -55,6 +55,32 @@ class _FakeWriter:
         return self.path / relative
 
 
+class _WorkspaceDouble:
+    def __init__(self, output_dir: Path, *, source_changed: bool = False) -> None:
+        self.output_dir = output_dir
+        self.source_changed = source_changed
+
+    def __enter__(self) -> _WorkspaceDouble:
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        return None
+
+    def freeze_source(self) -> None:
+        return None
+
+    def assert_source_unchanged(self) -> None:
+        if self.source_changed:
+            raise OSError("fixture source changed")
+        return None
+
+    def evidence_identity(self) -> dict[str, str]:
+        return {"review": "same"}
+
+    def query(self, *_args: object, **_kwargs: object) -> object:
+        return object()
+
+
 def test_animation_receipt_decodes_every_gif_frame(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     from PIL import Image
 
@@ -134,11 +160,7 @@ def test_stale_protected_plot_does_not_unlink_replacement(
 ) -> None:
     import sim.review.plot_planning as planning
 
-    workspace = SimpleNamespace(
-        output_dir=tmp_path,
-        evidence_identity=lambda: {"review": "same"},
-        query=lambda *_args, **_kwargs: object(),
-    )
+    workspace = _WorkspaceDouble(tmp_path)
     path = tmp_path / "replacement.png"
     path.write_bytes(b"replacement")
     spec = ReviewPlotSpec(sql="SELECT 1", x_column="x", y_columns=["y"])
@@ -150,9 +172,10 @@ def test_stale_protected_plot_does_not_unlink_replacement(
         truncated=False,
         spec=spec,
     )
-    ids = iter(("plan", "stale"))
+    writer = _FakeWriter(tmp_path, tmp_path)
+    workspace.source_changed = True
     monkeypatch.setattr(planning.ReviewWorkspace, "open", lambda _path: workspace)
-    monkeypatch.setattr(planning, "review_plot_plan_id", lambda *_args, **_kwargs: next(ids))
+    monkeypatch.setattr(planning, "review_plot_plan_id", lambda *_args, **_kwargs: "plan")
     monkeypatch.setattr(planning, "_dry_run_from_result", lambda *_args, **_kwargs: {"truncated": False})
     monkeypatch.setattr(planning, "_save_review_plot_from_result", lambda *_args, **_kwargs: artifact)
 
@@ -162,7 +185,7 @@ def test_stale_protected_plot_does_not_unlink_replacement(
             spec,
             plot_plan_id="plan",
             path=path,
-            writer=object(),
+            writer=writer,
         )
 
     assert path.read_bytes() == b"replacement"
@@ -174,7 +197,7 @@ def test_stale_protected_animation_does_not_unlink_companions(
     import sim.review.animation_planning as planning
     import sim.review.animation_rendering as rendering
 
-    workspace = SimpleNamespace(output_dir=tmp_path, evidence_identity=lambda: {"review": "same"})
+    workspace = _WorkspaceDouble(tmp_path)
     recipe = object()
     result = SimpleNamespace(truncated=False)
     movie = tmp_path / "replacement.gif"
@@ -194,10 +217,11 @@ def test_stale_protected_animation_does_not_unlink_companions(
         spec=spec,
         qa={},
     )
-    ids = iter(("plan", "stale"))
+    writer = _FakeWriter(tmp_path, tmp_path)
+    workspace.source_changed = True
     monkeypatch.setattr(planning.ReviewWorkspace, "open", lambda _path: workspace)
     monkeypatch.setattr(planning, "load_review_animation_evidence", lambda *_args, **_kwargs: (recipe, result))
-    monkeypatch.setattr(planning, "_review_animation_plan_id_from_evidence", lambda *_args, **_kwargs: next(ids))
+    monkeypatch.setattr(planning, "_review_animation_plan_id_from_evidence", lambda *_args, **_kwargs: "plan")
     monkeypatch.setattr(rendering, "render_review_animation_artifact", lambda *_args, **_kwargs: artifact)
 
     with pytest.raises(ValueError, match="review store changed"):
@@ -206,7 +230,7 @@ def test_stale_protected_animation_does_not_unlink_companions(
             spec,
             animation_plan_id="plan",
             path=movie,
-            writer=object(),
+            writer=writer,
         )
 
     assert all(path.read_bytes() == b"replacement" for path in (movie, contact, receipt))

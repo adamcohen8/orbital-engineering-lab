@@ -18,7 +18,7 @@ from sim.sensors.joint_state import JointStateSensor
 from sim.sensors.models import OwnStateSensor, RelativeSensor, SensorNoiseConfig
 from sim.sensors.noisy_own_state import NoisyOwnStateSensor
 from sim.utils.frames import ric_rect_state_to_eci
-from sim.utils.geodesy import geodetic_to_ecef_km
+from sim.utils.geodesy import enu_to_ecef_rotation, geodetic_to_ecef_km
 
 
 def _truth(
@@ -68,6 +68,46 @@ def test_own_state_sensor_latency_preserves_acquisition_time() -> None:
     assert second is not None
     assert np.isclose(second.t_s, 0.0)
     assert np.allclose(second.vector[:3], np.array([7000.0, 0.0, 0.0]))
+
+
+def test_own_state_sensor_releases_acquired_sample_during_dropout() -> None:
+    sensor = OwnStateSensor(
+        noise=SensorNoiseConfig(sigma=np.zeros(6), latency_s=2.0, dropout_prob=0.5),
+        rng=np.random.default_rng(1),
+    )
+    assert sensor.measure(_truth(), {}, 0.0) is None
+    release = sensor.measure(_truth(position=[7010, 0, 0], t_s=2.0), {}, 2.0)
+    assert release is not None
+    assert release.t_s == 0.0
+    assert release.vector[0] == 7000.0
+    assert not sensor._latency_queue
+
+
+def test_relative_sensor_releases_when_target_is_no_longer_available() -> None:
+    sensor = RelativeSensor(
+        "deputy", "range", SensorNoiseConfig(sigma=np.zeros(1), latency_s=2.0), np.random.default_rng(1)
+    )
+    env = {"world_truth": {"deputy": _truth(position=[7003, 0, 0])}}
+    assert sensor.measure(_truth(), env, 0.0) is None
+    assert sensor.measure(_truth(), {}, 1.99) is None
+    release = sensor.measure(_truth(), {}, 2.0)
+    assert release is not None
+    assert release.t_s == 0.0
+    np.testing.assert_array_equal(release.vector, [3.0])
+
+
+def test_composite_acquires_all_delayed_channels_on_same_clock() -> None:
+    noise = SensorNoiseConfig(sigma=np.zeros(1), latency_s=2.0)
+    sensor = CompositeSensorModel([
+        OwnStateSensor(noise, np.random.default_rng(1)),
+        RelativeSensor("deputy", "range", noise, np.random.default_rng(2)),
+    ])
+    env = {"world_truth": {"deputy": _truth(position=[7003, 0, 0])}}
+    assert sensor.measure(_truth(), env, 0.0) is None
+    release = sensor.measure(_truth(), {}, 2.0)
+    assert release is not None
+    assert release.t_s == 0.0
+    np.testing.assert_array_equal(release.vector, [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 3.0])
 
 
 def test_sensor_models_reject_invalid_noise_and_timing_domains() -> None:
@@ -217,6 +257,29 @@ def test_access_model_uses_configured_ground_site_and_elevation_mask() -> None:
 
     assert overhead.evaluate(np.zeros(3), target, 0.0) == (True, "ok")
     assert far_side.evaluate(np.zeros(3), target, 0.0) == (False, "ground_elevation")
+
+
+def test_access_model_preserves_near_zenith_ground_mask() -> None:
+    context = FrameContext(jd_utc_start=2451545.0)
+    station_ecef = geodetic_to_ecef_km(45.0, 0.0, 0.0)
+    enu_to_ecef = enu_to_ecef_rotation(45.0, 0.0)
+    target_ecef = station_ecef + enu_to_ecef @ np.array(
+        [0.0, 500.0 * np.cos(np.deg2rad(90.0 - 1.0e-7)), 500.0 * np.sin(np.deg2rad(90.0 - 1.0e-7))]
+    )
+    target_eci = eci_to_ecef_rotation_context(0.0, context).T @ target_ecef
+    access = AccessModel(
+        AccessConfig(
+            require_ground_visibility=True,
+            ground_site=GroundSite(
+                lat_rad=np.deg2rad(45.0),
+                lon_rad=0.0,
+                min_elevation_rad=np.deg2rad(90.0 - 5.0e-8),
+            ),
+            frame_context=context,
+        )
+    )
+
+    assert access.evaluate(np.zeros(3), target_eci, 0.0) == (False, "ground_elevation")
 
 
 def test_joint_state_sensor_zero_noise_preserves_normalized_attitude_and_cadence() -> None:

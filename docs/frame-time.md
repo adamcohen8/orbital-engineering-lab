@@ -22,7 +22,15 @@ Time scales:
 
 The packaged IERS Bulletin C table covers 1972-01-01 through the end of
 2026. UTC input outside that interval fails closed so a stale table cannot
-silently produce a plausible epoch.
+silently produce a plausible epoch. An epoch inside a positive leap second can
+be parsed from UTC and formatted as UTC, TAI, or TT. Scalar UTC and UT1 Julian
+dates, UT1 formatting, and Earth-fixed state transformations at that instant
+are outside this contract.
+
+The legacy Earth DE440 UTC-Julian-date input resolves historical TAI−UTC
+from this table and uses ERFA's historical UTC adjustments for 1960–1971.
+A supplied offset or EOP table takes precedence. Future forecast dates hold
+the latest published table value. Before 1960, supply an explicit offset.
 
 Frames:
 
@@ -51,11 +59,19 @@ epoch = parse_epoch("2024-01-01T00:00:00", "UTC")
 ut1 = format_epoch(epoch, "UT1", dut1_s=0.0087572)
 ```
 
-`load_iers_eop()` reads local IERS finals2000A fixed-column data or a bounded
-C04-style CSV, records its SHA-256 identity, linearly interpolates within
-coverage, and refuses extrapolation. `audit_eop_series()` reports observed
-coverage, prediction presence, and freshness/expiry. OEL does not download or
-predict EOP values; the caller still owns source selection and refresh policy.
+`load_iers_eop()` reads local IERS finals2000A fixed-column data, a bounded
+C04-style CSV, or CelesTrak EOP CSV with explicit `source_format="celestrak-csv"`.
+It records the file's SHA-256 identity and refuses extrapolation. Interpolation
+is linear within coverage. The DUT1 interpolator unwraps near-one-second steps
+between source rows and restores the step at its recorded epoch. For finals2000A,
+OEL uses Bulletin B
+celestial pole offsets when available and falls back to Bulletin A for each
+missing offset. Date-only placeholders do not extend coverage. See the
+[USNO finals2000A format](https://maia.usno.navy.mil/ser7/readme.finals2000A).
+
+`audit_eop_series()` reports observed coverage, prediction presence, and
+freshness/expiry. OEL does not download or predict EOP values; the caller still
+owns source selection and refresh policy.
 
 CLI/JSON examples:
 
@@ -133,9 +149,9 @@ The retained manifest at
 `sim/dynamics/orbit/data/frame_time_validation_manifest.json` binds the IERS
 leap-second and EOP sources, current frame/time implementation modules,
 validator, pinned Orekit 13.1.7 runtime identity, and an independent
-state/Jacobian/covariance comparison. Routine tests recompute the retained GCRF
-residuals from the current implementation rather than trusting only the saved
-pass/fail booleans. The frozen comparison
+state/Jacobian/covariance comparison. The retained report records the original
+OEL comparison and the frozen Orekit reference vectors. Routine tests use
+those vectors to check the current implementation. The frozen comparison
 envelopes are 2 m in position, 0.003 m/s in velocity, `2e-7` for Jacobian
 elements, and `2e-6` for normalized covariance residual on the legacy path.
 The GCRF/ITRF envelope is 0.25 m, 0.0005 m/s, and `5e-8` for Jacobian

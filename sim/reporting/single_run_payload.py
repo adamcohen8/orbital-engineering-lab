@@ -51,6 +51,7 @@ class SingleRunPayloadContext:
     rocket_insertion_time_s: float | None
     planetary_environment: Any | None = None
     planetary_force_plans: Any | None = None
+    heating_metrics: dict[str, dict[str, np.ndarray]] | None = None
 
 
 def _summarize_actuator_diagnostics(controller_debug_hist: dict[str, list[dict[str, Any]]]) -> dict[str, Any]:
@@ -268,6 +269,16 @@ def _last_finite(arr: np.ndarray) -> float | None:
     return None if finite.size == 0 else float(finite[-1])
 
 
+def _summarize_heating(by_object: dict[str, dict[str, np.ndarray]]) -> dict:
+    return {
+        oid: {
+            "peak_heat_rate_w_m2": _finite_max(metrics["heat_rate_w_m2"]),
+            "final_heat_load_j_m2": _last_finite(metrics["heat_load_j_m2"]),
+        }
+        for oid, metrics in by_object.items()
+    }
+
+
 def _summarize_reentry_metrics(
     *,
     t_s: np.ndarray,
@@ -406,6 +417,13 @@ def build_single_run_payload(context: SingleRunPayloadContext) -> dict[str, Any]
                 identity: strict_json(record["receipt_json"])
                 for identity, record in context.cfg.metadata["acquisition_source_receipts"].items()
             }
+    heating_payload = {}
+    if context.heating_metrics:
+        summary["aerodynamic_heating_summary_by_object"] = _summarize_heating(context.heating_metrics)
+        heating_payload["aerodynamic_heating_by_object"] = {
+            oid: {key: values.tolist() for key, values in metrics.items()}
+            for oid, metrics in context.heating_metrics.items()
+        }
     reentry_summary = _summarize_reentry_metrics(t_s=context.t_s, reentry_metrics=context.reentry_metrics)
     if reentry_summary:
         summary["reentry_summary_by_object"] = reentry_summary
@@ -490,6 +508,7 @@ def build_single_run_payload(context: SingleRunPayloadContext) -> dict[str, Any]
         "flight_software_evidence_by_object": context.flight_software_evidence,
         "rocket_throttle_cmd": context.rocket_throttle_cmd.tolist(),
         "rocket_metrics": {k: v.tolist() for k, v in context.rocket_metrics.items()},
+        **heating_payload,
         "reentry_metrics_by_object": {
             oid: {key: arr.tolist() for key, arr in metrics.items()}
             for oid, metrics in context.reentry_metrics.items()

@@ -54,6 +54,19 @@ def test_native_forces_and_trajectories_match_python_reference():
         np.testing.assert_allclose(a, b, atol=2e-11, rtol=0)
 
 
+def test_ecom_native_matches_python_in_sunward_penumbra():
+    state = np.array([1.0, 6378.147, 0.0, 7.5, 0.0, 0.0])
+    sun = np.array([149597870.7, 0.0, 0.0])
+    c = (-1.2e-5, 2e-7, -3e-7, 4e-7, 5e-7, -6e-7, 7e-7)
+    env = {"sun_pos_eci_km": sun}
+    ctx = OrbitContext(398600.4415, 1.0)
+    prop = OrbitPropagator(plugins=[ECOM2Radiation(c)])
+    *_, stage, context = make_plan(prop, state, 0.0, env, ctx)
+    actual = np.array(context.acceleration(state.tolist(), stage(0.0, state), [0.0, 0.0, 0.0]))
+    central = -ctx.mu_km3_s2 * state[:3] / np.linalg.norm(state[:3]) ** 3
+    np.testing.assert_allclose(actual, central + ecom2_acceleration(state, sun, c), atol=5e-16, rtol=0)
+
+
 def test_old_binary_declines_descriptor(monkeypatch):
     from sim.dynamics.orbit.rust_precision_force_plan import precision_code
 

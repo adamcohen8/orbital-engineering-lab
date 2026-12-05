@@ -145,6 +145,13 @@ class TestOrbitAtmosphereModels(unittest.TestCase):
         self.assertGreater(rho, 1.0)
         self.assertLess(rho, 1.4)
 
+    def test_ussa1976_geometric_altitudes_match_standard_boundary(self):
+        # US Standard Atmosphere 1976, Table I, at geometric Z = 86 km.
+        for altitude_km in (85.999999, 86.0, 86.000001):
+            with self.subTest(altitude_km=altitude_km):
+                radius = np.array([6378.137 + altitude_km, 0.0, 0.0])
+                self.assertAlmostEqual(density_ussa1976(radius, 0.0) / 6.958e-6, 1.0, places=4)
+
     def test_ussa1976_honors_wgs84_altitude_env(self):
         r = geodetic_to_ecef_km(lat_deg=45.0, lon_deg=0.0, alt_km=50.0)
 
@@ -742,6 +749,30 @@ class TestOrbitAtmosphereModels(unittest.TestCase):
 
         self.assertEqual(rotation.call_count, 2)
         self.assertEqual(canonical, legacy)
+
+    def test_harris_priester_uses_a_common_equator_for_sun_and_spacecraft(self):
+        r = np.array([0.0, 6878.137, 0.0])
+        sun = np.array([1.0e8, 2.0e7, 4.0e7])
+        rotation = np.array([[1.0, 0.0, 0.0], [0.0, 0.8, -0.6], [0.0, 0.6, 0.8]])
+        expected = harris_priester_backend_density(rotation @ r, 0.0, {"sun_pos_eci_km": rotation @ sun})
+        with patch(
+            "sim.dynamics.orbit.harris_priester_backend.precession_nutation_rotation_hpop_like",
+            return_value=rotation,
+        ):
+            actual = harris_priester_backend_density(
+                r, 0.0, {"sun_pos_eci_km": sun, "density_frame_model": "iau76_80_eop"}
+            )
+        self.assertEqual(actual, expected)
+
+    def test_harris_priester_accepts_flat_log_density_segment(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "hp.csv"
+            np.savetxt(path, [[175, 120, 8, 8], [175, 140, 8, 8]], delimiter=",", header="a\nb\nc")
+            with np.errstate(divide="raise", invalid="raise"):
+                density = harris_priester_backend_density(
+                    np.array([6508.137, 0.0, 0.0]), 0.0, {"harris_priester_coeff_path": str(path)}
+                )
+            self.assertEqual(density, 8e-9)
 
     def test_harris_priester_uses_wgs84_geodetic_height_when_requested(self):
         r = np.array([3506.788211789612, 4884.292725366271, 2667.959407741529], dtype=float)

@@ -95,8 +95,11 @@ def ingest_tle_file(
     require_checksum: bool = False,
 ) -> dict[str, Any]:
     source = Path(tle_path).expanduser().resolve()
-    records = parse_tle_file(source, object_id_prefix=object_id_prefix, require_checksum=require_checksum)
-    digest = _file_digest(source)
+    content = source.read_bytes()
+    records = _parse_tle_bytes(
+        content, source=source, object_id_prefix=object_id_prefix, require_checksum=require_checksum,
+    )
+    digest = hashlib.sha256(content).hexdigest()
     result = ingest_tle_records(
         store_path,
         records=records,
@@ -114,7 +117,15 @@ def parse_tle_file(
     require_checksum: bool = False,
 ) -> list[TLEIngestRecord]:
     source = Path(path).expanduser().resolve()
-    lines = [line.rstrip("\n") for line in source.read_text(encoding="utf-8").splitlines()]
+    return _parse_tle_bytes(
+        source.read_bytes(), source=source, object_id_prefix=object_id_prefix, require_checksum=require_checksum,
+    )
+
+
+def _parse_tle_bytes(
+    content: bytes, *, source: Path, object_id_prefix: str, require_checksum: bool,
+) -> list[TLEIngestRecord]:
+    lines = content.decode("utf-8").splitlines()
     records: list[TLEIngestRecord] = []
     idx = 0
     while idx < len(lines):
@@ -190,12 +201,6 @@ def _result_payload(result: TLEIngestResult, *, records: list[TLEIngestRecord]) 
             "No conjunction candidates were generated.",
         ],
     }
-
-
-def _file_digest(path: Path) -> str:
-    h = hashlib.sha256()
-    h.update(path.read_bytes())
-    return h.hexdigest()
 
 
 def _tle_digest(line1: str, line2: str) -> str:

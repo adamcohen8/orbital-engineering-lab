@@ -849,7 +849,7 @@ def _render_markdown(payload: dict[str, Any]) -> str:
 def resolve_selected_object_ids(cfg: ScalePlannerConfig) -> tuple[str, ...]:
     """Resolve executable current TLE states after applying IDs and tag filters."""
 
-    return tuple(
+    selected = tuple(
         state.object_id
         for state in load_current_tle_states(
             cfg.store_path,
@@ -857,6 +857,9 @@ def resolve_selected_object_ids(cfg: ScalePlannerConfig) -> tuple[str, ...]:
             tags=cfg.tags,
         )
     )
+    if not selected and (cfg.object_ids or cfg.tags):
+        raise ValueError("Scale object_filter selected no usable current OGP states.")
+    return selected
 
 
 def _warnings(cfg: ScalePlannerConfig, *, selected_object_count: int) -> list[str]:

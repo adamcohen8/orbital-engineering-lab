@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import sys
 from pathlib import Path
@@ -15,11 +16,21 @@ from sim.review import (
     list_saved_review_queries,
     load_workflow_manifest,
 )
+from sim.review.precision import add_precision_arguments, format_query_rows, parse_column_places
+from sim.review.workspace import json_safe_query_number
 
 
 def main(argv: list[str] | None = None) -> int:
     if argv is None:
         argv = sys.argv[1:]
+    if argv and argv[0] == "compare-observations":
+        from sim.review.observation_comparison import main as compare_observations
+
+        return compare_observations(argv[1:])
+    if argv and argv[0] == "access-chains":
+        from sim.review.access_chains import main as access_chains_main
+
+        return access_chains_main(argv[1:])
     if argv and argv[0] == "cr3bp":
         from sim.review.cr3bp import main as cr3bp_main
 
@@ -32,6 +43,12 @@ def main(argv: list[str] | None = None) -> int:
         from sim.review.slice import main as slice_main
 
         return slice_main(argv[1:])
+    if argv and argv[0] == "imaging":
+        if importlib.util.find_spec("sim.imaging") is None:
+            raise SystemExit("The imaging review command is not available in this OEL distribution.")
+        from sim.review.imaging_cli import main as imaging_main
+
+        return imaging_main(argv[1:])
     parser = argparse.ArgumentParser(description="Query an OEL output review store.")
     parser.add_argument("output_dir", nargs="?", help="Output directory or review/run.sqlite path.")
     query_group = parser.add_mutually_exclusive_group()
@@ -49,7 +66,12 @@ def main(argv: list[str] | None = None) -> int:
         help="SQLite virtual-machine step budget (default: 250000, or the vetted saved-query budget).",
     )
     parser.add_argument("--json", action="store_true", help="Print machine-readable JSON.")
+    add_precision_arguments(parser)
     args = parser.parse_args(argv)
+    if (args.decimal_places is not None or args.column_decimal_places) and (
+        args.list_saved_queries or not (args.query or args.saved_query)
+    ):
+        parser.error("output precision requires --query or --saved-query")
 
     if args.scientific_schema:
         from sim.review.scientific import operation_schema
@@ -111,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         with ReviewWorkspace.open(Path(args.output_dir)) as workspace:
+            if saved_query is not None:
+                sql = saved_query.for_workspace(workspace).sql
             max_vm_steps = (
                 max(int(args.max_vm_steps), 1)
                 if args.max_vm_steps is not None
@@ -121,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
                 max_rows=max(int(args.max_rows), 1),
                 max_vm_steps=max_vm_steps,
             )
+        overrides = parse_column_places(args.column_decimal_places)
+        rows, precision = format_query_rows(result, decimal_places=args.decimal_places, column_decimal_places=overrides)
     except (ReviewStoreNotFoundError, ReviewQueryError) as exc:
         print(f"review query failed: {exc}", file=sys.stderr)
         return 2
@@ -130,31 +156,36 @@ def main(argv: list[str] | None = None) -> int:
             json.dumps(
                 {
                     "columns": result.columns,
-                    "rows": _json_safe(result.rows),
+                    "rows": _json_safe(rows),
+                    **precision,
                     "row_count": result.row_count,
                     "truncated": result.truncated,
                 },
                 indent=2,
+                allow_nan=False,
             )
         )
     else:
-        _print_table(result.columns, result.rows, truncated=result.truncated)
+        if precision:
+            print("precision: " + json.dumps(precision["precision"], ensure_ascii=False))
+        selected = set(result.columns if args.decimal_places is not None else overrides)
+        _print_table(result.columns, rows, truncated=result.truncated, selected=selected)
     return 0
 
 
-def _print_table(columns: list[str], rows: list[dict[str, Any]], *, truncated: bool) -> None:
+def _print_table(columns: list[str], rows: list[dict[str, Any]], *, truncated: bool, selected: set[str]) -> None:
     if not columns:
         print("(no columns)")
         return
     widths = {col: len(col) for col in columns}
     for row in rows:
         for col in columns:
-            widths[col] = min(max(widths[col], len(_fmt(row.get(col)))), 80)
+            widths[col] = min(max(widths[col], len(_fmt(row.get(col), col in selected))), 80)
     header = "  ".join(col.ljust(widths[col]) for col in columns)
     print(header)
     print("  ".join("-" * widths[col] for col in columns))
     for row in rows:
-        print("  ".join(_fmt(row.get(col))[: widths[col]].ljust(widths[col]) for col in columns))
+        print("  ".join(_fmt(row.get(col), col in selected)[: widths[col]].ljust(widths[col]) for col in columns))
     if truncated:
         print("(truncated)")
 
@@ -184,16 +215,16 @@ def _print_artifacts(artifacts: list[Any]) -> None:
         print(f"{row.get('artifact_key', '')}\t{row.get('artifact_type', '')}\t{row.get('path', '')}")
 
 
-def _fmt(value: Any) -> str:
+def _fmt(value: Any, precision_selected: bool) -> str:
     if value is None:
         return ""
-    if isinstance(value, float):
+    if isinstance(value, float) and not precision_selected:
         return f"{value:.9g}"
     return str(value)
 
 
 def _json_safe(value: Any) -> Any:
-    """Represent opaque SQLite BLOBs without crashing or exposing their contents."""
+    """Serialize review values without exposing the contents of opaque SQLite BLOBs."""
 
     if isinstance(value, bytes):
         return {
@@ -205,7 +236,7 @@ def _json_safe(value: Any) -> Any:
         return {str(key): _json_safe(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
         return [_json_safe(item) for item in value]
-    return value
+    return json_safe_query_number(value)
 
 
 if __name__ == "__main__":

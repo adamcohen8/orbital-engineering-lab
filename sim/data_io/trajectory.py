@@ -36,10 +36,9 @@ class TrajectorySampler:
         times = self.trajectory.times_s
         if not np.isfinite(t) or t < times[0] or t > times[-1]:
             raise DataIOError("Requested epoch lies outside trajectory coverage; extrapolation is forbidden.")
-        exact = np.flatnonzero(times == t)
-        if exact.size:
-            return self.trajectory.states[int(exact[0])].copy()
         upper = int(np.searchsorted(times, t))
+        if upper < len(times) and times[upper] == t:
+            return self.trajectory.states[upper].copy()
         if upper in self.trajectory.metadata.get("discontinuity_sample_indices", []):
             raise DataIOError("Interpolation across a declared trajectory discontinuity is forbidden.")
         if times[upper] - times[upper - 1] > self.max_gap_s:

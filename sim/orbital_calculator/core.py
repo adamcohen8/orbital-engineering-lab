@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import acos, asin, cos, degrees, exp, log, pi, radians, sin, sqrt
+from math import acos, asin, cos, degrees, exp, hypot, log, pi, radians, sin, sqrt
 
 import numpy as np
 
@@ -682,7 +682,7 @@ def rv_to_robust_elements(
     if semi_major_axis is not None and semi_major_axis > 0.0 and eccentricity < 1.0:
         period_s = 2.0 * pi * sqrt((semi_major_axis**3) / mu)
 
-    inclination = degrees(acos(float(np.clip(h_vec[2] / h_norm, -1.0, 1.0))))
+    inclination = degrees(float(np.arctan2(n_norm, h_vec[2])))
     is_equatorial = inclination <= INCLINATION_SINGULAR_TOL_DEG or abs(inclination - 180.0) <= INCLINATION_SINGULAR_TOL_DEG
     is_circular = eccentricity < ECCENTRICITY_SINGULAR_TOL
 
@@ -1125,7 +1125,7 @@ def plane_change_delta_v(speed_km_s: float, angle_deg: float) -> PlaneChangeResu
     angle = _nonnegative(angle_deg, "angle_deg")
     if angle > 180.0:
         raise ValueError("angle_deg must be no greater than 180.")
-    delta_v = sqrt((2.0 * speed * speed) * (1.0 - cos(radians(angle))))
+    delta_v = 2.0 * (speed * sin(radians(angle) / 2.0))
     return PlaneChangeResult(speed_km_s=speed, angle_deg=angle, delta_v_km_s=delta_v)
 
 
@@ -1250,7 +1250,12 @@ def combined_speed_plane_change_delta_v(
     angle = _nonnegative(angle_deg, "angle_deg")
     if angle > 180.0:
         raise ValueError("angle_deg must be no greater than 180.")
-    delta_v = sqrt(v1 * v1 + v2 * v2 - 2.0 * v1 * v2 * cos(radians(angle)))
+    half_angle = radians(angle) / 2.0
+    sin_half_angle = sin(half_angle)
+    # Resolve the velocities about the angle bisector to avoid subtracting squared speeds.
+    along_bisector = (v2 - v1) * cos(half_angle)
+    across_bisector = v1 * sin_half_angle + v2 * sin_half_angle
+    delta_v = hypot(along_bisector, across_bisector)
     return CombinedPlaneChangeResult(initial_speed_km_s=v1, final_speed_km_s=v2, angle_deg=angle, delta_v_km_s=delta_v)
 
 
@@ -1461,6 +1466,8 @@ def repeat_ground_track_approximation(
     mu_km3_s2: float = EARTH_MU_KM3_S2,
     body_radius_km: float = EARTH_RADIUS_KM,
 ) -> RepeatGroundTrackResult:
+    """Find the cycle with the smallest longitude closure error magnitude."""
+
     altitude = _nonnegative(altitude_km, "altitude_km")
     max_repeat_days = _positive_int(max_days, "max_days")
     circular = circular_orbit_from_altitude(altitude, mu_km3_s2=mu_km3_s2, body_radius_km=body_radius_km)
@@ -1468,16 +1475,15 @@ def repeat_ground_track_approximation(
     for days in range(1, max_repeat_days + 1):
         ideal_orbits = days * SIDEREAL_DAY_S / circular.period_s
         orbits = max(1, int(round(ideal_orbits)))
-        period_error_s = (days * SIDEREAL_DAY_S / orbits) - circular.period_s
-        longitude_error_deg = 360.0 * period_error_s / circular.period_s
-        cycle_error_deg = longitude_error_deg * orbits
-        abs_error = abs(cycle_error_deg)
+        # Compare the eastward full turns in the nominal repeat cycle with
+        # the westward displacement over the actual whole number of orbits.
+        longitude_error_deg = 360.0 * (days - orbits * circular.period_s / SIDEREAL_DAY_S)
+        abs_error = abs(longitude_error_deg)
         if best is None or abs_error < best[0]:
             best = (abs_error, days, orbits, longitude_error_deg)
     if best is None:
         raise ValueError("max_days must include at least one day.")
-    _, days, orbits, longitude_error_deg_per_orbit = best
-    longitude_error_deg = longitude_error_deg_per_orbit * orbits
+    _, days, orbits, longitude_error_deg = best
     exact_period = days * SIDEREAL_DAY_S / orbits
     exact_radius = (float(mu_km3_s2) / ((2.0 * pi / exact_period) ** 2)) ** (1.0 / 3.0)
     return RepeatGroundTrackResult(

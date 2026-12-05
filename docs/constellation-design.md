@@ -59,7 +59,11 @@ including [NASA/TM-2018-219992](https://ntrs.nasa.gov/api/citations/20180008672/
 
 The parser rejects unknown fields, non-finite values, duplicate identities,
 unknown site references, inconsistent plane counts, and work above the public
-sample, cell-comparison, or link-sample bounds before propagation begins.
+sample, integration-step, cell-comparison, or link-sample bounds before
+propagation begins. The RK4 budget is 1,000,000 steps across all candidate
+members. Each sample interval reserves the rounded-up number of integration
+steps plus one for floating-point rounding. This bounds propagation work even
+when the catalog and coverage grid are small.
 
 ## Evidence and replay
 
@@ -131,7 +135,7 @@ legacy `pro_*` names. They do not provide global optimality, automatic
 deployment or site placement, crosslinks and routed flow, station
 capacity/contention, calibrated demand/cost/equipment models, operational
 outage/uncertainty assurance, or design authority. Hosted service
-infrastructure and the Manifold remain private. Public evidence does not imply
+infrastructure and the OEL Manifold remain private. Public evidence does not imply
 operational service qualification.
 
 ## Claim limits

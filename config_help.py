@@ -33,7 +33,12 @@ def main() -> int:
     if not query:
         parser.error('provide a field/topic query or use --list, for example: python config_help.py "ephemeris model"')
 
-    config_data = load_config_help_context(args.config) if args.config else None
+    config_data = None
+    if args.config:
+        try:
+            config_data = load_config_help_context(args.config)
+        except (OSError, ValueError, RuntimeError) as exc:
+            parser.error(f"cannot inspect {args.config!r}: {exc}")
     print(format_config_help(query, config_data=config_data, config_path=args.config, **kwargs))
     return 0
 

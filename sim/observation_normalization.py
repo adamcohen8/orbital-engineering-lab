@@ -14,7 +14,9 @@ from typing import Any
 
 import numpy as np
 
+from sim.estimation.covariance import validate_covariance
 from sim.ingestion import MissionInputPacket, ingest_state_vector
+from sim.data_io.common import read_text, strict_json
 
 OBSERVATION_PACKET_VERSION = 1
 OBSERVATION_SCHEMA_VERSION = 1
@@ -37,27 +39,38 @@ def _normalize_observations(
     if len(observations) < 2:
         raise ValueError("at least two observations are required for preliminary OD.")
     raw_rows = [dict(raw or {}) for raw in observations]
-    jd_presence = [row.get("jd_utc") is not None for row in raw_rows]
+    epochs = [
+        (
+            _optional_float(row.get("jd_utc"), field_name=f"observation {idx} jd_utc"),
+            _optional_float(row.get("time_s"), field_name=f"observation {idx} time_s"),
+        )
+        for idx, row in enumerate(raw_rows)
+    ]
+    jd_presence = [jd is not None for jd, _ in epochs]
     if any(jd_presence) and not all(jd_presence):
         raise ValueError("observation time system is mixed; provide jd_utc for every row or for no rows.")
-    pos_scale = _position_scale(position_units)
-    vel_scale = _velocity_scale(velocity_units)
+    pos_divisor = _position_scale(position_units)
+    vel_divisor = _velocity_scale(velocity_units)
+    position_scale_to_km = 1.0 / pos_divisor
+    velocity_scale_to_km_s = 1.0 / vel_divisor
     time_scale = _time_scale(time_units)
+    # An explicit dual epoch establishes the relative-time offset for every
+    # row, including JD-only rows before that epoch.
+    jd_anchor, time_anchor_s = next(
+        ((jd, time * time_scale) for jd, time in epochs if jd is not None and time is not None),
+        (epochs[0][0], 0.0),
+    )
     rows: list[dict[str, Any]] = []
     has_velocity = False
-    first_jd: float | None = None
     previous_time: float | None = None
     seen_ids: set[str] = set()
-    time_anchor_s: float | None = None
-    jd_anchor: float | None = None
-    for idx, row in enumerate(raw_rows):
-        jd = _optional_float(row.get("jd_utc"), field_name=f"observation {idx} jd_utc")
-        raw_time = _optional_float(row.get("time_s"), field_name=f"observation {idx} time_s")
-        if raw_time is None and jd is None:
+    for idx, (row, (jd, raw_time)) in enumerate(zip(raw_rows, epochs, strict=True)):
+        anchored_time_s = None if jd is None else time_anchor_s + (jd - float(jd_anchor)) * _JD_TO_S
+        time_s = raw_time * time_scale if raw_time is not None else anchored_time_s
+        if time_s is None:
             raise ValueError(f"observation {idx} must include time_s or jd_utc.")
-        if first_jd is None and jd is not None:
-            first_jd = jd
-        time_s = raw_time * time_scale if raw_time is not None else float((jd - first_jd) * _JD_TO_S)
+        if not math.isfinite(time_s) or (anchored_time_s is not None and not math.isfinite(anchored_time_s)):
+            raise ValueError(f"observation {idx} normalized time_s must be finite.")
         expected_time_system = "utc_julian_date" if jd is not None else "relative_seconds"
         declared_time_system = str(row.get("time_system", expected_time_system) or "").strip().lower()
         if declared_time_system != expected_time_system:
@@ -73,13 +86,8 @@ def _normalize_observations(
                 if row.get("normalization"):
                     raise ValueError(f"normalized observation {idx} frame must be 'eci'.")
                 raise ValueError(f"observation {idx} frame does not match the packet source frame {source_frame!r}.")
-        if jd is not None and raw_time is not None:
-            if jd_anchor is None:
-                jd_anchor = jd
-                time_anchor_s = time_s
-            expected_time_s = float(time_anchor_s) + (jd - float(jd_anchor)) * _JD_TO_S
-            if abs(time_s - expected_time_s) > 1.0e-4:
-                raise ValueError(f"observation {idx} time_s and jd_utc are inconsistent with the packet time anchor.")
+        if anchored_time_s is not None and abs(time_s - anchored_time_s) > 1.0e-4:
+            raise ValueError(f"observation {idx} time_s and jd_utc are inconsistent with the packet time anchor.")
         if previous_time is not None and time_s < previous_time:
             raise ValueError("observation times must be nondecreasing.")
         if previous_time is not None and time_s == previous_time and row.get("observation_id") is None:
@@ -107,7 +115,7 @@ def _normalize_observations(
             "position_eci_km": _scaled_vector(
                 position,
                 length=3,
-                scale=pos_scale,
+                scale=pos_divisor,
                 field_name=f"observation {idx} position",
             ),
             "source_record": deepcopy(
@@ -120,8 +128,8 @@ def _normalize_observations(
             "normalization": deepcopy(
                 dict(row.get("normalization", {}) or {})
                 or {
-                    "position_scale_to_km": float(pos_scale),
-                    "velocity_scale_to_km_s": float(vel_scale),
+                    "position_scale_to_km": position_scale_to_km,
+                    "velocity_scale_to_km_s": velocity_scale_to_km_s,
                     "time_scale_to_s": float(time_scale),
                     "source_frame": source_frame.upper(),
                     "frame_transform": "identity" if source_frame == "eci" else "declared_packet_frame_treated_as_eci",
@@ -130,7 +138,7 @@ def _normalize_observations(
         }
         sigma = _optional_float(row.get("position_sigma_km"), field_name=f"observation {idx} position_sigma_km")
         if sigma is None:
-            sigma = default_position_sigma_km
+            sigma = _optional_float(default_position_sigma_km, field_name="default_position_sigma_km")
         if sigma is not None:
             if sigma <= 0.0:
                 raise ValueError(f"observation {idx} position sigma must be positive.")
@@ -141,7 +149,7 @@ def _normalize_observations(
             item["velocity_eci_km_s"] = _scaled_vector(
                 velocity,
                 length=3,
-                scale=vel_scale,
+                scale=vel_divisor,
                 field_name=f"observation {idx} velocity",
             )
             velocity_sigma = _optional_float(
@@ -149,7 +157,7 @@ def _normalize_observations(
                 field_name=f"observation {idx} velocity_sigma_km_s",
             )
             if velocity_sigma is None:
-                velocity_sigma = default_velocity_sigma_km_s
+                velocity_sigma = _optional_float(default_velocity_sigma_km_s, field_name="default_velocity_sigma_km_s")
             if velocity_sigma is not None:
                 if velocity_sigma <= 0.0:
                     raise ValueError(f"observation {idx} velocity sigma must be positive.")
@@ -164,8 +172,8 @@ def _normalize_observations(
             # Covariance transforms with the declared unit conversion just as
             # the state vector does.  Caller-authored provenance metadata must
             # never select the numerical transform.
-            position_covariance_scale=1.0 / pos_scale,
-            velocity_covariance_scale=1.0 / vel_scale,
+            position_covariance_scale=position_scale_to_km,
+            velocity_covariance_scale=velocity_scale_to_km_s,
         )
         attitude = row.get("attitude_quat_bn", row.get("quaternion_bn"))
         if attitude is not None:
@@ -194,6 +202,20 @@ def _normalize_observations(
     return rows, has_velocity
 
 
+def _contains_boolean(value: Any) -> bool:
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind == "b":
+            return True
+        if value.dtype.kind == "O":
+            return any(_contains_boolean(item) for item in value.flat)
+        return False
+    if isinstance(value, (list, tuple)):
+        return any(_contains_boolean(item) for item in value)
+    return False
+
+
 def _normalize_observation_uncertainty(
     row: Mapping[str, Any],
     *,
@@ -216,19 +238,31 @@ def _normalize_observation_uncertainty(
         ),
     )
     if raw_covariance is not None:
-        covariance = np.asarray(raw_covariance, dtype=float)
         expected = len(components)
-        if covariance.shape != (expected, expected):
+        try:
+            candidate = np.asarray(raw_covariance)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"observation {observation_index} covariance must be a numeric matrix.") from exc
+        if candidate.shape != (expected, expected):
             raise ValueError(
                 f"observation {observation_index} covariance must be {expected}x{expected} for its measurement dimension."
             )
+        if _contains_boolean(raw_covariance):
+            raise ValueError(f"observation {observation_index} covariance must contain numeric values, not booleans.")
+        try:
+            covariance = np.asarray(candidate, dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"observation {observation_index} covariance must be numeric.") from exc
         if not np.all(np.isfinite(covariance)):
             raise ValueError(f"observation {observation_index} covariance must be finite.")
         if not np.allclose(covariance, covariance.T, rtol=1.0e-10, atol=1.0e-14):
             raise ValueError(f"observation {observation_index} covariance must be symmetric.")
-        eigenvalues = np.linalg.eigvalsh(0.5 * (covariance + covariance.T))
-        if np.any(eigenvalues < -1.0e-14):
-            raise ValueError(f"observation {observation_index} covariance must be positive semidefinite.")
+        try:
+            validate_covariance(covariance, expected, name=f"observation {observation_index} covariance")
+        except ValueError as exc:
+            raise ValueError(
+                f"observation {observation_index} covariance must be symmetric and positive semidefinite."
+            ) from exc
         component_scales = np.asarray(
             [position_covariance_scale] * 3
             + ([velocity_covariance_scale] * 3 if has_velocity else []),
@@ -280,10 +314,12 @@ def _observation_contract(
     source_frame: str,
 ) -> dict[str, Any]:
     time_systems = sorted({str(row.get("time_system", "")) for row in rows})
-    return {
+    first_time_s = float(rows[0]["time_s"])
+    first_jd_utc = rows[0].get("jd_utc")
+    contract = {
         "schema_version": OBSERVATION_SCHEMA_VERSION,
         "time_system": time_systems[0] if len(time_systems) == 1 else "mixed_invalid",
-        "time_origin": "first_observation",
+        "time_origin": "first_observation" if first_time_s == 0.0 else "provided_time_zero",
         "frame": "ECI",
         "source_frame": source_frame.upper(),
         "normalized_units": {"position": "km", "velocity": "km/s", "time": "s"},
@@ -294,14 +330,34 @@ def _observation_contract(
         "source_value_policy": "preserved_per_observation",
         "normalization_transform_policy": "recorded_per_observation",
     }
+    if first_time_s != 0.0 and first_jd_utc is not None:
+        contract["time_origin_jd_utc"] = float(first_jd_utc) - first_time_s / _JD_TO_S
+    return contract
 
 
 def _observation_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    velocity_count = sum(1 for row in rows if "velocity_eci_km_s" in row)
-    attitude_count = sum(1 for row in rows if "attitude_quat_bn" in row)
-    partition_counts = {
-        name: sum(1 for row in rows if str(row.get("partition", "unassigned")) == name) for name in sorted(_PARTITIONS)
-    }
+    partition_counts = {name: 0 for name in sorted(_PARTITIONS)}
+    velocity_count = 0
+    attitude_count = 0
+    has_position_sigma = False
+    has_velocity_sigma = False
+    uncertainty_complete = True
+    for row in rows:
+        if "velocity_eci_km_s" in row:
+            velocity_count += 1
+        if "attitude_quat_bn" in row:
+            attitude_count += 1
+        partition = str(row.get("partition", "unassigned"))
+        if partition in partition_counts:
+            partition_counts[partition] += 1
+        if row.get("position_sigma_km") is not None:
+            has_position_sigma = True
+        if row.get("velocity_sigma_km_s") is not None:
+            has_velocity_sigma = True
+        if uncertainty_complete:
+            uncertainty_complete = (
+                dict(row.get("uncertainty", {}) or {}).get("representation") == "covariance"
+            )
     return {
         "observation_count": len(rows),
         "first_time_s": float(rows[0]["time_s"]),
@@ -313,12 +369,10 @@ def _observation_summary(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "has_attitude": bool(rows) and attitude_count == len(rows),
         "has_any_attitude": attitude_count > 0,
         "attitude_observation_count": attitude_count,
-        "has_position_sigma": any(row.get("position_sigma_km") is not None for row in rows),
-        "has_velocity_sigma": any(row.get("velocity_sigma_km_s") is not None for row in rows),
+        "has_position_sigma": has_position_sigma,
+        "has_velocity_sigma": has_velocity_sigma,
         "partition_counts": partition_counts,
-        "uncertainty_complete": all(
-            dict(row.get("uncertainty", {}) or {}).get("representation") == "covariance" for row in rows
-        ),
+        "uncertainty_complete": uncertainty_complete,
     }
 
 
@@ -542,9 +596,20 @@ def _packet_inertial_frame_key(frame: str) -> str:
 
 
 def _scaled_vector(value: Iterable[Any], *, length: int, scale: float, field_name: str) -> list[float]:
-    out = [float(item) / float(scale) for item in value]
-    if len(out) != int(length):
+    if isinstance(value, (str, bytes)):
         raise ValueError(f"{field_name} must contain exactly {length} numeric values.")
+    try:
+        items = list(value)
+    except TypeError as exc:
+        raise ValueError(f"{field_name} must contain exactly {length} numeric values.") from exc
+    if len(items) != int(length):
+        raise ValueError(f"{field_name} must contain exactly {length} numeric values.")
+    if any(isinstance(item, (bool, np.bool_)) for item in items):
+        raise ValueError(f"{field_name} must contain numeric values, not booleans.")
+    try:
+        out = [float(item) / float(scale) for item in items]
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} must contain numeric values.") from exc
     if any(not math.isfinite(item) for item in out):
         raise ValueError(f"{field_name} must contain only finite numeric values.")
     return out
@@ -553,7 +618,12 @@ def _scaled_vector(value: Iterable[Any], *, length: int, scale: float, field_nam
 def _optional_float(value: Any, *, field_name: str) -> float | None:
     if value is None or str(value).strip() == "":
         return None
-    parsed = float(value)
+    if isinstance(value, (bool, np.bool_)):
+        raise ValueError(f"{field_name} must be numeric, not a boolean.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} must be numeric.") from exc
     if not math.isfinite(parsed):
         raise ValueError(f"{field_name} must be finite.")
     return parsed
@@ -638,6 +708,6 @@ def observation_packet_from_dict(data: Mapping[str, Any]) -> ObservationPacket:
 
 
 def load_observation_packet(path: str | Path) -> ObservationPacket:
-    return observation_packet_from_dict(json.loads(Path(path).expanduser().read_text(encoding="utf-8")))
+    return observation_packet_from_dict(strict_json(read_text(Path(path).expanduser())))
 
 __all__ = [name for name in globals() if not name.startswith("__")]

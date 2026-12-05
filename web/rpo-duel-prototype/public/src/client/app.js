@@ -33,6 +33,7 @@ function syncMobilePreviewScale() {
 }
 
 const DUEL_MUSIC_SOURCE = "/assets/39_perigee_afterburner_demo.wav";
+const SESSION_STORAGE_KEY = "rpo-duel-session";
 const AUTO_TIME_STATUS_LABELS = Object.freeze({
   coasting: "COAST",
   neutral_cooldown: "COOL",
@@ -213,7 +214,11 @@ function enterRoom(roomCode, token, playerId) {
   state.roomCode = roomCode;
   state.token = token;
   state.playerId = playerId;
-  sessionStorage.setItem("rpo-duel-session", JSON.stringify({ roomCode, token, playerId }));
+  try {
+    window.sessionStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify({ roomCode, token, playerId }));
+  } catch {
+    // A browser can block storage while still allowing the current room to run.
+  }
   const url = new URL(window.location.href);
   url.searchParams.set("room", roomCode);
   history.replaceState(null, "", url);
@@ -287,7 +292,7 @@ function returnToLanding(message = "") {
   state.heartbeatTimer = null;
   socket?.close(1000, "Client left room.");
   neutralizeControls(false);
-  sessionStorage.removeItem("rpo-duel-session");
+  clearSavedSession();
   state.roomCode = "";
   state.token = "";
   state.playerId = "";
@@ -415,7 +420,7 @@ function returnToLobby() {
   state.reconnectTimer = null;
   state.heartbeatTimer = null;
   neutralizeControls(false);
-  sessionStorage.removeItem("rpo-duel-session");
+  clearSavedSession();
   state.roomCode = "";
   state.token = "";
   state.playerId = "";
@@ -861,11 +866,23 @@ function populateInviteFromUrl() {
 }
 
 function restoreSession() {
+  let saved;
   try {
-    const saved = JSON.parse(sessionStorage.getItem("rpo-duel-session") || "null");
-    const roomFromUrl = cleanRoomCode(new URLSearchParams(location.search).get("room"));
-    if (saved?.token && saved?.roomCode && (!roomFromUrl || roomFromUrl === saved.roomCode)) enterRoom(saved.roomCode, saved.token, saved.playerId);
-  } catch { sessionStorage.removeItem("rpo-duel-session"); }
+    saved = JSON.parse(window.sessionStorage.getItem(SESSION_STORAGE_KEY) || "null");
+  } catch {
+    clearSavedSession();
+    return;
+  }
+  const roomFromUrl = cleanRoomCode(new URLSearchParams(location.search).get("room"));
+  if (saved?.token && saved?.roomCode && (!roomFromUrl || roomFromUrl === saved.roomCode)) enterRoom(saved.roomCode, saved.token, saved.playerId);
+}
+
+function clearSavedSession() {
+  try {
+    window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+  } catch {
+    // In-memory room state is still cleared when storage is unavailable.
+  }
 }
 
 function cleanRoomCode(value) { return String(value || "").trim().toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 8); }

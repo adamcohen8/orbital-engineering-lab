@@ -1,19 +1,20 @@
 # Actuator Model Reference
 
 Orbital Engineering Lab treats actuators as the layer between controller intent
-and the force or torque integrated by the dynamics. Controllers emit the public
-`Command` shape:
+and the force or torque integrated by dynamics. The standalone controller and
+actuator components on this page use the `Command` shape:
 
 - `thrust_eci_km_s2`: desired translational acceleration in ECI, km/s^2.
 - `torque_body_nm`: desired body torque, N*m, expressed in the body frame.
 - `mode_flags`: optional state, device context, and diagnostics.
 
-Configured satellite actuator stacks are built in `sim/runtime_support.py` from
-`objects.<id>.specs.actuators` or an actuator preset. Runtime application lives
-in `sim/actuators/combined.py`, `sim/actuators/orbital.py`,
-`sim/actuators/attitude.py`, and `sim/actuators/faults.py`. The combined stack
-applies attitude devices first, then orbital devices, so mount torques from
-orbital thrusters are added after attitude-device limiting.
+The component implementations live in `sim/actuators/combined.py`,
+`sim/actuators/orbital.py`, `sim/actuators/attitude.py`, and
+`sim/actuators/faults.py`. The combined component applies attitude devices
+first, then adds orbital-thruster mount torques after attitude-device limiting.
+Satellite GNC v2 scenarios select typed devices through a
+`flight_software.hardware_profile`. See [Actuators](../actuators.md) for
+scenario selection and the difference in configuration scope.
 
 This page is a model reference, not a hardware qualification statement. The
 implementations are deterministic engineering approximations intended for
@@ -181,7 +182,7 @@ fallback inertia. Diagnostics include `rw_torque_cmd_nm`,
 `rw_momentum_wheels_nms`, and `rw_momentum_body_nms`.
 
 Reaction-wheel sign and momentum behavior have focused OEL tests and optional
-Basilisk comparison coverage in `sim/tests/test_attitude_actuator_basilisk_validation.py`.
+Basilisk comparison coverage is available in the development checkout.
 
 ## Magnetorquers
 
@@ -314,17 +315,18 @@ Useful focused tests and smokes:
 - `sim/tests/test_orbital_actuator.py`
 - `sim/tests/test_attitude_actuator_devices.py`
 - `sim/tests/test_actuator_runtime_integration.py`
-- `sim/tests/test_actuator_reporting_integration.py`
 - `sim/tests/test_actuator_aware_controllers.py`
-- `sim/tests/test_attitude_actuator_basilisk_validation.py`
 - `configs/actuator_lab_presets_smoke.yaml`
 - `configs/controller_rcs_allocation_smoke.yaml`
 - `configs/controller_electric_propulsion_smoke.yaml`
 - `configs/controller_gimbaled_thruster_smoke.yaml`
 
-Magnetorquer B-dot, wheel-desaturation, and CMG steering remain
-component-bench capabilities in v2; their similarly named scenario fixtures
-validate configuration metadata, not physical execution of those controllers.
+The development checkout also has actuator reporting integration and optional
+Basilisk reference-comparison tests.
+
+Magnetorquer B-dot, wheel-desaturation, and CMG steering are standalone
+controller components. The v2 attitude reference stack has a separate
+momentum-unloading path with typed wheel and magnetorquer hardware.
 
 Validation harness routing is documented in the private Validation Operations
 guide.

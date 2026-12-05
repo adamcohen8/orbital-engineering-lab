@@ -7,8 +7,8 @@ This optional backend uses native object-row threads for passive OGP history
 preparation. ONP object workers and hierarchical local campaign budgets use
 separate execution controls in [Scenario YAML](scenario-yaml.md). See
 [OEL v1 local workflows](v1-local-workflows.md) for campaign, Monte Carlo,
-sensitivity, and config-queue entry points. Hosted and Manifold orchestration
-have separate service contracts.
+sensitivity, and config-queue entry points. Hosted orchestration and the OEL
+Manifold have separate service contracts.
 
 ## Build The Optional Public Backend
 
@@ -24,8 +24,9 @@ python -m pip install dist/ogp/oel_rust_ogp-*.whl
 
 PowerShell users can pass the wheel's exact path to the final command. Initial
 builds may fetch the locked Cargo dependencies. For offline builds, cache those
-dependencies and the build tools first, then add `--offline`. This optional
-extension is separate from the standard pure-Python install.
+dependencies and the build tools first, then add `--offline`. The OGP-only
+extension is an alternative to the full native orbit wheel for the limited
+OGP-only configuration described below.
 
 The public crate compiles the same authoritative `rust/oel-orbit/src/ogp.rs`
 and shared Python bindings as the full native build. It includes the pinned
@@ -79,9 +80,10 @@ does not use this optimization. State or cadence changes invalidate cached rows;
 speculative future propagation errors return to ordinary ordered stepping.
 
 The public regression tests compare complete mixed SGP4/SDP4 scenario histories
-and callback order against serial Rust OGP, check resource/serial policy, and
-verify that ONP workers still require Pro. The native core tests compare exact
-serial/parallel arrays and ordered errors, including resonance query resets:
+and callback order against serial Rust OGP and check resource/serial policy.
+Generic ONP object workers have a separate execution policy in the
+[local workflows guide](v1-local-workflows.md). The native core tests compare
+exact serial/parallel arrays and ordered errors, including resonance query resets:
 
 ```bash
 python -m pytest -q sim/tests/test_public_ogp_parallelism.py

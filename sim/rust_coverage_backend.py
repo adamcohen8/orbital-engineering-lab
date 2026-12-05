@@ -13,6 +13,8 @@ from importlib import import_module
 
 import numpy as np
 
+from sim.numeric_backend import validate_binary_mask
+
 
 def _extension():
     try:
@@ -474,14 +476,27 @@ def aggregate_multiplicity(
     *,
     required_multiplicity: int,
 ) -> dict[str, np.ndarray]:
-    masks = np.asarray(member_masks, dtype=bool)
-    if masks.ndim != 3:
-        raise ValueError("member_masks must have shape (members, samples, cells)")
+    masks = validate_binary_mask(
+        member_masks,
+        name="member_masks",
+        expected_ndim=3,
+        shape_description="(members, samples, cells)",
+    )
+    if isinstance(required_multiplicity, (bool, np.bool_)):
+        raise ValueError("required_multiplicity must be an integer within the member count")
+    try:
+        required = int(required_multiplicity)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("required_multiplicity must be an integer within the member count") from exc
+    if required != required_multiplicity or not 1 <= required <= masks.shape[0]:
+        raise ValueError("required_multiplicity must be an integer within the member count")
+    if masks.shape[0] > np.iinfo(np.uint16).max:
+        raise ValueError("member_masks exceeds the uint16 multiplicity contract limit")
     native = _extension()
     byte_function = getattr(native, "coverage_aggregate_multiplicity_bytes", None)
     if byte_function is not None:
         raw = byte_function(_pack_u8(masks), int(masks.shape[0]), int(masks.shape[1]),
-                            int(masks.shape[2]), int(required_multiplicity))
+                            int(masks.shape[2]), required)
         def unpack_u16(value):
             return np.frombuffer(value, dtype="<u2").copy()
         return {
@@ -498,7 +513,7 @@ def aggregate_multiplicity(
         int(masks.shape[0]),
         int(masks.shape[1]),
         int(masks.shape[2]),
-        int(required_multiplicity),
+        required,
     )
     return {
         "multiplicity": np.asarray(raw[0], dtype=np.uint16).reshape(masks.shape[1:]),
