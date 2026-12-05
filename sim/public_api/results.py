@@ -134,9 +134,17 @@ def _evaluate_metric_callbacks(
 
 def _aggregate_custom_metrics(run_metrics: list[dict[str, Any]]) -> dict[str, Any]:
     keys = sorted({str(key) for row in run_metrics for key in row.keys()})
+    values_by_key: dict[str, list[Any]] | None = None
+    if len(keys) > 1 and all(type(row) is dict and all(type(key) is str for key in row) for row in run_metrics):
+        # Index present metrics in run order. Other key or mapping types still
+        # use their own membership and lookup behavior for the string keys.
+        values_by_key = {key: [] for key in keys}
+        for row in run_metrics:
+            for key, value in row.items():
+                values_by_key[key].append(value)
     aggregate: dict[str, Any] = {"run_count": int(len(run_metrics))}
     for key in keys:
-        values = [row.get(key) for row in run_metrics if key in row]
+        values = values_by_key[key] if values_by_key is not None else [row.get(key) for row in run_metrics if key in row]
         bool_values = [bool(v) for v in values if isinstance(v, (bool, np.bool_))]
         if bool_values and len(bool_values) == len(values):
             true_count = int(sum(1 for v in bool_values if v))
@@ -249,13 +257,14 @@ class MetricStudyResult(dict):
     def metrics_records(self) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []
         for run in list(self.get("runs", []) or []):
+            run_dict = dict(run)
             row = {
-                "iteration": int(dict(run).get("iteration", len(records))),
-                "seed": dict(run).get("seed"),
+                "iteration": int(run_dict.get("iteration", len(records))),
+                "seed": run_dict.get("seed"),
             }
-            sampled = dict(dict(run).get("sampled_parameters", {}) or {})
+            sampled = dict(run_dict.get("sampled_parameters", {}) or {})
             row.update({f"sampled.{key}": value for key, value in sampled.items()})
-            row.update(dict(dict(run).get("metrics", {}) or {}))
+            row.update(dict(run_dict.get("metrics", {}) or {}))
             records.append(row)
         return records
 
@@ -415,6 +424,10 @@ class SimulationResult:
                     dict(item.get("artifacts", {}) or {}) for item in orbital_analysis.get("directed_links", [])
                 ],
             }
+            if orbital_analysis.get("access_chains"):
+                artifacts["orbital_analysis"]["access_chains"] = [
+                    dict(item["artifacts"]) for item in orbital_analysis["access_chains"]
+                ]
         if summary.get("history_binary_outputs"):
             artifacts["history_npz"] = dict(summary.get("history_binary_outputs", {}) or {})
         return artifacts
@@ -610,7 +623,7 @@ class SimulationResult:
         mask = self.time_window_mask(start_s=start_s, end_s=end_s)[:n]
         indices = np.flatnonzero(mask)
         frame_key = str(frame or "ric_rect").strip().lower()
-        planetary = self.payload.get("summary", {}).get("central_body", "earth") != "earth"
+        planetary = self.summary.get("central_body", "earth") != "earth"
         if planetary and frame_key != "inertial":
             raise ValueError("Planetary relative states require frame='inertial'; Earth ECI/RIC recipes are unsupported")
         if frame_key in {"eci", "inertial"}:
@@ -793,21 +806,15 @@ class SimulationResult:
 
     def to_records(self, kind: str = "truth", *, object_id: str) -> list[dict[str, Any]]:
         key = str(kind or "truth").strip().lower()
-        source_map = {
-            "truth": self.truth,
-            "belief": self.belief,
-            "applied_thrust": self.applied_thrust,
-            "thrust": self.applied_thrust,
-            "applied_torque": self.applied_torque,
-            "torque": self.applied_torque,
-        }
-        if key not in source_map:
+        aliases = {"thrust": "applied_thrust", "torque": "applied_torque"}
+        kind_name = aliases.get(key, key)
+        if kind_name not in {"truth", "belief", "applied_thrust", "applied_torque"}:
             raise ValueError("kind must be one of 'truth', 'belief', 'applied_thrust', or 'applied_torque'.")
-        data = source_map[key]
+        data = getattr(self, kind_name)
         oid = str(object_id)
         if oid not in data:
             raise KeyError(f"Unknown object_id {oid!r}. Available objects: {sorted(data.keys())}")
-        arr = np.array(data[oid], dtype=float)
+        arr = data[oid]
         if arr.ndim != 2:
             return []
         if key in {"applied_thrust", "thrust"}:
@@ -816,15 +823,17 @@ class SimulationResult:
             columns = ["tx_body_nm", "ty_body_nm", "tz_body_nm"]
         else:
             columns = _STATE_COLUMNS[: arr.shape[1]]
-        planetary = self.payload.get("summary", {}).get("central_body", "earth") != "earth"
+        summary = self.summary
+        planetary = summary.get("central_body", "earth") != "earth"
         if planetary:
             columns = [name.replace("_eci_", "_inertial_") for name in columns]
-        n = int(min(self.time_s.size, arr.shape[0]))
+        times = self.time_s
+        n = int(min(times.size, arr.shape[0]))
         records = []
         for idx in range(n):
-            row = {"time_s": float(self.time_s[idx]), "object_id": oid}
+            row = {"time_s": float(times[idx]), "object_id": oid}
             if planetary:
-                row.update(origin_center_id=self.payload["summary"]["origin_center_id"], inertial_axes="J2000")
+                row.update(origin_center_id=summary["origin_center_id"], inertial_axes="J2000")
             row.update({columns[j]: float(arr[idx, j]) for j in range(min(len(columns), arr.shape[1]))})
             records.append(row)
         return records
@@ -846,14 +855,16 @@ class SimulationResult:
         n = int(min(rel.shape[0], times.size))
         frame_key = str(frame or "ric_rect").strip().lower()
         columns = _ECI_REL_STATE_COLUMNS if frame_key in {"eci", "inertial"} else _RIC_STATE_COLUMNS
-        if self.summary.get("central_body", "earth") != "earth":
+        summary = self.summary
+        planetary = summary.get("central_body", "earth") != "earth"
+        if planetary:
             columns = [name.replace("_eci", "_inertial") for name in columns]
         records = []
         for idx in range(n):
             row = {"time_s": float(times[idx]), "deputy": str(deputy), "chief": str(chief), "frame": frame_key}
             row.update({columns[j]: float(rel[idx, j]) for j in range(min(len(columns), rel.shape[1]))})
-            if self.summary.get("central_body", "earth") != "earth":
-                row.update(origin_center_id=self.summary["origin_center_id"], inertial_axes="J2000")
+            if planetary:
+                row.update(origin_center_id=summary["origin_center_id"], inertial_axes="J2000")
             records.append(row)
         return records
 

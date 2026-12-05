@@ -131,18 +131,18 @@ def rv_to_coe_eci(
     if a_km <= 0.0 or ecc >= 1.0:
         raise ValueError("Only elliptical Earth-centered COEs are supported.")
 
-    inc = float(np.arccos(np.clip(h[2] / h_norm, -1.0, 1.0)))
+    inc = float(np.arctan2(n_norm, h[2]))
     raan = 0.0
     if not equatorial:
-        raan = float(np.arccos(np.clip(n_vec[0] / n_norm, -1.0, 1.0)))
-        if n_vec[1] < 0.0:
-            raan = 2.0 * np.pi - raan
+        raan = float(np.arctan2(n_vec[1], n_vec[0]))
 
     argp = 0.0
     if not equatorial and ecc > 1e-10:
-        argp = float(np.arccos(np.clip(dot3(n_vec, e_vec) / (n_norm * ecc), -1.0, 1.0)))
-        if e_vec[2] < 0.0:
-            argp = 2.0 * np.pi - argp
+        # Project the signed angle into the orbital plane. A floating-point
+        # eccentricity vector can have a small component normal to that plane.
+        argp_y = dot3(np.cross(n_vec, e_vec), h) / h_norm
+        argp_x = dot3(n_vec, e_vec)
+        argp = float(np.arctan2(argp_y, argp_x))
     elif equatorial and ecc > 1e-10:
         # For an eccentric equatorial orbit the node is undefined, so use
         # longitude of periapsis as the canonical argument with RAAN=0.  The
@@ -153,13 +153,16 @@ def rv_to_coe_eci(
             argp = -argp
 
     if ecc > 1e-10:
-        nu = float(np.arccos(np.clip(dot3(e_vec, r) / (ecc * r_norm), -1.0, 1.0)))
-        if dot3(r, v) < 0.0:
-            nu = 2.0 * np.pi - nu
+        # Retain the direct in-plane cross product here.  Although the
+        # equivalent h*(r dot v)/mu identity is cheaper, the direct form
+        # loses less precision for near-circular inclined states.
+        nu_y = dot3(np.cross(e_vec, r), h) / h_norm
+        nu_x = dot3(e_vec, r)
+        nu = float(np.arctan2(nu_y, nu_x))
     elif not equatorial:
-        nu = float(np.arccos(np.clip(dot3(n_vec, r) / (n_norm * r_norm), -1.0, 1.0)))
-        if r[2] < 0.0:
-            nu = 2.0 * np.pi - nu
+        nu_y = h_norm * r[2]
+        nu_x = dot3(n_vec, r)
+        nu = float(np.arctan2(nu_y, nu_x))
     else:
         nu = float(np.arctan2(r[1], r[0]))
         if h[2] < 0.0:

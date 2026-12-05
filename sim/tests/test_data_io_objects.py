@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from sim.data_io.api import convert, export_review, read_data
+from sim.data_io.api import convert, encode_data, export_review, read_data
 from sim.data_io.contracts import AttitudeHistory, DataIOError, Trajectory
 from sim.data_io.materialize import materialize_scenario
 from sim.data_io.objects import (
@@ -165,9 +165,30 @@ def test_opm_properties_and_current_review_mass_survive_export_reimport(tmp_path
     assert entry["specs"]["mass_kg"] == 1000 and entry["specs"]["drag_area_m2"] == 12 and entry["specs"]["cd"] == 2.2
 
 
+@pytest.mark.parametrize("selector", [{"object_id": "OTHER"}, {"options": {"object_id": "OTHER"}}])
+def test_explicit_source_object_id_must_match_single_object_document(selector):
+    source = EXAMPLES / "oel_earth_eme2000_utc_v3.opm"
+
+    with pytest.raises(DataIOError, match="Requested source object ID 'OTHER' does not match '2024-001A'"):
+        import_object(source, format="opm-kvn", **selector)
+    assert describe_import(source, format="opm-kvn", **selector)["status"] == "blocked"
+    assert import_object(source, format="opm-kvn", object_id="2024-001A").object_id == "2024-001A"
+
+
 @pytest.fixture
 def orbital():
     return Trajectory("SAT", "EARTH", "EME2000", parse_time("2024-01-01T00:00:00"), [0], [[7000, 0, 0, 0, 7.5, 0]])
+
+
+def test_explicit_source_object_id_can_label_unlabeled_stk_ephemeris(tmp_path, orbital):
+    source = tmp_path / "source.e"
+    data, _ = encode_data(orbital, format="stk-ephemeris")
+    source.write_bytes(data)
+
+    imported = import_object(source, format="stk-ephemeris", object_id="LABELED")
+
+    assert imported.object_id == "LABELED"
+    assert imported.value.states.tolist() == orbital.states.tolist()
 
 
 def test_composition_preserves_features_and_requires_explicit_replacement(orbital):

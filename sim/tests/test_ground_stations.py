@@ -9,6 +9,8 @@ from sim import SimulationConfig, SimulationSession
 from sim.config import GroundStationSection, scenario_config_from_dict
 from sim.dynamics.orbit.epoch import datetime_to_julian_date
 from sim.ground_stations import (
+    _line_of_sight_from_ground,
+    _line_of_sight_from_ground_batch,
     evaluate_ground_station_access,
     evaluate_ground_station_measurements,
 )
@@ -105,6 +107,11 @@ def test_ground_station_yaml_rejects_invalid_values(tmp_path: Path) -> None:
         scenario_config_from_dict(cfg)
 
     cfg = _ground_station_config(tmp_path)
+    cfg["ground_stations"][0]["min_elevation_deg"] = 90.1
+    with pytest.raises(ValueError, match="min_elevation_deg must be between"):
+        scenario_config_from_dict(cfg)
+
+    cfg = _ground_station_config(tmp_path)
     cfg["ground_stations"][0]["measurements"] = {"enabled": True, "range_sigma_km": -0.1}
     with pytest.raises(ValueError, match="range_sigma_km must be non-negative"):
         scenario_config_from_dict(cfg)
@@ -129,7 +136,7 @@ def test_ground_station_history_rejects_nonmonotonic_times_and_bad_shapes() -> N
         )
     with pytest.raises(ValueError, match="shape"):
         evaluate_ground_station_access(
-            ground_stations=[station],
+            ground_stations=[GroundStationSection(id="equator_prime", lat_deg=0.0, lon_deg=0.0)],
             t_s=np.array([0.0]),
             truth_hist={"sat": np.zeros(6)},
         )
@@ -145,6 +152,70 @@ def test_ground_station_history_rejects_nonmonotonic_times_and_bad_shapes() -> N
             t_s=np.array([0.0]),
             truth_hist={"sat": np.zeros((1, 3))},
         )
+
+
+def test_ground_station_batch_line_of_sight_matches_scalar_predicate() -> None:
+    station = geodetic_to_ecef_km(45.0, -70.0, 0.2)
+    targets = np.array(
+        [
+            station,
+            [7000.0, 100.0, 250.0],
+            [-7000.0, -100.0, -250.0],
+            [np.nan, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+
+    batch = _line_of_sight_from_ground_batch(station, targets)
+    scalar = np.array([_line_of_sight_from_ground(station, target) for target in targets[:3]] + [False])
+
+    np.testing.assert_array_equal(batch, scalar)
+
+
+def test_ground_station_access_keeps_inclusive_equality_and_grazing_boundaries() -> None:
+    station = GroundStationSection(
+        id="boundary",
+        lat_deg=0.0,
+        lon_deg=0.0,
+        min_elevation_deg=0.0,
+    )
+    station_ecef = geodetic_to_ecef_km(station.lat_deg, station.lon_deg, station.alt_km)
+    enu_to_ecef = enu_to_ecef_rotation(station.lat_deg, station.lon_deg)
+    elevation_rad = np.deg2rad(10.0)
+    target_ecef = station_ecef + enu_to_ecef @ (
+        1000.0 * np.array([0.0, np.cos(elevation_rad), np.sin(elevation_rad)])
+    )
+    equality_range = float(np.linalg.norm(target_ecef - station_ecef))
+    equality_elevation = float(
+        np.rad2deg(
+            np.arctan2(
+                (enu_to_ecef.T @ (target_ecef - station_ecef))[2],
+                np.hypot(*(enu_to_ecef.T @ (target_ecef - station_ecef))[:2]),
+            )
+        )
+    )
+    equality_station = GroundStationSection(
+        id="equality",
+        lat_deg=station.lat_deg,
+        lon_deg=station.lon_deg,
+        min_elevation_deg=equality_elevation,
+        max_range_km=equality_range,
+    )
+    tangent_target = np.array([station_ecef[0], station_ecef[1] + 1000.0, station_ecef[2]])
+    inside_target = tangent_target.copy()
+    inside_target[0] -= 0.1
+    def classify(ground_station: GroundStationSection, target_ecef: np.ndarray) -> tuple[bool, str]:
+        histories, _ = evaluate_ground_station_access(
+            ground_stations=[ground_station],
+            t_s=np.array([0.0]),
+            truth_hist={"target": np.array([np.r_[target_ecef, 0.0, 0.0, 0.0]])},
+        )
+        target = histories[ground_station.id]["targets"]["target"]
+        return target["access"][0], target["reason"][0]
+
+    assert classify(equality_station, target_ecef) == (True, "ok")
+    assert classify(station, tangent_target) == (True, "ok")
+    assert classify(station, inside_target) == (False, "line_of_sight")
 
 
 def test_ground_station_access_geometry_applies_los_elevation_and_range() -> None:
@@ -216,6 +287,44 @@ def test_midlatitude_ground_station_los_uses_wgs84_ellipsoid() -> None:
     target = histories["midlatitude"]["targets"]["sat"]
     assert target["line_of_sight"] == [True]
     assert target["access"] == [True]
+
+
+def test_ground_station_elevation_retains_near_zenith_angle() -> None:
+    """The local angle must not collapse to 90 deg from an arcsin ratio."""
+
+    station = GroundStationSection(
+        id="near_zenith",
+        lat_deg=45.0,
+        lon_deg=0.0,
+        min_elevation_deg=0.0,
+        measurements={"enabled": True, "measurement_type": "az_el_range"},
+    )
+    station_ecef = geodetic_to_ecef_km(station.lat_deg, station.lon_deg, station.alt_km)
+    enu_to_ecef = enu_to_ecef_rotation(station.lat_deg, station.lon_deg)
+    expected_elevation_deg = 90.0 - 1.0e-7
+    elevation_rad = np.deg2rad(expected_elevation_deg)
+    target_ecef = station_ecef + enu_to_ecef @ np.array(
+        [0.0, 500.0 * np.cos(elevation_rad), 500.0 * np.sin(elevation_rad)]
+    )
+    truth = {"sat": np.array([np.r_[target_ecef, 0.0, 0.0, 0.0]])}
+
+    histories, _ = evaluate_ground_station_access(
+        ground_stations=[station],
+        t_s=np.array([0.0]),
+        truth_hist=truth,
+    )
+    actual_access_elevation = histories["near_zenith"]["targets"]["sat"]["elevation_deg"][0]
+    assert actual_access_elevation == pytest.approx(expected_elevation_deg, abs=1.0e-12)
+
+    measurements = evaluate_ground_station_measurements(
+        ground_stations=[station],
+        t_s=np.array([0.0]),
+        truth_hist=truth,
+    )
+    actual_measurement_elevation = measurements["near_zenith"]["targets"]["sat"]["measurements"][0][
+        "truth_elevation_deg"
+    ]
+    assert actual_measurement_elevation == pytest.approx(expected_elevation_deg, abs=1.0e-12)
 
 
 def test_ground_station_measurements_emit_access_limited_sensor_rows() -> None:

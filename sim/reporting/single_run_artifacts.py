@@ -50,6 +50,7 @@ class SingleRunArtifactContext:
     object_state_frames: dict[str, str]
     object_propagation: dict[str, Any] | None = None
     extra_artifacts: dict[str, Any] | None = None
+    heating_metrics: dict[str, dict[str, np.ndarray]] | None = None
 
 
 def _writer_logical_path(path: str | Path, writer: Any | None = None) -> Path:
@@ -221,7 +222,8 @@ def write_single_run_artifacts(
     output_dir = _writer_logical_path(context.outdir, writer)
     summary = payload.setdefault("summary", {})
     orbital_analysis: dict[str, Any] = {}
-    if bool(context.cfg.outputs.orbital_analysis.enabled):
+    orbital_section = context.cfg.outputs.orbital_analysis
+    if bool(orbital_section.enabled) and (orbital_section.coverage or orbital_section.directed_links):
         from sim.reporting.orbital_analysis import run_scenario_orbital_analysis
 
         orbital_analysis = run_scenario_orbital_analysis(context=context)
@@ -307,6 +309,13 @@ def write_single_run_artifacts(
                 for item in orbital_analysis.get("directed_links", [])
             ],
         }
+        if orbital_analysis.get("access_chains"):
+            chains = [
+                {key: item[key] for key in ("analysis_id", "summary", "artifacts")}
+                for item in orbital_analysis["access_chains"]
+            ]
+            payload["orbital_analysis"]["access_chains"] = chains
+            summary["orbital_analysis"]["access_chains"] = chains
     previous_owned_artifacts = _previous_owned_artifacts(output_dir)
     source_path = getattr(context.cfg, "source_path", None)
     if source_path is not None:
@@ -385,6 +394,10 @@ def write_single_run_artifacts(
             plot_path = str(dict(item.get("artifacts", {}) or {}).get("margin_plot_png") or "")
             if plot_path:
                 plot_outputs[f"directed_link:{item.get('analysis_id')}"] = plot_path
+        for item in orbital_analysis.get("access_chains", []):
+            plot_path = item["artifacts"].get("timeline_plot_png")
+            if plot_path:
+                plot_outputs[f"access_chain:{item['analysis_id']}"] = plot_path
     mission_recovery_plot = _invoke_path_writer(
         lambda *, output_dir, **_: _write_mission_recovery_trade_space_plot(
             cfg=context.cfg,
@@ -447,6 +460,10 @@ def write_single_run_artifacts(
             "coverage": [item.get("artifacts", {}) for item in payload["orbital_analysis"].get("coverage", [])],
             "directed_links": [item.get("artifacts", {}) for item in payload["orbital_analysis"].get("directed_links", [])],
         }
+        if payload["orbital_analysis"].get("access_chains"):
+            artifacts["orbital_analysis"]["access_chains"] = [
+                item["artifacts"] for item in payload["orbital_analysis"]["access_chains"]
+            ]
     if payload.get("docking"):
         docking_path = output_dir / "docking.json"
         write_json(str(docking_path), {"schema_version": 1, **payload["docking"]})
@@ -519,6 +536,27 @@ def write_single_run_artifacts(
         artifacts["review_store"] = review_outputs
     else:
         artifacts.pop("review_store", None)
+    imaging_outputs = _run_scenario_imaging(context=context, review_outputs=review_outputs)
+    if imaging_outputs:
+        payload["imaging"] = imaging_outputs
+        summary["imaging"] = [
+            {
+                "analysis_id": item.get("analysis_id"),
+                "product_dir": item.get("product_dir"),
+                "database_path": item.get("database_path"),
+                "status": item.get("status", "complete"),
+            }
+            for item in imaging_outputs
+        ]
+        artifacts["imaging"] = [
+            {
+                "analysis_id": item.get("analysis_id"),
+                "product_dir": item.get("product_dir"),
+                "database_path": item.get("database_path"),
+                "manifest": item.get("manifest"),
+            }
+            for item in imaging_outputs
+        ]
     index_path = write_output_index(
         outdir=output_dir,
         workflow="single_run",
@@ -591,6 +629,74 @@ def _previous_owned_artifacts(output_dir: Path) -> set[Path]:
             if actual == expected:
                 owned.add(candidate)
     return owned
+
+
+def _retire_previous_review_capsule(output_dir: Path) -> None:
+    from tempfile import NamedTemporaryFile
+
+    from sim.review.evidence_capsule import EVIDENCE_CAPSULE_MANIFEST, EVIDENCE_CAPSULE_SCHEMA
+    from sim.security.input_reads import DEFAULT_MAX_READ_BYTES
+
+    root = output_dir.resolve()
+    inventory = root / ".oel_run_artifacts.json"
+    review_dir = root / "review"
+    manifest_path = review_dir / EVIDENCE_CAPSULE_MANIFEST
+    compressed = review_dir / "run.sqlite.gz"
+    if any(path.is_symlink() for path in (inventory, review_dir, manifest_path, compressed)):
+        return
+    try:
+        if not inventory.is_file() or not manifest_path.is_file() or not compressed.is_file():
+            return
+        with manifest_path.open("rb") as stream:
+            manifest_bytes = stream.read(DEFAULT_MAX_READ_BYTES + 1)
+        with inventory.open("rb") as stream:
+            inventory_bytes = stream.read(DEFAULT_MAX_READ_BYTES + 1)
+        if max(len(manifest_bytes), len(inventory_bytes)) > DEFAULT_MAX_READ_BYTES:
+            return
+        manifest = json.loads(manifest_bytes)
+        owned = json.loads(inventory_bytes)
+    except (OSError, ValueError, TypeError):
+        return
+    if not isinstance(manifest, dict) or manifest.get("schema") != EVIDENCE_CAPSULE_SCHEMA:
+        return
+    if not isinstance(owned, dict) or not isinstance(owned.get("paths"), list):
+        return
+    original_digest = next(
+        (item.get("sha256") for item in owned["paths"] if isinstance(item, dict) and item.get("path") == "review/run.sqlite"),
+        None,
+    )
+    entries = manifest.get("artifacts")
+    if not original_digest or not isinstance(entries, list):
+        return
+    matching = [entry for entry in entries if isinstance(entry, dict) and entry.get("logical_path") == "run.sqlite"]
+    if len(matching) != 1:
+        return
+    entry = matching[0]
+    if entry.get("original_sha256") != original_digest or entry.get("compressed_path") != compressed.name:
+        return
+    try:
+        if compressed.stat().st_size != entry.get("compressed_bytes") or sha256_file(compressed) != entry.get("compressed_sha256"):
+            return
+        remaining = [item for item in entries if item is not entry]
+        if remaining:
+            encoded = json.dumps({**manifest, "artifacts": remaining}, indent=2, sort_keys=True) + "\n"
+            with NamedTemporaryFile(mode="w", encoding="utf-8", dir=review_dir, delete=False) as stream:
+                temporary = Path(stream.name)
+                stream.write(encoded)
+            try:
+                if manifest_path.read_bytes() != manifest_bytes:
+                    return
+                temporary.replace(manifest_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+        else:
+            if manifest_path.read_bytes() != manifest_bytes:
+                return
+            _unlink_regular_child_nofollow(root, manifest_path.relative_to(root))
+        if not any(isinstance(item, dict) and item.get("compressed_path") == compressed.name for item in remaining):
+            _unlink_regular_child_nofollow(root, compressed.relative_to(root))
+    except OSError:
+        return
 
 
 def _prune_stale_owned_artifacts(*, output_dir: Path, previous: set[Path], current: set[Path]) -> None:
@@ -781,6 +887,13 @@ def _write_history_npz(*, context: SingleRunArtifactContext) -> dict[str, Any]:
                 path_label=f"reentry_metrics_by_object.{object_id}.{metric_name}",
             )
 
+    for object_id, metrics in sorted((context.heating_metrics or {}).items()):
+        for metric_name, arr in sorted(metrics.items()):
+            add_array(
+                _history_npz_key("aerodynamic_heating", object_id, metric_name), arr,
+                kind="aerodynamic_heating", path_label=f"aerodynamic_heating_by_object.{object_id}.{metric_name}",
+            )
+
     manifest_json = json.dumps(manifest, sort_keys=True)
     arrays["manifest_json"] = np.asarray(manifest_json)
     if active_writer is None:
@@ -810,6 +923,8 @@ def _write_review_store(
     config_sha256: str,
 ) -> dict[str, str]:
     review_cfg = context.cfg.outputs.review
+    if current_output_writer() is None:
+        _retire_previous_review_capsule(context.outdir)
     if not bool(review_cfg.enabled):
         review_dir = context.outdir / "review"
         if current_output_writer() is not None:
@@ -840,6 +955,129 @@ def _write_review_store(
         return {}
 
 
+def _run_scenario_imaging(*, context: SingleRunArtifactContext, review_outputs: dict[str, Any]) -> list[dict[str, Any]]:
+    """Run declared imaging post-processing after the source review store is complete."""
+
+    section = context.cfg.outputs.orbital_analysis
+    requests = list(getattr(section, "imaging", []) or [])
+    if not requests:
+        return []
+    if not review_outputs:
+        raise ValueError(
+            "Declared imaging post-processing requires a complete source review store; "
+            "enable standard or full review output and resolve any review-store failure first."
+        )
+    if importlib.util.find_spec("sim.imaging") is None:
+        raise ValueError(
+            "Declared imaging post-processing is not available in this OEL distribution."
+        )
+    from sim.imaging.api import derive_imaging
+    from sim.review.imaging import plot_imaging_map
+
+    results: list[dict[str, Any]] = []
+    active_writer = current_output_writer()
+    logical_run_dir = Path(context.outdir).expanduser().resolve()
+    if active_writer is None:
+        physical_run_dir = logical_run_dir
+        logical_root = None
+    else:
+        logical_root = Path(active_writer.logical_root).expanduser().resolve()
+        physical_root = Path(active_writer.root).expanduser().resolve()
+        try:
+            physical_run_dir = physical_root / logical_run_dir.relative_to(logical_root)
+        except ValueError as exc:
+            raise ValueError("Imaging source run is outside the protected output writer root.") from exc
+    root = logical_run_dir / "imaging"
+    for raw in requests:
+        item = dict(raw or {})
+        analysis_id = str(item.get("analysis_id") or "")
+        request = dict(item.get("request", {}) or {})
+        request.setdefault("analysis_id", analysis_id)
+        request.setdefault("object_id", str(item.get("source_object_id") or ""))
+        target = Path(str(item.get("output_dir") or (root / analysis_id))).expanduser()
+        if not target.is_absolute():
+            target = logical_run_dir / target
+        if active_writer is None:
+            derived = dict(derive_imaging(str(physical_run_dir), request, output_dir=str(target)))
+        else:
+            assert logical_root is not None
+            try:
+                relative_target = target.resolve().relative_to(logical_root)
+            except ValueError as exc:
+                raise ValueError("Imaging product output is outside the protected output writer root.") from exc
+            staging = active_writer.create_staging(prefix=".oel-imaging-")
+            try:
+                derived = dict(derive_imaging(
+                    str(physical_run_dir),
+                    request,
+                    output_dir=str(staging.path / relative_target),
+                ))
+                active_writer.publish_staging(staging)
+                derived = dict(rewrite_staged_paths(derived, staging.path, logical_root))
+            finally:
+                if not staging._closed:
+                    staging.remove_tree()
+        derived.setdefault("analysis_id", analysis_id)
+        map_plot = item.get("map_plot")
+        if map_plot is not None:
+            product_dir = Path(str(derived.get("product_dir") or target)).expanduser().resolve()
+            plot_request = dict(map_plot.get("request", {}) or {})
+            plot_path = Path(str(map_plot.get("output_path") or "imaging_map.png")).expanduser()
+            if not plot_path.is_absolute():
+                plot_path = product_dir / plot_path
+            plot_path = plot_path.resolve()
+            try:
+                plot_path.relative_to(product_dir)
+            except ValueError as exc:
+                raise ValueError(
+                    f"outputs.orbital_analysis.imaging[{analysis_id}].map_plot.output_path "
+                    "must remain under the derived imaging product directory."
+                ) from exc
+            plot_kwargs = {
+                "title": map_plot.get("title"),
+                "draw_earth_map": bool(map_plot.get("draw_earth_map", True)),
+                "scenario_name": str(getattr(context.cfg, "scenario_name", "") or ""),
+                "style_name": str(map_plot.get("style_name") or "oel_light"),
+            }
+            if active_writer is None:
+                plot_path.parent.mkdir(parents=True, exist_ok=True)
+                derived["map_plot"] = plot_imaging_map(
+                    str(product_dir),
+                    plot_request,
+                    plot_path,
+                    **plot_kwargs,
+                )
+            else:
+                assert logical_root is not None
+                try:
+                    relative_plot = plot_path.relative_to(logical_root)
+                except ValueError as exc:
+                    raise ValueError(
+                        "Imaging map plot output is outside the protected output writer root."
+                    ) from exc
+                staging = active_writer.create_staging(prefix=".oel-imaging-map-")
+                try:
+                    staged_plot = staging.path / relative_plot
+                    staged_plot.parent.mkdir(parents=True, exist_ok=True)
+                    # The plot helper is path-facing by design.  It writes only
+                    # into this private staging tree, which is then published
+                    # through the descriptor-bound writer below.
+                    with bind_output_writer(None):
+                        plotted = plot_imaging_map(
+                            str(product_dir),
+                            plot_request,
+                            staged_plot,
+                            **plot_kwargs,
+                        )
+                    active_writer.publish_staging(staging)
+                    derived["map_plot"] = dict(
+                        rewrite_staged_paths(plotted, staging.path, logical_root)
+                    )
+                finally:
+                    if not staging._closed:
+                        staging.remove_tree()
+        results.append(derived)
+    return results
 def _write_mission_recovery_trade_space_plot(
     *,
     cfg: SimulationScenarioConfig,

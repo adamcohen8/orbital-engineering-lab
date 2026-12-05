@@ -92,7 +92,25 @@ def prepare_native_plan(plan):
         )
     )
     bodies = e.selections["third_bodies"]
-    base = module().PlanetaryPlan(
+    plan_type = module().PlanetaryPlan
+    options = {}
+    if "schwarzschild" in e.selections:
+        if not getattr(plan_type, "supports_schwarzschild", False):
+            raise ValueError("Planetary Schwarzschild requires rebuilding rust/oel-orbit from this checkout")
+        options["schwarzschild"] = True
+    if plan.yarkovsky is not None:
+        if not getattr(plan_type, "supports_yarkovsky", False):
+            raise ValueError("Planetary Yarkovsky requires rebuilding rust/oel-orbit from this checkout")
+        from .yarkovsky import thermal_inputs
+        material = plan.yarkovsky
+        if material.get("diurnal", True):
+            options["yarkovsky"] = thermal_inputs(material, plan.mass_kg)
+        if material.get("seasonal", False):
+            if not getattr(plan_type, "supports_seasonal_yarkovsky", False):
+                raise ValueError("Seasonal Yarkovsky requires rebuilding rust/oel-orbit from this checkout")
+            from .yarkovsky import seasonal_inputs
+            options["seasonal_yarkovsky"] = seasonal_inputs(material, plan.mass_kg)
+    base = plan_type(
         e.body.center_id,
         scalars,
         dims,
@@ -105,6 +123,7 @@ def prepare_native_plan(plan):
             [body["target_center_id"] for body in bodies],
             [body["mu_km3_s2"] for body in bodies],
         ),
+        **options,
     )
     if e.additional_gravity is not None:
         return _ExtendedPlanetaryPlan(base, e.additional_gravity)

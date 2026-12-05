@@ -344,7 +344,11 @@ def intersect_rays_wgs84(
     distance_tolerance_km: float = 1.0e-9,
     numeric_backend: str = "rust",
 ) -> WGS84RayIntersections:
-    """Intersect rays with WGS84 and retain each nearest positive solution."""
+    """Intersect rays with WGS84 and retain each nearest positive solution.
+
+    The discriminant tolerance is in inverse square kilometers and is capped
+    at the floating-point roundoff scale of the discriminant terms.
+    """
 
     backend = str(numeric_backend).strip().lower()
     if backend not in {"python", "rust"}:
@@ -377,8 +381,12 @@ def intersect_rays_wgs84(
     quadratic = np.einsum("ij,ij->i", direction_scaled, direction_scaled)
     linear = direction_scaled @ observer_scaled
     constant = float(np.dot(observer_scaled, observer_scaled) - 1.0)
-    discriminant = linear * linear - quadratic * constant
-    candidate = discriminant >= -discriminant_tolerance
+    linear_squared = linear * linear
+    quadratic_constant = quadratic * constant
+    discriminant = linear_squared - quadratic_constant
+    roundoff = 64.0 * np.finfo(float).eps * np.maximum(linear_squared, quadratic_constant)
+    tolerance = np.minimum(discriminant_tolerance, roundoff)
+    candidate = np.isfinite(discriminant) & (discriminant >= -tolerance)
     root = np.sqrt(np.clip(discriminant, 0.0, None))
     first = (-linear - root) / quadratic
     second = (-linear + root) / quadratic

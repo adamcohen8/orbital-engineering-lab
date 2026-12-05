@@ -9,6 +9,7 @@ from sim.data_io.contracts import DataIOError
 from sim.data_io.products import tdm_from_measurements
 from sim.interchange.ccsds_cdm import CcsdsCdmError, read_cdm_kvn
 from sim.interchange.ccsds_odm import CcsdsOdmError, read_odm_kvn
+from sim.interchange.ccsds_oem import CcsdsOemError, read_oem_kvn
 from sim.interchange.ccsds_tdm import CcsdsTdmError, read_tdm_kvn
 
 
@@ -60,7 +61,12 @@ def test_generic_measurement_bundle_cannot_relabel_explicit_row_identity() -> No
 
 @pytest.mark.parametrize(
     ("reader", "error"),
-    [(read_odm_kvn, CcsdsOdmError), (read_cdm_kvn, CcsdsCdmError), (read_tdm_kvn, CcsdsTdmError)],
+    [
+        (read_odm_kvn, CcsdsOdmError),
+        (read_oem_kvn, CcsdsOemError),
+        (read_cdm_kvn, CcsdsCdmError),
+        (read_tdm_kvn, CcsdsTdmError),
+    ],
 )
 def test_ccsds_file_readers_use_bounded_reads(reader, error, tmp_path, monkeypatch) -> None:
     oversized = tmp_path / "oversized.ccsds"
@@ -73,3 +79,6 @@ def test_ccsds_file_readers_use_bounded_reads(reader, error, tmp_path, monkeypat
 
     with pytest.raises(error, match="exceeds the"):
         reader(oversized, max_bytes=0)
+    with pytest.raises(error) as invalid:
+        reader(oversized, max_bytes=1)
+    assert "exceeds the" not in str(invalid.value)

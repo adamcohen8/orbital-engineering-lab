@@ -208,12 +208,11 @@ with built-in plots.
 
 ## Local Edition And Private-Service Boundary
 
-Public plotting focuses on understanding one run. Local workflow plotting
-supports many-run summaries such as Monte Carlo histograms, sensitivity plots,
-controller-benchmark comparisons, optimization convergence, campaign
-dashboards, baseline comparison, and report packs. Hosted service
-infrastructure, provider-driven report generation, and the Manifold remain
-private.
+The local edition supports single-run plots and many-run summaries such as
+Monte Carlo histograms, sensitivity plots, controller-benchmark comparisons,
+optimization convergence, campaign dashboards, and baseline comparisons.
+Hosted infrastructure, provider-driven report generation, and the OEL Manifold
+are private services.
 
 Monte Carlo campaigns with generic metric gates also emit study-metric
 histograms, CDFs, sampled-parameter versus metric scatter plots, pass/fail

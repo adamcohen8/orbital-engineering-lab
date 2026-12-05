@@ -54,6 +54,8 @@ before connecting an agent:
 When the console entry point is unavailable, configuration generation falls
 back to the current Python executable with `-m integrations.oel_mcp`. A custom
 launcher can be expressed with `--command` and repeated `--arg` options.
+The generated configuration uses the selected public deployment profile and
+the adapter selected by `OEL_MCP_ADAPTER`.
 
 The doctor reports the SDK/protocol versions, active registry, configured root
 counts, and whether write, execution, or plugin-trust effects remain disabled.
@@ -158,6 +160,10 @@ of the following reviewed facts:
   trusted review-digest identity; and
 - finite non-negative resource ceilings such as byte, row, or count limits.
 
+A bounded grant requires an exact tool ID, an expiry, and either the reviewed
+request digest or both the reviewed operation ID and host-verified content
+identities. See [Approval grants and durable effects](oel-mcp-approval-grants.md).
+
 Expired or revoked grants, scope/tool/input/operation/content mismatches, and
 ceiling violations fail before the requested effect. An unbounded standing
 approval ID remains a process-level allowlist entry and is not converted into
@@ -209,6 +215,7 @@ retry. MCP policy messages do not recommend unsupported CLI retention switches.
 | `oel.describe_capabilities.v1` | `R0_read` | Reports the active registry, maturity, effects, limits, and non-claims |
 | `oel.inspect_run.v1` | `R0_read` | Inspects an existing output without writing a new packet |
 | `oel.query_review.v1` | `R0_read` | Executes one bounded `SELECT` or `WITH` query |
+| `oel.review_scientific.v1` | `R0_read` | Describes quantities, selects recorded samples, or computes bounded derived evidence with provenance |
 | `oel.plan_run.v1` | `R0_read` | Safe-validates and estimates an exact config/output/profile proposal without authorizing it |
 | `oel.validate_scenario.v1` | `R0_read` | Runs safe validation first, then optional trusted validation, and returns a normalized-config validation ID |
 | `oel.run_scenario.v1` | `R2_execute` | Executes one matching trusted validation into a new approved output directory |
@@ -293,9 +300,10 @@ hosted AI, network calls, or multiple workers.
 Safe inspection is read-only and does not import candidate code. Lifecycle
 validation requires an independently configured source-trust approval, and
 writing the validation receipt requires write approval. Component tests and
-the smoke scenario require execute approval and a matching validation ID. The
-handler still recomputes validation immediately before execution, so changed
-candidate content cannot reuse a stale approval artifact.
+the smoke scenario require execute approval, source-trust approval, and a
+matching validation ID. The handler recomputes validation before execution to
+verify candidate identity. Native builds also require execute and source-trust
+approvals.
 
 The deterministic smoke is ordinary OEL simulation evidence, not Controller
 Bench, tuning, qualification, certification, hardware readiness, or
@@ -317,8 +325,10 @@ The `public_local` profile includes the following OEL tool families. Use
 The analysis contracts take local handling metadata. Set `release_scope` to
 `local_only`, `data_label` to `public_source_local_analysis`, and
 `hidden_truth_access` to `false`. Supply the operator grant for a write or
-execution, and the independent source-trust grant for FSWDK steps that run
-candidate code. These workflows use the installed OEL engine and local files.
+execution. FSWDK steps that run candidate code also require independent
+source-trust approval and an operator-provided host security boundary with
+`OEL_FSWDK_HOST_SANDBOX_ACTIVE=1`. These workflows use the installed OEL engine
+and local files.
 
 For clients migrating from the legacy local server, use `oel.run_relative_od.v1`
 for `oel.pro.run_relative_od.v1` and `oel.twin.*.v1` for `oel.pro.twin.*.v1`.
@@ -402,9 +412,9 @@ For example, plan with `output_dir`, `object_id`, `kind: "trajectory"`,
 `axes: "rotating"`, `origin: "barycenter"`, `plane: "xy"`, and authoritative
 `handling` metadata. Render with those same fields, the returned
 `cr3bp_plan_id`, and a write-scoped `approval`. `output_dir` identifies the
-completed source run: figures and receipts are written beneath its review
-directory and its artifact index is updated, so that run must also be within
-the configured write roots. CR3BP tools are absent from frontier, sealed, and
+completed source run. Put that run within the configured write roots so the
+renderer can write new figures and a separate operation receipt beneath its
+review directory. CR3BP tools are absent from frontier, sealed, and
 tandem profiles.
 
 The workflow resource now groups the tools registered in the active profile,
@@ -424,11 +434,9 @@ represented by a dedicated MCP tool or recipe:
   `python -m sim.trajectory_targeting` or
   `python -m sim.trajectory_targeting.two_burn_cli` with the maintained specs;
   inspect the generated packet and any OEL review store separately.
-- Pro-local MCP exposes bounded ground-sensor, OGP TEME PV, sequential
-  EKF/UKF, and batch relative OD alongside the existing dynamics-OD tool.
-  Use the active Pro capability catalog for tool IDs and input boundaries.
-  Integrated-relative truth comparisons and general OD evidence
-  productization still use their documented Python/CLI workflows.
+- Integrated-relative truth comparisons and general OD evidence
+  productization use their documented local Python/CLI workflows. The
+  [local OD tools](#local-analysis-tools) cover bounded fits and inspection.
 - Thermal and power resources are available through scenario YAML and the
   ordinary scenario/review path, but have no typed MCP authoring or dedicated
   MCP evidence route.
@@ -453,8 +461,9 @@ The existing `oel://agent/workflows/v1` resource includes `local_workflows`
 metadata for these IO and recovery entry points, with empty
 `dedicated_mcp_tools` lists. These are host-authorized local fallbacks, not
 additional callable MCP contracts. Review-to-OGP/TLE fitting remains outside
-the bounded public IO workflow; advanced OD, calibration, SLR, and continuous
-tracking use their documented local entry points.
+ordinary format conversion and uses `oel io fit-review`. Advanced OD,
+calibration, SLR, and continuous tracking use their documented local entry
+points.
 
 These are capability gaps for a future MCP contract review, not permissions to
 broaden the current registry. Use the documented local fallback only when the

@@ -18,7 +18,7 @@ from sim.estimation.initial_orbit import (
     solve_gibbs_iod,
     solve_herrick_gibbs_iod,
 )
-from sim.optical_tracking import adapt_optical_ra_dec_observations, los_to_ra_dec
+from sim.optical_tracking import adapt_optical_ra_dec_observations, los_to_ra_dec, ra_dec_to_los
 
 _JD0 = 2460000.5
 _TRUTH_STATE = np.array([7000.0, 0.0, 0.0, 0.0, 7.1, 2.55], dtype=float)
@@ -85,6 +85,42 @@ def test_phase5_optical_contract_preserves_required_metadata() -> None:
         np.diag([(2.0 / 3600.0) ** 2, (2.0 / 3600.0) ** 2])
     )
     assert row["bias_metadata"]["status"] == "none_injected"
+
+
+def test_optical_adapter_vectorizes_default_explicit_observer_tracklets() -> None:
+    rows = [
+        {
+            "measurement_id": "late",
+            "time_s": 120.0,
+            "ra_deg": 15.0,
+            "dec_deg": -10.0,
+            "observer_eci_km": [6378.137, 0.0, 0.0],
+        },
+        {
+            "measurement_id": "early",
+            "time_s": 0.0,
+            "ra_deg": 5.0,
+            "dec_deg": 20.0,
+            "observer_eci_km": [6378.137, 0.0, 0.0],
+        },
+        {
+            "measurement_id": "middle",
+            "time_s": 60.0,
+            "ra_deg": 10.0,
+            "dec_deg": 5.0,
+            "observer_eci_km": [6378.137, 0.0, 0.0],
+        },
+    ]
+
+    packet = adapt_optical_ra_dec_observations(rows, object_id="target", initial_jd_utc=_JD0)
+
+    assert [row["measurement_id"] for row in packet["observations"]] == ["early", "middle", "late"]
+    assert all(row["observer_metadata"] == {"source": "explicit_observer_eci_km", "frame": "ECI"}
+               for row in packet["observations"])
+    assert all(row["bias_metadata"] == {} and row["quality_flags"] == {} for row in packet["observations"])
+    assert np.asarray(packet["observations"][0]["los_eci"]) == pytest.approx(
+        ra_dec_to_los(5.0, 20.0), abs=2.0e-16
+    )
 
 
 def test_phase5_ra_dec_covariance_is_whitened_in_its_declared_coordinate_basis() -> None:

@@ -14,7 +14,7 @@ from .catalog import CatalogRecord, encode_catalog, from_elements, parse_catalog
 from .common import json_bytes, publish
 from .contracts import DataIOError
 from .review import read_review
-from .time import at
+from .time import at, review_elapsed_si_seconds
 from .trajectory import transform_trajectory
 
 
@@ -47,7 +47,8 @@ def fit_review_catalog(
     trajectory = transform_trajectory(selection.trajectory, "TEME", eop_series=eop_series)
     if len(trajectory.times_s) > 10_000:
         raise DataIOError("Review fit is limited to 10,000 samples; select a bounded arc.")
-    fit = trajectory.times_s <= float(fit_until_s)
+    fit_until_si_s, = review_elapsed_si_seconds(trajectory.epoch, [fit_until_s])
+    fit = trajectory.times_s <= fit_until_si_s
     if np.count_nonzero(fit) < 6 or np.count_nonzero(~fit) < 3:
         raise DataIOError("Fitting requires at least six fit and three untouched holdout samples.")
     times = np.asarray([epoch_julian_date(at(trajectory.epoch, time), "UTC") for time in trajectory.times_s])
@@ -56,7 +57,7 @@ def fit_review_catalog(
         positions_teme_km=trajectory.states[:, :3],
         velocities_teme_km_s=trajectory.states[:, 3:],
         template_elements=template.elements,
-        fit_until_jd_utc=epoch_julian_date(at(trajectory.epoch, fit_until_s), "UTC"),
+        fit_until_jd_utc=epoch_julian_date(at(trajectory.epoch, fit_until_si_s), "UTC"),
         estimate_bstar=estimate_bstar,
         max_nfev=int(max_nfev),
         propagation_backend="scalar_reference",

@@ -291,6 +291,96 @@ class TestOrbitIntegrators(unittest.TestCase):
         self.assertGreater(prop.last_adaptive_step_info.accepted_steps, 0)
         self.assertEqual(prop.adaptive_step_info.accepted_steps, prop.last_adaptive_step_info.accepted_steps)
 
+    def test_adaptive_integrator_normalizes_array_like_derivatives(self):
+        for method in ("rkf78", "dopri5", "dopri45"):
+            with self.subTest(method=method):
+                result = integrate_adaptive(
+                    lambda _t, _state: [1.0],
+                    0.0,
+                    np.array([0.0]),
+                    1.0,
+                    method=method,
+                )
+                np.testing.assert_allclose(result, [1.0], rtol=0.0, atol=1.0e-14)
+
+    def test_adaptive_integrator_rejects_nonfinite_trial_state(self):
+        for method in ("rkf78", "dopri5", "dopri45"):
+            with self.subTest(method=method), self.assertRaisesRegex(
+                ValueError, "produced a non-finite state or error"
+            ):
+                integrate_adaptive(
+                    lambda _t, _state: np.array([np.nan]),
+                    0.0,
+                    np.array([1.0]),
+                    1.0,
+                    method=method,
+                )
+
+    def test_adaptive_integrator_does_not_discard_material_final_step(self):
+        duration = 1.0e9
+        first_width = duration - 0.5
+        with self.assertRaisesRegex(RuntimeError, "remaining"):
+            integrate_adaptive(
+                lambda _t, _state: np.ones(1),
+                0.0,
+                np.array([0.0]),
+                duration,
+                h_init=first_width,
+                max_substeps=1,
+            )
+
+        result, info = integrate_adaptive(
+            lambda _t, _state: np.ones(1),
+            0.0,
+            np.array([0.0]),
+            duration,
+            h_init=first_width,
+            max_substeps=2,
+            return_info=True,
+        )
+        np.testing.assert_allclose(result, [duration], rtol=0.0, atol=1.0e-6)
+        self.assertAlmostEqual(float(info.final_step_s), 0.5)
+
+    def test_adaptive_integrator_rejects_unrepresentable_epoch_interval(self):
+        with self.assertRaisesRegex(ValueError, "below the time resolution"):
+            integrate_adaptive(
+                lambda _t, _state: np.ones(1),
+                1.0e16,
+                np.array([0.0]),
+                1.0,
+            )
+
+    def test_hpop_integrator_validates_epoch_state_and_step_hint(self):
+        from sim.dynamics.orbit.integrators import integrate_rkf78_hpop
+
+        with self.assertRaisesRegex(ValueError, "t_s must be finite"):
+            integrate_rkf78_hpop(lambda _t, state: state, np.nan, np.array([1.0]), 1.0)
+        with self.assertRaisesRegex(ValueError, "state must be finite"):
+            integrate_rkf78_hpop(lambda _t, state: state, 0.0, np.array([np.nan]), 1.0)
+
+        state, suggested, info = integrate_rkf78_hpop(
+            lambda _t, value: value,
+            0.0,
+            np.array([1.0]),
+            0.0,
+            h_init=-1.0,
+            return_info=True,
+        )
+        np.testing.assert_array_equal(state, [1.0])
+        self.assertAlmostEqual(float(suggested), 0.01)
+        self.assertAlmostEqual(float(info.suggested_next_step_s), 0.01)
+
+    def test_adaptive_integrator_rejects_accepted_step_below_epoch_resolution(self):
+        with self.assertRaisesRegex(ValueError, "below the time resolution"):
+            integrate_adaptive(
+                lambda _t, _state: np.ones(1),
+                1.0e16,
+                np.array([0.0]),
+                10.0,
+                h_init=1.0,
+                max_substeps=32,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

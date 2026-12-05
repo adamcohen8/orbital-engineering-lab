@@ -285,6 +285,12 @@ class TestAcceleration(unittest.TestCase):
         np.testing.assert_allclose(kernel_values[3], metrics["g_load"])
         np.testing.assert_allclose(kernel_values[4], metrics["heat_rate_w_m2"])
         np.testing.assert_allclose(kernel_values[5], metrics["heat_load_j_m2"])
+        previous_rate = 0.25 * metrics["heat_rate_w_m2"]
+        changing = reentry_scalar_metrics_kernel(
+            r, v, rho, props.mass_kg, props.drag_area_m2, props.cd, props.nose_radius_m,
+            cfg.heat_rate_coefficient, 2.0, 50.0, previous_heat_rate_w_m2=previous_rate,
+        )
+        np.testing.assert_allclose(changing[5], 50.0 + previous_rate + changing[4])
 
     def test_warmup_runs_without_numba_requirement(self):
         result = warmup_acceleration(profile="validation")
@@ -317,6 +323,14 @@ class TestAcceleration(unittest.TestCase):
                         altitude_km=altitude_km,
                     ):
                         self.assertEqual(actual, expected)
+
+    def test_wgs84_round_trip_resolves_near_pole_altitude(self):
+        for latitude_deg, altitude_km in ((89.99999999, 400.0), (-90.0, 35786.0)):
+            position = geodetic_to_ecef_km(latitude_deg, 10.0, altitude_km)
+            expected = (latitude_deg, 10.0, altitude_km)
+            for convert in (ecef_to_geodetic_deg_km, ecef_to_geodetic_deg_km_kernel):
+                with self.subTest(latitude_deg=latitude_deg, convert=convert.__name__):
+                    np.testing.assert_allclose(convert(position), expected, rtol=0.0, atol=1.0e-9)
 
     def test_orbit_benchmark_returns_valid_result(self):
         result = benchmark_orbit_kernel(iterations=2, warmup=False)

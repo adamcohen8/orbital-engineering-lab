@@ -3,7 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sim.utils.quaternion import normalize_quaternion, quaternion_to_dcm_bn
+from sim.utils.quaternion import dcm_to_quaternion_bn, normalize_quaternion, quaternion_to_dcm_bn
 
 
 def _reference_quaternion_to_dcm_bn(q_bn: np.ndarray) -> np.ndarray:
@@ -33,3 +33,34 @@ def test_quaternion_to_dcm_preserves_reference_output_bits(quaternion: np.ndarra
     actual = quaternion_to_dcm_bn(quaternion)
 
     np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+
+
+def test_dcm_to_quaternion_accepts_matrix_like_input_and_round_trips() -> None:
+    quaternion = normalize_quaternion(np.array([0.1, -0.2, 0.3, -0.4]))
+    matrix = quaternion_to_dcm_bn(quaternion)
+
+    recovered = dcm_to_quaternion_bn(matrix.tolist())
+
+    np.testing.assert_allclose(abs(float(np.dot(recovered, quaternion))), 1.0, rtol=0.0, atol=2.0e-15)
+
+
+def test_dcm_to_quaternion_accepts_float32_rotation_matrix() -> None:
+    quaternion = normalize_quaternion(np.array([0.1, -0.2, 0.3, -0.4]))
+
+    recovered = dcm_to_quaternion_bn(quaternion_to_dcm_bn(quaternion).astype(np.float32))
+
+    np.testing.assert_allclose(abs(float(np.dot(recovered, quaternion))), 1.0, rtol=0.0, atol=2.0e-7)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    (
+        np.zeros((3, 3)),
+        np.diag([1.0, 1.0, -1.0]),
+        np.full((3, 3), np.nan),
+        np.eye(3) + 1.0j,
+    ),
+)
+def test_dcm_to_quaternion_rejects_degenerate_or_improper_rotation(matrix: np.ndarray) -> None:
+    with pytest.raises(ValueError, match="proper orthonormal|finite"):
+        dcm_to_quaternion_bn(matrix)

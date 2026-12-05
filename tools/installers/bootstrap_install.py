@@ -499,6 +499,12 @@ def _use_qualified_python(manifest: dict[str, Any]) -> None:
         raise SystemExit("Release wheelhouse is missing its qualified Python minor.")
     required = (int(match[1]), int(match[2]))
     if sys.version_info[:2] == required:
+        # venv records the directory used to invoke its base interpreter.
+        # Match the signed runtime verifier's canonical provider directory.
+        base = Path(getattr(sys, "_base_executable", sys.executable))
+        provider = base.resolve()
+        if base.parent.resolve() != provider.parent:
+            os.execv(str(provider), [str(provider), str(Path(__file__).resolve()), *sys.argv[1:]])
         return
     candidates: list[list[str]] = []
     named = shutil.which(f"python{required[0]}.{required[1]}")

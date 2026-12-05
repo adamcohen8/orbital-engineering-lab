@@ -34,7 +34,7 @@ from sim.installation.contracts import (  # noqa: E402
     canonical_json_bytes,
     sha256_file,
 )
-from sim.installation.integrity import build_installation_integrity  # noqa: E402
+from sim.installation.integrity import _is_executable, _lexical_symlink, build_installation_integrity  # noqa: E402
 from sim.installation.integrity_transport import pack_installation_integrity  # noqa: E402
 from sim.installation.manager import (  # noqa: E402
     _provisioning_environment,
@@ -113,8 +113,8 @@ def _source_files(root: Path) -> list[Path]:
             continue
         if not path.exists() and not path.is_symlink():
             raise ValueError(f"Tracked release source is missing from the working tree: {path}")
-        if path.is_symlink():
-            raise ValueError(f"Release source may not contain symbolic links: {path}")
+        if (symlink := _lexical_symlink(path, stop=root)) is not None:
+            raise ValueError(f"Release source may not contain symbolic links: {symlink}")
         if path.is_file():
             files.append(path)
     return sorted(files, key=lambda item: item.relative_to(root).as_posix())
@@ -125,7 +125,7 @@ def release_source_identity(root: Path) -> dict[str, Any]:
     files = {
         path.relative_to(root).as_posix(): {
             "sha256": sha256_file(path),
-            "executable": os.access(path, os.X_OK),
+            "executable": _is_executable(path),
         }
         for path in _source_files(root)
     }
@@ -147,7 +147,7 @@ def _build_source_archive(root: Path, output: Path, *, version: str, epoch: int)
                     info.mtime = epoch
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
-                    info.mode = 0o755 if os.access(path, os.X_OK) else 0o644
+                    info.mode = 0o755 if _is_executable(path) else 0o644
                     archive.addfile(info, io.BytesIO(data))
 
 
@@ -887,6 +887,9 @@ def _build_profile_runtime_inventories(
                 )
                 if issues:
                     raise ValueError(f"Published {profile!r} profile integrity verification failed: {'; '.join(issues[:8])}")
+                # The relocated runtime has completed its last verification.
+                # Retire it before provisioning the next profile.
+                shutil.rmtree(published_runtime)
                 if profile == "full":
                     qualification = {
                         "status": "passed",
@@ -899,9 +902,7 @@ def _build_profile_runtime_inventories(
                     if offline_validation_script is not None:
                         qualification["public_offline_validation"] = "passed"
             finally:
-                # One profile at a time keeps the release smoke footprint
-                # bounded on constrained disks; only the signed inventory is
-                # retained after capture.
+                # If relocation never happened, retire the original path.
                 shutil.rmtree(runtime_root, ignore_errors=True)
     if qualification is None:
         qualification = {

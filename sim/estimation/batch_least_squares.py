@@ -217,27 +217,33 @@ def solve_batch_least_squares(
     jac_scaled = None if getattr(result, "jac", None) is None else np.asarray(result.jac, dtype=float)
     cov_native = None
     data_cov_native = None
+    insufficient_residual_dof = False
     if jac_scaled is not None and residual.size >= x_scaled.size:
         scale = parameters.scales()
         active = ~rejected[:data_count]
         data_jac = jac_scaled[:data_count][active]
         data_residual = residual[:data_count][active]
-        # A common measurement variance multiplier never rescales prior information.
-        variance = float(data_residual @ data_residual / max(len(data_residual) - len(scale), 1))
-        variance = (1.0 if covariance_scale_policy == "absolute" else
-                    max(variance, 1.0) if covariance_scale_policy == "conservative" else variance)
-        effective_jac = np.vstack((data_jac / np.sqrt(max(variance, np.finfo(float).tiny)),
-                                   jac_scaled[data_count:]))
-        try:
-            cov_native = covariance_from_jacobian(effective_jac, np.zeros(len(effective_jac)),
-                                                  scale_policy="absolute") * np.outer(scale, scale)
-        except ValueError:
-            pass  # No finite covariance in an unobservable augmented direction.
-        try:
-            data_cov_native = covariance_from_jacobian(data_jac, data_residual,
-                scale_policy=covariance_scale_policy) * np.outer(scale, scale)
-        except ValueError:
-            pass
+        estimated_scale = covariance_scale_policy == "residual"
+        data_dimension = _svd_diagnostics(data_jac)[0] if estimated_scale else len(scale)
+        residual_dof = len(data_residual) - data_dimension
+        insufficient_residual_dof = estimated_scale and residual_dof <= 0
+        if not insufficient_residual_dof:
+            # A measurement variance multiplier applies only to data information.
+            variance = float(data_residual @ data_residual / max(residual_dof, 1))
+            variance = (1.0 if covariance_scale_policy == "absolute" else
+                        max(variance, 1.0) if covariance_scale_policy == "conservative" else variance)
+            effective_jac = np.vstack((data_jac / np.sqrt(max(variance, np.finfo(float).tiny)),
+                                       jac_scaled[data_count:]))
+            try:
+                cov_native = covariance_from_jacobian(effective_jac, np.zeros(len(effective_jac)),
+                                                      scale_policy="absolute") * np.outer(scale, scale)
+            except ValueError:
+                pass  # No finite covariance in an unobservable augmented direction.
+            try:
+                data_cov_native = covariance_from_jacobian(data_jac, data_residual,
+                    scale_policy=covariance_scale_policy) * np.outer(scale, scale)
+            except ValueError:
+                pass
     diagnostics = _batch_diagnostics(
         jacobian=jac_scaled,
         covariance_native=cov_native,
@@ -255,13 +261,18 @@ def solve_batch_least_squares(
         robust_f_scale=float(robust_f_scale),
         solver_success=bool(getattr(result, "success", False)),
     )
+    unavailable_status = (
+        "unavailable_insufficient_residual_dof"
+        if insufficient_residual_dof and diagnostics["observability"]["augmented_rank"] == len(x_scaled)
+        else "unavailable_rank_deficient"
+    )
     covariance_evidence = {
         "method": "whitened_jacobian_svd", "scale_policy": covariance_scale_policy,
         "data_covariance_available": data_cov_native is not None,
         "posterior_covariance_available": cov_native is not None,
         "prior_information_included": prior_count > 0,
         "prior_information_rescaled": False,
-        "status": ("unavailable_rank_deficient" if cov_native is None else
+        "status": (unavailable_status if cov_native is None else
                    "conditional_on_selected_data_or_bounds" if np.any(rejected) or diagnostics["bound_activity"] else
                    "robust_local_approximation" if loss_key != "linear" else "formal_local_gaussian"),
         "empirically_calibrated": False,
@@ -530,7 +541,7 @@ def _svd_diagnostics(matrix: np.ndarray) -> tuple[int, list[float], float | None
     tolerance = max(array.shape) * np.finfo(float).eps * float(singular_values[0])
     rank = int(np.count_nonzero(singular_values > tolerance))
     smallest = float(singular_values[-1])
-    condition = None if smallest <= tolerance else float(singular_values[0] / smallest)
+    condition = None if rank < array.shape[1] else float(singular_values[0] / smallest)
     return rank, [float(value) for value in singular_values], condition
 
 

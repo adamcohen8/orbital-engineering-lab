@@ -1,4 +1,5 @@
 # ruff: noqa: F401,F403,F405,I001
+from sim.estimation.covariance import covariance_from_jacobian, validate_covariance
 from sim.observation_normalization import *
 
 
@@ -47,10 +48,16 @@ def _row_covariance(
 
 def _fit_partition_observations(observations: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
     rows = [dict(row) for row in observations]
-    declared = {str(row.get("partition", "unassigned") or "unassigned").strip().lower() for row in rows}
-    if declared <= {"unassigned"}:
+    if not any("partition" in row for row in rows):
         return rows
-    return [row for row in rows if str(row.get("partition", "unassigned") or "unassigned").strip().lower() == "fit"]
+    fit_rows: list[dict[str, Any]] = []
+    declared: set[str] = set()
+    for row in rows:
+        partition = str(row.get("partition", "unassigned") or "unassigned").strip().lower()
+        declared.add(partition)
+        if partition == "fit":
+            fit_rows.append(row)
+    return rows if declared <= {"unassigned"} else fit_rows
 
 
 def _has_explicit_observation_partitions(observations: Sequence[Mapping[str, Any]]) -> bool:
@@ -58,6 +65,15 @@ def _has_explicit_observation_partitions(observations: Sequence[Mapping[str, Any
         str(row.get("partition", "unassigned") or "unassigned").strip().lower() != "unassigned"
         for row in observations
     )
+
+
+def _position_fit_errors(observations: list[dict[str, Any]]) -> list[str]:
+    errors = _position_observation_errors(observations)
+    if not errors and observations[0]["time_s"] == observations[-1]["time_s"] and not all(
+        "velocity_eci_km_s" in row for row in observations
+    ):
+        errors.append("position-only fitting requires observations at distinct epochs to estimate velocity.")
+    return errors
 
 
 def fit_state_from_position_observations(
@@ -70,7 +86,7 @@ def fit_state_from_position_observations(
     packet_obj = observation_packet_from_dict(packet.to_dict() if isinstance(packet, ObservationPacket) else packet)
     input_observations = packet_obj.observations
     observations = _fit_partition_observations(input_observations)
-    errors = _position_observation_errors(observations)
+    errors = _position_fit_errors(observations)
     if errors:
         raise ValueError("; ".join(errors))
     epoch_time_s = _estimate_epoch_s(observations, epoch)
@@ -84,8 +100,8 @@ def fit_state_from_position_observations(
     velocities = (
         np.array([row["velocity_eci_km_s"] for row in observations], dtype=float) if has_velocity_observations else None
     )
-    normal = np.zeros((6, 6), dtype=float)
-    rhs = np.zeros(6, dtype=float)
+    reference = np.r_[positions[0], np.zeros(3)]
+    whitened = []
     for index, row in enumerate(observations):
         h_position = np.hstack((np.eye(3), float(t[index]) * np.eye(3)))
         z_parts = [positions[index]]
@@ -97,12 +113,27 @@ def fit_state_from_position_observations(
             dimension = 6
         h = np.vstack(h_parts)
         z = np.concatenate(z_parts)
-        covariance_i = _row_covariance(row, dimension)
-        covariance_inv = np.linalg.pinv(covariance_i, hermitian=True)
-        normal += h.T @ covariance_inv @ h
-        rhs += h.T @ covariance_inv @ z
-    covariance = np.linalg.pinv(normal, hermitian=True)
-    state = covariance @ rhs
+        covariance_i = validate_covariance(_row_covariance(row, dimension), dimension, name="observation covariance")
+        covariance_i = 0.5 * (covariance_i + covariance_i.T)
+        block = np.column_stack((h, z - h @ reference))
+        try:
+            factor = np.linalg.cholesky(covariance_i)
+        except np.linalg.LinAlgError:
+            # Preserve the preliminary fitter's pseudoinverse weighting for
+            # singular observation blocks by retaining their supported modes.
+            eigenvalues, eigenvectors = np.linalg.eigh(covariance_i)
+            retained = eigenvalues > 1.0e-15 * eigenvalues[-1]
+            projected = eigenvectors[:, retained].T @ block
+            whitened.append(projected / np.sqrt(eigenvalues[retained, None]))
+        else:
+            whitened.append(np.linalg.solve(factor, block))
+    system = np.vstack(whitened)
+    design, values = system[:, :6], system[:, 6]
+    correction, _, rank, _ = np.linalg.lstsq(design, values, rcond=None)
+    if rank < 6:
+        raise ValueError("rank-deficient position fit cannot estimate a full position/velocity state.")
+    covariance = covariance_from_jacobian(design, values - design @ correction, scale_policy="absolute")
+    state = reference + correction
     fitted = positions * 0.0
     fitted_velocity = positions * 0.0
     for index, time_offset in enumerate(t):

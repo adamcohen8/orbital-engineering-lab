@@ -149,10 +149,17 @@ def version_satisfies(version: str, requirement: str | None) -> bool:
         clause = raw_clause.strip()
         if not clause:
             continue
-        match = re.fullmatch(r"(==|>=|<=|>|<)?\s*([0-9]+(?:\.[0-9]+){1,3})", clause)
+        match = re.fullmatch(r"(==|>=|<=|>|<)?\s*([0-9]+(?:\.[0-9]+){1,3})([-+][0-9A-Za-z.-]+)?", clause)
         if match is None:
             return False
         operator = match.group(1) or "=="
+        suffix = match.group(3)
+        if suffix is not None:
+            # An explicit preview/build label pins the exact release
+            # identity. Unqualified range clauses still compare dotted cores.
+            if operator != "==" or str(version).strip() != match.group(2) + suffix:
+                return False
+            continue
         expected = version_tuple(match.group(2))
         width = max(len(candidate), len(expected))
         left = candidate + (0,) * (width - len(candidate))

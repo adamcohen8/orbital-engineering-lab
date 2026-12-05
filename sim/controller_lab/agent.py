@@ -147,6 +147,7 @@ def _run_saved_queries(workspace: ReviewWorkspace, query_names: tuple[str, ...],
             out.append({"name": name, "status": "unknown_query"})
             continue
         try:
+            saved = saved.for_workspace(workspace)
             result = workspace.query(saved.sql, max_rows=max_rows)
             out.append(
                 {

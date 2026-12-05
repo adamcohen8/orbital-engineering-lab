@@ -244,8 +244,11 @@ def test_collection_constraints_retain_rejection_reasons(
 def test_settling_storage_and_downlink_failures_remain_in_candidate_evidence() -> None:
     settling = _problem()
     settling["sensor"]["settling_time_s"] = 100.0
+    del settling["sensor"]["minimum_collection_duration_s"]
     evidence = assess_collection_opportunities(settling)
     assert evidence["opportunity_candidates"][0]["disposition"] == "insufficient_collection_duration"
+    assert evidence["opportunity_candidates"][0]["collection_duration_s"] == 0.0
+    assert evidence["task_opportunities"] == []
 
     storage = _problem()
     storage["resources"]["storage_capacity_bytes"] = 1.0e6

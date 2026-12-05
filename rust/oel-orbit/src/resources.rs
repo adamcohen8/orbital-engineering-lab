@@ -262,6 +262,9 @@ pub fn advance(
     if power_enabled {
         let baseline_load = power[0];
         let capacity = power[1];
+        if capacity <= 0.0 {
+            return Err("battery capacity must be positive".to_owned());
+        }
         let charge_efficiency = power[2];
         let discharge_efficiency = power[3];
         let conversion_efficiency = power[4];
@@ -289,7 +292,8 @@ pub fn advance(
         served = demand.min(generation + discharge);
         curtailed = (generation - served - charge).max(0.0);
         let battery_rate = charge * charge_efficiency - discharge / discharge_efficiency;
-        battery_energy = old_battery_energy_wh + dt_s * battery_rate / 3600.0;
+        // The rate limits enforce capacity, but integrating the rate can round past it.
+        battery_energy = (old_battery_energy_wh + dt_s * battery_rate / 3600.0).clamp(0.0, capacity);
         soc = battery_energy / capacity;
         battery_loss =
             charge * (1.0 - charge_efficiency) + discharge * (1.0 / discharge_efficiency - 1.0);

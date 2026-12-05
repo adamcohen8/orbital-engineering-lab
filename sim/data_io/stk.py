@@ -47,7 +47,13 @@ def read_stk(path, *, object_id: str) -> Trajectory:
             row = line.split()
             if len(row) != 7:
                 raise DataIOError("STK EphemerisTimePosVel requires seven fields.")
-            rows.append([float(value) for value in row])
+            try:
+                values = [float(value) for value in row]
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DataIOError("STK EphemerisTimePosVel fields must be finite numeric values.") from exc
+            if not np.all(np.isfinite(values)):
+                raise DataIOError("STK EphemerisTimePosVel fields must be finite numeric values.")
+            rows.append(values)
         else:
             fields = line.split(maxsplit=1)
             if len(fields) != 2 or fields[0] in metadata:
@@ -92,6 +98,8 @@ def encode_stk(trajectory: Trajectory) -> bytes:
         raise DataIOError("STK output requires a supported named coordinate system.")
     if t.covariances is not None:
         raise DataIOError("The bounded STK .e profile cannot carry covariance; export OEM or trajectory JSON.")
+    if t.metadata.get("discontinuity_sample_indices"):
+        raise DataIOError("The bounded STK .e profile cannot carry trajectory discontinuities; export trajectory JSON.")
     lines = [
         "stk.v.12.0",
         "BEGIN Ephemeris",

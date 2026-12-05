@@ -16,3 +16,6 @@ inclination trig pair. The original Constants fields and serde schema remain
 byte-for-byte unchanged in src/propagator.rs. Deep-space inclination is still
 evaluated per sample. Both original and prepared calls share one authoritative
 propagation body; no alternate equations or convergence policy are added.
+
+The shared propagation body returns a decay error when the corrected radius
+is below one Earth radius, matching Vallado SGP4 status 6.

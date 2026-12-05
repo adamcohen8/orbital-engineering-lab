@@ -56,15 +56,29 @@ class RectangularPrismGeometry:
         return np.array([a_x, a_x, a_y, a_y, a_z, a_z], dtype=float)
 
     def projected_area_m2(self, incident_dir_body: np.ndarray) -> float:
-        u = np.array(incident_dir_body, dtype=float)
+        if type(self) is not RectangularPrismGeometry:
+            u = np.array(incident_dir_body, dtype=float)
+            n = float(np.linalg.norm(u))
+            if n <= 0.0:
+                return 0.0
+            u = u / n
+            normals = self.face_normals_body()
+            areas = self.face_areas_m2()
+            illum = np.maximum(0.0, -(normals @ u))
+            return float(np.sum(areas * illum))
+        u = np.asarray(incident_dir_body, dtype=float).reshape(3)
         n = float(np.linalg.norm(u))
         if n <= 0.0:
             return 0.0
-        u = u / n
-        normals = self.face_normals_body()
-        areas = self.face_areas_m2()
-        illum = np.maximum(0.0, -(normals @ u))
-        return float(np.sum(areas * illum))
+        ux, uy, uz = u / n
+        # Opposite faces have the same area, so the six-face dot-product
+        # calculation reduces to three absolute direction cosines.  This is
+        # the same closed form while avoiding per-call array construction.
+        return float(
+            self.ly_m * self.lz_m * abs(ux)
+            + self.lx_m * self.lz_m * abs(uy)
+            + self.lx_m * self.ly_m * abs(uz)
+        )
 
     def face_forces_body_n(self, incident_dir_body: np.ndarray, pressure_n_m2: float) -> np.ndarray:
         u = np.array(incident_dir_body, dtype=float)
@@ -431,8 +445,16 @@ def _parse_stl_vector(text: str) -> np.ndarray:
 
 
 def _dedupe_unit_directions(directions: np.ndarray) -> np.ndarray:
+    values = np.asarray(directions, dtype=float)
+    if values.ndim == 2 and values.shape[1] == 3 and values.shape[0] <= 2048:
+        norms = np.linalg.norm(values, axis=1)
+        if np.all(np.isfinite(norms)) and np.all(norms > 0.0):
+            unit_values = values / norms[:, None]
+            similarity = unit_values @ unit_values.T > 1.0 - 1e-12
+            if not np.any(np.tril(similarity, k=-1)):
+                return unit_values
     unit: list[np.ndarray] = []
-    for direction in directions:
+    for direction in values:
         n = float(np.linalg.norm(direction))
         if n <= 0.0:
             continue

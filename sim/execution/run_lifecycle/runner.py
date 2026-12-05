@@ -5,7 +5,7 @@ import os
 import threading
 import traceback
 import uuid
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -424,8 +424,9 @@ def run_foreground(
         heartbeat.stop()
         if capture_execution_output:
             log_path = prepared.output_dir / LIFECYCLE_DIR_NAME / "execution.log"
-            with log_path.open("a", encoding="utf-8") as log:
-                traceback.print_exc(file=log)
+            with suppress(OSError):
+                with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
+                    traceback.print_exc(file=log)
         current = store.read_manifest(run_id)
         if current.is_terminal:
             terminal = current
@@ -442,4 +443,6 @@ def run_foreground(
                     "message": "The foreground OEL scenario did not complete successfully.",
                 },
             )
+    finally:
+        heartbeat.stop()
     return ForegroundResult(handle, terminal)

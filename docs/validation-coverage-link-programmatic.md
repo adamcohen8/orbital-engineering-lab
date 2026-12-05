@@ -1,8 +1,8 @@
 # Coverage and Directed-Link Programmatic Acceptance
 
-Status: **public experimental programmatic acceptance; coverage has a retained
-independent reference comparison, and directed-link external validation is
-deferred to a future release**.
+**Public experimental programmatic acceptance.** Coverage has a retained
+independent reference comparison. Directed-link evidence includes a bounded
+independent access-chain case and deterministic kernel checks.
 
 This record covers the deterministic kernels introduced through Coverage
 Phases 1-6. It is not a release-readiness or operational-authority claim.
@@ -41,8 +41,8 @@ The acceptance fixtures cover:
 - frozen conical coverage parity, HEALPix identity, sparse intervals, dwell,
   revisit, censoring, regional/point queries, and deterministic artifacts;
 - independently generated Astropy HEALPix 1.0.3 identity vectors and matched
-  WGS84/cone end-to-end covered-cell counts for orders 5 through 8, retained in
-  `validation-coverage-healpix-astropy-v1.json`;
+  WGS84/cone end-to-end covered-cell counts for orders 5 through 8, embedded
+  as expected values in the public Phase 2 tests;
 - rectangular and pushbroom hard FOVs, WGS84 sampled boundaries, explicit Sun
   evidence, service constraints, chunk parity, and plot generation;
 - an independently coded scalar hand ledger, exact SI constants, range-
@@ -77,14 +77,14 @@ visual acceptance.
 
 ## Outstanding Scientific Gate
 
-Coverage now retains one matched-assumption independent reference comparison in
-`validation-coverage-healpix-astropy-v1.json`. It binds exact inputs, frame,
+The OEL development archive for the matched-assumption coverage comparison is
+`validation-coverage-healpix-astropy-v1.json`. It records inputs, frame,
 sampling, Earth model, HEALPix identity vectors, end-to-end covered-cell counts,
-discrepancies, and tolerances. Directed Link Analysis still needs an independent
-external comparison before decision-grade promotion. That comparison is
-explicitly deferred beyond v0.27.0 and is not represented as complete by this
-experimental release. The v0.27.0 claim remains limited to deterministic,
-programmatic engineering analysis under the non-claims below.
+discrepancies, and tolerances. The public tests replay the retained values. A separately coded access-chain reference
+checks link intervals, range, and free-space RF margin on one two-body
+example with matched WGS84 geometry. OEL development retains the reference
+scripts, input identities, and results for that case. Broader independent
+directed-link validation remains open.
 
 Real studies must also retain their own finer-cadence and next-order sensitivity
 packets. Passing the synthetic acceptance suite does not establish convergence

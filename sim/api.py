@@ -23,6 +23,7 @@ from sim.config import scenario_config_from_dict as scenario_config_from_dict
 from sim.config import validate_scenario_plugins as validate_scenario_plugins
 from sim.core.models import Command as Command
 from sim.core.models import StateBelief as StateBelief
+from sim.dynamics.planetary.sampling import sample_planetary_forces as sample_planetary_forces
 from sim.execution import create_single_run_engine as create_single_run_engine
 from sim.execution import run_simulation_scenario as run_simulation_scenario
 from sim.execution.study import analysis_study_type as analysis_study_type

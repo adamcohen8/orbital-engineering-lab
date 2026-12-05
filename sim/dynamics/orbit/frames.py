@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import warnings
 from dataclasses import asdict, dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -304,7 +305,45 @@ def eci_to_ecef_rotation(t_s: float, jd_utc_start: float | None = None) -> np.nd
     return np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]])
 
 
+def eci_to_ecef_rotation_simple_gmst_batch(
+    times_s: np.ndarray,
+    jd_utc_start: float | None = None,
+) -> np.ndarray:
+    """Return simple-GMST ECI-to-ECEF rotations for a sample vector.
+
+    This is the batched counterpart of :func:`eci_to_ecef_rotation`.  It is
+    intentionally limited to the simple Earth-rotation model.  EOP-backed
+    frame contexts retain the scalar path because their table interpolation
+    and extrapolation policy are sample-dependent.
+    """
+    times = np.asarray(times_s, dtype=float)
+    if times.ndim != 1 or not np.all(np.isfinite(times)):
+        raise ValueError("times_s must be a finite one-dimensional array.")
+    if jd_utc_start is None:
+        theta = EARTH_ROT_RATE_RAD_S * times
+    else:
+        jd = float(jd_utc_start) + times / 86400.0
+        centuries = (jd - 2451545.0) / 36525.0
+        theta_deg = (
+            280.46061837
+            + 360.98564736629 * (jd - 2451545.0)
+            + 0.000387933 * (centuries**2)
+            - (centuries**3) / 38710000.0
+        )
+        theta = np.deg2rad(np.mod(theta_deg, 360.0))
+    cosine = np.cos(theta)
+    sine = np.sin(theta)
+    result = np.zeros((times.size, 3, 3), dtype=float)
+    result[:, 0, 0] = cosine
+    result[:, 0, 1] = sine
+    result[:, 1, 0] = -sine
+    result[:, 1, 1] = cosine
+    result[:, 2, 2] = 1.0
+    return result
+
+
 def eci_to_ecef(r_eci_km: np.ndarray, t_s: float, jd_utc_start: float | None = None) -> np.ndarray:
+    """Apply simple GMST. Use transform_position with the scenario context for OGP histories."""
     return eci_to_ecef_rotation(t_s, jd_utc_start=jd_utc_start) @ r_eci_km
 
 
@@ -845,6 +884,12 @@ def _eci_to_ecef_rotation_hpop_like_uncached(
     if jd_utc_start is not None and eop_path:
         _validate_eop_elapsed_interval(jd_utc_start, t_s, eop_path)
     if jd_utc_start is None or (not eop_path and not has_manual_eop):
+        warnings.warn(
+            "IAU76/80 Earth rotation is using the simple_gmst fallback. Supply an absolute "
+            "UTC epoch and an EOP file or manual Earth-orientation values for the full reduction.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return eci_to_ecef_rotation(t_s, jd_utc_start=jd_utc_start)
 
     jd_utc = float(jd_utc_start) + float(t_s) / 86400.0
@@ -935,7 +980,7 @@ def eci_to_ecef_rotation_hpop_like(
     ddeps_rad: float = 0.0,
     eop_extrapolation: str = "error",
 ) -> np.ndarray:
-    """Return a fresh ECI-to-ECEF rotation, reusing exact frame inputs."""
+    """Return the IAU76/80 rotation, warning on the legacy GMST fallback without EOP."""
 
     values = _cached_eci_to_ecef_rotation_hpop_like(
         float(t_s),
@@ -1025,11 +1070,19 @@ def transform_state(
         return pos.copy(), vel.copy()
     if source == "eci" and target in {"ecef", "itrf"}:
         rot = eci_to_ecef_rotation_context(t_s, context)
-        rot_dot = _eci_to_ecef_rotation_derivative_context(t_s, context)
+        rot_dot = (
+            _simple_rotation_derivative_from_rotation(t_s, context, rot)
+            if context.model == FRAME_MODEL_SIMPLE_GMST
+            else _eci_to_ecef_rotation_derivative_context(t_s, context)
+        )
         return rot @ pos, rot @ vel + rot_dot @ pos
     if source in {"ecef", "itrf"} and target == "eci":
         rot = eci_to_ecef_rotation_context(t_s, context)
-        rot_dot = _eci_to_ecef_rotation_derivative_context(t_s, context)
+        rot_dot = (
+            _simple_rotation_derivative_from_rotation(t_s, context, rot)
+            if context.model == FRAME_MODEL_SIMPLE_GMST
+            else _eci_to_ecef_rotation_derivative_context(t_s, context)
+        )
         pos_eci = rot.T @ pos
         vel_eci = rot.T @ (vel - rot_dot @ pos_eci)
         return pos_eci, vel_eci
@@ -1055,6 +1108,17 @@ def _eci_to_ecef_rotation_derivative_context(t_s: float, context: FrameContext) 
 def _simple_rotation_derivative(t_s: float, context: FrameContext) -> np.ndarray:
     # Differentiate the selected rotation law directly. Finite differences of
     # large Julian dates inject epoch quantization into station velocities.
+    rotation = eci_to_ecef_rotation(float(t_s), context.jd_utc_start)
+    return _simple_rotation_derivative_from_rotation(t_s, context, rotation)
+
+
+def _simple_rotation_derivative_from_rotation(
+    t_s: float,
+    context: FrameContext,
+    rotation: np.ndarray,
+) -> np.ndarray:
+    """Differentiate a simple-GMST rotation that has already been evaluated."""
+
     rate = EARTH_ROT_RATE_RAD_S
     if context.jd_utc_start is not None:
         centuries = (float(context.jd_utc_start) + float(t_s) / _DAYSEC - _J2000) / _JULIAN_CENTURY_DAYS
@@ -1063,7 +1127,6 @@ def _simple_rotation_derivative(t_s: float, context: FrameContext) -> np.ndarray
             + (2.0 * 0.000387933 * centuries - 3.0 * centuries**2 / 38710000.0)
             / _JULIAN_CENTURY_DAYS
         ) / _DAYSEC
-    rotation = eci_to_ecef_rotation(float(t_s), context.jd_utc_start)
     return rate * np.array([rotation[1], -rotation[0], np.zeros(3)])
 
 

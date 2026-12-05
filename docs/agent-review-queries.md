@@ -16,6 +16,26 @@ the SELECT-only review CLI/API for evidence-backed answers:
 .venv/bin/python -m sim.review outputs/<scenario_name> --query "SELECT scenario_name, duration_s, samples FROM run_metadata"
 ```
 
+For a compact response, set a decimal-place limit and optionally override individual
+result columns. The following query selects samples with positive range
+and keeps extra digits for the range rate.
+
+```bash
+python -m sim.review outputs/my_run --json --decimal-places 3 \
+  --column-decimal-places range_rate_km_s=6 \
+  --query "SELECT time_s, range_km, range_rate_km_s FROM relative_state WHERE range_km > 0 ORDER BY time_s LIMIT 20"
+```
+
+The same options apply to saved queries, `sim.review slice query`, and
+`oel io export-table`. For
+`oel.query_review.v1`, pass `"decimal_places": 3` and
+`"column_decimal_places": {"range_rate_km_s": 6}`. Column keys match the
+returned SQL names or aliases exactly. An override can be used on its own.
+The supported range is 0–324 decimal places. Finite floating-point results are
+truncated toward zero after SQL filtering, ordering and aggregation. Counts,
+text, and SQL NULL retain their original values. Query responses and export
+receipts record the selected precision. Omit both options for the usual output.
+
 For common agent workflows, built-in saved query names are available:
 
 ```bash
@@ -34,6 +54,13 @@ For common agent workflows, built-in saved query names are available:
 Use only `SELECT` or `WITH` queries. If `review/run.sqlite` is missing, inspect
 `index.md`, `master_run_summary.json`, CSV histories, and plots instead. Do not
 claim structured review evidence exists when the review store was not written.
+
+The `object_final_state`, `passive_final_state`, and `object_state_first_last`
+saved queries include `state_frame` when the review schema records it. Use that
+field to interpret the position and velocity values in the legacy `*_eci_*`
+columns. If the field is missing or null, those column names alone cannot
+establish the frame. Python callers can bind a saved query to an open workspace
+with `saved_query.for_workspace(workspace)` before using its `sql`.
 
 For completed Monte Carlo, controller-bench, sensitivity, and validation
 workflows, inspect the common workflow manifest first:
@@ -86,7 +113,7 @@ missing, the scenario did not record that evidence path.
 | --- | --- |
 | `run_metadata` | `scenario_name`, `duration_s`, `dt_s`, `samples`, `oel_version`, `review_schema_version` |
 | `objects` | `object_id`, `object_type`, `role`, `mass_initial_kg`, `runtime_profile`, `flight_software_stack` |
-| `object_state` | `sample_index`, `time_s`, `object_id`, ECI position/velocity, attitude quaternion/body rate, `mass_kg` |
+| `object_state` | `sample_index`, `time_s`, `object_id`, position/velocity in the recorded `object_state_frame`, attitude quaternion/body rate, `mass_kg` |
 | `object_propagation` | resolved propagator family/name, `ogp_regime`, `orbital_period_min`, native/output/history frames, transform, TLE epoch/age/warning |
 | `object_state_frame` | `object_id`, `state_frame` |
 | `frame_provenance` | resolved frame model, epoch/time-scale, EOP source, and transform provenance |
@@ -131,6 +158,7 @@ missing, the scenario did not record that evidence path.
 | `game_scoring_events` | scoring policy and truth-derived scoring events |
 | `coverage_summary` / `coverage_samples` / `coverage_intervals` / `coverage_transitions` | coverage identity, sampled fractions, intervals, and transitions |
 | `link_summary` / `link_samples` / `link_windows` / `link_transitions` | typed endpoint identity and terminal parent frames, sampled RF/geometric closure, censored windows, and transitions |
+| `imaging_analyses` / `imaging_collections` / `imaging_point_observations` / `imaging_cell_observations` / `imaging_evaluated_points` / `imaging_ground_track` / `imaging_product_metadata` | derived EO/SAR product identity, collection intervals, literal-point metrics, sparse HEALPix-cell metrics, empty-point denominators, retained ground track, quality ratios, dispositions, model identity, and provenance; SAR rows also retain typed ground/slant resolution convention fields; query through [Earth-imaging coverage and review](imaging-coverage.md) |
 | `artifacts` | `artifact_type`, `artifact_id`, `path` |
 | `workflow_metadata` | `workflow_type`, `scenario_name`, `title`, `status`, `generated_utc`, `review_schema_version`, `source_config` |
 | `workflow_artifacts` | `artifact_key`, `artifact_type`, `path` |
@@ -341,6 +369,14 @@ Directed-link availability, range, and margin:
 python -m sim.review outputs/<scenario_name> --saved-query directed_link_summary
 ```
 
+## Earth-imaging derived review
+
+Earth-imaging products are separate, content-bound stores derived from a
+settled trajectory. They are not tables in the source `review/run.sqlite`.
+Use the typed imaging route for point selection and provenance-preserving
+answers; see [Earth-imaging coverage and review](imaging-coverage.md) for
+EO/SAR requests, map cells, temporal selectors, and validation boundaries.
+
 The link-table names `tx_object_id` and `rx_object_id` are legacy generalized
 endpoint-ID columns. A fixed WGS84 site is stored there by configured ID; the
 row has no endpoint-kind column. Confirm endpoint kind from the source config,
@@ -464,3 +500,45 @@ separate from independent accuracy validation.
 Use `sim.review.validate_review_sql(statement)` for the read-only statement
 envelope before selecting a review store. The workspace still checks SQLite
 syntax, table availability, and operation authorization during retrieval.
+
+## Compare two observation selections
+
+Run `oel review compare-observations left.json right.json` to produce a portable
+JSON comparison. The same command is available as
+`python -m sim.review compare-observations left.json right.json`. Each input
+identifies its source and uses schema `oel.observation_treatment.v1`.
+
+```json
+{
+  "schema": "oel.observation_treatment.v1",
+  "source": "Fit A, optical selection file, revision 1",
+  "id_namespace": "survey observation IDs, release 1",
+  "counts": {"available": 2},
+  "observations": [
+    {"observation_id":"obs-a","partition":"fit","uncertainty":{"ra_sigma_arcsec":0.5},
+     "weight":{"ra_inverse_variance_arcsec^-2":4},"catalog_correction":{"ra_bias_arcsec":0.1}},
+    {"observation_id":"obs-b","partition":"holdout"}
+  ]
+}
+```
+
+Use `fit`, `holdout` or `excluded` once per unique observation ID. An inline
+list enumerates all three partitions by default. If only some partitions have
+known memberships, list those in `complete_partitions` and supply any other
+known counts separately. For native Cartesian residuals, use
+`"residual_csv":["fit_residuals.csv","holdout_residuals.csv"]` in place of
+`observations`. Only the partitions present in those files are enumerated
+unless explicitly declared. Confirm that identifiers are stable across fits
+before assigning the same namespace. Fit-local row numbers can change on
+reordering. For component-level data, group components under their stable
+observation ID and give each treatment field a component, convention and unit.
+Convert units to a common basis before comparing and identify the conversion
+in the source description.
+
+A count-only reference can contain just `schema`, `source` and
+`"counts":{"fit":478}`. The report preserves each known count and ID, reports
+right-minus-left deltas, and returns null for unknown overlap. For comparable
+IDs it reports partition moves, IDs listed on only one side and changed
+treatment values. Missing weights or corrections remain unknown. A documented
+zero correction is a value. Differences describe data treatment and do not
+by themselves establish their effect on a fitted parameter.

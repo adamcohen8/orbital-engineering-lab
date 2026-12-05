@@ -230,22 +230,30 @@ RESOURCE_PROFILES: dict[str, ResourceProfile] = {
 }
 
 
-def _positive_float_or_none(value: Any) -> float | None:
+def _positive_float_or_none(value: Any, *, field: str) -> float | None:
     if value in (None, ""):
         return None
-    out = float(value)
-    if out <= 0:
-        raise ValueError("max history memory must be positive.")
-    return out
+    message = f"{field} must be positive and finite."
+    try:
+        limit = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not math.isfinite(limit) or limit <= 0:
+        raise ValueError(message)
+    return limit
 
 
 def configured_history_memory_limit_mb(cfg: Any) -> float:
-    external_limit = _positive_float_or_none(os.environ.get(_ENV_MAX_HISTORY_MEMORY_MB))
+    external_limit = _positive_float_or_none(
+        os.environ.get(_ENV_MAX_HISTORY_MEMORY_MB), field=_ENV_MAX_HISTORY_MEMORY_MB
+    )
     if external_limit is None:
         external_limit = DEFAULT_MAX_HISTORY_MEMORY_MB
 
     resource_limits = dict(getattr(getattr(cfg, "outputs", None), "resource_limits", {}) or {})
-    config_limit = _positive_float_or_none(resource_limits.get("max_history_memory_mb"))
+    config_limit = _positive_float_or_none(
+        resource_limits.get("max_history_memory_mb"), field="outputs.resource_limits.max_history_memory_mb"
+    )
     if config_limit is None:
         return float(external_limit)
     return float(min(external_limit, config_limit))
@@ -334,6 +342,8 @@ def estimate_history_memory_from_config(
         specs = dict(getattr(section, "specs", {}) or {})
         if any(dict(specs.get(name, {}) or {}).get("enabled", False) for name in ("thermal", "power")):
             retained_python_bytes_per_sample += 4096  # resource row dict, values, cumulative ledgers
+            network = specs.get("thermal", {}).get("network", {})
+            retained_python_bytes_per_sample += 512 * len(network.get("nodes", ()))
         knowledge = dict(getattr(section, "knowledge", {}) or {})
         targets = list(knowledge.get("targets", []) or [])
         knowledge_pairs += len(targets)
@@ -359,6 +369,12 @@ def estimate_history_memory_from_config(
         from sim.dynamics.reentry import REENTRY_METRIC_KEYS
 
         float_columns += reentry_count * len(REENTRY_METRIC_KEYS)
+
+    heating = cfg.simulator.dynamics.get("aerodynamic_heating", {})
+    if heating.get("enabled"):
+        from sim.dynamics.reentry import HEATING_METRIC_KEYS, heating_object_ids
+
+        float_columns += len(heating_object_ids(cfg.simulator.dynamics, active_ids)) * len(HEATING_METRIC_KEYS)
 
     itemsize = 8
     array_bytes = int(sample_count * float_columns * itemsize) + int(

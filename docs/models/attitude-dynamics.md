@@ -27,8 +27,10 @@ Attitude torques are expressed in body axes as N*m. Inertia is a 3x3 body-frame
 matrix in kg*m^2. Translational states remain in kilometers and km/s, with
 disturbance models converting to SI where needed.
 
-Quaternions are normalized on input/output. Invalid or non-finite quaternions
-fall back to `[1, 0, 0, 0]` through the shared quaternion utility.
+Scenario initialization requires a finite, nonzero quaternion. Attitude
+propagation returns normalized quaternions. Runtime numerical guardrails use
+`simulator.dynamics.attitude.guardrail_policy`, which defaults to `error`.
+The standalone quaternion normalization utility has an identity fallback.
 
 ## Governing Equations
 
@@ -47,7 +49,7 @@ q_dot = 0.5 Omega(w) q
 
 where `Omega(w)` is implemented in `sim.utils.quaternion.omega_matrix`.
 
-The default propagated update is the exponential-map path in
+The sequential Earth attitude path uses the exponential-map update in
 `sim.dynamics.attitude.rigid_body.propagate_attitude_exponential_map`:
 
 1. Compute `w_dot` from the rigid-body equation.
@@ -68,14 +70,16 @@ The default propagated update is the exponential-map path in
 The right multiplication is intentional: it matches the `Omega(w) @ q`
 convention used by the differential form.
 
-There is also an Euler helper,
-`propagate_attitude_euler`, but the coupled orbital/attitude dynamics path uses
-the exponential-map update.
+The same module provides `propagate_attitude_euler` for direct use.
 
 ## Coupled Propagation
 
-The coupled object dynamics live in `sim.dynamics.model.OrbitalAttitudeDynamics`.
-Each simulation step:
+The Earth dynamics wrapper is `sim.dynamics.model.OrbitalAttitudeDynamics`.
+With attitude enabled, Earth ECI dynamics and nonzero realized force or
+positive mass flow use the stage-consistent coupled integrator. It advances
+translation, mass and body rate with RK4 stages, and uses quaternion
+exponential-map increments for attitude. The other Earth intervals use the
+sequential path:
 
 1. Propagates the translational state through the configured orbit propagator.
 2. Forms a midpoint translational state for attitude-dependent environmental
@@ -90,8 +94,9 @@ Each simulation step:
 
 5. Advances quaternion and body rate with the exponential-map propagator.
 
-When attitude propagation is disabled, OEL still carries attitude fields in the
-state, but the coupled propagator does not advance them.
+When attitude propagation is disabled, OEL carries the attitude fields
+without evolving them through the attitude equations. Non-Earth passive
+attitude follows the separate [planetary ONP method](../planetary-onp.md#passive-attitude-around-a-planetary-primary).
 
 ## Disturbance Torques
 
@@ -142,12 +147,13 @@ lookups, not full ray-traced mesh force models.
 
 ## Controllers And Actuators
 
-Attitude controllers are configured with object-level `attitude_control`
-pointers. Controllers produce `Command.torque_body_nm` and optional diagnostic
-mode flags. The dynamics model treats the resulting command as body torque; it
-does not by itself decide controller gains or hardware authority.
+Satellite scenarios select a complete `flight_software` stack and compatible
+`hardware_profile`. The stack sends typed device commands and the hardware
+model supplies realized body torque to dynamics. See
+[reference flight-software stacks](../reference-gnc.md) for the boundary and
+configuration.
 
-Reference controller examples include:
+Standalone controller components for direct use and stack composition include:
 
 - `sim.control.attitude.zero_torque.ZeroTorqueController`
 - `sim.control.attitude.baseline.QuaternionPDController`
@@ -155,12 +161,8 @@ Reference controller examples include:
 - `sim.control.attitude.baseline.SmallAngleLQRController`
 - RIC-frame PD/PID/LQR controllers under `sim.control.attitude.ric_*`
 
-When an `AttitudeActuator` stack is configured, command torque can be shaped by
-simplified actuator models before entering dynamics. Current attitude actuator
-devices include reaction wheels, magnetorquers, thruster pulse quantization,
-control-moment-gyro torque caps, and wheel desaturation torque. These actuator
-models are engineering/simulation abstractions; they are not detailed hardware
-replicas.
+Standalone `AttitudeActuator` models and typed GNC v2 hardware profiles have
+separate APIs. See [Actuators](../actuators.md) for selection and model limits.
 
 ## Configuration Knobs
 
@@ -179,11 +181,9 @@ objects:
     initial_state:
       attitude_quat_bn: [1.0, 0.0, 0.0, 0.0]
       angular_rate_body_rad_s: [0.0, 0.0, 0.0]
-    attitude_control:
-      kind: python
-      module: sim.control.attitude.zero_torque
-      class_name: ZeroTorqueController
-      params: {}
+    flight_software:
+      stack: fsw.attitude_reference
+      hardware_profile: hardware.ideal_wrench.v1
 
 simulator:
   dynamics:
@@ -212,13 +212,13 @@ Important knobs:
   `cp_offset_body_m`.
 - `objects.<id>.specs.geometry.profile_path`: optional projected-area profile
   used for attitude-dependent drag/SRP area and torque.
-- `objects.<id>.attitude_control`: controller module/class and parameters.
-- `objects.<id>.specs.actuators.attitude`: optional attitude actuator stack
-  parameters, when used by a scenario.
+- `objects.<id>.flight_software`: typed stack, hardware profile and
+  stack-specific parameters.
 - `simulator.dynamics.attitude.enabled`: enable/disable attitude propagation.
 - `simulator.dynamics.attitude.attitude_substep_s`: attitude integration
   substep. It must be positive, no larger than `dt_s`, and divide `dt_s`
-  cleanly.
+  cleanly. With attitude enabled it is also bounded by the effective orbit
+  substep.
 - `simulator.dynamics.attitude.disturbance_torques.gravity_gradient`,
   `magnetic`, `drag`, `srp`: disturbance torque toggles.
 - `simulator.acceleration.mode`: optional acceleration path for supported
@@ -272,7 +272,7 @@ from the review store:
 
 ```bash
 .venv/bin/python -m sim.review outputs/<scenario_name> \
-  --query attitude_state_first_last --json
+  --saved-query attitude_state_first_last --json
 ```
 
 or query `object_state` directly for `quat_w`, `quat_x`, `quat_y`, `quat_z`,
@@ -280,9 +280,10 @@ or query `object_state` directly for `quat_w`, `quat_x`, `quat_y`, `quat_z`,
 
 ## Limitations
 
-- The angular-rate update is first order. The quaternion update uses an
-  exponential-map midpoint rate, but this is not a high-order rigid-body
-  integrator.
+- The sequential Earth angular-rate update is first order and its quaternion
+  update uses an exponential-map midpoint rate. The coupled Earth method's
+  Euclidean RK4 stages do not imply fourth-order accuracy for general
+  noncommuting rotations.
 - Disturbance terms are simplified engineering models. They are useful for
   scenario studies and regression evidence, but they are not mission-specific
   environmental qualification.

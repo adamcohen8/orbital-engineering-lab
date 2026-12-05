@@ -141,39 +141,6 @@ pub fn third_body_acceleration(
     }))
 }
 
-fn illumination(alpha: f64, beta: f64, gamma: f64) -> f64 {
-    if beta <= 0.0 || gamma >= alpha + beta {
-        return 1.0;
-    }
-    if alpha > beta && gamma <= alpha - beta {
-        return 0.0;
-    }
-    if beta > alpha && gamma <= beta - alpha {
-        return (1.0 - alpha * alpha / (beta * beta)).max(0.0);
-    }
-    if gamma <= 0.0 {
-        return if alpha >= beta {
-            0.0
-        } else {
-            (1.0 - alpha * alpha / (beta * beta)).max(0.0)
-        };
-    }
-    let e = ((gamma * gamma + alpha * alpha - beta * beta) / (2.0 * gamma * alpha))
-        .clamp(-1.0, 1.0)
-        .acos();
-    let s = ((gamma * gamma + beta * beta - alpha * alpha) / (2.0 * gamma * beta))
-        .clamp(-1.0, 1.0)
-        .acos();
-    let product = ((-gamma + alpha + beta)
-        * (gamma + alpha - beta)
-        * (gamma - alpha + beta)
-        * (gamma + alpha + beta))
-        .max(0.0);
-    (1.0 - (alpha * alpha * e + beta * beta * s - 0.5 * product.sqrt())
-        / (std::f64::consts::PI * beta * beta))
-        .clamp(0.0, 1.0)
-}
-
 /// Direct solar-radiation-pressure acceleration in ECI km/s².
 pub fn srp_acceleration(
     position_km: [f64; 3],
@@ -225,32 +192,22 @@ pub fn srp_acceleration(
     if r_norm == 0.0 || sun_norm == 0.0 || rho_norm == 0.0 {
         return Ok([0.0; 3]);
     }
-    let mut shadow = 1.0;
-    if shadow_model != 0 {
-        if r_norm <= earth_radius_km {
-            shadow = 0.0;
-        } else {
-            let sunward = dot(position_km, sun_position_km) / sun_norm >= 0.0;
-            if !sunward {
-                if shadow_model == 1 {
-                    let along = dot(position_km, sun_position_km) / sun_norm;
-                    if along < 0.0
-                        && (dot(position_km, position_km) - along * along).max(0.0)
-                            < earth_radius_km * earth_radius_km
-                    {
-                        shadow = 0.0;
-                    }
-                } else {
-                    let alpha = (earth_radius_km / r_norm).clamp(-1.0, 1.0).asin();
-                    let beta = (sun_radius_km / rho_norm).clamp(-1.0, 1.0).asin();
-                    let separation = (-dot(position_km, rho) / (r_norm * rho_norm))
-                        .clamp(-1.0, 1.0)
-                        .acos();
-                    shadow = illumination(alpha, beta, separation);
-                }
+    let shadow = match shadow_model {
+        0 => 1.0,
+        1 => {
+            let along = dot(position_km, sun_position_km) / sun_norm;
+            if r_norm <= earth_radius_km
+                || (along < 0.0 && dot(position_km, position_km) - along * along < earth_radius_km * earth_radius_km)
+            {
+                0.0
+            } else {
+                1.0
             }
         }
-    }
+        _ => crate::force_plan::spherical_conical_shadow(
+            position_km, rho, r_norm, rho_norm, earth_radius_km, sun_radius_km,
+        ),
+    };
     let scale =
         -pressure_pa * (au_km / rho_norm).powi(2) * reflectivity * area_m2 / mass_kg / 1.0e3
             * shadow;

@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Protocol
@@ -44,6 +45,26 @@ class CoverageProduct(Protocol):
     cell_metrics: CoverageCellMetrics
     summary: dict[str, Any]
     interval_semantic_sha256: str
+
+
+def _coverage_reference_epoch(product: CoverageProduct) -> float | None:
+    metadata = getattr(product, "frame_metadata", None)
+    if metadata is not None and not isinstance(metadata, Mapping):
+        raise ValueError("Coverage member frame metadata must be a mapping.")
+    epoch = (metadata or {}).get("jd_utc_start")
+    if epoch is None:
+        epoch = product.summary.get("epoch_jd_utc")
+    if epoch is None:
+        return None
+    if isinstance(epoch, (bool, np.bool_)) or not isinstance(epoch, (float, int, np.floating, np.integer)):
+        raise ValueError("Coverage member UTC reference epoch must be a finite Julian date.")
+    try:
+        value = float(epoch)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("Coverage member UTC reference epoch must be a finite Julian date.") from exc
+    if not np.isfinite(value):
+        raise ValueError("Coverage member UTC reference epoch must be a finite Julian date.")
+    return value
 
 
 def _required_identity(value: Any, field_name: str) -> str:

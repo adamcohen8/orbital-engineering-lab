@@ -94,6 +94,72 @@ def test_adaptive_native_history_matches_scalar_truth_and_step_evidence(tmp_path
     assert batched.satellite_stepper.passive_history.preparation_count == 1
 
 
+@pytest.mark.skipif(
+    not hasattr(native, "propagate_adaptive_sampled_eci_bytes"), reason="requires adaptive sampled history kernel",
+)
+@pytest.mark.parametrize("kernel", ["zonal", "force_plan"])
+@pytest.mark.parametrize(
+    ("times", "widths", "ends", "atol", "error"),
+    [
+        ([], [], [], 1e-9, None),
+        ([0.0], [1.0], [], 1e-9, "step sequence"),
+        ([0.0], [0.0], [1], 1e-9, "step sequence"),
+        ([float("nan")], [1.0], [1], 1e-9, "step sequence"),
+        ([1.7e308], [1.7e308], [1], 1e-9, "step sequence"),
+        ([], [], [], float("nan"), "tolerances"),
+    ],
+)
+def test_native_adaptive_sampled_history_validates_schedule(kernel, times, widths, ends, atol, error):
+    initial = [7000.0, 0.0, 0.0, 0.0, 7.5, 1.0]
+    times_raw = np.asarray(times, dtype="<f8").tobytes()
+    widths_raw = np.asarray(widths, dtype="<f8").tobytes()
+
+    def unexpected_stage(*_args):
+        pytest.fail("An invalid or empty schedule must never evaluate a force stage.")
+
+    def run():
+        if kernel == "zonal":
+            return native.propagate_adaptive_sampled_eci_bytes(
+                initial, times_raw, widths_raw, ends, 398600.4418, [], atol, 1e-7, None, 0,
+            )
+        if not hasattr(getattr(native, "ONPForceContext", object), "sampled_adaptive_history"):
+            pytest.skip("requires a sampled adaptive force-plan wheel")
+        context = native.ONPForceContext([], [398600.4418] + [0.0] * 14, 0, (0, 0), [])
+        return context.sampled_adaptive_history(
+            initial, times_raw, widths_raw, ends, [0.0] * 3, atol, 1e-7, None, "rkf78", unexpected_stage,
+        )
+
+    if error is None:
+        states, diagnostics = run()
+        np.testing.assert_array_equal(np.frombuffer(states, dtype="<f8"), initial)
+        assert diagnostics == b""
+    else:
+        with pytest.raises(ValueError, match=error):
+            run()
+
+
+@pytest.mark.skipif(
+    not hasattr(native, "propagate_adaptive_sampled_eci_bytes"), reason="requires adaptive sampled history kernel",
+)
+@pytest.mark.parametrize("method", [0, 1])
+@pytest.mark.parametrize(
+    ("times", "widths", "ends", "mu", "codes", "error"),
+    [
+        ([0.0], [1.0], [1], -398600.4418, [], "mu_km3_s2"),
+        ([], [], [], float("nan"), [], "mu_km3_s2"),
+        ([], [], [], 398600.4418, [99], "zonal force plan"),
+    ],
+)
+def test_native_adaptive_sampled_zonal_history_validates_force_inputs(method, times, widths, ends, mu, codes, error):
+    with pytest.raises(ValueError, match=error):
+        native.propagate_adaptive_sampled_eci_bytes(
+            [7000.0, 0.0, 0.0, 0.0, 7.5, 1.0],
+            np.asarray(times, dtype="<f8").tobytes(),
+            np.asarray(widths, dtype="<f8").tobytes(),
+            ends, mu, codes, 1e-9, 1e-7, None, method,
+        )
+
+
 def test_adaptive_history_invalidates_on_impulse_and_cadence_change(tmp_path):
     if not hasattr(native, "propagate_adaptive_sampled_eci_bytes"):
         pytest.skip("requires adaptive sampled history kernel")

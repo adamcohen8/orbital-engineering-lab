@@ -168,6 +168,16 @@ def rotation(value):
     return r
 
 
+def transform_position(position, scale, rotation_to_parent, translation_to_parent):
+    """Convert one declared position to finite parent-frame metres."""
+    local = vector(position) * scale
+    with np.errstate(over="ignore", invalid="ignore"):
+        transformed = translation_to_parent + rotation_to_parent @ local
+    if not np.all(np.isfinite(transformed)):
+        raise ValueError("Transformed position must be finite.")
+    return transformed
+
+
 def frames(model):
     """Return local-to-body transforms. Positions in each parent frame use declared units."""
     raw = model.get("frames", {})
@@ -188,7 +198,7 @@ def frames(model):
         if scale is None:
             raise ValueError("Frame position units must be m, cm, or mm.")
         r = parent_r @ rotation(row["rotation_to_parent"])
-        t = parent_t + parent_r @ (vector(row["translation"]) * scale)
+        t = transform_position(row["translation"], scale, parent_r, parent_t)
         resolved[name] = (r, t)
         visiting.remove(name)
         return r, t

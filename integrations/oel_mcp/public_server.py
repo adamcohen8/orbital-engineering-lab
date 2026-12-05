@@ -6,7 +6,7 @@ from sim.runtime_environment import configure_runtime_caches
 configure_runtime_caches()
 
 from integrations.oel_mcp.diagnostics import run_server_cli  # noqa: E402
-from integrations.oel_mcp.protocol import OELMCPServer  # noqa: E402
+from integrations.oel_mcp.protocol import OELMCPServer, legacy_contract_map  # noqa: E402
 from integrations.oel_mcp.public_handlers import PublicOELMCPHandlers  # noqa: E402
 from integrations.oel_mcp.public_registry import (  # noqa: E402
     M3_PUBLIC_TOOL_IDS,
@@ -14,18 +14,22 @@ from integrations.oel_mcp.public_registry import (  # noqa: E402
 )
 
 
-def handlers_for_profile(profile: str) -> PublicOELMCPHandlers:
+def _require_public_profile(profile: str) -> str:
     selected = str(profile or "").strip()
     if selected not in PUBLIC_PROFILES:
         raise PermissionError("Deployment profile is not authorized by the public MCP server.")
-    return PublicOELMCPHandlers(profile=selected)
+    return selected
+
+
+def handlers_for_profile(profile: str) -> PublicOELMCPHandlers:
+    return PublicOELMCPHandlers(profile=_require_public_profile(profile))
 
 
 def _serve(profile: str = "public_local") -> None:
     handlers = handlers_for_profile(profile)
     adapter = os.environ.get("OEL_MCP_ADAPTER", "sdk").strip().lower()
     if adapter == "legacy":
-        handlers.contracts = {tool_id: handlers.contracts[tool_id] for tool_id in M3_PUBLIC_TOOL_IDS}
+        handlers.contracts = legacy_contract_map(handlers.contracts.values(), M3_PUBLIC_TOOL_IDS)
         OELMCPServer(handlers).serve()
         return
     if adapter == "sdk":
@@ -41,6 +45,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         argv=None if argv is None else list(argv),
         default_profile="public_local",
         serve=_serve,
+        validate_profile=_require_public_profile,
     )
 
 

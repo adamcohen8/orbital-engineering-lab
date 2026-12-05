@@ -415,7 +415,7 @@ def _sqlite_deserialize_available() -> bool:
     return hasattr(sqlite3.Connection, "deserialize")
 
 
-def sqlite_connection_from_snapshot(payload: bytes):
+def sqlite_connection_from_snapshot(payload: bytes, *, check_same_thread: bool = True):
     """Load verified snapshot bytes into memory, including on Python 3.10.
 
     The compatibility reader opens only our private byte copy, never a source
@@ -426,7 +426,7 @@ def sqlite_connection_from_snapshot(payload: bytes):
     import sqlite3
     import tempfile
 
-    memory = sqlite3.connect(":memory:")
+    memory = sqlite3.connect(":memory:", check_same_thread=check_same_thread)
     try:
         if payload:
             if _sqlite_deserialize_available():

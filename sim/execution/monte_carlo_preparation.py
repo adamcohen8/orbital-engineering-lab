@@ -5,6 +5,7 @@ from sim.execution.parameter_paths import validate_parameter_path_claims, valida
 
 import math
 import operator
+from functools import lru_cache
 from statistics import NormalDist
 
 
@@ -79,11 +80,23 @@ def _draw_bundle_option(bundle: Any, rng: np.random.Generator) -> Any:
     return bundle.options[int(rng.choice(len(bundle.options), p=scaled / scaled.sum()))]
 
 
-def _parameter_value(root: dict[str, Any], path: str) -> Any:
-    value: Any = root
+@lru_cache(maxsize=512)
+def _parameter_path_tokens(path: str) -> tuple[tuple[str, str | None], ...]:
+    """Parse a constraint path once while preserving its lookup semantics."""
+    tokens: list[tuple[str, str | None]] = []
     for token in path.split("."):
         if "[" in token and token.endswith("]"):
             key, index_text = token[:-1].split("[", 1)
+            tokens.append((key, index_text))
+        else:
+            tokens.append((token, None))
+    return tuple(tokens)
+
+
+def _parameter_value(root: dict[str, Any], path: str) -> Any:
+    value: Any = root
+    for key, index_text in _parameter_path_tokens(path):
+        if index_text is not None:
             if key:
                 if not isinstance(value, dict) or key not in value:
                     raise ValueError(f"Monte Carlo constraint path '{path}' does not exist.")
@@ -93,9 +106,9 @@ def _parameter_value(root: dict[str, Any], path: str) -> Any:
             except (TypeError, ValueError, IndexError, KeyError) as exc:
                 raise ValueError(f"Monte Carlo constraint path '{path}' does not exist.") from exc
         else:
-            if not isinstance(value, dict) or token not in value:
+            if not isinstance(value, dict) or key not in value:
                 raise ValueError(f"Monte Carlo constraint path '{path}' does not exist.")
-            value = value[token]
+            value = value[key]
     return value
 
 

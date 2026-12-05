@@ -132,7 +132,10 @@ Required timing rules:
 
 - `simulator.duration_s` must be positive.
 - `simulator.dt_s` must be positive.
-- `duration_s` must be an integer multiple of `dt_s`.
+- An authored `duration_s` uses whole steps. As an alternative, provide
+  `end_jd_utc` with an earlier `initial_jd_utc`. The runtime derives the
+  duration and allows a shorter final interval. If both forms are supplied,
+  the duration must equal the derived value.
 - `orbit_substep_s`, when present, must be positive, no larger than `dt_s`, and
   divide `dt_s` cleanly.
 - `attitude_substep_s`, when present, must be positive, no larger than `dt_s`,
@@ -152,6 +155,7 @@ Common object fields:
 - `object_id`
 - `kind`
 - `role`
+- `runtime_profile`, `propagation_method`, and `general` (satellites)
 - `preset`, `preset_yaml`, or `preset_path`
 - `specs`
 - `initial_state`
@@ -181,10 +185,10 @@ forms include:
 - `relative_to_target_ric`, `relative_ric_rect`, or `relative_ric_curv`,
 - `relative_to_target_cislunar` or `relative_cislunar`,
 - `cr3bp_rotating` or `cr3bp_halo`,
-- `launch_lat_deg` launch initialization,
+- `launch_lat_deg` rocket launch initialization,
 - `source: rocket_deployment` with `deploy_time_s`,
 - `source: rocket_insertion`,
-- `source: default_circular_earth` for the explicit default/trajectory-only path.
+- `default_circular_earth: true` for the explicit default/trajectory-only path.
 
 Specialized relative, cislunar/CR3BP, launch, OGP-mean-element, and deployment
 forms retain their documented object-kind and public/local/private-service
@@ -299,6 +303,9 @@ Dynamics contract:
 - Orbit dynamics live under `simulator.dynamics.orbit`.
 - Attitude dynamics live under `simulator.dynamics.attitude`.
 - Rocket dynamics configuration lives under `simulator.dynamics.rocket`.
+- Optional `simulator.dynamics.aerodynamic_heating` selects full-flight
+  heating diagnostics with `enabled` and `object_ids`. Histories use sample-time
+  atmospheric conditions and accumulate heat independently of entry events.
 - Atmospheric re-entry diagnostics live under `simulator.dynamics.reentry`.
   `enabled` must be a boolean, `begin_altitude_km` must be non-negative, and
   `object_ids` must be a string or list of strings. Vehicle nose geometry belongs

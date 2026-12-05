@@ -9,6 +9,7 @@ import struct
 import subprocess
 import sys
 import zipfile
+from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -17,6 +18,21 @@ import pytest
 from sim.installation import cli, windows_icon
 from sim.installation.desktop import ICON_ASSETS, publish_trainer
 from sim.installation.paths import InstallationPaths
+
+
+def test_wheel_metadata_includes_each_desktop_icon_format():
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    source_root = ICON_ASSETS.parents[2]
+    with (source_root / "pyproject.toml").open("rb") as document:
+        patterns = tomllib.load(document)["tool"]["setuptools"]["package-data"]["sim"]
+    for suffix in ("ico", "icns", "png"):
+        icon = ICON_ASSETS / f"trainer-icon.{suffix}"
+        assert icon.is_file()
+        assert any(fnmatch(icon.relative_to(source_root / "sim").as_posix(), pattern) for pattern in patterns)
 
 
 def installed(tmp_path, profile="game"):
@@ -137,8 +153,15 @@ def test_windows_publication_embeds_icon_before_stable_launcher_payload(tmp_path
 
     def run(argv, **kwargs):
         calls.append((argv, kwargs))
-        if argv[1] == "-c":
-            exec(compile(argv[2], "windows-launcher-generator", "exec"), {})
+        if "-c" in argv:
+            assert argv[1:4] == ["-I", "-B", "-c"]
+            source_root = Path(windows_icon.__file__).resolve().parents[2]
+            assert argv[5:] == [str(source_root)]
+            with monkeypatch.context() as isolated:
+                isolated.setattr(sys, "argv", ["-c", *argv[5:]])
+                isolated.setattr(sys, "path", list(sys.path))
+                exec(compile(argv[4], "windows-launcher-generator", "exec"), {})
+                assert sys.path[0] == str(source_root)
         return SimpleNamespace(returncode=0)
 
     monkeypatch.setattr(scripts, "ScriptMaker", WindowsScriptMaker)

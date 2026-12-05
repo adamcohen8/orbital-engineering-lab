@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import math
 import re
 from typing import Any
@@ -26,6 +27,12 @@ __all__ = [
 _SAFE_ARTIFACT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
 
+def _imaging_available() -> bool:
+    """Return whether this installation includes the local imaging package."""
+
+    return importlib.util.find_spec("sim.imaging") is not None
+
+
 def _validate_artifact_id(value: Any, path: str) -> str:
     identifier = str(value or "").strip()
     if identifier in {".", ".."} or _SAFE_ARTIFACT_ID.fullmatch(identifier) is None:
@@ -36,10 +43,59 @@ def _validate_artifact_id(value: Any, path: str) -> str:
     return identifier
 
 
+def _validate_imaging_map_plot(value: Any, path: str) -> None:
+    """Validate the declarative, post-processing-only map plot request."""
+
+    if not isinstance(value, dict):
+        raise ValueError(f"{path} must be a mapping when supplied.")
+    _reject_unknown_fields(
+        value,
+        path,
+        {"request", "output_path", "output", "title", "draw_earth_map", "style_name"},
+    )
+    request = value.get("request", {})
+    if not isinstance(request, dict):
+        raise ValueError(f"{path}.request must be a mapping when supplied.")
+    output_path = value.get("output_path")
+    output_alias = value.get("output")
+    if output_path not in (None, "") and output_alias not in (None, "") and str(output_path) != str(output_alias):
+        raise ValueError(f"{path} must not conflict between output_path and output.")
+    if output_path in (None, "") and output_alias not in (None, ""):
+        value["output_path"] = output_alias
+    if value.get("output_path") not in (None, "") and not str(value["output_path"]).strip():
+        raise ValueError(f"{path}.output_path must be non-empty when supplied.")
+    if "title" in value and value["title"] is not None and not isinstance(value["title"], str):
+        raise ValueError(f"{path}.title must be a string when supplied.")
+    if "style_name" in value and value["style_name"] is not None and not isinstance(value["style_name"], str):
+        raise ValueError(f"{path}.style_name must be a string when supplied.")
+    if "draw_earth_map" in value and not isinstance(value["draw_earth_map"], bool):
+        raise ValueError(f"{path}.draw_earth_map must be a boolean true/false value.")
+
+
 def _validate_orbital_analysis_section(section: dict[str, Any]) -> None:
     coverage_analysis_ids: set[str] = set()
     link_analysis_ids: set[str] = set()
     link_ids: set[str] = set()
+    imaging_analysis_ids: set[str] = set()
+    imaging_allowed = {"analysis_id", "source_object_id", "request", "output_dir", "map_plot"}
+    imaging = section.get("imaging", []) or []
+    for index, raw in enumerate(imaging):
+        path = f"outputs.orbital_analysis.imaging[{index}]"
+        _reject_unknown_fields(raw, path, imaging_allowed)
+        for field_name in ("analysis_id", "source_object_id"):
+            if raw.get(field_name) in (None, ""):
+                raise ValueError(f"{path}.{field_name} is required.")
+        analysis_id = _validate_artifact_id(raw["analysis_id"], f"{path}.analysis_id")
+        if analysis_id in imaging_analysis_ids:
+            raise ValueError(f"{path}.analysis_id duplicates imaging analysis {analysis_id!r}.")
+        imaging_analysis_ids.add(analysis_id)
+        request = raw.get("request", {})
+        if not isinstance(request, dict):
+            raise ValueError(f"{path}.request must be a mapping when supplied.")
+        if raw.get("output_dir") is not None and not str(raw["output_dir"]).strip():
+            raise ValueError(f"{path}.output_dir must be non-empty when supplied.")
+        if raw.get("map_plot") is not None:
+            _validate_imaging_map_plot(raw["map_plot"], f"{path}.map_plot")
     coverage_allowed = {
         "analysis_id", "source_object_id", "sensor_id", "order", "half_angle_deg",
         "quat_body_from_sensor", "max_range_km", "chunk_size", "max_working_memory_bytes",
@@ -48,7 +104,10 @@ def _validate_orbital_analysis_section(section: dict[str, Any]) -> None:
         "include_cell_csv", "include_fraction_plot",
         "numeric_backend",
     }
-    for index, raw in enumerate(list(section.get("coverage", []) or [])):
+    coverage = section.get("coverage", []) or []
+    if not isinstance(coverage, list):
+        coverage = list(coverage)
+    for index, raw in enumerate(coverage):
         path = f"outputs.orbital_analysis.coverage[{index}]"
         _reject_unknown_fields(raw, path, coverage_allowed)
         if "numeric_backend" in raw:
@@ -112,7 +171,10 @@ def _validate_orbital_analysis_section(section: dict[str, Any]) -> None:
         "include_margin_plot",
         "numeric_backend",
     }
-    for index, raw in enumerate(list(section.get("directed_links", []) or [])):
+    directed_links = section.get("directed_links", []) or []
+    if not isinstance(directed_links, list):
+        directed_links = list(directed_links)
+    for index, raw in enumerate(directed_links):
         path = f"outputs.orbital_analysis.directed_links[{index}]"
         _reject_unknown_fields(raw, path, link_allowed)
         if "numeric_backend" in raw:
@@ -332,13 +394,30 @@ def _parse_outputs_section(value: Any, path_policy: ConfigPathPolicy | None = No
     _reject_unknown_fields(
         orbital_analysis,
         "outputs.orbital_analysis",
-        {"enabled", "coverage", "directed_links"},
+        {"enabled", "coverage", "directed_links", "access_chains", "imaging"},
     )
-    for field_name in ("coverage", "directed_links"):
+    for field_name in ("coverage", "directed_links", "access_chains", "imaging"):
         value = orbital_analysis.get(field_name, [])
         if not isinstance(value, list) or any(not isinstance(item, dict) for item in value):
             raise ValueError(f"outputs.orbital_analysis.{field_name} must be a list of mappings.")
     _validate_orbital_analysis_section(orbital_analysis)
+    if orbital_analysis.get("imaging") and not _imaging_available():
+        raise ValueError(
+            "outputs.orbital_analysis.imaging is not available in this OEL distribution."
+        )
+    if orbital_analysis.get("imaging") and orbital_analysis.get("enabled") is not True:
+        raise ValueError("Imaging outputs require outputs.orbital_analysis.enabled: true.")
+    if orbital_analysis.get("access_chains"):
+        from sim.analysis.access_chains import Link, parse_chain
+
+        catalog = {row["analysis_id"]: Link.from_scenario(row) for row in orbital_analysis.get("directed_links", [])}
+        coverage = {row["analysis_id"]: (row["source_object_id"], row["order"])
+                    for row in orbital_analysis.get("coverage", [])}
+        chain_ids = [parse_chain(row, catalog, coverage).analysis_id for row in orbital_analysis["access_chains"]]
+        if len(set(chain_ids)) != len(chain_ids):
+            raise ValueError("Access chain analysis IDs must be unique.")
+        if orbital_analysis.get("enabled") is not True:
+            raise ValueError("Access chains require outputs.orbital_analysis.enabled: true.")
     if stats.get("enabled") is False:
         for field_name in (
             "print_summary", "save_json", "save_csv", "save_full_log", "save_history_npz", "controller_debug"
@@ -372,10 +451,49 @@ def _parse_outputs_section(value: Any, path_policy: ConfigPathPolicy | None = No
     if not out.output_dir.strip():
         raise ValueError("outputs.output_dir must be non-empty.")
     max_history_memory_mb = out.resource_limits.max_history_memory_mb
-    if max_history_memory_mb is not None and max_history_memory_mb <= 0:
-        raise ValueError("outputs.resource_limits.max_history_memory_mb must be positive when set.")
+    if max_history_memory_mb is not None and (
+        not math.isfinite(max_history_memory_mb) or max_history_memory_mb <= 0
+    ):
+        raise ValueError("outputs.resource_limits.max_history_memory_mb must be positive and finite when set.")
     if out.review.detail not in {"compact", "standard", "full"}:
         raise ValueError("outputs.review.detail must be one of: compact, standard, full.")
     if path_policy is not None:
-        path_policy.resolve_output_dir(out.output_dir, purpose="outputs.output_dir")
+        output_root = path_policy.resolve_output_dir(out.output_dir, purpose="outputs.output_dir")
+        for index, item in enumerate(list(out.orbital_analysis.get("imaging", []) or [])):
+            nested = item.get("output_dir")
+            if nested in (None, ""):
+                nested_path = (output_root / "imaging" / str(item["analysis_id"])).resolve()
+                path_policy.resolve_output_dir(
+                    str(nested_path),
+                    purpose=f"outputs.orbital_analysis.imaging[{index}].output_dir",
+                )
+            else:
+                nested_path = path_policy.resolve_output_dir(
+                    str(nested),
+                    purpose=f"outputs.orbital_analysis.imaging[{index}].output_dir",
+                    base_dir=output_root,
+                )
+            try:
+                nested_path.relative_to(output_root)
+            except ValueError as exc:
+                raise ValueError(
+                    f"outputs.orbital_analysis.imaging[{index}].output_dir must remain under outputs.output_dir."
+                ) from exc
+            item["output_dir"] = str(nested_path)
+            map_plot = item.get("map_plot")
+            if map_plot is not None:
+                plot_text = str(map_plot.get("output_path") or "imaging_map.png")
+                plot_path = path_policy.resolve_output_file(
+                    plot_text,
+                    purpose=f"outputs.orbital_analysis.imaging[{index}].map_plot.output_path",
+                    base_dir=nested_path,
+                )
+                try:
+                    plot_path.relative_to(nested_path)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"outputs.orbital_analysis.imaging[{index}].map_plot.output_path "
+                        "must remain under its imaging output_dir."
+                    ) from exc
+                map_plot["output_path"] = str(plot_path)
     return out

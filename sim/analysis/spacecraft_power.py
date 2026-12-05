@@ -10,6 +10,7 @@ import math
 import os
 import shutil
 import tempfile
+from bisect import bisect_right
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -242,6 +243,10 @@ class PowerActivity:
             raise SpacecraftPowerError(f"Activity {self.activity_id!r} load power must be nonnegative.")
 
 
+def _activity_sort_key(activity: PowerActivity) -> tuple[float, float, str]:
+    return activity.start_s, activity.end_s, activity.activity_id
+
+
 @dataclass(frozen=True)
 class SpacecraftPowerProblem:
     analysis_id: str
@@ -402,7 +407,7 @@ class SpacecraftPowerProblem:
         value = asdict(self)
         value["solar_array"]["normal_body"] = list(self.solar_array.normal_body)
         value["activities"] = [
-            asdict(item) for item in sorted(self.activities, key=lambda item: (item.start_s, item.end_s, item.activity_id))
+            asdict(item) for item in sorted(self.activities, key=_activity_sort_key)
         ]
         return value
 
@@ -628,6 +633,51 @@ class _PowerGeometryEvaluator:
         self.sun = AnalyticSunEvaluator(problem.numeric_backend, problem.ephemeris_model)
         self.epoch = problem.epoch_jd_utc
         self.cache = {} if type(history) is AnalysisHistory and history.evaluator_at_time is None else None
+        # Transition refinement evaluates the same epochs through its metric and
+        # membership paths. Keep the complete deterministic power tuple beside
+        # the geometry cache so those repeated evaluations do not redo history
+        # interpolation, attitude conversion, or activity summation.
+        self.instantaneous_cache = {} if self.cache is not None else None
+        self.state_cache = {} if self.cache is not None else None
+        self.activity_times = None
+        self.activity_loads = None
+        # The sweep uses signed updates between event boundaries. IEEE-754
+        # subtraction can otherwise erase a small active load when a much
+        # larger overlapping activity ends. Restrict it to integer-valued
+        # wattages whose complete running range is exactly representable. All
+        # other schedules retain the original activity-order summation.
+        activity_loads = [activity.load_power_w for activity in problem.activities]
+        total_load_range = abs(problem.base_load_w) + sum(abs(value) for value in activity_loads)
+        sweep_safe = (
+            problem.base_load_w.is_integer()
+            and all(value.is_integer() for value in activity_loads)
+            and total_load_range < 2.0**53
+        )
+        if len(problem.activities) > 32 and sweep_safe:
+            events: dict[float, float] = {}
+            for activity in problem.activities:
+                events[activity.start_s] = events.get(activity.start_s, 0.0) + activity.load_power_w
+                events[activity.end_s] = events.get(activity.end_s, 0.0) - activity.load_power_w
+            running = 0.0
+            times = []
+            loads = []
+            for time_s, delta in sorted(events.items()):
+                running += delta
+                times.append(time_s)
+                loads.append(running)
+            self.activity_times = tuple(times)
+            self.activity_loads = tuple(loads)
+
+    def state_at(self, history: AnalysisHistory, time_s: float):
+        if self.state_cache is None:
+            return history.state_at(time_s)
+        state = self.state_cache.get(time_s)
+        if state is None:
+            state = history.state_at(time_s)
+            self.state_cache[time_s] = state
+            if len(self.state_cache) > 4096:
+                self.state_cache.pop(next(iter(self.state_cache)))
+        return state
 
     def geometry(self, state, time_s: float):
         if self.cache is not None and time_s in self.cache:
@@ -641,6 +691,13 @@ class _PowerGeometryEvaluator:
                 self.cache.pop(next(iter(self.cache)))
         return geometry
 
+    def load_at(self, problem: SpacecraftPowerProblem, time_s: float) -> float | None:
+        if self.activity_times is None:
+            return None
+        index = bisect_right(self.activity_times, time_s) - 1
+        activity_load = self.activity_loads[index] if index >= 0 else 0.0
+        return problem.base_load_w + activity_load
+
 
 def _instantaneous(
     problem: SpacecraftPowerProblem,
@@ -648,7 +705,15 @@ def _instantaneous(
     time_s: float,
     geometry_evaluator: _PowerGeometryEvaluator | None = None,
 ) -> tuple[float, float, float, float, str]:
-    state = history.state_at(time_s)
+    if geometry_evaluator is not None and geometry_evaluator.instantaneous_cache is not None:
+        cached = geometry_evaluator.instantaneous_cache.get(time_s)
+        if cached is not None:
+            return cached
+    state = (
+        geometry_evaluator.state_at(history, time_s)
+        if geometry_evaluator is not None
+        else history.state_at(time_s)
+    )
     env = {
         "jd_utc_start": problem.epoch_jd_utc,
         "ephemeris_mode": problem.ephemeris_model,
@@ -684,10 +749,21 @@ def _instantaneous(
         * shadow
         * incidence,
     )
-    load = problem.base_load_w + sum(
-        item.load_power_w for item in problem.activities if item.start_s <= time_s < item.end_s
+    load = (
+        geometry_evaluator.load_at(problem, time_s)
+        if geometry_evaluator is not None
+        else None
     )
-    return shadow, incidence, generation, load, _illumination_class(shadow)
+    if load is None:
+        load = problem.base_load_w + sum(
+            item.load_power_w for item in problem.activities if item.start_s <= time_s < item.end_s
+        )
+    result = shadow, incidence, generation, load, _illumination_class(shadow)
+    if geometry_evaluator is not None and geometry_evaluator.instantaneous_cache is not None:
+        geometry_evaluator.instantaneous_cache[time_s] = result
+        if len(geometry_evaluator.instantaneous_cache) > 4096:
+            geometry_evaluator.instantaneous_cache.pop(next(iter(geometry_evaluator.instantaneous_cache)))
+    return result
 
 
 def _refine_membership_change(
@@ -739,7 +815,11 @@ def _transition_metric(
 ) -> float:
     """Continuous signed metric; negative means membership in the named shadow phase."""
 
-    state = history.state_at(time_s)
+    state = (
+        geometry_evaluator.state_at(history, time_s)
+        if geometry_evaluator is not None
+        else history.state_at(time_s)
+    )
     env = {
         "jd_utc_start": problem.epoch_jd_utc,
         "ephemeris_mode": problem.ephemeris_model,
@@ -768,16 +848,26 @@ def _transition_metric(
     rho_norm = float(geometry["rho_norm_km"])
     if rho_norm <= 0.0:
         return 1.0
-    alpha = float(np.arcsin(np.clip(EARTH_RADIUS_KM / r_norm, -1.0, 1.0)))
-    beta = float(np.arcsin(np.clip(SUN_RADIUS_KM / rho_norm, -1.0, 1.0)))
+    alpha = math.asin(_clip_unit(EARTH_RADIUS_KM / r_norm))
+    beta = math.asin(_clip_unit(SUN_RADIUS_KM / rho_norm))
     u_earth = -r_sc / r_norm
     u_sun = np.asarray(geometry["sun_dir_sc_eci"], dtype=float)
-    gamma = float(np.arccos(np.clip(float(np.dot(u_earth, u_sun)), -1.0, 1.0)))
+    gamma = math.acos(_clip_unit(float(np.dot(u_earth, u_sun))))
     if boundary == "partial_shadow":
         return gamma - (alpha + beta)
     if alpha <= beta:
         return gamma + beta - alpha
     return gamma - (alpha - beta)
+
+
+def _clip_unit(value: float) -> float:
+    """Bound one scalar cosine before an inverse trigonometric function."""
+
+    if value < -1.0:
+        return -1.0
+    if value > 1.0:
+        return 1.0
+    return value
 
 
 def _bounded_extreme(
@@ -833,15 +923,23 @@ def _transition_probes(
             if abs(value - target) <= equality_tolerance
         ]
         first, last = indices[0], indices[-1]
-        if first > 0 and last < len(probes) - 1:
-            extrema.append(
-                _bounded_extreme(
-                    metric,
-                    probes[first - 1],
-                    probes[last + 1],
-                    maximize=maximize,
-                )
-            )
+        if first == 0 and last == len(probes) - 1:
+            continue
+        if first == 0 or last == len(probes) - 1:
+            if first == 0:
+                edge, next_value, third = values[:3]
+                bracket_left, bracket_right = probes[:2]
+            else:
+                third, next_value, edge = values[-3:]
+                bracket_left, bracket_right = probes[-2:]
+            # A one-sided slope pointing toward the extreme indicates a turn
+            # may lie between the edge and the next probe.
+            inward_slope = 3.0 * (next_value - edge) - (third - next_value)
+            if (maximize and inward_slope <= 0.0) or (not maximize and inward_slope >= 0.0):
+                continue
+        else:
+            bracket_left, bracket_right = probes[first - 1], probes[last + 1]
+        extrema.append(_bounded_extreme(metric, bracket_left, bracket_right, maximize=maximize))
     return sorted({*probes, *extrema})
 
 
@@ -912,6 +1010,10 @@ def assess_spacecraft_power(
     """Assess deterministic solar generation, loads, and battery feasibility."""
 
     parsed, normalized_history = validate_spacecraft_power_inputs(problem, history)
+    # Match retained problem order so floating-point load sums replay exactly.
+    activities = tuple(sorted(parsed.activities, key=_activity_sort_key))
+    if activities != parsed.activities:
+        parsed = replace(parsed, activities=activities)
 
     if type(normalized_history) is AnalysisHistory and normalized_history.evaluator_at_time is None:
         arrays = {}

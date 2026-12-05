@@ -296,6 +296,8 @@ class LifetimeAtmosphere:
             env["density_kg_m3"] = float(self.parameters["density_kg_m3"])
             return env
         env["atmosphere_model"] = self.model
+        if self.model in {"ussa1976", "nrlmsise00"}:
+            env["_lifetime_atmosphere_ceiling_km"] = self.altitude_domain()["maximum_altitude_km"]
         if self.model == "exponential":
             env.update(
                 {
@@ -316,11 +318,19 @@ class LifetimeAtmosphere:
             )
         elif self.model == "harris_priester":
             env["harris_priester_f107"] = self.parameters["f107"]
+            env["_harris_priester_strict_domain"] = True
         return env
 
-    def density(self, state: np.ndarray, t_s: float, epoch_jd_utc: float) -> float:
+    def density(
+        self,
+        state: np.ndarray,
+        t_s: float,
+        epoch_jd_utc: float,
+        *,
+        environment: Mapping[str, Any] | None = None,
+    ) -> float:
         try:
-            env = self.environment(epoch_jd_utc)
+            env = self.environment(epoch_jd_utc) if environment is None else environment
             if self.model == "constant":
                 return float(env["density_kg_m3"])
             return float(density_from_model(self.model, state[:3], t_s, env=env))
@@ -736,6 +746,15 @@ class OrbitLifetimeComparisonArtifacts:
     comparison_csv: Path
 
 
+_LIFETIME_SAMPLE_FIELDS = tuple(LifetimeSample.__dataclass_fields__)
+_LIFETIME_EVENT_FIELDS = tuple(LifetimeEvent.__dataclass_fields__)
+
+
+def _flat_record(value: Any, fields: tuple[str, ...]) -> dict[str, Any]:
+    """Serialize flat lifetime rows without recursive dataclass traversal."""
+    return {field: getattr(value, field) for field in fields}
+
+
 def _propagator(problem: OrbitLifetimeProblem) -> tuple[OrbitPropagator, dict[str, Any], OrbitContext]:
     plugins = [drag_plugin] if problem.drag_enabled else []
     if problem.include_j2:
@@ -842,22 +861,66 @@ def _drag_acceleration_checked(
     return drag
 
 
+def _lifetime_orbital_elements(state: np.ndarray) -> tuple[float, float, float]:
+    """Return the three osculating elements retained by lifetime samples.
+
+    The general COE converter also computes four angles that lifetime evidence
+    does not retain. Keeping the fixed-size reductions local avoids allocating
+    the extra node and angle vectors for every output sample while preserving
+    the converter's scalar operation order for the retained values.
+    """
+    r0, r1, r2 = (float(value) for value in state[:3])
+    v0, v1, v2 = (float(value) for value in state[3:])
+    if not all(math.isfinite(value) for value in (r0, r1, r2, v0, v1, v2)):
+        raise ValueError("Position and velocity must be finite.")
+    r_norm = math.sqrt(r0 * r0 + r1 * r1 + r2 * r2)
+    v_norm = math.sqrt(v0 * v0 + v1 * v1 + v2 * v2)
+    if r_norm <= 0.0:
+        raise ValueError("Position norm must be positive.")
+    h0 = r1 * v2 - r2 * v1
+    h1 = r2 * v0 - r0 * v2
+    h2 = r0 * v1 - r1 * v0
+    h_norm = math.sqrt(h0 * h0 + h1 * h1 + h2 * h2)
+    if h_norm <= 0.0:
+        raise ValueError("Angular momentum norm must be positive.")
+    e0 = (v1 * h2 - v2 * h1) / EARTH_MU_KM3_S2 - r0 / r_norm
+    e1 = (v2 * h0 - v0 * h2) / EARTH_MU_KM3_S2 - r1 / r_norm
+    e2 = (v0 * h1 - v1 * h0) / EARTH_MU_KM3_S2 - r2 / r_norm
+    eccentricity = math.sqrt(e0 * e0 + e1 * e1 + e2 * e2)
+    energy = 0.5 * v_norm * v_norm - EARTH_MU_KM3_S2 / r_norm
+    if abs(energy) <= 1.0e-15:
+        raise ValueError("Parabolic COEs are not supported.")
+    semi_major_axis = -EARTH_MU_KM3_S2 / (2.0 * energy)
+    if semi_major_axis <= 0.0 or eccentricity >= 1.0:
+        raise ValueError("Only elliptical Earth-centered COEs are supported.")
+    inclination_deg = float(np.rad2deg(np.arctan2(math.sqrt(h0 * h0 + h1 * h1), h2)))
+    return semi_major_axis, eccentricity, inclination_deg
+
+
 def _sample(
     problem: OrbitLifetimeProblem,
     state: np.ndarray,
     time_s: float,
     sample_index: int,
     initial_a_km: float,
+    *,
+    env: Mapping[str, Any] | None = None,
+    context: OrbitContext | None = None,
+    drag: np.ndarray | None = None,
 ) -> LifetimeSample:
     try:
-        elements = rv_to_coe_eci(state[:3], state[3:])
+        semi_major_axis, eccentricity, inclination_deg = _lifetime_orbital_elements(state)
     except (ArithmeticError, ValueError) as exc:
         raise OrbitLifetimeError(
             f"Osculating orbit metrics failed at elapsed time {float(time_s):.9g} s: {exc}"
         ) from exc
-    density = problem.atmosphere.density(state, time_s, problem.epoch_jd_utc)
-    _, env, context = _propagator(problem)
-    drag = _drag_acceleration_checked(problem, time_s, state, env, context)
+    if env is None or context is None:
+        _, env, context = _propagator(problem)
+    density = problem.atmosphere.density(
+        state, time_s, problem.epoch_jd_utc, environment=env,
+    )
+    if drag is None:
+        drag = _drag_acceleration_checked(problem, time_s, state, env, context)
     radius = norm3(state[:3])
     speed2 = dot3(state[3:], state[3:])
     energy = 0.5 * speed2 - EARTH_MU_KM3_S2 / radius
@@ -874,15 +937,15 @@ def _sample(
         velocity_z_km_s=float(state[5]),
         altitude_km=_altitude(state),
         density_kg_m3=density,
-        semi_major_axis_km=elements.a_km,
-        eccentricity=elements.ecc,
-        inclination_deg=elements.inc_deg,
-        perigee_altitude_km=elements.a_km * (1.0 - elements.ecc) - EARTH_RADIUS_KM,
-        apogee_altitude_km=elements.a_km * (1.0 + elements.ecc) - EARTH_RADIUS_KM,
+        semi_major_axis_km=semi_major_axis,
+        eccentricity=eccentricity,
+        inclination_deg=inclination_deg,
+        perigee_altitude_km=semi_major_axis * (1.0 - eccentricity) - EARTH_RADIUS_KM,
+        apogee_altitude_km=semi_major_axis * (1.0 + eccentricity) - EARTH_RADIUS_KM,
         specific_energy_km2_s2=energy,
         angular_momentum_km2_s=angular_momentum,
         drag_acceleration_m_s2=norm3(drag) * 1000.0,
-        semi_major_axis_change_km=elements.a_km - initial_a_km,
+        semi_major_axis_change_km=semi_major_axis - initial_a_km,
     )
 
 
@@ -896,6 +959,9 @@ def _refine_threshold(
     threshold: float,
     *,
     prefer_above: bool = False,
+    propagator: OrbitPropagator | None = None,
+    env: Mapping[str, Any] | None = None,
+    context: OrbitContext | None = None,
 ) -> LifetimeEvent:
     lo_t = float(left_time)
     hi_t = float(right_time)
@@ -908,7 +974,8 @@ def _refine_threshold(
                 f"Threshold refinement for {kind!r} exceeded transition_max_iterations."
             )
         mid_t = 0.5 * (lo_t + hi_t)
-        propagator, env, context = _propagator(problem)
+        if propagator is None or env is None or context is None:
+            propagator, env, context = _propagator(problem)
         mid_state = _propagate_checked(
             problem,
             propagator,
@@ -956,6 +1023,10 @@ def _refine_radial_minimum(
     left_time: float,
     right_state: np.ndarray,
     right_time: float,
+    *,
+    propagator: OrbitPropagator | None = None,
+    env: Mapping[str, Any] | None = None,
+    context: OrbitContext | None = None,
 ) -> tuple[float, np.ndarray]:
     lo_t = float(left_time)
     hi_t = float(right_time)
@@ -970,7 +1041,8 @@ def _refine_radial_minimum(
         if iterations >= problem.transition_max_iterations:
             raise OrbitLifetimeError("Interior radial-minimum refinement exceeded transition_max_iterations.")
         mid_t = 0.5 * (lo_t + hi_t)
-        propagator, env, context = _propagator(problem)
+        if propagator is None or env is None or context is None:
+            propagator, env, context = _propagator(problem)
         mid_state = _propagate_checked(
             problem,
             propagator,
@@ -1003,6 +1075,9 @@ def _find_downward_crossing(
     threshold: float,
     *,
     prefer_above: bool = False,
+    propagator: OrbitPropagator | None = None,
+    env: Mapping[str, Any] | None = None,
+    context: OrbitContext | None = None,
 ) -> LifetimeEvent | None:
     left_altitude = _altitude(left_state)
     right_altitude = _altitude(right_state)
@@ -1018,6 +1093,9 @@ def _find_downward_crossing(
             kind,
             threshold,
             prefer_above=prefer_above,
+            propagator=propagator,
+            env=env,
+            context=context,
         )
     if _radial_velocity_km_s(left_state) < 0.0 <= _radial_velocity_km_s(right_state):
         minimum_time, minimum_state = _refine_radial_minimum(
@@ -1026,6 +1104,9 @@ def _find_downward_crossing(
             left_time,
             right_state,
             right_time,
+            propagator=propagator,
+            env=env,
+            context=context,
         )
         if _altitude(minimum_state) <= threshold:
             return _refine_threshold(
@@ -1037,6 +1118,9 @@ def _find_downward_crossing(
                 kind,
                 threshold,
                 prefer_above=prefer_above,
+                propagator=propagator,
+                env=env,
+                context=context,
             )
     return None
 
@@ -1054,8 +1138,11 @@ def assess_orbit_lifetime(
         except ImportError as exc:
             raise OrbitLifetimeError("Rust lifetime force adapter is unavailable in this installation.") from exc
     state = parsed.initial_state()
-    initial_elements = rv_to_coe_eci(state[:3], state[3:])
-    samples = [_sample(parsed, state, 0.0, 0, initial_elements.a_km)]
+    initial_a_km, _, _ = _lifetime_orbital_elements(state)
+    propagator, env, context = _propagator(parsed)
+    samples = [
+        _sample(parsed, state, 0.0, 0, initial_a_km, env=env, context=context)
+    ]
     events: list[LifetimeEvent] = []
     reached: set[str] = set()
     initial_altitude = _altitude(state)
@@ -1083,12 +1170,13 @@ def assess_orbit_lifetime(
             )
             reached.add(kind)
 
-    propagator, env, context = _propagator(parsed)
     time_s = 0.0
     next_output_s = min(parsed.output_step_s, parsed.duration_s)
     integration_steps = 0
     integrated_drag_work = 0.0
     stop_reason = "horizon_complete"
+    domain_floor = float(parsed.atmosphere.altitude_domain()["minimum_altitude_km"])
+    terminal_kind = "earth_surface" if domain_floor <= 0.0 else "atmosphere_domain_limit"
     while time_s < parsed.duration_s - 1.0e-12:
         dt_s = min(parsed.integration_step_s, parsed.duration_s - time_s)
         left_state = state
@@ -1120,6 +1208,9 @@ def assess_orbit_lifetime(
                     right_time,
                     kind,
                     threshold,
+                    propagator=propagator,
+                    env=env,
+                    context=context,
                 )
                 if event is not None:
                     step_events.append(event)
@@ -1134,10 +1225,13 @@ def assess_orbit_lifetime(
                 float(np.dot(left_state[3:], left_drag)) + float(np.dot(state[3:], event_drag))
             )
             stop_reason = "reentry_threshold_reached"
-            samples.append(_sample(parsed, state, time_s, len(samples), initial_elements.a_km))
+            samples.append(
+                _sample(
+                    parsed, state, time_s, len(samples), initial_a_km,
+                    env=env, context=context, drag=event_drag,
+                )
+            )
             break
-        domain_floor = float(parsed.atmosphere.altitude_domain()["minimum_altitude_km"])
-        terminal_kind = "earth_surface" if domain_floor <= 0.0 else "atmosphere_domain_limit"
         terminal = _find_downward_crossing(
             parsed,
             left_state,
@@ -1147,6 +1241,9 @@ def assess_orbit_lifetime(
             terminal_kind,
             domain_floor,
             prefer_above=True,
+            propagator=propagator,
+            env=env,
+            context=context,
         )
         if terminal is not None:
             events.append(terminal)
@@ -1159,18 +1256,33 @@ def assess_orbit_lifetime(
             stop_reason = (
                 "earth_surface_reached" if terminal_kind == "earth_surface" else "atmosphere_domain_limit_reached"
             )
-            samples.append(_sample(parsed, state, time_s, len(samples), initial_elements.a_km))
+            samples.append(
+                _sample(
+                    parsed, state, time_s, len(samples), initial_a_km,
+                    env=env, context=context, drag=event_drag,
+                )
+            )
             break
         integrated_drag_work += step_drag_work
         state = right_state
         time_s = right_time
         if time_s >= next_output_s - 1.0e-9 or time_s >= parsed.duration_s - 1.0e-9:
-            samples.append(_sample(parsed, state, time_s, len(samples), initial_elements.a_km))
+            samples.append(
+                _sample(
+                    parsed, state, time_s, len(samples), initial_a_km,
+                    env=env, context=context, drag=right_drag,
+                )
+            )
             while next_output_s <= time_s + 1.0e-9:
                 next_output_s += parsed.output_step_s
 
     if abs(samples[-1].time_s - time_s) > 1.0e-9:
-        samples.append(_sample(parsed, state, time_s, len(samples), initial_elements.a_km))
+        samples.append(
+            _sample(
+                parsed, state, time_s, len(samples), initial_a_km,
+                env=env, context=context,
+            )
+        )
     ordered_events = tuple(
         replace(item, event_index=index)
         for index, item in enumerate(
@@ -1197,8 +1309,8 @@ def assess_orbit_lifetime(
     result_hash = _digest(
         {
             "problem_semantic_sha256": problem_hash,
-            "samples": [asdict(item) for item in samples],
-            "events": [asdict(item) for item in ordered_events],
+            "samples": [_flat_record(item, _LIFETIME_SAMPLE_FIELDS) for item in samples],
+            "events": [_flat_record(item, _LIFETIME_EVENT_FIELDS) for item in ordered_events],
         }
     )
     summary = {

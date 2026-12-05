@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -34,11 +35,11 @@ class SingleRunHistoryStore:
             limit_bytes=engine.history_memory_estimate.limit_bytes,
         )
         enforce_history_memory_budget(next_estimate)
-        engine.history_memory_estimate = next_estimate
         expanded = np.full((engine.n, int(width)), np.nan)
         if hist.shape[1] > 0:
             expanded[:, : hist.shape[1]] = hist
         engine.belief_hist[aid] = expanded
+        engine.history_memory_estimate = next_estimate
 
     @staticmethod
     def grow_axis0(arr: np.ndarray | None, rows: int, *, fill: float = np.nan) -> np.ndarray | None:
@@ -61,9 +62,35 @@ class SingleRunHistoryStore:
     ) -> np.ndarray | None:
         if arr is None:
             return None
-        retained = arr[int(start) : int(start) + int(count), ...].copy()
+        start_i = int(start)
+        count_i = int(count)
+        # Dynamic history always retains a valid, non-empty prefix shorter
+        # than the allocated axis.  In that hot path, only the discarded
+        # suffix needs filling; clearing the whole array first writes the
+        # retained rows twice.  Keep the original sequence as a fallback for
+        # unusual slices so its validation and error behavior remain intact.
+        # Keep the shortcut to the engine's contiguous native-float64 history
+        # arrays with the ordinary NaN/float fill.  Integer/structured,
+        # read-only, zero-dimensional, strided, and unusual-fill inputs retain
+        # the original all-at-once assignment/error behavior.
+        if (
+            type(arr) is np.ndarray
+            and arr.ndim >= 1
+            and arr.flags.c_contiguous
+            and arr.flags.writeable
+            and arr.dtype == np.dtype(np.float64)
+            and type(fill) is float
+            and 0 < count_i < arr.shape[0]
+            and 0 <= start_i
+            and start_i + count_i <= arr.shape[0]
+        ):
+            retained = arr[start_i : start_i + count_i, ...].copy()
+            arr[:count_i, ...] = retained
+            arr[count_i:, ...] = fill
+            return arr
+        retained = arr[start_i : start_i + count_i, ...].copy()
         arr[...] = fill
-        arr[: int(count), ...] = retained
+        arr[:count_i, ...] = retained
         return arr
 
     @staticmethod
@@ -125,10 +152,12 @@ class SingleRunHistoryStore:
             key: self.compact_axis0_latest(hist, start=start, count=keep)
             for key, hist in engine.rocket_metric_hists.items()
         }
-        engine.reentry_metric_hists = {
-            aid: {key: self.compact_axis0_latest(hist, start=start, count=keep) for key, hist in metrics.items()}
-            for aid, metrics in engine.reentry_metric_hists.items()
-        }
+        for name in ("reentry_metric_hists", "heating_metric_hists"):
+            histories = getattr(engine, name, {})
+            setattr(engine, name, {
+                aid: {key: self.compact_axis0_latest(hist, start=start, count=keep) for key, hist in metrics.items()}
+                for aid, metrics in histories.items()
+            })
         engine.knowledge_hist = {
             obs: {tgt: self.compact_axis0_latest(hist, start=start, count=keep) for tgt, hist in by_tgt.items()}
             for obs, by_tgt in engine.knowledge_hist.items()
@@ -162,29 +191,29 @@ class SingleRunHistoryStore:
             grow_to = min(grow_to, engine.max_history_samples)
             if needed > grow_to:
                 raise RuntimeError("dynamic history compaction did not free space for the next sample.")
-        engine.n = grow_to
-        engine.t_s = self.grow_axis0(engine.t_s, grow_to)
-        engine.target_reference_orbit_hist = self.grow_axis0(engine.target_reference_orbit_hist, grow_to)
-        for name in ("truth_hist", "belief_hist", "thrust_hist", "torque_hist", "desired_attitude_hist", "throttle_hist"):
+        next_estimate = engine._estimate_history_memory(samples=grow_to)
+        # The config estimate cannot see belief columns added during execution.
+        allocated_bytes = engine.history_memory_estimate.array_bytes * grow_to // engine.n
+        if allocated_bytes > next_estimate.array_bytes:
+            next_estimate = replace(next_estimate, array_bytes=allocated_bytes, estimated_peak_bytes=2 * allocated_bytes)
+        enforce_history_memory_budget(next_estimate)
+
+        grown = {}
+        for name in ("t_s", "target_reference_orbit_hist", "rocket_stage_hist", "rocket_q_dyn_hist", "rocket_mach_hist"):
+            grown[name] = self.grow_axis0(getattr(engine, name), grow_to)
+        for name in (
+            "truth_hist", "belief_hist", "thrust_hist", "torque_hist", "desired_attitude_hist", "throttle_hist",
+            "rocket_metric_hists",
+        ):
             histories = getattr(engine, name)
-            setattr(engine, name, {aid: self.grow_axis0(hist, grow_to) for aid, hist in histories.items()})
-        engine.rocket_stage_hist = self.grow_axis0(engine.rocket_stage_hist, grow_to)
-        engine.rocket_q_dyn_hist = self.grow_axis0(engine.rocket_q_dyn_hist, grow_to)
-        engine.rocket_mach_hist = self.grow_axis0(engine.rocket_mach_hist, grow_to)
-        engine.rocket_metric_hists = {
-            key: self.grow_axis0(hist, grow_to) for key, hist in engine.rocket_metric_hists.items()
-        }
-        engine.reentry_metric_hists = {
-            aid: {key: self.grow_axis0(hist, grow_to) for key, hist in metrics.items()}
-            for aid, metrics in engine.reentry_metric_hists.items()
-        }
-        engine.knowledge_hist = {
-            obs: {tgt: self.grow_axis0(hist, grow_to) for tgt, hist in by_tgt.items()}
-            for obs, by_tgt in engine.knowledge_hist.items()
-        }
-        engine.knowledge_measurement_hist = {
-            obs: {tgt: self.grow_axis0(hist, grow_to) for tgt, hist in by_tgt.items()}
-            for obs, by_tgt in engine.knowledge_measurement_hist.items()
-        }
-        engine.history_memory_estimate = engine._estimate_history_memory()
-        enforce_history_memory_budget(engine.history_memory_estimate)
+            grown[name] = {key: self.grow_axis0(hist, grow_to) for key, hist in histories.items()}
+        for name in ("reentry_metric_hists", "heating_metric_hists", "knowledge_hist", "knowledge_measurement_hist"):
+            histories = getattr(engine, name)
+            grown[name] = {
+                object_id: {key: self.grow_axis0(hist, grow_to) for key, hist in by_key.items()}
+                for object_id, by_key in histories.items()
+            }
+        for name, history in grown.items():
+            setattr(engine, name, history)
+        engine.n = grow_to
+        engine.history_memory_estimate = next_estimate

@@ -26,10 +26,13 @@ def inherited_annotations(path):
     if not sidecar.is_file():
         return {}
     receipt = strict_json(read_text(sidecar))
-    if receipt.get("schema") != "oel.data-io-receipt.v1":
+    if not isinstance(receipt, dict) or receipt.get("schema") != "oel.data-io-receipt.v1":
         raise DataIOError("An adjacent IO receipt uses an unknown schema; its context cannot be trusted.")
+    output = receipt.get("output")
+    if not isinstance(output, dict):
+        raise DataIOError("An adjacent IO receipt requires an output identity.")
     actual = source_receipt(path)
-    if receipt.get("output", {}).get("sha256") != actual["sha256"]:
+    if output.get("sha256") != actual["sha256"]:
         raise DataIOError("Input content no longer matches its IO receipt.")
     context = {}
     for field in ("input_metadata", "source_annotations"):

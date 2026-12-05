@@ -208,7 +208,7 @@ The local v1 edition also contains separately documented optimization modules
 under legacy `pro_*` names. Those modules remain bounded engineering tools and
 do not provide global search, operational maneuver authority, or customer-
 specific vehicle/constraint libraries. Hosted service infrastructure and the
-Manifold remain private.
+OEL Manifold remain private.
 
 No public result claims global optimality, uncertainty robustness, collision
 safety, operational readiness, maneuver authorization, or flight

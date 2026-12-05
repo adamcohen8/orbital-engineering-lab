@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import json
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -8,9 +10,9 @@ import pytest
 
 from sim.ccsds import compare_odm, compare_oem
 from sim.core.models import Command, StateTruth
-from sim.data_io.api import encode_data, read_data
+from sim.data_io.api import convert, encode_data, read_data
 from sim.data_io.attitude import parse_adm
-from sim.data_io.catalog import encode_catalog, from_gp_fields, propagate_catalog, read_catalog
+from sim.data_io.catalog import encode_catalog, from_gp_fields, parse_catalog, propagate_catalog, read_catalog
 from sim.data_io.common import publish, strict_json, xml_root
 from sim.data_io.contracts import AttitudeHistory, DataIOError, Trajectory
 from sim.data_io.navigation import encode_navigation, oem_from_trajectory, parse_navigation, read_navigation
@@ -121,6 +123,31 @@ def test_oem_xml_preserves_comments_and_rejects_unknown_structure():
         parse_navigation(xml.replace("</metadata>", "<UNKNOWN>1</UNKNOWN></metadata>"), format="oem-xml")
 
 
+def test_oem_trajectory_import_retains_interpolation_contract_without_sampling():
+    from sim.data_io.navigation import trajectory_from_oem
+
+    message = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.oem", format="oem-kvn")
+    message = replace(
+        message,
+        segments=(
+            replace(
+                message.segments[0],
+                metadata=replace(
+                    message.segments[0].metadata,
+                    interpolation="HERMITE",
+                    interpolation_degree=2,
+                ),
+            ),
+        ),
+    )
+
+    result = trajectory_from_oem(message)
+
+    assert result.metadata["interpolation"] == "HERMITE"
+    assert result.metadata["interpolation_degree"] == 2
+    assert result.metadata["interpolation_applied"] is False
+
+
 def test_oem_v2_is_explicitly_supported_without_v3_field_loss(trajectory):
     message = oem_from_trajectory(trajectory)
     raw = encode_navigation(message, format="oem-kvn", version="2.0")
@@ -165,6 +192,33 @@ def test_gp_catalog_handles_large_ids_and_fails_unrepresentable_tle(tmp_path):
         encode_catalog([record], format="tle")
 
 
+def test_gp_csv_roundtrip_preserves_optional_fields_per_record(tmp_path):
+    full = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
+    omitted = {"BSTAR", "ELEMENT_SET_NO", "GM", "MEAN_MOTION_DDOT", "MEAN_MOTION_DOT", "NORAD_CAT_ID", "REV_AT_EPOCH"}
+    fields = {key: value for key, value in full.fields.items() if key not in omitted}
+    sparse = from_gp_fields({**fields, "OBJECT_ID": "2024-002A"})
+    source = tmp_path / "catalog.json"
+    source.write_bytes(encode_catalog([full, sparse], format="gp-json"))
+    output = tmp_path / "catalog.csv"
+
+    convert(source, output, input_format="gp-json", output_format="gp-csv")
+    recovered = read_catalog(output, format="gp-csv")
+
+    assert [record.object_id for record in recovered] == [full.object_id, sparse.object_id]
+    assert [record.elements for record in recovered] == [full.elements, sparse.elements]
+    assert not omitted.intersection(recovered[1].fields)
+
+
+@pytest.mark.parametrize(("mean_motion", "bstar"), [("", ""), ("15.25", "invalid")])
+def test_gp_csv_rejects_invalid_required_or_supplied_numbers(mean_motion, bstar):
+    raw = (
+        "OBJECT_ID,EPOCH,MEAN_MOTION,ECCENTRICITY,INCLINATION,RA_OF_ASC_NODE,ARG_OF_PERICENTER,MEAN_ANOMALY,BSTAR\n"
+        f"2024-001A,2024-01-01T00:00:00Z,{mean_motion},0.001,51.6,22.5,10,30,{bstar}\n"
+    )
+    with pytest.raises(DataIOError, match="Invalid GP mean elements"):
+        parse_catalog(raw, format="gp-csv")
+
+
 def test_gp_provider_defaults_are_named_and_mean_elements_reach_ogp():
     record = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
     fields = {
@@ -177,6 +231,20 @@ def test_gp_provider_defaults_are_named_and_mean_elements_reach_ogp():
     result = propagate_catalog(from_gp_fields(fields), start_epoch=fields["EPOCH"], duration_s=120, step_s=60)
     assert result.frame == "TEME" and result.states.shape == (3, 6)
     assert np.linalg.norm(result.states[0, :3]) > 6000
+
+
+def test_gp_history_preserves_elapsed_offsets_finer_than_a_julian_date_ulp():
+    from sim.dynamics.orbit.ogp import ogp_propagate_teme
+
+    record = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
+    result = propagate_catalog(record, start_epoch=record.fields["EPOCH"], duration_s=0.0001, step_s=0.00001)
+    reference = [ogp_propagate_teme(record.elements, t / 60.0, backend="python") for t in result.times_s]
+
+    assert np.all(np.linalg.norm(np.diff(result.states[:, :3], axis=0), axis=1) > 0.0)
+    np.testing.assert_allclose(result.states[:, :3], [state.position_teme_km for state in reference], rtol=0, atol=1e-9)
+    np.testing.assert_allclose(result.states[:, 3:], [state.velocity_teme_km_s for state in reference], rtol=0, atol=1e-12)
+    with pytest.raises(DataIOError, match="sample limit"):
+        propagate_catalog(record, start_epoch=record.fields["EPOCH"], duration_s=1e300, step_s=1e-300)
 
 
 def test_tle_output_cross_reads_with_independent_sgp4(tmp_path):
@@ -196,6 +264,43 @@ def test_tle_output_cross_reads_with_independent_sgp4(tmp_path):
     # millimetre level; encoding parity is separately tested with identical elements.
     np.testing.assert_allclose(state.position_teme_km, position, atol=5e-6, rtol=0)
     np.testing.assert_allclose(state.velocity_teme_km_s, velocity, atol=5e-9, rtol=0)
+
+
+def test_tle_export_wraps_quantized_periodic_angles(tmp_path):
+    sgp4_api = pytest.importorskip("sgp4.api")
+    record = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
+    angles = {key: 359.99999 for key in ("RA_OF_ASC_NODE", "ARG_OF_PERICENTER", "MEAN_ANOMALY")}
+    record = from_gp_fields({**record.fields, **angles})
+    path = tmp_path / "wrapped.tle"
+    path.write_bytes(encode_catalog([record], format="tle"))
+
+    recovered = read_catalog(path, format="tle")[0]
+    assert all(recovered.fields[key] == 0.0 for key in angles)
+    sat = sgp4_api.Satrec.twoline2rv(*path.read_text().splitlines())
+    assert (sat.nodeo, sat.argpo, sat.mo) == (0.0, 0.0, 0.0)
+
+
+@pytest.mark.parametrize("year", [2023, 2024])
+def test_tle_export_carries_rounded_epoch_into_the_next_year(year):
+    sgp4_api = pytest.importorskip("sgp4.api")
+    template = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
+    record = from_gp_fields({**template.fields, "EPOCH": f"{year}-12-31T23:59:59.999800Z"})
+    raw = encode_catalog([record], format="tle").decode()
+
+    assert parse_catalog(raw, format="tle")[0].fields["EPOCH"] == f"{year + 1}-01-01T00:00:00Z"
+    sat = sgp4_api.Satrec.twoline2rv(*raw.splitlines())
+    assert (sat.epochyr, sat.epochdays) == ((year + 1) % 100, 1.0)
+
+
+def test_tle_export_rejects_epoch_rounded_past_the_valid_year_window():
+    pytest.importorskip("sgp4.api")
+    from sim.dynamics.orbit.epoch import datetime_to_julian_date
+
+    template = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
+    epoch = datetime_to_julian_date(datetime(2056, 12, 31, 23, 59, 59, 999800, tzinfo=timezone.utc))
+    record = replace(template, elements=replace(template.elements, epoch_jd_utc=epoch))
+    with pytest.raises(DataIOError, match="Rounded epoch is outside"):
+        encode_catalog([record], format="tle")
 
 
 @pytest.mark.parametrize("format", ["aem-kvn", "stk-attitude"])
@@ -226,19 +331,165 @@ def test_apm_requires_an_exact_sample(attitude):
     assert parsed.epoch.tai_seconds == attitude.epoch.tai_seconds + 60
 
 
-def test_sp3_velocity_units_and_clock_zero_roundtrip(tmp_path, trajectory):
+def test_apm_rejects_quaternion_and_rate_fields_outside_their_blocks(attitude):
+    raw, _ = encode_data(attitude, format="apm-kvn", options={"sample_index": 2})
+    text = raw.decode()
+    quat_line = "Q1 = 0"
+    moved_quat = text.replace(quat_line, "", 1).replace("QUAT_STOP", f"QUAT_STOP\n{quat_line}", 1)
+    with pytest.raises(DataIOError, match="quaternion components belong inside"):
+        parse_adm(moved_quat, kind="apm")
+
+    raw, _ = encode_data(attitude, format="apm-kvn", options={"sample_index": 2})
+    text = raw.decode()
+    rate_line = "ANGVEL_X = "
+    rate_start = text.index(rate_line)
+    rate_end = text.index("\n", rate_start)
+    rate_assignment = text[rate_start:rate_end]
+    moved_rate = text[:rate_start] + text[rate_end + 1 :]
+    moved_rate = moved_rate.replace("ANGVEL_STOP", f"ANGVEL_STOP\n{rate_assignment}", 1)
+    with pytest.raises(DataIOError, match="angular velocity fields belong inside"):
+        parse_adm(moved_rate, kind="apm")
+
+
+def test_opm_profile_frame_and_center_matching_is_case_insensitive():
+    from sim.data_io.api import as_trajectory
+
+    message = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.opm", format="opm-kvn")
+    message = replace(
+        message,
+        metadata=replace(message.metadata, center_name="earth", ref_frame="eme2000"),
+        covariance=replace(message.covariance, ref_frame="eme2000") if message.covariance else None,
+    )
+
+    result = as_trajectory(message)
+
+    assert result.center == "earth"
+    assert result.frame == "eme2000"
+
+
+@pytest.mark.parametrize("time_system", ["utc", "gps", "tai"])
+def test_sp3_velocity_units_and_clock_zero_roundtrip(tmp_path, trajectory, time_system):
     fixed = replace(
         trajectory,
         frame="ITRF",
         metadata={"sp3_clock_records": [{"clock_microseconds": 0, "clock_rate_1e4_microseconds_s": 0}] * 3},
     )
     path = tmp_path / "orbit.sp3"
-    path.write_bytes(encode_sp3(fixed, satellite_id="G01"))
+    path.write_bytes(encode_sp3(fixed, satellite_id="G01", time_system=time_system))
     result = read_sp3(path, frame="ITRF", object_id="G01")
     np.testing.assert_allclose(result.states, fixed.states, atol=1e-8, rtol=0)
     np.testing.assert_array_equal(result.times_s, fixed.times_s)
     assert result.epoch.tai_seconds == fixed.epoch.tai_seconds
     assert result.metadata["sp3_clock_records"][0]["clock_rate_1e4_microseconds_s"] == 0
+    assert result.metadata["sp3_time_system"] == time_system.upper()
+
+
+@pytest.mark.parametrize("clock_sentinels", [("999999", "999999."), ("999999.999999", "999999.9")])
+def test_sp3_missing_clock_sentinels_roundtrip_without_becoming_data(tmp_path, trajectory, clock_sentinels):
+    raw = encode_sp3(replace(trajectory, frame="ITRF"), satellite_id="G01").decode()
+    lines = []
+    for line in raw.splitlines():
+        if line.startswith("PG01"):
+            line = line[:46] + f"{clock_sentinels[0]:>14}" + line[60:]
+        elif line.startswith("VG01"):
+            line = line[:46] + f"{clock_sentinels[1]:>14}" + line[60:]
+        lines.append(line)
+    path = tmp_path / "missing-clock.sp3"
+    path.write_text("\n".join(lines) + "\n")
+
+    parsed = read_sp3(path, frame="ITRF")
+
+    np.testing.assert_allclose(parsed.states, trajectory.states, atol=1e-8, rtol=0)
+    assert all(record["clock_microseconds"] is None for record in parsed.metadata["sp3_clock_records"])
+    assert all(record["clock_rate_1e4_microseconds_s"] is None for record in parsed.metadata["sp3_clock_records"])
+
+
+def test_sp3_explicit_none_clock_fields_roundtrip_to_sentinels(tmp_path, trajectory):
+    fixed = replace(
+        trajectory,
+        frame="ITRF",
+        metadata={"sp3_clock_records": [{"clock_microseconds": None, "clock_rate_1e4_microseconds_s": None}] * 3},
+    )
+    path = tmp_path / "none-clock.sp3"
+    path.write_bytes(encode_sp3(fixed, satellite_id="G01"))
+
+    parsed = read_sp3(path, frame="ITRF")
+
+    assert path.read_text().count(f"{999999.999999:14.6f}") == 6
+    assert all(record == {"clock_microseconds": None, "clock_rate_1e4_microseconds_s": None} for record in parsed.metadata["sp3_clock_records"])
+
+
+@pytest.mark.parametrize(
+    "records",
+    [
+        [{"clock_microseconds": 0, "clock_rate_1e4_microseconds_s": 0}] * 2,
+        [{"clock_microseconds": 0, "clock_rate_1e4_microseconds_s": 0}] * 4,
+        [None] * 3,
+        [{"clock_microseconds": float("nan")}] * 3,
+        [{"clock_microseconds": float("inf")}] * 3,
+        [{"clock_microseconds": 10**400}] * 3,
+        [{"clock_microseconds": 999999.999999}] * 3,
+        [{"clock_rate_1e4_microseconds_s": 999999.9999989}] * 3,
+        [{"unexpected": 0}] * 3,
+    ],
+)
+def test_sp3_clock_records_are_validated_before_fixed_width_encoding(trajectory, records):
+    fixed = replace(trajectory, frame="ITRF", metadata={})
+    fixed.metadata["sp3_clock_records"] = records
+    with pytest.raises(DataIOError, match="SP3 clock"):
+        encode_sp3(fixed, satellite_id="G01")
+
+
+def test_sp3_clock_sentinel_boundaries_preserve_negative_and_non_sentinel_values(tmp_path, trajectory):
+    fixed = replace(
+        trajectory,
+        frame="ITRF",
+        metadata={
+            "sp3_clock_records": [
+                {"clock_microseconds": -999999.999999, "clock_rate_1e4_microseconds_s": 999999.0},
+                {"clock_microseconds": 999999.0, "clock_rate_1e4_microseconds_s": -999999.9},
+                {"clock_microseconds": 999998.999999, "clock_rate_1e4_microseconds_s": 999998.999999},
+            ]
+        },
+    )
+    path = tmp_path / "clock-boundaries.sp3"
+    path.write_bytes(encode_sp3(fixed, satellite_id="G01"))
+
+    parsed = read_sp3(path, frame="ITRF")
+
+    assert parsed.metadata["sp3_clock_records"] == fixed.metadata["sp3_clock_records"]
+
+
+def test_sp3_export_rejects_unsupported_time_system_and_utc_leap_sample(trajectory):
+    fixed = replace(
+        trajectory,
+        frame="ITRF",
+        epoch=parse_time("2016-12-31T23:59:59"),
+        times_s=[0, 1, 2],
+    )
+    with pytest.raises(DataIOError, match="must be UTC, GPS, or TAI"):
+        encode_sp3(fixed, satellite_id="G01", time_system="TT")
+    with pytest.raises(DataIOError, match="leap-second sample"):
+        encode_sp3(fixed, satellite_id="G01", time_system="UTC")
+
+
+def test_sp3_export_rejects_epochs_collapsed_by_output_precision(trajectory):
+    fixed = replace(trajectory, frame="ITRF", times_s=[0, 1e-8, 2e-8])
+    with pytest.raises(DataIOError, match="distinct sample epochs"):
+        encode_sp3(fixed, satellite_id="G01")
+
+
+@pytest.mark.parametrize("seconds", ["NaN", "invalid"])
+def test_sp3_malformed_epoch_uses_data_io_error(tmp_path, trajectory, seconds):
+    path = tmp_path / "bad-epoch.sp3"
+    raw = encode_sp3(replace(trajectory, frame="ITRF"), satellite_id="G01").decode()
+    rows = raw.splitlines()
+    first_epoch = next(index for index, row in enumerate(rows) if row.startswith("*"))
+    rows[first_epoch] = rows[first_epoch].rsplit(maxsplit=1)[0] + " " + seconds
+    path.write_text("\n".join(rows) + "\n")
+
+    with pytest.raises(DataIOError, match="precise-orbit epoch"):
+        read_sp3(path, frame="ITRF")
 
 
 def test_sp3_padded_terminator_is_valid_but_missing_terminator_is_not(tmp_path, trajectory):
@@ -249,16 +500,57 @@ def test_sp3_padded_terminator_is_valid_but_missing_terminator_is_not(tmp_path, 
     path.write_text(raw.replace("EOF", ""))
     with pytest.raises(DataIOError, match="missing EOF"):
         read_sp3(path, frame="ITRF")
+    path.write_text(raw.replace("\n* ", "\nEOF\n* ", 1))
+    with pytest.raises(DataIOError, match="only at the end"):
+        read_sp3(path, frame="ITRF")
+    path.write_text(raw.replace("\n* ", "\nEOF\n* ", 1).removesuffix("EOF\n"))
+    with pytest.raises(DataIOError, match="missing EOF at the end"):
+        read_sp3(path, frame="ITRF")
 
 
-def test_sp3_does_not_invent_velocity_or_replay_discontinuities(tmp_path, trajectory):
+@pytest.mark.parametrize("zero_velocity_records", [False, True])
+def test_sp3_requires_explicit_derivation_for_missing_velocity(tmp_path, trajectory, zero_velocity_records):
     path = tmp_path / "orbit.sp3"
     raw = encode_sp3(replace(trajectory, frame="ITRF"), satellite_id="G01").decode()
-    path.write_text("\n".join(line for line in raw.splitlines() if not line.startswith("VG01")))
+    lines = raw.splitlines()
+    if zero_velocity_records:
+        zero_vector = f"{0:14.6f}" * 3
+        lines = [line[:4] + zero_vector + line[46:] if line.startswith("VG01") else line for line in lines]
+    else:
+        lines = [line for line in lines if not line.startswith("VG01")]
+    path.write_text("\n".join(lines))
     with pytest.raises(DataIOError, match="lacks velocity"):
         read_sp3(path, frame="ITRF")
     parsed = read_sp3(path, frame="ITRF", derive_velocity=True)
+    assert parsed.metadata["velocities_derived"] is True
     np.testing.assert_allclose(parsed.states[:, 3:], trajectory.states[:, 3:], atol=1e-12)
+    if zero_velocity_records:
+        velocity_index = next(i for i, line in enumerate(lines) if line.startswith("VG01"))
+        lines.insert(velocity_index, lines[velocity_index])
+        path.write_text("\n".join(lines))
+        with pytest.raises(DataIOError, match="unique position record"):
+            read_sp3(path, frame="ITRF", derive_velocity=True)
+
+
+def test_sp3_export_rejects_velocity_that_rounds_to_missing_marker(trajectory):
+    states = trajectory.states.copy()
+    states[0, 3:] = [0, 1e-11, 0]
+    with pytest.raises(DataIOError, match="V vector rounds to the missing-data marker"):
+        encode_sp3(replace(trajectory, frame="ITRF", states=states), satellite_id="G01")
+
+
+def test_pv_exports_do_not_drop_discontinuities(tmp_path, trajectory):
+    trajectory = replace(trajectory, frame="ITRF", metadata={"discontinuity_sample_indices": [1]})
+    with pytest.raises(DataIOError, match="trajectory discontinuity"):
+        encode_sp3(trajectory, satellite_id="G01")
+    with pytest.raises(DataIOError, match="trajectory discontinuities"):
+        encode_data(trajectory, format="stk-ephemeris")
+
+    native_metadata = {**trajectory.metadata, "sp3_flags": ["", " " * 18 + "M", ""]}
+    path = tmp_path / "maneuver.sp3"
+    path.write_bytes(encode_sp3(replace(trajectory, metadata=native_metadata), satellite_id="G01"))
+    recovered = read_sp3(path, frame="ITRF")
+    assert recovered.metadata["discontinuity_sample_indices"] == [1]
 
 
 def test_replay_is_passive_checks_continuity_and_never_extrapolates(trajectory):
@@ -313,11 +605,26 @@ DATA_STOP
 """
     value = parse_tracking(raw)
     assert value.segments[0]["instantaneous_od_ready"] is False
+    for misplaced in (
+        raw.replace("META_STOP\n", "META_STOP\nRANGE_UNITS = km\n"),
+        raw + "RANGE_UNITS = km\n",
+    ):
+        with pytest.raises(DataIOError, match="assignments must be inside"):
+            parse_tracking(misplaced)
     for fmt in ("tdm-kvn", "tdm-xml"):
         path = tmp_path / fmt
         path.write_bytes(encode_tracking(value, format=fmt))
         parsed = read_tracking(path, format=fmt)
         assert parsed.segments == value.segments
+    encoded, _ = encode_data(value, format="normalized-json")
+    normalized = strict_json(encoded.decode())
+    path = tmp_path / "tracking.json"
+    path.write_bytes(encoded)
+    assert read_data(path, format="normalized-json") == value
+    normalized["segments"][0]["observations"][0]["tai_seconds"] += 1
+    path.write_text(json.dumps(normalized))
+    with pytest.raises(DataIOError, match="Normalized TDM"):
+        read_data(path, format="normalized-json")
 
 
 def _rinex_header(value, label):
@@ -341,6 +648,28 @@ def test_rinex_observation_values_and_quality_indicators_roundtrip():
     obs = value.records[0]["satellites"][0]["observations"]["C1C"]
     assert obs == {"value": 20000000, "lli": "1", "ssi": "5"}
     assert parse_rinex(encode_rinex(value).decode()).records == value.records
+
+
+@pytest.mark.parametrize("clock", ["", "       0.000000123456"])
+def test_rinex_observation_three_digit_satellite_count_roundtrip(clock):
+    satellites = [f"{system}{prn:02d}" for system in "GE" for prn in range(1, 51)]
+    raw = "\n".join(
+        [
+            _rinex_header("     3.05           O                   M", "RINEX VERSION / TYPE"),
+            _rinex_header("G    1 C1C", "SYS / # / OBS TYPES"),
+            _rinex_header("E    1 C1C", "SYS / # / OBS TYPES"),
+            _rinex_header(f"{'':48}GPS", "TIME OF FIRST OBS"),
+            _rinex_header("", "END OF HEADER"),
+            "> 2024 01 01 00 00  0.0000000  1100" + clock,
+            *(satellite + f"{20000000.0:14.3f}15" for satellite in satellites),
+        ]
+    )
+    document = parse_rinex(raw)
+    epoch = document.records[0]
+    assert epoch["flag"] == 1
+    assert [row["satellite"] for row in epoch["satellites"]] == satellites
+    assert epoch["receiver_clock_offset_s"] == (float(clock) if clock else None)
+    assert parse_rinex(encode_rinex(document).decode()) == document
 
 
 def test_rinex_navigation_clock_and_ephemeris_fields_roundtrip():
@@ -387,6 +716,57 @@ def test_csv_tampering_invalidates_its_receipt(tmp_path, trajectory):
     path.write_bytes(raw.replace(b"7000", b"7001"))
     with pytest.raises(DataIOError, match="receipt"):
         read_data(path, format="trajectory-csv")
+
+
+def test_csv_parses_the_same_bytes_it_verifies(tmp_path, trajectory, monkeypatch):
+    raw, context = encode_data(trajectory, format="trajectory-csv")
+    path = tmp_path / "table.csv"
+    publish(path, raw, receipt=context)
+    open_path = type(path).open
+    opened = []
+
+    def track_open(current, *args, **kwargs):
+        if current == path:
+            opened.append(current)
+        return open_path(current, *args, **kwargs)
+
+    monkeypatch.setattr(type(path), "open", track_open)
+    result = read_data(path, format="trajectory-csv")
+
+    assert opened == [path]
+    np.testing.assert_array_equal(result.states, trajectory.states)
+
+
+@pytest.mark.parametrize("receipt", ["{}", "[]", '{"output": {"sha256": "digest"}, "trajectory_context": null}'])
+def test_csv_malformed_receipt_reports_an_io_error(tmp_path, trajectory, receipt):
+    raw, _ = encode_data(trajectory, format="trajectory-csv")
+    path = tmp_path / "table.csv"
+    path.write_bytes(raw)
+    path.with_name("table.csv.receipt.json").write_text(receipt)
+
+    with pytest.raises(DataIOError, match="CSV receipt requires an output digest and trajectory context"):
+        read_data(path, format="trajectory-csv")
+
+
+@pytest.mark.parametrize("receipt", [[], {"schema": "oel.data-io-receipt.v1", "output": []}])
+def test_convert_reports_malformed_receipts_as_data_io_errors(tmp_path, trajectory, receipt):
+    raw, _ = encode_data(trajectory, format="trajectory-json")
+    source = tmp_path / "source.json"
+    output = tmp_path / "output.csv"
+    source.write_bytes(raw)
+    source.with_name("source.json.receipt.json").write_text(json.dumps(receipt))
+
+    with pytest.raises(DataIOError, match="IO receipt"):
+        convert(source, output, input_format="trajectory-json", output_format="trajectory-csv")
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("schema", ["oel.native-tracking.v1", "oel.rinex.v1"])
+def test_normalized_tracking_documents_report_missing_fields(tmp_path, schema):
+    source = tmp_path / "normalized.json"
+    source.write_text(json.dumps({"schema": schema}))
+    with pytest.raises(DataIOError, match="Malformed normalized JSON"):
+        read_data(source, format="normalized-json")
 
 
 def test_registry_separates_serialization_from_fitting_and_execution():
@@ -455,6 +835,11 @@ def test_rinex_native_precision_and_normalized_json_roundtrip(tmp_path):
     path.write_bytes(data)
     recovered = read_data(path, format="normalized-json")
     assert recovered.records == value.records
+    document = strict_json(data.decode())
+    document["version"] = "3.04"
+    path.write_text(json.dumps(document))
+    with pytest.raises(DataIOError, match="RINEX"):
+        read_data(path, format="normalized-json")
     with pytest.raises(DataIOError, match="seven fractional"):
         parse_rinex(raw.replace("0.0000001", "0.00000001"))
 

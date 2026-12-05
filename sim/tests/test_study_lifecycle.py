@@ -545,6 +545,26 @@ def test_comparison_reports_equivalent_and_changed_evidence(tmp_path: Path) -> N
     assert "study_evidence.json" in difference["changed_records"]
 
 
+def test_compare_uses_verified_left_records_if_files_change_during_right_verification(monkeypatch, tmp_path):
+    first = _build(tmp_path / "first")
+    second = _build(tmp_path / "second")
+    original = study_lifecycle._evidence_record
+
+    def edit_left_during_right_verification(study_id, plan, root):
+        if root == second.output_dir:
+            request = json.loads(first.request_json.read_text(encoding="utf-8"))
+            request["title"] = "Replacement title"
+            first.request_json.write_text(json.dumps(request), encoding="utf-8")
+        return original(study_id, plan, root)
+
+    monkeypatch.setattr(study_lifecycle, "_evidence_record", edit_left_during_right_verification)
+    comparison = compare_study_bundles(first.output_dir, second.output_dir)
+
+    assert comparison["status"] == "equivalent"
+    assert comparison["changed_records"] == []
+    assert comparison["changed_evidence_steps"] == []
+
+
 def test_cli_build_inspect_replay_compare_and_error_paths(tmp_path: Path, capsys) -> None:
     request_path = tmp_path / "request.json"
     plan_path = tmp_path / "plan.json"
@@ -667,6 +687,26 @@ def test_verify_rejects_evidence_replaced_during_verification(monkeypatch, tmp_p
     with pytest.raises(StudyLifecycleError, match="evidence changed during verification"):
         verify_study_bundle(artifacts.output_dir)
     assert calls == 2
+
+
+def test_inspect_rejects_request_replaced_during_verification(monkeypatch, tmp_path):
+    artifacts = _build(tmp_path)
+    original = study_lifecycle._validate_claim_citations
+    calls = 0
+
+    def mutate_request_after_evidence_check(*args):
+        nonlocal calls
+        original(*args)
+        calls += 1
+        if calls == 2:
+            request = json.loads(artifacts.request_json.read_text(encoding="utf-8"))
+            request["title"] = "Replacement title"
+            artifacts.request_json.write_text(json.dumps(request), encoding="utf-8")
+
+    monkeypatch.setattr(study_lifecycle, "_validate_claim_citations", mutate_request_after_evidence_check)
+
+    with pytest.raises(StudyLifecycleError, match="Study records changed during verification"):
+        inspect_study_bundle(artifacts.output_dir)
 
 
 def test_study_is_a_unified_oel_dispatch_command() -> None:

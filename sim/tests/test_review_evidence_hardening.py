@@ -12,7 +12,8 @@ from pathlib import Path
 
 import pytest
 
-from sim.review import evidence_capsule
+from sim.review import animation_rendering, evidence_capsule, plot_planning
+from sim.review.animation_planning import ReviewAnimationSpec, plan_review_animation, render_review_animation
 from sim.review.evidence_capsule import (
     EvidenceCapsuleError,
     create_evidence_capsule,
@@ -20,6 +21,7 @@ from sim.review.evidence_capsule import (
 )
 from sim.review.manifest import write_workflow_review
 from sim.review.workspace import ReviewQueryError, ReviewWorkspace, execute_bounded_review_query
+from sim.security.input_reads import SecureReadChanged
 
 
 def _review_fixture(root: Path) -> Path:
@@ -37,6 +39,93 @@ def _make_symlink(link: Path, target: Path) -> None:
         link.symlink_to(target)
     except OSError:
         pytest.skip("Symlinks are unavailable on this platform.")
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_plot_plan_rejects_source_change_during_planning(tmp_path, monkeypatch, protected):
+    database = _review_fixture(tmp_path)
+    spec = plot_planning.plot_spec_from_mapping(
+        {"sql": "SELECT rowid AS time_s, LENGTH(value) AS size FROM evidence",
+         "x_column": "time_s", "y_columns": ["size"]},
+        source="test",
+    )
+    original_dry_run = plot_planning._dry_run
+
+    def update_source_after_read(workspace, spec):
+        result = original_dry_run(workspace, spec)
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("INSERT INTO evidence VALUES (?)", (b"next",))
+        return result
+
+    monkeypatch.setattr(plot_planning, "_dry_run", update_source_after_read)
+    with pytest.raises(ValueError, match="review store changed while the plot was being planned"):
+        plot_planning.plan_review_plot(tmp_path, spec, protected=protected)
+
+
+def test_plot_render_preserves_final_artifact_on_source_change(tmp_path, monkeypatch):
+    database = _review_fixture(tmp_path)
+    spec = plot_planning.plot_spec_from_mapping(
+        {"sql": "SELECT rowid AS time_s, LENGTH(value) AS size FROM evidence",
+         "x_column": "time_s", "y_columns": ["size"]},
+        source="test",
+    )
+    plan = plot_planning.plan_review_plot(tmp_path, spec)
+    target = tmp_path / "figure.png"
+    target.write_bytes(b"previous valid artifact")
+
+    def mutate_while_rendering(_workspace, _spec, *, path, **kwargs):
+        path.write_bytes(b"stale render")
+        assert target.read_bytes() == b"previous valid artifact"
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("INSERT INTO evidence VALUES (?)", (b"next",))
+
+    monkeypatch.setattr(plot_planning, "_save_review_plot_from_result", mutate_while_rendering)
+    with pytest.raises(ValueError, match="review store changed while the planned plot was rendering"):
+        plot_planning.render_review_plot(tmp_path, spec, plot_plan_id=plan["plot_plan_id"], path=target)
+    assert target.read_bytes() == b"previous valid artifact"
+    assert not (tmp_path / "review/generated_artifacts.json").exists()
+
+
+def test_animation_render_keeps_companions_private_on_source_change(tmp_path, monkeypatch):
+    database = _review_fixture(tmp_path)
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.executescript(
+            "CREATE TABLE relative_state (time_s REAL, deputy_id TEXT, chief_id TEXT, "
+            "r_radial_km REAL, i_intrack_km REAL, c_crosstrack_km REAL);"
+            "INSERT INTO relative_state VALUES (0, 'deputy', 'chief', 1, 2, 3), (1, 'deputy', 'chief', 4, 5, 6)"
+        )
+    spec = ReviewAnimationSpec(recipe_id="relative_position_ric_2d", artifact_id="movie", file_format="gif")
+    plan = plan_review_animation(tmp_path, spec)
+    target = tmp_path / "movie.gif"
+    suffixes = (".gif", ".contact-sheet.png", ".quality.json")
+
+    def mutate_while_rendering(_workspace, _recipe, _result, _spec, *, path, **kwargs):
+        for suffix in suffixes:
+            path.with_suffix(suffix).write_bytes(b"stale render")
+            assert not target.with_suffix(suffix).exists()
+        with closing(sqlite3.connect(database)) as conn, conn:
+            conn.execute("UPDATE relative_state SET r_radial_km = 9")
+
+    monkeypatch.setattr(animation_rendering, "render_review_animation_artifact", mutate_while_rendering)
+    with pytest.raises(ValueError, match="review store changed while the planned animation was rendering"):
+        render_review_animation(tmp_path, spec, animation_plan_id=plan["animation_plan_id"], path=target)
+    assert all(not target.with_suffix(suffix).exists() for suffix in suffixes)
+
+
+def test_frozen_local_workspace_queries_keep_the_captured_wal_state(tmp_path):
+    database = _review_fixture(tmp_path)
+    with closing(sqlite3.connect(database)) as writer:
+        writer.execute("PRAGMA journal_mode=WAL")
+        with writer:
+            writer.execute("INSERT INTO evidence VALUES (?)", (b"current WAL row",))
+        with ReviewWorkspace.open(tmp_path, protected=False) as workspace:
+            workspace.freeze_source()
+            assert workspace.query("SELECT COUNT(*) AS count FROM evidence").rows == [{"count": 3}]
+            with writer:
+                writer.execute("INSERT INTO evidence VALUES (?)", (b"later WAL row",))
+            assert workspace.query("SELECT COUNT(*) AS count FROM evidence").rows == [{"count": 3}]
+            with pytest.raises(SecureReadChanged, match="changed after its source snapshot"):
+                workspace.assert_source_unchanged()
 
 
 def test_review_query_enforces_value_aggregate_row_and_vm_caps(tmp_path: Path) -> None:

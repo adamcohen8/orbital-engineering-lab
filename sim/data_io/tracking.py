@@ -57,6 +57,8 @@ META = {
     "CORRECTION_TRANSMIT",
 }
 HEADER = {"CCSDS_TDM_VERS", "CREATION_DATE", "ORIGINATOR", "MESSAGE_ID"}
+_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]*")
+_DYNAMIC_METADATA_KEY_RE = re.compile(r"(?:PARTICIPANT|TRANSMIT_DELAY|RECEIVE_DELAY)_[1-5]")
 
 
 @dataclass(frozen=True)
@@ -96,10 +98,13 @@ def parse_tracking(raw: str) -> TrackingDocument:
                 "DATA_STOP": "complete",
             }[line]
             continue
+        if section not in {"header", "metadata", "data"}:
+            raise DataIOError("TDM assignments must be inside the header, metadata, or data section.")
         if "=" not in line:
             raise DataIOError("Malformed TDM assignment.")
-        key, value = [part.strip() for part in line.split("=", 1)]
-        if not re.fullmatch(r"[A-Z][A-Z0-9_]*", key) or not value:
+        key, value = line.split("=", 1)
+        key, value = key.strip(), value.strip()
+        if _KEY_RE.fullmatch(key) is None or not value:
             raise DataIOError("Invalid TDM keyword/value.")
         if section == "data":
             if key not in OBSERVABLES or len(data) >= MAX_SAMPLES:
@@ -114,11 +119,7 @@ def parse_tracking(raw: str) -> TrackingDocument:
             data.append({"keyword": key, "epoch": parts[0], "value": number, "tai_seconds": epoch.tai_seconds})
         else:
             allowed = HEADER if section == "header" else META
-            dynamic = (
-                bool(re.fullmatch(r"(?:PARTICIPANT|TRANSMIT_DELAY|RECEIVE_DELAY)_[1-5]", key))
-                if section == "metadata"
-                else False
-            )
+            dynamic = section == "metadata" and _DYNAMIC_METADATA_KEY_RE.fullmatch(key) is not None
             if (key not in allowed and not dynamic and not key.startswith("USER_DEFINED_")) or key in active:
                 raise DataIOError(f"Unsupported or duplicate TDM keyword {key}.")
             active[key] = value
@@ -134,9 +135,16 @@ def parse_tracking(raw: str) -> TrackingDocument:
             raise DataIOError("TDM segment requires time system, participants, mode, and observations.")
         if metadata.get("ANGLE_TYPE") not in {None, "AZEL", "RADEC"}:
             raise DataIOError("Only AZEL and RADEC angle conventions are supported by this IO profile.")
-        identities = [(r["tai_seconds"], r["keyword"]) for r in rows]
-        if len(set(identities)) != len(identities) or any(b[0] < a[0] for a, b in zip(identities, identities[1:])):
-            raise DataIOError("Duplicate or nonchronological TDM observable records.")
+        identities = set()
+        previous_tai_seconds = None
+        for row in rows:
+            identity = (row["tai_seconds"], row["keyword"])
+            if identity in identities or (
+                previous_tai_seconds is not None and row["tai_seconds"] < previous_tai_seconds
+            ):
+                raise DataIOError("Duplicate or nonchronological TDM observable records.")
+            identities.add(identity)
+            previous_tai_seconds = row["tai_seconds"]
         segment["measurement_semantics"] = "preserved_native_observables"
         segment["instantaneous_od_ready"] = False
     return TrackingDocument(header, tuple(segments), tuple(comments))

@@ -4,16 +4,16 @@ from __future__ import annotations
 
 import difflib
 import json
-import os
 import shutil
+import stat
 import uuid
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Mapping
 
 import yaml
 
-from sim.project_version import source_project_version
+from sim.project_version import installed_project_version, source_project_version
 from sim.schema_versions import LEGACY_SCENARIO_SCHEMA_VERSION, SCENARIO_SCHEMA_VERSION
 
 from .contracts import (
@@ -26,8 +26,10 @@ from .contracts import (
     canonical_json_bytes,
     sha256_bytes,
     sha256_file,
+    validate_release_manifest,
     validate_version,
     version_satisfies,
+    version_tuple,
 )
 from .state import StateLock, atomic_write_json, atomic_write_text, read_state
 
@@ -39,7 +41,7 @@ def utc_now() -> str:
 
 
 def _default_engine_requirement(version: str) -> str:
-    parts = [int(item) for item in version.split("-", 1)[0].split(".")]
+    parts = version_tuple(version)
     if len(parts) < 2:
         return f"=={version}"
     return f">={parts[0]}.{parts[1]},<{parts[0]}.{parts[1] + 3}"
@@ -72,6 +74,14 @@ def _inside(path: Path, root: Path, *, label: str, must_exist: bool = True) -> P
     return resolved
 
 
+def _workspace_relative_path(text: str, root: Path, *, label: str) -> Path:
+    relative = Path(text)
+    windows = PureWindowsPath(text)
+    if relative.is_absolute() or windows.anchor or ".." in relative.parts or ".." in windows.parts:
+        raise ContractError(f"Workspace {label} must be a relative path without parent components: {text}")
+    return _inside(root / relative, root, label=label, must_exist=False).relative_to(root)
+
+
 def workspace_manifest_path(value: str | Path) -> Path:
     path = Path(value).expanduser()
     return path if path.name == WORKSPACE_FILENAME else path / WORKSPACE_FILENAME
@@ -84,6 +94,11 @@ def load_workspace(value: str | Path) -> dict[str, Any]:
     manifest_path = manifest_path.resolve()
     try:
         raw = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Workspace manifest missing: {manifest_path}. "
+            "Use an existing OEL workspace or run 'oel workspace init <empty-directory>' to create one."
+        ) from exc
     except yaml.YAMLError as exc:
         raise ContractError(f"Workspace manifest YAML is invalid: {exc}") from exc
     if not isinstance(raw, dict):
@@ -115,25 +130,35 @@ def validate_workspace_manifest(value: Mapping[str, Any], *, root: str | Path) -
         raise ContractError("Workspace engine, contracts, paths, dependencies, and policy must be objects.")
     locked_version = validate_version(engine.get("locked_version"), label="engine.locked_version")
     created_with = validate_version(value["created_with"], label="created_with")
+    channel = engine.get("channel", "stable")
+    if not isinstance(channel, str) or channel not in {"stable", "preview"}:
+        raise ContractError("Workspace engine.channel must be 'stable' or 'preview'.")
     requirement = str(engine.get("requirement", f"=={locked_version}") or "").strip()
     if not version_satisfies(locked_version, requirement):
         raise ContractError(f"Locked engine {locked_version} does not satisfy engine.requirement {requirement!r}.")
     resolved_paths: dict[str, str] = {}
+    legacy_paths: dict[str, str] = {}
     for key in ("configs", "flight_software", "tests", "outputs"):
         text = str(paths.get(key, "") or "").strip()
         if not text:
             raise ContractError(f"Workspace paths.{key} must be non-empty.")
-        resolved = _inside(workspace_root / text, workspace_root, label=f"paths.{key}", must_exist=False)
-        resolved_paths[key] = os.path.relpath(resolved, workspace_root)
+        relative = _workspace_relative_path(text, workspace_root, label=f"paths.{key}")
+        resolved_paths[key] = relative.as_posix()
+        legacy_paths[key] = str(relative)
     lock_text = str(dependencies.get("lock", "") or "").strip()
-    if lock_text:
-        _inside(workspace_root / lock_text, workspace_root, label="dependencies.lock", must_exist=False)
+    lock_path = _workspace_relative_path(lock_text, workspace_root, label="dependencies.lock").as_posix() if lock_text else ""
+    network = policy.get("network", "explicit_only")
+    if not isinstance(network, str) or network not in {"disabled", "explicit_only"}:
+        raise ContractError("Workspace policy.network must be 'disabled' or 'explicit_only'.")
+    trust_user_code = policy.get("trust_user_code", False)
+    if not isinstance(trust_user_code, bool):
+        raise ContractError("Workspace policy.trust_user_code must be a boolean true/false value.")
     normalized = {
         "schema_version": WORKSPACE_SCHEMA,
         "workspace_id": workspace_id,
         "created_with": created_with,
         "engine": {
-            "channel": str(engine.get("channel", "stable") or "stable"),
+            "channel": channel,
             "requirement": requirement,
             "locked_version": locked_version,
         },
@@ -143,16 +168,44 @@ def validate_workspace_manifest(value: Mapping[str, Any], *, root: str | Path) -
             "candidate": str(contracts.get("candidate", "oel.fswdk.candidate.v1")),
         },
         "paths": resolved_paths,
-        "dependencies": {"lock": lock_text},
+        "dependencies": {"lock": lock_path},
         "policy": {
-            "network": str(policy.get("network", "explicit_only")),
-            "trust_user_code": bool(policy.get("trust_user_code", False)),
+            "network": network,
+            "trust_user_code": trust_user_code,
         },
         "root": str(workspace_root),
         "manifest_path": str(workspace_root / WORKSPACE_FILENAME),
     }
-    normalized["manifest_sha256"] = sha256_bytes(canonical_json_bytes({key: item for key, item in normalized.items() if key not in {"root", "manifest_path"}}))
+    # v1 evidence uses native path separators and the original lock spelling.
+    # Continue binding existing audit and migration receipts to that identity.
+    identity = {key: item for key, item in normalized.items() if key not in {"root", "manifest_path"}}
+    identity.update(paths=legacy_paths, dependencies={"lock": lock_text})
+    normalized["manifest_sha256"] = sha256_bytes(canonical_json_bytes(identity))
     return normalized
+
+
+def _workspace_template_config(source: Path, *, quickstart: bool = False) -> str:
+    label = "Quickstart config" if quickstart else "Example config"
+    try:
+        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
+    except yaml.YAMLError as exc:
+        raise ContractError(f"{label} YAML is invalid: {source}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ContractError(f"{label} must contain a mapping/object.")
+    raw["schema_version"] = SCENARIO_SCHEMA_VERSION
+    if quickstart:
+        outputs = raw.setdefault("outputs", {})
+        if not isinstance(outputs, dict):
+            raise ContractError("Quickstart config outputs must contain a mapping/object.")
+        outputs["output_dir"] = "outputs/quickstart_5min"
+    return yaml.safe_dump(raw, sort_keys=False)
+
+
+def _workspace_identifier(root: Path, workspace_id: str | None) -> str:
+    if workspace_id:
+        return workspace_id
+    identifier = "".join(character if character.isalnum() else "_" for character in root.name.lower())
+    return identifier if identifier.strip("_") else "oel_workspace"
 
 
 def init_workspace(
@@ -165,14 +218,11 @@ def init_workspace(
     example_configs: tuple[str | Path, ...] = (),
 ) -> dict[str, Any]:
     root = Path(destination).expanduser().resolve()
-    if root.exists() and any(root.iterdir()):
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise FileExistsError(f"Refusing to initialize a non-empty workspace: {root}")
-    root.mkdir(parents=True, exist_ok=True)
-    version = engine_version or source_project_version() or "0.0.0"
+    version = engine_version or source_project_version() or installed_project_version() or "0.0.0"
     validate_version(version, label="engine version")
-    identifier = workspace_id or root.name.lower().replace(" ", "_").replace("-", "_") or "oel_workspace"
-    for relative in ("configs", "fsw", "tests", "outputs", ".oel/compatibility", ".oel/migrations", ".oel/receipts"):
-        (root / relative).mkdir(parents=True, exist_ok=True)
+    identifier = _workspace_identifier(root, workspace_id)
     manifest = {
         "schema_version": WORKSPACE_SCHEMA,
         "workspace_id": identifier,
@@ -191,37 +241,33 @@ def init_workspace(
         "dependencies": {"lock": "requirements.lock"},
         "policy": {"network": "explicit_only", "trust_user_code": False},
     }
-    atomic_write_text(root / WORKSPACE_FILENAME, yaml.safe_dump(manifest, sort_keys=False))
-    atomic_write_text(root / "requirements.lock", "# Workspace-specific dependencies. Keep hashes when adding packages.\n")
+    validate_workspace_manifest(manifest, root=root)
     from .resources import agent_bootstrap_text
 
-    atomic_write_text(root / "AGENTS.md", agent_bootstrap_text())
-    generated: list[dict[str, Any]] = [
-        {"path": "AGENTS.md", "sha256": sha256_file(root / "AGENTS.md"), "user_editable": True}
-    ]
+    template_files = {"AGENTS.md": agent_bootstrap_text()}
     if quickstart_config is not None:
         source = Path(quickstart_config).expanduser().resolve()
         if not source.is_file():
             raise FileNotFoundError(f"Quickstart config was not found: {source}")
-        target = root / "configs" / "quickstart_5min.yaml"
-        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ContractError("Quickstart config must contain a mapping/object.")
-        raw["schema_version"] = SCENARIO_SCHEMA_VERSION
-        raw.setdefault("outputs", {})["output_dir"] = "outputs/quickstart_5min"
-        atomic_write_text(target, yaml.safe_dump(raw, sort_keys=False))
-        generated.append({"path": target.relative_to(root).as_posix(), "sha256": sha256_file(target), "user_editable": True})
+        template_files["configs/quickstart_5min.yaml"] = _workspace_template_config(source, quickstart=True)
     for example in example_configs:
         source = Path(example).expanduser().resolve()
-        target = root / "configs" / source.name
-        if target.exists():
+        relative = f"configs/{source.name}"
+        if relative in template_files:
             raise FileExistsError(f"Workspace template config names must be unique: {source.name}")
-        raw = yaml.safe_load(source.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            raise ContractError("Example config must contain a mapping/object.")
-        raw["schema_version"] = SCENARIO_SCHEMA_VERSION
-        atomic_write_text(target, yaml.safe_dump(raw, sort_keys=False))
-        generated.append({"path": target.relative_to(root).as_posix(), "sha256": sha256_file(target), "user_editable": True})
+        template_files[relative] = _workspace_template_config(source)
+
+    for relative in ("configs", "fsw", "tests", "outputs", ".oel/compatibility", ".oel/migrations", ".oel/receipts"):
+        (root / relative).mkdir(parents=True, exist_ok=True)
+    atomic_write_text(root / WORKSPACE_FILENAME, yaml.safe_dump(manifest, sort_keys=False))
+    atomic_write_text(root / "requirements.lock", "# Workspace-specific dependencies. Keep hashes when adding packages.\n")
+    generated = []
+    for relative, content in template_files.items():
+        target = root / relative
+        if target.exists():
+            raise FileExistsError(f"Workspace template target already exists: {target}")
+        atomic_write_text(target, content)
+        generated.append({"path": relative, "sha256": sha256_file(target), "user_editable": True})
     template = {
         "schema_version": TEMPLATE_MANIFEST_SCHEMA,
         "template_id": "oel.workspace.default.v1",
@@ -249,7 +295,7 @@ def register_workspace(
 
 def _register_workspace_unlocked(value: str | Path, *, registry_path: str | Path) -> dict[str, Any]:
     workspace = load_workspace(value)
-    registry = read_state(registry_path, default={"schema_version": "oel.workspace-registry.v1", "workspaces": {}})
+    registry = _workspace_registry_slot(registry_path, workspace_id=workspace["workspace_id"], root=Path(workspace["root"]))
     items = dict(registry.get("workspaces", {}) or {})
     items[workspace["workspace_id"]] = {
         "path": workspace["root"],
@@ -261,6 +307,55 @@ def _register_workspace_unlocked(value: str | Path, *, registry_path: str | Path
     registry["workspaces"] = items
     atomic_write_json(registry_path, registry)
     return {"status": "ready", "workspace_id": workspace["workspace_id"], "path": workspace["root"]}
+
+
+def _workspace_registry_slot(registry_path: str | Path, *, workspace_id: str, root: Path) -> dict[str, Any]:
+    registry = read_state(registry_path, default={"schema_version": "oel.workspace-registry.v1", "workspaces": {}})
+    entries = registry.get("workspaces", {})
+    if not isinstance(entries, Mapping):
+        raise ContractError("Workspace registry has a malformed workspaces mapping.")
+    if workspace_id in entries:
+        entry = entries[workspace_id]
+        path = entry.get("path") if isinstance(entry, Mapping) else None
+        if not isinstance(path, str) or not path.strip():
+            raise ContractError(f"Workspace registry entry {workspace_id!r} is malformed and cannot be updated safely.")
+        try:
+            registered_root = Path(path).expanduser().resolve()
+        except OSError as exc:
+            raise ContractError(f"Workspace registry entry {workspace_id!r} has an unsafe path.") from exc
+        if registered_root != root:
+            raise ContractError(f"Workspace ID {workspace_id!r} is already registered to another directory. Choose a distinct workspace ID.")
+    return registry
+
+
+def registered_workspace_versions(registry: Mapping[str, Any]) -> dict[str, list[str]]:
+    """Index recorded and verified live pins, including registrations made by older releases."""
+    versions: dict[str, list[str]] = {}
+    for workspace_id, item in dict(registry.get("workspaces", {}) or {}).items():
+        if not isinstance(item, dict):
+            continue
+        pins = {str(item["locked_version"])} if item.get("locked_version") else set()
+        registered_path = item.get("path")
+        if isinstance(registered_path, str) and registered_path:
+            path = Path(registered_path)
+            try:
+                workspace = load_workspace(path)
+            except (OSError, RuntimeError, ValueError):
+                pass
+            else:
+                # Older registries may retain an otherwise equivalent spelling
+                # such as ``/workspace/../workspace``.  ``load_workspace``
+                # binds the manifest to its resolved root, so compare the same
+                # canonical identity here or cleanup/uninstall can miss a live
+                # pin when the recorded path is not textually normalized.
+                if (
+                    workspace["workspace_id"] == workspace_id
+                    and Path(workspace["root"]).resolve() == path.expanduser().resolve()
+                ):
+                    pins.add(workspace["engine"]["locked_version"])
+        for pin in pins:
+            versions.setdefault(pin, []).append(str(workspace_id))
+    return versions
 
 
 def _scenario_files(workspace: Mapping[str, Any]) -> list[Path]:
@@ -288,16 +383,37 @@ def audit_workspace(
                 "message": f"Target OEL {target} does not satisfy workspace requirement {requirement!r}.",
             }
         )
-    supported_contracts = dict((release_manifest or {}).get("contracts", {}) or {})
-    target_scenario_contract = str(supported_contracts.get("scenario", SCENARIO_SCHEMA_VERSION))
-    if target_scenario_contract != SCENARIO_SCHEMA_VERSION:
-        issues.append(
-            {
-                "code": "target_scenario_contract",
-                "severity": "blocked",
-                "message": f"Target release advertises unsupported scenario contract {target_scenario_contract!r}.",
-            }
-        )
+    if release_manifest is not None:
+        release = validate_release_manifest(release_manifest)
+        if release["version"] != target:
+            issues.append(
+                {
+                    "code": "target_release_version",
+                    "severity": "blocked",
+                    "message": f"Release manifest version {release['version']} does not match target OEL {target}.",
+                }
+            )
+        for key, expected in (("workspace", WORKSPACE_SCHEMA), ("scenario", SCENARIO_SCHEMA_VERSION)):
+            declared = release["contracts"][key]
+            if declared != expected:
+                issues.append(
+                    {
+                        "code": f"target_{key}_contract",
+                        "severity": "blocked",
+                        "message": f"Target release advertises unsupported {key} contract {declared!r}.",
+                    }
+                )
+        for key in ("fsw", "candidate"):
+            expected = workspace["contracts"][key]
+            declared = release["contracts"].get(key, expected)
+            if declared != expected:
+                issues.append(
+                    {
+                        "code": f"target_{key}_contract",
+                        "severity": "manual_review",
+                        "message": f"Target release changes the workspace {key} contract from {expected!r} to {declared!r}.",
+                    }
+                )
     for path in _scenario_files(workspace):
         relative = path.relative_to(Path(workspace["root"])).as_posix()
         if path.is_symlink():
@@ -311,24 +427,23 @@ def audit_workspace(
             )
             configs.append({"path": relative, "status": "invalid", "error": "symbolic link rejected"})
             continue
-        row: dict[str, Any] = {"path": relative, "sha256": sha256_file(path), "status": "compatible"}
+        row: dict[str, Any] = {"path": relative, "status": "compatible"}
         try:
-            raw = yaml.safe_load(path.read_text(encoding="utf-8"))
+            from sim.config import validate_scenario_plugins
+            from sim.config.scenario.loader import load_simulation_yaml_bytes
+            from sim.security import ConfigPathPolicy
+
+            policy = ConfigPathPolicy.default(config_path=path, workspace_root=workspace["root"])
+            logical, content = policy.read_input_bytes(
+                path, purpose="simulation scenario config", max_bytes=2_000_000,
+            )
+            row["sha256"] = sha256_bytes(content)
+            raw = yaml.safe_load(content.decode("utf-8"))
             if not isinstance(raw, dict):
                 raise ContractError("YAML root must be a mapping/object.")
             schema = str(raw.get("schema_version", LEGACY_SCENARIO_SCHEMA_VERSION))
             row["schema_version"] = schema
-            if schema == LEGACY_SCENARIO_SCHEMA_VERSION:
-                row["status"] = "migration_available"
-                issues.append(
-                    {
-                        "code": "legacy_scenario_schema",
-                        "severity": "migration",
-                        "path": relative,
-                        "message": f"Add schema_version: {SCENARIO_SCHEMA_VERSION}.",
-                    }
-                )
-            elif schema != SCENARIO_SCHEMA_VERSION:
+            if schema not in {SCENARIO_SCHEMA_VERSION, LEGACY_SCENARIO_SCHEMA_VERSION}:
                 row["status"] = "blocked"
                 issues.append(
                     {
@@ -339,11 +454,7 @@ def audit_workspace(
                     }
                 )
             else:
-                from sim.config import load_simulation_yaml, validate_scenario_plugins
-                from sim.security import ConfigPathPolicy
-
-                policy = ConfigPathPolicy.default(config_path=path, workspace_root=workspace["root"])
-                config = load_simulation_yaml(path, path_policy=policy)
+                config = load_simulation_yaml_bytes(content, source_path=logical, path_policy=policy)
                 plugin_issues = list(validate_scenario_plugins(config, import_plugins=False))
                 if plugin_issues:
                     row["status"] = "manual_review"
@@ -355,6 +466,16 @@ def audit_workspace(
                             "message": str(item),
                         }
                         for item in plugin_issues
+                    )
+                elif schema == LEGACY_SCENARIO_SCHEMA_VERSION:
+                    row["status"] = "migration_available"
+                    issues.append(
+                        {
+                            "code": "legacy_scenario_schema",
+                            "severity": "migration",
+                            "path": relative,
+                            "message": f"Add schema_version: {SCENARIO_SCHEMA_VERSION}.",
+                        }
                     )
             if sha256_file(path) != row["sha256"]:
                 row["status"] = "cancelled"
@@ -609,8 +730,7 @@ def _inspect_candidate_manifests(workspace: Mapping[str, Any]) -> list[dict[str,
 
 
 def plan_migration(value: str | Path, *, target_version: str, release_manifest: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    workspace = load_workspace(value)
-    report = audit_workspace(workspace["root"], target_version=target_version, release_manifest=release_manifest)
+    report = audit_workspace(value, target_version=target_version, release_manifest=release_manifest)
     if report["status"] in {"blocked", "invalid", "manual_review", "incomplete", "cancelled"}:
         return {
             "schema_version": MIGRATION_PLAN_SCHEMA,
@@ -621,26 +741,38 @@ def plan_migration(value: str | Path, *, target_version: str, release_manifest: 
             "changes": [],
             "effects": {"user_source_modified": False},
         }
+    root = Path(report["workspace"]["root"])
+    manifest_path = root / WORKSPACE_FILENAME
+    manifest_content = manifest_path.read_bytes()
+    manifest_text = manifest_content.decode("utf-8")
+    raw_manifest = yaml.safe_load(manifest_text)
+    if not isinstance(raw_manifest, dict) or (
+        validate_workspace_manifest(raw_manifest, root=root)["manifest_sha256"] != report["workspace"]["manifest_sha256"]
+    ):
+        raise ContractError("Workspace manifest changed after the compatibility audit.")
     migration_id = str(uuid.uuid4())
-    migration_root = Path(workspace["root"]) / ".oel" / "migrations" / migration_id
+    migration_root = root / ".oel" / "migrations" / migration_id
     proposed_root = migration_root / "proposed"
     changes: list[dict[str, Any]] = []
     for row in report["configs"]:
         if row["status"] != "migration_available":
             continue
-        original = Path(workspace["root"]) / row["path"]
-        raw = yaml.safe_load(original.read_text(encoding="utf-8"))
+        original = _inside(root / row["path"], root, label="migration target")
+        original_content = original.read_bytes()
+        if sha256_bytes(original_content) != row["sha256"]:
+            raise ContractError(f"Migration target changed after the compatibility audit: {row['path']}")
+        original_text = original_content.decode("utf-8")
+        raw = yaml.safe_load(original_text)
         raw = dict(raw)
         raw["schema_version"] = SCENARIO_SCHEMA_VERSION
         proposed_text = yaml.safe_dump(raw, sort_keys=False)
         proposed = proposed_root / row["path"]
         atomic_write_text(proposed, proposed_text)
-        original_text = original.read_text(encoding="utf-8")
         changes.append(
             {
                 "kind": "scenario_schema",
                 "path": row["path"],
-                "original_sha256": sha256_file(original),
+                "original_sha256": row["sha256"],
                 "proposed_sha256": sha256_file(proposed),
                 "proposed_path": str(proposed),
                 "diff": "".join(
@@ -653,11 +785,9 @@ def plan_migration(value: str | Path, *, target_version: str, release_manifest: 
                 ),
             }
         )
-    manifest_path = Path(workspace["manifest_path"])
-    raw_manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     proposed_manifest = dict(raw_manifest)
     proposed_manifest["engine"] = dict(proposed_manifest["engine"])
-    proposed_manifest["engine"]["locked_version"] = target_version
+    proposed_manifest["engine"]["locked_version"] = report["target"]["version"]
     proposed_manifest_path = proposed_root / WORKSPACE_FILENAME
     proposed_manifest_text = yaml.safe_dump(proposed_manifest, sort_keys=False)
     atomic_write_text(proposed_manifest_path, proposed_manifest_text)
@@ -665,12 +795,12 @@ def plan_migration(value: str | Path, *, target_version: str, release_manifest: 
         {
             "kind": "engine_pin",
             "path": WORKSPACE_FILENAME,
-            "original_sha256": sha256_file(manifest_path),
+            "original_sha256": sha256_bytes(manifest_content),
             "proposed_sha256": sha256_file(proposed_manifest_path),
             "proposed_path": str(proposed_manifest_path),
             "diff": "".join(
                 difflib.unified_diff(
-                    manifest_path.read_text(encoding="utf-8").splitlines(keepends=True),
+                    manifest_text.splitlines(keepends=True),
                     proposed_manifest_text.splitlines(keepends=True),
                     fromfile=WORKSPACE_FILENAME,
                     tofile=f"{WORKSPACE_FILENAME} ({target_version})",
@@ -695,7 +825,8 @@ def plan_migration(value: str | Path, *, target_version: str, release_manifest: 
     return plan
 
 
-def apply_migration(plan_path: str | Path) -> dict[str, Any]:
+def apply_migration(plan_path: str | Path, *, registry_path: Path | None = None) -> dict[str, Any]:
+    """Apply a bound plan. Managed callers hold the update lock when passing a registry."""
     source = Path(plan_path).expanduser().resolve()
     existing_receipt = source.parent / "migration-receipt.json"
     if existing_receipt.is_file():
@@ -709,41 +840,81 @@ def apply_migration(plan_path: str | Path) -> dict[str, Any]:
     current = load_workspace(workspace_root)
     if current["manifest_sha256"] != plan["workspace"]["manifest_sha256"]:
         raise ContractError("Workspace manifest changed after the migration plan was created.")
+    registry = read_state(registry_path) if registry_path is not None else {}
+    registration = dict(registry.get("workspaces", {}) or {}).get(current["workspace_id"])
+    registered_path = registration.get("path") if isinstance(registration, dict) else None
+    if isinstance(registered_path, str) and Path(registered_path).expanduser().resolve() == workspace_root:
+        assert registry_path is not None
+        registry_backup = registry_path.read_bytes().decode("utf-8")
+    else:
+        registration = None
+        registry_backup = None
     backup_root = source.parent / "originals"
     applied: list[dict[str, Any]] = []
-    staged: list[tuple[Path, Path, Path, Mapping[str, Any]]] = []
+    staged: list[tuple[Path, str, Path, Mapping[str, Any]]] = []
     for change in plan["changes"]:
         target = _inside(workspace_root / change["path"], workspace_root, label="migration target")
         if sha256_file(target) != change["original_sha256"]:
             raise ContractError(f"Migration target changed after planning: {change['path']}")
         proposed = Path(change["proposed_path"]).resolve()
-        if sha256_file(proposed) != change["proposed_sha256"]:
+        proposed_content = proposed.read_bytes()
+        if sha256_bytes(proposed_content) != change["proposed_sha256"]:
             raise ContractError(f"Proposed migration content changed: {proposed}")
         backup = backup_root / change["path"]
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(target, backup)
-        staged.append((target, proposed, backup, change))
-    try:
-        for target, proposed, backup, change in staged:
-            atomic_write_text(target, proposed.read_text(encoding="utf-8"))
-            applied.append({"path": change["path"], "backup": str(backup), "sha256": sha256_file(target)})
-    except Exception:
-        for target, _, backup, _change in reversed(staged[: len(applied)]):
-            if backup.is_file():
-                atomic_write_text(target, backup.read_text(encoding="utf-8"))
-        raise
-    receipt = {
-        "schema_version": "oel.workspace-migration-receipt.v1",
-        "status": "ready",
-        "migration_id": plan["migration_id"],
-        "applied_at": utc_now(),
-        "workspace": {"id": current["workspace_id"], "root": str(workspace_root)},
-        "target": plan["target"],
-        "applied": applied,
-        "effects": {"user_source_modified": bool(applied), "code_executed": False, "network_used": False},
-        "idempotent": False,
-    }
+        if sha256_file(backup) != change["original_sha256"]:
+            raise ContractError(f"Migration target changed after planning: {change['path']}")
+        staged.append((target, proposed_content.decode("utf-8"), backup, change))
+    written: list[tuple[Path, Path]] = []
+    registry_changed = False
     receipt_path = source.parent / "migration-receipt.json"
-    atomic_write_json(receipt_path, receipt)
+    try:
+        for target, proposed_text, backup, change in staged:
+            if sha256_file(target) != change["original_sha256"]:
+                raise ContractError(f"Migration target changed after planning: {change['path']}")
+            written.append((target, backup))
+            atomic_write_text(
+                target,
+                proposed_text,
+                mode=stat.S_IMODE(backup.stat().st_mode),
+                newline="",
+            )
+            applied.append({"path": change["path"], "backup": str(backup), "sha256": sha256_file(target)})
+        if registration is not None:
+            assert registry_path is not None
+            refreshed = load_workspace(workspace_root)
+            if refreshed["workspace_id"] != current["workspace_id"]:
+                raise ContractError("A managed workspace migration must preserve its registered ID.")
+            registration.update(
+                manifest_sha256=refreshed["manifest_sha256"],
+                locked_version=refreshed["engine"]["locked_version"],
+            )
+            registry_changed = True
+            atomic_write_json(registry_path, registry)
+        receipt = {
+            "schema_version": "oel.workspace-migration-receipt.v1",
+            "status": "ready",
+            "migration_id": plan["migration_id"],
+            "applied_at": utc_now(),
+            "workspace": {"id": current["workspace_id"], "root": str(workspace_root)},
+            "target": plan["target"],
+            "applied": applied,
+            "effects": {"user_source_modified": bool(applied), "code_executed": False, "network_used": False},
+            "idempotent": False,
+        }
+        atomic_write_json(receipt_path, receipt)
+    except Exception:
+        for target, backup in reversed(written):
+            atomic_write_text(
+                target,
+                backup.read_bytes().decode("utf-8"),
+                mode=stat.S_IMODE(backup.stat().st_mode),
+                newline="",
+            )
+        if registry_changed:
+            assert registry_path is not None and registry_backup is not None
+            atomic_write_text(registry_path, registry_backup, newline="")
+        raise
     receipt["receipt_path"] = str(receipt_path)
     return receipt

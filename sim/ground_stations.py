@@ -80,6 +80,60 @@ def _line_of_sight_from_ground(station_ecef_km: np.ndarray, target_ecef_km: np.n
     return bool(np.dot(closest, closest) >= 1.0 - ellipsoid_level_tolerance)
 
 
+def _line_of_sight_from_ground_batch(
+    station_ecef_km: np.ndarray,
+    target_ecef_km: np.ndarray,
+) -> np.ndarray:
+    """Vectorized counterpart to :func:`_line_of_sight_from_ground`.
+
+    The scalar predicate is retained for callers that evaluate one target. The
+    access-history path evaluates the same ellipsoid segment test for every
+    sample, so doing that work as one array operation avoids Python dispatch
+    per sample while preserving the scalar branch for coincident points.
+    """
+    station = np.asarray(station_ecef_km, dtype=float).reshape(3)
+    targets = np.asarray(target_ecef_km, dtype=float)
+    if targets.ndim != 2 or targets.shape[1] != 3:
+        raise ValueError("target_ecef_km must have shape (samples, 3).")
+    scale = np.array([WGS84_A_KM, WGS84_A_KM, WGS84_B_KM], dtype=float)
+    inv_axes_squared = 1.0 / (scale * scale)
+    tolerance = 1.0e-12
+    station_scaled = station / scale
+    station_level = float(np.dot(station * station, inv_axes_squared))
+    finite = np.all(np.isfinite(targets), axis=1)
+    target_scaled = targets / scale
+    target_level = np.sum(target_scaled * target_scaled, axis=1)
+    segment = target_scaled - station_scaled
+    denom = np.sum(segment * segment, axis=1)
+    tau = np.zeros(targets.shape[0], dtype=float)
+    noncoincident = denom > 0.0
+    with np.errstate(invalid="ignore", divide="ignore"):
+        tau[noncoincident] = np.clip(
+            -np.sum(station_scaled * segment[noncoincident], axis=1)
+            / denom[noncoincident],
+            0.0,
+            1.0,
+        )
+    closest = station_scaled + tau[:, None] * segment
+    closest_level = np.sum(closest * closest, axis=1)
+    threshold = 1.0 - tolerance
+    outside_endpoints = (station_level >= threshold) & (target_level >= threshold)
+    outside_segment = closest_level >= threshold
+    result = finite & outside_endpoints & np.where(noncoincident, outside_segment, station_level >= threshold)
+
+    # Matrix reductions can differ by an ulp from the scalar dot products at
+    # the ellipsoid boundary. Recheck only those samples close enough to the
+    # inclusive threshold for that rounding to change a discrete classification.
+    boundary = finite & (
+        np.isclose(target_level, threshold, rtol=0.0, atol=1.0e-13)
+        | np.isclose(closest_level, threshold, rtol=0.0, atol=1.0e-13)
+        | np.isclose(denom, 0.0, rtol=0.0, atol=np.finfo(float).eps)
+    )
+    for index in np.flatnonzero(boundary):
+        result[int(index)] = _line_of_sight_from_ground(station, targets[int(index)])
+    return result
+
+
 def evaluate_ground_station_access(
     *,
     ground_stations: list[GroundStationSection],
@@ -107,7 +161,7 @@ def evaluate_ground_station_access(
     dt = np.diff(tt)
     total_duration_s = float(tt[-1] - tt[0]) if tt.size > 1 else 0.0
     rotations_by_index: dict[int, np.ndarray] = {}
-    target_ecef_by_object_index: dict[tuple[str, int], np.ndarray] = {}
+    target_ecef_by_object: dict[str, np.ndarray] = {}
 
     for station in stations:
         station_ecef = geodetic_to_ecef_km(station.lat_deg, station.lon_deg, station.alt_km)
@@ -116,8 +170,6 @@ def evaluate_ground_station_access(
         max_range = station.max_range_km
         station_hist: dict[str, dict[str, Any]] = {}
         station_summary: dict[str, dict[str, Any]] = {}
-        station_eci_by_index: dict[int, np.ndarray] = {}
-
         for object_id, hist in sorted(truth_hist.items()):
             if str(dict(object_state_frames or {}).get(str(object_id), "eci") or "eci").lower() != "eci":
                 continue
@@ -130,51 +182,49 @@ def evaluate_ground_station_access(
                     f"to match t_s; got {arr.shape[0]}."
                 )
             n = tt.size
-            access = np.zeros(tt.size, dtype=bool)
-            los_ok = np.zeros(tt.size, dtype=bool)
-            range_km = np.full(tt.size, np.nan)
-            elevation_deg = np.full(tt.size, np.nan)
-            reason: list[str] = ["inactive"] * tt.size
-
-            for k in range(n):
-                state = arr[k, :]
-                if state.size < 3 or not np.all(np.isfinite(state[:3])):
-                    continue
-                target_eci = np.array(state[:3], dtype=float)
-                rotation = rotations_by_index.get(k)
-                if rotation is None:
-                    rotation = eci_to_ecef_rotation_context(float(tt[k]), frame_ctx)
-                    rotations_by_index[k] = rotation
-                station_eci = station_eci_by_index.get(k)
-                if station_eci is None:
-                    station_eci = rotation.T @ np.array(station_ecef, dtype=float)
-                    station_eci_by_index[k] = station_eci
-                target_key = (str(object_id), k)
-                target_ecef = target_ecef_by_object_index.get(target_key)
-                if target_ecef is None:
-                    target_ecef = rotation @ np.array(target_eci, dtype=float)
-                    target_ecef_by_object_index[target_key] = target_ecef
-                rho_ecef = target_ecef - station_ecef
-                rng = float(np.linalg.norm(rho_ecef))
-                range_km[k] = rng
-                if rng <= 0.0:
-                    elevation_deg[k] = 90.0
-                else:
-                    enu = enu_rot @ rho_ecef
-                    elevation_deg[k] = float(np.rad2deg(np.arcsin(np.clip(enu[2] / rng, -1.0, 1.0))))
-
-                los_ok[k] = bool(_line_of_sight_from_ground(station_ecef, target_ecef))
-                if not los_ok[k]:
-                    reason[k] = "line_of_sight"
-                    continue
-                if elevation_deg[k] < min_elev:
-                    reason[k] = "elevation"
-                    continue
-                if max_range is not None and rng > float(max_range):
-                    reason[k] = "range"
-                    continue
-                access[k] = True
-                reason[k] = "ok"
+            target_ecef = target_ecef_by_object.get(str(object_id))
+            if target_ecef is None:
+                target_ecef = np.full((n, 3), np.nan, dtype=float)
+                finite_state = np.all(np.isfinite(arr[:, :3]), axis=1)
+                for k in np.flatnonzero(finite_state):
+                    rotation = rotations_by_index.get(int(k))
+                    if rotation is None:
+                        rotation = eci_to_ecef_rotation_context(float(tt[k]), frame_ctx)
+                        rotations_by_index[int(k)] = rotation
+                    target_ecef[int(k)] = rotation @ arr[int(k), :3]
+                target_ecef_by_object[str(object_id)] = target_ecef
+            finite_state = np.all(np.isfinite(arr[:, :3]), axis=1)
+            rho_ecef = target_ecef - station_ecef
+            range_km = np.linalg.norm(rho_ecef, axis=1)
+            zero_range = finite_state & (range_km <= 0.0)
+            nonzero_range = finite_state & ~zero_range
+            elevation_deg = np.full(n, np.nan, dtype=float)
+            elevation_deg[zero_range] = 90.0
+            if np.any(nonzero_range):
+                enu = rho_ecef[nonzero_range] @ enu_rot.T
+                elevation_deg[nonzero_range] = np.rad2deg(
+                    np.arctan2(enu[:, 2], np.hypot(enu[:, 0], enu[:, 1]))
+                )
+            los_ok = np.zeros(n, dtype=bool)
+            if np.any(finite_state):
+                los_ok[finite_state] = _line_of_sight_from_ground_batch(
+                    station_ecef, target_ecef[finite_state]
+                )
+            above_elevation = finite_state & los_ok & (elevation_deg >= min_elev)
+            access = above_elevation.copy()
+            if max_range is not None:
+                access &= range_km <= float(max_range)
+            reason: list[str] = ["inactive"] * n
+            reason_indices = finite_state & ~los_ok
+            for index in np.flatnonzero(reason_indices):
+                reason[int(index)] = "line_of_sight"
+            reason_indices = above_elevation & ~access
+            for index in np.flatnonzero(reason_indices):
+                reason[int(index)] = "range"
+            for index in np.flatnonzero(finite_state & los_ok & ~above_elevation):
+                reason[int(index)] = "elevation"
+            for index in np.flatnonzero(access):
+                reason[int(index)] = "ok"
 
             first_t, last_t = _first_last_time(tt, access)
             access_duration_s = 0.0
@@ -239,6 +289,7 @@ def evaluate_ground_station_measurements(
     if not stations or tt.size == 0:
         return {}
     frame_ctx = frame_context or frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source="ground_station")
+    start_jd = frame_ctx.jd_utc_start
 
     output: dict[str, dict[str, Any]] = {}
     rotations_by_index: dict[int, np.ndarray] = {}
@@ -297,7 +348,7 @@ def evaluate_ground_station_measurements(
                     rotation_derivatives_by_index[k] = rotation_derivative
                 station_state = station_state_by_index.get(k)
                 if station_state is None:
-                    station_position_eci = rotation.T @ np.array(station_ecef, dtype=float)
+                    station_position_eci = rotation.T @ station_ecef
                     station_velocity_eci = rotation.T @ (
                         np.zeros(3) - rotation_derivative @ station_position_eci
                     )
@@ -306,13 +357,13 @@ def evaluate_ground_station_measurements(
                 target_key = (str(object_id), k)
                 target_ecef = target_ecef_by_object_index.get(target_key)
                 if target_ecef is None:
-                    target_ecef = rotation @ np.array(state[:3], dtype=float)
+                    target_ecef = rotation @ state[:3]
                     target_ecef_by_object_index[target_key] = target_ecef
                 geometry = _ground_measurement_geometry(
                     station=station,
                     station_ecef_km=station_ecef,
                     ecef_to_enu=ecef_to_enu,
-                    target_state_eci=np.array(state[:6], dtype=float),
+                    target_state_eci=state[:6],
                     t_s=t,
                     jd_utc_start=jd_utc_start,
                     frame_context=frame_ctx,
@@ -352,7 +403,7 @@ def evaluate_ground_station_measurements(
                 rows.append(
                     {
                         "time_s": t,
-                        "jd_utc": None if jd_utc_start is None else float(jd_utc_start) + t / 86400.0,
+                        "jd_utc": None if start_jd is None else start_jd + t / 86400.0,
                         "station_id": station.id,
                         "object_id": str(object_id),
                         "measurement_type": cfg["measurement_type"],
@@ -425,8 +476,8 @@ def ground_station_measurements_to_observation_packet(
             )
         t = float(row["time_s"])
         jd = row.get("jd_utc")
-        if jd is None and jd_utc_start is not None:
-            jd = float(jd_utc_start) + t / 86400.0
+        if jd is None and frame_ctx.jd_utc_start is not None:
+            jd = frame_ctx.jd_utc_start + t / 86400.0
         row_frame_ctx = frame_ctx
         if frame_context is None and jd_utc_start is None and jd is not None:
             # Measurement rows carry an absolute sample epoch.  Recover the
@@ -444,18 +495,6 @@ def ground_station_measurements_to_observation_packet(
         rng = float(row["range_km"])
         enu = rng * np.array([np.cos(el) * np.sin(az), np.cos(el) * np.cos(az), np.sin(el)], dtype=float)
         target_ecef = station_ecef + enu_to_ecef @ enu
-        row_frame_ctx = frame_ctx
-        if frame_context is None and jd_utc_start is None and jd is not None:
-            # Measurement rows carry an absolute sample epoch. Recover the
-            # run start before applying the row's relative time so the ECI
-            # conversion does not silently discard the absolute epoch or add
-            # the row time twice.
-            row_start_jd = float(jd) - t / 86400.0
-            row_frame_ctx = frame_context_from_mapping(
-                {},
-                jd_utc_start=row_start_jd,
-                source="ground_station_observation_packet",
-            )
         target_eci = transform_position(target_ecef, "ecef", "eci", t_s=t, context=row_frame_ctx)
         sigma = _position_sigma_from_measurement(row)
         obs: dict[str, Any] = {
@@ -497,8 +536,9 @@ def _ground_measurement_geometry(
     target_ecef_km: np.ndarray | None = None,
 ) -> dict[str, float | bool]:
     frame_ctx = frame_context or frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source="ground_station")
-    target_eci = np.array(target_state_eci[:3], dtype=float)
-    target_vel_eci = np.array(target_state_eci[3:6], dtype=float)
+    target_state = np.asarray(target_state_eci, dtype=float)
+    target_eci = target_state[:3]
+    target_vel_eci = target_state[3:6]
     if station_state_eci is None:
         station_eci, station_vel_eci = transform_state(
             station_ecef_km,
@@ -516,7 +556,7 @@ def _ground_measurement_geometry(
         else (
             transform_position(target_eci, "eci", "ecef", t_s=t_s, context=frame_ctx)
             if ecef_from_eci is None
-            else ecef_from_eci @ np.array(target_eci, dtype=float)
+            else ecef_from_eci @ target_eci
         )
     )
     rho_ecef = target_ecef - station_ecef_km
@@ -528,7 +568,9 @@ def _ground_measurement_geometry(
         range_rate = 0.0
     else:
         azimuth_deg = float(np.rad2deg(np.arctan2(enu[0], enu[1])) % 360.0)
-        elevation_deg = float(np.rad2deg(np.arcsin(np.clip(enu[2] / rng, -1.0, 1.0))))
+        elevation_deg = float(
+            np.rad2deg(np.arctan2(float(enu[2]), float(np.hypot(enu[0], enu[1]))))
+        )
         los_eci = (target_eci - station_eci) / max(float(np.linalg.norm(target_eci - station_eci)), 1.0e-12)
         range_rate = float(np.dot(target_vel_eci - station_vel_eci, los_eci))
     return {

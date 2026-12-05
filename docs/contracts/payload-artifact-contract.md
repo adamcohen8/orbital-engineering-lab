@@ -105,8 +105,9 @@ Compatibility expectations:
 - `scenario_name` is a string.
 - `objects` is a sorted list of participating object IDs.
 - `samples` is the number of retained time samples.
-- `duration_s` is the final retained simulation time, not necessarily the
-  requested duration when a run terminates early.
+- `duration_s` reports the final retained simulation time. An early
+  termination inside the last outer step can produce a shortened final
+  interval. Use the recorded `time_s` to integrate over that interval.
 - `terminated_early` is the authoritative early-termination flag.
 - Termination detail fields may be `null` for nominal completion.
 - `thrust_stats` is keyed by object ID.

@@ -12,9 +12,11 @@ exports. Existing `sim.ccsds` contracts remain unchanged.
 Supported OPM content includes one Cartesian state, optional Keplerian and
 spacecraft parameters, one complete Cartesian covariance, repeated maneuver
 blocks, comments, units, and `USER_DEFINED_*` fields. An Earth/EME2000/UTC OPM
-can produce a mission-input packet from its state. Covariance and maneuver data
-remain provenance: covariance is not claimed calibrated and maneuvers are not
-scheduled or executed.
+can produce a mission-input packet with the Cartesian state and its absolute
+UTC Julian date. The packet requires a scalar Julian date, so UTC leap-second
+instants are supported by inspection only. The packet retains the source
+covariance and its reference frame as uncalibrated provenance. Maneuver records
+remain provenance.
 
 Supported OMM content includes mean elements, SGP4-family TLE parameters,
 optional Cartesian covariance, units, comments, and user-defined fields. OMM
@@ -41,8 +43,8 @@ python -m pytest -q sim/tests/test_ccsds_odm.py
 ```
 
 `sim/interchange/examples/ccsds_odm_validation_manifest.json` binds the OPM
-and OMM fixtures, current ODM implementation, validator, and retained pinned
-Orekit 13.1.7 cross-read evidence. The external OPM checks cover version,
+and OMM fixtures, ODM implementation, and validator used for the retained
+Orekit 13.1.7 cross-read. Consult the recorded digests for the tested revision. The external OPM checks cover version,
 object ID, frame, maneuver count, Cartesian position/velocity, and covariance
 presence. The external OMM checks cover version, object ID, frame, mean-element
 theory, mean motion, eccentricity, inclination, and NORAD catalog ID. OEL-only

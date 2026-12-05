@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from sim.config.scenario.primitives import _as_dict
+from sim.config.scenario.primitives import _as_dict, _load_unique_yaml
 from sim.security import ConfigPathPolicy
 
 _AGENT_PRESET_KEYS = ("preset", "preset_yaml", "preset_path")
@@ -96,21 +96,15 @@ def _load_yaml_mapping(
     *,
     path_policy: ConfigPathPolicy | None = None,
 ) -> dict[str, Any]:
-    try:
-        import yaml  # type: ignore
-    except Exception as exc:
-        raise RuntimeError(
-            "PyYAML is required to load simulation YAML configs. Install with `pip install pyyaml`."
-        ) from exc
     if path_policy is None:
-        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        text = path.read_text(encoding="utf-8")
     else:
         _logical, text = path_policy.read_input_text(
             path,
             purpose=section_name,
             max_bytes=2_000_000,
         )
-        raw = yaml.safe_load(text) or {}
+    raw = _load_unique_yaml(text) or {}
     if not isinstance(raw, dict):
         raise ValueError(f"{section_name} YAML root must be a mapping/object.")
     return dict(raw)
@@ -179,7 +173,7 @@ def _resolve_agent_presets(
     if isinstance(objects_raw, dict):
         resolved_objects = {}
         for object_id, object_value in objects_raw.items():
-            resolved_objects[str(object_id)] = _resolve_agent_preset(
+            resolved_objects[object_id] = _resolve_agent_preset(
                 object_value,
                 role=f"objects.{object_id}",
                 base_dir=base_dir,

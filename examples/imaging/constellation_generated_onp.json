@@ -1,0 +1,38 @@
+{
+  "schema_version": "oel.imaging_constellation_optimization.v1",
+  "analysis_id": "coastal_generated_onp_fom",
+  "service": {
+    "window_s": 3600.0,
+    "required_fraction": 0.5,
+    "selector": "same_cells",
+    "semantics": "recorded"
+  },
+  "scenario_template": "coastal_three_mode.yaml",
+  "imaging_request": "coastal_stripmap_request.json",
+  "quality_request": "coastal_constellation_quality_request.json",
+  "propagation": {
+    "mode": "onp",
+    "initial_jd_utc": 2461041.5,
+    "model": "two_body"
+  },
+  "design_space": {
+    "patterns": ["walker_delta"],
+    "satellite_counts": [2],
+    "plane_counts": [1],
+    "phasing_values": [0],
+    "altitude_km_values": [550.0],
+    "inclination_deg_values": [53.0],
+    "raan_start_deg_values": [0.0],
+    "initial_phase_deg_values": [0.0]
+  },
+  "search": {
+    "method": "exhaustive",
+    "max_evaluations": 1,
+    "max_generated_candidates": 1,
+    "seed": 17
+  },
+  "cost_model": {
+    "fixed_cost": 0.0,
+    "satellite_unit_cost": 1.0
+  }
+}

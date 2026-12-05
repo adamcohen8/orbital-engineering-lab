@@ -52,7 +52,7 @@ When `outputs.review.enabled: true`, single-run outputs include:
 outputs/<scenario_name>/
   index.md
   master_run_summary.json
-  master_run_log.json
+  master_run_log.json   # optional full log
   review/
     run.sqlite
     schema.json
@@ -178,6 +178,10 @@ time, and a restoration command. Restore a logical database explicitly with:
 An unmanifested or changed gzip file is never accepted as review evidence.
 Plain `run.sqlite` remains preferred when both forms are present.
 
+Close readers and writers on the destination database before restoring it.
+Restore requires a destination with no SQLite WAL, shared-memory, or
+rollback-journal files, including when `--overwrite` is supplied.
+
 ### Partial single-run review slices
 
 Status: experimental.
@@ -198,12 +202,16 @@ The manifest records the source review digest, run/config identity, exact
 selection, retained row counts, slice digest, and a self-check digest. Slice
 times and sample indices retain
 their original values. Object filtering requires both objects for pair rows.
+Timed events without an object are included when the slice has no object filter.
 Run/config identity remains, while output and source file paths that would
 point back into the original workspace are cleared from `run_metadata`.
 Available families are `state`, `relative`, `control`, `fsw`, `access`, `events`,
 and `global_metrics`; global metrics describe the original full run, even when
-the slice window is narrow. Metadata stays for provenance. Artifact references,
-recovery, game, and orbital-analysis tables are omitted in this first version.
+the slice window is narrow. The `state` family includes planetary state,
+planetary attitude, and additional-gravity acceleration when available.
+The `access` family includes ground-segment records. Metadata stays for
+provenance. Artifact references, docking samples, recovery, game, and
+orbital-analysis tables are omitted.
 
 A slice is partial review evidence, never a replacement for a completed run or
 a continuation source. The normal `ReviewWorkspace.open` path deliberately does
@@ -234,6 +242,11 @@ schema or sample one row instead of guessing column names:
 The saved `review/schema.json` lists the tables available for that run. Common
 agent query recipes and column names are maintained in
 [`agent-review-queries.md`](agent-review-queries.md).
+
+JSON review-query output from the CLI and MCP encodes a non-finite float as
+`{"type": "nonfinite_float", "value": "inf"}`, with `"-inf"` or `"nan"`
+as applicable. SQL NULL is JSON `null`. The Python query API returns native
+SQLite values.
 
 Workflow review stores expose common tables such as `workflow_metadata`,
 `workflow_summary`, and `workflow_artifacts`, plus workflow-specific tables:
@@ -867,9 +880,9 @@ Compatibility rules:
   added. Breaking successors require an independent schema version and must
   preserve the supported 1.x read contract. See the
   [compatibility policy](compatibility-policy.md).
-- Schema `0.13` is independent of the OEL release number. Historical stores
-  retain their `pre_1_0_additive` metadata and remain readable through the
-  documented compatibility path; completed evidence is never rewritten.
+- The Earth single-run writer uses schema `0.14`, independently of the OEL
+  release number. Use each store's schema for the applicable table inventory.
+  Historical stores retain their original schema and compatibility metadata.
 - The authoritative stable-table inventory is `compatibility.stable_tables`
   in `schema.json`. It includes `run_metadata`, `objects`, `time_samples`,
   `object_state`, `relative_state`, `thrust`, `metrics`, `artifacts`, and
@@ -886,11 +899,10 @@ controller-benchmark review, and local output-folder inspection.
 
 Private-service extensions include:
 
-- Hosted/Manifold orchestration and retention,
+- orchestration and retention in Hosted OEL and the OEL Manifold,
 - provider-driven report assembly,
 - customer or governed data stores,
-- richer agent-assisted insight recipes,
-- large-run storage controls and compression.
+- richer agent-assisted insight recipes.
 
 Public review stores should not include private/customer data beyond what the
 user's scenario and deterministic outputs already contain. Public export rules

@@ -13,7 +13,8 @@ replayable evidence. Machine-readable records are defined by
 epoch, one ECI Cartesian state, a horizon no longer than 90 days, integration
 and output cadence, event-refinement controls, mass, drag area and coefficient,
 optional J2, one atmosphere record, and warning, disposal, and reentry
-altitudes. At most 500,000 integration steps and 200,000 output samples are
+altitudes. Cartesian position uses km and velocity uses km/s. Thresholds
+must satisfy `80 <= reentry < disposal < warning <= 2000` km. At most 500,000 integration steps and 200,000 output samples are
 accepted. Unknown, missing, non-finite, unbounded, Earth-intersecting, or
 internally inconsistent inputs fail validation.
 
@@ -31,11 +32,17 @@ The public atmosphere contract deliberately requires explicit inputs:
   65, 75, 100, 125, 150, 175, 200, 225, 250, or 275.
 
 The normalized result also retains the effective atmosphere altitude domain.
-Constant density is valid from the Earth surface upward; exponential density is
-bounded by its declared ceiling; USSA1976 and NRLMSISE-00 are bounded at 1000
-km; and Harris-Priester is strictly bounded to 110-2000 km. Initial osculating
-apogee and the declared reentry threshold must remain inside the selected
-model's domain.
+Constant density is valid from the Earth surface upward. Exponential density is
+bounded by its declared ceiling. The USSA1976 and NRLMSISE-00 lifetime models
+have an inclusive upper limit of 1000 km WGS84 geodetic altitude. Harris-Priester
+has an open WGS84 geodetic domain of 110–2000 km. Input validation checks initial
+osculating apogee and the declared reentry threshold against the selected model
+limits using geocentric altitude. For the three geodetic models, analysis also
+checks the actual altitude at the initial state and at every density evaluation,
+including intermediate RK4 stages. An out-of-domain evaluation returns an error.
+Warning, disposal, and reentry thresholds use geocentric altitude. A step that
+probes beyond the density domain can return an error before the analyzer can
+refine a geocentric stopping event.
 
 The workflow never silently retrieves current or historical space weather.
 Those scalar inputs are modeling assumptions bound into the normalized problem
@@ -73,7 +80,9 @@ A successful analysis has `status: completed` and exactly one outcome:
   or
 - `horizon_complete` means propagation reached the declared horizon.
 
-An unreached threshold is reported with `reached: false` and null timing. It is
+A warning or disposal threshold that is already met at the initial sample
+receives a time-zero event with disposition `initial_state_at_or_below`. An
+unreached threshold is reported with `reached: false` and null timing. It is
 not extrapolated. Invalid input, propagation failure, or failed replay returns
 an error and does not create completed scientific evidence.
 

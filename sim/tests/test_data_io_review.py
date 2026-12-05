@@ -13,7 +13,7 @@ from sim.data_io.cli import main
 from sim.data_io.contracts import DataIOError
 from sim.data_io.materialize import materialize_scenario
 from sim.data_io.products import opm_from_trajectory, tdm_from_measurements, trajectory_from_state_product
-from sim.data_io.review import read_review
+from sim.data_io.review import read_review, select_review_sample
 from sim.data_io.tables import export_review_table
 from sim.data_io.time import parse_time
 from sim.tests.data_io_helpers import make_review
@@ -62,6 +62,78 @@ def test_review_covariance_and_exact_selection_preserve_cross_terms(tmp_path):
     assert not any(row["calibrated"] for row in selection.receipt["covariance_dispositions"])
     message = opm_from_trajectory(selection.trajectory, sample_index=1)
     assert message.covariance.matrix[0][3] == 2e-7
+
+
+def test_exact_review_export_aligns_covariance_within_the_clock_tolerance(tmp_path):
+    run = make_review(tmp_path / "run", times=[0.0, 1.0, 2.0], covariance=True)
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute("UPDATE object_state_covariance SET time_s = 1.0000000005 WHERE sample_index = 1")
+
+    output = tmp_path / "state.opm"
+    export_review(run, output, format="opm-kvn", sample_index=1)
+    assert "COV_REF_FRAME" in output.read_text()
+
+
+def test_review_exports_use_si_elapsed_time_across_a_utc_leap(tmp_path):
+    run = make_review(tmp_path / "run", times=[86399, 86401, 86403], initial_jd_utc=2457753.5)
+    history = read_review(run, include_attitude=True)
+    assert history.trajectory.times_s.tolist() == [86399, 86402, 86404]
+    assert history.attitude.times_s.tolist() == history.trajectory.times_s.tolist()
+    for format in ("opm-kvn", "apm-kvn"):
+        output = tmp_path / format
+        export_review(run, output, format=format, sample_index=1)
+        assert "EPOCH = 2017-01-01T00:00:01" in output.read_text().splitlines()
+
+
+def test_narrow_review_interval_retrieves_only_selected_covariances(tmp_path):
+    run = make_review(tmp_path / "run", times=list(range(14_000)), covariance=True)
+    selection = read_review(run, start_s=30, stop_s=30)
+    assert selection.receipt["sample_indices"] == [30]
+    assert selection.receipt["covariance_sample_indices"] == [30]
+    assert selection.trajectory.covariance_times_s.tolist() == [30.0]
+
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute("UPDATE object_state_covariance SET time_s = 31 WHERE sample_index = 30")
+    with pytest.raises(DataIOError, match="Covariance and state sample epochs disagree"):
+        read_review(run, start_s=30, stop_s=30)
+
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute("DELETE FROM object_state_covariance WHERE sample_index = 30")
+    selection = read_review(run, start_s=30, stop_s=30)
+    assert selection.receipt["covariance_sample_indices"] == []
+    assert selection.trajectory.covariances is None
+
+
+def test_review_range_compares_numeric_bounds_in_api(tmp_path):
+    run = make_review(tmp_path / "run", times=[0, 9, 10, 11])
+    selected = read_review(run, start_s="9", stop_s="10")
+    assert selected.receipt["sample_indices"] == [1, 2]
+
+
+@pytest.mark.parametrize("selector", [{"sample_index": 1}, {"options": {"sample_index": 1}}])
+def test_exact_review_sample_keeps_only_its_covariance_and_disposition(tmp_path, selector):
+    run = make_review(tmp_path / "run", times=[0.0, 5e-10, 1.0], covariance=True)
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute(
+            "UPDATE object_state_covariance SET calibrated=1, calibration_scope='sample-1' WHERE sample_index=1"
+        )
+        conn.execute("DELETE FROM object_state_covariance WHERE sample_index=2")
+
+    history = read_review(run)
+    selected = select_review_sample(history, sample_index=1)
+    assert selected.receipt["sample_indices"] == [1]
+    assert selected.receipt["covariance_sample_indices"] == [1]
+    assert selected.receipt["covariance_dispositions"] == [{"calibrated": True, "scope": "sample-1"}]
+    assert selected.trajectory.covariance_times_s.tolist() == [5e-10]
+    assert selected.trajectory.metadata["review"] == selected.receipt
+    exported = export_review(run, tmp_path / "selected.json", format="trajectory-json", **selector)
+    assert exported["source"] == selected.receipt
+
+    final = select_review_sample(history, final=True)
+    assert final.receipt["sample_indices"] == [2]
+    assert final.receipt["covariance_sample_indices"] == []
+    assert final.receipt["covariance_dispositions"] == []
+    assert final.trajectory.covariances is None
 
 
 @pytest.mark.parametrize("fault", ["hash", "epoch", "frame", "order", "nan"])
@@ -157,6 +229,24 @@ def test_cli_exposes_the_same_separate_operations(tmp_path, capsys):
     assert "Refusing" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("format", ["opm-kvn", "apm-kvn"])
+def test_cli_sample_export_receipt_matches_epoch_and_covariance(tmp_path, capsys, format):
+    run = make_review(tmp_path / "run", covariance=True)
+    output = tmp_path / "sample.txt"
+    assert main(
+        ["export-review", str(run), str(output), "--format", format, "--start-s", "30", "--sample-index", "1"]
+    ) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert "EPOCH = 2024-01-01T00:01:00" in output.read_text().splitlines()
+    assert result["source"]["selected_row_index"] == 1
+    assert result["source"]["sample_indices"] == [2]
+    assert result["source"]["covariance_sample_indices"] == [2]
+    assert result["input_metadata"]["review"] == result["source"]
+    assert result["options"]["sample_index"] == 1
+    if format == "opm-kvn":
+        assert result["sample_index"] == 1
+
+
 def test_state_product_exports_preserve_product_quality_without_reexecution(tmp_path):
     product = ROOT / "sim/interchange/examples/state_estimate_accepted_current.json"
     trajectory = trajectory_from_state_product(product)
@@ -186,3 +276,39 @@ def test_synthetic_measurements_serialize_with_explicit_reduction_semantics():
     rows[0]["measurement_semantics"] = "raw"
     with pytest.raises(DataIOError, match="reduced-geometric"):
         tdm_from_measurements(rows, station_id="SITE", object_id="SAT")
+
+
+@pytest.mark.parametrize("format", ["csv", "json", "parquet"])
+def test_export_table_column_precision(tmp_path, format):
+    if format == "parquet":
+        pq = pytest.importorskip("pyarrow.parquet")
+    run = make_review(tmp_path / "source")
+    output = tmp_path / ("compact." + format)
+    sql = "SELECT 1.15 AS exact, -0.009 AS small, 1.234567890123 AS full, NULL AS missing"
+    args = ["export-table", str(run), str(output), "--query", sql, "--format", format,
+            "--column-decimal-places", "exact=2", "--column-decimal-places", "small=2"]
+    assert main(args) == 0
+    receipt = json.loads(output.with_name(output.name + ".receipt.json").read_text())
+    assert receipt["precision"] == {
+        "mode": "truncate_toward_zero", "column_decimal_places": {"small": 2, "exact": 2},
+    }
+    expected = [{"exact": 1.15, "small": 0.0, "full": 1.234567890123, "missing": None}]
+    if format == "json":
+        payload = json.loads(output.read_text())
+        assert payload["rows"] == expected
+        assert payload["precision"] == receipt["precision"]
+    elif format == "parquet":
+        table = pq.read_table(output)
+        assert table.to_pylist() == expected
+        assert json.loads(table.schema.metadata[b"oel.review-table"])["precision"] == receipt["precision"]
+    else:
+        assert output.read_text().splitlines()[1] == r"1.15,0.0,1.234567890123,\N"
+
+
+def test_export_table_precision_rejects_invalid_requests_even_on_empty_results(tmp_path):
+    run = make_review(tmp_path / "source")
+    for args in [{"column_decimal_places": {"typo": 2}}, {"decimal_places": -1},
+                 {"column_decimal_places": {"x": True}}, {"decimal_places": 325}]:
+        with pytest.raises(ValueError, match="precision override column|Decimal places"):
+            export_review_table(run, tmp_path / "output", query="SELECT 1.0 AS x WHERE 0", **args)
+        assert not (tmp_path / "output").exists()

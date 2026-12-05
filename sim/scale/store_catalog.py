@@ -212,25 +212,30 @@ def load_latest_tle_states(path: str | Path, *, object_ids: tuple[str, ...] = ()
     where = ""
     if object_ids:
         placeholders = ", ".join("?" for _ in object_ids)
-        where = f"WHERE object_id IN ({placeholders})"
+        where = f"AND object_id IN ({placeholders})"
         params.extend(object_ids)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
             SELECT object_id, digest, line1, line2, tle_epoch_jd_utc
-            FROM tle_history
-            {where}
-            ORDER BY object_id, tle_epoch_jd_utc DESC, created_utc DESC, rowid DESC
+            FROM (
+                SELECT object_id, digest, line1, line2, tle_epoch_jd_utc,
+                       ROW_NUMBER() OVER (
+                           PARTITION BY object_id
+                           ORDER BY tle_epoch_jd_utc DESC, created_utc DESC, rowid DESC
+                       ) AS row_number
+                FROM tle_history
+                WHERE 1 = 1
+                {where}
+            )
+            WHERE row_number = 1
+            ORDER BY object_id
             """,
             params,
         ).fetchall()
-    latest: dict[str, CurrentTLEState] = {}
-    for row in rows:
-        object_id = str(row[0])
-        if object_id in latest:
-            continue
-        latest[object_id] = CurrentTLEState(
-            object_id=object_id,
+    return {
+        str(row[0]): CurrentTLEState(
+            object_id=str(row[0]),
             od_solution_id="",
             input_digest=str(row[1]),
             line1=str(row[2]),
@@ -238,7 +243,8 @@ def load_latest_tle_states(path: str | Path, *, object_ids: tuple[str, ...] = ()
             tle_epoch_jd_utc=float(row[4]),
             mean_elements=ogp_mean_elements_to_mapping(parse_tle_lines(str(row[2]), str(row[3]))),
         )
-    return latest
+        for row in rows
+    }
 
 
 def current_ogp_elements(state: CurrentTLEState) -> TLEElements:

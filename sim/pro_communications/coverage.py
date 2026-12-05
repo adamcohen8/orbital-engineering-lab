@@ -256,14 +256,16 @@ def evaluate_pro_communications_coverage(
                 )
                 > 1.0e-9
             )
-            elevation = np.arcsin(
-                np.clip(np.einsum("ij,ij->i", centers.outward_normal_ecef, cell_to_source), -1.0, 1.0)
-            )
+            # The surface-normal/cell direction dot product drives both the
+            # elevation gate and the Earth-terminal off-axis angle.  Reuse
+            # the exact vector rather than evaluating the same contraction
+            # twice for every sample and cell.
+            normal_to_cell = np.einsum("ij,ij->i", centers.outward_normal_ecef, cell_to_source)
+            clipped_normal_to_cell = np.clip(normal_to_cell, -1.0, 1.0)
+            elevation = np.arcsin(clipped_normal_to_cell)
             source_direction_terminal = source_to_cell @ terminal_from_ecef[sample_index].T
             source_off_axis = np.arccos(np.clip(source_direction_terminal[:, 2], -1.0, 1.0))
-            earth_off_axis = np.arccos(
-                np.clip(np.einsum("ij,ij->i", centers.outward_normal_ecef, cell_to_source), -1.0, 1.0)
-            )
+            earth_off_axis = np.arccos(clipped_normal_to_cell)
             if config.direction == "spacecraft_to_earth":
                 tx_off_axis, rx_off_axis = source_off_axis, earth_off_axis
             else:

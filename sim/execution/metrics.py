@@ -6,6 +6,25 @@ from typing import Any
 import numpy as np
 
 
+def pearson_correlation(x: np.ndarray, y: np.ndarray) -> float:
+    """Return Pearson's r for paired finite values, or NaN if undefined."""
+    finite = np.isfinite(x) & np.isfinite(y)
+    x_finite, y_finite = x[finite], y[finite]
+    if x_finite.size < 3:
+        return float("nan")
+    if np.all(x_finite == x_finite[0]) or np.all(y_finite == y_finite[0]):
+        return float("nan")
+
+    def scaled_differences(values: np.ndarray) -> np.ndarray:
+        # Bound the magnitude with a power of two to preserve nearby values.
+        _, exponent = np.frexp(np.max(np.abs(values)))
+        scaled = np.ldexp(values, -int(exponent))
+        # Subtract the common offset before corrcoef centers the values.
+        return scaled - scaled[0]
+
+    return float(np.corrcoef(scaled_differences(x_finite), scaled_differences(y_finite))[0, 1])
+
+
 def _finite_range_km(a: np.ndarray, b: np.ndarray) -> np.ndarray:
     n_rel = int(min(a.shape[0], b.shape[0]))
     if n_rel <= 0:

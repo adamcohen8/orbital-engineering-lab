@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -28,6 +29,7 @@ from integrations.oel_mcp.interop import (
 )
 from integrations.oel_mcp.public_registry import PUBLIC_TOOL_CONTRACTS, public_contracts_for_profile
 from integrations.oel_mcp.resources import PUBLIC_RESOURCE_URIS, PUBLIC_SAVED_QUERY_NAMES, build_public_resource_catalog
+from integrations.oel_mcp.sdk_protocol import MCP_SDK_REVIEWED_VERSION, installed_sdk_version, interpreter_sdk_version
 
 ROOT = Path(__file__).resolve().parents[2]
 MCP_SDK_AVAILABLE = importlib.util.find_spec("mcp") is not None
@@ -132,6 +134,29 @@ def test_executable_resolution_preserves_virtual_environment_symlink(tmp_path: P
     launcher.symlink_to(base)
 
     assert _resolve_executable(str(launcher), "python") == launcher
+
+
+def test_sdk_version_probe_reads_metadata_in_its_child_environment(tmp_path: Path) -> None:
+    version = "2.99.0"
+    distribution = tmp_path / f"mcp-{version}.dist-info"
+    distribution.mkdir()
+    (distribution / "METADATA").write_text(f"Name: mcp\nVersion: {version}\n", encoding="utf-8")
+
+    assert interpreter_sdk_version(
+        sys.executable, cwd=ROOT, env={**os.environ, "PYTHONPATH": str(tmp_path)},
+    ) == version
+
+
+def test_sdk_version_probe_fails_closed_on_timeout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def timeout(command, **kwargs):
+        assert command[0] == sys.executable
+        assert kwargs["cwd"] == tmp_path
+        assert kwargs["timeout"] == 10
+        raise subprocess.TimeoutExpired(command, kwargs["timeout"])
+
+    monkeypatch.setattr(subprocess, "run", timeout)
+    with pytest.raises(RuntimeError, match="Could not measure the MCP SDK version"):
+        interpreter_sdk_version(sys.executable, cwd=tmp_path, env={})
 
 
 def test_interop_commit_marker_tolerates_generated_export_without_git(tmp_path: Path) -> None:
@@ -275,6 +300,8 @@ def test_official_sdk_conformance_uses_real_repeated_stdio_processes() -> None:
     report = run_sdk_stdio(ROOT, Path(sys.executable))
 
     assert report["status"] == "passed"
+    assert report["sdk_version"] == installed_sdk_version()
+    assert report["sdk_reviewed_version"] == MCP_SDK_REVIEWED_VERSION
     assert report["protocol_revision"] == "2026-07-28"
     assert report["tool_ids"] == list(PUBLIC_TOOL_IDS)
     assert report["error_handling"] == {

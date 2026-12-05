@@ -14,6 +14,23 @@ from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin
 from sim.estimation.augmented_dynamics import AugmentedONPDynamics
 
 
+def _next_step_epoch(time_s: float, duration_s: float, step_s: float, burn_time_s: float | None) -> float:
+    end_s = min(time_s + step_s, duration_s)
+    if burn_time_s is not None and time_s < burn_time_s < end_s:
+        return burn_time_s
+    return end_s
+
+
+def count_propagation_steps(duration_s: float, step_s: float, burn_time_s: float | None = None) -> int:
+    """Count the intervals traversed on a validated propagation time grid."""
+    time_s = 0.0
+    steps = 0
+    while time_s < duration_s:
+        time_s = _next_step_epoch(time_s, duration_s, step_s, burn_time_s)
+        steps += 1
+    return steps
+
+
 def dynamics(problem, obj):
     prop = OrbitPropagator(
         integrator="rk4", numeric_backend="python", plugins=[j2_plugin] if problem["force_model"] == "j2" else []
@@ -78,6 +95,7 @@ class UncertainHistory:
 
 def propagate(problem, obj, *, burn=None, covariance=True, state=None):
     dyn = dynamics(problem, obj)
+    burn_time_s = None if burn is None else burn["time_s"]
     x = np.array(obj["state_eci_km_km_s"] if state is None else state, dtype=float)
     p = np.array(obj["uncertainty"]["covariance"])
     ts, xs, ps, incoming, incoming_ps = [], [], [], [], []
@@ -99,9 +117,7 @@ def propagate(problem, obj, *, burn=None, covariance=True, state=None):
         incoming_ps.append(pre_p.tolist())
         if t >= problem["duration_s"]:
             break
-        end = min(t + problem["step_s"], problem["duration_s"])
-        if burn is not None and t < burn["time_s"] < end:
-            end = burn["time_s"]
+        end = _next_step_epoch(t, problem["duration_s"], problem["step_s"], burn_time_s)
         if covariance:
             x, phi, q = dyn.predict(x, t, end - t)
             p = dyn.stabilize(phi @ p @ phi.T + q)

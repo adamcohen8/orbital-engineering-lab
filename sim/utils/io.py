@@ -6,9 +6,9 @@ import math
 import os
 import sqlite3
 import stat
+from collections.abc import Callable
 from functools import lru_cache
 from importlib import import_module
-from json import dumps
 from json.encoder import encode_basestring_ascii
 from numbers import Integral, Real
 from pathlib import Path
@@ -246,14 +246,11 @@ def canonical_evidence_artifact_bytes(
     """
 
     source = Path(path)
-    evidence_root = Path(root).absolute()
-    artifact_paths = _unique_artifact_reference_suffixes(
-        tuple(item.relative_to(evidence_root).as_posix() for item in evidence_root.rglob("*") if item.is_file())
-    )
     content = read_regular_file_nofollow(source, max_bytes=max_bytes)
-    if source.suffix.lower() == ".sqlite":
-        return _canonical_sqlite_bytes(content, evidence_root, artifact_paths)
-    if source.suffix.lower() == ".json":
+    suffix = source.suffix.lower()
+    if suffix not in {".json", ".sqlite"}:
+        return content
+    if suffix == ".json":
         try:
             value = json.loads(
                 content.decode("utf-8"),
@@ -262,13 +259,19 @@ def canonical_evidence_artifact_bytes(
             )
         except (UnicodeDecodeError, ValueError):
             return content
-        normalized = _normalize_evidence_root(value, evidence_root, artifact_paths)
-        normalized = _normalize_nested_manifest_receipts(normalized)
-        return json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    return content
+
+    evidence_root = Path(root).absolute()
+    artifact_paths = _unique_artifact_reference_suffixes(
+        tuple(item.relative_to(evidence_root).as_posix() for item in evidence_root.rglob("*") if item.is_file())
+    )
+    normalize = _evidence_root_normalizer(evidence_root, artifact_paths)
+    if suffix == ".sqlite":
+        return _canonical_sqlite_bytes(content, normalize)
+    normalized = _normalize_nested_manifest_receipts(normalize(value))
+    return json.dumps(normalized, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
 
-def _canonical_sqlite_bytes(content: bytes, root: Path, artifact_paths: tuple[str, ...]) -> bytes:
+def _canonical_sqlite_bytes(content: bytes, normalize: Callable[[Any], Any]) -> bytes:
     connection = sqlite3.connect(":memory:")
     try:
         connection.deserialize(content)
@@ -282,13 +285,13 @@ def _canonical_sqlite_bytes(content: bytes, root: Path, artifact_paths: tuple[st
                 continue
             quoted = str(name).replace('"', '""')
             rows = connection.execute(f'SELECT * FROM "{quoted}"').fetchall()
-            normalized_rows = [_normalize_evidence_root(list(row), root, artifact_paths) for row in rows]
+            normalized_rows = [normalize(row) for row in rows]
             normalized_rows.sort(
                 key=lambda row: json.dumps(row, sort_keys=True, separators=(",", ":"), allow_nan=False)
             )
             tables[str(name)] = normalized_rows
         payload = {
-            "schema": _normalize_evidence_root([list(row) for row in schema_rows], root, artifact_paths),
+            "schema": normalize(schema_rows),
             "tables": tables,
         }
         return json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
@@ -340,33 +343,45 @@ def _normalize_nested_manifest_receipts(value: Any) -> Any:
     return {**value, "files": [{"path": item["path"]} for item in files]}
 
 
-def _normalize_evidence_root(value: Any, root: Path, artifact_paths: tuple[str, ...]) -> Any:
-    if isinstance(value, str):
-        prefix = str(root)
-        atomic_prefix = str(root.parent / f".{root.name}.building-")
-        is_owned_path = value == prefix or value.startswith(prefix + os.sep) or value.startswith(atomic_prefix)
-        if os.path.isabs(value) and is_owned_path:
-            for relative in artifact_paths:
-                suffix = os.sep + relative.replace("/", os.sep)
-                if value.endswith(suffix):
-                    return "$EVIDENCE_ROOT/" + relative
-        if value == prefix or value.startswith(prefix + os.sep):
-            return "$EVIDENCE_ROOT" + value[len(prefix) :]
+def _evidence_root_normalizer(root: Path, artifact_paths: tuple[str, ...]) -> Callable[[Any], Any]:
+    prefix = str(root)
+    descendant_prefix = prefix + os.sep
+    atomic_prefix = str(root.parent / f".{root.name}.building-")
+    suffixes = tuple((os.sep + relative.replace("/", os.sep), relative) for relative in artifact_paths)
+
+    def normalize(value: Any) -> Any:
+        if isinstance(value, str):
+            is_root_path = value == prefix or value.startswith(descendant_prefix)
+            if (is_root_path or value.startswith(atomic_prefix)) and os.path.isabs(value):
+                for suffix, relative in suffixes:
+                    if value.endswith(suffix):
+                        return "$EVIDENCE_ROOT/" + relative
+            if is_root_path:
+                return "$EVIDENCE_ROOT" + value[len(prefix) :]
+            return value
+        # Scientific SQLite rows usually contain numeric scalars and NULLs.
+        # These pass through unchanged without testing each container type.
+        value_type = type(value)
+        if value_type is float or value_type is int or value is None:
+            return value
+        if isinstance(value, dict):
+            return {str(key): normalize(item) for key, item in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [normalize(item) for item in value]
+        if isinstance(value, bytes):
+            return {"$bytes_hex": value.hex()}
         return value
-    if isinstance(value, dict):
-        return {
-            str(key): _normalize_evidence_root(item, root, artifact_paths)
-            for key, item in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_normalize_evidence_root(item, root, artifact_paths) for item in value]
-    if isinstance(value, bytes):
-        return {"$bytes_hex": value.hex()}
-    return value
+
+    return normalize
 
 
 def json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (str, bool)):
+    value_type = type(value)
+    if value_type is float:
+        return value if math.isfinite(value) else None
+    if value is None or value_type is int or value_type is str or value_type is bool:
+        return value
+    if isinstance(value, (str, bool)):
         return value
     if isinstance(value, Path):
         return str(value)
@@ -474,6 +489,20 @@ def _iter_json_safe(value: Any, *, indent: int | str | None = None):
     def float_text(item: float) -> str:
         return float.__repr__(item) if math.isfinite(item) else "null"
 
+    @lru_cache(maxsize=32)
+    def primitive_group_format(level: int) -> tuple[json.JSONEncoder, str, str]:
+        prefix = "" if indent_text is None else "\n" + indent_text * (level + 1)
+        separators = (",", ":") if indent_text is None else ("," + prefix, ": ")
+        suffix = "" if indent_text is None else "\n" + indent_text * level
+        return json.JSONEncoder(separators=separators, allow_nan=False), prefix, suffix
+
+    def encode_primitive_group(item: list | dict, level: int) -> str:
+        encoder, prefix, suffix = primitive_group_format(0 if indent_text is None else level)
+        encoded = encoder.encode(item)
+        if indent_text is None:
+            return encoded
+        return encoded[0] + prefix + encoded[1:-1] + suffix + encoded[-1]
+
     def encode(item: Any, level: int):
         item = scalar(item)
         if isinstance(item, str):
@@ -497,12 +526,7 @@ def _iter_json_safe(value: Any, *, indent: int | str | None = None):
                     None if type(child) is float and not math.isfinite(child) else child
                     for child in item
                 ]
-                if indent_text is None:
-                    yield dumps(clean, separators=(",", ":"), allow_nan=False)
-                else:
-                    prefix = "\n" + indent_text * (level + 1)
-                    encoded = dumps(clean, separators=("," + prefix, ": "), allow_nan=False)
-                    yield "[" + prefix + encoded[1:-1] + "\n" + indent_text * level + "]"
+                yield encode_primitive_group(clean, level)
                 return
             marker = id(item)
             if marker in markers:
@@ -548,12 +572,7 @@ def _iter_json_safe(value: Any, *, indent: int | str | None = None):
                         key: None if type(child) is float and not math.isfinite(child) else child
                         for key, child in normalized_items.items()
                     }
-                    if indent_text is None:
-                        yield dumps(clean, separators=(",", ":"), allow_nan=False)
-                    else:
-                        prefix = "\n" + indent_text * (level + 1)
-                        encoded = dumps(clean, separators=("," + prefix, ": "), allow_nan=False)
-                        yield "{" + prefix + encoded[1:-1] + "\n" + indent_text * level + "}"
+                    yield encode_primitive_group(clean, level)
                     return
                 yield "{"
                 child_level = level + 1

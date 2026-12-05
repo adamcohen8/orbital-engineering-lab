@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import importlib.util
 import json
 import os
 import subprocess
@@ -17,6 +16,7 @@ import yaml
 
 from sim.project_version import installed_project_version, source_project_version
 
+from . import parser as _parser
 from .contracts import load_json_object
 from .manager import (
     _record_path,
@@ -43,6 +43,9 @@ from .resources import quickstart_config_path, resource_path
 from .state import StateLock, atomic_write_json, atomic_write_text, read_state
 from .workspace import (
     WORKSPACE_FILENAME,
+    _register_workspace_unlocked,
+    _workspace_identifier,
+    _workspace_registry_slot,
     apply_migration,
     audit_workspace,
     init_workspace,
@@ -149,8 +152,10 @@ def _engine_lease(paths: InstallationPaths, version: str | None, disposition: st
     finally:
         assert lease is not None
         try:
-            with StateLock(paths.transaction_lock, operation=f"release-lease:{version}"):
-                lease.unlink()
+            # Cleanup holds the lock while checking for leases. Concurrent
+            # removal of this unique file can only make it retain a version
+            # whose process has already exited.
+            lease.unlink(missing_ok=True)
         except OSError:
             pass
 
@@ -180,10 +185,12 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
         environment["OEL_ENGINE_EDITION"] = str(record.get("edition", "unknown"))
         environment["OEL_RELEASE_MANIFEST_SHA256"] = str(record.get("release_manifest_sha256", ""))
         environment["OEL_INSTALLATION_TRANSACTION_ID"] = str(record.get("transaction_id", ""))
+    workspace_root = None
     if workspace_path is not None:
-        environment["OEL_WORKSPACE_ROOT"] = str(workspace_path.parent)
         workspace = load_workspace(workspace_path)
-        environment["OEL_OUTPUT_ROOT"] = str(Path(workspace["root"]) / workspace["paths"]["outputs"])
+        workspace_root = Path(workspace["root"])
+        environment["OEL_WORKSPACE_ROOT"] = str(workspace_root)
+        environment["OEL_OUTPUT_ROOT"] = str(workspace_root / workspace["paths"]["outputs"])
     else:
         environment["OEL_OUTPUT_ROOT"] = str(paths.data_root / "outputs")
     if command == "trainer":
@@ -211,13 +218,13 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
         argv = [str(python), "-m", "sim.orbit_lifetime", *arguments]
     elif command == "fsw":
         argv = [str(python), "-m", "sim.fsw_authoring"]
-        if workspace_path is not None:
-            argv.extend(["--workspace-root", str(workspace_path.parent)])
+        if workspace_root is not None:
+            argv.extend(["--workspace-root", str(workspace_root)])
         argv.extend(arguments)
     elif command == "fswdk":
         argv = [str(python), "-m", "sim.fswdk"]
-        if workspace_path is not None:
-            argv.extend(["--workspace-root", str(workspace_path.parent)])
+        if workspace_root is not None:
+            argv.extend(["--workspace-root", str(workspace_root)])
         argv.extend(arguments)
     elif command == "mcp":
         argv = [str(python), "-m", "integrations.oel_mcp", *arguments]
@@ -233,7 +240,7 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
             "import runpy; runpy.run_module(sys.argv.pop(1), run_name='__main__', alter_sys=True)"
         )
         argv = [str(python), "-I", "-B", "-c", bootstrap, str(source), argv[2], *argv[3:]]
-    execution_cwd = workspace_path.parent if workspace_path is not None else Path.cwd()
+    execution_cwd = workspace_root if workspace_root is not None else Path.cwd()
     if command == "trainer":
         execution_cwd = paths.data_root
         execution_cwd.mkdir(parents=True, exist_ok=True)
@@ -246,6 +253,9 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
 def _write_workspace_pin(workspace_path: Path, version: str, *, paths: InstallationPaths) -> dict[str, Any]:
     with StateLock(paths.transaction_lock, operation=f"workspace-pin:{version}"):
         workspace = load_workspace(workspace_path)
+        _workspace_registry_slot(
+            paths.workspaces_state, workspace_id=workspace["workspace_id"], root=Path(workspace["root"]),
+        )
         manifest_path = Path(workspace["manifest_path"])
         pin_state_path = Path(workspace["root"]) / ".oel" / "pins.json"
         originals = {
@@ -265,20 +275,7 @@ def _write_workspace_pin(workspace_path: Path, version: str, *, paths: Installat
         try:
             atomic_write_text(manifest_path, yaml.safe_dump(raw, sort_keys=False))
             atomic_write_json(pin_state_path, pin_state)
-            refreshed = load_workspace(workspace_path)
-            registry = read_state(
-                paths.workspaces_state,
-                default={"schema_version": "oel.workspace-registry.v1", "workspaces": {}},
-            )
-            items = dict(registry.get("workspaces", {}) or {})
-            items[refreshed["workspace_id"]] = {
-                "path": refreshed["root"],
-                "manifest_sha256": refreshed["manifest_sha256"],
-                "locked_version": version,
-                "registered_at": utc_now(),
-            }
-            registry.update({"schema_version": "oel.workspace-registry.v1", "workspaces": items})
-            atomic_write_json(paths.workspaces_state, registry)
+            _register_workspace_unlocked(workspace_path, registry_path=paths.workspaces_state)
         except Exception:
             for target, text in originals.items():
                 if text is None:
@@ -300,138 +297,33 @@ def _workspace_rollback(workspace_path: Path, *, paths: InstallationPaths) -> di
     return _write_workspace_pin(workspace_path, previous, paths=paths)
 
 
-def _fswdk_available() -> bool:
-    """Return whether this installed edition includes the private FSWDK CLI."""
-
-    return _optional_module_available("sim.fswdk")
-
-
-def _optional_module_available(name: str) -> bool:
-    try:
-        spec = importlib.util.find_spec(name)
-    except (ImportError, ModuleNotFoundError, ValueError):
-        return False
-    if spec is None or spec.origin is None:
-        return False
-    package_root = Path(__file__).resolve().parents[1]
-    try:
-        return Path(spec.origin).resolve().is_relative_to(package_root)
-    except (OSError, RuntimeError, ValueError):
-        return False
-
-
-def _dispatch_commands() -> tuple[str, ...]:
-    commands = ["sim", "review", "io", "data", "runs", "study", "power", "lifetime", "fsw", "hosted", "trainer"]
-    if _fswdk_available():
-        commands.append("fswdk")
-    if _optional_module_available("sim.spacecraft_twin"):
-        commands.append("twin")
-    commands.append("mcp")
-    return tuple(commands)
-
-
-def _installation_editions() -> tuple[str, ...]:
-    return ("public", "pro") if pro_installation_available() else ("public",)
-
-
-def _build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Install, update, and run Orbital Engineering Lab.")
-    parser.add_argument("--data-root", type=Path, help="Override the managed OEL data root.")
-    parser.add_argument("--config-root", type=Path, help="Override the managed OEL config root.")
-    parser.add_argument("--workspace", type=Path, help="Explicit OEL workspace or workspace manifest.")
-    sub = parser.add_subparsers(dest="command", required=True)
-    installation_editions = _installation_editions()
-    for name in _dispatch_commands():
-        command = sub.add_parser(name, add_help=False)
-        command.add_argument("arguments", nargs=argparse.REMAINDER)
-    sub.add_parser("doctor")
-    sub.add_parser("version")
-    support = sub.add_parser("support-receipt")
-    support.add_argument("output", type=Path)
-
-    update = sub.add_parser("update")
-    update_sub = update.add_subparsers(dest="update_command", required=True)
-    update_sub.add_parser("status").add_argument("--full", action="store_true")
-    check = update_sub.add_parser("check")
-    check.add_argument("--channel-url")
-    check.add_argument("--public-keys", type=Path)
-    check.add_argument("--edition", choices=installation_editions, default="public")
-    check.add_argument("--channel", choices=("stable", "preview"), default="stable")
-    download = update_sub.add_parser("download")
-    download.add_argument("manifest_url")
-    download.add_argument("--public-keys", type=Path)
-    install = update_sub.add_parser("install")
-    install.add_argument("manifest", help="Local signed manifest path, or 'latest' for the configured channel.")
-    install.add_argument("--public-keys", type=Path)
-    install.add_argument("--profile", default=None, help="Dependency profile; defaults to the active installation profile.")
-    install.add_argument("--channel-url")
-    install.add_argument("--edition", choices=installation_editions, default="public")
-    install.add_argument("--channel", choices=("stable", "preview"), default="stable")
-    install.add_argument("--developer-unsigned", action="store_true")
-    install.add_argument("--no-runtime", action="store_true", help=argparse.SUPPRESS)
-    bundle = update_sub.add_parser("install-bundle")
-    bundle.add_argument("bundle", type=Path)
-    bundle.add_argument("--public-keys", type=Path)
-    bundle.add_argument("--profile", default="core")
-    bundle.add_argument("--developer-unsigned", action="store_true")
-    bundle.add_argument("--no-runtime", action="store_true", help=argparse.SUPPRESS)
-    activate_parser = update_sub.add_parser("activate")
-    activate_parser.add_argument("version")
-    update_sub.add_parser("rollback")
-    cleanup_parser = update_sub.add_parser("cleanup")
-    cleanup_parser.add_argument("--apply", action="store_true")
-    cleanup_parser.add_argument("--keep", type=int, default=2)
-    uninstall_parser = update_sub.add_parser("uninstall")
-    uninstall_parser.add_argument("version")
-    uninstall_parser.add_argument("--apply", action="store_true")
-    recover = update_sub.add_parser("recover-lock")
-    recover.add_argument("--stale-after-s", type=float, default=3600.0)
-    rotate = update_sub.add_parser("rotate-trusted-keys")
-    rotate.add_argument("registry", type=Path)
-    rotate.add_argument("--current-keys", type=Path)
-    configure = update_sub.add_parser("configure-channel")
-    configure.add_argument("channel_url")
-    configure.add_argument("--edition", choices=("public",), default="public")
-    configure.add_argument("--channel", choices=("stable", "preview"), default="stable")
-
-    workspace = sub.add_parser("workspace")
-    workspace_sub = workspace.add_subparsers(dest="workspace_command", required=True)
-    init = workspace_sub.add_parser("init")
-    init.add_argument("path", type=Path)
-    init.add_argument("--id")
-    init.add_argument("--engine-version")
-    init.add_argument("--engine-requirement")
-    init.add_argument("--quickstart-config", type=Path)
-    register = workspace_sub.add_parser("register")
-    register.add_argument("path", type=Path)
-    status = workspace_sub.add_parser("status")
-    status.add_argument("path", type=Path, nargs="?")
-    audit = workspace_sub.add_parser("check")
-    audit.add_argument("path", type=Path)
-    audit.add_argument("--against", required=True)
-    audit.add_argument("--release-manifest", type=Path)
-    migrate = workspace_sub.add_parser("migrate")
-    migrate.add_argument("path", type=Path, nargs="?")
-    migrate.add_argument("--to")
-    migrate.add_argument("--release-manifest", type=Path)
-    migrate.add_argument("--apply-plan", type=Path)
-    use = workspace_sub.add_parser("use")
-    use.add_argument("path", type=Path)
-    use.add_argument("version")
-    rollback_parser = workspace_sub.add_parser("rollback")
-    rollback_parser.add_argument("path", type=Path)
-    template = workspace_sub.add_parser("template-check")
-    template.add_argument("path", type=Path)
-    template.add_argument("--target-manifest", type=Path, required=True)
-    template.add_argument("--template-root", type=Path, required=True)
-    return parser
-
-
 def _paths(args: argparse.Namespace) -> InstallationPaths:
     defaults = InstallationPaths.default()
     return InstallationPaths(
         (args.data_root or defaults.data_root).expanduser().resolve(),
         (args.config_root or defaults.config_root).expanduser().resolve(),
+    )
+
+
+def _optional_module_available(name: str) -> bool:
+    return _parser._optional_module_available(name)
+
+
+def _fswdk_available() -> bool:
+    return _optional_module_available("sim.fswdk")
+
+
+def _dispatch_commands() -> tuple[str, ...]:
+    def available(name: str) -> bool:
+        return _fswdk_available() if name == "sim.fswdk" else _optional_module_available(name)
+
+    return _parser.dispatch_commands(available)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    return _parser.build_parser(
+        dispatch_commands_fn=_dispatch_commands,
+        installation_editions_fn=lambda: ("public", "pro") if pro_installation_available() else ("public",),
     )
 
 
@@ -443,14 +335,14 @@ def _split_dispatch_argv(argv: list[str]) -> tuple[list[str], list[str] | None]:
     index = 0
     while index < len(argv):
         token = argv[index]
-        if token in value_options:
-            index += 2
-            continue
-        if any(token.startswith(f"{option}=") for option in value_options):
-            index += 1
+        flag, equals, _ = token.partition("=")
+        if flag.startswith("--") and len(flag) > 2 and any(option.startswith(flag) for option in value_options):
+            index += 1 if equals else 2
             continue
         if token in dispatch:
             return argv[: index + 1], argv[index + 1 :]
+        if not token.startswith("-"):
+            break
         index += 1
     return argv, None
 
@@ -574,15 +466,19 @@ def main(argv: list[str] | None = None) -> int:
                 engine_version = args.engine_version
                 if engine_version is None:
                     engine_version, _, _, _ = _selected_engine(paths, None)
-                payload = init_workspace(
-                    args.path,
-                    workspace_id=args.id,
-                    engine_version=engine_version,
-                    engine_requirement=args.engine_requirement,
-                    quickstart_config=quickstart,
-                    example_configs=(resource_path("configs", "acceptance_relative_coast.yaml"),),
-                )
-                register_workspace(args.path, registry_path=paths.workspaces_state, lock_path=paths.transaction_lock)
+                root = args.path.expanduser().resolve()
+                identifier = _workspace_identifier(root, args.id)
+                with StateLock(paths.transaction_lock, operation="init-workspace"):
+                    _workspace_registry_slot(paths.workspaces_state, workspace_id=identifier.strip(), root=root)
+                    payload = init_workspace(
+                        root,
+                        workspace_id=identifier,
+                        engine_version=engine_version,
+                        engine_requirement=args.engine_requirement,
+                        quickstart_config=quickstart,
+                        example_configs=(resource_path("configs", "acceptance_relative_coast.yaml"),),
+                    )
+                    _register_workspace_unlocked(root, registry_path=paths.workspaces_state)
             elif command == "register":
                 payload = register_workspace(
                     args.path, registry_path=paths.workspaces_state, lock_path=paths.transaction_lock
@@ -598,7 +494,8 @@ def main(argv: list[str] | None = None) -> int:
                 payload = audit_workspace(args.path, target_version=args.against, release_manifest=release)
             elif command == "migrate":
                 if args.apply_plan:
-                    payload = apply_migration(args.apply_plan)
+                    with StateLock(paths.transaction_lock, operation="workspace-migration"):
+                        payload = apply_migration(args.apply_plan, registry_path=paths.workspaces_state)
                 else:
                     if args.path is None or not args.to:
                         raise ValueError("workspace migrate requires PATH and --to, or --apply-plan PLAN.")
@@ -625,7 +522,7 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             _print(payload)
             return 0
-    except (FileExistsError, FileNotFoundError, RuntimeError, ValueError) as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         _print({"status": "failed", "error": {"type": type(exc).__name__, "message": str(exc)}})
         return 2
     return 0

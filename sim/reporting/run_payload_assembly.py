@@ -17,6 +17,10 @@ if TYPE_CHECKING:
     from sim.single_run import _SingleRunEngine
 
 
+class _DynamicHistoryModeError(RuntimeError):
+    """A full-history payload request rejected before running the engine."""
+
+
 @dataclass(frozen=True)
 class _SingleRunPayloadParts:
     n_used: int
@@ -31,6 +35,7 @@ class _SingleRunPayloadParts:
     knowledge_measurement_hist: dict[str, dict[str, np.ndarray]]
     rocket_metrics: dict[str, np.ndarray]
     reentry_metrics: dict[str, dict[str, np.ndarray]]
+    heating_metrics: dict[str, dict[str, np.ndarray]]
     thrust_stats: dict[str, dict[str, Any]]
 
 
@@ -50,23 +55,48 @@ class SingleRunPayloadAssembler:
         engine = self.engine
         if not bool(engine.terminated_early) or engine.termination_time_s is None:
             return rows
-        cutoff = float(engine.termination_time_s) + 1.0e-12
+        termination_time_s = float(engine.termination_time_s)
+        cutoff = termination_time_s + 1.0e-12
         retained: list[dict[str, Any]] = []
         for row in rows:
+            raw_time_s = row.get("t_s", row.get("time_s"))
             try:
-                row_time_s = float(dict(row).get("t_s"))
-            except (TypeError, ValueError):
+                row_time_s = float(raw_time_s)
+            except (TypeError, ValueError, OverflowError):
+                # Keep opaque debug records, matching the historical
+                # malformed/absent timestamp behavior.
                 retained.append(row)
                 continue
-            if row_time_s <= cutoff:
-                clipped = dict(row)
-                for key in ("interval_end_t_s", "end_t_s"):
-                    try:
-                        if key in clipped and float(clipped[key]) > cutoff:
-                            clipped[key] = float(engine.termination_time_s)
-                    except (TypeError, ValueError):
-                        pass
-                retained.append(clipped)
+            # ``time_s`` belongs to command records and was not inspected by
+            # the old bridge-only filter. Preserve that behavior for its
+            # nonfinite values; ``t_s`` keeps the original <= semantics.
+            if "t_s" not in row and not np.isfinite(row_time_s):
+                retained.append(row)
+                continue
+            if not row_time_s <= cutoff:
+                continue
+            event = dict(row)
+            clipped_end = False
+            for key in (
+                "interval_end_t_s",
+                "interval_end_time_s",
+                "end_t_s",
+            ):
+                try:
+                    if key in event and float(event[key]) > cutoff:
+                        event[key] = termination_time_s
+                        clipped_end = True
+                except (TypeError, ValueError, OverflowError):
+                    pass
+            if clipped_end:
+                for key in ("dt_s", "duration_s"):
+                    if key in event:
+                        try:
+                            if np.isfinite(float(event[key])) and np.isfinite(row_time_s):
+                                event[key] = max(termination_time_s - row_time_s, 0.0)
+                        except (TypeError, ValueError, OverflowError):
+                            pass
+            retained.append(event)
         return retained
 
     def build_parts(self) -> _SingleRunPayloadParts:
@@ -109,6 +139,10 @@ class SingleRunPayloadAssembler:
         reentry_metrics_out = {
             object_id: {key: hist[:n_used] for key, hist in metrics.items()}
             for object_id, metrics in getattr(engine, "reentry_metric_hists", {}).items()
+        }
+        heating_metrics_out = {
+            oid: {key: hist[:n_used] for key, hist in metrics.items()}
+            for oid, metrics in getattr(engine, "heating_metric_hists", {}).items()
         }
         termination_time_s = getattr(engine, "termination_time_s", None)
         if (
@@ -159,6 +193,13 @@ class SingleRunPayloadAssembler:
                 object_id: {key: interpolate_last(hist) for key, hist in metrics.items()}
                 for object_id, metrics in reentry_metrics_out.items()
             }
+            for metrics in heating_metrics_out.values():
+                for key, hist in metrics.items():
+                    metrics[key] = interpolate_last(hist)
+                # Integrate only to the clipped endpoint on the retained timeline.
+                rate = metrics["heat_rate_w_m2"]
+                load = metrics["heat_load_j_m2"]
+                load[-1] = load[-2] + (t_out[-1] - t_out[-2]) * 0.5 * (rate[-2] + rate[-1])
         contact = getattr(engine, "rocket_terminal_state", None)
         if contact is not None:
             aid = contact["object_id"]
@@ -214,6 +255,7 @@ class SingleRunPayloadAssembler:
             knowledge_measurement_hist=knowledge_measurements_out,
             rocket_metrics=rocket_metrics_out,
             reentry_metrics=reentry_metrics_out,
+            heating_metrics=heating_metrics_out,
             thrust_stats=thrust_stats,
         )
 
@@ -241,6 +283,7 @@ class SingleRunPayloadAssembler:
 
         payload = build_single_run_payload(
             SingleRunPayloadContext(
+                heating_metrics=parts.heating_metrics,
                 cfg=engine.cfg,
                 planetary_environment=getattr(engine, "planetary_environment", None),
                 planetary_force_plans={oid: agent.dynamics.orbit_propagator.plan for oid, agent in engine.agents.items()} if getattr(engine, "planetary_environment", None) is not None else None,
@@ -362,7 +405,7 @@ class SingleRunPayloadAssembler:
 
     def ensure_full_history_allowed(self) -> None:
         if self.engine.history_mode == "dynamic":
-            raise RuntimeError("Dynamic history mode is only supported for step-driven game sessions.")
+            raise _DynamicHistoryModeError("Dynamic history mode is only supported for step-driven game sessions.")
 
     def build_run_payload(self) -> dict[str, Any]:
         self.ensure_full_history_allowed()
@@ -386,6 +429,7 @@ class SingleRunPayloadAssembler:
                 knowledge_measurement_hist=parts.knowledge_measurement_hist,
                 rocket_metrics=parts.rocket_metrics,
                 reentry_metrics=parts.reentry_metrics,
+                heating_metrics=parts.heating_metrics,
                 bridge_hist={
                     key: self._events_through_termination(rows) for key, rows in engine.bridge_hist.items()
                 },

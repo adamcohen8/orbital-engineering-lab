@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
-from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping, transform_position
+from sim.dynamics.orbit.frames import (
+    FRAME_MODEL_SIMPLE_GMST,
+    FrameContext,
+    eci_to_ecef_rotation_context,
+    frame_context_from_mapping,
+)
 
 
 def ground_track_from_eci_history(
@@ -32,8 +39,20 @@ def ground_track_from_eci_history(
     lon = np.zeros(n)
     alt = np.zeros(n)
     frame_ctx = frame_context or frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source="ground_track")
+    if n and frame_ctx.model == FRAME_MODEL_SIMPLE_GMST:
+        warnings.warn(
+            "Ground track uses simple_gmst, which omits precession and nutation. For J2000 ECI "
+            "histories, including OGP, this can displace the track by tens of kilometers. "
+            "For an epoch-referenced track, set simulator.initial_jd_utc and configure "
+            "iau76_80_eop with an EOP file or manual Earth-orientation values.",
+            UserWarning,
+            stacklevel=2,
+        )
     for k in range(n):
-        r_ecef = transform_position(r_hist[k, :], "eci", "ecef", t_s=float(tt[k]), context=frame_ctx)
+        # This routine always consumes ECI samples and emits ECEF samples.
+        # Resolve that fixed route directly instead of re-normalizing the two
+        # frame names through the general transform dispatcher for every row.
+        r_ecef = eci_to_ecef_rotation_context(float(tt[k]), frame_ctx) @ r_hist[k, :]
         r_norm = float(np.linalg.norm(r_ecef))
         if r_norm <= 0.0:
             lat[k] = 0.0
@@ -41,7 +60,7 @@ def ground_track_from_eci_history(
             alt[k] = -EARTH_RADIUS_KM
             continue
         x, y, z = r_ecef
-        lat[k] = np.degrees(np.arcsin(np.clip(z / r_norm, -1.0, 1.0)))
+        lat[k] = np.degrees(np.arctan2(z, np.hypot(x, y)))
         lon[k] = np.degrees(np.arctan2(y, x))
         alt[k] = r_norm - EARTH_RADIUS_KM
 
@@ -57,19 +76,33 @@ def split_ground_track_dateline(
     """
     Insert NaNs at large longitude jumps to avoid map lines crossing the plot.
     """
+    lon, lat, _ = _split_ground_track_dateline(lon_deg, lat_deg, jump_threshold_deg)
+    return lon, lat
+
+
+def _split_ground_track_dateline(
+    lon_deg: np.ndarray,
+    lat_deg: np.ndarray,
+    jump_threshold_deg: float = 180.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return the split line and the rendered index of each source sample."""
+
     lon = np.array(lon_deg, dtype=float).reshape(-1)
     lat = np.array(lat_deg, dtype=float).reshape(-1)
     if lon.size != lat.size:
         raise ValueError("lon_deg and lat_deg must have same length.")
     if lon.size == 0:
-        return lon, lat
+        return lon, lat, np.array([], dtype=int)
     out_lon = [float(lon[0])]
     out_lat = [float(lat[0])]
+    sample_indices = np.empty(lon.size, dtype=int)
+    sample_indices[0] = 0
     thr = float(abs(jump_threshold_deg))
     for k in range(1, lon.size):
         if abs(float(lon[k] - lon[k - 1])) > thr:
             out_lon.append(np.nan)
             out_lat.append(np.nan)
+        sample_indices[k] = len(out_lon)
         out_lon.append(float(lon[k]))
         out_lat.append(float(lat[k]))
-    return np.array(out_lon, dtype=float), np.array(out_lat, dtype=float)
+    return np.array(out_lon, dtype=float), np.array(out_lat, dtype=float), sample_indices

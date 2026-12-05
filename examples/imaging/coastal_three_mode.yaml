@@ -1,0 +1,62 @@
+schema_version: oel.scenario.v1
+scenario_name: coastal_three_mode_imaging
+scenario_description: >-
+  Compact deterministic trajectory fixture for post-processed EO, stripmap
+  SAR, and spotlight SAR imaging analyses.
+metadata:
+  owner: public
+  public_surface: public-example
+  support_level: experimental
+  notes: >-
+    This scenario records the trajectory and achieved attitude. Imaging is
+    derived after propagation so payload and acquisition assumptions can be
+    changed without rerunning the orbit.
+objects:
+  coastal_imager:
+    kind: satellite
+    enabled: true
+    role: imaging_source
+    specs:
+      mass_kg: 250.0
+    initial_state:
+      # Inclined civilian imaging orbit.  The first pass crosses the Gulf
+      # coastal scene near 16 N, 95 W rather than tracing an equatorial line.
+      position_eci_km: [6688.108935471, 0.0, 1600.613633782]
+      velocity_eci_km_s: [-0.711123104, 6.980033100, 2.952957455]
+      attitude_quat_bn: [1.0, 0.0, 0.0, 0.0]
+      angular_rate_body_rad_s: [0.0, 0.0, 0.0]
+    flight_software:
+      stack: fsw.passive
+      hardware_profile: hardware.passive.v1
+      params: {}
+simulator:
+  duration_s: 7200.0
+  dt_s: 2.0
+  initial_jd_utc: 2461041.5
+  dynamics:
+    orbit:
+      model: two_body
+    attitude:
+      enabled: true
+      attitude_substep_s: 0.2
+  plugin_validation:
+    strict: true
+  termination:
+    earth_impact_enabled: false
+outputs:
+  output_dir: outputs/examples/coastal_three_mode_imaging
+  mode: save
+  stats:
+    print_summary: true
+    save_json: true
+    save_csv: false
+    save_full_log: false
+  review:
+    enabled: true
+    detail: standard
+  plots:
+    enabled: false
+    figure_ids: []
+  animations:
+    enabled: false
+    types: []

@@ -34,24 +34,11 @@ def ecef_to_geodetic_deg_km_kernel(r_ecef_km: np.ndarray) -> tuple[float, float,
         prime_vertical = WGS84_A_KM / math.sqrt(
             max(1.0 - WGS84_E2 * sin_lat * sin_lat, 1.0e-15)
         )
-        alt = p / max(math.cos(lat), 1.0e-15) - prime_vertical
-        lat_next = math.atan2(
-            z,
-            p
-            * (
-                1.0
-                - WGS84_E2
-                * prime_vertical
-                / max(prime_vertical + alt, 1.0e-15)
-            ),
-        )
+        lat_next = math.atan2(z + WGS84_E2 * prime_vertical * sin_lat, p)
         if abs(lat_next - lat) <= 1.0e-13:
             lat = lat_next
             break
         lat = lat_next
     sin_lat = math.sin(lat)
-    prime_vertical = WGS84_A_KM / math.sqrt(
-        max(1.0 - WGS84_E2 * sin_lat * sin_lat, 1.0e-15)
-    )
-    alt = p / max(math.cos(lat), 1.0e-15) - prime_vertical
+    alt = p * math.cos(lat) + z * sin_lat - WGS84_A_KM * math.sqrt(1.0 - WGS84_E2 * sin_lat * sin_lat)
     return float(np.rad2deg(lat)), float(np.rad2deg(lon)), alt

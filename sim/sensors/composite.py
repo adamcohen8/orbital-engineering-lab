@@ -26,11 +26,10 @@ class CompositeSensorModel(SensorModel):
         sample_times = []
         for sensor in self.sensors:
             m = sensor.measure(truth, env, t_s)
-            if m is None:
-                return None
-            parts.append(m.vector)
-            sample_times.append(float(m.t_s))
-        if not parts:
+            if m is not None:
+                parts.append(m.vector)
+                sample_times.append(float(m.t_s))
+        if not parts or len(parts) != len(self.sensors):
             return None
         sample_time = sample_times[0]
         if any(abs(sample_t - sample_time) > self.time_tolerance_s for sample_t in sample_times[1:]):

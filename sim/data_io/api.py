@@ -58,6 +58,38 @@ def _options(value):
     return result
 
 
+def _read_normalized_data(path):
+    from .rinex import RinexDocument, encode_rinex, parse_rinex
+    from .tracking import TrackingDocument, encode_tracking, parse_tracking
+
+    document = strict_json(read_text(path))
+    if not isinstance(document, dict):
+        raise DataIOError("Normalized JSON requires an object document.")
+    try:
+        if document.get("schema") == "oel.native-tracking.v1":
+            value = TrackingDocument(
+                document["header"], tuple(document["segments"]), tuple(document.get("comments", []))
+            )
+            recovered = parse_tracking(encode_tracking(value, format="tdm-kvn").decode())
+            if recovered != value:
+                raise DataIOError("Normalized TDM fields disagree with the native observations and metadata.")
+            return recovered
+        if document.get("schema") == "oel.rinex.v1":
+            value = RinexDocument(
+                document["kind"],
+                document["version"],
+                tuple(document["header"]),
+                {k: tuple(v) for k, v in document["observation_types"].items()},
+                tuple(document["records"]),
+            )
+            return parse_rinex(encode_rinex(value).decode())
+    except DataIOError:
+        raise
+    except (AttributeError, KeyError, TypeError, ValueError) as exc:
+        raise DataIOError("Malformed normalized JSON document.") from exc
+    raise DataIOError("Unsupported normalized JSON document schema.")
+
+
 def read_data(path, *, format: str, options=None):
     options = _options(options)
     from .requirements import require_read_options
@@ -73,27 +105,7 @@ def read_data(path, *, format: str, options=None):
             raise DataIOError("Invalid non-executing maneuver-plan contract.")
         return value
     if format == "normalized-json":
-        from .rinex import RinexDocument, encode_rinex, parse_rinex
-        from .tracking import TrackingDocument, encode_tracking, parse_tracking
-
-        document = strict_json(read_text(path))
-        if not isinstance(document, dict):
-            raise DataIOError("Normalized JSON requires an object document.")
-        if document.get("schema") == "oel.native-tracking.v1":
-            value = TrackingDocument(
-                document["header"], tuple(document["segments"]), tuple(document.get("comments", []))
-            )
-            return parse_tracking(encode_tracking(value, format="tdm-kvn").decode())
-        if document.get("schema") == "oel.rinex.v1":
-            value = RinexDocument(
-                document["kind"],
-                document["version"],
-                tuple(document["header"]),
-                {k: tuple(v) for k, v in document["observation_types"].items()},
-                tuple(document["records"]),
-            )
-            return parse_rinex(encode_rinex(value).decode())
-        raise DataIOError("Unsupported normalized JSON document schema.")
+        return _read_normalized_data(path)
     if format.startswith("trajectory-"):
         from .tabular import read_trajectory_table
 
@@ -192,10 +204,16 @@ def as_trajectory(value, *, options=None) -> Trajectory:
     if isinstance(value, OpmMessage):
         from .time import parse_time
 
-        if value.metadata.ref_frame != "EME2000" or value.metadata.center_name != "EARTH":
+        if (
+            str(value.metadata.ref_frame).strip().upper() != "EME2000"
+            or str(value.metadata.center_name).strip().upper() != "EARTH"
+        ):
             raise DataIOError("OPM trajectory materialization currently requires Earth/EME2000.")
         covariance = None if value.covariance is None else [value.covariance.matrix]
-        if value.covariance is not None and value.covariance.ref_frame not in {None, value.metadata.ref_frame}:
+        if value.covariance is not None and value.covariance.ref_frame is not None and (
+            str(value.covariance.ref_frame).strip().upper()
+            != str(value.metadata.ref_frame).strip().upper()
+        ):
             raise DataIOError("OPM covariance frame requires an explicit transform.")
         return Trajectory(
             value.metadata.object_id,
@@ -436,22 +454,34 @@ def export_review(
         from .objects.exports import export_estimate
 
         return export_estimate(completed_run, output, format=format, options=options, object_id=object_id)
-    from .review import read_review
+    from .review import read_review, trajectory_for_review_oem
 
     options = _options(options)
+    if sample_index is not None:
+        if "sample_index" in options and options["sample_index"] != sample_index:
+            raise DataIOError("Conflicting review sample indices.")
+        options = _options({**options, "sample_index": sample_index})
+    sample_index = options.get("sample_index")
+    if final and sample_index is not None:
+        raise DataIOError("Select final or sample_index, not both.")
+
     attitude = format in {"aem-kvn", "apm-kvn", "stk-attitude", "ck"}
     selection = read_review(
         completed_run, object_id=object_id, start_s=start_s, stop_s=stop_s, include_attitude=attitude
     )
+    encode_options = options
     if final or sample_index is not None:
-        if final and sample_index is not None:
-            raise DataIOError("Select final or sample_index, not both.")
         from .review import select_review_sample
 
         selection = select_review_sample(selection, sample_index=sample_index, final=final)
-        options["sample_index"] = 0
+        encode_options = {**options, "sample_index": 0}
+    value = selection.attitude if attitude else selection.trajectory
+    if format in {"oem-kvn", "oem-xml"}:
+        value = trajectory_for_review_oem(selection.trajectory)
     identities = [source_receipt(p) for p in _option_sources(options)]
-    data, extra = encode_data(selection.attitude if attitude else selection.trajectory, format=format, options=options)
+    data, extra = encode_data(value, format=format, options=encode_options)
+    if "sample_index" in extra and "selected_row_index" in selection.receipt:
+        extra["sample_index"] = selection.receipt["selected_row_index"]
     if [source_receipt(p) for p in _option_sources(options)] != identities:
         raise DataIOError("Conversion resources changed during export.")
     return publish(

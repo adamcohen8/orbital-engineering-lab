@@ -12,6 +12,7 @@ import platform
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from datetime import date
 from importlib import metadata
@@ -411,9 +412,10 @@ def _quickstart_check(source_root: Path, quickstart: Path) -> tuple[bool, str]:
 def _write_check(output_root: Path) -> tuple[bool, str]:
     try:
         output_root.mkdir(parents=True, exist_ok=True)
-        probe = output_root / ".doctor_write_test"
-        probe.write_text("ok\n", encoding="utf-8")
-        probe.unlink()
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=output_root, prefix=".doctor_write_test-"
+        ) as probe:
+            probe.write("ok\n")
         return True, str(output_root.resolve())
     except Exception as exc:
         return False, str(exc)

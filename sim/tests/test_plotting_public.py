@@ -748,3 +748,38 @@ def test_rocket_story_plot_outputs_write_artifacts(tmp_path: Path) -> None:
         path = Path(artifact)
         assert path.exists()
         assert path.stat().st_size > 0
+
+
+def test_static_ground_tracks_use_scenario_frame_for_plotted_coordinates(tmp_path, monkeypatch):
+    from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
+    from sim.plotting import access_plots
+
+    epoch = 2460310.5
+    frames = {"model": "iau76_80_eop", "dut1_s": 0.3, "dat_s": 37}
+    cfg = scenario_config_from_dict({
+        "simulator": {"initial_jd_utc": epoch, "frames": frames},
+        "outputs": {"mode": "save", "plots": {"enabled": True, "figure_ids": ["ground_track", "ground_track_multi"]}},
+    })
+    times = np.array([0., 10.])
+    history = _hist(np.array([[6600., 1400., 200.], [6585., 1470., 220.]]))
+    ctx = FrameContext(jd_utc_start=epoch, **frames)
+    x, y, z = np.stack([
+        eci_to_ecef_rotation_context(t, ctx) @ row[:3] for t, row in zip(times, history)
+    ]).T
+    expected = np.rad2deg([np.arctan2(y, x), np.arctan2(z, np.hypot(x, y))])
+    checked = set()
+
+    def check_figure(fig, *, out_path, **kwargs):
+        track, = [line for line in fig.axes[0].lines if line.get_label() == "target"]
+        np.testing.assert_allclose(track.get_data(), expected, rtol=0, atol=1e-10)
+        checked.add(out_path.name)
+        plt.close(fig)
+
+    monkeypatch.setattr(access_plots, "_save_show_close", check_figure)
+    plot_outputs(
+        cfg=cfg, t_s=times, truth_hist={"target": history}, thrust_hist={},
+        desired_attitude_hist=None, target_reference_orbit_truth=None,
+        knowledge_hist={}, rocket_metrics=None, outdir=tmp_path,
+        resolve_rocket_stack=lambda specs: None, resolve_satellite_isp_s=lambda specs: 0.,
+    )
+    assert checked == {"target_ground_track.png", "ground_track_multi.png"}

@@ -13,6 +13,9 @@ from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from sim.data_io.common import read_bytes as read_bounded_bytes
+from sim.data_io.contracts import DataIOError
+from sim.data_io.time import require_continuous_review_utc_span
 from sim.dynamics.orbit.eop import EopSeries, load_iers_eop
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
 from sim.frame_time import (
@@ -369,10 +372,13 @@ def parse_oem_kvn(text: str, *, source_sha256: str | None = None) -> OemMessage:
 
 def read_oem_kvn(path: str | Path, *, max_bytes: int = MAX_OEM_BYTES) -> OemMessage:
     source = Path(path).expanduser().resolve()
-    size = source.stat().st_size
-    if size > int(max_bytes):
-        raise CcsdsOemError(f"OEM input exceeds the {int(max_bytes)} byte limit.")
-    raw = source.read_bytes()
+    limit = int(max_bytes)
+    if limit < 0:
+        raise CcsdsOemError("OEM byte limit must be nonnegative.")
+    try:
+        raw = read_bounded_bytes(source, limit=limit)
+    except DataIOError as exc:
+        raise CcsdsOemError(f"OEM input exceeds the {limit} byte limit.") from exc
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError as exc:
@@ -938,6 +944,56 @@ def oem_to_mission_input_packet(message_or_path: OemMessage | str | Path) -> Mis
                 "velocity_eci_km_s": list(state.velocity_km_s),
             }
         )
+    acceleration_samples = [
+        {
+            "epoch": state.epoch,
+            "values_km_s2": list(state.acceleration_km_s2),
+            "frame": segment.metadata.ref_frame,
+            "time_system": segment.metadata.time_system,
+        }
+        for state in segment.states
+        if state.acceleration_km_s2 is not None
+    ]
+    source_metadata = {
+        "ccsds_oem_version": message.header.version,
+        "oel_profile": OEL_OEM_PROFILE,
+        "source_sha256": message.source_sha256,
+        "center_name": segment.metadata.center_name,
+        "source_ref_frame": segment.metadata.ref_frame,
+        "oel_frame_mapping": "EME2000 -> OEL/ECI/J2000 (identity by OEL frames-v1 convention)",
+        "time_system": segment.metadata.time_system,
+        "start_time": segment.metadata.start_time,
+        "stop_time": segment.metadata.stop_time,
+        "interpolation": segment.metadata.interpolation,
+        "interpolation_degree": segment.metadata.interpolation_degree,
+        "interpolation_applied": False,
+        "first_epoch_utc": format_epoch(first_epoch, TimeScale.UTC),
+        "first_epoch_tai": format_epoch(first_epoch, TimeScale.TAI),
+        "first_epoch_jd_utc": epoch_julian_date(first_epoch, TimeScale.UTC),
+        "elapsed_time_basis": "TAI SI seconds from the first state epoch",
+        "leap_second_table": leap_second_table_receipt(),
+        "covariances": [
+            {
+                "epoch": covariance.epoch,
+                "frame": covariance.ref_frame or segment.metadata.ref_frame,
+                "component_order": ["X", "Y", "Z", "X_DOT", "Y_DOT", "Z_DOT"],
+                "units": ["km", "km", "km", "km/s", "km/s", "km/s"],
+                "matrix": [list(row) for row in covariance.matrix],
+                "calibrated": False,
+                "calibration_scope": None,
+            }
+            for covariance in segment.covariances
+        ],
+        "full_ephemeris_replayed": False,
+    }
+    if acceleration_samples:
+        source_metadata.update(
+            {
+                "acceleration_samples": acceleration_samples,
+                "acceleration_units": "km/s**2",
+                "acceleration_preserved_not_replayed": True,
+            }
+        )
     return ingest_ephemeris_samples(
         object_id=segment.metadata.object_id,
         role=segment.metadata.object_name,
@@ -948,35 +1004,7 @@ def oem_to_mission_input_packet(message_or_path: OemMessage | str | Path) -> Mis
         position_units="km",
         velocity_units="km/s",
         time_units="s",
-        source_metadata={
-            "ccsds_oem_version": message.header.version,
-            "oel_profile": OEL_OEM_PROFILE,
-            "source_sha256": message.source_sha256,
-            "center_name": segment.metadata.center_name,
-            "source_ref_frame": segment.metadata.ref_frame,
-            "oel_frame_mapping": "EME2000 -> OEL/ECI/J2000 (identity by OEL frames-v1 convention)",
-            "time_system": segment.metadata.time_system,
-            "start_time": segment.metadata.start_time,
-            "stop_time": segment.metadata.stop_time,
-            "first_epoch_utc": format_epoch(first_epoch, TimeScale.UTC),
-            "first_epoch_tai": format_epoch(first_epoch, TimeScale.TAI),
-            "first_epoch_jd_utc": epoch_julian_date(first_epoch, TimeScale.UTC),
-            "elapsed_time_basis": "TAI SI seconds from the first state epoch",
-            "leap_second_table": leap_second_table_receipt(),
-            "covariances": [
-                {
-                    "epoch": covariance.epoch,
-                    "frame": covariance.ref_frame or segment.metadata.ref_frame,
-                    "component_order": ["X", "Y", "Z", "X_DOT", "Y_DOT", "Z_DOT"],
-                    "units": ["km", "km", "km", "km/s", "km/s", "km/s"],
-                    "matrix": [list(row) for row in covariance.matrix],
-                    "calibrated": False,
-                    "calibration_scope": None,
-                }
-                for covariance in segment.covariances
-            ],
-            "full_ephemeris_replayed": False,
-        },
+        source_metadata=source_metadata,
     )
 
 
@@ -1075,6 +1103,19 @@ def export_completed_run_oem(
             raise CcsdsOemError(f"object-state history exceeds the {state_limit} state export limit.")
         if not state_rows.rows:
             raise CcsdsOemError("selected object has no state rows.")
+        if len(state_rows.rows) > 1 and "impulsive_maneuvers" in columns:
+            first_sample = state_rows.rows[0]["sample_index"]
+            last_sample = state_rows.rows[-1]["sample_index"]
+            impulses = workspace.query(
+                "SELECT 1 FROM impulsive_maneuvers "
+                "WHERE object_id = ? AND sample_index > ? AND sample_index <= ? LIMIT 1",
+                (resolved_object, first_sample, last_sample),
+                max_rows=1,
+            )
+            if impulses.rows:
+                raise CcsdsOemError(
+                    "OEM export cannot span an impulsive maneuver. Use oel io export-review to select a continuous interval."
+                )
         covariance_rows = _review_covariance_rows(
             workspace,
             object_id=resolved_object,
@@ -1086,6 +1127,16 @@ def export_completed_run_oem(
 
     states: list[OemState] = []
     initial_datetime = julian_date_to_datetime(initial_jd)
+    if len(state_rows.rows) > 1:
+        start_time_s = _nonnegative_finite(state_rows.rows[0]["time_s"], "object_state time_s")
+        stop_time_s = _nonnegative_finite(state_rows.rows[-1]["time_s"], "object_state time_s")
+        try:
+            require_continuous_review_utc_span(
+                initial_datetime + timedelta(seconds=start_time_s),
+                initial_datetime + timedelta(seconds=stop_time_s),
+            )
+        except DataIOError as exc:
+            raise CcsdsOemError(str(exc)) from exc
     previous_sample = -1
     previous_time = -math.inf
     epoch_by_sample: dict[int, tuple[float, str]] = {}
@@ -1143,7 +1194,8 @@ def export_completed_run_oem(
             calibrated_covariance_count += 1
             calibration_scopes.add(scope)
         covariances.append(covariance)
-    created = _normalize_creation_date(run["generated_utc"])
+    source_generated_utc = str(run["generated_utc"] or "").strip()
+    created = _export_creation_date(source_generated_utc, target, overwrite=overwrite)
     resolved_name = str(object_name or resolved_object).strip()
     if not resolved_name:
         raise CcsdsOemError("object_name must not be empty.")
@@ -1209,6 +1261,8 @@ def export_completed_run_oem(
             "No attitude, force-model detail, maneuver event, or interpolation method is exported.",
         ],
     }
+    if not source_generated_utc:
+        receipt["oem_creation_date_source"] = "export_time"
     receipt_path = target.with_suffix(target.suffix + ".receipt.json")
     receipt_text = json.dumps(receipt, indent=2, sort_keys=True) + "\n"
     if target.exists() and target.read_bytes() != oem_bytes and not overwrite:
@@ -1732,10 +1786,18 @@ def _format_utc_epoch(value: datetime) -> str:
     return text
 
 
-def _normalize_creation_date(value: Any) -> str:
-    text = str(value or "").strip()
+def _export_creation_date(source_generated_utc: str, target: Path, *, overwrite: bool) -> str:
+    if not source_generated_utc:
+        if not overwrite and target.is_file():
+            try:
+                # The final byte and receipt checks still reject different
+                # content. Preserve the original timestamp on an exact retry.
+                return read_oem_kvn(target).header.creation_date
+            except (CcsdsOemError, OSError):
+                pass
+        return _format_utc_epoch(datetime.now(timezone.utc))
     try:
-        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        parsed = datetime.fromisoformat(source_generated_utc.replace("Z", "+00:00"))
     except ValueError as exc:
         raise CcsdsOemError("run_metadata generated_utc is invalid.") from exc
     if parsed.tzinfo is None:

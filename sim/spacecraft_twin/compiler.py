@@ -8,7 +8,17 @@ import numpy as np
 
 from sim.digital_twin.mass_properties import validate_mass_properties
 
-from .contracts import SCHEMA, contained, file_digest, frames, identifier, physical_output_path, positive, vector
+from .contracts import (
+    SCHEMA,
+    contained,
+    file_digest,
+    frames,
+    identifier,
+    physical_output_path,
+    positive,
+    transform_position,
+    vector,
+)
 
 ADAPTERS = {
     "tracking_sensor": {
@@ -115,11 +125,16 @@ def compile_model(model, root):
         scale = {"m": 1.0, "cm": 0.01, "mm": 0.001}.get(c["units"])
         if scale is None:
             raise ValueError("Component position units must be m, cm, or mm.")
-        position = t + r @ (vector(c["position"]) * scale)
-        axis = r @ vector(c["axis"])
-        if np.linalg.norm(axis) < 1e-12:
+        position = transform_position(c["position"], scale, r, t)
+        local_axis = vector(c["axis"])
+        axis_scale = np.max(np.abs(local_axis))
+        if axis_scale == 0.0:
             raise ValueError("Component axis cannot be zero.")
-        axis /= np.linalg.norm(axis)
+        axis = r @ (local_axis / axis_scale)
+        axis_norm = np.linalg.norm(axis)
+        if axis_scale < 1e-12 / axis_norm:
+            raise ValueError("Component axis cannot be zero.")
+        axis /= axis_norm
         convention = c["axis_convention"]
         if kind == "thruster":
             if convention not in {"force", "plume"}:

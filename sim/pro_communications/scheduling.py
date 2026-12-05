@@ -68,12 +68,14 @@ def generate_downlink_opportunities(
     selected_rate = link.samples.selected_data_rate_bps
     records: list[ProDownlinkOpportunity] = []
     for interval in link.intervals:
+        if interval.duration_s <= 0.0:
+            continue
         overlap = np.maximum(
             0.0,
             np.minimum(times[1:], interval.end_s) - np.maximum(times[:-1], interval.start_s),
         )
         bits = float(np.dot(selected_rate[:-1], overlap))
-        average_rate = 0.0 if interval.duration_s == 0.0 else bits / interval.duration_s
+        average_rate = bits / interval.duration_s
         task = TaskOpportunity(
             opportunity_id=f"{namespace}:downlink:{interval.interval_index:04d}",
             source_product_sha256=link.semantic_sha256,
@@ -120,6 +122,9 @@ def schedule_downlink_opportunities(
         raise ValueError("opportunities must contain ProDownlinkOpportunity records.")
     limits = resource_limits or ResourceLimits()
     limits.enforce(schedule_opportunities=len(opportunities))
+    by_id = {value.opportunity.opportunity_id: value for value in opportunities}
+    if len(by_id) != len(opportunities):
+        raise ValueError("Task opportunity IDs must be unique.")
     source_hashes = {value.source_link_semantic_sha256 for value in opportunities}
     if any(
         value.opportunity.source_product_sha256 != value.source_link_semantic_sha256
@@ -147,7 +152,6 @@ def schedule_downlink_opportunities(
         (value.opportunity for value in pool),
         numeric_backend=numeric_backend,
     )
-    by_id = {value.opportunity.opportunity_id: value for value in opportunities}
     selected_bits = sum(by_id[identifier].estimated_data_bits for identifier in tasking.selected_opportunity_ids)
     payload = {
         "contract_version": PRO_SCHEDULING_CONTRACT_VERSION,

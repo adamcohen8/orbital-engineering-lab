@@ -2,7 +2,8 @@
 
 OEL's source dependency ranges live in `pyproject.toml`. The files in this
 directory select the approved dependency graph for each supported CPython
-minor:
+minor. The example uses CPython 3.11. Substitute the file that matches your
+active interpreter.
 
 ```bash
 python -m pip install -c constraints/py311.txt ".[cross-platform]"
@@ -26,6 +27,10 @@ because later releases have raised their interpreter floor. Python 3.14 uses
 also pins `tomli` as the standard-library-compatible TOML reader fallback.
 Every development graph pins Setuptools because clean virtual environments do
 not guarantee that the build backend is importable at test runtime.
+
+Python 3.10 retains legacy functional compatibility with Pillow 12.3.0.
+Dependency-security qualification requires a newer Python minor. See the
+[supply-chain baseline](../docs/security/supply-chain.md) for the audit policy.
 
 The aggregate profile conditionally omits Numba on Intel macOS because the
 approved Numba/llvmlite releases do not publish wheels for that architecture.

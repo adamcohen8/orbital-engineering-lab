@@ -1,5 +1,8 @@
+import sys
+
 import pytest
 
+import config_help
 from sim.config.help import (
     CONFIG_HELP_ENTRIES,
     find_config_help,
@@ -100,14 +103,21 @@ def test_config_help_routes_sensor_error_and_modeled_sensor_terms():
 def test_config_help_routes_central_body_and_non_earth_terms():
     central_text = format_config_help("central body")
 
-    assert "simulator.dynamics.orbit.model" in central_text
-    assert "Earth-centered" in central_text
-    assert "central_body" in central_text
+    assert "Field: simulator.central_body" in central_text
+    assert "Earth-centered ONP" in central_text
+    assert "simulator.planetary" in central_text
 
     mars_text = format_config_help("mars orbit")
 
-    assert "CR3BP" in mars_text
-    assert "mu_km3_s2" in mars_text
+    assert "Field: simulator.central_body" in mars_text
+    assert "central_body: mars" in mars_text
+    assert "docs/planetary-onp.md" in mars_text
+
+    orbit_text = format_config_help("cislunar")
+
+    assert "Field: simulator.dynamics.orbit.model" in orbit_text
+    assert "CR3BP" in orbit_text
+    assert "mu_km3_s2" in orbit_text
 
 
 def test_config_help_routes_rocket_wind_and_weather_terms():
@@ -162,6 +172,39 @@ simulator:
 
     assert "Current Config" in text
     assert "simulator.environment.ephemeris_mode: analytic_simple" in text
+
+
+@pytest.mark.parametrize(
+    ("contents", "message"),
+    [
+        (None, "No such file or directory"),
+        ("simulator: [", "Invalid config YAML"),
+        ("false", "root must be a mapping/object"),
+        ("0", "root must be a mapping/object"),
+        ("[]", "root must be a mapping/object"),
+    ],
+)
+def test_config_help_cli_reports_unreadable_or_invalid_context(tmp_path, monkeypatch, capsys, contents, message):
+    cfg_path = tmp_path / "example.yaml"
+    if contents is not None:
+        cfg_path.write_text(contents, encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["config_help.py", "ephemeris model", "--config", str(cfg_path)])
+
+    with pytest.raises(SystemExit) as exc_info:
+        config_help.main()
+
+    assert exc_info.value.code == 2
+    error = capsys.readouterr().err
+    assert str(cfg_path) in error
+    assert message in error
+    assert "Traceback" not in error
+
+
+def test_config_help_accepts_empty_yaml_context(tmp_path):
+    cfg_path = tmp_path / "empty.yaml"
+    cfg_path.touch()
+
+    assert load_config_help_context(cfg_path) == {}
 
 
 def test_config_help_context_handles_placeholder_and_list_paths():

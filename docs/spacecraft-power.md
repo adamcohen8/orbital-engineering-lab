@@ -73,7 +73,8 @@ energy budget as battery state.
 
 Start with `spacecraft_power_summary.json`:
 
-- `feasibility` is `feasible` only when no declared load is unmet;
+- `feasibility` is `feasible` when cumulative unmet load is at most
+  `1e-9 Wh`;
 - `battery.minimum_soc_margin_fraction` is margin above the declared reserve;
 - `totals` separates generated, served, unmet, charged, discharged, and
   curtailed energy;

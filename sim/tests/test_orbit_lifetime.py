@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from jsonschema import Draft202012Validator
+from scipy.integrate import solve_ivp
 
 from sim.analysis.orbit_lifetime import (
     ORBIT_LIFETIME_COMPARISON_EVIDENCE_SCHEMA,
@@ -18,6 +19,7 @@ from sim.analysis.orbit_lifetime import (
     OrbitLifetimeComparisonProblem,
     OrbitLifetimeError,
     OrbitLifetimeProblem,
+    _lifetime_orbital_elements,
     assess_orbit_lifetime,
     compare_orbit_lifetime_models,
     verify_orbit_lifetime_artifacts,
@@ -26,7 +28,7 @@ from sim.analysis.orbit_lifetime import (
     write_orbit_lifetime_comparison_artifacts,
 )
 from sim.dynamics.orbit.accelerations import OrbitContext
-from sim.dynamics.orbit.elements import coe_to_rv_eci
+from sim.dynamics.orbit.elements import coe_to_rv_eci, rv_to_coe_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.propagator import OrbitPropagator, drag_plugin
 from sim.installation.cli import _dispatch_commands
@@ -34,6 +36,51 @@ from sim.orbit_lifetime import main as lifetime_main
 
 ROOT = Path(__file__).resolve().parents[2]
 EPOCH_JD = 2461041.5
+
+
+@pytest.mark.parametrize(
+    "elements",
+    [
+        pytest.param(
+            dict(a_km=7000.0, ecc=0.0, inc_deg=51.6, raan_deg=20.0, argp_deg=30.0, true_anomaly_deg=40.0),
+            id="circular-inclined",
+        ),
+        pytest.param(
+            dict(a_km=7000.0, ecc=0.21, inc_deg=63.4, raan_deg=18.0, argp_deg=42.0, true_anomaly_deg=127.0),
+            id="eccentric-inclined",
+        ),
+        pytest.param(
+            dict(a_km=7000.0, ecc=0.0, inc_deg=180.0, raan_deg=20.0, argp_deg=30.0, true_anomaly_deg=40.0),
+            id="circular-retrograde",
+        ),
+        pytest.param(
+            dict(a_km=12000.0, ecc=0.7, inc_deg=145.0, raan_deg=230.0, argp_deg=310.0, true_anomaly_deg=270.0),
+            id="eccentric-retrograde",
+        ),
+    ],
+)
+def test_lifetime_sample_element_reduction_matches_full_converter(elements: dict[str, float]) -> None:
+    position, velocity = coe_to_rv_eci(**elements)
+    state = np.hstack((position, velocity))
+    reduced = _lifetime_orbital_elements(state)
+    full = rv_to_coe_eci(position, velocity)
+
+    np.testing.assert_allclose(reduced, (full.a_km, full.ecc, full.inc_deg), rtol=0.0, atol=2.0e-12)
+
+
+@pytest.mark.parametrize(
+    ("state", "message"),
+    [
+        (np.zeros(6), "Position norm must be positive"),
+        (np.array([7000.0, 0.0, 0.0, 0.0, 0.0, 0.0]), "Angular momentum norm must be positive"),
+        (np.array([np.nan, 0.0, 0.0, 0.0, 1.0, 0.0]), "Position and velocity must be finite"),
+    ],
+)
+def test_lifetime_sample_element_reduction_preserves_converter_guards(
+    state: np.ndarray, message: str,
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _lifetime_orbital_elements(state)
 
 
 def _problem(
@@ -165,6 +212,40 @@ def test_decay_reaches_all_thresholds_and_stops_at_refined_reentry() -> None:
     assert result.summary["resource_use"]["propagated_duration_s"] < 7200.0
 
 
+def test_lifetime_crossing_against_independent_dop853() -> None:
+    payload = _problem(duration_s=3600.0, integration_step_s=2.0)
+    rho = 2.0e-8
+    payload["transition_time_tolerance_s"] = 1.0e-5
+    payload["atmosphere"] = {"model": "constant", "parameters": {"density_kg_m3": rho}}
+    r0 = payload["initial_position_eci_km"]
+    v0 = payload["initial_velocity_eci_km_s"]
+    drag_scale = 500.0 * rho * payload["drag_area_m2"] * payload["drag_coefficient"] / payload["mass_kg"]
+
+    def derivative(_, state):
+        r, v = state[:3], state[3:]
+        relative = v - 7.2921159e-5 * np.array([-r[1], r[0], 0.0])
+        gravity = -398600.4415 * r / np.linalg.norm(r) ** 3
+        return np.hstack((v, gravity - drag_scale * np.linalg.norm(relative) * relative))
+
+    def reentry_altitude(_, state):
+        return np.linalg.norm(state[:3]) - 6378.137 - payload["thresholds"]["reentry_altitude_km"]
+
+    reentry_altitude.terminal = True
+    reentry_altitude.direction = -1
+    reference = solve_ivp(
+        derivative, (0, payload["duration_s"]), r0 + v0, method="DOP853",
+        events=reentry_altitude, rtol=1e-11, atol=1e-12,
+    )
+    assert reference.success and len(reference.t_events[0]) == 1
+    result = assess_orbit_lifetime(payload)
+    assert result.summary["outcome"] == "reentry_threshold_reached"
+    event = result.events[-1]
+    assert event.time_s == pytest.approx(reference.t[-1], abs=2.0e-5, rel=0)
+    actual = event.state()
+    np.testing.assert_allclose(actual[:3], reference.y[:3, -1], atol=2.0e-4, rtol=0)
+    np.testing.assert_allclose(actual[3:], reference.y[3:, -1], atol=3.0e-7, rtol=0)
+
+
 def test_horizon_complete_does_not_extrapolate_unreached_lifetime() -> None:
     payload = _problem(duration_s=600.0)
     payload["atmosphere"] = {"model": "constant", "parameters": {"density_kg_m3": 1.0e-15}}
@@ -279,6 +360,87 @@ def test_harris_priester_effective_table_and_altitude_domain_are_enforced() -> N
         "maximum_altitude_km": 2000.0,
         "maximum_inclusive": False,
     }
+
+
+@pytest.mark.parametrize("numeric_backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    ("altitude_km", "anomaly_deg", "error_context"),
+    [
+        (1990.0, 90.0, "Atmosphere model.*elapsed time 0 s"),
+        (1980.0, 73.0, "ONP propagation.*elapsed time 60 s"),
+    ],
+)
+def test_harris_priester_rejects_geodetic_domain_violations(
+    numeric_backend, altitude_km, anomaly_deg, error_context,
+) -> None:
+    position, velocity = coe_to_rv_eci(
+        a_km=EARTH_RADIUS_KM + altitude_km,
+        ecc=0.0,
+        inc_deg=90.0,
+        raan_deg=0.0,
+        argp_deg=0.0,
+        true_anomaly_deg=anomaly_deg,
+    )
+    payload = _problem(duration_s=120.0, integration_step_s=120.0)
+    payload.update(
+        initial_position_eci_km=position.tolist(),
+        initial_velocity_eci_km_s=velocity.tolist(),
+        output_step_s=120.0,
+        numeric_backend=numeric_backend,
+        atmosphere={"model": "harris_priester", "parameters": {"f107": 150.0}},
+    )
+
+    with pytest.raises(OrbitLifetimeError, match=error_context + ".*outside the open model domain"):
+        assess_orbit_lifetime(payload)
+
+
+@pytest.mark.parametrize("numeric_backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    ("model", "parameters"),
+    [
+        ("ussa1976", {}),
+        ("nrlmsise00", {"f107": 150.0, "f107a": 150.0, "ap": 4.0, "ap_a": [4.0] * 7}),
+    ],
+)
+@pytest.mark.parametrize(
+    ("altitude_km", "anomaly_deg", "error_context"),
+    [
+        (990.0, 90.0, "Atmosphere model.*elapsed time 0 s"),
+        (980.0, 73.0, "ONP propagation.*elapsed time 60 s"),
+        (900.0, 90.0, None),
+    ],
+    ids=["initial-state", "rk4-stage", "within-domain"],
+)
+def test_lifetime_checks_geodetic_atmosphere_ceiling(
+    numeric_backend, model, parameters, altitude_km, anomaly_deg, error_context,
+) -> None:
+    position, velocity = coe_to_rv_eci(
+        a_km=EARTH_RADIUS_KM + altitude_km,
+        ecc=0.0,
+        inc_deg=90.0,
+        raan_deg=0.0,
+        argp_deg=0.0,
+        true_anomaly_deg=anomaly_deg,
+    )
+    payload = _problem(duration_s=120.0, integration_step_s=120.0)
+    payload.update(
+        initial_position_eci_km=position.tolist(),
+        initial_velocity_eci_km_s=velocity.tolist(),
+        output_step_s=120.0,
+        numeric_backend=numeric_backend,
+        atmosphere={"model": model, "parameters": parameters},
+    )
+    problem = OrbitLifetimeProblem.from_mapping(payload)
+
+    if error_context is not None:
+        with pytest.raises(OrbitLifetimeError, match=error_context + ".*upper limit of 1000 km"):
+            assess_orbit_lifetime(problem)
+        return
+
+    result = assess_orbit_lifetime(problem)
+    assert result.summary["outcome"] == "horizon_complete"
+    assert result.samples[-1].time_s == 120.0
+    assert all(sample.density_kg_m3 > 0.0 for sample in result.samples)
 
 
 def test_comparison_semantic_identity_excludes_unused_base_atmosphere() -> None:

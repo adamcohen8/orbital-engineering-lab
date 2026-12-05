@@ -96,4 +96,4 @@ The bounded local workflow does not provide large mixed-integer or heuristic
 optimization, rolling-horizon replanning, disruptions and recovery, batteries
 and thermal state, crosslinks and routing, uncertainty, customer networks and
 demand, operational data governance, dashboards, or review-ready service
-evidence. Hosted service infrastructure and the Manifold remain private.
+evidence. Hosted service infrastructure and the OEL Manifold remain private.

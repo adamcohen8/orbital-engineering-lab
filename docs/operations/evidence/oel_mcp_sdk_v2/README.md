@@ -115,7 +115,7 @@ dependency. Its exact `2.0.0` npm graph contained 266 dependencies including
 optional and peer dependencies; `npm audit` reported zero findings on the
 review date.
 
-The M5.1 record is retained as historical evidence for its exact cited commit.
-It is explicitly superseded for release use after subsequent dogfood and
-v0.23.0 review fixes; regenerate it against the final clean v0.23.0 commit
-before release rather than relabeling the historical run.
+The M5.1 record applies to its exact cited commit. Subsequent dogfood and
+v0.23.0 review fixes superseded it for that release. Evaluate a later release
+against its own clean source using the commands in the
+[local MCP guide](../../../oel-mcp.md).

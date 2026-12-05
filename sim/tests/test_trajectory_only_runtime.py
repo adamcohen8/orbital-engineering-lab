@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
@@ -9,7 +10,8 @@ import pytest
 
 from sim.api import SimulationConfig, SimulationSession
 from sim.config import scenario_config_from_dict, validate_scenario_plugins
-from sim.core.models import Command
+from sim.core.models import Command, StateTruth
+from sim.single_run_support import _SatelliteStepper
 
 
 def _scenario(tmp_path: Path, *, trajectory_only: bool) -> dict:
@@ -182,6 +184,55 @@ def test_serial_object_step_does_not_clone_result_without_bridge(tmp_path: Path)
 
     with patch("sim.single_run.replace", side_effect=AssertionError("unexpected result clone")):
         session.run()
+
+
+def test_trajectory_only_substeps_retain_large_epoch_remainder() -> None:
+    calls: list[float] = []
+
+    class ClockDynamics:
+        def step(self, *, state: StateTruth, command: Command, env: dict[str, object], dt_s: float) -> StateTruth:
+            del command, env
+            calls.append(float(dt_s))
+            advanced = state.copy()
+            advanced.t_s = float(state.t_s + dt_s)
+            return advanced
+
+    initial_t_s = 1.0e16
+    initial = StateTruth(
+        position_eci_km=np.zeros(3),
+        velocity_eci_km_s=np.zeros(3),
+        attitude_quat_bn=np.array([1.0, 0.0, 0.0, 0.0]),
+        angular_rate_body_rad_s=np.zeros(3),
+        mass_kg=1.0,
+        t_s=initial_t_s,
+    )
+    engine = SimpleNamespace(
+        sim_substep_s=90.0,
+        base_environment={},
+        attitude_enabled=False,
+        _time_dependent_env_cache={},
+        zero3=np.zeros(3),
+    )
+    stepper = _SatelliteStepper(engine)
+    stepper.passive_history.step = lambda **_: None
+    agent = SimpleNamespace(
+        dynamics=ClockDynamics(),
+        kind="satellite",
+        runtime_profile="trajectory_only",
+    )
+
+    result = stepper._step_trajectory_only(
+        aid="probe",
+        agent=agent,
+        initial_truth=initial,
+        world_truth_decision={"probe": initial},
+        t_s=initial_t_s,
+        t_next=initial_t_s + 100.0,
+    )
+
+    assert calls == [90.0, 10.0]
+    assert sum(calls) == 100.0
+    assert result.truth.t_s == initial_t_s + 100.0
 
 
 def test_review_store_records_trajectory_only_without_fsw_rows(tmp_path: Path) -> None:

@@ -198,13 +198,14 @@ def try_state_batch(
     earth_rotation_rad_s: float,
     subtract_atmosphere_rotation: bool,
 ) -> tuple[np.ndarray, np.ndarray] | None:
+    """Transform synchronized ECI arrays of shape (N, 3) at N times."""
     native = getattr(_extension(), "environment_state_batch", None)
     if not callable(native):
         return None
-    times = np.asarray(times_s, dtype=np.float64).reshape(-1)
-    positions = np.asarray(positions_eci_km, dtype=np.float64).reshape(-1, 3)
-    velocities = np.asarray(velocities_eci_km_s, dtype=np.float64).reshape(-1, 3)
-    if positions.shape != velocities.shape or positions.shape[0] != times.size:
+    times = np.asarray(times_s, dtype=np.float64)
+    positions = _batch(positions_eci_km, 3, "ECI positions")
+    velocities = _batch(velocities_eci_km_s, 3, "ECI velocities")
+    if positions.shape != velocities.shape or times.shape != (positions.shape[0],):
         raise ValueError("environment state batch dimensions must match")
     if not np.all(np.isfinite(np.concatenate((times, positions.ravel(), velocities.ravel())))):
         raise ValueError("environment state batch values must be finite")

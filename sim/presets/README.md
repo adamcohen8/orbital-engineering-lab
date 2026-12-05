@@ -80,9 +80,10 @@ geometry is tested for independent body-frame force and torque authority along
 X, Y, and Z, so it is the default choice for RPO controller bring-up that needs
 coupled translation and attitude authority.
 
-Preset paths are resolved relative to the scenario YAML file first. They can
-also be absolute paths, repository-relative paths, or names in
-`sim/presets/objects` such as `basic_satellite`.
+Relative preset paths are resolved against the scenario directory, current
+working directory, repository root, then `sim/presets/objects`. A built-in name
+such as `basic_satellite` also resolves to its `.yaml` file. Absolute and
+relative references must satisfy the scenario's configured path policy.
 
 Python builders still work for direct object construction:
 

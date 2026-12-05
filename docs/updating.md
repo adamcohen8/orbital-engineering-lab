@@ -69,17 +69,20 @@ oel update configure-channel https://github.com/adamcohen8/orbital-engineering-l
 oel update check
 ```
 
-Operators may still use the lower-level explicit forms for mirrors and release
-diagnostics:
+Operators can inspect a mirror or stage release data with these explicit
+commands:
 
 ```text
 oel update check --channel-url <signed-channel-url> --public-keys <trusted-keys.json>
 oel update download <signed-release-manifest-url> --public-keys <trusted-keys.json>
-oel update install <cached-release-manifest.json> --public-keys <trusted-keys.json>
 ```
 
 `download` retains a bounded partial file for retry, then verifies exact size
-and SHA-256. None of these commands activates a release or edits a workspace.
+and SHA-256. Install a signed runtime from a mirror with
+`oel update install latest --channel-url <signed-channel-url>`, or use
+[`oel update install-bundle`](offline-installation.md) with the signed ZIP.
+These routes supply the authenticated wheelhouse required for runtime
+provisioning. Activation and workspace adoption are separate operations.
 Key rotation is explicit: a new `oel.trusted-key-registry.v1` must be signed by
 a currently trusted, non-revoked key and is installed with
 `oel update rotate-trusted-keys <registry.json>`.
@@ -142,8 +145,13 @@ importing candidate code, executing a simulation, or using the network.
 Possible dispositions are `compatible`, `compatible_with_warnings`,
 `migration_available`, `manual_review`, `blocked`, `invalid`, `incomplete`,
 and `cancelled`. `workspace use` accepts only installed verified engines and
-an audit status of `compatible` or `compatible_with_warnings`. Migrations require a content-bound plan and explicit apply;
-backups and a receipt remain beneath `.oel/migrations/`.
+an audit status of `compatible` or `compatible_with_warnings`. Migrations
+require a content-bound plan and explicit apply. A supplied release manifest
+must match the target version and declare supported workspace and scenario
+contracts. Backups and a receipt remain beneath `.oel/migrations/`. Applying a
+managed migration updates the workspace pin and refreshes its existing
+registration in the same transaction. Install the target engine before running
+commands under the new pin.
 
 ## Cleanup And Uninstall
 
@@ -155,8 +163,9 @@ oel update uninstall <version> --apply
 ```
 
 Both commands default to a dry run. Current, previous, workspace-pinned, and
-process-leased engines are protected. Uninstall never deletes registered
-workspaces. Removed engines are recoverable by reinstalling the same verified
+process-leased engines are protected. For registered workspaces, cleanup and
+uninstall check the live manifest pin as well as the recorded pin. Uninstall
+never deletes registered workspaces. Removed engines are recoverable by reinstalling the same verified
 release artifact; user work is not part of an engine installation.
 
 For a sanitized diagnostic artifact, run:
@@ -165,5 +174,6 @@ For a sanitized diagnostic artifact, run:
 oel support-receipt oel-support-receipt.json
 ```
 
-The receipt omits workspace paths, user source, config contents, and customer
-data and sends no telemetry.
+The receipt lists workspace IDs and engine pins, host details, and installation
+diagnostics. It omits workspace paths, user source, and config contents. The
+command saves the receipt locally without sending telemetry.

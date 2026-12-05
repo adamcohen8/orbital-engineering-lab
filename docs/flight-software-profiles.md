@@ -6,12 +6,10 @@ a physical hardware family, an onboard task cadence, and a coherent minimum
 set of defaults for a recognizable spacecraft application. Mission-specific
 targets remain explicit inputs.
 
-Profiles began as productization groundwork rather than qualification claims.
-Maturity attaches to the exact profile version and its declared envelope, not
-to every profile that uses the same stack. All 18 exact catalog profiles have a **declared Supported** maturity inside
-bounded simulation qualification envelopes. Effective maturity depends on
-current qualification evidence for the exact source and profile version.
-Missing or stale evidence downgrades the effective status to Experimental.
+All 18 catalog profiles declare Supported maturity for specified simulation
+envelopes. Effective maturity depends on current passing qualification evidence
+for the exact source and profile version. Missing or stale evidence yields an
+effective status of Experimental.
 
 Use `python -m sim.flight_software list --kind profile --json` or `show` for
 the effective status and its separate `declared_maturity` field. In public
@@ -73,10 +71,13 @@ conjunction assessment, distributed formation consensus, flexible-body
 pointing, long-arc low-thrust optimization, or certified safe-mode behavior.
 Those require additional stack behavior and evidence rather than a new label.
 
-### Declared support envelope: coast-monitor envelope
+The following envelopes describe qualification requirements. Check current
+effective maturity before making a support claim.
 
-`fsw.profile.coast_monitor.v1` is supported for deterministic simulation with
-`hardware.passive.v1` and task periods from 0.1 through 10 seconds. It samples
+### Coast monitor
+
+The `fsw.profile.coast_monitor.v1` envelope uses `hardware.passive.v1` and
+task periods from 0.1 through 10 seconds. The profile samples
 typed onboard measurements, emits monitoring diagnostics per invocation,
 records missing batches and duplicate, out-of-order, stale, suspect, invalid,
 and unexpected-frame measurements, and never issues actuator commands. Its
@@ -85,7 +86,7 @@ three-cadence Controller Bench conformance, and a nine-run seeded orbit/cadence
 campaign. The claim does not include safety action, autonomous recovery,
 sensor-data repair, hardware real-time behavior, or flight certification.
 
-### Declared support envelope: ADCS envelopes
+### ADCS
 
 The four exact ADCS profiles use the same rigid-spacecraft qualification
 family: diagonal center-of-mass inertia of 12, 10, and 8 kg·m², three
@@ -95,11 +96,10 @@ profile has its own physical outcome and three-cadence Controller Bench gate;
 the shared seeded campaign varies initial body rate and task cadence while
 retaining exact profile identity in the evidence.
 
-Commissioning qualifies configurable detumble hysteresis, coarse-Sun
+Commissioning gates cover configurable detumble hysteresis, coarse-Sun
 recovery, nominal Sun pointing, wheel momentum management, and actuator
-fallback. Nadir, Sun, and target profiles qualify their own moving or supplied
-reference outcomes rather than inheriting commissioning maturity. Sun or
-target unavailability enters a rate-damped degraded mode; clearing the typed
+fallback. Nadir, Sun, and target profiles have separate gates for their
+moving or supplied references. Sun or target unavailability enters a rate-damped degraded mode; clearing the typed
 fault indication reacquires the reference. Target tracking also accepts
 exactly-once scheduled `stack_command` inputs with `operation:
 set_target_eci` and SI `target_x_eci_m`, `target_y_eci_m`, and
@@ -113,15 +113,15 @@ Electrical energy or power-positive behavior is not claimed without a power
 model; qualification instead bounds physical torque realization, saturation,
 integrated control effort, wheel momentum, attitude error, and body rate.
 
-### Declared support envelope: orbit-operations and RPO envelopes
+### Orbit operations and RPO
 
 The four orbit profiles share a maintained 600-second near-Earth J2-plus-drag scenario,
 three seeded bounded variations, and onboard task periods from 0.25 through
-1.0 seconds. Scheduled maneuver execution proves delivered impulse plus typed
-receipt and physical realization, and terminal completion is withheld while
-any burn command receipt remains pending or rejected. State stationkeeping and orbital-element
-maintenance prove that propagated truth moves toward the supplied reference.
-Atmospheric pass recovery uses onboard altitude thresholds and restart-safe
+1.0 seconds. Scheduled maneuver execution checks delivered impulse, typed
+receipts, and physical realization. It withholds terminal completion while
+any burn command receipt remains pending or rejected. State stationkeeping
+and orbital-element maintenance check that propagated truth moves toward the
+supplied reference. Atmospheric pass recovery uses onboard altitude thresholds and restart-safe
 phase state; thrust is inhibited until an observed pass exit and ends after
 the requested recovery delta-v. Drag-makeup policy, mean-element targeting,
 general maneuver optimization, and atmospheric trajectory optimization remain
@@ -137,12 +137,11 @@ Surface-coverage optimization, docking/contact dynamics, distributed
 formation coordination, mission-specific keep-out geometry, and operational
 conjunction assessment remain excluded.
 
-### Declared support envelope: low-thrust envelopes
+### Low thrust
 
-The two exact low-thrust profiles are supported for deterministic simulation
-inside the checked-in six-hour native ONP near-Earth envelope with J2,
-exponential-atmosphere drag, ten-second orbit substeps, physical continuous
-engines, and task periods from 1 through 20 seconds. The maintained scenario
+The two low-thrust profiles use a six-hour native ONP near-Earth qualification
+envelope with J2, exponential-atmosphere drag, ten-second orbit substeps,
+physical continuous engines, and task periods from 1 through 20 seconds. The maintained scenario
 uses 600-second thrust windows with 300-second active arcs. Exact command
 receipts, physical force realization, propellant consumption, thrust duty
 cycle, transition count, minimum dwell, gimbal feasibility, and missed-window
@@ -194,12 +193,10 @@ remains conservative when those artifacts are unavailable. Public custom
 authoring ends at content-bound validation, contract tests, and deterministic
 smoke evidence; see [Public Local Edition And Private Services](public-vs-pro.md).
 
-The local FSWDK owns profile comparison and qualification within the declared
-simulation envelope. A generated qualification packet is still simulation
-evidence for the exact profile and envelope, not automatic promotion or flight
-qualification. Restricted inputs and release-governance evidence remain
-private, and this page does not expose those private evidence paths as
-reproducible public commands.
+Exact built-in profile qualification requires the owner checkout with its
+qualification fixtures and evidence installed. FSWDK qualification applies to declared
+FSWDK candidates. Both produce simulation evidence tied to the tested
+envelope. Catalog promotion and flight qualification are separate decisions.
 
 ## Maturation contract
 

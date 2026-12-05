@@ -73,8 +73,10 @@ A single run uses a fixed outer time step:
 - `dt_s` is the outer simulation step.
 - `duration_s` defines the nominal run duration.
 - The nominal time history includes the initial sample at `t = 0`.
-- For standard single-run execution, the intended sample count is
-  `floor(duration_s / dt_s) + 1`.
+- For a nominal run on a validated fixed grid, expect one retained sample
+  per planned interval plus the initial sample. The engine computes each
+  nominal endpoint from its step index and clips the final interval to the
+  configured duration when needed.
 
 Substepping:
 
@@ -278,8 +280,11 @@ Termination metadata:
 - `termination_time_s`
 - `termination_object_id`
 
-Downstream tools should use these fields instead of inferring early termination
-only from sample count.
+Downstream tools should use these fields for early termination. The
+payload drops timestamped bridge, controller-debug, and command-decision rows
+that start after the termination boundary. For retained rows whose end times
+cross the boundary, it clips the interval end and adjusts any finite recorded
+duration.
 
 Opt-in `simulator.collisions` does not terminate a run. For the supported
 two-satellite passive ONP envelope, the engine resolves each first spherical

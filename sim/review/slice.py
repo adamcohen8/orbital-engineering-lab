@@ -9,6 +9,7 @@ import math
 import sqlite3
 import tempfile
 from contextlib import closing
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -22,7 +23,8 @@ FAMILIES = frozenset({"state", "relative", "control", "fsw", "access", "events",
 _TABLE_FAMILY = {
     "time_samples": "state", "object_state": "state", "object_state_covariance": "state",
     "object_orbital_elements": "state", "attitude_error": "state",
-    "spacecraft_resources": "state",
+    "spacecraft_thermal_nodes": "state", "spacecraft_resources": "state", "planetary_state": "state", "planetary_attitude": "state",
+    "additional_gravity_acceleration": "state",
     "relative_state": "relative",
     "thrust": "control", "impulsive_maneuvers": "control",
     "controller_decisions": "control", "mission_modes": "control",
@@ -34,19 +36,25 @@ _TABLE_FAMILY = {
     "fsw_diagnostic_fields": "fsw", "safety_requirement_evidence": "fsw",
     "fsw_snapshots": "fsw",
     "ground_access": "access", "ground_access_windows": "access",
+    "ground_segment_state": "access", "ground_segment_contacts": "access",
+    "ground_segment_packets": "access",
     "events": "events", "metrics": "global_metrics",
     "coverage_summary": None, "coverage_samples": None, "coverage_intervals": None,
     "coverage_transitions": None, "link_summary": None, "link_samples": None,
     "link_windows": None, "link_transitions": None,
+    "access_chain_summary": None, "access_chain_windows": None,
+    "access_chain_segments": None, "access_chain_ranked_samples": None,
     "game_input_events": None, "game_observer_samples": None, "game_scoring_events": None,
     "mission_recovery_summary": None, "mission_recovery_elements": None,
     "mission_recovery_candidates": None, "mission_recovery_burns": None,
     "mission_recovery_candidate_elements": None,
+    "docking_samples": None,
     "artifacts": None,
 }
 _METADATA_TABLES = frozenset({
     "run_metadata", "objects", "frame_provenance", "object_propagation",
     "object_initialization", "object_state_frame", "time_samples",
+    "additional_gravity_environment", "planetary_environment",
 })
 _FSW_INVOCATION_CHILDREN = frozenset({
     "fsw_input_events", "fsw_load_events", "fsw_objectives", "fsw_task_timing",
@@ -58,7 +66,7 @@ _FSW_INVOCATION_CHILDREN = frozenset({
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        while chunk := stream.read(1024 * 1024):
             digest.update(chunk)
     return digest.hexdigest()
 
@@ -79,6 +87,19 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')}
 
 
+def _row_counts(connection: sqlite3.Connection, tables: Sequence[str]) -> dict[str, int]:
+    """Count each known table with bounded multi-count statements."""
+
+    counts: dict[str, int] = {}
+    for offset in range(0, len(tables), 128):
+        chunk = tables[offset:offset + 128]
+        query = "SELECT " + ", ".join(
+            f'(SELECT COUNT(*) FROM "{table}")' for table in chunk
+        )
+        counts.update(zip(chunk, connection.execute(query).fetchone()))
+    return counts
+
+
 def _object_predicate(columns: set[str], selected: tuple[str, ...]) -> tuple[str, list[Any]]:
     if not selected:
         return "1", []
@@ -91,16 +112,23 @@ def _object_predicate(columns: set[str], selected: tuple[str, ...]) -> tuple[str
     return "1", []
 
 
+def _nanosecond_bounds(start: float, end: float) -> tuple[int, int]:
+    # Preserve exact nanosecond endpoints as written in seconds. Binary
+    # multiplication alone can put an exact endpoint just outside its window.
+    return math.ceil(Decimal(str(start)).scaleb(9)), math.floor(Decimal(str(end)).scaleb(9))
+
+
 def _time_predicate(table: str, columns: set[str], start: float, end: float) -> tuple[str, list[Any]]:
     if table == "ground_access_windows":
         return "start_s <= ? AND end_s >= ?", [end, start]
     if "time_s" in columns:
         return "time_s >= ? AND time_s <= ?", [start, end]
     if table == "actuator_realization":
-        return "interval_start_ns <= ? AND interval_end_ns >= ?", [round(end * 1e9), round(start * 1e9)]
+        start_ns, end_ns = _nanosecond_bounds(start, end)
+        return "interval_start_ns <= ? AND interval_end_ns >= ?", [end_ns, start_ns]
     for name in ("invocation_time_ns", "delivery_time_ns", "received_time_ns", "interval_start_ns"):
         if name in columns:
-            return f"{name} >= ? AND {name} <= ?", [round(start * 1e9), round(end * 1e9)]
+            return f"{name} >= ? AND {name} <= ?", list(_nanosecond_bounds(start, end))
     return "1", []
 
 
@@ -123,9 +151,10 @@ def create_review_slice(
     chosen = tuple(sorted(set(map(str, families))))
     if any(not value for value in selected) or not chosen or not set(chosen) <= FAMILIES:
         raise ValueError(f"Slice objects must be non-empty and families must be selected from {sorted(FAMILIES)}.")
-    target = Path(destination).expanduser().resolve()
+    target = Path(destination).expanduser()
     if target.exists() or target.is_symlink():
         raise FileExistsError("Review slice destination must be new.")
+    target = target.resolve()
     if not target.parent.is_dir():
         raise FileNotFoundError("Review slice destination parent does not exist.")
 
@@ -179,13 +208,13 @@ def create_review_slice(
             available = {str(row[0]) for row in original.execute("SELECT object_id FROM objects")}
             if not set(selected) <= available:
                 raise ValueError(f"Unknown slice object ids: {sorted(set(selected) - available)}")
-            before = {table: original.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables}
+            before = _row_counts(original, tables)
 
             with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=temporary_parent) as temporary:
                 staged = Path(temporary) / target.name
                 staged.mkdir()
                 database = staged / SLICE_DATABASE
-                with sqlite3.connect(database) as sliced:
+                with closing(sqlite3.connect(database)) as sliced:
                     original.backup(sliced)
                     if workspace.evidence_identity()["sha256"] != source_identity["sha256"]:
                         raise ValueError("Source review store changed while the slice was being created.")
@@ -195,7 +224,7 @@ def create_review_slice(
                     )
                     sliced.execute("CREATE TEMP TABLE keep_fsw AS SELECT object_id, invocation_id "
                                    "FROM fsw_invocations WHERE invocation_time_ns BETWEEN ? AND ?",
-                                   (round(start * 1e9), round(end * 1e9)))
+                                   _nanosecond_bounds(start, end))
                     if selected:
                         ids = ",".join("?" for _ in selected)
                         sliced.execute(f"DELETE FROM keep_fsw WHERE object_id NOT IN ({ids})", selected)
@@ -229,13 +258,13 @@ def create_review_slice(
                                         "actuator_command_receipts.command_boot_id AND k.command_sequence = "
                                         "actuator_command_receipts.command_sequence)")
                             time_values = []
-                        sliced.execute(f'DELETE FROM "{table}" WHERE NOT ({object_sql} AND {time_sql})',
+                        sliced.execute(f'DELETE FROM "{table}" WHERE ({object_sql} AND {time_sql}) IS NOT TRUE',
                                        [*object_values, *time_values])
                     sliced.commit()
                     sliced.execute("VACUUM")
                     if sliced.execute("PRAGMA quick_check").fetchone() != ("ok",):
                         raise ValueError("Sliced review database failed SQLite quick_check.")
-                    after = {table: sliced.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0] for table in tables}
+                    after = _row_counts(sliced, tables)
                 manifest = {
                     "schema": SLICE_SCHEMA,
                     "partial": True,
@@ -294,6 +323,8 @@ def query_review_slice(path: str | Path, sql: str, *, max_rows: int = 1000) -> A
 
 
 def main(argv: list[str] | None = None) -> int:
+    from sim.review.precision import add_precision_arguments, format_query_rows, parse_column_places
+
     parser = argparse.ArgumentParser(description=__doc__)
     command = parser.add_subparsers(dest="command", required=True)
     create = command.add_parser("create", help="Create a partial single-run review artifact.")
@@ -307,6 +338,7 @@ def main(argv: list[str] | None = None) -> int:
     query.add_argument("slice_dir")
     query.add_argument("--sql", required=True)
     query.add_argument("--max-rows", type=int, default=50)
+    add_precision_arguments(query)
     args = parser.parse_args(argv)
     try:
         if args.command == "create":
@@ -316,7 +348,11 @@ def main(argv: list[str] | None = None) -> int:
                                          families=args.family or ("state", "relative", "control", "events"))
         else:
             selected = query_review_slice(args.slice_dir, args.sql, max_rows=args.max_rows)
-            result = {"columns": selected.columns, "rows": selected.rows,
+            rows, precision = format_query_rows(
+                selected, decimal_places=args.decimal_places,
+                column_decimal_places=parse_column_places(args.column_decimal_places),
+            )
+            result = {"columns": selected.columns, "rows": rows, **precision,
                       "row_count": selected.row_count, "truncated": selected.truncated}
     except (OSError, ValueError, sqlite3.Error) as exc:
         parser.exit(2, f"review slice failed: {exc}\n")

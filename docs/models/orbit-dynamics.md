@@ -1,5 +1,8 @@
 # Orbit Dynamics
 
+For native TEME accuracy by OGP backend, see the [archived reference comparisons](../ogp-reference-accuracy.md).
+
+
 This page documents the current public orbit-propagation model in Orbital
 Engineering Lab. It is intentionally conservative: it describes the equations,
 configuration surface, implementation locations, evidence hooks, and limits
@@ -35,15 +38,15 @@ OEL may add optional perturbation accelerations when the scenario enables them:
 - spherical-harmonic gravity terms from inline or user-provided coefficients,
 - atmospheric drag and coefficient/vector-based lift,
 - solar radiation pressure with eclipse/shadow handling,
-- Sun and Moon third-body accelerations,
-- CR3BP propagation for the explicitly selected `model: "cr3bp"` path.
+- Sun and Moon third-body accelerations, and
+- the optional [Earth precision force models](../orbit-precision-forces.md).
 
 Product terminology:
 
 - **OGP**, the **OEL General Propagator**, is OEL's catalog-style
   general-perturbations family for TLE/mean-element products. **OGP-SGP4** is
   the near-Earth SGP4 path, and **OGP-SDP4** is the deep-space/resonance path
-  for TLEs at or above the 225-minute period threshold.
+  for TLEs whose SGP4-corrected orbital period is at least 225 minutes.
 - **ONP**, the **OEL Numerical Propagator**, is OEL's native numerical
   propagation path with the selected force-model profile.
 
@@ -54,13 +57,14 @@ When `model: "cr3bp"` is selected, the scenario validator rejects the
 two-body perturbation flags that belong to the Earth-centered special
 perturbations path.
 
-CR3BP is the explicit exception to the normal ECI state contract. Its
+CR3BP is a separate propagation model with its own state contract. Its
 six-component state and command acceleration are Earth-Moon synodic rotating
 frame quantities. The generic runtime `StateTruth` and `Command` attribute
 names retain their historical `*_eci_*` spelling for compatibility, but run
 evidence labels CR3BP state histories and command acceleration as
 `cr3bp_rotating`; consumers must use that frame metadata rather than infer a
-frame from the compatibility attribute names.
+frame from the compatibility attribute names. [Planetary ONP](../planetary-onp.md)
+instead stores Cartesian states in primary-relative J2000.
 
 ## Numerical Propagation
 
@@ -174,7 +178,9 @@ simulator:
 Common related controls include:
 
 - `simulator.acceleration.mode`: `off`, `auto`, or `numba` for optional numeric
-  acceleration.
+  Numba acceleration when using the applicable Python path.
+- `simulator.dynamics.orbit.numeric_backend`: `rust` (default) or
+  `python` for Earth ONP.
 - `simulator.environment.atmosphere_model` (or explicit `density_kg_m3`) and
   `simulator.environment.atmosphere_env`: the primary shared density-model
   selection and inputs for drag/lift. The orbit-level `atmosphere_model` is a
@@ -302,13 +308,12 @@ Specific model limits:
   Kepler solver.
 - Drag/lift accuracy depends on the selected atmosphere model and user-supplied
   mass, area, coefficient, attitude, and space-weather inputs.
-- Public spherical-harmonic scenarios need inline terms or an explicit
-  coefficient file. HPOP/GGM03 reference data is not bundled with the public
-  core.
-- OGP-SGP4 objects are passive catalog-style objects in the current
-  implementation and do not accept OEL thrust or controllers.
-- OGP-SGP4 support rejects TLEs with orbital period at or above 225 minutes
-  because those cases require OGP-SDP4/deep-space/resonance handling.
+- Public spherical-harmonic scenarios can use inline terms, an explicit
+  coefficient file, or the managed digest-pinned EGM96 resource. Select
+  the coefficient source explicitly.
+- OGP objects propagate passively. The shortened YAML family identifier
+  `general.model: sgp4` dispatches to OGP-SGP4 or OGP-SDP4 based on the
+  corrected period.
 - The optional acceleration path is a performance optimization for supported
   kernels; it does not change the validation envelope.
 - Review-store evidence records what a completed run produced. It does not

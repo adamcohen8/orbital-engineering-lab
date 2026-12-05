@@ -62,10 +62,10 @@ result = workspace.run("configs/quickstart_5min.yaml")
 print(result.summary["scenario_name"])
 ```
 
-The v1 local edition also provides bounded Controller Bench, campaign, and
-saved-output report workflows. Those standalone routes remain separate from
-the scenario workspace façade and keep their own contracts and evidence;
-Hosted service orchestration and provider-driven reports remain private.
+The v1 local edition also provides bounded Controller Bench and campaign
+workflows. `SimulationWorkspace` exposes helpers that retain the respective
+workflow contracts and evidence. See [local workflows](v1-local-workflows.md)
+for their CLI entry points and local report preparation.
 
 ## Bounded constellation-design API
 
@@ -264,7 +264,7 @@ print(metrics)
 
 Numeric custom metrics are summarized with count, mean, min, max, and
 percentiles. Boolean metrics are summarized as true/false counts and
-`probability_true` by Pro campaign helpers. In the public core,
+`probability_true` by the local campaign helpers.
 `result.evaluate_metrics(...)` returns the per-run callback outputs directly.
 
 Common event helpers are available directly on `SimulationResult`:

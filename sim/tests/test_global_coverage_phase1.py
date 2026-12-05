@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 
 import numpy as np
 import pytest
 
+from sim.analysis.coverage_sensitivity import (
+    CoverageSensitivityCriteria,
+    evaluate_coverage_sensitivity,
+)
 from sim.analysis.global_coverage import (
     GlobalCoverageConfig,
+    _prepare_ecef_state,
     evaluate_global_coverage,
     summarize_sampled_coverage_mask,
     write_global_coverage_artifacts,
@@ -42,8 +48,9 @@ def _fixed_ecef_evidence(
     times_s: np.ndarray,
     *,
     boresight_ecef: np.ndarray,
+    jd_utc_start: float = 2451545.0,
 ) -> tuple[FrameContext, np.ndarray, np.ndarray]:
-    context = FrameContext(jd_utc_start=2451545.0)
+    context = FrameContext(jd_utc_start=jd_utc_start)
     position_ecef = np.array([WGS84_A_KM + 500.0, 0.0, 0.0], dtype=float)
     positions_eci = []
     attitudes = []
@@ -70,6 +77,53 @@ def _config(*, chunk_size: int = 1024, max_comparisons: int = 300_000_000) -> Gl
     )
 
 
+@pytest.mark.parametrize(
+    ("kind", "refined_order", "refined_times"),
+    [
+        ("cadence", 5, (0.0, 60.0, 120.0)),
+        ("resolution", 6, (0.0, 120.0)),
+    ],
+)
+def test_coverage_sensitivity_requires_matching_utc_reference_epochs(
+    kind, refined_order, refined_times
+) -> None:
+    def product(analysis_id, order, epochs, jd_utc_start):
+        times = np.array(epochs)
+        context, positions, attitudes = _fixed_ecef_evidence(
+            times,
+            boresight_ecef=np.array([-1.0, 0.0, 0.0]),
+            jd_utc_start=jd_utc_start,
+        )
+        return evaluate_global_coverage(
+            replace(_config(), analysis_id=analysis_id, order=order, numeric_backend="python"),
+            times_s=times,
+            positions_eci_km=positions,
+            attitudes_quat_bn=attitudes,
+            frame_context=context,
+        )
+
+    baseline = product("baseline", 5, (0.0, 120.0), 2451545.0)
+    same_epoch = product("same_epoch", refined_order, refined_times, 2451545.0)
+    different_epoch = product("different_epoch", refined_order, refined_times, 2451546.0)
+    relative_baseline = replace(baseline, frame_metadata={})
+    relative_refined = replace(same_epoch, frame_metadata={})
+    comparison = {
+        "comparison_id": "epoch_consistency",
+        "comparison_kind": kind,
+        "criteria": CoverageSensitivityCriteria(1.0, 1.0),
+    }
+
+    assert evaluate_coverage_sensitivity(
+        baseline=baseline, refined=same_epoch, **comparison
+    ).passed
+    assert evaluate_coverage_sensitivity(
+        baseline=relative_baseline, refined=relative_refined, **comparison
+    ).passed
+    for refined in (different_epoch, relative_refined):
+        with pytest.raises(ValueError, match="matching UTC reference epochs"):
+            evaluate_coverage_sensitivity(baseline=baseline, refined=refined, **comparison)
+
+
 def test_healpix_order_zero_nested_centers_match_official_geometry() -> None:
     beta, longitude = healpix_nested_centers_authalic(0)
     polar_latitude = float(np.arcsin(2.0 / 3.0))
@@ -79,6 +133,25 @@ def test_healpix_order_zero_nested_centers_match_official_geometry() -> None:
     )
     np.testing.assert_allclose(beta, expected_beta, rtol=0.0, atol=1.0e-15)
     np.testing.assert_allclose(np.rad2deg(longitude), expected_longitude_deg, rtol=0.0, atol=1.0e-13)
+
+
+def test_simple_gmst_batch_state_preparation_matches_scalar_reference() -> None:
+    times = np.linspace(0.0, 3600.0, 17)
+    context, positions, attitudes = _fixed_ecef_evidence(times, boresight_ecef=np.array([-1.0, 0.0, 0.0]))
+    mounting = np.array([1.0, 0.0, 0.0, 0.0])
+    batched = _prepare_ecef_state(times, positions, attitudes, mounting, context)
+    scalar_position = []
+    scalar_boresight = []
+    from sim.utils.quaternion import quaternion_to_dcm_bn
+
+    for time_s, position, attitude in zip(times, positions, attitudes, strict=True):
+        rotation = eci_to_ecef_rotation_context(float(time_s), context)
+        body_from_eci = quaternion_to_dcm_bn(attitude)
+        boresight_eci = body_from_eci.T @ np.array([0.0, 0.0, 1.0])
+        scalar_position.append(rotation @ position)
+        scalar_boresight.append(rotation @ boresight_eci)
+    np.testing.assert_allclose(batched[0], scalar_position, rtol=0.0, atol=2.0e-12)
+    np.testing.assert_allclose(batched[1], scalar_boresight, rtol=0.0, atol=2.0e-12)
 
 
 def test_authalic_round_trip_surface_area_and_wgs84_centers() -> None:
@@ -103,6 +176,28 @@ def test_authalic_round_trip_surface_area_and_wgs84_centers() -> None:
         1.0,
         rtol=0.0,
         atol=2.0e-16,
+    )
+
+
+def test_authalic_mapping_preserves_poles_equator_and_signed_symmetry() -> None:
+    latitude = np.array([-np.pi / 2.0, -0.9, -0.0, 0.0, 0.9, np.pi / 2.0])
+    authalic = authalic_latitude_rad(latitude)
+    np.testing.assert_array_equal(authalic[[0, 2, 3, 5]], [-np.pi / 2.0, 0.0, 0.0, np.pi / 2.0])
+    np.testing.assert_array_equal(
+        geodetic_latitude_from_authalic_rad(authalic[[0, 2, 3, 5]]),
+        latitude[[0, 2, 3, 5]],
+    )
+    np.testing.assert_allclose(
+        authalic_latitude_rad(-latitude),
+        -authalic,
+        rtol=0.0,
+        atol=1.0e-15,
+    )
+    np.testing.assert_allclose(
+        geodetic_latitude_from_authalic_rad(-authalic),
+        -geodetic_latitude_from_authalic_rad(authalic),
+        rtol=0.0,
+        atol=1.0e-15,
     )
 
 

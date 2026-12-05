@@ -281,6 +281,13 @@ where
     if !t_s.is_finite() || !dt_s.is_finite() || dt_s < 0.0 {
         return Err("t_s must be finite and dt_s must be finite and non-negative".into());
     }
+    let t_end = t_s + dt_s;
+    if !t_end.is_finite() {
+        return Err("adaptive integration endpoint must be finite".into());
+    }
+    if dt_s > 0.0 && t_end == t_s {
+        return Err("adaptive integration interval is below the time resolution at t_s".into());
+    }
     if !atol.is_finite() || atol < 0.0 || !rtol.is_finite() || rtol < 0.0 {
         return Err("adaptive tolerances must be finite and non-negative".into());
     }
@@ -294,7 +301,10 @@ where
     let mut xk = initial;
     let mut remain = dt_s;
     let mut h = dt_s.min(h_init.filter(|value| *value > 0.0).unwrap_or(1.0));
-    let min_h = 1e-12_f64.max(1e-12 * dt_s.abs().max(1.0));
+    // This is an absolute local-step floor. Scaling it by the full requested
+    // horizon can reject a valid long-arc integration near a high-curvature
+    // segment simply because the controller needs a sub-second step.
+    let min_h = 1e-12_f64;
     let mut info = StepInfo::default();
     let mut steps = 0;
 
@@ -325,7 +335,11 @@ where
             Method::Dopri5 => -1.0 / 5.0,
         };
         if ratio <= 1.0 {
-            t += h;
+            let t_next = t + h;
+            if t_next == t {
+                return Err("adaptive integration step is below the time resolution at t_s".into());
+            }
+            t = t_next;
             xk = next;
             remain -= h;
             info.accepted_steps += 1;
@@ -346,7 +360,7 @@ where
         }
         steps += 1;
     }
-    if remain > min_h.max(1e-9 * dt_s.abs().max(1.0)) {
+    if remain > 0.0 {
         return Err(format!(
             "Adaptive integrator exhausted 4096 internal substeps with {remain:.9e}s remaining."
         ));

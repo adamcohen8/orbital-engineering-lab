@@ -144,7 +144,9 @@ Discussion prompts:
 
 ## Evidence Produced
 
-Structured training attempts can produce debrief folders under:
+Structured training attempts can produce debriefs at the following path,
+relative to the working directory for source launches and the managed
+application data directory for the desktop launcher.
 
 ```text
 outputs/game_debriefs/<scenario_id>/attempt_.../
@@ -191,21 +193,22 @@ feedback would include:
 
 ## Try It Locally
 
-Clone the public repository, install the game dependencies, then launch the
-level selector. Python 3.14 is recommended; Python 3.10 through 3.14 are
-supported.
+Use the standard [managed installer](installation.md) to install the Trainer
+and its desktop launcher. Open **RPO Trainer** from the application menu or
+run `oel trainer` to open the level selector. The installer requires a
+supported CPython. See the installation guide for supported platforms and
+Python versions.
+
+For a source checkout, follow [Installation](installation.md#developer-source-installation)
+to create `.venv` and build both Rust wheels into `dist/native`. From the
+checkout root, install the `game` extra and launch with the same interpreter.
+These commands use CPython 3.14. Choose the matching constraints file for any
+other supported Python minor.
 
 Windows PowerShell:
 
 ```powershell
-git clone https://github.com/adamcohen8/orbital-engineering-lab.git
-Set-Location orbital-engineering-lab
-py --list
-py -3.14 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install --only-binary=:all: `
-  -c constraints/py314.txt ".[game]"
-.\.venv\Scripts\python.exe -m pip check
+.\.venv\Scripts\python.exe -m pip install --find-links dist/native -c constraints/py314.txt ".[game]"
 .\.venv\Scripts\python.exe run_simulation.py --doctor
 .\.venv\Scripts\python.exe run_game.py
 ```
@@ -213,26 +216,12 @@ py -3.14 -m venv .venv
 macOS or Linux:
 
 ```bash
-git clone https://github.com/adamcohen8/orbital-engineering-lab.git
-cd orbital-engineering-lab
-python3.14 -m venv .venv
-.venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install --only-binary=:all: \
-  -c constraints/py314.txt ".[game]"
-.venv/bin/python -m pip check
+.venv/bin/python -m pip install --find-links dist/native -c constraints/py314.txt ".[game]"
 .venv/bin/python run_simulation.py --doctor
 .venv/bin/python run_game.py
 ```
 
-Activation is optional. On Windows, using
-`.\.venv\Scripts\python.exe` directly avoids PowerShell execution-policy
-problems. For Python 3.10, 3.11, 3.12, or 3.13, use the same minor to create
-the environment and select its matching constraints file. Doctor should report
-the trainer capability as available before launch. If it does not, confirm the
-Python minor and constraints file match; recreate `.venv` if it came from
-another interpreter or operating system.
-
-For current product and classroom-use guidance, see `docs/rpo-trainer.md`.
+See the [Trainer guide](rpo-trainer.md) for controls and debrief details.
 
 ## Web Preview
 

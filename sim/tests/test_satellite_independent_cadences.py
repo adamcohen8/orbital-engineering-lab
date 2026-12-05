@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import numpy as np
+import pytest
+
 from sim import SimulationConfig, SimulationSession
 from sim.flight_software import ClockScale, ClockTag, TaskRelease, canonical_json_bytes, canonical_loads
 from sim.flight_software.events import PeriodicSchedule
@@ -26,6 +29,20 @@ def test_output_schedule_does_not_create_controller_releases() -> None:
     output = PeriodicSchedule("output", 100)
     assert output.releases_through(600) == (0, 100, 200, 300, 400, 500, 600)
     assert control.releases_through(600) == (100, 400)
+
+
+@pytest.mark.parametrize("field", ["period_ns", "first_release_ns", "order"])
+def test_periodic_schedule_rejects_fractional_fields(field: str) -> None:
+    fields = {"period_ns": 100, field: 1.5}
+    with pytest.raises(ValueError, match="period and release/order values must be integers"):
+        PeriodicSchedule("telemetry", **fields)
+
+
+def test_periodic_releases_accept_integral_types_and_reject_fractional_end() -> None:
+    schedule = PeriodicSchedule("telemetry", np.int64(100), first_release_ns=np.int64(10))
+    assert schedule.releases_through(np.int64(250)) == (10, 110, 210)
+    with pytest.raises(ValueError, match="end_time_ns must be an integer"):
+        schedule.releases_through(250.5)
 
 
 def test_task_release_carries_modeled_duration_and_budget_without_host_runtime() -> None:

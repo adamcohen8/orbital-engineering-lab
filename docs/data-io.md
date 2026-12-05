@@ -44,7 +44,7 @@ read/write directions and required options.
 | `aem-kvn`, `apm-kvn` | ADM 2.0 quaternion and body angular velocity | AEM is a history; APM requires one selected sample. Explicit reference-to-body direction, scalar-last CCSDS encoding, degree/second conversion. Other attitude representations are rejected. |
 | `stk-ephemeris` | STK `.e` time-position-velocity, named axes and center, metre/kilometre input | Bounded PV profile, no covariance syntax. |
 | `stk-attitude` | STK `.a` scalar-last quaternion and optional angular velocity | Explicit Earth reference axes and body-frame orientation. |
-| `sp3` | SP3-c/d selected-satellite PV, clock values and source flags | Named input frame required. Missing velocities require explicit finite-difference derivation on a continuous arc. Output uses regular samples and an explicit three-character satellite ID. No invented clock or covariance estimates. |
+| `sp3` | SP3-c/d selected-satellite PV, clock values and source flags | Name the input frame. Export requires regular Earth/ITRF samples and an explicit three-character satellite ID. See the SP3 profile below for missing fields and time systems. |
 | `sentinel-eof` | Sentinel XML OSV position/velocity input in metres | Input-only; explicit object and frame. |
 | `rinex-observation` | RINEX 3.02–3.05 observation epochs, native values, loss-of-lock and signal indicators, receiver clock offsets and header records | No special-event records, receiver orbit solution, cycle-slip correction or raw-observable reduction. |
 | `rinex-navigation` | Eight-line GPS/Galileo RINEX 3.02–3.05 navigation records | Preserves broadcast parameters and clocks; it does not implement a new broadcast propagator. |
@@ -95,6 +95,23 @@ import rotates it back to the body frame.
 Canonical trajectory epochs use OEL's microsecond-resolution time contract;
 finer external epochs fail instead of being silently rounded. Native RINEX
 observation timetags retain their format's seven fractional decimal places.
+
+### SP3 profile
+
+Declare UTC, GPS, or TAI in the source header and supply the frame explicitly.
+If every velocity is missing, set `derive_velocity: true` in the input adapter
+options to derive velocities by finite differences from at least three samples
+on a continuous arc. An all-zero position is invalid. An all-zero velocity
+vector is treated as missing. Mixed measured and missing velocities are
+rejected.
+
+Clock corrections and rates are preserved as source metadata, with a missing
+field represented as null. Export writes missing clock fields as
+`999999.999999`. A supplied numeric clock value must be finite, fit the
+fixed-width field, and remain distinguishable from the positive missing marker
+after formatting. Export also rejects position or velocity vectors that would
+format as all zeros. Use GPS (the default) or TAI to export a sample at a UTC
+leap-second instant.
 
 ## Build a new study
 
@@ -208,6 +225,12 @@ oel io export-table outputs/study access.csv --format csv \
   --query 'SELECT * FROM ground_access ORDER BY object_id, time_s'
 ```
 
+For smaller exported query values, `export-table` accepts `--decimal-places N`
+and repeatable `--column-decimal-places COLUMN=N`. CSV, JSON, and Parquet
+use the same truncation toward zero after SQL evaluation. The sidecar receipt
+records the selected precision. JSON and Parquet also carry it in the file.
+See [review query examples](agent-review-queries.md).
+
 Use the run's actual schema before composing a table query; the example query
 must match that schema. A bounded `SELECT` can export access, coverage, link,
 schedule, residual or other available review tables as CSV/JSON/Parquet.
@@ -216,7 +239,14 @@ Truncated selections fail instead of producing apparently complete files.
 Object selection is mandatory for ambiguous runs. `--start-s` and `--stop-s`
 select a bounded saved trajectory interval. `--sample-index` refers to the
 zero-based row in that selected interval; the receipt retains the actual
-review sample indices. Frame metadata, rather than legacy column names,
+review sample indices. OEM export rejects intervals spanning a recorded
+impulsive maneuver. An interval that starts at the impulse sample uses the
+saved post-impulse state and can be exported as a continuous arc.
+The review store records sample offsets on the simulator's scalar UTC clock.
+The IO layer converts them to elapsed SI seconds and preserves the saved
+sample epochs on either side of a known UTC leap transition. Select samples
+on one side of the transition for OEM export.
+Frame metadata, rather than legacy column names,
 determines the state frame. Rotating CR3BP is never exported as ECI. Planetary
 review keeps its center and explicit J2000 axes; body/frame conversion requires
 an explicitly compatible adapter and kernels.
@@ -303,7 +333,7 @@ continues to produce ordinary ONP/OGP configurations.
 `sim.data_io.contracts` owns normalized PV/attitude values. Format owners are
 `catalog`, `navigation`, `tracking`, `attitude`, `stk`, `precise`, `rinex`,
 `spice`, `tabular` and `visualization`. `review` owns saved-evidence selection;
-`products`, `tables` and the private `fit` operation derive new outputs. `api`,
+`products`, `tables` and the explicit `fit` operation derive new outputs. `api`,
 `registry` and `cli` orchestrate these owners. Existing CCSDS and frame/time
 owners remain authoritative; the package does not add an alternative orbital
 propagator or estimator.
@@ -319,7 +349,7 @@ Focused tests cover sample/metadata/covariance round trips, invalid inputs,
 source mutation/identity, selection, holdout separation, passive replay,
 optional dependencies, SQL restrictions, binary NAIF read-back and an actual
 completed ONP run followed by a fitted catalog product. Run the applicable
-public tests and private fit tests separately for the installed edition.
+format and fitting tests for the installed dependency profile.
 
 An independent, offline Orekit syntax-consumer check is available:
 

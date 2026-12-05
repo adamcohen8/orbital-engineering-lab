@@ -55,16 +55,16 @@ def initial_truth(obj, environment):
 
 
 class PlanetaryDynamics:
-    propagate_attitude = False
     resource_model = None
 
-    def __init__(self, environment, obj, settings):
+    def __init__(self, environment, obj, settings, attitude_settings=None):
         self.environment = environment
         self.mu_km3_s2 = environment.gravity.mu_km3_s2
         specs = obj.specs
         plan = PlanetaryForcePlan(
             environment,
             mass_kg=specs["mass_kg"],
+            object_id=obj.object_id,
             cd=specs.get("cd", 0.0),
             drag_area_m2=specs.get("drag_area_m2", 0.0),
             cr=specs.get("cr", 0.0),
@@ -72,12 +72,40 @@ class PlanetaryDynamics:
             numeric_backend=settings.get("numeric_backend", "rust"),
         )
         self.orbit_propagator = PlanetaryPropagator(plan, settings)
+        from .attitude import PlanetaryAttitude
+        attitude_settings = attitude_settings or {}
+        self.propagate_attitude = attitude_settings.get("enabled", False)
+        self.attitude = PlanetaryAttitude(plan, specs, attitude_settings) if self.propagate_attitude else None
         from .native import module
 
         self._gravity_domain_error = module().PlanetaryGravityDomainError
         self.gravity_domain_exit = None
         self._step_start_s = None
         self._adaptive_info_before_step = None
+
+    def sample_apsis(self, checkpoint, bracket_s, *, kind, nominal_time_s=None,
+                     time_tolerance_s=1e-6, radial_noise_floor_km_s=1e-12):
+        """Sample the passive orbit and attitude on a branch from checkpoint."""
+        from copy import copy
+
+        from sim.analysis.apsis import sample_apsis
+        from sim.core.models import Command
+
+        if bracket_s[0] < checkpoint.t_s:
+            raise ValueError("The apsis bracket cannot start before the checkpoint")
+        # The force plan and attitude settings are shared read-only. Each step
+        # writes diagnostics on the dynamics and propagator, so isolate both.
+        branch = copy(self)
+        branch.orbit_propagator = copy(self.orbit_propagator)
+        command = Command.zero()
+
+        def state_at_time(t):
+            if t == checkpoint.t_s:
+                return checkpoint
+            return branch.step(checkpoint, command, {}, t - checkpoint.t_s)
+
+        return sample_apsis(state_at_time, bracket_s, kind=kind, nominal_time_s=nominal_time_s,
+                            time_tolerance_s=time_tolerance_s, radial_noise_floor_km_s=radial_noise_floor_km_s)
 
     def step(self, state, command, env, dt_s):
         if (
@@ -94,9 +122,14 @@ class PlanetaryDynamics:
         self._adaptive_info_before_step = self.orbit_propagator.last_adaptive_info
         result = state.copy()
         try:
-            x = self.orbit_propagator.propagate(
-                np.r_[state.position_eci_km, state.velocity_eci_km_s], dt_s, state.t_s
-            )
+            if self.attitude is None:
+                x = self.orbit_propagator.propagate(
+                    np.r_[state.position_eci_km, state.velocity_eci_km_s], dt_s, state.t_s
+                )
+            else:
+                x, rotation = self.attitude.propagate(self.orbit_propagator, state, dt_s)
+                result.attitude_quat_bn = rotation[:4]
+                result.angular_rate_body_rad_s = rotation[4:]
             # RK4's weighted endpoint is not itself an integration stage.
             # Validate it before accepting or recording the resulting state.
             plan = self.orbit_propagator.plan
@@ -124,19 +157,24 @@ def create_runtime(object_id, obj, cfg, environment=None):
 
     environment = environment or prepare_environment(cfg)
     environment.verify_resources()
+    truth = initial_truth(obj, environment)
+    attitude_settings = cfg.simulator.dynamics.get("attitude", {})
+    if attitude_settings.get("enabled", False):
+        from sim.utils.quaternion import normalize_quaternion
+        truth.attitude_quat_bn = normalize_quaternion(truth.attitude_quat_bn)
     return AgentRuntime(
         object_id=object_id,
         kind="satellite",
         enabled=True,
         active=True,
-        truth=initial_truth(obj, environment),
+        truth=truth,
         belief=None,
         sensor=None,
         estimator=None,
         orbit_controller=None,
         attitude_controller=None,
         dynamics=PlanetaryDynamics(
-            environment, obj, dict(cfg.simulator.dynamics.get("orbit", {}))
+            environment, obj, dict(cfg.simulator.dynamics.get("orbit", {})), attitude_settings
         ),
         knowledge_base=None,
         bridge=None,

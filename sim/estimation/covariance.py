@@ -25,7 +25,9 @@ def covariance_from_jacobian(
     if scale_policy not in {"absolute", "residual", "conservative"}:
         raise ValueError("scale_policy must be absolute, residual, or conservative.")
     n_params = j.shape[1]
-    degrees = int(dof if dof is not None else max(r.size - n_params, 1))
+    degrees = int(dof if dof is not None else r.size - n_params)
+    if scale_policy == "residual" and degrees <= 0:
+        raise ValueError("residual covariance scale requires positive residual degrees of freedom.")
     variance = float(np.dot(r, r) / max(degrees, 1))
     variance = 1.0 if scale_policy == "absolute" else max(variance, 1.0) if scale_policy == "conservative" else variance
     _, singular, vt = np.linalg.svd(j, full_matrices=False)
@@ -59,6 +61,21 @@ def validate_covariance(value: np.ndarray, dimension: int, *, name: str = "covar
         ] < -1e-10 * len(scales):
             raise ValueError(f"{name} must be symmetric positive semidefinite in normalized coordinates.")
     return covariance
+
+
+def is_well_conditioned_covariance(value: np.ndarray | None) -> bool:
+    """Check physical validity and the OD reports' native-coordinate condition limit."""
+    if value is None:
+        return False
+    covariance = np.asarray(value, dtype=float)
+    if covariance.ndim != 2 or covariance.size == 0:
+        return False
+    try:
+        validate_covariance(covariance, covariance.shape[0])
+    except ValueError:
+        return False
+    condition = np.linalg.cond(covariance)
+    return bool(np.isfinite(condition) and condition < 1.0e16)
 
 
 def correlation_from_covariance(covariance: np.ndarray) -> np.ndarray:

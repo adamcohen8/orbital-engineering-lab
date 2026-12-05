@@ -2,7 +2,7 @@
 
 This public validation comparison runs the same eccentric-chief RPO truth arc
 with the same azimuth/elevation/range/range-rate measurement cadence and noise
-across three estimator paths:
+across four estimator paths:
 
 - HCW relative EKF
 - TH-integrated relative EKF using numerically integrated Tschauner-Hempel dynamics

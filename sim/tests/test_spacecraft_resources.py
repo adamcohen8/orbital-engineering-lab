@@ -13,6 +13,7 @@ from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.dynamics.orbit.epoch import AU_KM
 from sim.dynamics.spacecraft_geometry import RectangularPrismGeometry
 from sim.spacecraft_resources import SpacecraftResources, validate_resource_specs
+from sim.spacecraft_resources.artifacts import resource_snapshot
 from sim.spacecraft_resources.model import SIGMA, earth_radiation
 
 
@@ -54,12 +55,36 @@ def truth(x=7000.0, q=None, t=0.0):
 ENV = {"sun_pos_eci_km": [AU_KM, 0.0, 0.0], "srp_shadow_model": "conical", "srp": False}
 
 
+@pytest.mark.parametrize("scale", [1.0e308, 1.0e-320])
+def test_panel_normal_normalization_preserves_direction_at_extreme_scales(scale):
+    config = specs()
+    config["power"]["panels"][0]["normal_body"] = [scale, -scale, 0.0]
+
+    _, power = validate_resource_specs(config)
+
+    unit_component = 1.0 / math.sqrt(2.0)
+    assert power["panels"][0]["normal_body"] == pytest.approx([unit_component, -unit_component, 0.0])
+
+
 def advance(model, state=None, h=1.0):
     start = truth() if state is None else state
     end = start.copy()
     end.t_s += h
     end.resource_state = model.advance(start, end, ENV, h)
     return end
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("scheduled", [False, True])
+@pytest.mark.parametrize("end_s", [7.0, 5.0, 4.0, math.inf, math.nan])
+def test_resource_step_rejects_clocks_that_disagree_with_timestep(backend, scheduled, end_s):
+    power = specs()["power"]
+    if scheduled:
+        power["load_schedule"] = [{"time_s": 5.5, "load_w": 200.0}]
+    model = SpacecraftResources.from_specs({"power": power, "numeric_backend": backend})
+
+    with pytest.raises(ValueError, match="resource interval must match endpoint times"):
+        model.advance(truth(-7000, t=5.0), truth(-7000, t=end_s), ENV, 1.0)
 
 
 def test_day_night_and_energy_ledgers():
@@ -103,6 +128,34 @@ def test_full_empty_battery_and_unmet_load():
     assert abs(empty["power_balance_residual_w"]) < 1e-10
 
 
+@pytest.mark.parametrize("backend", ("python", "rust"))
+@pytest.mark.parametrize(
+    "capacity_wh,initial_soc,position_km,expected_soc",
+    [
+        pytest.param(1.0, 0.1, -7000.0, 0.0, id="empty"),
+        pytest.param(0.1, 0.01, 7000.0, 1.0, id="full"),
+    ],
+)
+def test_battery_capacity_bounds_at_roundoff(backend, capacity_wh, initial_soc, position_km, expected_soc):
+    cfg = {"numeric_backend": backend, "power": specs()["power"]}
+    cfg["power"].update(
+        battery_capacity_wh=capacity_wh,
+        initial_soc=initial_soc,
+        charge_efficiency=0.8,
+        discharge_efficiency=0.95,
+    )
+    model = SpacecraftResources.from_specs(cfg)
+    interval_s = 30.0
+    row = advance(model, truth(position_km), h=interval_s).resource_state
+
+    assert row["battery_energy_wh"] == capacity_wh * expected_soc
+    assert row["battery_soc"] == expected_soc
+    delta_energy_wh = row["battery_energy_wh"] - capacity_wh * initial_soc
+    storage_rate_w = row["battery_charge_w"] * 0.8 - row["battery_discharge_w"] / 0.95
+    assert delta_energy_wh == pytest.approx(storage_rate_w * interval_s / 3600.0, rel=0.0, abs=1e-15)
+    assert abs(row["power_balance_residual_w"]) < 1e-10
+
+
 def test_thermal_equilibrium_and_constant_heating():
     cfg = specs()
     cfg.pop("power")
@@ -129,6 +182,7 @@ def test_earth_solid_angle_and_albedo_geometry():
     [
         ([7000.0, 0.0, float("nan")], [AU_KM, 0.0, 0.0], 16),
         ([7000.0, 0.0, 0.0], [AU_KM, float("inf"), 0.0], 16),
+        ([1.0e308, 0.0, 0.0], [AU_KM, 0.0, 0.0], 16),
         ([7000.0, 0.0, 0.0], [AU_KM, 0.0, 0.0], 3),
         ([7000.0, 0.0, 0.0], [AU_KM, 0.0, 0.0], 65),
     ],
@@ -136,6 +190,19 @@ def test_earth_solid_angle_and_albedo_geometry():
 def test_earth_radiation_rejects_nonfinite_vectors_and_invalid_order(position, sun_position, order):
     with pytest.raises(ValueError):
         earth_radiation(position, sun_position, order, numeric_backend="python")
+
+
+def test_earth_radiation_rejects_sun_at_quadrature_point():
+    position = np.array([7000.0, 0.0, 0.0])
+    order = 8
+    rays, _, _ = earth_radiation(position, np.array([AU_KM, 0.0, 0.0]), order, numeric_backend="python")
+    ray = rays[0]
+    distance = float(np.linalg.norm(position))
+    dot = float(ray @ position)
+    travel = -dot - math.sqrt(dot * dot - (distance * distance - EARTH_RADIUS_KM**2))
+    quadrature_point = position + ray * travel
+    with pytest.raises(ValueError, match="coincide"):
+        earth_radiation(position, quadrature_point, order, numeric_backend="python")
 
 
 def test_geometry_area_and_rotation():
@@ -191,6 +258,23 @@ def test_mechanical_substeps_do_not_multiply_mass_consumption():
     assert following.t_s == 10.0
     assert state.resource_state is None
     assert command.mode_flags["delta_mass_kg"] == 1.0
+
+
+@pytest.mark.parametrize(
+    ("epoch_s", "dt_s", "max_step_s", "message"),
+    [
+        (1e9, 1e-8, 1.0, "resource timestep is too small to advance simulation time"),
+        (0.0, 1.0, 1e-310, "resource max_step_s is too small to subdivide"),
+        (0.0, 1.0, 1e-100, "resource timestep is too small to advance simulation time"),
+    ],
+)
+def test_resource_dynamics_rejects_unrepresentable_substeps(epoch_s, dt_s, max_step_s, message):
+    power = dict(specs()["power"], max_step_s=max_step_s)
+    resources = SpacecraftResources.from_specs({"power": power})
+    dynamics = OrbitalAttitudeDynamics(398600.4418, np.eye(3), propagate_attitude=False, resource_model=resources)
+
+    with pytest.raises(ValueError, match=message):
+        dynamics.step(truth(t=epoch_s), Command.zero(), ENV, dt_s)
 
 
 def scenario(tmp_path, duration=3.0):
@@ -301,6 +385,42 @@ def test_dynamic_history_retention_keeps_resource_samples_bounded(tmp_path):
     assert len(engine.resource_hist["spacecraft"]) <= 4
     snapshot = engine.snapshot()
     assert snapshot["spacecraft_resources"]["spacecraft"]["time_s"] == snapshot["time_s"]
+
+
+@pytest.mark.parametrize("profile", ["trajectory_only", "flight_software"])
+@pytest.mark.parametrize(("dt_s", "orbit_step_s", "resource_step_s"), [(1.0, 1.0, 0.2), (0.3, 0.1, 0.025)])
+def test_resource_history_matches_simulation_clock(tmp_path, profile, dt_s, orbit_step_s, resource_step_s):
+    from sim.api import SimulationConfig, SimulationSession
+
+    doc = scenario(tmp_path, duration=4 * dt_s)
+    doc["simulator"]["dt_s"] = dt_s
+    doc["simulator"]["dynamics"]["orbit"]["orbit_substep_s"] = orbit_step_s
+    spacecraft = doc["objects"]["spacecraft"]
+    spacecraft["runtime_profile"] = profile
+    spacecraft["specs"]["thermal"]["max_step_s"] = resource_step_s
+    spacecraft["specs"]["power"].update(
+        housekeeping_load_w=10, load_schedule=[{"time_s": 2 * dt_s, "load_w": 175}],
+    )
+    result = SimulationSession(SimulationConfig.from_dict(doc)).run()
+
+    rows = result.payload["spacecraft_resources"]["spacecraft"]
+    assert [row["time_s"] for row in rows] == result.time_s.tolist()
+    assert [row.get("load_demand_w") for row in rows] == [None, 160, 160, 185, 185]
+    missing = result.review().query(
+        "SELECT s.time_s FROM time_samples s LEFT JOIN spacecraft_resources r USING(time_s) "
+        "WHERE r.time_s IS NULL"
+    ).rows
+    assert missing == []
+
+
+@pytest.mark.parametrize("previous", [1e-9, 1.5e-9])
+def test_resource_snapshot_prefers_exact_and_nearest_samples(previous):
+    current = {"time_s": 2e-9, "temperature_k": 300}
+    histories = {"spacecraft": [{"time_s": previous, "temperature_k": 290}, current], "empty": []}
+
+    assert resource_snapshot(histories, 2e-9) == {"spacecraft": current}
+    assert resource_snapshot(histories, 1.9e-9) == {"spacecraft": current}
+    assert resource_snapshot(histories, 4e-9) == {}
 
 
 def test_geometry_configuration_requires_profile(tmp_path):

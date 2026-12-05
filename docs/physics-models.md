@@ -49,6 +49,8 @@ The detailed pages under `docs/models/` are organized by model family:
 | Environment perturbations | [Environment Perturbations](models/environment-perturbations.md), [Earth precision forces](orbit-precision-forces.md) | Gravity harmonics, atmosphere/drag, SRP, third bodies, albedo/IR, relativity, solid/ocean tides, eclipse and re-entry diagnostics. |
 | Actuators | [Actuator Models](models/actuators.md) | Force and torque limits, allocation, propulsion devices, attitude actuators, faults, and applied-command logging. |
 | Sensors and measurements | [Sensor And Measurement Models](models/sensors-and-measurements.md) | Synthetic own-state/relative measurements, access, cadence, latency, dropout, composition, and typed event boundaries. |
+| Spacecraft resources | [Spacecraft Thermal And Electrical Resources](models/spacecraft-resources.md) | Lumped or conductive-network thermal balance, bounded battery, and solar generation during Earth ONP propagation. |
+| Ground segment | [Ground Segment](models/ground-segment.md) | Geometric contact, simulated packet delivery, and a separate ground tracking filter. |
 | Evidence traceability | Private Model Validation Map | How model specs connect to tests, validation suites, reference comparisons, review stores, and explicit non-claims. |
 
 ## Traceability Pattern

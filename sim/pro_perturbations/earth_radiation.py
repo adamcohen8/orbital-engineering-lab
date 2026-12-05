@@ -129,6 +129,7 @@ class EarthRadiationPressure:
             raise ValueError("Earth radiation area must be finite and nonnegative.")
 
     def components(self, t_s, state, env, ctx):
+        """Return albedo and infrared acceleration, zeroing disabled components."""
         area = ctx.area_m2 if self.area_m2 is None else self.area_m2
         if not all(math.isfinite(v) for v in (area, ctx.cr, ctx.mass_kg)) or area < 0 or ctx.cr < 0 or ctx.mass_kg <= 0:
             raise ValueError("Earth radiation requires positive mass and nonnegative finite area/Cr.")
@@ -161,7 +162,10 @@ class EarthRadiationPressure:
             use_acceleration=self._accelerated,
         )
         scale = area * ctx.cr / ctx.mass_kg / 1000
-        return rotation.T @ a * scale, rotation.T @ ir * scale
+        return (
+            rotation.T @ a * scale if self.albedo else np.zeros(3),
+            rotation.T @ ir * scale if self.infrared else np.zeros(3),
+        )
 
     def __call__(self, t_s, state, env, ctx):
         a, ir = self.components(t_s, state, env, ctx)

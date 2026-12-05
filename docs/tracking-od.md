@@ -31,9 +31,10 @@ python -m sim.tracking_od fit \
   --output-dir outputs/public_tdm_fit_holdout
 ```
 
-The command prints `tracking_od_evidence.json`. That packet binds the problem,
-source TDM, normalized dataset, estimator result, holdout prediction ledger,
-and generated artifacts by digest.
+The command writes `tracking_od_evidence.json` in the output directory and
+prints the evidence with its path. The packet binds the problem, source TDM,
+normalized dataset, estimator result, holdout prediction ledger, and
+generated artifacts by digest.
 
 ## Precision Cartesian OD with ECOM2
 

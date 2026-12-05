@@ -60,13 +60,17 @@ def _active_od_tools(active: frozenset[str]) -> tuple[str, ...]:
 
 def workflow_routes(tool_ids: Iterable[str]) -> dict:
     active = frozenset(tool_ids)
+    review_tools = [
+        "oel.inspect_run.v1", "oel.query_review.v1", "oel.review_scientific.v1",
+    ]
+    if "oel.review_imaging.v1" in active:
+        review_tools.append("oel.review_imaging.v1")
     routes = (
         ("scenario", "Validate and execute an existing scenario", (
             "oel.plan_run.v1", "oel.validate_scenario.v1", "oel.run_scenario.v1", "oel.inspect_run.v1")),
         ("study_plan", "Resolve a typed study proposal before execution", (
             "oel.study.capabilities.v1", "oel.study.preflight.v1", "oel.study.plan_review.v1")),
-        ("review", "Answer a question from completed evidence", (
-            "oel.inspect_run.v1", "oel.query_review.v1", "oel.review_scientific.v1")),
+        ("review", "Answer a question from completed evidence", tuple(review_tools)),
         ("comparison", "Compare completed runs", ("oel.compare_runs.v1",)),
         ("plot", "Render a standard recipe or plan and render a custom evidence plot", (
             "oel.plot_evidence.v1", "oel.plan_review_plot.v1", "oel.render_review_plot.v2")),

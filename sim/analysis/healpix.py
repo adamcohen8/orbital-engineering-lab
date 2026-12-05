@@ -21,6 +21,7 @@ WGS84_AUTHALIC_INVERSE_TOLERANCE_RAD = 1.0e-13
 
 _WGS84_E = float(np.sqrt(WGS84_E2))
 _HALF_PI = 0.5 * np.pi
+_AUTHALIC_POLE_SWITCH_COLATITUDE_RAD = 1.0e-1
 _JRLL = np.array([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4], dtype=np.int64)
 _JPLL = np.array([1, 3, 5, 7, 0, 2, 4, 6, 1, 3, 5, 7], dtype=np.int64)
 _CENTER_CACHE_MAX_BYTES = 128 * 1024 * 1024
@@ -40,6 +41,21 @@ def _authalic_q(geodetic_latitude_rad: np.ndarray) -> np.ndarray:
     return (1.0 - WGS84_E2) * (
         sin_phi / denominator - logarithm / (2.0 * _WGS84_E)
     )
+
+
+def _authalic_q_pole_deficit(colatitude_rad: np.ndarray) -> np.ndarray:
+    """Return ``q_p - q(pi/2 - colatitude)`` without pole cancellation."""
+
+    theta = np.asarray(colatitude_rad, dtype=float)
+    # d = 1 - cos(theta) evaluated through a half-angle identity remains
+    # representable for the first high-order HEALPix polar rings.
+    deficit = 2.0 * np.sin(0.5 * theta) ** 2
+    cosine = 1.0 - deficit
+    denominator = 1.0 - WGS84_E2 * cosine * cosine
+    first_term = deficit * (1.0 + WGS84_E2 * cosine) / denominator
+    atanh_argument = _WGS84_E * deficit / (1.0 - WGS84_E2 * cosine)
+    second_term = (1.0 - WGS84_E2) / _WGS84_E * np.arctanh(atanh_argument)
+    return first_term + second_term
 
 
 WGS84_AUTHALIC_QP = float(_authalic_q(np.array(_HALF_PI)))
@@ -87,7 +103,23 @@ def authalic_latitude_rad(geodetic_latitude_rad: np.ndarray | float) -> np.ndarr
     if np.any(np.abs(phi) > _HALF_PI + WGS84_AUTHALIC_INVERSE_TOLERANCE_RAD):
         raise ValueError("Geodetic latitude must be within [-pi/2, pi/2].")
     phi = np.clip(phi, -_HALF_PI, _HALF_PI)
-    return np.arcsin(np.clip(_authalic_q(phi) / WGS84_AUTHALIC_QP, -1.0, 1.0))
+    direct = np.arcsin(np.clip(_authalic_q(phi) / WGS84_AUTHALIC_QP, -1.0, 1.0))
+    # Compute the pole deficit only near a pole.  Forming q/q_p and then
+    # arcsin loses the first polar rings at high order because 1 - sin(beta)
+    # is below one ulp, while the deficit form is less accurate near the
+    # equator where 1 - cos(colatitude) itself is close to one.
+    geodetic_colatitude = _HALF_PI - np.abs(phi)
+    q_deficit = _authalic_q_pole_deficit(geodetic_colatitude)
+    authalic_colatitude = 2.0 * np.arcsin(
+        np.sqrt(np.clip(q_deficit / (2.0 * WGS84_AUTHALIC_QP), 0.0, 1.0))
+    )
+    stable = np.sign(phi) * (_HALF_PI - authalic_colatitude)
+    result = np.where(
+        geodetic_colatitude < _AUTHALIC_POLE_SWITCH_COLATITUDE_RAD,
+        stable,
+        direct,
+    )
+    return np.where(phi == 0.0, 0.0, result)
 
 
 def geodetic_latitude_from_authalic_rad(
@@ -113,41 +145,53 @@ def geodetic_latitude_from_authalic_rad(
     result = np.empty_like(flat)
     north = flat == _HALF_PI
     south = flat == -_HALF_PI
-    polar = north | south
+    equator = flat == 0.0
+    polar = north | south | equator
     result[north] = _HALF_PI
     result[south] = -_HALF_PI
+    result[equator] = 0.0
 
     active = ~polar
     if np.any(active):
-        target = WGS84_AUTHALIC_QP * np.sin(flat[active])
-        lower = np.full(target.shape, -_HALF_PI, dtype=float)
+        # Solve one positive-magnitude problem and restore the sign.  Besides
+        # halving the bracket, this preserves the exact odd symmetry of the
+        # authalic transform and keeps an equatorial center exactly on the
+        # equator rather than nudging it to the negative side of the bracket.
+        active_values = flat[active]
+        signs = np.sign(active_values)
+        magnitudes = np.abs(active_values)
+        beta_colatitude = _HALF_PI - magnitudes
+        target = WGS84_AUTHALIC_QP * (2.0 * np.sin(0.5 * beta_colatitude) ** 2)
+        lower = np.zeros(target.shape, dtype=float)
         upper = np.full(target.shape, _HALF_PI, dtype=float)
-        phi = flat[active].copy()
+        colatitude = beta_colatitude.copy()
         converged = False
         for _ in range(int(max_iterations)):
-            residual = _authalic_q(phi) - target
-            lower = np.where(residual < 0.0, phi, lower)
-            upper = np.where(residual >= 0.0, phi, upper)
-            sin_phi = np.sin(phi)
+            residual = _authalic_q_pole_deficit(colatitude) - target
+            lower = np.where(residual < 0.0, colatitude, lower)
+            upper = np.where(residual >= 0.0, colatitude, upper)
+            sine_colatitude = np.sin(colatitude)
+            cosine_colatitude = np.cos(colatitude)
             derivative = (
                 2.0
                 * (1.0 - WGS84_E2)
-                * np.cos(phi)
-                / (1.0 - WGS84_E2 * sin_phi * sin_phi) ** 2
+                * sine_colatitude
+                / (1.0 - WGS84_E2 * cosine_colatitude * cosine_colatitude) ** 2
             )
             midpoint = 0.5 * (lower + upper)
             with np.errstate(divide="ignore", invalid="ignore"):
-                newton = phi - residual / derivative
+                newton = colatitude - residual / derivative
+            exact = residual == 0.0
             use_newton = np.isfinite(newton) & (newton > lower) & (newton < upper)
-            next_phi = np.where(use_newton, newton, midpoint)
-            if float(np.max(np.abs(next_phi - phi))) <= 0.25 * float(tolerance_rad):
-                phi = next_phi
+            next_colatitude = np.where(exact, colatitude, np.where(use_newton, newton, midpoint))
+            if float(np.max(np.abs(next_colatitude - colatitude))) <= 0.25 * float(tolerance_rad):
+                colatitude = next_colatitude
                 converged = True
                 break
-            phi = next_phi
+            colatitude = next_colatitude
         if not converged and float(np.max(upper - lower)) > 2.0 * float(tolerance_rad):
             raise RuntimeError("WGS84 authalic inverse did not converge.")
-        result[active] = phi
+        result[active] = signs * (_HALF_PI - colatitude)
     return result.reshape(clipped.shape)
 
 
@@ -205,7 +249,17 @@ def healpix_nested_centers_authalic(
         np.pi * tmp / (4.0 * nside),
         np.pi * tmp / (4.0 * nr),
     )
-    authalic_latitude = np.arcsin(np.clip(z, -1.0, 1.0))
+    # Near a pole, ``z`` rounds to +/-1 before arcsin can resolve the ring
+    # separation (at order 29 the first polar-ring deficit is ~1e-19).  The
+    # polar formula gives sin(colatitude / 2) directly and remains conditioned
+    # in that regime; use it instead of recovering colatitude from 1 - z.
+    polar_half_sine = nr / (np.sqrt(6.0) * nside)
+    polar_colatitude = 2.0 * np.arcsin(np.clip(polar_half_sine, 0.0, 1.0))
+    authalic_latitude = np.where(
+        north,
+        _HALF_PI - polar_colatitude,
+        np.where(south, -_HALF_PI + polar_colatitude, np.arcsin(np.clip(z, -1.0, 1.0))),
+    )
     longitude = (longitude + np.pi) % (2.0 * np.pi) - np.pi
     return authalic_latitude.astype(float), longitude.astype(float)
 
@@ -233,7 +287,8 @@ def healpix_nested_cell_indices(
         raise ValueError("HEALPix latitude must be within [-pi/2, pi/2].")
 
     shape = beta.shape
-    z = np.sin(np.clip(beta, -_HALF_PI, _HALF_PI)).reshape(-1)
+    beta_flat = np.clip(beta, -_HALF_PI, _HALF_PI).reshape(-1)
+    z = np.sin(beta_flat)
     za = np.abs(z)
     tt = (np.mod(phi, 2.0 * np.pi) / _HALF_PI).reshape(-1)
     face = np.empty(z.shape, dtype=np.int64)
@@ -263,15 +318,18 @@ def healpix_nested_cell_indices(
 
     polar = ~equatorial
     if np.any(polar):
-        z_pol = z[polar]
-        za_pol = za[polar]
+        beta_pol = beta_flat[polar]
         tt_pol = tt[polar]
         ntt = np.minimum(3, np.floor(tt_pol).astype(np.int64))
         tp = tt_pol - ntt
-        radial = nside * np.sqrt(3.0 * (1.0 - za_pol))
+        # ``1 - abs(sin(beta))`` collapses the first polar rings at high
+        # order.  Express the same radial coordinate through the conditioned
+        # half-angle identity instead.
+        polar_half_sine = np.sin(0.5 * (_HALF_PI - np.abs(beta_pol)))
+        radial = nside * np.sqrt(6.0) * polar_half_sine
         jp = np.minimum(nside - 1, np.floor(tp * radial).astype(np.int64))
         jm = np.minimum(nside - 1, np.floor((1.0 - tp) * radial).astype(np.int64))
-        north = z_pol >= 0.0
+        north = beta_pol >= 0.0
         face[polar] = np.where(north, ntt, ntt + 8)
         ix[polar] = np.where(north, nside - jm - 1, jp)
         iy[polar] = np.where(north, nside - jp - 1, jm)

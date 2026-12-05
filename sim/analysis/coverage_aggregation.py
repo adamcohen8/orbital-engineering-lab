@@ -11,7 +11,11 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from sim.analysis.coverage_queries import CoverageProduct, validate_global_coverage_product
+from sim.analysis.coverage_queries import (
+    CoverageProduct,
+    _coverage_reference_epoch,
+    validate_global_coverage_product,
+)
 from sim.analysis.global_coverage import CoverageCellMetrics, summarize_sampled_coverage_mask
 from sim.analysis.healpix import HEALPIX_GRID_ID, WGS84_SURFACE_AREA_KM2, healpix_npix
 from sim.numeric_backend import normalize_numeric_backend
@@ -167,9 +171,15 @@ def evaluate_constellation_coverage(
         if len(service_ids) != 1 or not next(iter(service_ids)):
             raise ValueError("Communications members must share one non-empty service_id.")
     reference = products[0]
+    reference_epoch = _coverage_reference_epoch(reference)
     for product in products[1:]:
-        if not np.array_equal(product.times_s, reference.times_s):
-            raise ValueError("All coverage members must use identical analysis epochs.")
+        if _coverage_reference_epoch(product) != reference_epoch or not np.array_equal(
+            product.times_s, reference.times_s
+        ):
+            raise ValueError(
+                "All coverage members must use identical analysis epochs with matching UTC reference epochs "
+                "or a shared relative-only convention."
+            )
         if not np.array_equal(
             product.cell_geodetic_latitude_deg,
             reference.cell_geodetic_latitude_deg,
@@ -243,6 +253,7 @@ def evaluate_constellation_coverage(
         histogram,
         member_disposition,
     )
+    summary["epoch_jd_utc"] = reference_epoch
     return ConstellationCoverageResult(
         config=config,
         times_s=reference.times_s,

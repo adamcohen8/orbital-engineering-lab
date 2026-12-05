@@ -20,6 +20,8 @@ from sim.runtime_environment import configure_headless_runtime
 
 PLOT_TYPES = ("line", "scatter", "bar", "histogram", "heatmap")
 STYLE_NAMES = ("oel_dark", "oel_light")
+_MAX_HEATMAP_CELLS = 1_000_000
+_MAX_HEATMAP_TICK_LABELS = 10
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,7 @@ class EvidencePlotter:
         saved = get_saved_review_query(name)
         if saved is None:
             raise ValueError(f"Unknown saved review query '{name}'.")
+        saved = saved.for_workspace(self.workspace)
         return self.auto(sql=saved.sql, x=x, y=y, title=kwargs.pop("title", saved.description), **kwargs)
 
     def recipe(self, recipe_id: str, **kwargs: Any) -> ReviewPlotArtifact:
@@ -164,11 +167,9 @@ class EvidencePlotter:
         **kwargs: Any,
     ) -> ReviewPlotArtifact:
         result = self.workspace.query(sql, max_rows=max(int(kwargs.get("max_rows", 5000)), 1))
-        spec = default_plot_spec(sql, result, artifact_id=str(kwargs.pop("artifact_id", "") or ""))
-        if x:
-            spec = _replace_spec(spec, x_column=x)
-        if y is not None:
-            spec = _replace_spec(spec, y_columns=_coerce_y_columns(y))
+        spec = default_plot_spec(
+            sql, result, x=x, y=y, artifact_id=str(kwargs.pop("artifact_id", "") or "")
+        )
         output = kwargs.pop("output", None)
         # ``result`` already contains the bounded, authorized query output
         # used to infer the automatic specification.  Reuse it during the
@@ -267,17 +268,25 @@ def categorical_columns(result: ReviewQueryResult) -> list[str]:
     return [column for column in result.columns if column not in numeric]
 
 
-def default_plot_spec(sql: str, result: ReviewQueryResult, *, artifact_id: str = "") -> ReviewPlotSpec:
+def default_plot_spec(
+    sql: str,
+    result: ReviewQueryResult,
+    *,
+    x: str = "",
+    y: str | Sequence[str] | None = None,
+    artifact_id: str = "",
+) -> ReviewPlotSpec:
     numeric = numeric_columns(result)
-    if len(numeric) >= 2:
-        x_column = "time_s" if "time_s" in numeric else numeric[0]
-        y_columns = [column for column in numeric if column != x_column][:1]
-    elif len(numeric) == 1:
-        x_column = result.columns[0] if result.columns else numeric[0]
-        y_columns = numeric
+    y_columns = _coerce_y_columns(y) if y is not None else []
+    if x:
+        x_column = x
+    elif len(numeric) >= 2:
+        x_candidates = [column for column in numeric if column not in y_columns] or numeric
+        x_column = "time_s" if "time_s" in x_candidates else x_candidates[0]
     else:
         x_column = result.columns[0] if result.columns else ""
-        y_columns = []
+    if y is None:
+        y_columns = ([column for column in numeric if column != x_column] or numeric)[:1]
     return ReviewPlotSpec(
         sql=sql,
         x_column=x_column,
@@ -403,8 +412,15 @@ def _save_review_plot_from_result(
             ax.set_title(spec.title or _default_title(spec.y_columns, spec.x_column))
             if spec.subtitle:
                 fig.suptitle(spec.subtitle, y=0.975, fontsize=9)
-            ax.set_xlabel(spec.x_label or spec.x_column)
-            ax.set_ylabel(spec.y_label or _default_y_label(spec.y_columns))
+            default_x_label = spec.x_column
+            default_y_label = _default_y_label(spec.y_columns)
+            plot_type = _normalize_plot_type(spec.plot_type)
+            if plot_type == "histogram":
+                default_x_label, default_y_label = default_y_label, "Count"
+            elif plot_type == "heatmap":
+                default_y_label = spec.group_column
+            ax.set_xlabel(spec.x_label or default_x_label)
+            ax.set_ylabel(spec.y_label or default_y_label)
             ax.grid(True, alpha=0.35)
             if _needs_legend(spec):
                 ax.legend(loc="best")
@@ -802,23 +818,36 @@ def _draw_plot(ax: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> None
     if plot_type == "heatmap":
         _draw_heatmap(ax, rows, spec)
         return
-    if spec.group_column:
-        groups: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            groups.setdefault(str(row.get(spec.group_column) or "n/a"), []).append(row)
-        for group, group_rows in groups.items():
-            for y_column in spec.y_columns:
-                label = group if len(spec.y_columns) == 1 else f"{group}:{y_column}"
-                _draw_series(ax, group_rows, spec.x_column, y_column, plot_type, label=label)
-        return
+    groups = _grouped_plot_rows(rows, spec.group_column)
     if plot_type == "bar":
-        _draw_bar(ax, rows, spec)
+        _draw_bar(ax, rows, spec, groups)
         return
     if plot_type == "histogram":
-        _draw_histogram(ax, rows, spec)
+        _draw_histogram(ax, spec, groups)
         return
-    for y_column in spec.y_columns:
-        _draw_series(ax, rows, spec.x_column, y_column, plot_type, label=y_column if len(spec.y_columns) > 1 else "")
+    for group, group_rows in groups.items():
+        for y_column in spec.y_columns:
+            label = _plot_series_label(spec, group, y_column)
+            _draw_series(ax, group_rows, spec.x_column, y_column, plot_type, label=label)
+
+
+def _grouped_plot_rows(
+    rows: list[dict[str, Any]], group_column: str,
+) -> dict[str | None, list[dict[str, Any]]]:
+    if not group_column:
+        return {None: rows}
+    groups: dict[str | None, list[dict[str, Any]]] = {}
+    for row in rows:
+        value = row.get(group_column)
+        group = "n/a" if value is None or value == "" else str(value)
+        groups.setdefault(group, []).append(row)
+    return groups
+
+
+def _plot_series_label(spec: ReviewPlotSpec, group: str | None, column: str) -> str:
+    if len(spec.y_columns) == 1:
+        return group or ""
+    return f"{group}:{column}" if group is not None else column
 
 
 def _draw_series(
@@ -830,39 +859,60 @@ def _draw_series(
     *,
     label: str = "",
 ) -> None:
-    pairs = []
+    x_values = []
+    y_values = []
+    append_x = x_values.append
+    append_y = y_values.append
+    scatter = plot_type == "scatter"
+    last_x = None
+    has_x = False
     for row in rows:
         x_value = row.get(x_column)
         y_value = _finite_float(row.get(y_column))
         if not _is_plottable_x(x_value):
-            if plot_type != "scatter" and pairs:
-                pairs.append((pairs[-1][0], np.nan))
+            if not scatter and has_x:
+                append_x(last_x)
+                append_y(np.nan)
             continue
         if y_value is None:
-            if plot_type != "scatter":
-                pairs.append((x_value, np.nan))
+            if not scatter:
+                append_x(x_value)
+                append_y(np.nan)
+                last_x = x_value
+                has_x = True
             continue
-        pairs.append((x_value, y_value))
-    x_values = [item[0] for item in pairs]
-    y_values = [item[1] for item in pairs]
-    if plot_type == "scatter":
+        append_x(x_value)
+        append_y(y_value)
+        last_x = x_value
+        has_x = True
+    if scatter:
         ax.scatter(x_values, y_values, s=20, label=label or None)
     else:
         ax.plot(x_values, y_values, marker="o", markersize=3, label=label or None)
 
 
-def _draw_bar(ax: Any, rows: list[dict[str, Any]], spec: ReviewPlotSpec) -> None:
+def _draw_bar(
+    ax: Any,
+    rows: list[dict[str, Any]],
+    spec: ReviewPlotSpec,
+    groups: dict[str | None, list[dict[str, Any]]],
+) -> None:
     labels = [str(row.get(spec.x_column)) for row in rows]
-    series_count = len(spec.y_columns)
-    width = 0.8 / max(series_count, 1)
+    if spec.group_column:
+        labels = _ordered_unique(labels)
+    category_indices = {label: index for index, label in enumerate(labels)}
     centers = np.arange(len(labels), dtype=float)
-    for series_index, y_column in enumerate(spec.y_columns):
-        values = [
-            _finite_float(row.get(y_column)) if _finite_float(row.get(y_column)) is not None else np.nan
-            for row in rows
-        ]
-        offsets = centers - 0.4 + width * (series_index + 0.5)
-        ax.bar(offsets, values, width=width, label=y_column if series_count > 1 else None)
+    width = 0.8 / (len(groups) * len(spec.y_columns))
+    for group_index, (group, group_rows) in enumerate(groups.items()):
+        group_centers = centers if group is None else np.asarray([
+            category_indices[str(row.get(spec.x_column))] for row in group_rows
+        ], dtype=float)
+        for column_index, y_column in enumerate(spec.y_columns):
+            values = [_finite_float(row.get(y_column)) for row in group_rows]
+            heights = [np.nan if value is None else value for value in values]
+            series_index = group_index * len(spec.y_columns) + column_index
+            offsets = group_centers - 0.4 + width * (series_index + 0.5)
+            ax.bar(offsets, heights, width=width, label=_plot_series_label(spec, group, y_column) or None)
     ax.set_xticks(centers, labels)
     # Bars use numeric centers to support grouped series, but the axis remains
     # categorical.  Keep the presentation formatter from replacing labels
@@ -872,15 +922,24 @@ def _draw_bar(ax: Any, rows: list[dict[str, Any]], spec: ReviewPlotSpec) -> None
         ax.tick_params(axis="x", labelrotation=35)
 
 
-def _draw_histogram(ax: Any, rows: list[dict[str, Any]], spec: ReviewPlotSpec) -> None:
-    for y_column in spec.y_columns:
-        values = [
-            finite
-            for row in rows
-            for finite in [_finite_float(row.get(y_column))]
-            if finite is not None
-        ]
-        ax.hist(values, bins="auto", alpha=0.72, label=y_column if len(spec.y_columns) > 1 else None)
+def _draw_histogram(
+    ax: Any, spec: ReviewPlotSpec, groups: dict[str | None, list[dict[str, Any]]],
+) -> None:
+    series = [
+        (_plot_series_label(spec, group, y_column), [
+            value for row in rows if (value := _finite_float(row.get(y_column))) is not None
+        ])
+        for group, rows in groups.items()
+        for y_column in spec.y_columns
+    ]
+    if spec.group_column:
+        # One Matplotlib histogram call computes shared bins and puts each
+        # series side by side, including when counts are identical.
+        labels, values = zip(*series)
+        ax.hist(values, bins="auto", alpha=0.72, label=labels)
+    else:
+        for label, values in series:
+            ax.hist(values, bins="auto", alpha=0.72, label=label or None)
 
 
 def _draw_heatmap(ax: Any, rows: list[dict[str, Any]], spec: ReviewPlotSpec) -> None:
@@ -895,7 +954,7 @@ def _draw_heatmap(ax: Any, rows: list[dict[str, Any]], spec: ReviewPlotSpec) -> 
     )
     x_index = {value: idx for idx, value in enumerate(x_labels)}
     y_index = {value: idx for idx, value in enumerate(y_labels)}
-    matrix = [[float("nan") for _ in x_labels] for _ in y_labels]
+    matrix = np.full((len(y_labels), len(x_labels)), np.nan)
     for row in rows:
         x_value = row.get(x_column)
         y_value = row.get(y_column)
@@ -905,17 +964,19 @@ def _draw_heatmap(ax: Any, rows: list[dict[str, Any]], spec: ReviewPlotSpec) -> 
         finite_z = _finite_float(z_value)
         if finite_z is None:
             continue
-        matrix[y_index[str(y_value)]][x_index[str(x_value)]] = finite_z
+        matrix[y_index[str(y_value)], x_index[str(x_value)]] = finite_z
     image = ax.imshow(matrix, aspect="auto")
-    ax.set_xticks(range(len(x_labels)), x_labels)
-    ax.set_yticks(range(len(y_labels)), y_labels)
+    x_ticks = np.linspace(0, len(x_labels) - 1, min(len(x_labels), _MAX_HEATMAP_TICK_LABELS), dtype=int)
+    y_ticks = np.linspace(0, len(y_labels) - 1, min(len(y_labels), _MAX_HEATMAP_TICK_LABELS), dtype=int)
+    ax.set_xticks(x_ticks, [x_labels[index] for index in x_ticks])
+    ax.set_yticks(y_ticks, [y_labels[index] for index in y_ticks])
     # ``imshow`` uses numeric pixel centers while both displayed axes are
     # categorical review dimensions.
     ax._oel_categorical_x = True
     ax._oel_categorical_y = True
     if len(x_labels) > 6:
         ax.tick_params(axis="x", labelrotation=35)
-    ax.figure.colorbar(image, ax=ax, label=spec.y_label or value_column)
+    ax.figure.colorbar(image, ax=ax, label=value_column)
 
 
 def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None:
@@ -925,15 +986,18 @@ def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None
         raise ValueError("max_rows must be a positive integer.")
     if int(spec.dpi) <= 0:
         raise ValueError("dpi must be a positive integer.")
+    plot_type = _normalize_plot_type(spec.plot_type)
     columns = set(result.columns)
     if spec.x_column not in columns:
-        if _normalize_plot_type(spec.plot_type) != "histogram" or spec.x_column:
+        if plot_type != "histogram" or spec.x_column:
             raise ValueError(
                 f"x_column '{spec.x_column}' is not in the query result. "
                 f"Available columns: {', '.join(result.columns) or '(none)'}."
             )
     if not spec.y_columns:
         raise ValueError("At least one y_column is required.")
+    if plot_type == "heatmap" and len(spec.y_columns) != 1:
+        raise ValueError("Heatmap plots require exactly one y_column as the color value.")
     for column in spec.y_columns:
         if column not in columns:
             raise ValueError(
@@ -954,7 +1018,11 @@ def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None
             )
         if not any(_finite_float(row.get(column)) is not None for row in result.rows):
             raise ValueError(f"y_column '{column}' must contain at least one finite numeric value.")
-    plot_type = _normalize_plot_type(spec.plot_type)
+    if plot_type == "bar" and spec.group_column:
+        for group_rows in _grouped_plot_rows(result.rows, spec.group_column).values():
+            categories = [str(row.get(spec.x_column)) for row in group_rows]
+            if len(categories) != len(set(categories)):
+                raise ValueError("Grouped bar plots require one row per x category and group. Aggregate duplicate rows in the query.")
     if plot_type == "heatmap" and not spec.group_column:
         raise ValueError("Heatmap plots require a group_column for the y-axis category.")
     if plot_type == "heatmap":
@@ -968,16 +1036,32 @@ def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None
             for row in result.rows
             if _is_plottable_x(row.get(spec.group_column))
         }
-        finite_cells = any(
-            _is_plottable_x(row.get(spec.x_column))
-            and _is_plottable_x(row.get(spec.group_column))
-            and _finite_float(row.get(spec.y_columns[0])) is not None
-            for row in result.rows
-        )
+        finite_cells: set[tuple[str, str]] = set()
+        for row in result.rows:
+            x_value = row.get(spec.x_column)
+            y_value = row.get(spec.group_column)
+            if (
+                not _is_plottable_x(x_value)
+                or not _is_plottable_x(y_value)
+                or _finite_float(row.get(spec.y_columns[0])) is None
+            ):
+                continue
+            cell = (str(x_value), str(y_value))
+            if cell in finite_cells:
+                raise ValueError(
+                    "Heatmap plots require at most one finite value per x and y category. "
+                    "Aggregate duplicate cells in the query."
+                )
+            finite_cells.add(cell)
         if not x_values or not y_values or not finite_cells:
             raise ValueError(
                 "Heatmap plots require at least one non-null x category, y category, "
                 "and finite value."
+            )
+        if len(x_values) * len(y_values) > _MAX_HEATMAP_CELLS:
+            raise ValueError(
+                f"Heatmap grid has {len(x_values)} x categories and {len(y_values)} y categories. "
+                f"Filter or bin categories in the query to stay within {_MAX_HEATMAP_CELLS:,} cells."
             )
     elif plot_type != "histogram":
         for y_column in spec.y_columns:
@@ -1015,7 +1099,6 @@ def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None
             )
     elif spec.renderer_id != "generic":
         raise ValueError(f"Unsupported review plot renderer_id '{spec.renderer_id}'.")
-    _normalize_plot_type(spec.plot_type)
     _normalize_style(spec.style_name)
     _normalize_extension(spec.file_format)
 

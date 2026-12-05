@@ -101,6 +101,26 @@ def raw_scenario(tmp_path, *, origin="earth", tesseral=True, method="rkf78", rot
     return raw
 
 
+def test_relative_additional_gravity_paths_do_not_mutate_config(tmp_path):
+    raw = raw_scenario(tmp_path)
+    additional = raw["simulator"]["additional_gravity"]
+    source = additional["sources"][0]
+    resources = (additional["ephemeris"], source["gravity"], source["gravity_frame"])
+    for resource_config in resources:
+        for field in ("data_path", "coeff_path", "label_path"):
+            if field in resource_config:
+                resource_config[field] = Path(resource_config[field]).name
+    authored = copy.deepcopy(raw)
+
+    cfg = scenario_config_from_dict(raw, source_path=tmp_path / "scenario.yaml")
+
+    assert raw == authored
+    normalized = cfg.simulator.additional_gravity
+    assert normalized["ephemeris"]["data_path"] == str((tmp_path / "ephemeris.json").resolve())
+    assert normalized["sources"][0]["gravity"]["coeff_path"] == str((tmp_path / "moon.sha").resolve())
+    assert normalized["sources"][0]["gravity_frame"]["data_path"] == str((tmp_path / "moon.json").resolve())
+
+
 @pytest.mark.parametrize("origin", ["earth", "moon"])
 @pytest.mark.parametrize("rotation", [0.0, 73.0])
 def test_full_rotated_field_and_origin_correction(tmp_path, origin, rotation):

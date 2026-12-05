@@ -26,6 +26,7 @@ from sim.config.scenario.primitives import (
     _ROOT_UNSUPPORTED_ALIASES,
     _as_dict,
     _enforce_strict_booleans,
+    _load_unique_yaml,
     _reject_unknown_fields,
     _reject_unsupported_aliases,
 )
@@ -91,23 +92,26 @@ def scenario_config_from_dict(
     analysis = _parse_analysis_section(root.get("analysis"))
     normalized_mc = _monte_carlo_from_analysis(analysis)
     objects = _parse_objects_section(root.get("objects"))
-    rocket = objects.get("rocket", _parse_agent_section(None, role="rocket", object_id="rocket", default_kind="rocket"))
-    chaser = objects.get("chaser", _parse_agent_section(None, role="chaser", object_id="chaser", default_kind="satellite"))
-    target = objects.get(
-        "target",
-        _parse_agent_section(
+    # Evaluate defaults only when their object is absent.  ``dict.get``
+    # evaluates its default argument eagerly, so the former form parsed all
+    # three default agents even for configs that supplied every object.
+    rocket = objects.get("rocket")
+    if rocket is None:
+        rocket = _parse_agent_section(None, role="rocket", object_id="rocket", default_kind="rocket")
+    chaser = objects.get("chaser")
+    if chaser is None:
+        chaser = _parse_agent_section(None, role="chaser", object_id="chaser", default_kind="satellite")
+    target = objects.get("target")
+    if target is None:
+        target = _parse_agent_section(
             None,
             role="target",
             object_id="target",
             default_kind="satellite",
             default_enabled=False if objects else None,
-        ),
-    )
+        )
     if not objects and target.enabled:
         objects = {"target": target}
-    rocket = objects.get("rocket", rocket)
-    chaser = objects.get("chaser", chaser)
-    target = objects.get("target", target)
     from sim.ground_segment.config import normalize_config, validate_scenario
 
     cfg = SimulationScenarioConfig(
@@ -147,46 +151,7 @@ def _parse_yaml_mapping(content: bytes, source_path: str | Path) -> dict[str, An
         text = content.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise ValueError(f"Simulation YAML must be UTF-8: {p}") from exc
-    try:
-        import yaml  # type: ignore
-    except Exception as exc:
-        raise RuntimeError(
-            "PyYAML is required to load simulation YAML configs. Install with `pip install pyyaml`."
-        ) from exc
-
-    class _UniqueKeySafeLoader(yaml.SafeLoader):
-        pass
-
-    def _construct_unique_mapping(loader: Any, node: Any, deep: bool = False) -> dict[Any, Any]:
-        # Check authored keys before expanding YAML merge keys.  An explicit
-        # key may override an inherited value, while two explicit keys in the
-        # same mapping remain an error.
-        authored_keys: set[Any] = set()
-        for key_node, _value_node in node.value:
-            if getattr(key_node, "tag", None) == "tag:yaml.org,2002:merge":
-                continue
-            key = loader.construct_object(key_node, deep=deep)
-            try:
-                duplicate = key in authored_keys
-            except TypeError as exc:
-                raise ValueError("YAML mapping keys must be hashable.") from exc
-            if duplicate:
-                mark = getattr(key_node, "start_mark", None)
-                location = "" if mark is None else f" at line {mark.line + 1}, column {mark.column + 1}"
-                raise ValueError(f"Duplicate YAML mapping key {key!r}{location}.")
-            authored_keys.add(key)
-        loader.flatten_mapping(node)
-        mapping: dict[Any, Any] = {}
-        for key_node, value_node in node.value:
-            key = loader.construct_object(key_node, deep=deep)
-            mapping[key] = loader.construct_object(value_node, deep=deep)
-        return mapping
-
-    _UniqueKeySafeLoader.add_constructor(
-        yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
-        _construct_unique_mapping,
-    )
-    raw = yaml.load(text, Loader=_UniqueKeySafeLoader)
+    raw = _load_unique_yaml(text)
     if not isinstance(raw, dict):
         raise ValueError("Simulation YAML root must be a mapping/object.")
     return raw

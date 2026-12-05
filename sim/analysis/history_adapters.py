@@ -23,7 +23,11 @@ from sim.analysis.healpix import cached_healpix_wgs84_centers
 from sim.analysis.observer_target_geometry import evaluate_surface_targets_ecef
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
 from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM
-from sim.utils.quaternion import normalize_quaternion, quaternion_to_dcm_bn
+from sim.utils.quaternion import (
+    _sign_continuous_quaternion_history,
+    normalize_quaternion,
+    quaternion_to_dcm_bn,
+)
 
 
 @dataclass(frozen=True)
@@ -82,7 +86,7 @@ class AnalysisHistory:
             if source_kind != "not_required" or provider_id:
                 raise ValueError("Missing attitude must be labeled not_required with no provider.")
         else:
-            attitude = np.asarray(attitude, dtype=float)
+            attitude = np.array(attitude, dtype=float, copy=True)
             if attitude.shape != (times.size, 4) or np.any(~np.isfinite(attitude)):
                 raise ValueError("Attitude history must be finite with shape (samples, 4).")
             norms = np.linalg.norm(attitude, axis=1)
@@ -90,6 +94,7 @@ class AnalysisHistory:
                 raise ValueError("Attitude history must contain normalized quaternions.")
             if source_kind not in {"achieved", "replay", "analytic_ideal"} or not provider_id:
                 raise ValueError("Attitude evidence requires a supported source kind and provider ID.")
+            attitude = _sign_continuous_quaternion_history(attitude)
             object.__setattr__(self, "attitude_quat_bn", attitude)
         object.__setattr__(self, "attitude_source_kind", source_kind)
         object.__setattr__(self, "attitude_provider_id", provider_id or None)
@@ -107,8 +112,8 @@ class AnalysisHistory:
             return _validated_state(value, state, require_attitude=self.attitude_quat_bn is not None)
         index = int(np.searchsorted(self.times_s, value, side="right") - 1)
         index = min(max(index, 0), self.times_s.size - 1)
+        attitude = _interpolate_attitude(self.times_s, self.attitude_quat_bn, index, value)
         if index == self.times_s.size - 1 or value == self.times_s[index]:
-            attitude = None if self.attitude_quat_bn is None else self.attitude_quat_bn[index].copy()
             return AnalysisState(value, self.position_eci_km[index].copy(), self.velocity_eci_km_s[index].copy(), attitude)
         t0, t1 = float(self.times_s[index]), float(self.times_s[index + 1])
         dt = t1 - t0
@@ -125,9 +130,6 @@ class AnalysisHistory:
         dh01 = (-6.0 * u**2 + 6.0 * u) / dt
         dh11 = 3.0 * u**2 - 2.0 * u
         velocity = dh00 * p0 + dh10 * v0 + dh01 * p1 + dh11 * v1
-        attitude = None
-        if self.attitude_quat_bn is not None:
-            attitude = _slerp(self.attitude_quat_bn[index], self.attitude_quat_bn[index + 1], u)
         return AnalysisState(value, position, velocity, attitude)
 
     def with_attitude_replay(
@@ -141,7 +143,14 @@ class AnalysisHistory:
 
         if self.attitude_quat_bn is not None:
             raise ValueError("Normalized history already contains attitude evidence.")
-        return AnalysisHistory(
+
+        def evaluate_with_replay(time_s: float) -> AnalysisState:
+            state = self.state_at(time_s)
+            index = int(np.searchsorted(self.times_s, time_s, side="right") - 1)
+            attitude = _interpolate_attitude(self.times_s, normalized_replay, index, time_s)
+            return AnalysisState(time_s, state.position_eci_km, state.velocity_eci_km_s, attitude)
+
+        replay = AnalysisHistory(
             object_id=self.object_id,
             product_kind=self.product_kind,
             state_provider_id=self.state_provider_id,
@@ -154,7 +163,10 @@ class AnalysisHistory:
             attitude_source_kind=attitude_source_kind,
             attitude_provider_id=attitude_provider_id,
             refinement_source=self.refinement_source,
+            evaluator_at_time=None if self.evaluator_at_time is None else evaluate_with_replay,
         )
+        normalized_replay = replay.attitude_quat_bn
+        return replay
 
     def link_endpoint(self, *, require_attitude: bool) -> LinkEndpointHistory:
         if require_attitude and self.attitude_quat_bn is None:
@@ -172,7 +184,7 @@ class AnalysisHistory:
 
 
 def _validated_state(time_s: float, state: AnalysisState, *, require_attitude: bool) -> AnalysisState:
-    if not isinstance(state, AnalysisState) or abs(float(state.time_s) - time_s) > 1.0e-9:
+    if not (isinstance(state, AnalysisState) and abs(float(state.time_s) - time_s) <= 1.0e-9):
         raise ValueError("Provider must return AnalysisState for the requested epoch.")
     position = np.asarray(state.position_eci_km, dtype=float).reshape(-1)
     velocity = np.asarray(state.velocity_eci_km_s, dtype=float).reshape(-1)
@@ -189,6 +201,17 @@ def _validated_state(time_s: float, state: AnalysisState, *, require_attitude: b
     if require_attitude and attitude is None:
         raise ValueError("Provider omitted required attitude evidence.")
     return AnalysisState(time_s, position, velocity, attitude)
+
+
+def _interpolate_attitude(
+    times_s: np.ndarray, attitudes: np.ndarray | None, index: int, time_s: float,
+) -> np.ndarray | None:
+    if attitudes is None:
+        return None
+    if index == times_s.size - 1 or time_s == times_s[index]:
+        return attitudes[index].copy()
+    fraction = (time_s - float(times_s[index])) / float(times_s[index + 1] - times_s[index])
+    return _slerp(attitudes[index], attitudes[index + 1], fraction)
 
 
 def _slerp(left: np.ndarray, right: np.ndarray, fraction: float) -> np.ndarray:
@@ -249,23 +272,29 @@ def history_from_review_store(path: str | Path, *, object_id: str) -> AnalysisHi
             "vel_x_eci_km_s, vel_y_eci_km_s, vel_z_eci_km_s, quat_w, quat_x, quat_y, quat_z "
             "FROM object_state WHERE object_id = ? ORDER BY sample_index", (object_id,),
         ).fetchall()
-    if not rows:
+    return history_from_review_rows(
+        object_id=object_id, state_frame=frame_row[0] if frame_row else None,
+        time_rows=time_rows, rows=rows,
+        config=json.loads(str(metadata[0])) if metadata and metadata[0] else {},
+        state_provider_id=f"review:{database.name}:{object_id}",
+    )
+
+
+def history_from_review_rows(*, object_id, state_frame, time_rows, rows, config, state_provider_id):
+    """Validate the same trajectory columns supplied by a frozen review snapshot."""
+    if len(rows) == 0:
         raise ValueError(f"Review store contains no object_state rows for {object_id!r}.")
-    if frame_row is None or str(frame_row[0]).lower() != "eci":
+    if str(state_frame).lower() != "eci":
         raise ValueError("Review-store adapter requires an explicit canonical ECI object_state frame.")
-    expected_indices = list(range(len(time_rows)))
-    if [int(row[0]) for row in time_rows] != expected_indices:
+    samples = np.asarray(time_rows, dtype=float)
+    states = np.asarray(rows, dtype=float)
+    expected_indices = np.arange(len(time_rows))
+    if samples.shape != (expected_indices.size, 2) or not np.array_equal(samples[:, 0], expected_indices):
         raise ValueError("Review-store time_samples history is incomplete or non-contiguous.")
-    if [int(row[0]) for row in rows] != expected_indices:
+    if states.shape != (expected_indices.size, 12) or not np.array_equal(states[:, 0], expected_indices):
         raise ValueError(f"Review-store object_state history for {object_id!r} is incomplete or non-contiguous.")
-    if not np.allclose(
-        np.asarray([row[1] for row in rows], dtype=float),
-        np.asarray([row[1] for row in time_rows], dtype=float),
-        rtol=0.0,
-        atol=1.0e-12,
-    ):
+    if not np.allclose(states[:, 1], samples[:, 1], rtol=0.0, atol=1.0e-12):
         raise ValueError(f"Review-store object_state times for {object_id!r} do not match time_samples.")
-    config = json.loads(str(metadata[0])) if metadata and metadata[0] else {}
     simulator = dict(config.get("simulator", {}) or {})
     if simulator.get("initial_jd_utc") is None:
         raise ValueError("Review-store orbital analysis requires simulator.initial_jd_utc provenance.")
@@ -275,11 +304,10 @@ def history_from_review_store(path: str | Path, *, object_id: str) -> AnalysisHi
         object_config.get("runtime_profile", "") or ""
     ).strip().lower() != "trajectory_only"
     return history_from_single_run(
-        object_id=object_id, times_s=np.asarray([row[1] for row in rows]),
-        truth_state=np.asarray([row[2:] for row in rows]),
+        object_id=object_id, times_s=states[:, 1], truth_state=states[:, 2:],
         initial_jd_utc=float(simulator.get("initial_jd_utc")),
         attitude_enabled=attitude_enabled,
-        state_provider_id=f"review:{database.name}:{object_id}", product_kind="review_store",
+        state_provider_id=state_provider_id, product_kind="review_store",
     )
 
 

@@ -33,13 +33,16 @@ def test_write_sbom_creates_json_file(tmp_path: Path) -> None:
     assert saved["components"]
 
 
-def test_security_procurement_docs_match_project_version() -> None:
+def test_security_procurement_docs_point_to_the_stable_public_release() -> None:
     root = Path(__file__).resolve().parents[2]
-    release_line = f"v{_source_project_version()}"
+    release_link = (
+        "[latest stable public release]"
+        "(https://github.com/adamcohen8/orbital-engineering-lab/releases/latest)"
+    )
 
     for rel_path in ("SECURITY.md", "docs/security/supply-chain.md"):
         path = root / rel_path
         if not path.exists():
             continue
         text = path.read_text(encoding="utf-8")
-        assert release_line in text, rel_path
+        assert release_link in text, rel_path

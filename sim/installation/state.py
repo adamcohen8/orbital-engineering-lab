@@ -28,6 +28,7 @@ def _atomic_write_text_descriptor_bound(
     text: str,
     *,
     approved_root: str | Path,
+    mode: int | None = None,
 ) -> Path:
     """Replace one installer-owned file through a retained parent descriptor.
 
@@ -38,7 +39,7 @@ def _atomic_write_text_descriptor_bound(
 
     destination = Path(path)
     if not secure_state_write_available():
-        return atomic_write_text(destination, text)
+        return atomic_write_text(destination, text, mode=mode)
     secure_destination = _canonicalize_platform_root(destination)
     secure_approved_root = _canonicalize_platform_root(Path(approved_root))
     temporary_name: str | None = None
@@ -60,6 +61,8 @@ def _atomic_write_text_descriptor_bound(
                 temporary_fd = None
                 stream.write(text)
                 stream.flush()
+                if mode is not None:
+                    os.fchmod(stream.fileno(), mode)
                 os.fsync(stream.fileno())
             # ``rename`` is in supports_dir_fd on POSIX and has the required
             # same-directory replacement semantics without following a
@@ -91,10 +94,11 @@ def atomic_write_text_descriptor_bound(
     text: str,
     *,
     approved_root: str | Path,
+    mode: int | None = None,
 ) -> Path:
     """Write installer-owned text with a retained parent when supported."""
 
-    return _atomic_write_text_descriptor_bound(path, text, approved_root=approved_root)
+    return _atomic_write_text_descriptor_bound(path, text, approved_root=approved_root, mode=mode)
 
 
 def atomic_write_json_descriptor_bound(
@@ -153,15 +157,17 @@ def atomic_write_json(path: str | Path, payload: dict[str, Any]) -> Path:
     return destination
 
 
-def atomic_write_text(path: str | Path, text: str) -> Path:
+def atomic_write_text(path: str | Path, text: str, *, mode: int | None = None, newline: str | None = None) -> Path:
     destination = Path(path)
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, temporary_name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
     temporary = Path(temporary_name)
     try:
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        with os.fdopen(descriptor, "w", encoding="utf-8", newline=newline) as stream:
             stream.write(text)
             stream.flush()
+            if mode is not None:
+                temporary.chmod(mode)
             os.fsync(stream.fileno())
         temporary.replace(destination)
     except Exception:

@@ -25,7 +25,8 @@ oel sim --config configs/acceptance_relative_coast.yaml
 ```
 
 A source-checkout user can run the same config with
-`python run_simulation.py --config ...`. Neither route requires Pro.
+`python run_simulation.py --config ...`. Both public local routes run
+without license activation.
 
 Inspect the result:
 

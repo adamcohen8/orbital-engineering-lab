@@ -165,8 +165,9 @@ def test_streamed_noise_matches_batch():
     assert rows[0]["vector"] != rows[1]["vector"]
 
 
-def test_contact_gates_and_latency_do_not_leak_truth():
-    outages = [{"station_id": "test", "start_s": 1.0, "end_s": 4.0, "services": ["downlink"]}]
+@pytest.mark.parametrize("outage_start,outage_end", [(1.0, 4.0), ("1.0", "4.0")], ids=("numeric", "quoted"))
+def test_contact_gates_and_latency_do_not_leak_truth(outage_start, outage_end):
+    outages = [{"station_id": "test", "start_s": outage_start, "end_s": outage_end, "services": ["downlink"]}]
     adapter = SimulatedGroundSegment(
         config(latency_s=2.0, outages=outages),
         stations=[STATION],
@@ -174,10 +175,10 @@ def test_contact_gates_and_latency_do_not_leak_truth():
         jd_utc_start=JD,
         frame_context=FRAMES,
     )
-    for t in range(4):
+    for t in range(5):
         s = adapter.step(float(t), truth={"sat": X}, resources={"sat": {"temperature_k": 290.0 + t}})
         assert s["contacts"]["test"]["sat"]["tracking"]
-        assert s["contacts"]["test"]["sat"]["downlink"] == (t == 0)
+        assert s["contacts"]["test"]["sat"]["downlink"] == (t in (0, 4))
         if t < 2:
             assert not s["objects"]["sat"]["telemetry"]
         else:

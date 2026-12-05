@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -14,6 +15,7 @@ from sim.review.evidence_capsule import (
     evidence_file_sha256,
     materialize_evidence,
     materialized_evidence_file,
+    restore_evidence_capsule,
 )
 from sim.review.workspace import ReviewWorkspace
 from tools import evidence_capsules
@@ -203,6 +205,31 @@ def test_capsule_verification_queries_round_trip(tmp_path: Path) -> None:
     with materialized_evidence_file(database) as restored:
         with sqlite3.connect(restored) as connection:
             assert connection.execute("SELECT value FROM metrics").fetchall() == [(42.0,)]
+
+
+def test_restore_rejects_existing_sqlite_sidecars(tmp_path: Path) -> None:
+    database = _review_fixture(tmp_path)
+    create_evidence_capsule(database, remove_original=True)
+
+    # Leave an unrelated WAL generation at the destination name.  Restoring
+    # only the main file would let SQLite merge these stale rows into the
+    # capsule's database on the next read.
+    with closing(sqlite3.connect(database)) as connection:
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA wal_autocheckpoint=0")
+        connection.execute("CREATE TABLE stale (value TEXT)")
+        connection.execute("INSERT INTO stale VALUES ('old generation')")
+        connection.commit()
+        assert database.with_name("run.sqlite-wal").is_file()
+
+        with pytest.raises(EvidenceCapsuleError, match="sidecar files"):
+            restore_evidence_capsule(database, overwrite=True)
+
+        assert connection.execute("SELECT value FROM stale").fetchall() == [("old generation",)]
+    restore_evidence_capsule(database, overwrite=True)
+    with closing(sqlite3.connect(database)) as restored:
+        assert restored.execute("SELECT value FROM metrics").fetchall() == [(42.0,)]
+        assert restored.execute("SELECT name FROM sqlite_master WHERE name='stale'").fetchall() == []
 
 
 def test_capsule_creation_rejects_symlink_before_resolving_target(tmp_path: Path) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -10,11 +11,12 @@ from typing import Any
 import numpy as np
 
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
+from sim.frame_time import tai_minus_utc
 from sim.review import ReviewWorkspace
 
 from .common import digest
 from .contracts import MAX_SAMPLES, AttitudeHistory, DataIOError, Trajectory
-from .time import parse_time
+from .time import at, parse_time, review_elapsed_si_seconds
 
 PV_COLUMNS = ("pos_x_eci_km", "pos_y_eci_km", "pos_z_eci_km", "vel_x_eci_km_s", "vel_y_eci_km_s", "vel_z_eci_km_s")
 
@@ -26,28 +28,41 @@ class ReviewSelection:
     attitude: AttitudeHistory | None = None
 
 
+def trajectory_for_review_oem(trajectory: Trajectory) -> Trajectory:
+    """Keep OEM export restricted to a continuous UTC selection."""
+    start = at(trajectory.epoch, trajectory.times_s[0])
+    stop = at(trajectory.epoch, trajectory.times_s[-1])
+    if tai_minus_utc(start) != tai_minus_utc(stop):
+        raise DataIOError(
+            "OEM export cannot span a UTC leap second in a review timeline. "
+            "Use oel io export-review to select samples before or after the leap second."
+        )
+    return trajectory
+
+
 def select_review_sample(selection, *, sample_index=None, final=False):
     """Select one exact saved row, including its aligned mass/covariance/attitude."""
     trajectory = selection.trajectory
     index = len(trajectory.times_s) - 1 if final else sample_index
     if isinstance(index, bool) or not isinstance(index, int) or not 0 <= index < len(trajectory.times_s):
         raise DataIOError("Select one valid integer review sample index.")
-    time = trajectory.times_s[index]
-    cov_indices = (
-        []
-        if trajectory.covariances is None
-        else np.flatnonzero(np.abs(trajectory.covariance_times_s - time) < 1e-9).tolist()
-    )
+    selected_sample = selection.receipt["sample_indices"][index]
+    covariance_samples = selection.receipt["covariance_sample_indices"]
+    covariance_dispositions = selection.receipt["covariance_dispositions"]
+    cov_indices = [i for i, sample in enumerate(covariance_samples) if sample == selected_sample]
     receipt = {
         **selection.receipt,
-        "sample_indices": [selection.receipt["sample_indices"][index]],
+        "sample_indices": [selected_sample],
         "selected_row_index": index,
+        "covariance_sample_indices": [covariance_samples[i] for i in cov_indices],
+        "covariance_dispositions": [covariance_dispositions[i] for i in cov_indices],
     }
     metadata = {
         **trajectory.metadata,
         "review": receipt,
         "mass_kg_by_sample": [trajectory.metadata["mass_kg_by_sample"][index]],
     }
+    metadata.pop("discontinuity_sample_indices", None)
     trajectory = replace(
         trajectory,
         times_s=trajectory.times_s[index : index + 1],
@@ -77,7 +92,7 @@ def _rows(workspace, sql, parameters=(), *, limit=MAX_SAMPLES):
 
 def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, include_attitude=False) -> ReviewSelection:
     """Select saved truth, with no simulation calls and no log/config fallback."""
-    with ReviewWorkspace.open(completed_run) as workspace:
+    with ReviewWorkspace.open(completed_run) as workspace, workspace.frozen_query_batch():
         identity = workspace.evidence_identity()
         if "run_metadata" not in workspace.tables():
             raise DataIOError(
@@ -109,9 +124,11 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
             object_id = ids[0]
         if object_id not in ids:
             raise DataIOError(f"No history for object {object_id!r}.")
-        if start_s is not None and not np.isfinite(float(start_s)):
+        start_s = None if start_s is None else float(start_s)
+        stop_s = None if stop_s is None else float(stop_s)
+        if start_s is not None and not np.isfinite(start_s):
             raise DataIOError("start_s must be finite.")
-        if stop_s is not None and not np.isfinite(float(stop_s)):
+        if stop_s is not None and not np.isfinite(stop_s):
             raise DataIOError("stop_s must be finite.")
         if start_s is not None and stop_s is not None and start_s > stop_s:
             raise DataIOError("start_s must not exceed stop_s.")
@@ -142,7 +159,7 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
         for operator, value in ((">=", start_s), ("<=", stop_s)):
             if value is not None:
                 conditions.append(f"time_s {operator} ?")
-                parameters.append(float(value))
+                parameters.append(value)
         columns = "sample_index, time_s, mass_kg, " + ", ".join(names)
         if include_attitude:
             if planetary:
@@ -154,20 +171,42 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
             raise DataIOError("Selected review interval has no samples.")
         if any(row["mass_kg"] is None or not np.isfinite(row["mass_kg"]) or row["mass_kg"] <= 0 for row in rows):
             raise DataIOError("Review samples require positive finite saved mass.")
-        if any(int(b["sample_index"]) <= int(a["sample_index"]) for a, b in zip(rows, rows[1:])):
+        sample_indices = [int(row["sample_index"]) for row in rows]
+        if any(later <= earlier for earlier, later in zip(sample_indices, sample_indices[1:])):
             raise DataIOError("Review sample indices must be strictly increasing.")
+        scalar_times = [float(row["time_s"]) for row in rows]
+        elapsed_times = review_elapsed_si_seconds(epoch, scalar_times)
+        discontinuities = []
+        if not planetary and len(rows) > 1 and "impulsive_maneuvers" in tables:
+            impulses = _rows(
+                workspace,
+                "SELECT DISTINCT sample_index FROM impulsive_maneuvers "
+                "WHERE object_id = ? AND sample_index > ? AND sample_index <= ? ORDER BY sample_index",
+                (object_id, sample_indices[0], sample_indices[-1]),
+            )
+            # The event sample is post-impulse. A selection starting there
+            # has no preceding interval that crosses the velocity jump.
+            discontinuities = sorted({bisect_left(sample_indices, row["sample_index"]) for row in impulses})
         covariance_times, matrices = [], []
+        covariance_sample_indices = []
         covariance_dispositions = []
         if not planetary and "object_state_covariance" in tables:
+            selected_states = " AND ".join(f"s.{condition}" for condition in conditions)
             covs = _rows(
                 workspace,
-                "SELECT * FROM object_state_covariance WHERE object_id = ? ORDER BY sample_index",
-                (object_id,),
+                "SELECT c.* FROM object_state_covariance c JOIN object_state s "
+                "ON s.object_id = c.object_id AND s.sample_index = c.sample_index "
+                f"WHERE {selected_states} ORDER BY s.sample_index",
+                tuple(parameters),
+                limit=len(rows),
             )
-            selected = {int(row["sample_index"]): float(row["time_s"]) for row in rows}
+            selected = dict(zip(sample_indices, zip(scalar_times, elapsed_times), strict=True))
+            previous_sample = None
             for row in covs:
-                if int(row["sample_index"]) not in selected:
-                    continue
+                sample_index = int(row["sample_index"])
+                if sample_index not in selected or sample_index == previous_sample:
+                    raise DataIOError("Review covariance must align to a unique selected state sample.")
+                previous_sample = sample_index
                 expected_covariance_frame = "ECI" if frame == "EME2000" else "TEME"
                 if str(row["frame"]).upper() != expected_covariance_frame or not row["mathematically_valid"]:
                     raise DataIOError("Invalid/noncanonical review covariance.")
@@ -175,10 +214,16 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
                     raise DataIOError("Unsupported review covariance ordering.")
                 if json.loads(row["units_json"]) != ["km", "km", "km", "km/s", "km/s", "km/s"]:
                     raise DataIOError("Unsupported review covariance units.")
-                if abs(float(row["time_s"]) - selected[int(row["sample_index"])]) > 1e-9:
+                try:
+                    covariance_time = float(row["time_s"])
+                except (TypeError, ValueError, OverflowError) as exc:
+                    raise DataIOError("Covariance and state sample epochs disagree.") from exc
+                scalar_time, elapsed_time = selected[sample_index]
+                if not np.isfinite(covariance_time) or abs(covariance_time - scalar_time) > 1e-9:
                     raise DataIOError("Covariance and state sample epochs disagree.")
-                covariance_times.append(float(row["time_s"]))
+                covariance_times.append(elapsed_time)
                 matrices.append(json.loads(row["covariance_json"]))
+                covariance_sample_indices.append(sample_index)
                 covariance_dispositions.append(
                     {"calibrated": bool(row["calibrated"]), "scope": row["calibration_scope"]}
                 )
@@ -190,9 +235,10 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
             "source_run_id": metadata[0]["run_id"],
             "source_config_sha256": metadata[0]["config_sha256"],
             "object_id": object_id,
-            "sample_indices": [int(row["sample_index"]) for row in rows],
+            "sample_indices": sample_indices,
             "query": query,
             "parameters": parameters,
+            "covariance_sample_indices": covariance_sample_indices,
             "covariance_dispositions": covariance_dispositions,
             "interpretation": "completed simulated truth; not an independently measured orbit",
         }
@@ -201,13 +247,14 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
             center=center,
             frame=frame,
             epoch=epoch,
-            times_s=[row["time_s"] for row in rows],
+            times_s=elapsed_times,
             states=[[row[n] for n in names] for row in rows],
             covariance_times_s=covariance_times or None,
             covariances=matrices or None,
             metadata={
                 "review": receipt,
                 "mass_kg_by_sample": [row["mass_kg"] for row in rows],
+                **({"discontinuity_sample_indices": discontinuities} if discontinuities else {}),
                 "object_specs": config.get("objects", {}).get(object_id, {}).get("specs", {}),
                 "seed_simulator": {
                     **{

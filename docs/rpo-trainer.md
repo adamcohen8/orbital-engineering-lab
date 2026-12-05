@@ -7,21 +7,23 @@ rehearsal or training-qualification system.
 
 ## Launch
 
-Install and activate OEL as described in [Installation](installation.md), then
-run:
+The standard managed installer adds a desktop launcher. Open **RPO Trainer**
+from the application menu or run `oel trainer`. For a source checkout,
+build and install the native wheels and the `game` extra as described in
+[Installation](installation.md) before running the launcher.
 
 ```bash
 python run_game.py
 ```
 
-The Trainer selects the Rust physics and flight-software backend by default.
-The `game` installation profile requires the `oel_rust_game` and
-`oel_rust_orbit` native wheels.
-Use `python run_game.py --backend python` to select the Python backend explicitly.
+The Trainer defaults to the Rust physics and flight-software backend, using
+the `oel_rust_game` and `oel_rust_orbit` wheels. To select the Python backend
+for a session, use `oel trainer --backend python` or
+`python run_game.py --backend python`.
 
-The selector offers Pilot and Operator modes. Use Up/Down or W/S to choose a
-level, Left/Right to change assists, Enter or Space to launch, and Escape to
-return to the selector.
+The selector offers Pilot and Operator modes. Press O to switch modes,
+Up/Down or W/S to choose a level, Left/Right to change assists, and Enter or
+Space to launch. Escape leaves the selector or returns to it from a level.
 
 ## 3D View (Downloadable Trainer)
 
@@ -54,7 +56,9 @@ keepout and green goal-range rings. The 2D views show central cuts of the same
 shell and cone.
 The initial view includes the volumes; **Fit both** focuses on the spacecraft.
 Position and swept-segment violation checks use the same shell/cone geometry.
-The view is available in desktop Pilot and Operator modes, not the hosted trainer.
+The desktop view is available in Pilot Mode and Operator playback. The
+[browser preview](../web/rpo-trainer-preview/README.md) has its own 3D
+Sandbox view.
 Existing box, cylindrical, spherical, and sector constraints retain their scoring
 geometry. Inspection gates, Sun-angle guidance, goal regions, and formation paths
 are displayed in 3D. Initial framing includes nearby mission geometry.
@@ -93,7 +97,9 @@ coast-from-here prediction and burn markers.
 
 ## Debriefs And Evidence
 
-Structured training levels write attempt evidence below:
+Structured training levels write attempt evidence at the following path,
+relative to the working directory for source launches and the managed
+application data directory for `oel trainer` or the desktop launcher.
 
 ```text
 outputs/game_debriefs/<scenario_id>/attempt_.../

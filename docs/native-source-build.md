@@ -3,13 +3,19 @@
 The public repository includes the Rust implementations used by public OEL
 numeric routes and the RPO Trainer. Python owns configuration, workflows,
 resource loading, event and mission policy, provenance, and evidence artifacts.
-The public-source export includes both native crates, their Cargo lockfiles,
-Python build manifests, and the required vendored dependency source and licenses.
-Pro-only native owners are omitted from the public crate's build.
+The public-source export includes the main orbit and Trainer crates, their
+Cargo lockfiles, Python build manifests, and the required vendored dependency
+source and licenses. It also includes a source-only precision-force library
+and an [optional OGP-only extension](ogp-parallelism.md).
 
 ## Build and install
 
 Use an activated Python environment supported by `docs/installation.md`.
+Core flight-software stacks use both native wheels, including for a source install
+with `.[dev]`. Build both crates for the same interpreter and pass
+`--find-links dist/native` so pip can find the wheels. The `game` extra adds
+Trainer dependencies.
+
 Install Rust/Cargo 1.85 or newer and Maturin, then run from the repository root.
 The example uses CPython 3.14; select the matching constraints file for your
 interpreter (for example, `constraints/py313.txt` for Python 3.13):
@@ -44,11 +50,11 @@ spacecraft and vehicle geometry, and public standalone analysis kernels.
 prediction and scoring owners. Existing Python bindings select these owners;
 explicit Python backend selection retains reference execution.
 
-The native source does not change public workflow availability. It does not
-publish private campaign orchestration, operational Scale workflows,
-customer inputs, private qualification fixtures, or external licensed datasets.
-The public precision-force crate remains a source-level library entry point
-sharing the same numeric owners rather than duplicating their implementations.
+The native kernels support the [documented public local workflows](v1-local-workflows.md),
+including local campaigns. Hosted orchestration, customer inputs, private
+qualification fixtures, and external licensed datasets stay outside the
+public export. The precision-force crate exposes the same numeric
+implementations through a source-level Rust library.
 
 For the new planetary and external gravity routes, also run:
 

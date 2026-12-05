@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from importlib import import_module
 from pathlib import Path
@@ -13,6 +13,11 @@ import numpy as np
 from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.dynamics.orbit.epoch import datetime_to_julian_date
 from sim.dynamics.orbit.nrlmsise00_coeff import PAVGM, PD, PDL, PDM, PMA, PS, PT, PTL, PTM
+from sim.dynamics.orbit.space_weather_data import (
+    _load_swdata,
+    _msis_ap_history,
+    _validate_weather_value,
+)
 
 
 def _pad1(a: np.ndarray) -> np.ndarray:
@@ -233,14 +238,6 @@ class _Output:
     t: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=float))
 
 
-@lru_cache(maxsize=4)
-def _load_swdata(path: str) -> np.ndarray:
-    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
-    if arr.ndim != 2 or arr.shape[1] < 30:
-        raise ValueError(f"Unexpected SW-All shape {arr.shape} from {path}")
-    return arr
-
-
 def _resolve_table_path(raw: str) -> str:
     p = Path(str(raw)).expanduser()
     if not p.is_absolute():
@@ -260,41 +257,40 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
     ap_a = env.get("nrlmsise00_ap_a")
     sw_path = env.get("nrlmsise00_sw_path", env.get("msis_sw_path"))
     if sw_path not in (None, "") and (f107a is None or f107 is None or ap is None or ap_a is None):
-        sw = _load_swdata(_resolve_table_path(str(sw_path)))
-        matches = np.where((sw[:, 0] == dt_utc.year) & (sw[:, 1] == dt_utc.month) & (sw[:, 2] == dt_utc.day))[0]
-        if matches.size == 0:
-            raise RuntimeError(f"NRLMSISE-00 SW data missing day {dt_utc.year}-{dt_utc.month}-{dt_utc.day}")
-        i = int(matches[0])
-        if i < 3:
-            raise RuntimeError("NRLMSISE-00 SW data needs at least three prior days for ap_a history")
-        sw0, sw1, sw2, sw3 = sw[i], sw[i - 1], sw[i - 2], sw[i - 3]
-        if ap is None:
-            ap = sw0[22]
-        if ap_a is None:
-            ap_a = [
-                sw0[22],
-                sw0[14],
-                sw1[21],
-                sw1[20],
-                sw1[19],
-                np.sum([sw1[18], sw1[17], sw1[16], sw1[15], sw1[14], sw2[21], sw2[20], sw2[19]]) / 8.0,
-                np.sum([sw2[18], sw2[17], sw2[16], sw2[15], sw2[14], sw3[21], sw3[20], sw3[19]]) / 8.0,
-            ]
-        if f107 is None:
-            f107 = sw1[29]
-        if f107a is None:
-            f107a = sw0[27]
+        resolved_sw_path = _resolve_table_path(str(sw_path))
+        sw, date_index = _load_swdata(resolved_sw_path)
 
-    f107 = float(150.0 if f107 is None else f107)
-    f107a = float(f107 if f107a is None else f107a)
-    ap = float(4.0 if ap is None else ap)
+        def row_for_day(day):
+            return date_index.get((day.year, day.month, day.day), -1)
+
+        i = row_for_day(dt_utc.date())
+        if i < 0:
+            raise RuntimeError(f"NRLMSISE-00 SW data missing day {dt_utc.year}-{dt_utc.month}-{dt_utc.day}")
+        if ap is None:
+            ap = float(sw[i, 22])
+        if ap_a is None:
+            ap_a = _msis_ap_history(sw, row_for_day, dt_utc, model_name="NRLMSISE-00")
+        if f107 is None:
+            prior_day = dt_utc.date() - timedelta(days=1)
+            prior_index = row_for_day(prior_day)
+            if prior_index < 0:
+                raise RuntimeError(f"NRLMSISE-00 SW data missing prior day {prior_day}")
+            f107 = sw[prior_index, 29]
+        if f107a is None:
+            f107a = sw[i, 27]
+
+    f107 = _validate_weather_value(150.0 if f107 is None else f107, "NRLMSISE-00 F10.7", positive=True)
+    f107a = _validate_weather_value(f107 if f107a is None else f107a, "NRLMSISE-00 adjusted F10.7", positive=True)
+    ap = _validate_weather_value(4.0 if ap is None else ap, "NRLMSISE-00 Ap")
     if ap_a is None:
         ap_a_arr = np.array([0.0, ap, ap, ap, ap, ap, ap, ap], dtype=float)
     else:
         vals = list(ap_a)
         if len(vals) != 7:
             raise ValueError("env['nrlmsise00_ap_a'] must contain seven Ap values.")
-        ap_a_arr = np.concatenate(([0.0], np.asarray(vals, dtype=float)))
+        ap_a_arr = np.concatenate(([0.0], np.asarray(
+            [_validate_weather_value(value, "env['nrlmsise00_ap_a']") for value in vals], dtype=float
+        )))
     return f107a, f107, ap, ap_a_arr
 
 

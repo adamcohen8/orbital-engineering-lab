@@ -192,8 +192,8 @@ Public core includes the bounded two-object CDM, TCA, encounter geometry,
 educational Pc, small explicit rescreen, targeter-backed candidate, and JSON
 evidence surfaces described here.
 
-The local edition does not provide catalog-scale monitoring, event association
-and updates, covariance calibration, nonlinear Pc qualification, or operational
-stores and maneuver authority. Hosted service infrastructure and the Manifold
-remain private. Any result from this bounded workflow remains engineering
-evidence, not an operational disposition.
+The local edition also includes separate experimental workflows for
+epoch-tagged covariance, nonlinear simulation, and catalog screening. See
+[OEL public local workflows](v1-local-workflows.md). Evidence from the bounded
+assessment here supports engineering review within its declared envelope.
+Hosted service infrastructure and the OEL Manifold remain private.

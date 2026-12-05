@@ -1,9 +1,16 @@
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from sim.config.campaign_file_paths import is_campaign_input_file_path, is_file_location_path
+
+
+@lru_cache(maxsize=1024)
+def _path_parts(path: str) -> tuple[str, ...]:
+    """Cache the immutable tokenization shared by campaign path operations."""
+    return tuple(path.split("."))
 
 
 def _reject_path_parameter(path: str, *, allow_input_file: bool = False, value: Any = None) -> None:
@@ -21,7 +28,7 @@ def _reject_path_parameter(path: str, *, allow_input_file: bool = False, value: 
 
 
 def deep_set(root: dict[str, Any], path: str, value: Any) -> None:
-    parts = path.split(".")
+    parts = _path_parts(path)
     cur: Any = root
     for i, tok in enumerate(parts):
         last = i == len(parts) - 1
@@ -54,7 +61,7 @@ def deep_set(root: dict[str, Any], path: str, value: Any) -> None:
 def path_exists(root: dict[str, Any], path: str) -> bool:
     cur: Any = root
     try:
-        for tok in path.split("."):
+        for tok in _path_parts(path):
             if "[" in tok and tok.endswith("]"):
                 key, idx_txt = tok[:-1].split("[", 1)
                 idx = int(idx_txt)
@@ -81,7 +88,7 @@ def object_synced_parameter_paths(root: dict[str, Any], path: str) -> list[str]:
     if not isinstance(objects, dict):
         return paths
 
-    parts = path.split(".")
+    parts = _path_parts(path)
     if len(parts) >= 3 and parts[0] == "objects" and parts[1] in objects:
         alias = ".".join([parts[1], *parts[2:]])
         paths = [path]

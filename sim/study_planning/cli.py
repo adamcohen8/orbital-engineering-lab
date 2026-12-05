@@ -48,12 +48,14 @@ def _catalog(scope: str):
 def _config_mapping(values: list[str], *, workspace_root: Path) -> tuple[dict[str, Mapping[str, Any]], list[dict[str, Any]]]:
     normalized: dict[str, Mapping[str, Any]] = {}
     receipts: list[dict[str, Any]] = []
+    seen_refs: set[str] = set()
     for value in values:
         if "=" not in value:
             raise ValueError("Each --config value must use CONFIG_REF=PATH syntax.")
         config_ref, raw_path = value.split("=", 1)
-        if not config_ref or not raw_path or config_ref in normalized:
+        if not config_ref or not raw_path or config_ref in seen_refs:
             raise ValueError("Configuration references and paths must be non-empty and unique.")
+        seen_refs.add(config_ref)
         receipt, document = validate_config_path(config_ref, raw_path, workspace_root=workspace_root)
         receipts.append(receipt)
         if document is not None:

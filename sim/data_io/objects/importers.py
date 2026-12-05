@@ -21,6 +21,7 @@ def import_object(source, *, format, object_id=None, sample_index=0, options=Non
     options = _options(options)
     if object_id is not None:
         options["object_id"] = object_id
+    object_id = options.get("object_id")
     paths = [source, *_option_sources(options)]
     sidecar = Path(str(source) + ".receipt.json")
     if sidecar.is_file():
@@ -59,6 +60,8 @@ def import_object(source, *, format, object_id=None, sample_index=0, options=Non
 
         context = inherited_annotations(source)
         value = replace(value, metadata={**context, **value.metadata})
+    if object_id is not None and object_id != value.object_id:
+        raise DataIOError(f"Requested source object ID {object_id!r} does not match {value.object_id!r}.")
     if options.get("target_frame"):
         if isinstance(value, (CatalogRecord, AttitudeHistory)):
             raise DataIOError("Frame conversion here requires a Cartesian orbital trajectory.")

@@ -1,7 +1,5 @@
 # MCP Local Stdio Threat Model
 
-Status: supported M5.2 local stdio surface
-
 For configuration, approval semantics, and the public tool contracts, see the
 [OEL MCP Supported Local Surface](../oel-mcp.md) guide.
 
@@ -58,8 +56,9 @@ and accepting idempotency-history retirement.
 - `public_local` and `direct_frontier_restricted` are trusted operator configuration. A profile
   name is not authentication, entitlement, classification, release approval,
   or proof of the caller's identity.
-- Handling metadata is a required policy assertion supplied by an authorized
-  caller or broker. It is not independently authenticated by the M4 process.
+- Handling metadata is a required policy assertion from the authorized caller
+  or broker. The local stdio process trusts that assertion when enforcing
+  handling rules.
 - Trust, write, and execution approval IDs are configured in the server
   environment by the operator. They are non-secret audit references, not
   authentication.
@@ -79,7 +78,7 @@ and accepting idempotency-history retirement.
 
 ## Threats And Controls
 
-| Threat | M4 control | Residual limit |
+| Threat | Local control | Residual limit |
 | --- | --- | --- |
 | Path traversal or symlink escape | Separate authorized read/write roots, lexical write checks, and the descriptor-bound writer's component-by-component `O_NOFOLLOW` traversal and exclusive publication when that writer is used | The secure writer is unavailable without the required POSIX primitives; path-facing producers must route through it, and the launching OS account still controls root contents and permissions |
 | Unsafe review SQL | One read-only `SELECT`/`WITH` statement, SQLite query-only mode, authorizer, row and VM-step limits | Authorized query results may still contain sensitive evidence and require correct handling metadata |
@@ -89,7 +88,7 @@ and accepting idempotency-history retirement.
 | Data release confusion | Required marking/release scope; direct frontier rejects `local_only` | Metadata authenticity depends on the trusted caller or future release broker |
 | Resource exhaustion | File, database, row, query-step, and response-size budgets | No multi-tenant concurrency or service-level admission control exists |
 | Protocol/log injection | Official SDK stdio framing; stdout is protocol-only | The parent process still controls stderr collection and display |
-| Resource path or metadata disclosure | Seven fixed public URIs, no arbitrary resolver, public allowlists, explicit media types, and a 500,000-byte limit | Resource contents still require ordinary public-release review |
+| Resource path or metadata disclosure | Fixed public URI allowlist, explicit media types, and a 500,000-byte limit per packaged resource | Resource contents still require ordinary public-release review |
 | External exfiltration | No network transport or external-communication tool effect | The parent host may itself be external; direct-frontier use is therefore treated as disclosure |
 | Dependency compromise | Bounded optional `mcp>=2.0.0,<3`; exact wheel hashes, licenses, SBOM, offline install, and zero-finding audit recorded | Point-in-time evidence must be regenerated for later releases |
 | Model self-authorization | Write/execute calls must match operator-configured standing IDs or bounded grants; restricted profiles do not discover M4 tools | The operator remains responsible for granting and revoking the server process's approval scope |
@@ -139,10 +138,10 @@ and accepting idempotency-history retirement.
 
 ## Stop Line
 
-Remote transport, authenticated principals, entitlement enforcement,
-multi-tenant isolation, release-packet approval, and external provider calls
-require separate designs and threat models. They must not be enabled by merely
-changing the transport or deployment-profile string.
+Remote transport, authenticated principals, service-side entitlement
+enforcement, multi-tenant isolation, release-packet approval, and external
+provider calls require separate designs and threat models. Local profile
+selection and tool gates cover the packaged stdio process.
 
 Protected SQLite consumers load descriptor-verified snapshot bytes into memory.
 On Python 3.10, which lacks Connection.deserialize, a private owner-only

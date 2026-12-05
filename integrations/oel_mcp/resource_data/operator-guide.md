@@ -36,6 +36,10 @@ errors. These contain a stable code, the actor needed and an applicable action.
   not authentication or release approval.
 - Treat deterministic OEL artifacts and review stores as the evidence
   authority.
+- Use `oel.review_scientific.v1` for supported typed quantity discovery,
+  recorded-sample selection, or derived evidence with provenance.
+- Use `oel.review_imaging.v1` for typed read-only EO/SAR derived-product
+  selections, including literal-point best-resolution queries.
 - Read `oel://review/saved-queries/v1` before composing free-form SQL. Pass the
   relevant saved `query_names` to `inspect_run` or `prepare_report_packet` so
   analytical claims can cite stable query evidence IDs instead of only the
@@ -63,9 +67,9 @@ errors. These contain a stable code, the actor needed and an applicable action.
   scenarios but never authorize or execute those scenarios.
 - Read `oel://analysis/workflows/v1` before routing a standalone orbital
   analysis. The resource distinguishes scenario YAML from versioned analysis
-  problems and lists the supported evidence/replay path. Only study, CCSDS, and
-  frame/time inspection/conversion are exposed as public OA MCP adapters; use
-  the documented CLI or Python API for the other workflows.
+  problems and lists the supported evidence/replay path. Match specialized
+  workflows against active tool schemas. Use the documented CLI or Python API
+  when the connection has no matching tool.
 - `oel.inspect_study.v1`, `oel.replay_study.v1`, and
   `oel.compare_studies.v1` verify retained study identity and citations; they
   do not rerun domain physics. `oel.inspect_ccsds.v1` and
@@ -100,27 +104,29 @@ perform semantic claim review.
 The glue-aware surface can export exact completed-run states, atomic snapshots,
 and maneuver detections; materialize accepted products or patches; compare
 handoff semantics; and assess maneuver readiness.
-Every write/execute effect requires an operator-configured approval, uses a new
-output target, and records a durable operation manifest.
+These glue-aware writes require operator-configured approval and a new
+output target, and record an operation manifest.
 
-Successful results are checked against the advertised result schema. Pro Scale
-refresh runs against an isolated snapshot of the exact validated store, and
-Pro workflows that require more than one feature report and enforce every
-entitlement.
+Successful results are checked against the advertised result schema. Scale
+refresh runs against an isolated snapshot of the exact validated store.
 
 Discover active workflow groups with `oel://agent/workflows/v1`. Local CR3BP
 research figures and movies use `oel.plan_cr3bp_render.v1`, followed by
 `oel.render_cr3bp.v1` with an unchanged specification, matching
-`cr3bp_plan_id`, and configured write approval. The source run must be writable
-because its review artifacts and index are updated. These experimental
+`cr3bp_plan_id`, and configured write approval. The render writes new media and its receipt
+to an authorized destination under the source run. These experimental
 transforms do not establish J2000 alignment or rerun dynamics; inspect the
 image and any contact sheet/movie before handoff.
 
-Entitled Pro-local profiles also expose bounded ground-sensor, OGP TEME PV,
-sequential EKF/UKF, and batch relative OD with JSON inspection. Inspect the
-active tool schemas and readiness first. Execution requires local-only
-handling and configured execution approval; derived products remain subject
-to their quality gates and do not carry execution authority.
+`public_local` exposes bounded dynamics, ground-sensor, OGP TEME PV,
+sequential EKF/UKF, and batch relative OD with JSON inspection. It also exposes
+Scale, trajectory optimization, FSWDK, and spacecraft twin workflows. Inspect
+the active tool schemas and readiness first. Local analysis calls require
+local-only handling. Writes and runs require the applicable approval. FSWDK
+steps that run candidate code also require separate source-trust approval and
+an operator-provided host security boundary with `OEL_FSWDK_HOST_SANDBOX_ACTIVE=1`.
+Derived OD products remain subject to their quality gates and carry no
+execution authority.
 
 Trajectory targeting still uses `python -m sim.trajectory_targeting ...`.
 Integrated-relative truth comparisons and general OD evidence packaging use
@@ -135,8 +141,8 @@ workflow in `docs/data-io.md`; discover profiles with `oel io formats`. The
 `local_workflows` metadata in `oel://agent/workflows/v1` identifies this fallback
 without advertising new tools. Object materialization writes a new validated
 scenario and never runs it. Exports select saved evidence and retain receipts;
-serializers do not propagate or fit an orbit. Review-to-OGP/TLE fitting remains
-a separate Pro `tracking_od` operation. The existing CCSDS, frame/time and
+serializers do not propagate or fit an orbit. Review-to-OGP/TLE fitting uses
+the separate `oel io fit-review` command. The existing CCSDS, frame/time and
 handoff tools keep their advertised input and output contracts.
 
 Experimental full-state innovation recovery is an opt-in knowledge-estimator
@@ -144,9 +150,9 @@ setting; see `docs/innovation-recovery.md`. It is disabled by default and
 requires full-state observations and positive-definite measurement covariance.
 Use an existing scenario through the ordinary validation/run tools and inspect
 saved recovery metrics through `oel.query_review.v1`. It has no dedicated MCP
-tool and does not configure flight-software navigation or Pro sequential/
-continuous tracking OD. Advanced OD, calibration, SLR and continuous tracking
-remain Pro workflows; v0.35.0 adds no MCP contracts for them.
+tool and does not configure flight-software navigation or sequential or
+continuous tracking OD. Use the documented local routes for advanced OD,
+calibration, SLR, and continuous tracking.
 
 Remote transport, arbitrary filesystem resources, prompts, sampling,
 unrestricted scenario generation, private campaigns, and frontier release

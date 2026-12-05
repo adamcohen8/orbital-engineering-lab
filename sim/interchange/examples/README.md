@@ -1,4 +1,9 @@
-# OEL Interchange Phase 1 Examples
+# OEL Interchange Fixtures
+
+See [OEL Product Handoff](../../../docs/oel-handoff.md) for product validation
+and materialization. The [CCSDS OEM](../../../docs/ccsds-oem.md) and
+[OPM/OMM](../../../docs/ccsds-odm.md) guides describe the associated fixtures
+and retained cross-read evidence.
 
 `state_estimate_accepted_current.json` is a synthetic, public-safe Product
 Envelope v1 example. It references `source_od_report.json` so read-only

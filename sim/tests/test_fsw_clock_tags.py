@@ -21,6 +21,17 @@ def test_affine_clock_models_bias_drift_and_invalid_negative_epoch() -> None:
     assert invalid.ticks == 0
 
 
+@pytest.mark.parametrize("bias_ns", [0, 13, -13])
+def test_zero_drift_preserves_exact_ticks_at_long_elapsed_times(bias_ns: int) -> None:
+    clock = AffineClockModel("clock", tick_period_ns=1, bias_ns=bias_ns)
+    elapsed_ns = 2**53 + 1
+
+    tag = clock.tag_from_sim_time_ns(elapsed_ns)
+
+    assert tag.ticks == elapsed_ns + bias_ns
+    assert clock.sim_time_ns_from_tag(tag) == elapsed_ns
+
+
 def test_clock_comparison_and_validity_require_one_domain() -> None:
     first = ClockTag("clock", 1, 1_000, ClockScale.ONBOARD)
     second = ClockTag("clock", 2, 1_000, ClockScale.ONBOARD)

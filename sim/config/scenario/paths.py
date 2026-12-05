@@ -35,17 +35,29 @@ def _validate_config_read_paths(root: dict[str, Any], path_policy: ConfigPathPol
         simulator["planetary"] = planetary
     if simulator.get("additional_gravity") is not None:
         additional = _as_dict(simulator["additional_gravity"], "simulator.additional_gravity")
-        sections = [(additional.get("ephemeris"), "ephemeris")]
-        for i, source in enumerate(additional.get("sources", []) or []):
-            if isinstance(source, dict):
-                sections.extend((source.get(name), f"sources[{i}].{name}") for name in ("gravity", "gravity_frame"))
-        for section, name in sections:
-            if isinstance(section, dict):
-                for key in ("data_path", "coeff_path", "label_path", "eop_path"):
-                    if section.get(key) not in (None, ""):
-                        section[key] = str(path_policy.resolve_input_file(str(section[key]),
-                            purpose=f"simulator.additional_gravity.{name}.{key}",
-                            base_dir=input_base_dir, must_exist=False))
+
+        def resolve_resource(owner: dict[str, Any], key: str, section_path: str) -> None:
+            if not isinstance(owner.get(key), dict):
+                return
+            section = dict(owner[key])
+            for field in ("data_path", "coeff_path", "label_path", "eop_path"):
+                if section.get(field) not in (None, ""):
+                    section[field] = str(path_policy.resolve_input_file(
+                        str(section[field]), purpose=f"simulator.additional_gravity.{section_path}.{field}",
+                        base_dir=input_base_dir, must_exist=False,
+                    ))
+            owner[key] = section
+
+        resolve_resource(additional, "ephemeris", "ephemeris")
+        if isinstance(additional.get("sources"), list):
+            sources = list(additional["sources"])
+            for i, source in enumerate(sources):
+                if isinstance(source, dict):
+                    sources[i] = dict(source)
+                    for key in ("gravity", "gravity_frame"):
+                        resolve_resource(sources[i], key, f"sources[{i}].{key}")
+            additional["sources"] = sources
+        simulator["additional_gravity"] = additional
     environment = _as_dict(simulator.get("environment"), "simulator.environment")
     atmosphere_env = _as_dict(environment.get("atmosphere_env"), "simulator.environment.atmosphere_env")
     environment_path_fields = (
@@ -83,13 +95,14 @@ def _validate_config_read_paths(root: dict[str, Any], path_policy: ConfigPathPol
     spice_kernels = environment.get("spice_kernels", []) or []
     if not isinstance(spice_kernels, list):
         raise ValueError("simulator.environment.spice_kernels must be a list of paths.")
-    for index, raw_path in enumerate(spice_kernels):
-        spice_kernels[index] = str(path_policy.resolve_input_file(
-            str(raw_path),
-            purpose=f"simulator.environment.spice_kernels[{index}]",
-            base_dir=input_base_dir,
-            must_exist=False,
-        ))
+    if spice_kernels:
+        environment["spice_kernels"] = [
+            str(path_policy.resolve_input_file(
+                str(raw_path), purpose=f"simulator.environment.spice_kernels[{index}]",
+                base_dir=input_base_dir, must_exist=False,
+            ))
+            for index, raw_path in enumerate(spice_kernels)
+        ]
     frames = _as_dict(simulator.get("frames"), "simulator.frames")
     if frames.get("eop_path") not in (None, ""):
         frames["eop_path"] = str(path_policy.resolve_input_file(
@@ -119,6 +132,7 @@ def _validate_config_read_paths(root: dict[str, Any], path_policy: ConfigPathPol
             str(ocean["coeff_path"]), purpose="simulator.dynamics.orbit.ocean_tides.coeff_path",
             base_dir=input_base_dir, must_exist=False,
         ))
+        orbit["ocean_tides"] = ocean
     sh = _as_dict(orbit.get("spherical_harmonics"), "simulator.dynamics.orbit.spherical_harmonics")
     sh_path_fields = (
         ("coeff_path", "simulator.dynamics.orbit.spherical_harmonics.coeff_path"),
@@ -136,28 +150,9 @@ def _validate_config_read_paths(root: dict[str, Any], path_policy: ConfigPathPol
     _resolve_geometry_profile_paths(root, path_policy)
     analysis = _as_dict(root.get("analysis"), "analysis")
     mc = _as_dict(analysis.get("monte_carlo"), "analysis.monte_carlo")
-    for bundle_index, bundle in enumerate(mc.get("bundles", []) or []):
-        if not isinstance(bundle, dict):
-            continue  # The analysis parser reports the shape error.
-        for option_index, option in enumerate(bundle.get("options", []) or []):
-            if not isinstance(option, dict):
-                continue
-            values = option.get("values", {})
-            if not isinstance(values, dict):
-                continue  # The analysis parser reports the shape error.
-            for parameter_path, raw_value in values.items():
-                if not is_file_location_path(str(parameter_path)):
-                    continue
-                if not is_campaign_input_file_path(str(parameter_path)):
-                    raise ValueError(f"Monte Carlo bundle file path is not an allowlisted input: {parameter_path}")
-                if raw_value is None:
-                    continue
-                values[parameter_path] = str(path_policy.resolve_input_file(
-                    str(raw_value),
-                    purpose=f"analysis.monte_carlo.bundles[{bundle_index}].options[{option_index}].values[{parameter_path}]",
-                    base_dir=input_base_dir,
-                    must_exist=True,
-                ))
+    if isinstance(mc.get("bundles"), list):
+        mc["bundles"] = _resolve_campaign_bundle_paths(mc["bundles"], path_policy, input_base_dir)
+        analysis["monte_carlo"] = mc
     baseline = _as_dict(analysis.get("baseline"), "analysis.baseline")
     if baseline.get("summary_json") not in (None, ""):
         baseline["summary_json"] = str(path_policy.resolve_input_file(
@@ -198,6 +193,36 @@ def _validate_config_read_paths(root: dict[str, Any], path_policy: ConfigPathPol
         root["outputs"] = outputs
 
 
+def _resolve_campaign_bundle_paths(
+    bundles: list[Any], path_policy: ConfigPathPolicy, input_base_dir: Path,
+) -> list[Any]:
+    resolved_bundles = list(bundles)
+    for bundle_index, bundle in enumerate(bundles):
+        if not isinstance(bundle, dict) or not isinstance(bundle.get("options"), list):
+            continue  # The analysis parser reports shape errors.
+        options = list(bundle["options"])
+        resolved_bundles[bundle_index] = {**bundle, "options": options}
+        for option_index, option in enumerate(options):
+            if not isinstance(option, dict) or not isinstance(option.get("values"), dict):
+                continue
+            values = dict(option["values"])
+            options[option_index] = {**option, "values": values}
+            for parameter_path, raw_value in values.items():
+                if not is_file_location_path(str(parameter_path)):
+                    continue
+                if not is_campaign_input_file_path(str(parameter_path)):
+                    raise ValueError(f"Monte Carlo bundle file path is not an allowlisted input: {parameter_path}")
+                if raw_value is None:
+                    continue
+                values[parameter_path] = str(path_policy.resolve_input_file(
+                    str(raw_value),
+                    purpose=f"analysis.monte_carlo.bundles[{bundle_index}].options[{option_index}].values[{parameter_path}]",
+                    base_dir=input_base_dir,
+                    must_exist=True,
+                ))
+    return resolved_bundles
+
+
 def _resolve_geometry_profile_paths(root: dict[str, Any], path_policy: ConfigPathPolicy) -> None:
     objects = root.get("objects")
     if isinstance(objects, dict):
@@ -226,12 +251,16 @@ def _resolve_geometry_profile_path_in_specs(
             updates.append((specs, key, f"{purpose_prefix}.{key}"))
     geometry = specs.get("geometry")
     if isinstance(geometry, dict):
+        geometry = dict(geometry)
+        specs["geometry"] = geometry
         for key in ("profile_path", "area_profile_path", "attitude_area_profile_path"):
             value = geometry.get(key)
             if value not in (None, ""):
                 updates.append((geometry, key, f"{purpose_prefix}.geometry.{key}"))
     aero = specs.get("aero")
     if isinstance(aero, dict):
+        aero = dict(aero)
+        specs["aero"] = aero
         for key in ("geometry_profile_path", "area_profile_path"):
             value = aero.get(key)
             if value not in (None, ""):

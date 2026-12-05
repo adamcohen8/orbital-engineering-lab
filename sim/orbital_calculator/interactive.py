@@ -1113,7 +1113,11 @@ def _arrow_menu(options: list[str], *, heading: str, question: str, cancel_label
         render()
         while True:
             ch = sys.stdin.read(1)
-            if ch in {"q", "Q", "\x03"}:
+            if ch in {"", "\x04"}:
+                raise EOFError
+            if ch == "\x03":
+                raise KeyboardInterrupt
+            if ch in {"q", "Q"}:
                 return None
             if ch in {"\r", "\n"}:
                 write_line()
@@ -1196,18 +1200,17 @@ def run_interactive_calculation(spec: CalculatorSpec) -> bool:
 
 
 def main() -> int:
-    while True:
+    try:
         category = select_category()
-        if category is None:
-            print("Goodbye.")
-            return 0
-        while True:
+        while category is not None:
             spec = select_calculator(category)
             if spec is None:
+                category = select_category()
+            elif not run_interactive_calculation(spec):
                 break
-            if not run_interactive_calculation(spec):
-                print("Goodbye.")
-                return 0
+    except (EOFError, KeyboardInterrupt):
+        print()
+    print("Goodbye.")
     return 0
 
 

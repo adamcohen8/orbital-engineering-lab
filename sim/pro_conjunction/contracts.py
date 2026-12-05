@@ -10,9 +10,11 @@ from collections.abc import Mapping
 import numpy as np
 
 from sim.estimation.covariance import validate_covariance
+from sim.pro_conjunction.propagation import count_propagation_steps
 
 PROBLEM_SCHEMA = "oel.pro_conjunction_problem.v1"
 EVIDENCE_SCHEMA = "oel.pro_conjunction_evidence.v1"
+_MAX_MONTE_CARLO_OBJECT_STEPS = 6_000_000
 
 
 def digest(value):
@@ -68,6 +70,21 @@ def burn_record(value, duration):
     b["delta_v_m_s"] = array(b["delta_v_m_s"], (3,)).tolist()
     b["execution_covariance_m2_s2"] = covariance(b["execution_covariance_m2_s2"], 3)
     return b
+
+
+def _monte_carlo_object_steps(problem: dict, trials: int) -> int:
+    duration_s = problem["duration_s"]
+    coarse_step_s = problem["step_s"]
+    step_sizes = (coarse_step_s, coarse_step_s / 2)
+    unburned_steps = sum(count_propagation_steps(duration_s, step_s) for step_s in step_sizes)
+    # Each secondary has its own initial-error draws for both trajectories.
+    steps_per_pair = 2 * unburned_steps
+    if "burn" in problem:
+        burn_time_s = problem["burn"]["time_s"]
+        steps_per_pair += unburned_steps + sum(
+            count_propagation_steps(duration_s, step_s, burn_time_s) for step_s in step_sizes
+        )
+    return trials * len(problem["secondary_ids"]) * steps_per_pair
 
 
 def validate_problem(value):
@@ -164,8 +181,12 @@ def validate_problem(value):
         m["seed"] = number(m["seed"], low=0, high=2**32 - 1, integer=True)
         m["confidence"] = number(m["confidence"], low=0.8, high=0.9999)
         m["max_interval_width"] = number(m["max_interval_width"], low=1e-6, high=0.5)
-        if m["trials"] * len(ids) * math.ceil(p["duration_s"] / p["step_s"]) > 2_000_000:
-            raise ValueError("Monte Carlo exceeds two million object-step budget")
+        object_steps = _monte_carlo_object_steps(p, m["trials"])
+        if object_steps > _MAX_MONTE_CARLO_OBJECT_STEPS:
+            raise ValueError(
+                f"Monte Carlo requires {object_steps:,} object-steps, exceeding the "
+                f"{_MAX_MONTE_CARLO_OBJECT_STEPS:,} total object-step budget"
+            )
         if any(np.any(o["acceleration_spectral_density_km2_s3"]) for o in objects):
             raise ValueError("nonlinear Monte Carlo v1 requires zero process noise; initial and burn uncertainty only")
         p["monte_carlo"] = m

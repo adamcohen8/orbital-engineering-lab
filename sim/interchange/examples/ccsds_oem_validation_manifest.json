@@ -12,7 +12,7 @@
     },
     {
       "path": "ccsds_oem_orekit_13_1_7_acceptance.json",
-      "role": "offline retained independent-consumer state and covariance acceptance evidence",
+      "role": "historical independent-consumer state and covariance acceptance report",
       "sha256": "2b5cdc4d182a208a210469bdd5e028af5e48b462d186727f6b60a3370cf45208"
     },
     {
@@ -27,8 +27,8 @@
     },
     {
       "path": "../ccsds_oem.py",
-      "role": "authoritative OEM implementation owner",
-      "sha256": "5663e0b4cd86c209b5ee02174f257fcc3a85b09029b9c6bd1491a5d203171b47"
+      "role": "current authoritative OEM implementation for local replay",
+      "sha256": "c072248d812047050cce2faeabacb83e91b40e185f74f77a335cdd452c903233"
     },
     {
       "path": "../../ccsds.py",
@@ -37,8 +37,12 @@
     }
   ],
   "capability": "CCSDS OEM 3.0 KVN bounded interchange",
-  "claim": "OEL parses, serializes, and semantically compares its bounded OEM KVN profile; pinned Orekit 13.1.7 cross-reads only the metadata, sampled state, and covariance fields enumerated in the retained report.",
-  "generated_utc": "2026-08-29T16:55:00Z",
+  "claim": "Local replay exercises the current bounded OEM KVN implementation. The historical pinned Orekit 13.1.7 cross-read covers the metadata, sampled state, and covariance fields enumerated in its report.",
+  "generated_utc": "2026-11-25T05:26:13Z",
+  "historical_external_cross_read": {
+    "generated_utc": "2026-08-29T17:34:47Z",
+    "oel_implementation_sha256": "fc1319d5ddfc91cc0aa468538be63e1b6fd9fcaffaee352bd47e421911b46ca9"
+  },
   "non_claims": [
     "The fixture set does not validate orbit accuracy or interpolation accuracy.",
     "The external cross-read does not validate frame/time conversion or every field supported by the OEL profile.",

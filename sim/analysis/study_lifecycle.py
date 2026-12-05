@@ -994,18 +994,16 @@ def _validate_claim_citations(claims: Mapping[str, Any], evidence_values: Mappin
             )
 
 
-def _file_receipt(path: Path, root: Path) -> dict[str, Any]:
-    value, content = _read_json_bytes(path, f"study record {path.name}")
+def _file_receipt(name: str, value: Mapping[str, Any], content: bytes) -> dict[str, Any]:
     return {
-        "path": path.relative_to(root).as_posix(),
+        "path": name,
         "bytes": len(content),
         "sha256": _bytes_sha256(content),
         "semantic_sha256": _semantic_sha256(value),
     }
 
 
-def _receipt_record(study_id: str, root: Path) -> dict[str, Any]:
-    records = [_file_receipt(root / name, root) for name in _ROOT_RECORD_FILES]
+def _receipt_record(study_id: str, records: list[dict[str, Any]]) -> dict[str, Any]:
     semantic = _semantic_sha256(
         {
             "study_id": study_id,
@@ -1076,7 +1074,11 @@ def build_study_bundle(
         _write_json(temporary / _RUN_FILE, run_record)
         _write_json(temporary / _EVIDENCE_FILE, evidence_record)
         _write_json(temporary / _CLAIMS_FILE, normalized_claims)
-        receipt = _receipt_record(normalized_request["study_id"], temporary)
+        root_receipts = [
+            _file_receipt(name, *_read_json_bytes(temporary / name, f"study record {name}"))
+            for name in _ROOT_RECORD_FILES
+        ]
+        receipt = _receipt_record(normalized_request["study_id"], root_receipts)
         _write_json(temporary / _RECEIPT_FILE, receipt)
         os.replace(temporary, destination)
     except Exception:
@@ -1093,7 +1095,9 @@ def build_study_bundle(
     )
 
 
-def _read_bundle_records(root: Path) -> dict[str, dict[str, Any]]:
+def _read_bundle_records(
+    root: Path,
+) -> tuple[dict[str, dict[str, Any]], list[dict[str, Any]]]:
     if root.is_symlink() or not root.is_dir():
         raise StudyLifecycleError(f"Study bundle must be a regular directory: {root}.")
     actual_root_entries = {path.name for path in root.iterdir()}
@@ -1103,7 +1107,14 @@ def _read_bundle_records(root: Path) -> dict[str, dict[str, Any]]:
         extra = sorted(actual_root_entries - expected_root_entries)
         details = [*(f"missing={item}" for item in missing), *(f"extra={item}" for item in extra)]
         raise StudyLifecycleError("Study bundle contains an unexpected root artifact set: " + ", ".join(details))
-    return {name: _read_json_bytes(root / name, name)[0] for name in _ALL_ROOT_FILES}
+    records: dict[str, dict[str, Any]] = {}
+    receipts: list[dict[str, Any]] = []
+    for name in _ALL_ROOT_FILES:
+        value, content = _read_json_bytes(root / name, name)
+        records[name] = value
+        if name != _RECEIPT_FILE:
+            receipts.append(_file_receipt(name, value, content))
+    return records, receipts
 
 
 def _validate_evidence_inventory(root: Path, plan: Mapping[str, Any]) -> None:
@@ -1119,14 +1130,14 @@ def _validate_evidence_inventory(root: Path, plan: Mapping[str, Any]) -> None:
             raise StudyLifecycleError(f"Study evidence artifact must be a regular file: {path.name}.")
 
 
-def verify_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    """Verify every record, retained evidence file, citation, and content receipt."""
-
+def _verify_study_bundle_snapshot(
+    bundle_dir: str | Path,
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
     root_input = Path(bundle_dir).expanduser()
     if root_input.is_symlink():
         raise StudyLifecycleError(f"Study bundle must not be a symbolic link: {root_input}.")
     root = root_input.resolve()
-    records = _read_bundle_records(root)
+    records, root_receipts = _read_bundle_records(root)
     request = _normalize_request(records[_REQUEST_FILE])
     if records[_REQUEST_FILE] != request:
         raise StudyLifecycleError("Persisted study request is not normalized.")
@@ -1147,20 +1158,19 @@ def verify_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     receipt = records[_RECEIPT_FILE]
     if receipt.get("schema_version") != STUDY_RECEIPT_SCHEMA:
         raise StudyLifecycleError("Study receipt has an unsupported schema version.")
-    expected_receipt = _receipt_record(request["study_id"], root)
+    expected_receipt = _receipt_record(request["study_id"], root_receipts)
     if receipt != expected_receipt:
         raise StudyLifecycleError("Study receipt does not match the authoritative bundle contents.")
-    # The receipt binds the root lifecycle records, while the evidence record
-    # binds the retained evidence files.  Re-read the retained evidence after
-    # the root-record checks so a concurrent replacement cannot be accepted
-    # solely because the first evidence read happened before the replacement.
-    # Each read is still performed through _read_json_bytes, which gives us
-    # the existing bounded, no-follow, stable-file read semantics.
+    # Check for replacement during verification. Results below use only the
+    # records whose bytes matched the receipt and whose contents were validated.
     rechecked_evidence, rechecked_values = _evidence_record(request["study_id"], plan, root)
     if rechecked_evidence != expected_evidence:
         raise StudyLifecycleError("Study evidence changed during verification.")
     _validate_claim_citations(claims, rechecked_values)
-    return {
+    rechecked_records, rechecked_root_receipts = _read_bundle_records(root)
+    if rechecked_root_receipts != root_receipts or rechecked_records[_RECEIPT_FILE] != receipt:
+        raise StudyLifecycleError("Study records changed during verification.")
+    verification = {
         "schema_version": STUDY_VERIFICATION_SCHEMA,
         "status": "verified",
         "study_id": request["study_id"],
@@ -1174,14 +1184,21 @@ def verify_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         "claim_count": len(claims["claims"]),
         "non_claim_count": len(claims["non_claims"]),
     }
+    return verification, records
+
+
+def verify_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
+    """Verify every record, retained evidence file, citation, and content receipt."""
+
+    verification, _ = _verify_study_bundle_snapshot(bundle_dir)
+    return verification
 
 
 def inspect_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    verification = verify_study_bundle(bundle_dir)
-    root = Path(bundle_dir).expanduser().resolve()
-    request = _read_json_bytes(root / _REQUEST_FILE, _REQUEST_FILE)[0]
-    plan = _read_json_bytes(root / _PLAN_FILE, _PLAN_FILE)[0]
-    claims = _read_json_bytes(root / _CLAIMS_FILE, _CLAIMS_FILE)[0]
+    verification, records = _verify_study_bundle_snapshot(bundle_dir)
+    request = records[_REQUEST_FILE]
+    plan = records[_PLAN_FILE]
+    claims = records[_CLAIMS_FILE]
     return {
         **verification,
         "title": request["title"],
@@ -1206,18 +1223,14 @@ def replay_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
 
 
 def compare_study_bundles(left_dir: str | Path, right_dir: str | Path) -> dict[str, Any]:
-    left = verify_study_bundle(left_dir)
-    right = verify_study_bundle(right_dir)
-    left_root = Path(left_dir).expanduser().resolve()
-    right_root = Path(right_dir).expanduser().resolve()
-    record_differences: list[str] = []
-    for name in _ROOT_RECORD_FILES:
-        left_value = _read_json_bytes(left_root / name, f"left {name}")[0]
-        right_value = _read_json_bytes(right_root / name, f"right {name}")[0]
-        if _semantic_sha256(left_value) != _semantic_sha256(right_value):
-            record_differences.append(name)
-    left_evidence = _read_json_bytes(left_root / _EVIDENCE_FILE, "left study evidence")[0]
-    right_evidence = _read_json_bytes(right_root / _EVIDENCE_FILE, "right study evidence")[0]
+    left, left_records = _verify_study_bundle_snapshot(left_dir)
+    right, right_records = _verify_study_bundle_snapshot(right_dir)
+    record_differences = [
+        name for name in _ROOT_RECORD_FILES
+        if _semantic_sha256(left_records[name]) != _semantic_sha256(right_records[name])
+    ]
+    left_evidence = left_records[_EVIDENCE_FILE]
+    right_evidence = right_records[_EVIDENCE_FILE]
     left_steps = {item["step_id"]: item["semantic_sha256"] for item in left_evidence["steps"]}
     right_steps = {item["step_id"]: item["semantic_sha256"] for item in right_evidence["steps"]}
     changed_steps = sorted(

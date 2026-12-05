@@ -98,6 +98,49 @@ def test_study_server_host_config_launches_the_study_profile(capsys: pytest.Capt
     assert "direct_frontier_restricted" in config
 
 
+@pytest.mark.parametrize("command", [["--command", "python"], ["--command=python"]])
+def test_study_server_custom_python_defaults_to_the_study_module(command, capsys) -> None:
+    assert study_server_main(["--print-host-config", "claude", *command]) == 0
+    config = json.loads(capsys.readouterr().out)["mcpServers"]["oel"]
+    assert config["command"] == "python"
+    assert config["args"] == ["-m", "integrations.oel_mcp.study_server"]
+
+
+@pytest.mark.parametrize(
+    ("adapter", "sdk_version", "exit_code", "check_id"),
+    [("bogus", "2.0.0", 1, "adapter"), ("sdk", None, 1, "sdk_dependency"), ("legacy", None, 0, None)],
+)
+def test_study_doctor_checks_the_selected_adapter(monkeypatch, capsys, adapter, sdk_version, exit_code, check_id):
+    monkeypatch.setenv("OEL_MCP_ADAPTER", adapter)
+    monkeypatch.setattr("integrations.oel_mcp.study_server.installed_sdk_version", lambda: sdk_version)
+    assert study_server_main(["--doctor"]) == exit_code
+    report = json.loads(capsys.readouterr().out)
+    assert report["status"] == ("failed" if exit_code else "ready")
+    assert [check["check_id"] for check in report["checks"] if check["required"] and not check["passed"]] == (
+        [check_id] if check_id else []
+    )
+
+
+@pytest.mark.parametrize("operation", [[], ["--doctor"], ["--print-host-config", "claude"]])
+@pytest.mark.parametrize("configured_by_environment", [False, True])
+def test_study_server_rejects_another_deployment_profile(
+    monkeypatch, capsys, operation, configured_by_environment,
+) -> None:
+    if configured_by_environment:
+        monkeypatch.setenv("OEL_MCP_PROFILE", "public_local")
+        profile_args = []
+    else:
+        profile_args = ["--profile", "public_local"]
+
+    with pytest.raises(SystemExit) as error:
+        study_server_main([*operation, *profile_args])
+
+    assert error.value.code == 2
+    result = capsys.readouterr()
+    assert result.out == ""
+    assert "accepts only the direct_frontier_restricted profile" in result.err
+
+
 def test_restricted_byo_mcp_preflight_returns_ready_but_never_authorizes() -> None:
     handlers = StudyPlanningMCPHandlers(read_roots=(ROOT,))
     response = handlers.call(

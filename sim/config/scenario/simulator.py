@@ -70,6 +70,8 @@ _ATMOSPHERE_ENV_ALLOWED_FIELDS = {
     "spherical_harmonics_eop_path", "tt_minus_utc_s", "xp_arcsec", "yp_arcsec",
 }
 
+_SPHERICAL_HARMONICS_COEFFICIENT_KEYS = {"c_nm", "s_nm", "c", "s"}
+
 # Atmospheric inputs may be written either directly in `environment` or in the
 # nested `atmosphere_env` block; the single-run boundary normalizes both forms.
 _ENVIRONMENT_ALLOWED_FIELDS.update(_ATMOSPHERE_ENV_ALLOWED_FIELDS)
@@ -198,7 +200,7 @@ def _normalize_spherical_harmonics_section(value: Any) -> dict[str, Any]:
             _reject_unknown_fields(term, term_path, {"n", "m", "c_nm", "s_nm", "c", "s", "normalized"})
             if "n" not in term or "m" not in term:
                 raise ValueError(f"{term_path} requires integer n and m fields.")
-            coefficient_keys = {"c_nm", "s_nm", "c", "s"} & set(term)
+            coefficient_keys = _SPHERICAL_HARMONICS_COEFFICIENT_KEYS & set(term)
             if not coefficient_keys:
                 raise ValueError(f"{term_path} requires at least one C or S coefficient field.")
             n = _parse_nonnegative_int(term["n"], f"{term_path}.n")
@@ -436,6 +438,7 @@ def _parse_simulator_section(value: Any) -> SimulatorSection:
             "duration_s",
             "dt_s",
             "initial_jd_utc",
+            "end_jd_utc",
             "resource_profile",
             "acceleration",
             "execution",
@@ -523,14 +526,34 @@ def _parse_simulator_section(value: Any) -> SimulatorSection:
         raise ValueError("simulator.collisions.radii_m requires non-empty object IDs and positive radii.")
     if collision_enabled and len(radii_m) != 2:
         raise ValueError("simulator.collisions requires radii_m for exactly two objects.")
+    duration_s = _parse_float(d.get("duration_s", 3600.0), "simulator.duration_s")
+    dt_s = _parse_float(d.get("dt_s", 1.0), "simulator.dt_s")
+    start_jd = _parse_optional_float(d.get("initial_jd_utc"), "simulator.initial_jd_utc")
+    end_jd = _parse_optional_float(d.get("end_jd_utc"), "simulator.end_jd_utc")
+    if end_jd is not None:
+        from sim.resource_limits import _planned_step_count
+
+        if start_jd is None or end_jd <= start_jd:
+            raise ValueError("simulator.end_jd_utc requires an earlier simulator.initial_jd_utc.")
+        elapsed = (end_jd - start_jd) * 86400.0
+        _planned_step_count(elapsed, dt_s)
+        # A single JD rounds to about 40 microseconds at modern epochs. When
+        # a grid point encodes the requested JD exactly, use its elapsed time.
+        nearest = round(elapsed / dt_s) * dt_s
+        if nearest > 0.0 and start_jd + nearest / 86400.0 == end_jd:
+            elapsed = nearest
+        if "duration_s" in d and duration_s != elapsed:
+            raise ValueError("simulator.duration_s conflicts with end_jd_utc; use one time window.")
+        duration_s = elapsed
     out = SimulatorSection(
         central_body=body_id,
         planetary=planetary,
         additional_gravity=additional_gravity,
         docking=normalize_docking(d.get("docking")),
-        duration_s=_parse_float(d.get("duration_s", 3600.0), "simulator.duration_s"),
-        dt_s=_parse_float(d.get("dt_s", 1.0), "simulator.dt_s"),
-        initial_jd_utc=_parse_optional_float(d.get("initial_jd_utc"), "simulator.initial_jd_utc"),
+        duration_s=duration_s,
+        dt_s=dt_s,
+        initial_jd_utc=start_jd,
+        end_jd_utc=end_jd,
         resource_profile=_parse_resource_profile(d.get("resource_profile"), "simulator.resource_profile"),
         acceleration=_parse_acceleration_section(d.get("acceleration")),
         execution=_parse_simulator_execution_section(d.get("execution")),
@@ -564,7 +587,20 @@ def _normalize_numeric_backend(value: Any, field_name: str) -> str:
 
 def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
     dynamics = dict(value or {})
-    _reject_unknown_fields(dynamics, "simulator.dynamics", {"orbit", "attitude", "rocket", "reentry"})
+    _reject_unknown_fields(dynamics, "simulator.dynamics", {"orbit", "attitude", "rocket", "reentry", "aerodynamic_heating"})
+    if "aerodynamic_heating" in dynamics:
+        path = "simulator.dynamics.aerodynamic_heating"
+        heating = _as_dict(dynamics["aerodynamic_heating"], path)
+        _reject_unknown_fields(heating, path, {"enabled", "object_ids"})
+        ids = heating.get("object_ids", [])
+        if isinstance(ids, str):
+            ids = [ids]
+        if not isinstance(ids, list) or any(not isinstance(oid, str) or not oid.strip() for oid in ids):
+            raise ValueError(f"{path}.object_ids must contain non-empty object IDs.")
+        dynamics["aerodynamic_heating"] = {
+            "enabled": _parse_bool(heating.get("enabled", False), f"{path}.enabled"),
+            "object_ids": [oid.strip() for oid in ids],
+        }
     orbit = _as_dict(dynamics.get("orbit"), "simulator.dynamics.orbit")
     _reject_unknown_fields(
         orbit,
@@ -687,6 +723,13 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
         attitude["numeric_backend"] = _normalize_numeric_backend(
             attitude["numeric_backend"], "simulator.dynamics.attitude.numeric_backend",
         )
+    if attitude.get("attitude_substep_s") is not None:
+        attitude["attitude_substep_s"] = _parse_float(
+            attitude["attitude_substep_s"],
+            "simulator.dynamics.attitude.attitude_substep_s",
+        )
+        if attitude["attitude_substep_s"] <= 0.0:
+            raise ValueError("simulator.dynamics.attitude.attitude_substep_s must be positive.")
     if "rocket" in dynamics:
         rocket = _as_dict(dynamics["rocket"], "simulator.dynamics.rocket")
         if "numeric_backend" in rocket:

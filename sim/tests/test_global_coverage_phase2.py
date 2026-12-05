@@ -22,6 +22,8 @@ from sim.analysis.global_coverage import (
 )
 from sim.analysis.healpix import (
     WGS84_SURFACE_AREA_KM2,
+    authalic_latitude_rad,
+    geodetic_latitude_from_authalic_rad,
     healpix_nested_cell_indices,
     healpix_nested_centers_authalic,
     healpix_npix,
@@ -168,6 +170,36 @@ def test_high_order_nested_identity_matches_frozen_astropy_healpix_vectors() -> 
             order, np.deg2rad(point_authalic_lat_deg), np.deg2rad(point_lon_deg)
         )
         np.testing.assert_array_equal(mapped, values["mapped"])
+
+
+def test_order_29_polar_centers_remain_distinct_and_round_trip() -> None:
+    """The conditioned polar formulas must retain the first high-order rings."""
+
+    order = 29
+    nside = 1 << order
+    face_size = nside * nside
+    pixels = face_size - np.arange(8, 0, -1, dtype=np.int64)
+    authalic_latitude, longitude = healpix_nested_centers_authalic(order, pixels)
+
+    # Pixel face 0, local index nside**2 - 1 is the first north polar ring.
+    expected_colatitude = 2.0 * np.arcsin(1.0 / (np.sqrt(6.0) * nside))
+    actual_colatitude = abs(float(np.pi / 2.0 - authalic_latitude[-1]))
+    assert actual_colatitude == pytest.approx(expected_colatitude, abs=1.0e-16)
+    assert np.unique(np.round(np.pi / 2.0 - authalic_latitude, decimals=16)).size >= 4
+
+    np.testing.assert_array_equal(
+        healpix_nested_cell_indices(order, authalic_latitude, longitude), pixels
+    )
+    geodetic_latitude = geodetic_latitude_from_authalic_rad(authalic_latitude)
+    np.testing.assert_allclose(
+        authalic_latitude_rad(geodetic_latitude), authalic_latitude, rtol=0.0, atol=1.0e-13
+    )
+    np.testing.assert_allclose(
+        geodetic_latitude_from_authalic_rad(-authalic_latitude),
+        -geodetic_latitude,
+        rtol=0.0,
+        atol=1.0e-15,
+    )
 
 
 @pytest.mark.parametrize(

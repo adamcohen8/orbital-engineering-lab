@@ -21,6 +21,14 @@ pub enum Error {
         /// Minutes since epoch
         t: f64,
     },
+
+    Decayed {
+        /// Corrected radius in Earth radii
+        radius: f64,
+
+        /// Minutes since epoch
+        t: f64,
+    },
 }
 
 impl core::fmt::Display for Error {
@@ -42,7 +50,11 @@ impl core::fmt::Display for Error {
             ),
             Error::NegativeSemiLatusRectum { t } => formatter.write_fmt(
                 core::format_args!("The propagated semi-latus rectum is negative {} minutes after epoch", t)
-            )
+            ),
+            Error::Decayed { radius, t } => write!(
+                formatter,
+                "SGP4 error code 6: the satellite has decayed (radius {radius} Earth radii at {t} minutes since epoch)"
+            ),
         }
     }
 }

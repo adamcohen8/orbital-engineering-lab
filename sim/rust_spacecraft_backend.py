@@ -170,18 +170,19 @@ def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, floa
     sun_body = c_bn @ np.asarray(geometry["sun_dir_sc_eci"], dtype=float)
     settings = model.thermal if model.thermal.get("enabled") else model.power
     solar_irradiance = float(settings["solar_irradiance_w_m2"])
-    direct_area = float(model._area(np.asarray([sun_body], dtype=float))[0]) if model.thermal.get("enabled") else 0.0
+    scalar_thermal = model.thermal.get("enabled", False) and model.network is None
+    direct_area = float(model._area(np.asarray([sun_body], dtype=float))[0]) if scalar_thermal else 0.0
 
     extension = _extension()
     isotropic_function = getattr(extension, "resource_advance_isotropic", None)
     isotropic = isotropic_function is not None and model.thermal.get("area_mode") != "geometry"
     ray_data = np.empty(0, dtype=np.float64)
-    if model.thermal.get("enabled") and isotropic:
+    if scalar_thermal and isotropic:
         # Preserve the general Earth-radiation adapter's validation errors
         # and ordering before fusing its numerical work into native advance.
         _finite_array(position, (3,), "position")
         _finite_array(geometry["sun_pos_eci_km"], (3,), "sun_position")
-    if model.thermal.get("enabled") and not isotropic:
+    if scalar_thermal and not isotropic:
         rays, weights, surface_sun = earth_radiation(
             position,
             np.asarray(geometry["sun_pos_eci_km"], dtype=float),
@@ -192,7 +193,7 @@ def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, floa
         ray_data = np.column_stack((areas, weights, surface_sun, np.zeros(len(areas)))).reshape(-1)
 
     thermal_values = []
-    if model.thermal.get("enabled"):
+    if scalar_thermal:
         thermal_values = [
             float(model.thermal["solar_absorptivity"]),
             float(model.thermal["infrared_emissivity"]),
@@ -208,7 +209,7 @@ def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, floa
     panel_values = []
     if model.power.get("enabled"):
         power_values = [
-            float(model.power["baseline_load_w"]),
+            model.demand_at(start.t_s),
             float(model.power["battery_capacity_wh"]),
             float(model.power["charge_efficiency"]),
             float(model.power["discharge_efficiency"]),
@@ -232,22 +233,37 @@ def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, floa
     arguments = (
         float(old.get("temperature_k", 0.0)),
         float(old.get("battery_energy_wh", 0.0)),
-        bool(model.thermal.get("enabled")),
+        bool(scalar_thermal),
         bool(model.power.get("enabled")),
         thermal_values, power_values, panel_values, sun_body.tolist(),
         float(geometry["distance_scale"]), float(shadow), h, direct_area,
     )
     if isotropic:
-        flat = isotropic_function(
-            *arguments, position.tolist(),
+        kernel = isotropic_function
+        extra = (
+            position.tolist(),
             np.asarray(geometry["sun_pos_eci_km"], dtype=float).tolist(),
-            int(model.thermal["earth_quadrature_order"]) if model.thermal.get("enabled") else 4,
+            int(model.thermal["earth_quadrature_order"]) if scalar_thermal else 4,
         )
     else:
-        flat = function(*arguments, ray_data.tolist())
-    values = np.asarray(flat, dtype=np.float64)
-    if values.shape != (22,) or not np.all(np.isfinite(values)):
-        raise RuntimeError("Rust resource kernel returned an invalid result")
+        kernel = function
+        extra = (ray_data.tolist(),)
+
+    def dispatch():
+        values = np.asarray(kernel(*arguments, *extra), dtype=np.float64)
+        if values.shape != (22,) or not np.all(np.isfinite(values)):
+            raise RuntimeError("Rust resource kernel returned an invalid result")
+        return values
+
+    values = dispatch()
+    if model.power.get("enabled") and model.power.get("housekeeping_reserve_wh"):
+        # Use the native generation and discharge results. Re-evaluate this same
+        # interval from its original state only when the protected reserve binds.
+        generation, discharge = values[0], values[6]
+        limit = model.discharge_limit(old["battery_energy_wh"], generation, h)
+        if discharge > limit:
+            power_values[6] = limit
+            values = dispatch()
     (
         generation,
         demand,
@@ -295,7 +311,10 @@ def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, floa
             electrical_heat_w=electrical_heat,
             power_balance_residual_w=power_residual,
         )
-    if model.thermal.get("enabled"):
+        model.record_housekeeping(result, old, h)
+    if model.network is not None:
+        model.advance_network(result, old, position, geometry, c_bn, sun_body, h)
+    elif scalar_thermal:
         result.update(
             temperature_k=temperature,
             solar_heat_w=direct_heat,

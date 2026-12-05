@@ -8,7 +8,7 @@ from typing import Any
 
 import numpy as np
 
-from sim.frame_time import TimeScale, epoch_julian_date, parse_epoch
+from sim.frame_time import Epoch, TimeScale, epoch_julian_date, parse_epoch
 from sim.interchange.ccsds_tdm import TdmMessage, serialize_tdm_kvn
 
 TRACKING_ADAPTER_SCHEMA_VERSION = 1
@@ -271,18 +271,27 @@ def _normalize_station_catalog(value: Any) -> dict[str, dict[str, float | str]]:
             raise ValueError(f"tracking station {station_key!r} is declared more than once.")
         if not {"lat_deg", "lon_deg"}.issubset(raw):
             raise ValueError(f"tracking station {station_key!r} requires lat_deg and lon_deg.")
-        coordinates = np.array([raw["lat_deg"], raw["lon_deg"], raw.get("alt_km", 0.0)], dtype=float)
-        if not np.all(np.isfinite(coordinates)):
+        values = (raw["lat_deg"], raw["lon_deg"], raw.get("alt_km", 0.0))
+        if all(type(value) is float or type(value) is int for value in values):
+            latitude, longitude, altitude = map(float, values)
+            finite = math.isfinite(latitude) and math.isfinite(longitude) and math.isfinite(altitude)
+        else:
+            # Keep the established conversion and validation for input other
+            # than the built-in numbers used by normal catalog records.
+            coordinates = np.array(values, dtype=float)
+            finite = np.all(np.isfinite(coordinates))
+            latitude, longitude, altitude = coordinates
+        if not finite:
             raise ValueError(f"tracking station {station_key!r} coordinates must be finite.")
-        if not -90.0 <= coordinates[0] <= 90.0:
+        if not -90.0 <= latitude <= 90.0:
             raise ValueError(f"tracking station {station_key!r} latitude must lie within [-90, 90] degrees.")
-        if not -180.0 <= coordinates[1] <= 180.0:
+        if not -180.0 <= longitude <= 180.0:
             raise ValueError(f"tracking station {station_key!r} longitude must lie within [-180, 180] degrees.")
         stations[station_key] = {
             "id": station_key,
-            "lat_deg": float(coordinates[0]),
-            "lon_deg": float(coordinates[1]),
-            "alt_km": float(coordinates[2]),
+            "lat_deg": float(latitude),
+            "lon_deg": float(longitude),
+            "alt_km": float(altitude),
         }
     return stations
 
@@ -481,17 +490,20 @@ def _validate_epoch_consistency(
     frame conversion.
     """
 
-    epoch_utc = value.get("epoch_utc")
-    if epoch_utc is None:
-        return
-    parsed = parse_epoch(str(epoch_utc).strip(), TimeScale.UTC)
-    parsed_jd_utc = float(epoch_julian_date(parsed, TimeScale.UTC))
     tolerance_s = 1.0e-3
-    if value.get("time_jd_utc") is not None and abs((float(epoch_jd_utc) - parsed_jd_utc) * 86400.0) > tolerance_s:
-        raise ValueError("tracking observation time_jd_utc is inconsistent with epoch_utc.")
-    if value.get("time_tai_seconds") is not None and epoch_tai_seconds is not None:
-        if abs(float(epoch_tai_seconds) - float(parsed.tai_seconds)) > tolerance_s:
+    epoch_utc = value.get("epoch_utc")
+    if epoch_utc is not None:
+        parsed = parse_epoch(str(epoch_utc).strip(), TimeScale.UTC)
+        parsed_jd_utc = epoch_julian_date(parsed, TimeScale.UTC)
+        if abs((epoch_jd_utc - parsed_jd_utc) * 86400.0) > tolerance_s:
+            raise ValueError("tracking observation time_jd_utc is inconsistent with epoch_utc.")
+        if epoch_tai_seconds is not None and abs(epoch_tai_seconds - parsed.tai_seconds) > tolerance_s:
             raise ValueError("tracking observation time_tai_seconds is inconsistent with epoch_utc.")
+    if epoch_tai_seconds is not None:
+        tai_epoch = Epoch(epoch_tai_seconds, TimeScale.TAI, "time_tai_seconds")
+        exact_jd_utc = epoch_julian_date(tai_epoch, TimeScale.UTC)
+        if abs((epoch_jd_utc - exact_jd_utc) * 86400.0) > tolerance_s:
+            raise ValueError("tracking observation time_jd_utc is inconsistent with time_tai_seconds.")
 
 
 def _measurement_value(value: Any, *, component: str, context: str) -> float:

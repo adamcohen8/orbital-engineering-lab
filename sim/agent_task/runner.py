@@ -18,6 +18,7 @@ from sim.agent_task.recipes import get_recipe
 from sim.agent_task.semantics import get_semantic_metric, semantic_metric_dicts, semantic_metric_request_rows
 from sim.api import SimulationWorkspace
 from sim.config import scenario_config_from_dict
+from sim.config.scenario.loader import _parse_yaml_mapping
 from sim.execution import run_simulation_config_file
 from sim.execution.service import SimulationExecutionService
 from sim.resource_limits import apply_resource_profile_to_config_dict
@@ -488,54 +489,57 @@ def compare_configs(
     outdir = _lexical_path(output_dir)
     outdir.mkdir(parents=True, exist_ok=True)
     metrics = tuple(metric_names or DEFAULT_COMPARISON_METRICS)
-    configs = [
-        _prepare_config(base_config, outdir / "base", label="base"),
-        _prepare_config(candidate_config, outdir / "candidate", label="candidate"),
-    ]
-    workspace = _workspace()
-    validations = {item["label"]: workspace.validate(item["config_path"]) for item in configs}
-    packet = EvidencePacket(
-        task_id=f"compare_{Path(base_config).stem}_vs_{Path(candidate_config).stem}",
-        task_type="compare_configs",
-        status="completed",
-        generated_utc=_utc_now(),
-        configs=configs,
-        validation=validations,
-        semantic_metric_requests=semantic_metric_request_rows(metrics),
-        semantic_metrics=semantic_metric_dicts(metrics),
-    )
-    if not all(bool(report.get("ok")) for report in validations.values()):
-        packet.status = "failed"
-        packet.failure_hints = [
-            hint.to_dict()
-            for report in validations.values()
-            for hint in diagnose_failure(validation=report, output_dir=report.get("output_dir"))
-        ]
-        for item in configs:
-            _discard_prepared_config(item["config_path"])
-        return _write_packet(packet, outdir)
-
-    runs: dict[str, Any] = {}
     inspections: dict[str, Any] = {}
     comparison_query_names = _comparison_query_names(metrics)
-    for item in configs:
-        label = str(item["label"])
-        try:
-            runs[label] = _run_summary(_run_prepared_config(item["config_path"]))
-            inspections[label] = inspect_output(
-                item["output_dir"],
-                query_names=comparison_query_names,
-                max_rows=max_rows,
-                semantic_metric_names=metrics,
-                write_packet=False,
-            )
-        except Exception as exc:
+    configs: list[dict[str, Any]] = []
+    try:
+        configs.append(_prepare_config(base_config, outdir / "base", label="base"))
+        configs.append(_prepare_config(candidate_config, outdir / "candidate", label="candidate"))
+        workspace = _workspace()
+        validations = {item["label"]: workspace.validate(item["config_path"]) for item in configs}
+        packet = EvidencePacket(
+            task_id=f"compare_{Path(base_config).stem}_vs_{Path(candidate_config).stem}",
+            task_type="compare_configs",
+            status="completed",
+            generated_utc=_utc_now(),
+            configs=configs,
+            validation=validations,
+            semantic_metric_requests=semantic_metric_request_rows(metrics),
+            semantic_metrics=semantic_metric_dicts(metrics),
+        )
+        if not all(bool(report.get("ok")) for report in validations.values()):
             packet.status = "failed"
-            runs[label] = {"error": str(exc)}
-            packet.failure_hints.extend(
-                hint.to_dict() for hint in diagnose_failure(str(exc), output_dir=item["output_dir"])
-            )
+            packet.failure_hints = [
+                hint.to_dict()
+                for report in validations.values()
+                for hint in diagnose_failure(validation=report, output_dir=report.get("output_dir"))
+            ]
             return _write_packet(packet, outdir)
+
+        for item in configs:
+            label = str(item["label"])
+            try:
+                packet.run[label] = _run_summary(_run_prepared_config(item["config_path"]))
+                inspections[label] = inspect_output(
+                    item["output_dir"],
+                    query_names=comparison_query_names,
+                    max_rows=max_rows,
+                    semantic_metric_names=metrics,
+                    write_packet=False,
+                )
+            except Exception as exc:
+                packet.status = "failed"
+                if label in packet.run:
+                    packet.run[label]["inspection_error"] = str(exc)
+                else:
+                    packet.run[label] = {"error": str(exc)}
+                packet.failure_hints.extend(
+                    hint.to_dict() for hint in diagnose_failure(str(exc), output_dir=item["output_dir"])
+                )
+                return _write_packet(packet, outdir)
+    finally:
+        for item in configs:
+            _discard_prepared_config(item["config_path"])
 
     metric_table = {label: _extract_metric_values(data, metrics) for label, data in inspections.items()}
     inspection_statuses = {label: str(data.get("status") or "") for label, data in inspections.items()}
@@ -544,7 +548,6 @@ def compare_configs(
             packet.status = "partial"
         for hint in list(inspection.get("failure_hints", []) or []):
             packet.failure_hints.append({"label": label, **dict(hint)})
-    packet.run = runs
     packet.review = {
         "base": inspections.get("base", {}).get("review", {}),
         "candidate": inspections.get("candidate", {}).get("review", {}),
@@ -636,9 +639,6 @@ def prepare_recipe_config(
         output_dir = Path(output_writer.logical_root)
     if output_dir is None and output_root is not None:
         output_dir = _lexical_path(output_root) / recipe.recipe_id
-    if output_dir is None:
-        data = _load_yaml(config_path)
-        output_dir = data.get("outputs", {}).get("output_dir", "")
     return _prepare_config(
         config_path, output_dir, label=recipe.recipe_id,
         resource_profile=resource_profile, output_writer=output_writer
@@ -647,16 +647,22 @@ def prepare_recipe_config(
 
 def _prepare_config(
     config_path: str | Path,
-    output_dir: str | Path,
+    output_dir: str | Path | None,
     *,
     label: str,
     resource_profile: str = "config",
     output_writer: OutputWriter | None = None,
 ) -> dict[str, Any]:
     source = Path(config_path).expanduser().resolve()
+    source_policy = ConfigPathPolicy.default(config_path=source, workspace_root=_repo_root())
+    source, source_bytes = source_policy.read_input_bytes(
+        source, purpose="agent task source scenario", max_bytes=2_000_000
+    )
+    data = _parse_yaml_mapping(source_bytes, source)
+    if output_dir is None:
+        output_dir = data.get("outputs", {}).get("output_dir", "")
     outdir = _lexical_path(output_dir)
     binding = _bind_output_writer(output_writer, outdir)
-    data = _load_yaml(source)
     if resource_profile != "config":
         data = apply_resource_profile_to_config_dict(data, resource_profile)
         data.setdefault("outputs", {}).setdefault("stats", {})["print_summary"] = False
@@ -665,40 +671,38 @@ def _prepare_config(
     data["outputs"]["review"]["enabled"] = True
     data["outputs"]["review"].setdefault("detail", "standard")
     task_config = outdir / "agent_task_config.yaml"
-    serialized = yaml.safe_dump(data, sort_keys=False, allow_unicode=False).encode("utf-8")
     physical_task_config = binding.physical(task_config) if binding is not None else task_config
-    if binding is None:
-        outdir.mkdir(parents=True, exist_ok=True)
-        task_config.write_bytes(serialized)
-    else:
-        binding.ensure_directory(outdir)
-        binding.write_bytes(task_config, serialized)
-    task_bytes = serialized
-    task_digest = hashlib.sha256(task_bytes).hexdigest()
     normalization_policy = ConfigPathPolicy.default(
         config_path=source,
         workspace_root=_repo_root(),
-        # A protected MCP task materializes its generated config beneath the
-        # private descriptor-backed staging root.  The loader must be allowed
-        # to read that exact generated file while retaining the source config
-        # root; no caller-supplied roots are added here.
-        read_roots=(source.parent, physical_task_config.parent),
         write_roots=(outdir,),
         allow_config_dir_writes=False,
     )
-    prepared_cfg = _AGENT_TASK_EXECUTION_SERVICE.load_config(
-        physical_task_config,
+    # Expand presets and resolve inputs before moving the configuration away
+    # from its original directory. The written YAML also supports ordinary
+    # loading and replay from the output directory.
+    normalized = scenario_config_from_dict(data, source_path=source, path_policy=normalization_policy).to_dict()
+    task_bytes = yaml.safe_dump(normalized, sort_keys=False, allow_unicode=False).encode("utf-8")
+    prepared_cfg = _AGENT_TASK_EXECUTION_SERVICE.load_config_bytes(
+        task_bytes,
+        source_path=physical_task_config,
         path_policy=normalization_policy,
     )
-    normalized = scenario_config_from_dict(data, source_path=source, path_policy=normalization_policy).to_dict()
+    if binding is None:
+        outdir.mkdir(parents=True, exist_ok=True)
+        task_config.write_bytes(task_bytes)
+    else:
+        binding.ensure_directory(outdir)
+        binding.write_bytes(task_config, task_bytes)
+    task_digest = hashlib.sha256(task_bytes).hexdigest()
     normalized_bytes = json.dumps(
-        normalized,
+        prepared_cfg.to_dict(),
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
         default=str,
     ).encode("utf-8")
-    raw_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+    raw_sha256 = hashlib.sha256(source_bytes).hexdigest()
     normalized_sha256 = hashlib.sha256(normalized_bytes).hexdigest()
     _PREPARED_CONFIG_CACHE[str(physical_task_config)] = (task_digest, prepared_cfg)
     _EXPECTED_PREPARED_CONFIG_DIGESTS[str(physical_task_config)] = task_digest
@@ -800,6 +804,7 @@ def _run_saved_queries(
             )
             continue
         try:
+            saved = saved.for_workspace(workspace)
             query_kwargs: dict[str, Any] = {
                 "max_rows": max_rows,
                 "max_vm_steps": saved.max_vm_steps,
@@ -924,10 +929,18 @@ def _make_plots_for_recipe(
 
 
 def _extract_metric_values(inspection: dict[str, Any], metric_names: tuple[str, ...]) -> dict[str, Any]:
-    wanted = set(metric_names)
     values: dict[str, Any] = {}
     review = dict(inspection.get("review", {}) or {})
-    for query in list(review.get("queries", []) or []):
+    queries = list(review.get("queries", []) or [])
+    truncated_queries = {query["name"] for query in queries if _comparison_query_status(query) == "truncated"}
+    wanted = {
+        name
+        for name in metric_names
+        if (metric := get_semantic_metric(name)) is None or metric.saved_query not in truncated_queries
+    }
+    for query in queries:
+        if _comparison_query_status(query) != "ok":
+            continue
         query_name = str(query.get("name", "") or "")
         rows = [dict(row or {}) for row in list(query.get("rows", []) or [])]
         for row in rows:
@@ -998,11 +1011,9 @@ def _comparison_metric_status(
                 }
             )
             if not base_available or not candidate_available:
-                if (
-                    metric.saved_query
-                    and query_status_by_label
-                    and all(status == "ok" for status in query_status_by_label.values())
-                ):
+                if "truncated" in query_status_by_label.values():
+                    row["reason"] = "source_query_truncated"
+                elif query_status_by_label and all(status == "ok" for status in query_status_by_label.values()):
                     row["reason"] = "no_scalar_reducer"
                 else:
                     row["reason"] = "metric_unavailable"
@@ -1024,9 +1035,16 @@ def _saved_query_statuses(inspections: dict[str, Any], query_name: str) -> dict[
             for query in list(dict(inspection.get("review", {}) or {}).get("queries", []) or [])
             if isinstance(query, dict)
         }
-        query = queries.get(str(query_name))
-        out[str(label)] = str(query.get("status") or "missing") if query is not None else "missing"
+        out[str(label)] = _comparison_query_status(queries.get(query_name))
     return out
+
+
+def _comparison_query_status(query: dict[str, Any] | None) -> str:
+    if query is None:
+        return "missing"
+    if query.get("truncated"):
+        return "truncated"
+    return str(query.get("status") or "missing")
 
 
 def _summarize_comparison(

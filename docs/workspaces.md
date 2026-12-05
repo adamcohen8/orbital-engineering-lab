@@ -8,9 +8,12 @@ Create and inspect a workspace:
 
 ```text
 oel workspace init path/to/workspace
-oel workspace register path/to/workspace
 oel workspace status path/to/workspace
 ```
+
+`oel workspace init` also registers the new workspace with the selected
+installation. Use `oel workspace register path/to/workspace` to register an
+existing workspace, such as one moved from another installation.
 
 The default layout is:
 
@@ -39,7 +42,13 @@ instructions; existing workspaces can read the MCP resource without migration.
 range, an exact `locked_version`, independently versioned scenario/FSW/candidate
 contracts, confined relative paths, dependency-lock location, and network/code
 trust policy. Workspace paths may not escape through `..`, absolute paths, or
-symbolic links.
+symbolic links. Use `/` between components for a manifest shared across
+platforms. Windows also accepts its native separator. Commands report
+manifest-relative paths with `/` separators while existing v1 manifest
+fingerprints retain their historical path encoding.
+
+Choose a unique workspace ID for each registered directory. To initialize
+directories with the same name, pass `oel workspace init PATH --id UNIQUE_ID`.
 
 Commands launched below the workspace discover its manifest automatically, or
 use `--workspace` explicitly. A workspace pin takes precedence over the global

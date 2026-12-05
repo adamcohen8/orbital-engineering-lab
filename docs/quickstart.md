@@ -1,14 +1,16 @@
 # Quickstart
 
-This guide takes you from a fresh checkout to a completed headless simulation
-run.
+This guide takes you from a source checkout to a completed headless simulation.
+For a signed install and workspace run, see the
+[managed quickstart](installation.md#managed-installation).
 
 ## Install
 
 OEL supports Python 3.10 through 3.14. Python 3.14 is recommended for a new
-environment. See [Installing OEL On Windows, macOS, And
-Linux](installation.md) for interpreter selection, constrained profiles, and
-troubleshooting.
+environment. For a source checkout, install Rust/Cargo 1.85 or newer before
+building the two required native wheels. See [Installing OEL On Windows,
+macOS, And Linux](installation.md) for managed installation, interpreter
+selection, constrained profiles, and troubleshooting.
 
 Windows PowerShell:
 
@@ -18,7 +20,10 @@ Set-Location orbital-engineering-lab
 py --list
 py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install ".[dev]"
+.\.venv\Scripts\python.exe -m pip install "maturin>=1.10,<2"
+.\.venv\Scripts\python.exe -m maturin build --release --locked --manifest-path rust/oel-orbit/Cargo.toml --interpreter .\.venv\Scripts\python.exe --out dist/native
+.\.venv\Scripts\python.exe -m maturin build --release --locked --manifest-path rust/oel-game/Cargo.toml --interpreter .\.venv\Scripts\python.exe --out dist/native
+.\.venv\Scripts\python.exe -m pip install -c constraints\py314.txt --find-links dist/native ".[dev]"
 .\.venv\Scripts\python.exe run_simulation.py --doctor
 .\.venv\Scripts\python.exe run_simulation.py --quickstart
 ```
@@ -30,7 +35,10 @@ git clone https://github.com/adamcohen8/orbital-engineering-lab.git
 cd orbital-engineering-lab
 python3.14 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
-.venv/bin/python -m pip install ".[dev]"
+.venv/bin/python -m pip install "maturin>=1.10,<2"
+.venv/bin/python -m maturin build --release --locked --manifest-path rust/oel-orbit/Cargo.toml --interpreter .venv/bin/python --out dist/native
+.venv/bin/python -m maturin build --release --locked --manifest-path rust/oel-game/Cargo.toml --interpreter .venv/bin/python --out dist/native
+.venv/bin/python -m pip install -c constraints/py314.txt --find-links dist/native ".[dev]"
 .venv/bin/python run_simulation.py --doctor
 .venv/bin/python run_simulation.py --quickstart
 ```
@@ -223,10 +231,19 @@ knowledge:
 Run the compact rendezvous example:
 
 ```bash
+python run_simulation.py --config examples/configs/public_closed_loop_rendezvous_lqr.yaml --validate-only
 python run_simulation.py --config examples/configs/public_closed_loop_rendezvous_lqr.yaml
 ```
 
-The broader plotting example writes artifacts such as:
+For dashboards, ground tracks, and sensor access plots, run the broader
+closed-loop example.
+
+```bash
+python run_simulation.py --config examples/configs/public_rendezvous_closed_loop.yaml --validate-only
+python run_simulation.py --config examples/configs/public_rendezvous_closed_loop.yaml
+```
+
+This run writes artifacts including the following plots.
 
 ```text
 outputs/examples/public_rendezvous_closed_loop/rendezvous_summary.png
@@ -249,9 +266,12 @@ python run_simulation.py --config examples/configs/public_reentry_interactive_de
 
 ## Optional Profiles
 
+Reuse the native wheels built above and select the constraints file matching
+your Python minor. For CPython 3.14, install the profile you need:
+
 ```bash
-python -m pip install ".[ml]"
-python -m pip install ".[full]"
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[ml]"
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[full]"
 ```
 
 The base package already installs NumPy and Matplotlib for simulation and

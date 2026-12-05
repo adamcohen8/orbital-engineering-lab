@@ -74,13 +74,10 @@ outputs:
   mode: "save"
 ```
 
-To station-keep a single satellite against a desired orbit, use
-`OrbitalElementsStationKeepMissionStrategy` with `target_coes` and pair it with
-`ControllerPointingExecution`. The current implementation maintains the desired
-COE shape/orientation at the satellite's current true anomaly; it does not
-target a specific phase yet. See
-`configs/orbital_elements_stationkeep_smoke.yaml` for a complete single-satellite
-example.
+For single-satellite orbital-elements stationkeeping, select the
+`fsw.orbit_reference` stack with `translation_mode: orbital_elements`. The
+[public stationkeeping example](../examples/configs/public_orbital_elements_stationkeeping.yaml)
+sets a target semimajor axis in metres and a dimensionless target eccentricity.
 
 New configs should define scene participants under `objects`, keyed by object
 ID. The conventional IDs `rocket`, `chaser`, and `target` are names rather than
@@ -192,8 +189,8 @@ snippet and audit report:
   --summary
 ```
 
-Advanced reusable object-level packaging, source-evidence bundles, and package
-assembly workflows belong to OEL Pro.
+The v1 local edition also supports generic spacecraft twin packages. See
+[local workflows](v1-local-workflows.md) for the authoring entry points.
 
 ## Actuator Presets
 
@@ -282,9 +279,9 @@ identity approximation remains available only as the explicit
 `initialization_frame_transform: teme_as_eci` compatibility setting.
 
 For passive catalog-style propagation from TLEs, use **OGP**, the OEL General
-Propagator family. The current supported OGP model is **OGP-SGP4**, configured
-with the compatibility surface `propagation_method: general` and
-`general.model: sgp4`:
+Propagator family. The compatibility fields `propagation_method: general`
+and `general.model: sgp4` select this family. The runtime dispatches to
+**OGP-SGP4** for near-Earth elements and **OGP-SDP4** for deep-space elements:
 
 ```yaml
 objects:
@@ -327,6 +324,39 @@ matches the MATLAB SGP4 package equations, with fixed TT-UTC defaults and zero
 EOP nutation corrections unless a future caller passes them explicitly. Review
 output records per-object propagation provenance in `object_propagation` and
 per-object canonical state frame labels in `object_state_frames` / `object_state_frame`.
+
+### Ground track from a TLE to a fixed UTC time
+
+For the historical TLE above, the epoch is 2024-01-01 00:00 UTC. To plot
+through 01:22:03 UTC, apply these settings to the
+[public OGP example](../agents/examples/public_agent_ogp_sgp4_propagation.yaml).
+Replace its `duration_s` with `end_jd_utc`.
+
+```yaml
+simulator:
+  initial_jd_utc: 2460310.5
+  end_jd_utc: 2460310.556979167
+  dt_s: 10
+  frames:
+    model: iau76_80_eop
+    dat_s: 37
+    dut1_s: 0
+    xp_arcsec: 0
+    yp_arcsec: 0
+outputs:
+  plots:
+    enabled: true
+    figure_ids: [ground_track]
+```
+
+The example assumes UT1 equals UTC and zero polar motion. For measured Earth
+orientation, replace the four manual values with an `eop_path` covering the run.
+The static plots and animations use the scenario frame settings. The legacy
+`simple_gmst` rotation skips precession and nutation and can shift a modern
+OGP ground track by tens of kilometers. The geocentric latitude plotted here
+uses a spherical Earth. For a custom plot, pass the saved frame provenance
+to `frame_context_from_mapping` and pass that context to
+`ground_track_from_eci_history`.
 
 For direct Python use, `SGP4EphemerisProvider.configured_state_at()` returns
 frame-neutral `position_km` / `velocity_km_s` arrays plus an explicit `frame`.
@@ -610,7 +640,10 @@ simulator:
       attitude_substep_s: 0.1
 ```
 
-`duration_s` must be a positive integer multiple of `dt_s`. Substeps must divide
+With `duration_s`, choose a positive integer multiple of `dt_s`. Alternatively,
+supply `initial_jd_utc` and `end_jd_utc` to stop at the specified UTC Julian
+date. The engine retains the nominal cadence and shortens the last interval
+when needed. A stop on the grid produces one final sample. Substeps must divide
 the main time step cleanly. When attitude dynamics are enabled,
 `attitude_substep_s` must be no larger than `orbit_substep_s`.
 
@@ -689,8 +722,8 @@ and a nonnegative `workers` count when OGP objects select
 inside one scenario; ONP stepping and owner-side lifecycle handling stay serial.
 See [Parallel OGP](ogp-parallelism.md) for the optional source build, example,
 resource limits and actual-worker evidence. Campaign execution is available in
-the v1 local edition; Hosted/Manifold orchestration is a separate private
-service boundary.
+the v1 local edition. Hosted OEL and the OEL Manifold use separate private
+orchestration surfaces.
 
 The local edition can plan deterministic within-scenario ONP object workers
 automatically.
@@ -744,7 +777,7 @@ and explicit benchmarking. Programmatic API launches apply the same native
 math thread limits to spawned object workers as the CLI; explicit user thread
 settings are preserved.
 
-OEL Pro also supports explicitly selected threads for supported complete ONP
+The v1 local edition also supports explicitly selected threads for complete ONP
 object steps. Threads use private object state and the same maintained stepping
 functions as process workers:
 
@@ -833,8 +866,7 @@ future rows return to ordinary current-step propagation so earlier termination
 boundaries remain visible. The planner records
 `parallel_scope: native_history_preparation`. Existing resource profiles and
 inherited object-worker budgets also cap threads, preventing nested campaigns
-from creating an unbudgeted pool. This option retains the existing Pro
-object-parallelism entitlement; general ONP process workers are unchanged.
+from creating an unbudgeted pool.
 
 For independent local Monte Carlo or sensitivity runs, select the campaign
 transport separately from within-scenario object stepping:
@@ -909,6 +941,23 @@ run. Full controller-debug histories are opt-in with
 
 ### Atmospheric Passes And Re-Entry
 
+To record heating during ascent, entry or an atmospheric pass, select vehicles
+under the optional phase-independent diagnostic:
+
+```yaml
+simulator:
+  dynamics:
+    aerodynamic_heating:
+      enabled: true
+      object_ids: [rocket]
+```
+
+Omitting `object_ids` selects all enabled vehicles. The run payload includes
+`aerodynamic_heating_by_object`. Set `outputs.stats.save_history_npz: true`
+to retain its time series with compact output.
+See [aerodynamic heating](models/environment-perturbations.md#aerodynamic-heating)
+for units, physical inputs and model limits.
+
 Atmospheric passes and re-entry diagnostics live under
 `simulator.dynamics.reentry`. Enabled re-entry diagnostics require
 `simulator.dynamics.orbit.drag: true`, so reported atmospheric loads and heating
@@ -957,7 +1006,11 @@ matches the environment model. Supported deterministic local models include
 source-local backends copied from MATLAB HPOP and can run without external files
 by setting `f107`, `f107a`, and `ap` in the atmosphere environment. `msis86`
 also accepts model-specific `msis86_f107`, `msis86_f107a`, `msis86_ap`,
-`msis86_ap_a`, and optional HPOP-style `msis86_sw_path` inputs. `jacchia70` can
+`msis86_ap_a`, and optional HPOP-style `msis86_sw_path` inputs. NRLMSISE-00
+accepts `nrlmsise00_sw_path` and can read its three-hour Ap history from the
+table. Both backends require finite positive solar flux and finite
+nonnegative Ap values. See [weather input preparation](data-acquisition.md#environmental-inputs)
+for dataset coverage and model-specific row requirements. `jacchia70` can
 similarly run without external files by setting `jacchia70_f10`,
 `jacchia70_f10b`, and `jacchia70_ap`. `jb2006` and
 `jb2008` use local Jacchia-Bowman backends with local HPOP-style space-weather
@@ -1543,25 +1596,16 @@ figures in the run's ordinary plot inventory. See
 the public example, complete fields, artifacts, review tables, and claim
 boundary.
 
+Use `outputs.orbital_analysis.access_chains` for simultaneous access along
+ordered directed links, optionally gated by conical sensor visibility. For
+analysis from completed review evidence, use `oel review access-chains`.
+See [Access chains](coverage-link-scenario-analysis.md#access-chains).
+
 For routine retained evidence, prefer `save_full_log: false` with the standard
-review store enabled. Use `save_full_log: true` only when a documented custom
-analysis needs histories that are not represented in the review schema. To
-remove an existing full log without leaving broken indexes or evidence
-metadata, first write and inspect a content-bound plan, then apply that exact
-plan:
-
-```bash
-.venv/bin/python tools/compact_outputs.py outputs/<run-or-campaign> \
-  --write-plan /tmp/oel-output-compaction-plan.json
-.venv/bin/python tools/compact_outputs.py \
-  --apply-plan /tmp/oel-output-compaction-plan.json
-```
-
-The compactor requires a valid summary, versioned owned-artifact inventory,
-and SQLite review store. It refuses tracked consumers, other output artifacts
-that still reference the full log, active SQLite sidecars, digest drift, and
-review databases referenced by tracked evidence contracts. Each applied run
-retains a content-bound `output_compaction_receipt.json`.
+review store enabled. Use `save_full_log: true` when a documented custom
+analysis needs histories outside the review schema. To reduce the footprint of
+an existing review database, see the content-bound
+[evidence capsule workflow](review-store.md#evidence-capsules).
 
 Set `outputs.stats.save_history_npz: true` to write
 `master_run_history.npz`, a compressed NumPy archive containing time histories
@@ -1625,9 +1669,11 @@ Use `configs/automation_smoke.yaml` for the smallest headless example and
 
 ONP satellites may independently enable `specs.thermal` and `specs.power`.
 See [Spacecraft resources](models/spacecraft-resources.md) for the single-node
-heat balance, fixed-panel generation, bounded battery, units, geometry contract,
+heat balance, opt-in conductive thermal network, scheduled electrical loads, bounded battery,
 and evidence fields. The [example](../configs/spacecraft_resources_demo.yaml)
-includes Earth albedo/IR and eclipse with SRP acceleration disabled.
+includes Earth albedo/IR and eclipse with SRP acceleration disabled. The
+[two-node compute burst](../configs/thermal_network_compute_burst.yaml) shows scheduled
+payload dissipation and two radiator faces.
 
 
 ## Planetary trajectories

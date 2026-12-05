@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib.util
+
 from sim.config.scenario.models import (
     SimulationScenarioConfig,
 )
@@ -21,8 +23,10 @@ def _validate_orbital_analysis_references(cfg: SimulationScenarioConfig) -> None
         return
     if cfg.simulator.initial_jd_utc is None:
         raise ValueError("outputs.orbital_analysis requires simulator.initial_jd_utc.")
-    if not section.coverage and not section.directed_links:
-        raise ValueError("outputs.orbital_analysis.enabled requires coverage or directed_links entries.")
+    if not section.coverage and not section.directed_links and not section.imaging:
+        raise ValueError(
+            "outputs.orbital_analysis.enabled requires coverage, directed_links, or imaging entries."
+        )
     objects = dict(cfg.objects or {})
     ground_stations = {
         str(station.id): station
@@ -61,6 +65,61 @@ def _validate_orbital_analysis_references(cfg: SimulationScenarioConfig) -> None
         path = f"outputs.orbital_analysis.coverage[{index}].source_object_id"
         source = require_object(str(item["source_object_id"]), path)
         require_achieved_attitude(source, path)
+    if section.imaging and importlib.util.find_spec("sim.imaging") is None:
+        raise ValueError(
+            "outputs.orbital_analysis.imaging is not available in this OEL distribution."
+        )
+    for index, item in enumerate(section.imaging):
+        path = f"outputs.orbital_analysis.imaging[{index}].source_object_id"
+        source_object_id = str(item["source_object_id"])
+        require_object(source_object_id, path)
+        if not bool(cfg.outputs.review.enabled) or str(cfg.outputs.review.detail) == "compact":
+            raise ValueError(
+                "outputs.orbital_analysis.imaging requires outputs.review.enabled: true with "
+                "standard or full detail so completed trajectory evidence is available."
+            )
+        request = dict(item.get("request", {}) or {})
+        request_object_id = request.get("object_id")
+        if request_object_id not in (None, "", source_object_id):
+            raise ValueError(
+                f"{path} conflicts with outputs.orbital_analysis.imaging[{index}].request.object_id."
+            )
+        request_analysis_id = request.get("analysis_id")
+        if request_analysis_id not in (None, "", item.get("analysis_id")):
+            raise ValueError(
+                f"{path} conflicts with outputs.orbital_analysis.imaging[{index}].request.analysis_id."
+            )
+        request.setdefault("analysis_id", str(item["analysis_id"]))
+        request.setdefault("object_id", source_object_id)
+        try:
+            from sim.imaging.api import validate_imaging_request
+
+            validate_imaging_request(request)
+        except (ImportError, TypeError, ValueError, KeyError) as exc:
+            raise ValueError(
+                f"outputs.orbital_analysis.imaging[{index}].request is not a valid imaging request: {exc}"
+            ) from exc
+        map_plot = item.get("map_plot")
+        if map_plot is not None:
+            try:
+                from sim.review.imaging import validate_imaging_map_request
+
+                map_request = dict(map_plot.get("request", {}) or {})
+                map_request_analysis_id = map_request.get("analysis_id")
+                if map_request_analysis_id not in (None, "", item["analysis_id"]):
+                    raise ValueError(
+                        f"map_plot.request.analysis_id {map_request_analysis_id!r} conflicts with "
+                        f"analysis_id {item['analysis_id']!r}."
+                    )
+                validate_imaging_map_request(
+                    map_request,
+                    analysis_id=str(item["analysis_id"]),
+                )
+            except (ImportError, TypeError, ValueError, KeyError, AttributeError) as exc:
+                raise ValueError(
+                    f"outputs.orbital_analysis.imaging[{index}].map_plot.request is not a valid "
+                    f"imaging map request: {exc}"
+                ) from exc
     for index, item in enumerate(section.directed_links):
         for endpoint in ("tx", "rx"):
             object_id = str(item.get(f"{endpoint}_object_id") or "").strip()
@@ -372,6 +431,20 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
         raise ValueError("simulator.dynamics.orbit.integrator must be one of: adaptive, dopri5, rk4, rkf78.")
 
     env = dict(cfg.simulator.environment or {})
+    heating = cfg.simulator.dynamics.get("aerodynamic_heating", {})
+    if heating.get("enabled"):
+        enabled_objects = {oid: obj for oid, obj in cfg.objects.items() if obj.enabled}
+        selected = heating.get("object_ids") or enabled_objects
+        for oid in selected:
+            obj = enabled_objects.get(oid)
+            if obj is None:
+                raise ValueError(f"aerodynamic_heating.object_ids references unknown or disabled object {oid!r}.")
+            if obj.kind == "rocket":
+                rocket_aero = cfg.simulator.dynamics.get("rocket", {}).get("aero_model_enabled", True)
+                if not rocket_aero and not orbit.get("drag", True):
+                    raise ValueError("Aerodynamic heating requires rocket aero or drag.")
+            elif not orbit.get("drag", False) or effective_propagation_method(obj) == "general":
+                raise ValueError("Spacecraft aerodynamic heating requires numerical propagation with orbit.drag=true.")
     if _parse_bool(reentry.get("enabled", False), "simulator.dynamics.reentry.enabled"):
         if not _parse_bool(orbit.get("drag", False), "simulator.dynamics.orbit.drag"):
             raise ValueError(

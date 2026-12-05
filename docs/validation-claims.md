@@ -56,10 +56,12 @@ focused replay before it inherits a claim:
 
 These rows are registered in the private validation matrix as non-release-
 blocking. The public source release carries rerunnable tests, synthetic
-recipes, and redistributable inputs where licensing permits, but not generated
-validation evidence. A row remains visibly
-`MISSING_MANIFEST`, `FAIL`, `STALE`, or `INCOMPLETE` unless the exact focused
-tests and retained replay have produced current content-bound evidence.
+recipes, and redistributable inputs and reference fixtures where licensing
+permits. Generated private release-validation runs stay in development. A row
+remains visibly `MISSING_MANIFEST`, `FAIL`, `STALE`, or `INCOMPLETE` unless the
+exact focused tests and retained replay have produced current content-bound
+evidence. Missing harness definitions and reports have separate
+`MISSING_HARNESS` and `MISSING_REPORT` statuses.
 
 ## Explicit Non-Claims
 
@@ -79,7 +81,9 @@ The public repository does not claim:
 For public users, the first evidence path is:
 
 ```bash
+.venv/bin/python run_simulation.py --quickstart --validate-only
 .venv/bin/python run_simulation.py --quickstart
+.venv/bin/python run_simulation.py --config configs/ric_pd_10km_experiment.yaml --validate-only
 .venv/bin/python run_simulation.py --config configs/ric_pd_10km_experiment.yaml
 .venv/bin/python examples/python/flagship_analysis.py
 ```

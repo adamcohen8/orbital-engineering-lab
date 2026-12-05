@@ -153,6 +153,35 @@ def test_station_contention_is_cross_asset() -> None:
     assert result.status == "infeasible"
 
 
+def test_native_station_contention_uses_chronological_overlap() -> None:
+    payload = _payload()
+    payload["opportunities"] = payload["opportunities"][:4]
+    first_start = payload["opportunities"][1]["start_s"]
+    payload["opportunities"][3].update(
+        opportunity_id="0-DL", start_s=first_start + 2e-13, end_s=first_start + 4e-13,
+    )
+
+    reference = solve_mission_schedule(payload, numeric_backend="python")
+    native = solve_mission_schedule(payload, numeric_backend="rust")
+
+    assert native.status == reference.status == "infeasible"
+    assert native.feasible_subset_count == reference.feasible_subset_count == 0
+    assert native.schedule_semantic_sha256 == reference.schedule_semantic_sha256
+
+
+def test_native_search_handles_impossible_minimum_beyond_machine_integer_range() -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 1 << 100
+
+    reference = solve_mission_schedule(payload, numeric_backend="python")
+    native = solve_mission_schedule(payload, numeric_backend="rust")
+
+    assert native.status == reference.status == "infeasible"
+    assert native.feasible_subset_count == reference.feasible_subset_count == 0
+    assert native.schedule_semantic_sha256 == reference.schedule_semantic_sha256
+    assert native.problem.minimum_selected_observations == payload["minimum_selected_observations"]
+
+
 def test_artifacts_and_authoritative_replay_are_content_bound(tmp_path: Path) -> None:
     result = solve_mission_schedule(_problem())
     artifacts = write_mission_scheduling_artifacts(result, tmp_path / "evidence")

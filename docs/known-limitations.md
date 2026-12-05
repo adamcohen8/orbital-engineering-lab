@@ -6,7 +6,7 @@ not flight-qualified or operational decision-grade software.
 
 ## Public scope
 
-- See [OEL v1.0 local workflows](v1-local-workflows.md) for campaign and
+- See [OEL local workflows](v1-local-workflows.md) for campaign and
   parallel execution, controller benchmarking and tuning, conjunction and
   avoidance, and flight-software workbench tools. These support engineering
   studies with declared inputs and assumptions.
@@ -21,9 +21,9 @@ not flight-qualified or operational decision-grade software.
   globally optimized avoidance, or operational maneuver authority; see
   [Conjunction Assessment](conjunction-assessment.md).
 - Public integrated studies currently bind completed trajectory-targeting,
-  conjunction-assessment, mission-scheduling, orbit-lifetime, and
-  spacecraft-power JSON evidence, with at most 12 steps and 16 MiB per retained
-  evidence file. Lifecycle replay verifies
+  conjunction-assessment, constellation-design, mission-scheduling,
+  orbit-lifetime, and spacecraft-power JSON evidence, with at most 12 steps
+  and 16 MiB per retained evidence file. Lifecycle replay verifies
   record, citation, and evidence identity; it does not rerun domain physics.
   There is no queue, monitoring, cancellation/resume, migration, viewer,
   campaign, team-signoff, retention, or operational-authorization workflow;
@@ -65,8 +65,8 @@ see [`compatibility.md`](compatibility.md). Installation and recovery commands
 for Windows, macOS, and Linux are maintained in
 [`installation.md`](installation.md). If you depend on a particular row, verify
 that release evidence and run acceptance in the target environment.
-Python 3.9 is no longer a supported procurement baseline because several
-dependency vulnerability fixes require Python 3.10 or newer.
+Python 3.10 remains a legacy functional target. The current dependency security
+baseline starts at Python 3.11 and requires release-specific audit evidence.
 
 ## Modeling Limits
 
@@ -78,6 +78,11 @@ dependency vulnerability fixes require Python 3.10 or newer.
   propagation path for two-body and special-perturbation force-model studies.
   ONP is distinct from passive catalog-style OGP propagation. HPOP names
   external reference/validation workflows, not the native OEL propagator.
+- [Planetary ONP](planetary-onp.md) uses a native passive propagation path
+  with body-specific input requirements. The optional Sun-centered diurnal
+  Yarkovsky model assumes a homogeneous sphere and steady periodic heating.
+  Its envelope excludes eclipses, irregular shapes, and seasonal thermal
+  memory.
 - TLE initialization samples OGP into an ECI-compatible initial state.
   Subsequent propagation uses the configured ONP force model; it does not
   continue as catalog-style OGP propagation unless the object explicitly uses
@@ -95,8 +100,10 @@ dependency vulnerability fixes require Python 3.10 or newer.
   sampled UT1, EME2000/TEME/GCRF/ITRF state and 6x6 covariance transforms, and
   fails closed on ambiguous frame names, stale leap-second coverage, or
   missing EOP provenance. GCRF/ITRF uses an IAU 2006/2000A CIO path with
-  local finals2000A/C04-style EOP ingestion and freshness audit; OEL does not
-  download or predict EOP. Scenario-level Earth-fixed transforms can use
+  local finals2000A/C04-style EOP ingestion and freshness audit. Use the
+  separate [local data acquisition workflow](data-acquisition.md#environmental-inputs)
+  to retrieve and prepare supported CelesTrak EOP inputs explicitly.
+  Scenario-level Earth-fixed transforms can use
   `simulator.frames.model: iau76_80_eop` with an EOP file and are recorded in
   `frame_provenance`; neither surface is operationally qualified.
 - Ground-station access is passive and geometric. It tracks line of sight,

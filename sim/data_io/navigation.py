@@ -494,7 +494,10 @@ def trajectory_from_oem(message: OemMessage, *, segment_index: int | None = None
     times = [parse_time(s.epoch, arc.metadata.time_system).tai_seconds - epoch.tai_seconds for s in arc.states]
     ct, cv = [], []
     for covariance in arc.covariances:
-        if covariance.ref_frame and covariance.ref_frame != arc.metadata.ref_frame:
+        if covariance.ref_frame and (
+            str(covariance.ref_frame).strip().upper()
+            != str(arc.metadata.ref_frame).strip().upper()
+        ):
             raise DataIOError("Convert covariance frames explicitly before trajectory import.")
         ct.append(parse_time(covariance.epoch, arc.metadata.time_system).tai_seconds - epoch.tai_seconds)
         cv.append(covariance.matrix)
@@ -508,7 +511,13 @@ def trajectory_from_oem(message: OemMessage, *, segment_index: int | None = None
         arc.metadata.object_name,
         ct or None,
         cv or None,
-        {"oem_source_sha256": message.source_sha256, "segment_index": segment_index or 0},
+        {
+            "oem_source_sha256": message.source_sha256,
+            "segment_index": segment_index or 0,
+            "interpolation": arc.metadata.interpolation,
+            "interpolation_degree": arc.metadata.interpolation_degree,
+            "interpolation_applied": False,
+        },
     )
 
 

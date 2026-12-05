@@ -69,9 +69,10 @@ I_rect = r cos(theta_c) sin(theta_i)
 C_rect = r sin(theta_c)
 ```
 
-Velocity conversion differentiates those expressions with
-`dtheta_i = dI_curv / r0` and `dtheta_c = dC_curv / r0`. The reverse
-`ric_rect_to_curv` computes `R_curv = |r0 + dr_rect| - r0`,
+Velocity conversion differentiates those expressions with the chief radius
+held fixed in the coordinate mapping and uses `dtheta_i = dI_curv / r0` and
+`dtheta_c = dC_curv / r0`. The reverse `ric_rect_to_curv` computes
+`R_curv = norm([r0 + R_rect, I_rect, C_rect]) - r0`,
 `I_curv = r0 atan2(I_rect, r0 + R_rect)`, and a cross-track angle from
 `atan2(C_rect, sqrt((r0 + R_rect)^2 + I_rect^2))`.
 
@@ -118,16 +119,16 @@ cleanup.
 
 ## Controller Assumptions
 
-The runtime belief state passed to relative-orbit controllers is assembled as:
+Standalone relative-orbit controller components use a packed engineering-unit
+state:
 
 ```text
 [relative_ric_curv(6), chief_eci_state(6)]
 ```
 
-from the current deputy and chief truth/estimated states. See
-`_relative_orbit_state12` in `sim/runtime_support.py`. Several controllers then
-convert the curvilinear state to rectangular RIC before applying their control
-law:
+The leading six elements are the deputy's curvilinear state relative to the
+chief. Several components convert it to rectangular RIC before applying the
+control law:
 
 - `HCWLQRController`: curvilinear input, rectangular HCW or opt-in SS-J2 LQR feedback,
   acceleration rotated to ECI for thrust.
@@ -173,7 +174,9 @@ Validation requires a finite length-6 state and `frame` equal to `rect` or
 `curv`; see `sim/config/plugin_validation.py` and
 `_resolve_chaser_relative_ric_init` in `sim/runtime_support.py`.
 
-Common controller parameters include:
+Common standalone component parameters include the fields below. Scenario stack
+parameters have their own names and units in
+[reference flight-software stacks](../reference-gnc.md).
 
 - `mean_motion_rad_s`: positive for HCW LQR, no-radial LQR, and RIC_PD
   transfer; non-negative for HCW PD.

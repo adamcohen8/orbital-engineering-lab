@@ -115,6 +115,23 @@ def _resolve_wind_eci_m_s(
     return wind_eci * 1e3
 
 
+def rocket_atmosphere_environment(sim_cfg: RocketSimConfig) -> dict:
+    env = {"atmosphere_model": sim_cfg.atmosphere_model, **dict(sim_cfg.atmosphere_env)}
+    if sim_cfg.use_wgs84_geodesy:
+        env["geodetic_model"] = "wgs84"
+    return env
+
+
+def rocket_atmosphere_at(
+    position_eci_km: np.ndarray, t_s: float, sim_cfg: RocketSimConfig,
+) -> tuple[dict, dict[str, float]]:
+    """Sample the force model's atmosphere, including its geodesy and environment."""
+    env = rocket_atmosphere_environment(sim_cfg)
+    return env, atmosphere_state_from_model(
+        model=str(sim_cfg.atmosphere_model).lower(), r_eci_km=position_eci_km, t_s=t_s, env=env,
+    )
+
+
 def atmosphere_relative_velocity_rocket_eci_m_s(
     *,
     position_eci_km: np.ndarray,
@@ -223,15 +240,7 @@ def build_rocket_nav_state(
     alt_km = float(alt_geo_km if sim_cfg.use_wgs84_geodesy else r_norm - EARTH_RADIUS_KM)
     apo_alt, peri_alt, sma_km, ecc = _apo_peri_alt_km(r, v, EARTH_MU_KM3_S2)
 
-    env = {"atmosphere_model": sim_cfg.atmosphere_model, **dict(sim_cfg.atmosphere_env)}
-    if sim_cfg.use_wgs84_geodesy:
-        env["geodetic_model"] = "wgs84"
-    atmos = atmosphere_state_from_model(
-        model=str(sim_cfg.atmosphere_model).lower(),
-        r_eci_km=r,
-        t_s=state.t_s,
-        env=env,
-    )
+    _, atmos = rocket_atmosphere_at(r, state.t_s, sim_cfg)
     c_bn = quaternion_to_dcm_bn(state.attitude_quat_bn)
     v_rel_eci_m_s = atmosphere_relative_velocity_rocket_eci_m_s(
         position_eci_km=r,

@@ -23,32 +23,34 @@ def search(problem, candidates, transition_required, *, epsilon: float) -> tuple
          item.downlink_capacity_bytes]
         for item in candidates
     ]
+    chronological = sorted(
+        range(len(candidates)),
+        key=lambda index: (
+            candidates[index].start_s, candidates[index].end_s, candidates[index].opportunity_id,
+        ),
+    )
     orders = [
-        sorted((index for index, item in enumerate(candidates) if item.asset_id == asset.asset_id),
-               key=lambda index: (candidates[index].start_s, candidates[index].end_s,
-                                  candidates[index].opportunity_id))
+        [index for index in chronological if candidates[index].asset_id == asset.asset_id]
         for asset in assets
     ]
     station_conflicts = [0] * len(candidates)
     transition_conflicts = [0] * len(candidates)
-    for left_index, left in enumerate(candidates):
-        for right_index in range(left_index + 1, len(candidates)):
-            right = candidates[right_index]
-            if (left.kind == right.kind == "downlink" and left.station_id == right.station_id
-                    and left.start_s < right.end_s - epsilon and right.start_s < left.end_s - epsilon):
-                station_conflicts[left_index] |= 1 << right_index
-            if left.asset_id != right.asset_id:
+    for first_offset, first_index in enumerate(chronological):
+        first = candidates[first_index]
+        for second_index in chronological[first_offset + 1 :]:
+            second = candidates[second_index]
+            overlap = second.start_s < first.end_s - epsilon
+            if overlap and first.kind == second.kind == "downlink" and first.station_id == second.station_id:
+                station_conflicts[first_index] |= 1 << second_index
+            if first.asset_id != second.asset_id:
                 continue
-            first_index, second_index = sorted((left_index, right_index),
-                key=lambda index: (candidates[index].start_s, candidates[index].end_s,
-                                   candidates[index].opportunity_id))
-            first, second = candidates[first_index], candidates[second_index]
             asset = assets[asset_index[first.asset_id]]
-            if (second.start_s < first.end_s - epsilon
-                    or second.start_s - first.end_s + epsilon < transition_required(first, second, asset)):
+            if overlap or second.start_s - first.end_s + epsilon < transition_required(first, second, asset):
                 transition_conflicts[first_index] |= 1 << second_index
+    # A larger minimum is equally infeasible and need not fit a Rust usize.
+    minimum_observations = min(problem.minimum_selected_observations, len(candidates) + 1)
     return native(
         asset_rows, opportunity_rows, orders, station_conflicts, transition_conflicts,
-        problem.minimum_selected_observations, problem.require_observation_delivery_by_horizon,
+        minimum_observations, problem.require_observation_delivery_by_horizon,
         problem.horizon_end_s - problem.horizon_start_s,
     )

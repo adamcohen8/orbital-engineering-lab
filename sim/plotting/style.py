@@ -537,6 +537,18 @@ def prepare_oel_animation_figure(
 ) -> None:
     apply_oel_style_to_figure(fig, style_name=style_name)
     add_artifact_footer(fig, metadata=metadata, artifact_id=artifact_id)
+    renderer = getattr(getattr(fig, "canvas", None), "get_renderer", None)
+    if not callable(renderer):
+        return
+    footer = next((text for text in fig.texts if text.get_gid() == "oel_artifact_footer"), None)
+    if footer is not None:
+        from sim.plotting.quality import STRICT_AGENT_PLOT_QUALITY
+
+        # Movies retain their fixed canvas and cannot use tight-bbox export
+        # to fit a footer. Use the readable compact size when needed.
+        bounds = footer.get_window_extent(renderer())
+        if bounds.x0 < STRICT_AGENT_PLOT_QUALITY.canvas_margin_px:
+            footer.set_fontsize(STRICT_AGENT_PLOT_QUALITY.minimum_footer_font_size_pt)
 
 
 def save_oel_animation(

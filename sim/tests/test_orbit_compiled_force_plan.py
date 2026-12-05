@@ -108,6 +108,42 @@ def test_compiled_force_plan_is_numerically_equivalent_for_drag_and_full_force_s
     )
 
 
+def test_staged_zonal_uses_central_mu_when_harmonic_mu_is_overridden() -> None:
+    """A coefficient-set mu must not rescale the central body's zonals."""
+
+    _require_compiled_acceleration()
+    state, env, context = _case()
+    env["spherical_harmonics_mu_km3_s2"] = 123456.789
+    plugins = [
+        spherical_harmonics_plugin,
+        j2_plugin,
+        third_body_sun_plugin,
+        third_body_moon_plugin,
+    ]
+    command = np.zeros(3, dtype=float)
+    reference = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="off")
+    accelerated = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="auto")
+    with acceleration_context("auto", allow_env_override=False):
+        expected = reference._propagate_builtin_rk4(
+            x_eci=state,
+            dt_s=10.0,
+            t_s=0.0,
+            command_accel_eci_km_s2=command,
+            env=env,
+            ctx=context,
+        )
+        actual = accelerated._try_propagate_staged_compiled(
+            x_eci=state,
+            dt_s=10.0,
+            t_s=0.0,
+            command_accel_eci_km_s2=command,
+            env=env,
+            ctx=context,
+        )
+    assert actual is not None
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-11)
+
+
 @pytest.mark.parametrize("solar_input", ["explicit", "sampled", "analytic", "override"])
 def test_fused_nrlmsise_uses_common_frame_and_current_solar_inputs(solar_input):
     _require_compiled_acceleration()

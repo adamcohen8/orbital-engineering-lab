@@ -9,7 +9,12 @@ from __future__ import annotations
 import csv
 import io
 import math
-from datetime import date, timedelta
+from collections.abc import Callable
+from datetime import date, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
 
 FIELDS = ["DATE", "BSRN", "ND", *[f"KP{i}" for i in range(1, 9)], "KP_SUM",
           *[f"AP{i}" for i in range(1, 9)], "AP_AVG", "CP", "C9", "ISN", "F10.7_OBS", "F10.7_ADJ",
@@ -18,6 +23,97 @@ TABLE_FIELDS = ["BSRN", "ND", *[f"KP{i}" for i in range(1, 9)], "KP_SUM", *[f"AP
                 "AP_AVG", "CP", "C9", "ISN", "F10.7_ADJ", "F10.7_ADJ_CENTER81", "F10.7_ADJ_LAST81",
                 "F10.7_OBS", "F10.7_OBS_CENTER81", "F10.7_OBS_LAST81"]
 QUALITIES = {"OBS", "INT", "PRD", "PRM", "PRF"}
+
+
+@lru_cache(maxsize=4)
+def _load_swdata(path: str) -> tuple[np.ndarray, dict[tuple[int, int, int], int]]:
+    """Load one SW-All table and its date index as one bounded cache entry.
+
+    The table and index must share a cache lifetime.  Keeping an index in a
+    separate process-global map lets it outlive an explicit loader cache clear
+    and can select a stale row after a file is replaced.  Returning both from
+    one bounded cache entry also lets the MSIS backends share parsing and makes
+    replacement deterministic.
+    """
+
+    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    if arr.ndim == 1:
+        arr = arr.reshape(1, -1)
+    if arr.ndim != 2 or arr.shape[1] < 30:
+        raise ValueError(f"Unexpected SW-All shape {arr.shape} from {path}")
+    arr.setflags(write=False)
+    date_index: dict[tuple[int, int, int], int] = {}
+    for row_index, row in enumerate(arr):
+        components = tuple(float(value) for value in row[:3])
+        if not all(math.isfinite(value) and value.is_integer() for value in components):
+            continue
+        date_index.setdefault(tuple(int(value) for value in components), row_index)
+    return arr, date_index
+
+
+def _validate_weather_value(value, field: str, *, positive: bool = False) -> float:
+    """Validate one solar-flux or geomagnetic input shared by MSIS backends."""
+
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field} must be a finite number.") from exc
+    if not math.isfinite(result) or (result <= 0.0 if positive else result < 0.0):
+        qualifier = "positive" if positive else "finite and nonnegative"
+        raise ValueError(f"{field} must be {qualifier}.")
+    return result
+
+
+def _msis_ap_history(
+    sw_table,
+    row_for_day: Callable[[date], int],
+    dt_utc: datetime,
+    *,
+    model_name: str,
+) -> tuple[float, ...]:
+    """Select NRLMSISE-00 Ap inputs from an SW-All table.
+
+    The table stores AP1..AP8 for the UTC bins of each day.  NRLMSISE-00
+    consumes the current bin, the three preceding bins, and two trailing
+    eight-bin averages.  MSIS-86's maintained HPOP switch 9 is active but
+    consumes only daily Ap, so it does not call this history selector.
+    """
+
+    current_day = dt_utc.date()
+    current_index = row_for_day(current_day)
+    if current_index < 0:
+        raise RuntimeError(f"{model_name} SW data missing day {current_day}")
+
+    rows = {0: current_index}
+    slot = min(max(int(dt_utc.hour // 3), 0), 7)
+    # The oldest NRLMSISE history bin is 19 bins before the current one.
+    # At/after 09:00 UTC that bin is only two calendar days back; before
+    # 09:00 it crosses into the third prior calendar date.
+    required_days = max(-divmod(slot + offset, 8)[0] for offset in range(-19, 0))
+    for day_offset in range(1, required_days + 1):
+        day = current_day - timedelta(days=day_offset)
+        index = row_for_day(day)
+        if index < 0:
+            raise RuntimeError(
+                f"{model_name} SW data needs the current day and {required_days} consecutive prior days for ap history"
+            )
+        rows[day_offset] = index
+
+    def ap_at(bin_offset: int) -> float:
+        day_offset, slot_index = divmod(slot + bin_offset, 8)
+        return float(sw_table[rows[-day_offset], 14 + slot_index])
+
+    daily = float(sw_table[current_index, 22])
+    current = ap_at(0)
+    return (
+        daily,
+        current,
+        ap_at(-1),
+        ap_at(-2),
+        ap_at(-3),
+        sum(ap_at(offset) for offset in range(-4, -12, -1)) / 8.0,
+        sum(ap_at(offset) for offset in range(-12, -20, -1)) / 8.0,
+    )
 
 
 def parse_celestrak_weather(text: str):

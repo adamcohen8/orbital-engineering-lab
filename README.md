@@ -25,14 +25,14 @@ OEL supports Python 3.10 through 3.14. Python 3.14 is recommended. Official
 public releases provide signed managed installers that keep immutable OEL
 engines separate from user-owned projects and workspaces.
 
-The **v1.1.0 managed bundle targets macOS arm64 with CPython 3.11**.
+The **v1.2.0 managed bundle targets macOS arm64 with CPython 3.11**.
 Linux, Windows, and Intel Mac users should follow
 [Source Installation For Contributors](#source-installation-for-contributors).
 The broader engine Python range does not qualify this bundle for other hosts.
 
 Inspect the small installer before running it.
 
-macOS or Linux:
+macOS arm64 with CPython 3.11:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSLo /tmp/oel-install.sh \
@@ -41,7 +41,8 @@ less /tmp/oel-install.sh
 sh /tmp/oel-install.sh
 ```
 
-Windows PowerShell:
+Windows PowerShell installer syntax for a release with a qualified Windows
+bundle:
 
 ```powershell
 Invoke-WebRequest https://github.com/adamcohen8/orbital-engineering-lab/releases/latest/download/install.ps1 -OutFile $env:TEMP\oel-install.ps1
@@ -187,7 +188,8 @@ For the guided first-run walkthrough, see [Quickstart](docs/quickstart.md).
 
 The primary public surfaces are the CLI, scenario YAML, Python API, review
 query CLI/API, modular data IO, custom review plotting API, and the RPO trainer.
-Public single-scenario runs step objects deterministically and serially.
+Scenario execution is deterministic. Eligible local runs can opt into bounded
+[object workers or OGP history preparation threads](docs/scenario-yaml.md#dynamics-and-timing).
 
 ## Choose A Workflow
 
@@ -201,6 +203,7 @@ Public single-scenario runs step objects deterministically and serially.
 | Simulate spacecraft thermal and battery resources | `python run_simulation.py --config configs/spacecraft_resources_demo.yaml` |
 | Simulate delayed ground tracking and telemetry | `python run_simulation.py --config configs/ground_segment_demo.yaml` |
 | Whole-Earth coverage and directed free-space link analysis | `python run_simulation.py --config examples/configs/public_coverage_and_link_analysis.yaml` |
+| Evaluate simultaneous links through spacecraft relays | [Access Chains](docs/coverage-link-scenario-analysis.md#access-chains) |
 | Closed-loop public rendezvous | `python run_simulation.py --config examples/configs/public_closed_loop_rendezvous_lqr.yaml` |
 | Mission-recovery evidence case | `python run_simulation.py --config agents/examples/public_agent_mission_recovery_plus_c_burn.yaml` |
 | Mission-reconstitution trade space | `python run_simulation.py --config agents/examples/public_agent_mission_reconstitution_trade_space.yaml` |
@@ -210,7 +213,7 @@ Public single-scenario runs step objects deterministically and serially.
 | Configure opt-in full-state EKF recovery | [Full-state innovation recovery](docs/innovation-recovery.md) |
 | Author a public FSW stack | `oel fsw init my_adcs --template adcs` then [Public FSW Authoring](docs/fsw-authoring.md) |
 | Re-entry diagnostics | `python run_simulation.py --config configs/reentry_smoke.yaml` |
-| RPO trainer game | `python -m pip install ".[game]"` then `python run_game.py` |
+| RPO trainer game | [RPO Trainer setup](#rpo-trainer) |
 | AI-agent workflows | [Capability Routing And Golden Paths](docs/agent-capability-routing.md) |
 
 Most TLE examples use TLE lines to initialize an ECI state, then OEL
@@ -261,13 +264,14 @@ tutorial, coast-relative motion, V-bar and R-bar approaches, close rendezvous,
 passively safe inspection, eccentric-orbit lessons, defensive-target tracking,
 evasive-target survival, cislunar rendezvous, arcade pursuit, and sandbox.
 
-Install the game extra and launch the level selector:
+In a managed installation with the game profile, run `oel trainer`. From the
+source environment built above, install the game extra and launch the selector:
 
 Windows PowerShell:
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install --only-binary=:all: `
-  -c constraints/py314.txt ".[game]"
+  --find-links dist/native -c constraints/py314.txt ".[game]"
 .\.venv\Scripts\python.exe -m pip check
 .\.venv\Scripts\python.exe run_simulation.py --doctor
 .\.venv\Scripts\python.exe run_game.py
@@ -277,7 +281,7 @@ macOS or Linux:
 
 ```bash
 .venv/bin/python -m pip install --only-binary=:all: \
-  -c constraints/py314.txt ".[game]"
+  --find-links dist/native -c constraints/py314.txt ".[game]"
 .venv/bin/python -m pip check
 .venv/bin/python run_simulation.py --doctor
 .venv/bin/python run_game.py
@@ -339,7 +343,7 @@ boundaries, and incident response, start with:
 
 ## Local OEL and Hosted OEL
 
-OEL v1.0 ships one open-source local edition. It includes single scenarios,
+OEL 1.x ships one open-source local edition. It includes single scenarios,
 campaigns, orbit determination, conjunction and avoidance analysis, optimization,
 RF analysis, flight software development, and RPO Trainer. See the
 [local workflow guide](docs/v1-local-workflows.md) for entry points and examples.
@@ -367,13 +371,16 @@ and approval workflow. Check service availability before submitting work.
 
 ## Source Install Profiles
 
+Use the native wheels built above and the constraints file for your Python
+minor. These examples use CPython 3.14:
+
 ```bash
-python -m pip install .
-python -m pip install ".[dev]"
-python -m pip install ".[game]"
-python -m pip install -c constraints/py314.txt ".[cross-platform]"
-python -m pip install ".[ml]"
-python -m pip install ".[full]"
+python -m pip install -c constraints/py314.txt --find-links dist/native .
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[dev]"
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[game]"
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[cross-platform]"
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[ml]"
+python -m pip install -c constraints/py314.txt --find-links dist/native ".[full]"
 ```
 
 These profiles apply to source checkouts; managed release installation uses the
@@ -413,7 +420,9 @@ generated report packets in public issues.
 
 ## License
 
-Apache License 2.0. See [LICENSE.txt](LICENSE.txt).
+OEL source is distributed under the [Apache License 2.0](LICENSE.txt).
+The bundled Harris–Priester table uses a
+[BSD 3-Clause license](sim/dynamics/orbit/data/LICENSE-HPOP-Harris-Priester.txt).
 
 ## Hosted availability
 

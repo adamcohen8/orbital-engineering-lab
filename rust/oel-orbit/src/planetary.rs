@@ -428,6 +428,119 @@ impl Harmonics {
     }
 }
 
+// SI conductances are prepared once. The radiative boundary coefficient
+// changes with local heliocentric flux at every integrator stage.
+pub(crate) type ThermalInput = ([f64; 3], f64, f64, f64, f64, f64, f64);
+pub(crate) struct ThermalRecoil {
+    pole: [f64; 3],
+    static_conductance: f64,
+    admittance_re: f64,
+    admittance_im: f64,
+    absorbed_flux_au: f64,
+    emissivity: f64,
+    area_per_mass: f64,
+}
+impl ThermalRecoil {
+    pub(crate) fn new(input: ThermalInput) -> Result<Self, String> {
+        let (pole, static_conductance, admittance_re, admittance_im, absorbed_flux_au, emissivity, area_per_mass) = input;
+        if !finite(&pole) || (norm(pole) - 1.).abs() > 1e-10
+            || !finite(&[static_conductance, admittance_re, admittance_im, absorbed_flux_au, emissivity, area_per_mass])
+            || static_conductance <= 0. || admittance_re <= 0. || admittance_im < 0.
+            || absorbed_flux_au < 0. || emissivity <= 0. || emissivity > 1. || area_per_mass <= 0. {
+            return Err("invalid spherical Yarkovsky thermal inputs".into());
+        }
+        Ok(Self { pole, static_conductance, admittance_re, admittance_im, absorbed_flux_au,
+                  emissivity, area_per_mass })
+    }
+
+    fn acceleration(&self, r: [f64; 3], distance: f64, static_axial: bool) -> [f64; 3] {
+        if self.absorbed_flux_au == 0. { return [0.; 3]; }
+        let outward = r.map(|v| v / distance);
+        let flux = self.absorbed_flux_au * (crate::precision_forces::AU_KM / distance).powi(2);
+        let radiation = 4. * (self.emissivity * 5.670374419e-8).powf(0.25) * (flux / 4.).powf(0.75);
+        let real = radiation + self.admittance_re;
+        let den = real.hypot(self.admittance_im);
+        let in_phase = (radiation / den) * (real / den);
+        let lag = (radiation / den) * (self.admittance_im / den);
+        let axial = if static_axial { radiation / (radiation + self.static_conductance) } else { 0. };
+        let s = self.pole;
+        let projection: f64 = s.iter().zip(outward).map(|(a,b)| a*b).sum();
+        let scale = (4./9.) * flux * self.area_per_mass / 299792458. / 1000.;
+        std::array::from_fn(|i| {
+            let (j,k) = ((i+1)%3,(i+2)%3);
+            scale * (in_phase*outward[i] + (axial-in_phase)*projection*s[i]
+                     + lag*(s[j]*outward[k]-s[k]*outward[j]))
+        })
+    }
+}
+
+pub(crate) type SeasonalInput = ([f64; 3], f64, f64, f64, f64, f64);
+
+pub(crate) struct SeasonalRecoil {
+    pole: [f64; 3],
+    static_conductance: f64,
+    diffusion_s: f64,
+    absorbed_flux_au: f64,
+    emissivity: f64,
+    area_per_mass: f64,
+}
+
+// Complex logarithmic derivative q i1'(q)/i1(q) for q=(1+i)x.
+// Use q²/(q coth(q)-1)-2 and a power series at small x.
+fn seasonal_dipole(x: f64) -> (f64, f64) {
+    let y = 2. * x * x;
+    if x < 0.05 {
+        return (1. + y*y/175., y/5. - 2.*y*y*y/7875.);
+    }
+    let (a, b) = if x > 30. {
+        (x - 1., x)
+    } else {
+        let u = 2. * x;
+        let denominator = u.cosh() - u.cos();
+        (x * (u.sinh() + u.sin()) / denominator - 1.,
+         x * (u.sinh() - u.sin()) / denominator)
+    };
+    let mag = a.hypot(b);
+    ((y/mag)*(b/mag) - 2., (y/mag)*(a/mag))
+}
+
+impl SeasonalRecoil {
+    pub(crate) fn new(input: SeasonalInput) -> Result<Self, String> {
+        let (pole, static_conductance, diffusion_s, absorbed_flux_au, emissivity, area_per_mass) = input;
+        if !finite(&pole) || (norm(pole)-1.).abs() > 1e-10
+            || !finite(&[static_conductance, diffusion_s, absorbed_flux_au, emissivity, area_per_mass])
+            || static_conductance <= 0. || diffusion_s <= 0. || absorbed_flux_au < 0.
+            || emissivity <= 0. || emissivity > 1. || area_per_mass <= 0. {
+            return Err("invalid seasonal Yarkovsky thermal inputs".into());
+        }
+        Ok(Self { pole, static_conductance, diffusion_s, absorbed_flux_au, emissivity, area_per_mass })
+    }
+
+    fn acceleration(&self, r: [f64; 3], v: [f64; 3], distance: f64, mu: f64) -> Result<[f64; 3], String> {
+        let outward = r.map(|ri| ri / distance);
+        let radial_speed: f64 = outward.iter().zip(v).map(|(ri,vi)| ri*vi).sum();
+        let transverse = std::array::from_fn(|i| v[i] - radial_speed*outward[i]);
+        let speed = norm(transverse);
+        if speed <= f64::EPSILON * norm(v) || norm(v).powi(2) >= 2.*mu/distance {
+            return Err("seasonal Yarkovsky requires a bound orbit with a transverse direction".into());
+        }
+        if self.absorbed_flux_au == 0. { return Ok([0.; 3]); }
+        let n = (mu/distance).sqrt() / distance;
+        let (real, imag) = seasonal_dipole((0.5*self.diffusion_s*n).sqrt());
+        let flux = self.absorbed_flux_au * (crate::precision_forces::AU_KM / distance).powi(2);
+        let boundary = 4. * (self.emissivity * 5.670374419e-8).powf(0.25) * (flux / 4.).powf(0.75);
+        let real = boundary + self.static_conductance*real;
+        let imag = self.static_conductance*imag;
+        let magnitude = real.hypot(imag);
+        let sun_projection: f64 = self.pole.iter().zip(outward).map(|(s,r)| s*r).sum();
+        let quadrature: f64 = self.pole.iter().zip(transverse).map(|(s,t)| s*(t/speed)).sum();
+        // The delayed axial harmonic is H_re f + H_im f'/n, with H_im negative.
+        let response = (boundary/magnitude) * ((real/magnitude)*sun_projection - (imag/magnitude)*quadrature);
+        let scale = (4./9.) * flux * self.area_per_mass / 299792458. / 1000.;
+        Ok(self.pole.map(|s| scale*response*s))
+    }
+}
+
 pub struct Stage {
     pub acceleration: [f64; 3],
     pub diagnostics: [f64; 4],
@@ -435,6 +548,9 @@ pub struct Stage {
 }
 pub struct Plan {
     s: [f64; 12],
+    pub(crate) schwarzschild: bool,
+    pub(crate) thermal: Option<ThermalRecoil>,
+    pub(crate) seasonal: Option<SeasonalRecoil>,
     gravity: Rotation,
     air: Rotation,
     atmosphere: Atmosphere,
@@ -489,6 +605,9 @@ impl Plan {
         }
         let result = Self {
             s,
+            schwarzschild: false,
+            thermal: None,
+            seasonal: None,
             center,
             targets,
             gms,
@@ -523,6 +642,9 @@ impl Plan {
         let distance = norm(r);
         if distance <= 0. {
             return Err("singular planetary radius".into());
+        }
+        if !distance.is_finite() {
+            return Err("nonfinite planetary radius".into());
         }
         if self.harmonics.n > 0 && distance <= self.s[1] {
             return Err(GRAVITY_DOMAIN_ERROR.into());
@@ -586,6 +708,15 @@ impl Plan {
             components.push(std::array::from_fn(|i| {
                 mu * (delta[i] / d.powi(3) - pos[i] / origin.powi(3))
             }));
+        }
+        if self.schwarzschild {
+            components.push(crate::precision_forces::schwarzschild_acceleration(x, self.s[0])?);
+        }
+        if let Some(thermal) = &self.thermal {
+            components.push(thermal.acceleration(r, distance, self.seasonal.is_none()));
+        }
+        if let Some(seasonal) = &self.seasonal {
+            components.push(seasonal.acceleration(r, v, distance, self.s[0])?);
         }
         let acceleration = std::array::from_fn(|i| components.iter().map(|v| v[i]).sum());
         if !finite(&acceleration) {
@@ -736,6 +867,15 @@ mod tests {
         assert!(plan(false)
             .propagate([4000., 0., 0., 0., 3., 0.], 0., 10., "bogus", 1e-10, 1e-10)
             .is_err());
+    }
+
+    #[test]
+    fn stage_rejects_overflowed_cartesian_radius_before_force_evaluation() {
+        let error = match plan(false).stage(0., [f64::MAX, 0., 0., 0., 3., 0.]) {
+            Ok(_) => panic!("overflowed radius was accepted"),
+            Err(error) => error,
+        };
+        assert_eq!(error, "nonfinite planetary radius");
     }
     #[test]
     fn hermite_reproduces_cubic_position_and_velocity() {

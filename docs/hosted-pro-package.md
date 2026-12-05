@@ -63,8 +63,8 @@ oel hosted package-schema
 oel hosted validate-package ./my-study --workspace-root .
 ```
 
-A successful public-only receipt reports both execution venues and a local
-recommendation:
+A successful public-only receipt identifies the free local venue, recommends it,
+and records the requirements for a possible Hosted quote:
 
 ```text
 status:                     CLIENT_VALID

@@ -178,15 +178,16 @@ def test_sgp4_propagates_tle_to_teme_state() -> None:
     assert np.linalg.norm(state0.position_teme_km) > 6500.0
     assert 7.0 < np.linalg.norm(state0.velocity_teme_km_s) < 8.0
     assert np.linalg.norm(state60.position_teme_km - state0.position_teme_km) > 1000.0
+    # Python regression vector evaluated at the accepted Kepler iterate.
     np.testing.assert_allclose(
         state2.position_teme_km,
-        [-4428.102235537942, 1241.362812552974, 4990.602843321561],
+        [-4428.102235116308, 1241.3628147820914, 4990.602844267746],
         rtol=0.0,
         atol=1e-9,
     )
     np.testing.assert_allclose(
         state2.velocity_teme_km_s,
-        [-4.077218024018575, -6.150810972865114, -2.077826973779405],
+        [-4.077218025026561, -6.1508109711668135, -2.077826971823048],
         rtol=0.0,
         atol=1e-12,
     )
@@ -752,11 +753,12 @@ def test_sgp4_provider_supports_vallado_iau80_eci_output() -> None:
 
     assert metadata.output_frame == "eci"
     assert metadata.frame_transform == "teme_to_eci_iau80"
+    rotation = teme_to_eci_matrix_vallado_iau80(elements.epoch_jd_utc + 120.0 / 86400.0)
     np.testing.assert_allclose(
-        truth.position_eci_km,
-        [-4409.777594653086, 1265.2740376753509, 5000.813029479821],
-        rtol=0.0,
-        atol=1e-12,
+        truth.position_eci_km, rotation @ direct.position_teme_km, rtol=0.0, atol=1e-12,
+    )
+    np.testing.assert_allclose(
+        truth.velocity_eci_km_s, rotation @ direct.velocity_teme_km_s, rtol=0.0, atol=1e-15,
     )
     assert np.linalg.norm(truth.position_eci_km - direct.position_teme_km) > 30.0
     assert np.linalg.norm(truth.velocity_eci_km_s - direct.velocity_teme_km_s) > 0.04

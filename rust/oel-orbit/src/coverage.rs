@@ -425,8 +425,12 @@ pub fn intersect_rays_wgs84(
         let quadratic = dot3(&scaled, &scaled);
         let linear = dot3(&scaled, &observer_scaled);
         let constant = dot3(&observer_scaled, &observer_scaled) - 1.0;
-        let discriminant = linear * linear - quadratic * constant;
-        let candidate = discriminant >= -discriminant_tolerance;
+        let linear_squared = linear * linear;
+        let quadratic_constant = quadratic * constant;
+        let discriminant = linear_squared - quadratic_constant;
+        let roundoff = 64.0 * f64::EPSILON * linear_squared.max(quadratic_constant);
+        let tolerance = discriminant_tolerance.min(roundoff);
+        let candidate = discriminant.is_finite() && discriminant >= -tolerance;
         let root = discriminant.max(0.0).sqrt();
         let first = (-linear - root) / quadratic;
         let second = (-linear + root) / quadratic;
@@ -595,9 +599,12 @@ pub fn summarize_sampled_mask(
     let cells: Vec<i64> = match cell_indices {
         None => (0..cell_count).map(|value| value as i64).collect(),
         Some(values) => {
-            if values.len() != cell_count || values.windows(2).any(|pair| pair[1] <= pair[0]) {
+            if values.len() != cell_count
+                || values.iter().any(|value| *value < 0)
+                || values.windows(2).any(|pair| pair[1] <= pair[0])
+            {
                 return Err(
-                    "cell_indices must be strictly increasing and match the cell dimension".into(),
+                    "cell_indices must be non-negative, strictly increasing, and match the cell dimension".into(),
                 );
             }
             values.to_vec()
@@ -707,6 +714,9 @@ pub fn aggregate_multiplicity(
 ) -> Result<MultiplicityResult, String> {
     if member_count == 0 || required_multiplicity == 0 || required_multiplicity > member_count {
         return Err("required_multiplicity must be within the member count".into());
+    }
+    if member_count > u16::MAX as usize {
+        return Err("member count exceeds the uint16 multiplicity contract limit".into());
     }
     let plane = sample_count
         .checked_mul(cell_count)
@@ -1882,5 +1892,7 @@ mod tests {
         assert_eq!(result.observed_acquisition_count, vec![2, 1, 0]);
         assert_eq!(result.start_censored, vec![0, 1, 0]);
         assert_eq!(result.end_censored, vec![0, 1, 0]);
+        let negative_cells = summarize_sampled_mask(&times, &mask, 6, 3, Some(&[-1, 0, 1]));
+        assert!(negative_cells.is_err());
     }
 }

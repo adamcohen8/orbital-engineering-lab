@@ -8,10 +8,11 @@ This adapter compares two internally coherent, already-computed global
 coverage products over the same exact horizon. `cadence` comparisons require
 the same HEALPix order, more refined samples, and exact retention of every
 baseline epoch. `resolution` comparisons require a higher refined HEALPix
-order and exactly identical analysis epochs. Domain disposition and every
-non-refinement scientific configuration field must match; only analysis ID,
-the selected refinement axis, and bounded execution/resource controls are
-excluded from that comparison.
+order and exactly identical analysis epochs. Both products must use the
+same UTC reference epoch or a shared relative-only time convention. Domain
+disposition and every non-refinement scientific configuration field must
+match; only analysis ID, the selected refinement axis, and bounded
+execution/resource controls are excluded from that comparison.
 
 The evidence packet binds both source semantic hashes, analysis IDs, orders,
 sample counts, the normalized matched-assumption digest, caller-declared

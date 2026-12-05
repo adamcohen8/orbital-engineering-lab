@@ -6,8 +6,11 @@ without a binding remains discoverable, but cannot be selected by preflight.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from functools import lru_cache
+from types import MappingProxyType
 from typing import Any, Iterable
 
 from .contracts import STUDY_CAPABILITY_SCHEMA_ID, require_valid_document
@@ -387,6 +390,26 @@ class CapabilityCatalog:
         self._by_id = {item.capability_id: item for item in items}
         self.scope = str(scope)
 
+    @classmethod
+    def _from_validated(
+        cls,
+        capabilities: tuple[StudyCapability, ...],
+        by_id: Mapping[str, StudyCapability],
+        *,
+        scope: str,
+    ) -> CapabilityCatalog:
+        """Create a view over already validated immutable capability records.
+
+        Public catalog factories use this after validating the static registry
+        once.  Each call receives a distinct catalog object and lookup mapping,
+        while the records themselves remain frozen value objects.
+        """
+        view = cls.__new__(cls)
+        view._items = capabilities
+        view._by_id = dict(by_id)
+        view.scope = str(scope)
+        return view
+
     def get(self, capability_id: str) -> StudyCapability | None:
         return self._by_id.get(str(capability_id))
 
@@ -729,8 +752,42 @@ PRO_STUDY_CAPABILITIES = (
 )
 
 
+def _validate_capabilities(
+    capabilities: tuple[StudyCapability, ...],
+    scope: str,
+) -> tuple[tuple[StudyCapability, ...], Mapping[str, StudyCapability]]:
+    """Validate a static registry once while retaining its frozen records."""
+    validated = CapabilityCatalog(capabilities, scope=scope)
+    return validated._items, MappingProxyType(dict(validated._by_id))
+
+
+@lru_cache(maxsize=1)
+def _validated_public_capabilities() -> tuple[tuple[StudyCapability, ...], Mapping[str, StudyCapability]]:
+    return _validate_capabilities(PUBLIC_STUDY_CAPABILITIES, "public_only")
+
+
+@lru_cache(maxsize=1)
+def _validated_discovery_capabilities() -> tuple[tuple[StudyCapability, ...], Mapping[str, StudyCapability]]:
+    return _validate_capabilities(
+        (*PUBLIC_STUDY_CAPABILITIES, *PRO_STUDY_CAPABILITIES),
+        "public_agent_discovery",
+    )
+
+
 def public_capability_catalog() -> CapabilityCatalog:
-    return CapabilityCatalog(PUBLIC_STUDY_CAPABILITIES, scope="public_only")
+    """Return the validated public catalog.
+
+    The catalog is composed solely of frozen capability records and returns
+    defensive copies from ``to_list``.  Validate the static contract once,
+    then return a fresh lookup view so callers cannot mutate shared catalog
+    state.
+    """
+    capabilities, by_id = _validated_public_capabilities()
+    return CapabilityCatalog._from_validated(
+        capabilities,
+        by_id,
+        scope="public_only",
+    )
 
 
 def discovery_capability_catalog() -> CapabilityCatalog:
@@ -740,8 +797,10 @@ def discovery_capability_catalog() -> CapabilityCatalog:
     this catalog does not make the underlying capability available locally.
     """
 
-    return CapabilityCatalog(
-        (*PUBLIC_STUDY_CAPABILITIES, *PRO_STUDY_CAPABILITIES),
+    capabilities, by_id = _validated_discovery_capabilities()
+    return CapabilityCatalog._from_validated(
+        capabilities,
+        by_id,
         scope="public_agent_discovery",
     )
 

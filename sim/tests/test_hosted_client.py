@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -16,6 +18,7 @@ from sim.hosted_client import (
     read_ledger,
     route_planning_result,
 )
+from sim.hosted_client.profile import load_profile
 from sim.hosted_client.result_import import _safe_relative_path
 from sim.hosted_client.transport import HostedServiceError
 from sim.study_planning import canonical_sha256, discovery_capability_catalog, preflight_study_plan
@@ -139,7 +142,8 @@ else:
         transport_command=[sys.executable, str(service)],
         session_token=token,
     )
-    assert profile_path.stat().st_mode & 0o777 == 0o600
+    if os.name == "posix":
+        assert profile_path.stat().st_mode & 0o777 == 0o600
     assert profile["model_credentials_stored"] is False
     ledger = tmp_path / "transactions.jsonl"
     client = HostedClient(profile_path, ledger_path=ledger)
@@ -154,9 +158,34 @@ else:
     with pytest.raises(ValueError, match="chain verification"):
         read_ledger(ledger)
 
-    profile_path.chmod(0o644)
-    with pytest.raises(PermissionError, match="group or others"):
-        HostedClient(profile_path, ledger_path=ledger)
+    if os.name == "posix":
+        profile_path.chmod(0o644)
+        with pytest.raises(PermissionError, match="group or others"):
+            HostedClient(profile_path, ledger_path=ledger)
+
+
+def test_profile_and_ledger_can_be_written_without_fchmod(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delattr(os, "fchmod", raising=False)
+    profile_path = tmp_path / "profile.json"
+    profile = link_profile(
+        profile_path,
+        service_label="local black-box",
+        transport_command=[sys.executable],
+        session_token={"schema": "oel.hosted_session_token.v1", "tenant_id": "tenant:public-test"},
+    )
+    assert load_profile(profile_path) == profile
+
+    ledger_path = tmp_path / "transactions.jsonl"
+    event = append_event(ledger_path, "route_classified", {})
+    assert read_ledger(ledger_path) == [event]
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS compatibility root")
+def test_ledger_accepts_the_macos_tmp_alias() -> None:
+    with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+        path = Path(directory) / "transactions.jsonl"
+        event = append_event(path, "route_classified", {})
+        assert read_ledger(path) == read_ledger(path.resolve()) == [event]
 
 
 def test_ledger_rejects_symlinks_and_reuses_an_abandoned_lock_inode(tmp_path: Path) -> None:

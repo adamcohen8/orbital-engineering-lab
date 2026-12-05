@@ -1,7 +1,8 @@
 # Curated Examples
 
-The product-facing examples are YAML scenario configs. They are meant to be
-validated and run through the standard CLI:
+Validate and run the curated YAML scenario configs under `examples/configs/`
+through the standard CLI. The analysis examples below show separate typed
+problem and product workflows.
 
 ```bash
 .venv/bin/python run_simulation.py --config examples/configs/public_tle_2hr_propagation.yaml --validate-only
@@ -12,6 +13,7 @@ validated and run through the standard CLI:
 
 - `public_tle_2hr_propagation.yaml`: initialize from TLE lines, then predict a two-hour state history with OEL numerical propagation.
 - `public_sgp4_passive_propagation.yaml`: propagate a passive catalog-style object from TLE lines with `propagation_method: general` and `general.model: sgp4`.
+- `public_sgp4_passive_eci_transform.yaml` requests the Vallado IAU-80 TEME-to-ECI transform for passive catalog-style propagation.
 - `public_ground_station_access_from_tle.yaml`: initialize from a TLE, then compute ground-station access windows with OEL numerical propagation.
 - `public_coverage_and_link_analysis.yaml`: evaluate whole-Earth conical coverage and a directed free-space link after one deterministic propagation.
 - `public_closed_loop_rendezvous_lqr.yaml`: run a closed-loop chaser/target rendezvous with HCW LQR.
@@ -24,11 +26,10 @@ validated and run through the standard CLI:
 Public configs use the canonical `objects` map. Conventional object IDs such as
 `chaser` and `target` are example names, not required engine slots.
 
-The standard TLE examples are initializer-only workflows: OEL samples OGP to
-recover an ECI-compatible initial state at `simulator.initial_jd_utc`, then
-integrates the configured OEL force model. The explicit
-`public_sgp4_passive_propagation.yaml` example is the continuous catalog-style
-OGP exception and is passive by design.
+The two-hour TLE and ground-station access examples sample OGP to initialize an
+ECI state at `simulator.initial_jd_utc`, then integrate the configured ONP force
+model. Both `public_sgp4_passive_*.yaml` examples use continuous, passive OGP
+propagation.
 
 ## CCSDS TDM Tracking OD
 
@@ -119,16 +120,16 @@ domain's authoritative physics replay. See
 ## Flagship Built-In Scenario
 
 After the quickstart, the recommended public review path is the built-in RIC_PD
-10 km scenario:
+10 km scenario. The Python example validates and runs the scenario itself, then
+writes custom metrics from that run.
 
 ```bash
-.venv/bin/python run_simulation.py --config configs/ric_pd_10km_experiment.yaml --validate-only
-.venv/bin/python run_simulation.py --config configs/ric_pd_10km_experiment.yaml
 .venv/bin/python examples/python/flagship_analysis.py
 ```
 
 Open `outputs/flagship_ric_pd_10km/index.md` first, then inspect the custom
 metrics under `outputs/flagship_ric_pd_10km/custom_analysis/`.
+Pass `--output-dir` to the example to retain a separate run.
 
 Private/Pro examples use `pro_*.yaml` names in the full private workspace and
 are not included in the public export. Workflow-shaped Pro examples live under

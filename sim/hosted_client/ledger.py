@@ -15,6 +15,7 @@ if os.name == "nt":
 else:
     import fcntl
 
+from sim.platform_compat import canonicalize_platform_compatibility_root
 from sim.study_planning import canonical_sha256
 
 LEDGER_EVENT_SCHEMA = "oel.hosted_transaction_event.v1"
@@ -72,7 +73,7 @@ def read_ledger(path: str | Path) -> list[dict[str, Any]]:
 
 
 def _ledger_path(value: str | Path) -> Path:
-    path = Path(os.path.abspath(Path(value).expanduser()))
+    path = canonicalize_platform_compatibility_root(Path(os.path.abspath(Path(value).expanduser())))
     for component in (path, *path.parents):
         if component.is_symlink():
             raise ValueError("Hosted transaction ledger path cannot contain a symbolic link.")
@@ -112,7 +113,8 @@ def _atomic_write_events(path: Path, events: list[Mapping[str, Any]]) -> None:
     temporary = Path(temporary_name)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
-            os.fchmod(stream.fileno(), 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(stream.fileno(), 0o600)
             for event in events:
                 stream.write(json.dumps(event, allow_nan=False, sort_keys=True) + "\n")
             stream.flush()

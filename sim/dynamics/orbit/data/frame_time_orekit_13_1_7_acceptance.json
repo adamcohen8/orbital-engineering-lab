@@ -20,7 +20,7 @@
     "utc_minus_tai_2026": true
   },
   "claim": "OEL's bounded IAU-76/FK5 + IAU-80 and IAU 2006/2000A frame/time contracts agree with pinned Orekit 13.1.7 inside frozen residual envelopes.",
-  "generated_utc": "2026-11-01T04:18:23Z",
+  "generated_utc": "2026-11-23T23:08:18Z",
   "input": {
     "covariance_diagonal_m_m_s": [
       400.0,
@@ -48,9 +48,9 @@
     "eme2000_itrf_velocity_max_m_s": 0.0003958319860775106,
     "gcrf_eme2000_position_max_m": 6.215870484993502e-06,
     "gcrf_eme2000_velocity_max_m_s": 7.273959212739101e-09,
-    "gcrf_itrf_position_max_m": 0.006462833511022836,
-    "gcrf_itrf_velocity_max_m_s": 0.0002673914245576725,
-    "gcrf_state_jacobian_max_abs": 2.895905042567086e-09,
+    "gcrf_itrf_position_max_m": 0.01043600718730886,
+    "gcrf_itrf_velocity_max_m_s": 4.188535651650227e-05,
+    "gcrf_state_jacobian_max_abs": 2.89818292737061e-09,
     "state_jacobian_max_abs": 8.49315524233292e-08,
     "teme_eme2000_position_max_m": 1.4947547344164036,
     "teme_eme2000_velocity_max_m_s": 0.00019853408894654478

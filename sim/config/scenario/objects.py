@@ -283,16 +283,20 @@ def _parse_agent_section(
         resolved_kind != "satellite" or propagation_method == "general"
     ):
         raise ValueError(f"{role}: spacecraft resources require an ONP satellite")
+    enabled = _parse_bool(d.get("enabled", resolved_default_enabled), f"{role}.enabled")
+    initial_state = _parse_initial_state_section(d.get("initial_state"), role)
+    if enabled and resolved_kind != "rocket" and "launch_lat_deg" in initial_state:
+        raise ValueError(f"{role}.initial_state.launch_lat_deg requires a rocket object.")
     return AgentSection(
         object_id=resolved_object_id,
         kind=resolved_kind,
-        enabled=_parse_bool(d.get("enabled", resolved_default_enabled), f"{role}.enabled"),
+        enabled=enabled,
         role=resolved_role,
         runtime_profile=runtime_profile,
         propagation_method=propagation_method,
         general=general,
         specs=dict(d.get("specs", {}) or {}),
-        initial_state=_parse_initial_state_section(d.get("initial_state"), role),
+        initial_state=initial_state,
         reference_orbit=dict(d.get("reference_orbit", {}) or {}),
         flight_software=flight_software,
         guidance=_parse_algorithm_pointer(legacy_guidance),
@@ -406,6 +410,8 @@ def _parse_initial_state_section(value: Any, role: str) -> dict[str, Any]:
             + "."
         )
     form = forms[0]
+    if form in {"tle", "cr3bp_rotating"} and not isinstance(state[form], dict):
+        raise ValueError(f"{path}.{form} must be a mapping/object.")
     if form == "position_inertial_km" and "velocity_inertial_km_s" not in state:
         raise ValueError(f"{path}.position_inertial_km requires velocity_inertial_km_s.")
     if form != "position_inertial_km" and "velocity_inertial_km_s" in state:
@@ -596,6 +602,8 @@ def _parse_ground_station_section(value: Any, index: int) -> GroundStationSectio
     max_range_km = _parse_optional_float(d.get("max_range_km"), f"ground_stations[{index}].max_range_km")
     if not (-90.0 <= lat_deg <= 90.0):
         raise ValueError(f"ground_stations[{index}].lat_deg must be between -90 and 90.")
+    if not (-90.0 <= min_elevation_deg <= 90.0):
+        raise ValueError(f"ground_stations[{index}].min_elevation_deg must be between -90 and 90.")
     if max_range_km is not None and max_range_km <= 0.0:
         raise ValueError(f"ground_stations[{index}].max_range_km must be positive when provided.")
     measurements = _parse_ground_station_measurements(d.get("measurements", {}), index)

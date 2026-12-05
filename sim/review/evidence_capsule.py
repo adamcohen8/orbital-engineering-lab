@@ -955,6 +955,28 @@ def restore_evidence_capsule(logical_path: str | Path, *, overwrite: bool = Fals
         raise EvidenceCapsuleError(f"Evidence destination already exists: {path}")
     _compressed, entry = _compressed_entry(path, verify_compressed=True)
     expected_sha256 = str(entry.get("original_sha256", ""))
+    if _is_sqlite(path):
+        # Replacing only the main database leaves SQLite's sidecars attached
+        # to the logical filename.  A WAL from the previous database can then
+        # be replayed against the restored bytes and expose stale or unrelated
+        # rows.  Refuse the ambiguous destination rather than silently
+        # returning a mixed-generation review store.
+        reader, _name = _open_reader_for_file(path)
+        try:
+            sidecars = []
+            for suffix in ("-wal", "-shm", "-journal"):
+                try:
+                    reader.entry_stat(path.name + suffix)
+                except FileNotFoundError:
+                    continue
+                sidecars.append(path.name + suffix)
+        finally:
+            reader.close()
+        if sidecars:
+            listed = ", ".join(sidecars)
+            raise EvidenceCapsuleError(
+                f"Cannot restore SQLite evidence while sidecar files exist: {listed}"
+            )
     backup = path.with_name(f".{path.name}.backup-{os.getpid()}")
     if path.exists():
         path.replace(backup)

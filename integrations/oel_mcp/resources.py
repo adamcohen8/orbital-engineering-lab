@@ -152,6 +152,7 @@ def build_public_resource_catalog(
     # tools through ``tools/list`` while publishing an empty tool-schema
     # resource.
     public_tools = tuple(contract for contract in contracts if contract.install_profile in {"mcp", "public"})
+    active_tools = frozenset(contract.tool_id for contract in contracts)
     loaders = {
         PUBLIC_RESOURCE_URIS[0]: lambda: json.dumps(
             _tool_schema_payload(profile, public_tools), ensure_ascii=False, sort_keys=True, separators=(",", ":"),
@@ -162,7 +163,7 @@ def build_public_resource_catalog(
         PUBLIC_RESOURCE_URIS[4]: lambda: _json_text(_handoff_product_payload()),
         PUBLIC_RESOURCE_URIS[5]: lambda: _json_text(_plot_recipe_payload()),
         PUBLIC_RESOURCE_URIS[6]: lambda: _json_text(_animation_recipe_payload()),
-        PUBLIC_RESOURCE_URIS[7]: lambda: _json_text(_analysis_workflow_payload()),
+        PUBLIC_RESOURCE_URIS[7]: lambda: _json_text(_analysis_workflow_payload(active_tools)),
         BOOTSTRAP_URI: agent_bootstrap_text,
         WORKFLOWS_URI: lambda: _json_text(workflow_routes(contract.tool_id for contract in contracts)),
     }
@@ -338,7 +339,7 @@ def _animation_recipe_payload() -> dict[str, Any]:
     }
 
 
-def _analysis_workflow_payload() -> dict[str, Any]:
+def _analysis_workflow_payload(active_tools: frozenset[str]) -> dict[str, Any]:
     workflows = [
         {
             "workflow_id": "ccsds_interchange",
@@ -482,6 +483,16 @@ def _analysis_workflow_payload() -> dict[str, Any]:
             "authoritative_replay": replay,
             "mcp_tools": tools,
         })
+    for workflow in workflows:
+        registered_tools = []
+        for tool_id in workflow["mcp_tools"]:
+            if tool_id in active_tools:
+                registered_tools.append(tool_id)
+            else:
+                pro_alias = tool_id.replace("oel.", "oel.pro.", 1)
+                if pro_alias in active_tools:
+                    registered_tools.append(pro_alias)
+        workflow["mcp_tools"] = registered_tools
     return {
         "schema_version": RESOURCE_SCHEMA_VERSION,
         "resource_uri": PUBLIC_RESOURCE_URIS[7],
@@ -505,7 +516,8 @@ def _analysis_workflow_payload() -> dict[str, Any]:
             "Workflow discovery is not execution authority.",
             "An empty mcp_tools list means use the documented CLI or Python API; it does not authorize approximation.",
             "Public evidence does not establish operational qualification, maneuver authority, or global optimality.",
-            "A locally valid Hosted execution package still requires authoritative Hosted preflight and explicit approval.",
+            "The Hosted package validator is provided by the separate oel-study-mcp server; "
+            "a locally valid package still requires authoritative Hosted preflight and explicit approval.",
         ],
     }
 

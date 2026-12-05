@@ -8,7 +8,7 @@ from pathlib import Path
 
 import numpy as np
 
-from .common import digest, json_bytes, read_bytes, read_text, strict_json
+from .common import decode_text, digest, json_bytes, read_bytes, read_text, strict_json
 from .contracts import MAX_SAMPLES, DataIOError, Trajectory
 from .time import format_time, parse_time
 
@@ -114,23 +114,42 @@ def read_trajectory_table(
             if not receipt_path.is_file():
                 raise DataIOError("CSV requires explicit frame/epoch/units context or its hash-bound OEL receipt.")
             receipt = strict_json(read_text(receipt_path))
-            if receipt["output"]["sha256"] != digest(read_bytes(path)):
+            try:
+                expected_sha256 = receipt["output"]["sha256"]
+                context = receipt["trajectory_context"]
+            except (KeyError, TypeError) as exc:
+                raise DataIOError("CSV receipt requires an output digest and trajectory context.") from exc
+            if not isinstance(expected_sha256, str) or not isinstance(context, dict):
+                raise DataIOError("CSV receipt requires an output digest and trajectory context.")
+            raw = read_bytes(path)
+            if expected_sha256 != digest(raw):
                 raise DataIOError("CSV receipt does not match input content.")
-            context = receipt["trajectory_context"]
-        reader = csv.DictReader(io.StringIO(read_text(path)))
-        if not reader.fieldnames or len(set(reader.fieldnames)) != len(reader.fieldnames):
+        else:
+            raw = read_bytes(path)
+        reader = csv.reader(io.StringIO(decode_text(raw)))
+        del raw
+        try:
+            fieldnames = next(reader)
+        except StopIteration:
+            fieldnames = None
+        if not fieldnames or len(set(fieldnames)) != len(fieldnames):
             raise DataIOError("CSV requires unique headers.")
         mapping = column_mapping or {key: key for key in COLUMNS}
         if set(mapping) != set(COLUMNS) or len(set(mapping.values())) != len(COLUMNS):
             raise DataIOError("Column mapping requires one unique source column for every time/PV component.")
-        if set(reader.fieldnames) != set(mapping.values()):
+        if set(fieldnames) != set(mapping.values()):
             raise DataIOError("Unmapped or missing CSV columns; supply a precise supported mapping.")
+        source_indices = [fieldnames.index(mapping[key]) for key in COLUMNS]
         rows = []
-        for row in reader:
-            if len(rows) >= MAX_SAMPLES or None in row or any(value is None for value in row.values()):
+        for values in reader:
+            # DictReader skips blank physical rows. Preserve that behavior while
+            # rejecting every nonblank row whose width differs from the header.
+            if not values:
+                continue
+            if len(rows) >= MAX_SAMPLES or len(values) != len(fieldnames):
                 raise DataIOError("CSV exceeds row limits or has inconsistent columns.")
             try:
-                rows.append([float(row[mapping[key]]) for key in COLUMNS])
+                rows.append([float(values[index]) for index in source_indices])
             except (TypeError, ValueError) as exc:
                 raise DataIOError("CSV trajectory values must be finite numeric data.") from exc
     elif format == "trajectory-parquet":

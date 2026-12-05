@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import os
 import time
 from typing import Callable
@@ -14,6 +15,7 @@ from .models import (
     RunInspection,
     RunNotFoundError,
     RunPhase,
+    RunPolicyError,
     RunState,
     local_host_sha256,
 )
@@ -78,7 +80,7 @@ def inspect_run(
             run_id,
             error=_error_payload("malformed_state", "Durable lifecycle state could not be verified."),
         )
-    except OSError:
+    except (OSError, RunPolicyError):
         return RunInspection(
             "observer_error",
             run_id,
@@ -101,13 +103,16 @@ def await_run(
     process_alive: Callable[[int], bool] = _process_alive,
 ) -> AwaitResult:
     requested = float(timeout_s)
-    if requested < 0.0 or requested > MAX_AWAIT_TIMEOUT_S:
+    if not 0.0 <= requested <= MAX_AWAIT_TIMEOUT_S:
         raise ValueError(f"timeout_s must be between 0 and {MAX_AWAIT_TIMEOUT_S:.0f} seconds.")
     if wake_condition not in {"terminal", "any_event"}:
         raise ValueError("wake_condition must be 'terminal' or 'any_event'.")
-    if int(after_sequence) < 0:
+    if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
         raise ValueError("after_sequence must be non-negative.")
-    interval = min(max(float(poll_interval_s), 0.05), 5.0)
+    interval = float(poll_interval_s)
+    if not math.isfinite(interval):
+        raise ValueError("poll_interval_s must be finite.")
+    interval = min(max(interval, 0.05), 5.0)
     started = monotonic()
     deadline = started + requested
 
@@ -134,16 +139,31 @@ def await_run(
             event = None
             try:
                 matching = store.read_events(run_id, after_sequence=max(sequence - 1, 0), limit=1)
-                if matching:
+                if (
+                    matching
+                    and matching[0].sequence == sequence
+                    and matching[0].manifest_sha256 == state["manifest_sha256"]
+                ):
                     event = matching[0].to_dict()
-            except MalformedRunStateError:
+            except RunPolicyError:
                 return AwaitResult(
-                    "malformed_state",
+                    "observer_error",
                     run_id,
                     requested,
                     observed,
-                    error=_error_payload("malformed_state", "Durable lifecycle events could not be verified."),
+                    state=state,
+                    error=_error_payload("observer_error", "Lifecycle events could not be observed."),
                 )
+            except MalformedRunStateError:
+                # Event publication follows the authoritative manifest commit.
+                if not terminal:
+                    return AwaitResult(
+                        "malformed_state",
+                        run_id,
+                        requested,
+                        observed,
+                        error=_error_payload("malformed_state", "Durable lifecycle events could not be verified."),
+                    )
             return AwaitResult(
                 "terminal" if terminal else "event",
                 run_id,
@@ -154,6 +174,15 @@ def await_run(
             )
         try:
             owner_outcome, owner = _owner_observation(store, run_id, process_alive=process_alive)
+        except RunPolicyError:
+            return AwaitResult(
+                "observer_error",
+                run_id,
+                requested,
+                observed,
+                state=state,
+                error=_error_payload("observer_error", "Execution-owner state could not be observed."),
+            )
         except MalformedRunStateError:
             return AwaitResult(
                 "malformed_state",
@@ -207,6 +236,13 @@ def reconcile_stale_run(
         return ReconcileResult("already_terminal", run_id, state=inspection.state)
     try:
         owner_outcome, owner = _owner_observation(store, run_id, process_alive=process_alive)
+    except RunPolicyError:
+        return ReconcileResult(
+            "observer_error",
+            run_id,
+            state=inspection.state,
+            error=_error_payload("observer_error", "Execution-owner state could not be observed."),
+        )
     except MalformedRunStateError:
         return ReconcileResult(
             "malformed_state",

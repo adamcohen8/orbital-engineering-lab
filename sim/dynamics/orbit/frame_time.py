@@ -196,7 +196,7 @@ def leap_second_table_receipt() -> dict[str, Any]:
     }
 
 
-def parse_epoch(text: str, scale: TimeScale | str, *, dut1_s: float | None = None) -> Epoch:
+def _parse_epoch_uncached(text: str, scale: TimeScale | str, *, dut1_s: float | None = None) -> Epoch:
     resolved_scale = _time_scale(scale)
     components = _parse_components(text, allow_leap=resolved_scale is TimeScale.UTC)
     if components["z"] and resolved_scale is not TimeScale.UTC:
@@ -219,7 +219,19 @@ def parse_epoch(text: str, scale: TimeScale | str, *, dut1_s: float | None = Non
     return Epoch(float(tai_seconds), resolved_scale, str(text))
 
 
-def format_epoch(
+@lru_cache(maxsize=4096)
+def _parse_epoch_cached(text: str, scale: TimeScale | str, dut1_s: float | None) -> Epoch:
+    return _parse_epoch_uncached(text, scale, dut1_s=dut1_s)
+
+
+def parse_epoch(text: str, scale: TimeScale | str, *, dut1_s: float | None = None) -> Epoch:
+    try:
+        return _parse_epoch_cached(text, scale, dut1_s)
+    except TypeError:
+        # Keep the historical malformed-input error path for unhashable values.
+        return _parse_epoch_uncached(text, scale, dut1_s=dut1_s)
+
+def _format_epoch_uncached(
     epoch: Epoch,
     scale: TimeScale | str,
     *,
@@ -242,7 +254,26 @@ def format_epoch(
     return text + ("Z" if include_z and resolved_scale is TimeScale.UTC else "")
 
 
-def epoch_julian_date(epoch: Epoch, scale: TimeScale | str, *, dut1_s: float | None = None) -> float:
+@lru_cache(maxsize=8192)
+def _format_epoch_cached(
+    epoch: Epoch, scale: TimeScale | str, dut1_s: float | None, include_z: bool,
+) -> str:
+    return _format_epoch_uncached(epoch, scale, dut1_s=dut1_s, include_z=include_z)
+
+
+def format_epoch(
+    epoch: Epoch,
+    scale: TimeScale | str,
+    *,
+    dut1_s: float | None = None,
+    include_z: bool = False,
+) -> str:
+    try:
+        return _format_epoch_cached(epoch, scale, dut1_s, include_z)
+    except TypeError:
+        return _format_epoch_uncached(epoch, scale, dut1_s=dut1_s, include_z=include_z)
+
+def _epoch_julian_date_uncached(epoch: Epoch, scale: TimeScale | str, *, dut1_s: float | None = None) -> float:
     resolved_scale = _time_scale(scale)
     if resolved_scale is TimeScale.TAI:
         seconds = epoch.tai_seconds
@@ -256,10 +287,32 @@ def epoch_julian_date(epoch: Epoch, scale: TimeScale | str, *, dut1_s: float | N
     return _JD_UNIX_EPOCH + float(seconds) / _DAY_S
 
 
-def tai_minus_utc(epoch: Epoch) -> int:
+@lru_cache(maxsize=8192)
+def _epoch_julian_date_cached(epoch: Epoch, scale: TimeScale | str, dut1_s: float | None) -> float:
+    return _epoch_julian_date_uncached(epoch, scale, dut1_s=dut1_s)
+
+
+def epoch_julian_date(epoch: Epoch, scale: TimeScale | str, *, dut1_s: float | None = None) -> float:
+    try:
+        return _epoch_julian_date_cached(epoch, scale, dut1_s)
+    except TypeError:
+        return _epoch_julian_date_uncached(epoch, scale, dut1_s=dut1_s)
+
+@lru_cache(maxsize=8192)
+def _tai_minus_utc_cached(epoch: Epoch) -> int:
+    return _tai_minus_utc_uncached(epoch)
+
+
+def _tai_minus_utc_uncached(epoch: Epoch) -> int:
     _text, _seconds, offset, _inside_leap = _utc_from_tai(epoch.tai_seconds)
     return int(offset)
 
+
+def tai_minus_utc(epoch: Epoch) -> int:
+    try:
+        return _tai_minus_utc_cached(epoch)
+    except TypeError:
+        return _tai_minus_utc_uncached(epoch)
 
 def epoch_conversion_receipt(
     epoch: Epoch,
@@ -451,17 +504,30 @@ def _gcrf_to_eme2000_rotation() -> np.ndarray:
 
 
 def _gcrf_to_itrf_state_matrix(context: FrameTransformContext) -> np.ndarray:
-    if context.earth_orientation is None:
+    eop = context.earth_orientation
+    if eop is None:
         raise FrameTimeError("GCRF/ITRF transformations require epoch-matched IERS EOP values with provenance.")
-    rotation = _gcrf_to_itrf_rotation(context, offset_s=0.0)
-    # A 10 s centered stencil suppresses floating-point cancellation in the
-    # sub-microradian rotation derivative while remaining negligible against
-    # Earth-rotation curvature at the frozen validation envelope.
+    _, _, dat_s, inside_leap = _utc_from_tai(context.epoch.tai_seconds)
+    if inside_leap:
+        raise FrameTimeError("Scalar Julian dates at a UTC leap-second instant are outside the v1 contract.")
+    tai_days, tai_day_seconds = divmod(context.epoch.tai_seconds, _DAY_S)
+    jd_day = _JD_UNIX_EPOCH + tai_days
+    tt_day_seconds = tai_day_seconds + _TT_MINUS_TAI_S
+    ut1_day_seconds = tai_day_seconds + (eop.dut1_s - dat_s)
+
+    def rotation_at_offset(offset_s: float) -> np.ndarray:
+        return _gcrf_to_itrf_rotation(
+            eop,
+            jd_day,
+            (tt_day_seconds + offset_s) / _DAY_S,
+            (ut1_day_seconds + offset_s) / _DAY_S,
+        )
+
+    rotation = rotation_at_offset(0.0)
+    # Advance continuous UT1 and TT from the sampled epoch. Reapplying its
+    # DUT1 to off-epoch UTC would introduce a jump at a UTC leap second.
     step_s = 10.0
-    rotation_dot = (
-        _gcrf_to_itrf_rotation(context, offset_s=step_s)
-        - _gcrf_to_itrf_rotation(context, offset_s=-step_s)
-    ) / (2.0 * step_s)
+    rotation_dot = (rotation_at_offset(step_s) - rotation_at_offset(-step_s)) / (2.0 * step_s)
     matrix = np.zeros((6, 6), dtype=float)
     matrix[:3, :3] = rotation
     matrix[3:, :3] = rotation_dot
@@ -469,30 +535,23 @@ def _gcrf_to_itrf_state_matrix(context: FrameTransformContext) -> np.ndarray:
     return matrix
 
 
-def _gcrf_to_itrf_rotation(context: FrameTransformContext, *, offset_s: float) -> np.ndarray:
-    eop = context.earth_orientation
-    if eop is None:
-        raise FrameTimeError("GCRF/ITRF transformations require epoch-matched IERS EOP values with provenance.")
-    shifted = Epoch(
-        context.epoch.tai_seconds + float(offset_s),
-        context.epoch.source_scale,
-        context.epoch.source_text,
-    )
-    jd_tt = epoch_julian_date(shifted, TimeScale.TT)
-    jd_ut1 = epoch_julian_date(shifted, TimeScale.UT1, dut1_s=eop.dut1_s)
-    tt1, tt2 = 2400000.5, jd_tt - 2400000.5
-    ut11, ut12 = 2400000.5, jd_ut1 - 2400000.5
+def _gcrf_to_itrf_rotation(
+    eop: EarthOrientation,
+    jd_day: float,
+    tt_fraction: float,
+    ut1_fraction: float,
+) -> np.ndarray:
     arcsec_to_rad = math.pi / (180.0 * 3600.0)
-    x, y, _s = erfa.xys06a(tt1, tt2)
+    x, y, _s = erfa.xys06a(jd_day, tt_fraction)
     x += float(eop.dx_mas) * arcsec_to_rad / 1000.0
     y += float(eop.dy_mas) * arcsec_to_rad / 1000.0
-    s = erfa.s06(tt1, tt2, x, y)
+    s = erfa.s06(jd_day, tt_fraction, x, y)
     celestial_to_intermediate = erfa.c2ixys(x, y, s)
-    era = erfa.era00(ut11, ut12)
+    era = erfa.era00(jd_day, ut1_fraction)
     polar_motion = erfa.pom00(
         float(eop.xp_arcsec) * arcsec_to_rad,
         float(eop.yp_arcsec) * arcsec_to_rad,
-        erfa.sp00(tt1, tt2),
+        erfa.sp00(jd_day, tt_fraction),
     )
     return np.asarray(erfa.c2tcio(celestial_to_intermediate, era, polar_motion), dtype=float)
 
@@ -653,9 +712,32 @@ def _utc_from_tai(tai_seconds: float) -> tuple[str, float, int, bool]:
     for previous, current in zip(table.entries, table.entries[1:]):
         leap_start = current.effective_utc_seconds + previous.tai_minus_utc_s
         leap_stop = current.effective_utc_seconds + current.tai_minus_utc_s
+        # A UTC value immediately before a positive leap can round to the
+        # first microsecond of the leap second. Preserve that civil label
+        # instead of jumping straight to the following midnight. The returned
+        # ``inside_leap`` flag remains false because the unrounded physical
+        # instant is still on the pre-leap side of the DAT step.
+        if leap_start - 0.5e-6 <= tai_seconds < leap_start:
+            leap_day = current.effective_utc - timedelta(days=1)
+            text = f"{leap_day:%Y-%m-%d}T23:59:60"
+            return text, current.effective_utc_seconds, previous.tai_minus_utc_s, False
         if leap_start <= tai_seconds < leap_stop:
             fraction = tai_seconds - leap_start
             leap_day = current.effective_utc - timedelta(days=1)
+            # Formatting is bounded to microseconds. Rounding the final
+            # fractional microsecond can carry an instant just before UTC
+            # midnight out of the representable ``23:59:60`` label. Keep the
+            # physical instant marked as inside the leap second so callers
+            # that require a scalar UTC/UT1 value still fail closed, while
+            # returning the nearest civil timestamp at the boundary.
+            rounded_microseconds = int(round(fraction * 1.0e6))
+            if rounded_microseconds >= 1_000_000:
+                return (
+                    _format_calendar_seconds(current.effective_utc_seconds),
+                    current.effective_utc_seconds,
+                    previous.tai_minus_utc_s,
+                    True,
+                )
             text = f"{leap_day:%Y-%m-%d}T23:59:60" + _fraction_suffix(fraction)
             return text, current.effective_utc_seconds + fraction, previous.tai_minus_utc_s, True
     offset = table.entries[0].tai_minus_utc_s

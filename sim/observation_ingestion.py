@@ -1,4 +1,5 @@
 # ruff: noqa: F401,F403,F405,I001
+from sim.observation_fitting import _fit_partition_observations, _position_fit_errors
 from sim.observation_normalization import *
 
 def ingest_observations(
@@ -36,7 +37,7 @@ def ingest_observations(
         warnings.append("GCRF observations are treated as ECI for preliminary estimation.")
     if has_any_velocity and not has_complete_velocity:
         warnings.append(
-            "Velocity observations are partial; batch fitting will use position-only measurements unless every row has velocity."
+            "Velocity observations are partial; batch fitting will use position-only measurements when its selected rows mix position and velocity coverage."
         )
     data = {
         "packet_version": OBSERVATION_PACKET_VERSION,
@@ -71,7 +72,9 @@ def inspect_observation_packet(packet: ObservationPacket | Mapping[str, Any]) ->
     packet_obj = packet if isinstance(packet, ObservationPacket) else observation_packet_from_dict(packet)
     data = packet_obj.to_dict()
     observations = packet_obj.observations
-    errors = _position_observation_errors(observations)
+    fit_observations = _fit_partition_observations(observations)
+    errors = _position_observation_errors(fit_observations)
+    fit_errors = _position_fit_errors(fit_observations)
     return {
         "packet_version": int(data.get("packet_version", 0) or 0),
         "observation_schema_version": int(data.get("observation_schema_version", 0) or 0),
@@ -85,8 +88,8 @@ def inspect_observation_packet(packet: ObservationPacket | Mapping[str, Any]) ->
         "warnings": packet_obj.warnings,
         "estimators": {
             "batch_position_fit": {
-                "ready": not errors,
-                "errors": errors,
+                "ready": not fit_errors,
+                "errors": fit_errors,
                 "model": "constant_velocity_least_squares",
             },
             "kalman_position_filter": {

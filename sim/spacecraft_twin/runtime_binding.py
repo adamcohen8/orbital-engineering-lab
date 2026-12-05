@@ -6,6 +6,13 @@ import copy
 import math
 
 
+def _position_relative_to_com(placement, com):
+    offset = [x - c for x, c in zip(placement["position_body_m"], com, strict=True)]
+    if not all(math.isfinite(value) for value in offset):
+        raise ValueError(f"Component {placement['id']} position relative to center of mass must be finite.")
+    return offset
+
+
 def hardware_parameters(placements, com):
     thrusters, wheels, sensors = [], [], []
     for p in placements:
@@ -15,7 +22,7 @@ def hardware_parameters(placements, com):
                 {
                     "thruster_id": p["id"],
                     "direction_body": p["axis_body"],
-                    "position_body_m": [x - c for x, c in zip(p["position_body_m"], com, strict=True)],
+                    "position_body_m": _position_relative_to_com(p, com),
                     "max_thrust_n": values["max_thrust_n"],
                     "isp_s": values["isp_s"],
                 }
@@ -51,7 +58,7 @@ def hardware_parameters(placements, com):
         params["tracking_sensor"] = {
             "refresh_rate_s": values["refresh_rate_s"],
             "conditions": {
-                "sensor_position_body_m": [x - c for x, c in zip(sensor["position_body_m"], com, strict=True)],
+                "sensor_position_body_m": _position_relative_to_com(sensor, com),
                 "sensor_boresight_body": sensor["axis_body"],
                 "max_range_km": values["max_range_km"],
                 "fov_half_angle_rad": values["fov_half_angle_rad"],

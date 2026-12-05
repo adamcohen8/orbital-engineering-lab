@@ -93,15 +93,15 @@ schema, validation fixtures, and small examples are public. The bounded local
 workflow does not include managed current/historical weather ingestion, density
 and ballistic-coefficient calibration, customer data governance, compliance
 packages, or operational qualification evidence. Hosted service infrastructure
-and the Manifold remain private. This v1 result is not operational authority.
+and the OEL Manifold remain private. This v1 result is not operational authority.
 
-## Optional Rust propagation
+## Numeric backend
 
 Top-level `numeric_backend: "rust"` selects a prepared native ONP RK4 force/stage
-context, reused within each lifetime propagator. Wheel 0.17.0 or newer is
-recommended. The admitted scope is constant or exponential atmosphere, drag
-on/off, and optional J2. Other lifetime atmospheres retain their OEL stage callbacks through the native
-integrator when they cannot prepare a fused force context.
+context when the selected force model supports it. Wheel 0.17.0 or newer
+is recommended. The fused force context covers constant or exponential
+atmosphere, drag on or off, and optional J2. Other supported atmospheres use
+their OEL stage callbacks with the native RK4 integrator.
 Python still decides every threshold, interior radial minimum, refinement,
 domain limit, termination, sample, and drag-work interval; no steps are batched
 past a decision. Rust is the default; explicit Python selects the reference implementation.

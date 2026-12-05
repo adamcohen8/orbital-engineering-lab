@@ -138,20 +138,65 @@ def _trial_result(
 
 
 def _sample_trial_parameter_sets(cfg: ScalePlannerConfig) -> list[dict[str, Any]]:
-    _validate_parameter_definitions(
-        cfg.monte_carlo_parameters,
-        cfg.monte_carlo_derived_parameters,
-    )
+    parameters = cfg.monte_carlo_parameters
+    derived_parameters = cfg.monte_carlo_derived_parameters
+    _validate_parameter_definitions(parameters, derived_parameters)
+    # Validation is invariant across trials.  Keep the validated scalar
+    # bounds and choice sequence outside the hot sampling loop so large
+    # campaigns do not repeatedly normalize the same configuration values.
+    compiled_parameters = tuple(_compile_parameter(parameter) for parameter in parameters)
     rng = np.random.default_rng(int(cfg.monte_carlo_seed))
     out: list[dict[str, Any]] = []
     for _ in range(cfg.monte_carlo_trial_count):
         row: dict[str, Any] = {}
-        for parameter in cfg.monte_carlo_parameters:
-            name = _parameter_name(parameter, label="Monte Carlo parameter")
-            row[name] = _sample_parameter(parameter, rng)
-        _apply_derived_parameters(row, cfg.monte_carlo_derived_parameters)
+        for compiled_parameter in compiled_parameters:
+            name, _, _ = compiled_parameter
+            row[name] = _sample_compiled_parameter(compiled_parameter, rng)
+        _apply_derived_parameters(row, derived_parameters)
         out.append(row)
     return out
+
+
+def _compile_parameter(parameter: dict[str, Any]) -> tuple[str, str, Any]:
+    """Return the validated sampling data used for every Monte Carlo trial."""
+
+    name = _parameter_name(parameter, label="Monte Carlo parameter")
+    mode = _parameter_mode(parameter)
+    if mode == "fixed":
+        return name, mode, parameter.get("value")
+    if mode == "choice":
+        return name, mode, tuple(list(parameter.get("options", parameter.get("values", [])) or []))
+    if mode == "uniform":
+        return name, mode, (
+            _finite_parameter_float(parameter["low"], parameter_name=name, field_name="low"),
+            _finite_parameter_float(parameter["high"], parameter_name=name, field_name="high"),
+        )
+    if mode == "normal":
+        return name, mode, (
+            _finite_parameter_float(parameter["mean"], parameter_name=name, field_name="mean"),
+            _finite_parameter_float(parameter["std"], parameter_name=name, field_name="std"),
+        )
+    raise ValueError(f"Unsupported Monte Carlo parameter mode: {mode}")
+
+
+def _sample_compiled_parameter(
+    compiled_parameter: tuple[str, str, Any],
+    rng: np.random.Generator,
+) -> Any:
+    """Draw from validated sampling data without repeating config parsing."""
+
+    _, mode, value = compiled_parameter
+    if mode == "fixed":
+        return value
+    if mode == "choice":
+        return value[int(rng.integers(0, len(value)))]
+    if mode == "uniform":
+        low, high = value
+        return float(rng.uniform(low, high))
+    if mode == "normal":
+        mean, std = value
+        return float(rng.normal(mean, std))
+    raise ValueError(f"Unsupported Monte Carlo parameter mode: {mode}")
 
 
 def _validate_parameter_definitions(
@@ -257,24 +302,11 @@ def _sample_parameter(parameter: dict[str, Any], rng: np.random.Generator) -> An
     mode = _parameter_mode(parameter)
     name = str(parameter.get("name", "")).strip() or "<unnamed>"
     _validate_parameter_sampling(parameter, name=name, mode=mode)
-    if mode == "fixed":
-        if "value" not in parameter:
-            raise ValueError(
-                f"Monte Carlo parameter {parameter.get('name')!r} fixed mode requires a value key."
-            )
-        return parameter.get("value")
-    if mode == "choice":
-        values = list(parameter.get("options", parameter.get("values", [])) or [])
-        return values[int(rng.integers(0, len(values)))]
-    if mode == "uniform":
-        low = _finite_parameter_float(parameter["low"], parameter_name=name, field_name="low")
-        high = _finite_parameter_float(parameter["high"], parameter_name=name, field_name="high")
-        return float(rng.uniform(low, high))
-    if mode == "normal":
-        mean = _finite_parameter_float(parameter["mean"], parameter_name=name, field_name="mean")
-        std = _finite_parameter_float(parameter["std"], parameter_name=name, field_name="std")
-        return float(rng.normal(mean, std))
-    raise ValueError(f"Unsupported Monte Carlo parameter mode: {mode}")
+    if mode == "fixed" and "value" not in parameter:
+        raise ValueError(
+            f"Monte Carlo parameter {parameter.get('name')!r} fixed mode requires a value key."
+        )
+    return _sample_compiled_parameter(_compile_parameter(parameter), rng)
 
 
 def _apply_derived_parameters(row: dict[str, Any], derived_parameters: tuple[dict[str, Any], ...]) -> None:

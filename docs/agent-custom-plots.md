@@ -171,6 +171,15 @@ Supported plot types:
 - `histogram`
 - `heatmap`
 
+Grouped bars place each series side by side within a shared x category. Return
+one SQL row per x category and group, aggregating repeated pairs in the query.
+Grouped histograms use shared value bins and show the count for each series.
+Heatmaps use the group column as the vertical dimension and one numeric column
+as the color scale. Aggregate repeated rows so each x and y category pair has
+at most one finite value. Filter or bin the query to keep the product of the x and y
+category counts within 1,000,000 cells. Each axis displays a sample of up to ten
+category labels while retaining every cell.
+
 Examples:
 
 ```bash
@@ -218,9 +227,11 @@ For Earth–Moon CR3BP evidence, use the frame-aware local
 barycenter/P1/P2 trajectory projections, zero-velocity slices with forbidden
 regions, Jacobi diagnostics, and GIF/MP4 animations with contact sheets.
 Do not route rotating states through ECI recipes merely because legacy review
-columns contain `eci` in their names. This experimental local renderer is not
-an advertised MCP recipe; state that limitation when using the local fallback.
-Read its frame, slice, conservation, and visual-QA rules before presenting output.
+columns contain `eci` in their names. When the active MCP registry lists the
+experimental CR3BP tools, plan with `oel.plan_cr3bp_render.v1` and render with
+`oel.render_cr3bp.v1` using the unchanged specification, returned plan ID, and
+approved write scope. Read the frame, slice, conservation, and visual QA rules
+before presenting output.
 
 For a maneuvering CR3BP spacecraft, select `--jacobi-mode instantaneous` with
 `--kind zero_velocity --movie-format mp4` (or GIF) to animate the contour and

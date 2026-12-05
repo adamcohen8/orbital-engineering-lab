@@ -43,6 +43,7 @@ MAX_PUBLIC_SATELLITES_PER_DESIGN = 24
 MAX_PUBLIC_GROUND_SITES = 8
 MAX_PUBLIC_SELECTED_GROUND_SITES = 4
 MAX_PUBLIC_SAMPLES = 721
+MAX_PUBLIC_INTEGRATION_STEPS = 1_000_000
 MAX_PUBLIC_COVERAGE_COMPARISONS = 120_000_000
 MAX_PUBLIC_LINK_SAMPLES = 100_000
 _MAX_ARTIFACT_BYTES = 8 * 1024 * 1024
@@ -289,6 +290,8 @@ class ConstellationDesignProblem:
                 "duration_s and sample_step_s must be positive, with sample_step_s <= duration_s."
             )
         ratio = duration / sample_step
+        if not math.isfinite(ratio):
+            raise ConstellationDesignError(f"Problem exceeds the public bound of {MAX_PUBLIC_SAMPLES} samples.")
         if abs(ratio - round(ratio)) > 1.0e-10:
             raise ConstellationDesignError("duration_s must be an integer multiple of sample_step_s.")
         sample_count = int(round(ratio)) + 1
@@ -395,7 +398,18 @@ class ConstellationDesignProblem:
                     f"coverage.required_multiplicity exceeds satellite_count for {design.design_id!r}."
                 )
 
-        coverage_comparisons = sum(design.satellite_count for design in designs) * sample_count * healpix_npix(order)
+        member_count = sum(design.satellite_count for design in designs)
+        integration_ratio = sample_step / integration_step
+        # Allow one extra step per interval for floating-point accumulation
+        # when the nominal integration cadence divides the sample cadence.
+        if not math.isfinite(integration_ratio) or (
+            member_count * (sample_count - 1) * (math.ceil(integration_ratio) + 1)
+            > MAX_PUBLIC_INTEGRATION_STEPS
+        ):
+            raise ConstellationDesignError(
+                f"Problem exceeds the public bound of {MAX_PUBLIC_INTEGRATION_STEPS:,} RK4 integration steps."
+            )
+        coverage_comparisons = member_count * sample_count * healpix_npix(order)
         link_samples = sum(design.satellite_count * len(design.ground_site_ids) for design in designs) * sample_count
         if coverage_comparisons > MAX_PUBLIC_COVERAGE_COMPARISONS:
             raise ConstellationDesignError(
@@ -694,8 +708,8 @@ def solve_constellation_design(
 ) -> ConstellationDesignResult:
     """Evaluate and rank only the caller-supplied bounded candidate inventory."""
 
-    normalized = (
-        problem if isinstance(problem, ConstellationDesignProblem) else ConstellationDesignProblem.from_mapping(problem)
+    normalized = ConstellationDesignProblem.from_mapping(
+        problem.to_dict() if isinstance(problem, ConstellationDesignProblem) else problem
     )
     results = [_evaluate_design(normalized, design) for design in normalized.designs]
     results.sort(key=lambda item: (-int(item["feasible"]), -float(item["score"]), str(item["design_id"])))

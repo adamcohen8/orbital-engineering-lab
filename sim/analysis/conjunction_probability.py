@@ -117,15 +117,36 @@ def collision_probability_2d(
     variance_y = float(covariance[1, 1])
     covariance_xy = float(covariance[0, 1])
     sigma_x = math.sqrt(variance_x)
-    conditional_variance_y = variance_y - covariance_xy * covariance_xy / variance_x
+    conditional_slope = covariance_xy / sigma_x
+    conditional_variance_y = variance_y - conditional_slope * conditional_slope
     if not math.isfinite(conditional_variance_y) or conditional_variance_y <= 0.0:
         raise ConjunctionProbabilityError("Conditional encounter-plane variance must be positive and finite.")
     conditional_sigma_y = math.sqrt(conditional_variance_y)
-    conditional_slope = covariance_xy / sigma_x
     standard_tail_limit = 12.0
     with np.errstate(over="ignore", invalid="ignore"):
         lower_z = max(float((-radius - mean[0]) / sigma_x), -standard_tail_limit)
         upper_z = min(float((radius - mean[0]) / sigma_x), standard_tail_limit)
+
+    # A highly correlated Gaussian can graze the disk in a narrow interior
+    # interval that neither adaptive pass would sample. Seed the quadrature
+    # with intersections of the disk and the conditional mean line plus its
+    # two tail limits. Projection onto the line avoids a cancellation-prone
+    # quadratic discriminant near tangency.
+    line_scale = math.hypot(sigma_x, conditional_slope)
+    line_x = sigma_x / line_scale
+    line_y = conditional_slope / line_scale
+    mean_x, mean_y = float(mean[0]), float(mean[1])
+    breakpoints: set[float] = set()
+    for tail in (-standard_tail_limit, 0.0, standard_tail_limit):
+        shifted_y = mean_y + tail * conditional_sigma_y
+        perpendicular = abs(shifted_y * line_x - mean_x * line_y)
+        if perpendicular <= radius:
+            along = -(mean_x * line_x + shifted_y * line_y)
+            half_chord = math.sqrt((radius - perpendicular) * (radius + perpendicular))
+            for limit in ((along - half_chord) / line_scale, (along + half_chord) / line_scale):
+                if lower_z < limit < upper_z:
+                    breakpoints.add(limit)
+    integration_points = sorted(breakpoints)
 
     def cdf_interval(lower: float, upper: float) -> float:
         if lower >= upper:
@@ -165,6 +186,7 @@ def collision_probability_2d(
             epsabs=absolute_tolerance,
             epsrel=relative_tolerance,
             limit=limit,
+            points=integration_points or None,
             full_output=1,
             **({"args": callback_args} if backend == "rust" else {}),
         )
@@ -209,6 +231,7 @@ def collision_probability_2d(
                 "angular_order": angular_order,
             },
             "adaptive_subinterval_limit": integration_limit,
+            "seeded_breakpoint_count": len(integration_points),
             "coarse_probability": coarse,
             "fine_error_estimate": fine_error,
             "coarse_error_estimate": coarse_error,

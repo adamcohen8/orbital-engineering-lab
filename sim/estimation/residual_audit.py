@@ -64,9 +64,11 @@ def _group_statistics(records: Sequence[Mapping[str, Any]], key: str) -> list[di
 def _statistics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     values = np.array([value for record in records if (value := _residual_value(record)) is not None], dtype=float)
     finite = values[np.isfinite(values)]
+    nonfinite_count = int(values.size - finite.size)
     if finite.size == 0:
         return {
             "residual_count": 0,
+            "nonfinite_count": nonfinite_count,
             "mean": None,
             "standard_deviation": None,
             "rms": None,
@@ -75,20 +77,22 @@ def _statistics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "max_absolute": None,
             "lag1_autocorrelation": None,
             "durbin_watson": None,
-            "whiteness_status": "insufficient_samples",
+            "whiteness_status": "nonfinite_values" if nonfinite_count else "insufficient_samples",
         }
     centered = finite - float(np.mean(finite))
     centered_energy = float(np.dot(centered, centered))
     raw_energy = float(np.dot(finite, finite))
     lag1 = None
     durbin_watson = None
-    whiteness_status = "insufficient_samples"
-    if finite.size >= 2:
+    whiteness_status = "nonfinite_values" if nonfinite_count else "insufficient_samples"
+    if finite.size >= 2 and not nonfinite_count:
         lag1 = None if centered_energy <= 0.0 else float(np.dot(centered[:-1], centered[1:]) / centered_energy)
         durbin_watson = None if raw_energy <= 0.0 else float(np.dot(np.diff(finite), np.diff(finite)) / raw_energy)
-        whiteness_status = "computed"
+        if not nonfinite_count:
+            whiteness_status = "computed"
     return {
         "residual_count": int(finite.size),
+        "nonfinite_count": nonfinite_count,
         "mean": float(np.mean(finite)),
         "standard_deviation": float(np.std(finite)),
         "rms": float(np.sqrt(np.mean(finite * finite))),

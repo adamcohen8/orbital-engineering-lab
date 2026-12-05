@@ -89,9 +89,16 @@ def external_physics_input_digests(config_dict: dict) -> dict[str, str]:
     if ocean.get("enabled", False) and not ocean.get("coeff_path"):
         raise ValueError("Enabled ocean tides require a coefficient path for checkpoint identity")
     digests: dict[str, str] = {}
+    # A single coefficient or EOP file is commonly referenced by several
+    # normalized configuration fields.  Hash each stable file identity once
+    # per provenance snapshot while retaining one digest entry per field.
+    digest_cache: dict[tuple[str, int, int, int, int, int], str] = {}
     for field, raw_path in sorted(_configured_input_paths(config_dict).items()):
         path = Path(raw_path).expanduser()
         try:
+            # Keep the original path-facing missing-file and regular-file
+            # behavior.  Resolve only after that check so symlink failures and
+            # their exception types remain the same as the uncached path.
             file_stat = path.stat()
         except FileNotFoundError:
             if field == "simulator.dynamics.orbit.ocean_tides.coeff_path" and ocean.get("enabled", False):
@@ -100,7 +107,29 @@ def external_physics_input_digests(config_dict: dict) -> dict[str, str]:
             continue
         if not path.is_file():
             raise ValueError(f"Configured physics input is not a regular file: {field}")
-        digests[field] = _file_sha256(
-            str(path.resolve()), file_stat.st_size, file_stat.st_mtime_ns, file_stat.st_ctime_ns, file_stat.st_ino
+        resolved_path = path.resolve()
+        # Re-stat the one canonical path that will be opened.  This avoids
+        # carrying metadata from a symlink target that changed while resolving
+        # the configuration, and keeps replacement identities out of the
+        # per-call cache.
+        file_stat = resolved_path.stat()
+        cache_key = (
+            str(resolved_path),
+            int(file_stat.st_dev),
+            int(file_stat.st_ino),
+            int(file_stat.st_size),
+            int(file_stat.st_mtime_ns),
+            int(file_stat.st_ctime_ns),
         )
+        digest = digest_cache.get(cache_key)
+        if digest is None:
+            digest = _file_sha256(
+                str(resolved_path),
+                file_stat.st_size,
+                file_stat.st_mtime_ns,
+                file_stat.st_ctime_ns,
+                file_stat.st_ino,
+            )
+            digest_cache[cache_key] = digest
+        digests[field] = digest
     return digests

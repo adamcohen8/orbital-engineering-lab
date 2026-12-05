@@ -4,6 +4,7 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -77,6 +78,11 @@ def test_validation_fixture_manifest_is_hash_bound_and_retained_report_passes() 
         assert path.is_file()
         assert hashlib.sha256(path.read_bytes()).hexdigest() == artifact["sha256"]
     report = json.loads((root / "ccsds_oem_orekit_13_1_7_acceptance.json").read_text(encoding="utf-8"))
+    historical = manifest["historical_external_cross_read"]
+    assert report["generated_utc"] == historical["generated_utc"]
+    assert len(bytes.fromhex(historical["oel_implementation_sha256"])) == 32
+    for source in report["sources"].values():
+        assert hashlib.sha256((REPO_ROOT / source["path"]).read_bytes()).hexdigest() == source["sha256"]
     assert report["status"] == "pass"
     assert report["runtime"]["orekit_version"] == "13.1.7"
     assert all(report["checks"].values())
@@ -232,6 +238,47 @@ def test_non_profile_time_system_remains_inspectable_but_is_not_importable() -> 
         oem_to_mission_input_packet(changed)
 
 
+@pytest.mark.parametrize("time_system", ["GPS", "TDB", "NOT_A_CLOCK"])
+def test_unsupported_oem_time_systems_fail_at_conversion_boundary(time_system: str) -> None:
+    text = REFERENCE.read_text(encoding="utf-8").replace("TIME_SYSTEM = UTC", f"TIME_SYSTEM = {time_system}")
+    message = parse_oem_kvn(text)
+
+    with pytest.raises(CcsdsOemError, match="supports UTC, TAI, TT, and UT1"):
+        convert_oem(message, target_frame="EME2000", target_time_system="UTC")
+
+
+def test_oem_import_preserves_optional_acceleration_as_nonreplayed_provenance() -> None:
+    message = read_oem_kvn(REFERENCE)
+    states = tuple(
+        replace(state, acceleration_km_s2=(1.0e-9, -2.0e-9, 3.0e-9))
+        for state in message.segments[0].states
+    )
+    changed = replace(message, segments=(replace(message.segments[0], states=states),))
+
+    source = oem_to_mission_input_packet(changed).to_dict()["objects"]["2026-001A"]["ephemeris"]["source_metadata"]
+
+    assert source["acceleration_preserved_not_replayed"] is True
+    assert source["acceleration_units"] == "km/s**2"
+    assert source["acceleration_samples"][1] == {
+        "epoch": states[1].epoch,
+        "values_km_s2": [1.0e-9, -2.0e-9, 3.0e-9],
+        "frame": "EME2000",
+        "time_system": "UTC",
+    }
+
+
+def test_oem_import_preserves_interpolation_declaration_without_applying_it() -> None:
+    message = read_oem_kvn(REFERENCE)
+    metadata = replace(message.segments[0].metadata, interpolation="LAGRANGE", interpolation_degree=2)
+    changed = replace(message, segments=(replace(message.segments[0], metadata=metadata),))
+
+    source = oem_to_mission_input_packet(changed).to_dict()["objects"]["2026-001A"]["ephemeris"]["source_metadata"]
+
+    assert source["interpolation"] == "LAGRANGE"
+    assert source["interpolation_degree"] == 2
+    assert source["interpolation_applied"] is False
+
+
 def test_explicit_gcrf_itrf_oem_conversion_round_trips_state_and_covariance() -> None:
     covariance = OemCovariance(
         epoch="2024-01-01T00:00:00",
@@ -379,6 +426,19 @@ def test_completed_run_export_rejects_noncanonical_frame(tmp_path: Path) -> None
         export_completed_run_oem(run_dir, output_path=tmp_path / "bad.oem", object_id="sat")
 
 
+def test_completed_run_export_uses_its_own_timestamp_when_source_omits_it(tmp_path: Path) -> None:
+    run_dir = _minimal_review_run(tmp_path, generated_utc="")
+    output = tmp_path / "exported.oem"
+    before = datetime.now(timezone.utc)
+    receipt = export_completed_run_oem(run_dir, output_path=output)
+    after = datetime.now(timezone.utc)
+    created = datetime.fromisoformat(read_oem_kvn(output).header.creation_date).replace(tzinfo=timezone.utc)
+
+    assert before <= created <= after
+    assert receipt["oem_creation_date_source"] == "export_time"
+    assert export_completed_run_oem(run_dir, output_path=output) == receipt
+
+
 def test_completed_run_export_includes_matching_covariance_and_calibration_receipt(tmp_path: Path) -> None:
     run_dir = _minimal_review_run(tmp_path, with_covariance=True)
     output = tmp_path / "covariance.oem"
@@ -474,6 +534,7 @@ def _minimal_review_run(
     *,
     state_frame: str = "ECI",
     with_covariance: bool = False,
+    generated_utc: str = "2026-08-29T12:00:00Z",
 ) -> Path:
     run_dir = tmp_path / "run"
     review_dir = run_dir / "review"
@@ -505,7 +566,7 @@ def _minimal_review_run(
             (
                 "run-001",
                 "oem_export_test",
-                "2026-08-29T12:00:00Z",
+                generated_utc,
                 config_text,
                 hashlib.sha256(config_text.encode("utf-8")).hexdigest(),
             ),

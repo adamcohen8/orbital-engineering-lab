@@ -23,11 +23,13 @@ sensitive.
 
 ## Network And AI Boundaries
 
-The public core examples run locally. Private AI-assisted report workflows
-can send selected run summaries, packets, prompts, or report context to a
-hosted provider only when the user explicitly configures that provider and
-creates the report. Local Ollama-style workflows can be used where available
-for local experimentation.
+The public core examples run locally. Network-enabled workflows have separate
+entry points and data boundaries. The local [data acquisition CLI](../data-acquisition.md)
+can contact configured providers to test a connection or fetch selected data.
+The [managed updater](../installation.md) retrieves signed release metadata
+and artifacts. A configured private AI report can send selected run summaries,
+packets, prompts, or report context to its provider. Local Ollama-style
+workflows are available in supported configurations.
 
 For restricted environments, use sealed mode:
 
@@ -35,11 +37,11 @@ For restricted environments, use sealed mode:
 .venv/bin/python run_simulation.py --config <path> --sealed-mode --validate-only
 ```
 
-Sealed mode blocks arbitrary plugin imports, hosted/custom AI endpoints, all
-cFS/SIL socket networking including loopback UDP, and high-detail output
-retention unless the caller explicitly opts into the specific exception. A
-separate sealed-policy isolated-test opt-in and any adapter-level network opt-in
-are both required; loopback is not implicitly allowed.
+Sealed mode blocks arbitrary plugin imports, hosted AI calls, custom AI
+endpoints, implicit gravity-model downloads, cFS/SIL sockets including
+loopback UDP, and high-detail output retention by default. Each exception
+requires specific authorization. For isolated cFS/SIL testing, both the sealed
+policy and any applicable adapter-level network policy must permit the adapter.
 
 ## Public Repository Boundary
 
@@ -71,7 +73,8 @@ technical examples, not operational mission data.
 
 ## Retention And Deletion
 
-OEL does not automatically upload or retain outputs outside the local checkout.
-Users are responsible for deleting local output folders, temporary public
-exports, logs, validation evidence, and notebooks when they are no longer
-needed or when policy requires retention limits.
+Local simulation writes to configured output roots, which can include locations
+outside the checkout. Review the destination and retention policy before
+explicitly sharing evidence or submitting a hosted workflow. Users are
+responsible for retiring local output folders, exports, logs, validation
+evidence, and notebooks under their retention policy.

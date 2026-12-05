@@ -82,6 +82,62 @@ def test_retrograde_equatorial_circular_coe_uses_reverse_true_longitude() -> Non
 
 
 @pytest.mark.parametrize(
+    "coes",
+    [
+        {
+            "a_km": 7000.0,
+            "ecc": 0.2,
+            "inc_deg": 135.0,
+            "raan_deg": 1.0e-7,
+            "argp_deg": 1.0e-7,
+            "true_anomaly_deg": 1.0e-7,
+        },
+        {
+            "a_km": 7000.0,
+            "ecc": 0.2,
+            "inc_deg": 179.999999,
+            "raan_deg": 359.9999999,
+            "argp_deg": 90.0,
+            "true_anomaly_deg": 180.0,
+        },
+        {
+            "a_km": 7000.0,
+            "ecc": 0.2,
+            "inc_deg": 135.0,
+            "raan_deg": 32.0,
+            "argp_deg": 147.0,
+            "true_anomaly_deg": 1.0e-6,
+        },
+    ],
+)
+def test_coe_round_trip_retains_signed_angles_near_zero_and_pi(coes: dict[str, float]) -> None:
+    """Signed angle components avoid acos precision loss at apsides and nodes."""
+
+    position, velocity = coe_to_rv_eci(**coes)
+    recovered = rv_to_coe_eci(position, velocity)
+
+    np.testing.assert_allclose(recovered.raan_deg, coes["raan_deg"] % 360.0, rtol=0.0, atol=1.0e-12)
+    np.testing.assert_allclose(recovered.argp_deg, coes["argp_deg"] % 360.0, rtol=0.0, atol=1.0e-12)
+    np.testing.assert_allclose(
+        recovered.true_anomaly_deg,
+        coes["true_anomaly_deg"] % 360.0,
+        rtol=0.0,
+        atol=1.0e-12,
+    )
+
+    round_trip_position, round_trip_velocity = coe_to_rv_eci(
+        a_km=recovered.a_km,
+        ecc=recovered.ecc,
+        inc_deg=recovered.inc_deg,
+        raan_deg=recovered.raan_deg,
+        argp_deg=recovered.argp_deg,
+        true_anomaly_deg=recovered.true_anomaly_deg,
+    )
+    np.testing.assert_allclose(round_trip_position, position, rtol=0.0, atol=1.0e-8)
+    np.testing.assert_allclose(round_trip_velocity, velocity, rtol=0.0, atol=1.0e-11)
+
+
+@pytest.mark.parametrize(
     ("call", "message"),
     [
         (lambda: coe_to_rv_eci(a_km=7000.0, ecc=np.nan, inc_deg=0.0, raan_deg=0.0,

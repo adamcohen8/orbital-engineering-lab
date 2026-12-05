@@ -89,10 +89,11 @@ object:
 ```
 
 The mutually exclusive selectors are `--sample final`, `--sample-index N`,
-`--time-s T`, and `--event-id ID`. Time selection requires an exact recorded
-`time_s`; event selection requires one exact event ID with a sample association.
-An event's object is used when present, but an explicit conflicting object is
-rejected.
+`--time-s T`, and `--event-id ID`. Sample indices must be nonnegative
+integers in SQLite's signed 64-bit range. Time selection requires an exact
+recorded `time_s`. Event selection requires one exact event ID whose associated
+sample matches the saved state's index and time. When the event identifies an
+object, select that object.
 
 The exporter reads through the SELECT-only review API and verifies that the
 stored normalized config matches `config_sha256`. It selects the final sample
@@ -510,12 +511,9 @@ Pro-only adapters. The batch dynamics-OD emitter is a private producer adapter;
 the common envelope, inspection, and ONP materialization contract remain
 public-safe.
 
-The Pro covariance-analysis adapter remains outside this public facade. In an
-authorized private workspace, use
-`python -m sim.estimation materialize-covariance-study`; see the Pro user guide
-and `examples/workflows/pro_od_covariance_continuity/README.md`. This separation
-keeps common State Estimate Products public-safe without exposing private
-covariance campaign orchestration.
+The covariance-analysis adapter is a separate local entry point. Use
+`python -m sim.estimation materialize-covariance-study --help` for the
+state-bound covariance materialization contract.
 
 ## Compatibility and Deprecation Window
 

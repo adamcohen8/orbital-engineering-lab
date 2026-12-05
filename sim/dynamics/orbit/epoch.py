@@ -1,12 +1,25 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import math
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 
 import numpy as np
 
 AU_KM = 149597870.7
 TIME_DEPENDENT_ENV_CACHE_KEY = "_time_dependent_env_cache"
+_JD_GREGORIAN_EPOCH = 1721425.5  # 0001-01-01 00:00:00 UTC, proleptic Gregorian
+_DAY_US = 86_400_000_000
+
+
+def _validated_elapsed_seconds(value: object) -> float:
+    try:
+        elapsed_s = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("simulation elapsed time must be finite.") from exc
+    if not math.isfinite(elapsed_s):
+        raise ValueError("simulation elapsed time must be finite.")
+    return elapsed_s
 
 
 def _validated_position_vector(value: object, label: str) -> np.ndarray:
@@ -25,58 +38,45 @@ def datetime_to_julian_date(dt: datetime) -> float:
     if dt.tzinfo is None:
         dt = dt.replace(tzinfo=timezone.utc)
     dt_utc = dt.astimezone(timezone.utc)
-    y = dt_utc.year
-    m = dt_utc.month
-    d = dt_utc.day
-    frac_day = dt_utc.hour / 24.0 + dt_utc.minute / 1440.0 + (dt_utc.second + dt_utc.microsecond * 1e-6) / 86400.0
-    if m <= 2:
-        y -= 1
-        m += 12
-    a = y // 100
-    b = 2 - a + (a // 4)
-    jd = int(365.25 * (y + 4716)) + int(30.6001 * (m + 1)) + d + frac_day + b - 1524.5
-    return float(jd)
+    day_index = dt_utc.toordinal() - 1
+    fraction = (
+        dt_utc.hour * 3600.0
+        + dt_utc.minute * 60.0
+        + dt_utc.second
+        + dt_utc.microsecond * 1.0e-6
+    ) / 86400.0
+    return float(_JD_GREGORIAN_EPOCH + day_index + fraction)
 
 
 def julian_date_to_datetime(jd_utc: float) -> datetime:
-    jd = float(jd_utc) + 0.5
-    z = int(np.floor(jd))
-    f = jd - z
-    if z < 2299161:
-        a = z
-    else:
-        alpha = int((z - 1867216.25) / 36524.25)
-        a = z + 1 + alpha - alpha // 4
-    b = a + 1524
-    c = int((b - 122.1) / 365.25)
-    d = int(365.25 * c)
-    e = int((b - d) / 30.6001)
-    day = b - d - int(30.6001 * e) + f
-    month = e - 1 if e < 14 else e - 13
-    year = c - 4716 if month > 2 else c - 4715
+    try:
+        jd = float(jd_utc)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError("UTC Julian date must be finite.") from exc
+    if not math.isfinite(jd):
+        raise ValueError("UTC Julian date must be finite.")
 
-    day_int = int(np.floor(day))
-    frac = day - day_int
-    sec_total = frac * 86400.0
-    hour = int(sec_total // 3600.0)
-    sec_total -= hour * 3600.0
-    minute = int(sec_total // 60.0)
-    sec_total -= minute * 60.0
-    second = int(np.floor(sec_total))
-    usec = int(np.round((sec_total - second) * 1e6))
-    if usec >= 1_000_000:
-        usec -= 1_000_000
-        second += 1
-    if second >= 60:
-        second -= 60
-        minute += 1
-    if minute >= 60:
-        minute -= 60
-        hour += 1
-    if hour >= 24:
-        hour -= 24
-        day_int += 1
-    return datetime(year, month, day_int, hour, minute, second, usec, tzinfo=timezone.utc)
+    # Python's datetime uses the proleptic Gregorian calendar. Split the
+    # Julian date into a bounded integer day and a fractional day before
+    # converting the fraction to microseconds. Multiplying the complete JD
+    # would lose low bits through cancellation and can overflow for a finite
+    # but wildly out-of-range input.
+    offset_days = jd - _JD_GREGORIAN_EPOCH
+    day_index = math.floor(offset_days)
+    if day_index < 0 or day_index >= datetime.max.toordinal():
+        raise ValueError("UTC Julian date is outside the supported datetime calendar.")
+    fraction = offset_days - day_index
+    microseconds = int(round(fraction * _DAY_US))
+    if microseconds >= _DAY_US:
+        day_index += 1
+        microseconds -= _DAY_US
+        if day_index >= datetime.max.toordinal():
+            raise ValueError("UTC Julian date is outside the supported datetime calendar.")
+    try:
+        day = datetime.fromordinal(day_index + 1).replace(tzinfo=timezone.utc)
+        return day + timedelta(microseconds=microseconds)
+    except (OverflowError, ValueError) as exc:
+        raise ValueError("UTC Julian date is outside the supported datetime calendar.") from exc
 
 
 def gmst_angle_rad_from_jd(jd_utc: float) -> float:
@@ -276,14 +276,30 @@ def _analytic_sun_moon_positions(jd_utc: float, simple: bool) -> tuple[np.ndarra
         sun, moon = sun_position_eci_km_simple(jd_utc), moon_position_eci_km_simple(jd_utc)
     else:
         sun, moon = sun_position_eci_km_enhanced(jd_utc), moon_position_eci_km_enhanced(jd_utc)
+    # Check the computed vectors once, before any caller can reuse this entry.
+    for vector, name in ((sun, "sun_pos_eci_km"), (moon, "moon_pos_eci_km")):
+        if vector.shape != (3,) or not np.all(np.isfinite(vector)):
+            raise ValueError(f"{name} must contain exactly three finite values.")
     return (
         np.frombuffer(sun.tobytes(), dtype=np.float64),
         np.frombuffer(moon.tobytes(), dtype=np.float64),
     )
 
 
+@lru_cache(maxsize=128)
+def _analytic_sun_position(jd_utc: float, simple: bool) -> np.ndarray:
+    """Cache the single-body analytic Sun path used by atmosphere callers."""
+    sun = sun_position_eci_km_simple(jd_utc) if simple else sun_position_eci_km_enhanced(jd_utc)
+    if sun.shape != (3,) or not np.all(np.isfinite(sun)):
+        raise ValueError("sun_pos_eci_km must contain exactly three finite values.")
+    result = np.frombuffer(sun.tobytes(), dtype=np.float64)
+    result.setflags(write=False)
+    return result
+
+
 def _sampled_ephemeris_position(body: str, env: dict, t_s: float) -> np.ndarray | None:
     """Interpolate one sampled body history with strict shape and coverage checks."""
+    t_s = _validated_elapsed_seconds(t_s)
     time_key = f"{body}_ephemeris_time_s"
     state_key = f"{body}_ephemeris_eci_km"
     if time_key not in env or state_key not in env:
@@ -313,6 +329,7 @@ def resolve_sun_position_eci_km(env: dict, t_s: float) -> np.ndarray:
     require a Moon result. It uses the same deterministic ephemeris providers
     for any missing Sun value.
     """
+    t_s = _validated_elapsed_seconds(t_s)
     sun = _sampled_ephemeris_position("sun", env, t_s)
     if sun is None and "sun_pos_eci_km" in env:
         sun = _validated_position_vector(env["sun_pos_eci_km"], "sun_pos_eci_km")
@@ -359,9 +376,9 @@ def resolve_sun_position_eci_km(env: dict, t_s: float) -> np.ndarray:
                 )
             sun = np.array(out["sun_pos_eci_km"], dtype=float)
     elif mode in ("analytic_simple", "simple"):
-        sun = sun_position_eci_km_simple(float(jd))
+        sun = _analytic_sun_position(float(jd), True).copy()
     elif mode in ("analytic_enhanced", "enhanced", ""):
-        sun = sun_position_eci_km_enhanced(float(jd))
+        sun = _analytic_sun_position(float(jd), False).copy()
     else:
         raise ValueError(
             "ephemeris_mode must be one of: analytic_enhanced, analytic_simple, de440, hpop_de440, de440_hpop, spice, spiceypy."
@@ -375,6 +392,7 @@ def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.nd
     Resolve Sun and Moon inertial position vectors (km) using explicit env values,
     optional callable hook, then configured analytic mode.
     """
+    t_s = _validated_elapsed_seconds(t_s)
     sun_explicit = _sampled_ephemeris_position("sun", env, t_s)
     moon_explicit = _sampled_ephemeris_position("moon", env, t_s)
     if sun_explicit is None and "sun_pos_eci_km" in env:
@@ -426,14 +444,8 @@ def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.nd
         sun = _validated_position_vector(sun, "sun_pos_eci_km")
         moon = _validated_position_vector(moon, "moon_pos_eci_km")
         return sun_explicit if sun_explicit is not None else sun, moon_explicit if moon_explicit is not None else moon
-    if mode in ("analytic_simple", "simple"):
-        sun, moon = _analytic_sun_moon_positions(float(jd), True)
-        return (
-            sun_explicit if sun_explicit is not None else sun.copy(),
-            moon_explicit if moon_explicit is not None else moon.copy(),
-        )
-    if mode in ("analytic_enhanced", "enhanced", ""):
-        sun, moon = _analytic_sun_moon_positions(float(jd), False)
+    if mode in ("analytic_simple", "simple", "analytic_enhanced", "enhanced", ""):
+        sun, moon = _analytic_sun_moon_positions(float(jd), mode in ("analytic_simple", "simple"))
         return (
             sun_explicit if sun_explicit is not None else sun.copy(),
             moon_explicit if moon_explicit is not None else moon.copy(),
@@ -485,8 +497,21 @@ def resolve_body_position_eci_km(body_name: str, env: dict, t_s: float) -> np.nd
 
 def resolved_jd_utc(env: dict, t_s: float) -> float | None:
     if "jd_utc" in env:
-        return float(env["jd_utc"])
+        try:
+            jd_utc = float(env["jd_utc"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("jd_utc must be finite.") from exc
+        if not np.isfinite(jd_utc):
+            raise ValueError("jd_utc must be finite.")
+        return jd_utc
     if "jd_utc_start" in env:
+        elapsed_s = _validated_elapsed_seconds(t_s)
+        try:
+            jd_utc_start = float(env["jd_utc_start"])
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("jd_utc_start must be finite.") from exc
+        if not np.isfinite(jd_utc_start):
+            raise ValueError("jd_utc_start must be finite.")
         from sim.dynamics.orbit.frames import (
             FRAME_MODEL_IAU76_80_EOP,
             _validate_eop_elapsed_interval,
@@ -505,8 +530,8 @@ def resolved_jd_utc(env: dict, t_s: float) -> float | None:
             if path:
                 active_paths.append(str(path))
         for path in set(active_paths):
-            _validate_eop_elapsed_interval(float(env["jd_utc_start"]), t_s, path)
-        return float(env["jd_utc_start"]) + float(t_s) / 86400.0
+            _validate_eop_elapsed_interval(jd_utc_start, elapsed_s, path)
+        return jd_utc_start + elapsed_s / 86400.0
     return None
 
 
@@ -516,8 +541,9 @@ def resolve_time_dependent_env(
     *,
     cache_override: dict[tuple, dict[str, np.ndarray]] | None = None,
 ) -> dict:
+    t_s = _validated_elapsed_seconds(t_s)
     out = dict(env)
-    out["sim_t_s"] = float(t_s)
+    out["sim_t_s"] = t_s
     jd = resolved_jd_utc(env=out, t_s=t_s)
     if jd is None:
         return out
@@ -568,12 +594,10 @@ def resolve_time_dependent_env(
             cache_key = (mode, float(jd))
         additions = cache.get(cache_key)
         if isinstance(additions, dict):
-            if "sun_pos_eci_km" not in out and "sun_pos_eci_km" in additions:
-                out["sun_pos_eci_km"] = additions["sun_pos_eci_km"]
-            if "moon_pos_eci_km" not in out and "moon_pos_eci_km" in additions:
-                out["moon_pos_eci_km"] = additions["moon_pos_eci_km"]
-            if "sun_dir_eci" not in out and "sun_dir_eci" in additions:
-                out["sun_dir_eci"] = additions["sun_dir_eci"]
+            # A force model may modify its stage-local copy.
+            for name in ("sun_pos_eci_km", "moon_pos_eci_km", "sun_dir_eci"):
+                if name in additions:
+                    out[name] = np.array(additions[name], dtype=float, copy=True)
             return out
 
     if mode in (
@@ -601,7 +625,15 @@ def resolve_time_dependent_env(
             out["sun_dir_eci"] = sun / s_norm
             computed_additions["sun_dir_eci"] = out["sun_dir_eci"]
         if cacheable_ephemeris and cache_key is not None:
-            cache[cache_key] = computed_additions
+            # Keep an independent, read-only snapshot in the shared cache.
+            # The returned environment remains writable, while cache hits
+            # above always receive fresh copies.
+            cached_additions: dict[str, np.ndarray] = {}
+            for name, value in computed_additions.items():
+                cached_value = np.array(value, dtype=float, copy=True)
+                cached_value.setflags(write=False)
+                cached_additions[name] = cached_value
+            cache[cache_key] = cached_additions
     elif mode in ("external", "callable"):
         sun, moon = resolve_sun_moon_positions(out, t_s)
         if "sun_pos_eci_km" not in out:

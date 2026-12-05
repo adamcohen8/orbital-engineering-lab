@@ -65,19 +65,14 @@ npx wrangler deploy --dry-run
 npx wrangler deploy
 ```
 
-The v0.27.1 Beta is deployed at
+The preview's configured production Worker URL is
 `https://oel-rpo-duel.oel-rpo-duel.workers.dev`.
 
 Do not upgrade to Workers Paid for this Beta without explicit owner approval.
 On Workers Free, SQLite-backed Durable Objects are supported and provider
-limits fail closed when exhausted. After deployment, set the exact HTTPS URL
-in the `oel-rpo-duel-url` meta element in
-`web/rpo-trainer-preview/index.html`, rerun both web test suites, and verify two
-remote clients before release. Deploy the updated trainer preview to its
-production Vercel project only after the Worker is live, then run
-`npm run verify:hosted-duel` from `web/rpo-trainer-preview`. A release that
-ships RPO Duel is not complete until the live selector-to-Duel and
-Duel-to-selector paths both pass.
+limits fail closed when exhausted. After a Duel service change, verify two remote clients and the launch and return
+links in the hosted trainer. The web trainer has its own deployment workflow.
+The public OEL trainer directory contains the educational reference snapshot.
 
 ## Play from a phone
 

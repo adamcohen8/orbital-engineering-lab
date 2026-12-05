@@ -6,7 +6,12 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
-from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping, transform_position
+from sim.dynamics.orbit.frames import (
+    FrameContext,
+    eci_to_ecef_rotation_context,
+    frame_context_from_mapping,
+    transform_position,
+)
 from sim.plotting.capability_common import _show_save_close
 from sim.plotting.style import tight_layout_oel_figure
 from sim.utils.figure_size import cap_figsize
@@ -123,6 +128,8 @@ def _trajectory_in_frame(
     jd_utc_start: float | None = None,
     frame_context: FrameContext | None = None,
     reference_truth_hist: np.ndarray | None = None,
+    reference_ric_dcm_by_sample: np.ndarray | None = None,
+    ecef_rotation_by_sample: np.ndarray | None = None,
 ) -> np.ndarray:
     r_eci = np.array(truth_hist[:, 0:3], dtype=float)
     if frame == "eci":
@@ -134,6 +141,13 @@ def _trajectory_in_frame(
             source="plot",
         )
         out = np.zeros_like(r_eci)
+        if ecef_rotation_by_sample is not None:
+            rotations = np.asarray(ecef_rotation_by_sample, dtype=float)
+            if rotations.shape != (r_eci.shape[0], 3, 3):
+                raise ValueError("ecef_rotation_by_sample must have shape (samples, 3, 3).")
+            for k in range(r_eci.shape[0]):
+                out[k, :] = rotations[k, :, :] @ r_eci[k, :]
+            return out
         for k in range(r_eci.shape[0]):
             out[k, :] = transform_position(r_eci[k, :], "eci", "ecef", t_s=float(t_s[k]), context=frame_ctx)
         return out
@@ -142,8 +156,18 @@ def _trajectory_in_frame(
     r_ref = np.array(reference_truth_hist[:, 0:3], dtype=float)
     v_ref = np.array(reference_truth_hist[:, 3:6], dtype=float)
     rel_rect = np.zeros_like(r_eci)
+    if reference_ric_dcm_by_sample is not None:
+        ric_dcm_by_sample = np.asarray(reference_ric_dcm_by_sample, dtype=float)
+        if ric_dcm_by_sample.shape != (r_eci.shape[0], 3, 3):
+            raise ValueError("reference_ric_dcm_by_sample must have shape (samples, 3, 3).")
+    else:
+        ric_dcm_by_sample = None
     for k in range(r_eci.shape[0]):
-        c_ir = ric_dcm_ir_from_rv(r_ref[k, :], v_ref[k, :])
+        c_ir = (
+            ric_dcm_by_sample[k, :, :]
+            if ric_dcm_by_sample is not None
+            else ric_dcm_ir_from_rv(r_ref[k, :], v_ref[k, :])
+        )
         rel_rect[k, :] = c_ir.T @ (r_eci[k, :] - r_ref[k, :])
     if frame == "ric_rect":
         return rel_rect
@@ -304,9 +328,41 @@ def plot_multi_trajectory_frame(
             _draw_earth_sphere_3d(ax)
     if frame in ("ric_rect", "ric_curv"):
         _draw_ric_reference_origin_3d(ax, label=reference_label)
-    for oid, hist in truth_hist_by_object.items():
-        if hist.size == 0 or not np.any(np.isfinite(hist[:, 0])):
-            continue
+    valid_objects = [
+        (oid, hist)
+        for oid, hist in truth_hist_by_object.items()
+        if hist.size != 0 and np.any(np.isfinite(hist[:, 0]))
+    ]
+    shared_ric_dcm = None
+    shared_ecef_rotations = None
+    if valid_objects and frame in ("ric_rect", "ric_curv") and reference_truth_hist is not None:
+        reference_count = int(reference_truth_hist.shape[0])
+        compatible_ric_objects = [hist for _, hist in valid_objects if int(hist.shape[0]) == reference_count]
+        if reference_count > 0 and len(compatible_ric_objects) >= 2:
+            reference_r = np.array(reference_truth_hist[:, 0:3], dtype=float)
+            reference_v = np.array(reference_truth_hist[:, 3:6], dtype=float)
+            shared_ric_dcm = np.empty((reference_count, 3, 3), dtype=float)
+            for k in range(reference_count):
+                shared_ric_dcm[k, :, :] = ric_dcm_ir_from_rv(reference_r[k, :], reference_v[k, :])
+    elif valid_objects and frame == "ecef":
+        frame_ctx = frame_context or frame_context_from_mapping(
+            {},
+            jd_utc_start=jd_utc_start,
+            source="plot",
+        )
+        sample_times = np.asarray(t_s, dtype=float).reshape(-1)
+        if len(valid_objects) >= 2 and sample_times.size > 0 and all(
+            int(hist.shape[0]) == sample_times.size for _, hist in valid_objects
+        ):
+            shared_ecef_rotations = np.empty((sample_times.size, 3, 3), dtype=float)
+            for k, sample_t_s in enumerate(sample_times):
+                shared_ecef_rotations[k, :, :] = eci_to_ecef_rotation_context(float(sample_t_s), frame_ctx)
+
+    for oid, hist in valid_objects:
+        use_shared_ric = shared_ric_dcm is not None and int(hist.shape[0]) == int(shared_ric_dcm.shape[0])
+        use_shared_ecef = (
+            shared_ecef_rotations is not None and int(hist.shape[0]) == int(shared_ecef_rotations.shape[0])
+        )
         r = _trajectory_in_frame(
             t_s=t_s,
             truth_hist=hist,
@@ -314,6 +370,8 @@ def plot_multi_trajectory_frame(
             jd_utc_start=jd_utc_start,
             frame_context=frame_context,
             reference_truth_hist=reference_truth_hist,
+            reference_ric_dcm_by_sample=shared_ric_dcm if use_shared_ric else None,
+            ecef_rotation_by_sample=shared_ecef_rotations if use_shared_ecef else None,
         )
         ax.plot(r[:, ix], r[:, iy], r[:, iz], linewidth=1.4, label=oid)
         i0, i1 = _first_last_finite_indices(r)

@@ -137,6 +137,12 @@ def _explicit_nrlmsise00_inputs(env):
         drivers = [float(value) for value in values]
         if not all(np.isfinite(drivers)):
             return None
+        # Match the Python NRLMSISE weather-input contract.  Invalid negative
+        # flux/Ap values must fall back to the owner callback so it can raise a
+        # useful validation error; packing them into the native stage would
+        # otherwise produce a finite but physically meaningless density.
+        if drivers[0] <= 0.0 or drivers[1] <= 0.0 or drivers[2] < 0.0 or any(value < 0.0 for value in drivers[3:]):
+            return None
         lst = env.get("nrlmsise00_lst_hr")
         if lst is not None:
             if type(lst) not in _NRL_SCALAR_TYPES:

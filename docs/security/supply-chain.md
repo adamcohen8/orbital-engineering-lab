@@ -1,8 +1,8 @@
 # Supply Chain And Procurement Baseline
 
-This page is the OEL v1.1.0 baseline for software supply-chain review. It is
-intended to give evaluators a clear starting packet, not to replace a customer's own
-security, legal, export-control, or mission-assurance process.
+This page describes OEL's software supply-chain review. Use the retained
+evidence for the exact release and environment under evaluation. Customer
+security, legal, export-control, and mission-assurance reviews apply separately.
 
 ## Supported Versions
 
@@ -97,13 +97,12 @@ python tools/build_installable_release.py \
   --supply-chain-evidence <passing-public-source-audit-evidence> \
   --wheelhouse <exact-platform-reviewed-wheelhouse> \
   --platform <Windows-Linux-or-Darwin> --architecture <machine> \
-  --base-url https://github.com/adamcohen8/orbital-engineering-lab/releases/download/v0.30.1 \
+  --base-url "https://github.com/adamcohen8/orbital-engineering-lab/releases/download/v<version>" \
   --channel-url https://github.com/adamcohen8/orbital-engineering-lab/releases/latest/download/public-stable.json
 ```
 
-The `v0.31.0` base URL above is the last published public release at this
-snapshot. Substitute the exact tag for a later release candidate; keep the
-channel URL pointed at the stable metadata endpoint.
+Substitute the exact version of the signed source candidate in the artifact
+base URL. Keep the channel URL pointed at the stable metadata endpoint.
 
 For an authorized Pro artifact, run the builder with an explicitly authorized
 Pro source root and Pro edition/package policy; never combine a private source
@@ -115,9 +114,9 @@ manifest binds their verified hashes through the public-safe attestation. They
 also require an RS256 signing key of
 at least 2048 bits whose exact public key is active in the bundled trust
 registry. Every wheel is checked as a structurally valid wheel archive, and the
-builder creates a clean runtime, performs a full-profile install with
-`--no-index` from the copied wheelhouse, and imports the installed package
-before signing the release. Public artifacts must be built from the generated
+builder creates a clean runtime for each supported installer profile from its
+exact wheel closure with `--no-index` and imports the installed package before
+signing. Public artifacts must be built from the generated
 public export; the builder refuses a public artifact from the private source
 root.
 
@@ -145,11 +144,11 @@ machine-readable audit result.
 
 OEL source dependency ranges live in `pyproject.toml`. Approved Python-minor
 graphs live under `constraints/`; `requirements/` remains a compatibility shim.
-The example below targets the blocking Python 3.11 baseline. Install it only
-from an activated Python 3.11 environment; otherwise substitute the constraints
-file matching the active supported minor. Retain the pip report:
+The example below uses the blocking Python 3.11 baseline. Select the constraints
+file matching the active Python minor and retain the pip report.
 
 ```bash
+mkdir -p outputs/supply_chain
 python -m pip install \
   -c constraints/py311.txt \
   ".[cross-platform]" \

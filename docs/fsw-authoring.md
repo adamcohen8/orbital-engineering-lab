@@ -20,7 +20,7 @@ The public kit owns these operations:
 | `init` | Writes a new candidate | Candidate manifest, editable stack, component test, smoke scenario, scaffold receipt |
 | `inspect` | Read-only; does not import candidate code | Normalized identity, hashes, paths, handling metadata |
 | `plan` | Read-only | Content-bound work order, effects, resource posture, and approval requirements |
-| `validate` | Imports only with explicit trust | Schema, path, direct-import truth-firewall, lifecycle, plugin, and serial-smoke checks |
+| `validate` | Imports Python only with explicit trust | Python lifecycle and serial-smoke checks, or native build-receipt and smoke-binding checks |
 | `build` | Executes trusted native build scripts | Offline CMake/Cargo build receipt and executable identity |
 | `test` | Executes the declared component suite | Bounded pytest, CTest, or Cargo result tied to the exact candidate identity |
 | `smoke` | Executes one deterministic serial scenario | Run manifest, ordinary OEL artifacts, and review store |
@@ -39,23 +39,23 @@ workflow does not establish flight qualification or operational approval.
 
 ## First Candidate
 
-Activate OEL as described in [Installation](installation.md), then work from an
-OEL workspace or the source checkout:
+Activate OEL as described in [Installation](installation.md). In a managed
+workspace, use `oel --workspace . fsw`. For a source checkout, the same
+subcommands are available through `python -m sim.fsw_authoring`.
 
 ```bash
-oel fsw describe
-oel fsw doctor
-oel fsw init my_adcs --template adcs
-oel fsw inspect fsw_candidates/my_adcs/candidate.yaml
-oel fsw plan fsw_candidates/my_adcs/candidate.yaml validate
-oel fsw validate fsw_candidates/my_adcs/candidate.yaml --trusted-import
-oel fsw test fsw_candidates/my_adcs/candidate.yaml
-oel fsw smoke fsw_candidates/my_adcs/candidate.yaml
+oel --workspace . fsw describe
+oel --workspace . fsw doctor
+oel --workspace . fsw init my_adcs --template adcs
+oel --workspace . fsw inspect fsw_candidates/my_adcs/candidate.yaml
+oel --workspace . fsw plan fsw_candidates/my_adcs/candidate.yaml validate
+oel --workspace . fsw validate fsw_candidates/my_adcs/candidate.yaml --trusted-import
+oel --workspace . fsw test fsw_candidates/my_adcs/candidate.yaml
+oel --workspace . fsw smoke fsw_candidates/my_adcs/candidate.yaml
 ```
 
-Use `--template rpo` for the public RPO starter. The source-tree equivalent is
-`python -m sim.fsw_authoring`; the catalog façade also delegates through
-`python -m sim.flight_software author`.
+Use `--template rpo` for the public RPO starter. The source catalog façade also
+delegates through `python -m sim.flight_software author`.
 
 `inspect` is the correct first operation for unfamiliar candidate material. It
 parses and hashes the candidate without importing or executing its Python
@@ -106,9 +106,10 @@ Receipts deliberately repeat these non-claims:
 The supported `public_local` MCP profile exposes the same bounded lifecycle as
 `oel.fsw.*.v1` tools. Inspection and planning are read-only. Scaffolding and
 receipt writes require configured write approval. Candidate import requires a
-separate source-trust approval. Component tests and smoke runs require execute
-approval. The tools are absent from restricted frontier profiles and never
-expose hidden truth or private orchestration.
+separate source-trust approval. Component tests and smoke runs require both
+source-trust and execute approvals and a matching validation ID. Native builds
+also require source-trust and execute approvals. These tools are local-only.
+They never expose hidden truth or private orchestration.
 
 Agents should plan before an effectful operation, show the operator the source
 trust and effect boundary, use a fresh output directory, and summarize saved
@@ -120,14 +121,14 @@ Native source authoring uses the same bounded inspect/build/validate/test/smoke
 workflow. For example, from the authorized workspace:
 
 ```bash
-oel fsw doctor
-oel fsw init my_native_adcs --language c --template adcs
-oel fsw inspect fsw_candidates/my_native_adcs/candidate.yaml
-oel fsw plan fsw_candidates/my_native_adcs/candidate.yaml build
-oel fsw build fsw_candidates/my_native_adcs/candidate.yaml --trusted-build
-oel fsw validate fsw_candidates/my_native_adcs/candidate.yaml
-oel fsw test fsw_candidates/my_native_adcs/candidate.yaml
-oel fsw smoke fsw_candidates/my_native_adcs/candidate.yaml
+oel --workspace . fsw doctor
+oel --workspace . fsw init my_native_adcs --language c --template adcs
+oel --workspace . fsw inspect fsw_candidates/my_native_adcs/candidate.yaml
+oel --workspace . fsw plan fsw_candidates/my_native_adcs/candidate.yaml build
+oel --workspace . fsw build fsw_candidates/my_native_adcs/candidate.yaml --trusted-build
+oel --workspace . fsw validate fsw_candidates/my_native_adcs/candidate.yaml
+oel --workspace . fsw test fsw_candidates/my_native_adcs/candidate.yaml
+oel --workspace . fsw smoke fsw_candidates/my_native_adcs/candidate.yaml
 ```
 
 Use `--language cpp` or `--language rust`, and `--template rpo` for the

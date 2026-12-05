@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Integral
 
 import numpy as np
 
@@ -33,15 +34,16 @@ def solve_lambert_universal_variable(
     tolerance_s: float = 1.0e-7,
     backend: str = "rust",
 ) -> LambertSolution:
-    """Solve the single-revolution two-body Lambert boundary-value problem.
+    """Solve the zero-revolution two-body Lambert boundary-value problem.
 
     The implementation uses the classical universal-variable formulation with
-    a bracketed bisection search on the Stumpff parameter.  Multi-revolution
-    Lambert transfers are intentionally rejected for this first deterministic
-    planner surface.
+    a bracketed bisection search on the Stumpff parameter.  Use sim.dynamics.orbit.solve_multi_revolution_lambert
+    to enumerate elliptic branches for a positive revolution count.
     """
 
-    if int(revolutions) != 0:
+    if isinstance(revolutions, bool) or not isinstance(revolutions, Integral):
+        raise ValueError("Lambert revolutions must be an integer.")
+    if revolutions != 0:
         raise ValueError("Only zero-revolution Lambert transfers are currently supported.")
     tof = float(time_of_flight_s)
     if not np.isfinite(tof) or tof <= 0.0:
@@ -188,7 +190,9 @@ def solve_lambert_universal_variable_batch(
     singular candidate cannot corrupt the remaining sweep.
     """
 
-    if int(revolutions) != 0:
+    if isinstance(revolutions, bool) or not isinstance(revolutions, Integral):
+        raise ValueError("Lambert revolutions must be an integer.")
+    if revolutions != 0:
         raise ValueError("Only zero-revolution Lambert transfers are currently supported.")
     first = np.asarray(r1_km, dtype=float).reshape(-1, 3)
     second = np.asarray(r2_km, dtype=float).reshape(-1, 3)

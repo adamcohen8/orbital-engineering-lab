@@ -72,6 +72,7 @@ def normalize_config(raw):
         a, b = float(row["start_s"]), float(row["end_s"])
         if not np.isfinite(a) or not np.isfinite(b) or a < 0 or b <= a:
             raise ValueError("ground_segment outage needs 0 <= start_s < end_s")
+        row["start_s"], row["end_s"] = a, b
         if (
             not isinstance(row["services"], list)
             or not row["services"]

@@ -33,15 +33,14 @@ def _ecef_to_geodetic_lat_alt_rad_km(x: float, y: float, z: float) -> tuple[floa
     for _ in range(8):
         s = math.sin(lat)
         n = WGS84_A_KM / math.sqrt(max(1.0 - WGS84_E2 * s * s, 1e-15))
-        alt = p / max(math.cos(lat), 1e-15) - n
-        lat_next = math.atan2(z, p * (1.0 - WGS84_E2 * n / max(n + alt, 1e-15)))
+        lat_next = math.atan2(z + WGS84_E2 * n * s, p)
         if abs(lat_next - lat) <= 1e-13:
             lat = lat_next
             break
         lat = lat_next
     s = math.sin(lat)
-    n = WGS84_A_KM / math.sqrt(max(1.0 - WGS84_E2 * s * s, 1e-15))
-    alt = p / max(math.cos(lat), 1e-15) - n
+    # Project onto the ellipsoid normal to avoid dividing by cos(lat) at a pole.
+    alt = p * math.cos(lat) + z * s - WGS84_A_KM * math.sqrt(1.0 - WGS84_E2 * s * s)
     return lat, alt
 
 

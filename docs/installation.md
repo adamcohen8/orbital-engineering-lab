@@ -14,7 +14,7 @@ No Python 3.10 managed bundle or clean-audit claim is provided. See
 
 ## Managed Installation
 
-The v1.1.0 managed bundle targets macOS arm64 with CPython 3.11.
+The v1.2.0 managed bundle targets macOS arm64 with CPython 3.11.
 The signed bootstrap selects that installed Python minor, downloads the
 versioned GitHub bundle, verifies its manifest and every dependency wheel,
 and installs without consulting a package index. Install CPython 3.11 first
@@ -45,7 +45,7 @@ resolves to the installer asset on the latest promoted public release. Never
 pipe an uninspected URL from a third party. OEL has one local edition.
 Install profiles select dependencies; they do not activate features.
 
-POSIX:
+macOS arm64 with CPython 3.11:
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSLo /tmp/oel-install.sh \
@@ -65,7 +65,8 @@ curl --proto '=https' --tlsv1.2 -fsSL \
 The download-inspect-execute form remains preferred for first use because it
 makes the small trust bootstrap visible before execution.
 
-Windows PowerShell:
+Windows PowerShell installer syntax for a release with a qualified Windows
+bundle:
 
 ```powershell
 Invoke-WebRequest https://github.com/adamcohen8/orbital-engineering-lab/releases/latest/download/install.ps1 -OutFile $env:TEMP\oel-install.ps1
@@ -305,7 +306,9 @@ Trainer `--backend python` retain reference execution.
 
 ## Install Profiles
 
-Choose only the profile required by the workflow:
+Build the native wheels first and use the matching constraints file and
+`--find-links dist/native` when installing or changing a source profile.
+Choose the extras required by the workflow:
 
 | Command | Purpose |
 | --- | --- |
@@ -315,9 +318,12 @@ Choose only the profile required by the workflow:
 | `python -m pip install ".[game]"` | RPO trainer, native Rust backend, and media dependencies |
 | `python -m pip install ".[accel]"` | Separately qualified Numba acceleration |
 | `python -m pip install ".[validation]"` | OEL-native validation dependencies |
+| `python -m pip install ".[io]"` | Optional TLE formatter, SPICE kernel reader, and Parquet support |
+| `python -m pip install ".[mcp]"` | SDK for the local MCP stdio server |
+| `python -m pip install ".[twin]"` | PDF and XLSX import helpers for spacecraft twin authoring |
 | `python -m pip install ".[cross-platform]"` | Aggregate compatibility-acceptance profile |
 | `python -m pip install ".[ml]"` | Separately qualified ML dependencies |
-| `python -m pip install ".[full]"` | Convenience union; not a universal support claim |
+| `python -m pip install ".[full]"` | Dev, game, acceleration, validation, ML, MCP, and acquisition dependencies. Add IO and twin extras separately as needed. |
 
 See [Compatibility And Install Profiles](compatibility.md) before using
 acceleration, ML, `full`, or an external integration as support evidence.

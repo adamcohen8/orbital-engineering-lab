@@ -473,7 +473,7 @@ def assess_collection_opportunities(
             collection_end_s=collection_end,
             generated_data_bytes=generated_bytes,
         )
-        duration_pass = duration + 1.0e-12 >= parsed.sensor.minimum_collection_duration_s
+        duration_pass = duration > 0.0 and duration + 1.0e-12 >= parsed.sensor.minimum_collection_duration_s
         disposition = (
             "accepted"
             if duration_pass and resource_screen["resource_feasible"]
