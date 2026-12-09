@@ -147,6 +147,8 @@ class PlanetaryDynamics:
         result.position_eci_km = x[:3]
         result.velocity_eci_km_s = x[3:]
         result.t_s = state.t_s + dt_s
+        if plan.schedule:
+            result.mass_kg = plan.native.mass_at(result.t_s)
         return result
 
 

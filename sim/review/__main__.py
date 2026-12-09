@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
@@ -55,10 +56,11 @@ def main(argv: list[str] | None = None) -> int:
     query_group.add_argument("--scientific", help="One scientific evidence request as JSON.")
     query_group.add_argument("--scientific-schema", action="store_true", help="Print the scientific request schema.")
     query_group.add_argument("--query", "-q", help="Read-only SELECT query to run.")
-    query_group.add_argument("--saved-query", help="Named built-in review query to run.")
+    query_group.add_argument("--saved-query", help="Named built-in or workflow-local review query to run.")
     query_group.add_argument("--manifest", action="store_true", help="Print workflow review manifest summary.")
     query_group.add_argument("--list-artifacts", action="store_true", help="List workflow review artifacts.")
-    parser.add_argument("--list-saved-queries", action="store_true", help="List built-in saved review queries and exit.")
+    query_group.add_argument("--products", action="store_true", help="Discover review products and their read-only inspection routes as JSON.")
+    query_group.add_argument("--list-saved-queries", action="store_true", help="List built-in and workflow-local named review queries available in the output store.")
     parser.add_argument("--max-rows", type=int, default=50, help="Maximum rows to print.")
     parser.add_argument(
         "--max-vm-steps",
@@ -89,8 +91,31 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(str(exc))
         print(json.dumps(result, sort_keys=True, allow_nan=False))
         return 0
+    if args.products:
+        from sim.review import discover_review_products
+
+        if not args.output_dir:
+            parser.error("output_dir is required for product discovery")
+        try:
+            products = discover_review_products(args.output_dir)
+        except (OSError, ValueError) as exc:
+            print(f"review product discovery failed: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(products, sort_keys=True, allow_nan=False))
+        return 0
     if args.list_saved_queries:
-        for item in list_saved_review_queries():
+        queries = list_saved_review_queries()
+        if args.output_dir:
+            try:
+                with ReviewWorkspace.open(args.output_dir) as workspace:
+                    queries = list_saved_review_queries(workspace=workspace)
+            except (ReviewStoreNotFoundError, ReviewQueryError) as exc:
+                print(f"review query discovery failed: {exc}", file=sys.stderr)
+                return 2
+        if args.json:
+            print(json.dumps({"queries": [asdict(item) for item in queries]}, indent=2))
+            return 0
+        for item in queries:
             tables = ",".join(item.source_tables)
             print(f"{item.name}: {item.description} [{item.maturity}; tables={tables}]")
         return 0
@@ -116,25 +141,20 @@ def main(argv: list[str] | None = None) -> int:
 
     sql = args.query
     saved_query = None
-    if args.saved_query:
-        saved_query = get_saved_review_query(args.saved_query)
-        if saved_query is None:
-            print(
-                f"unknown saved review query: {args.saved_query}; "
-                "run `python -m sim.review --list-saved-queries` to discover supported names",
-                file=sys.stderr,
-            )
-            return 2
-        sql = saved_query.sql
-    if not sql:
+    if not sql and not args.saved_query:
         parser.error("one of --query, --saved-query, or --list-saved-queries is required")
     if not args.output_dir:
         parser.error("output_dir is required when running a query")
 
     try:
         with ReviewWorkspace.open(Path(args.output_dir)) as workspace:
-            if saved_query is not None:
-                sql = saved_query.for_workspace(workspace).sql
+            if args.saved_query:
+                saved_query = get_saved_review_query(args.saved_query, workspace=workspace)
+                if saved_query is None:
+                    raise ReviewQueryError(
+                        f"Unknown saved review query {args.saved_query!r}. Use --list-saved-queries on this output."
+                    )
+                sql = saved_query.sql
             max_vm_steps = (
                 max(int(args.max_vm_steps), 1)
                 if args.max_vm_steps is not None

@@ -20,20 +20,89 @@ class Quantity:
     units: str
     definition: str
     frame_dependent: bool = True
+    # Planetary native coordinates are meaningful only with the recorded
+    # primary, NAIF origin, axes and numeric representation.  Keeping this
+    # separate from ``frame_dependent`` lets Earth paths retain their older
+    # frame/frame-model contract while native body-centred evidence gets the
+    # stronger origin guard below.
+    origin_dependent: bool = False
 
 
 QUANTITIES = {
-    quantity.column: quantity
-    for quantity in (
-        *(Quantity("object_state", f"pos_{axis}_eci_km", "km", f"Cartesian position {axis.upper()} component")
-          for axis in "xyz"),
-        *(Quantity("object_state", f"vel_{axis}_eci_km_s", "km/s", f"Cartesian velocity {axis.upper()} component")
-          for axis in "xyz"),
-        Quantity("object_orbital_elements", "radius_km", "km", "Recorded position magnitude", False),
-        Quantity("object_orbital_elements", "speed_km_s", "km/s", "Recorded velocity magnitude", False),
+    quantity_id: quantity
+    for quantity_id, quantity in (
+        *(
+            (f"pos_{axis}_eci_km", Quantity(
+                "object_state", f"pos_{axis}_eci_km", "km", f"Cartesian position {axis.upper()} component"
+            ))
+            for axis in "xyz"
+        ),
+        *(
+            (f"vel_{axis}_eci_km_s", Quantity(
+                "object_state", f"vel_{axis}_eci_km_s", "km/s", f"Cartesian velocity {axis.upper()} component"
+            ))
+            for axis in "xyz"
+        ),
+        ("radius_km", Quantity("object_orbital_elements", "radius_km", "km", "Recorded position magnitude", False)),
+        ("speed_km_s", Quantity("object_orbital_elements", "speed_km_s", "km/s", "Recorded velocity magnitude", False)),
+        ("resource_temperature_k", Quantity(
+            "spacecraft_resources", "temperature_k", "K", "Recorded spacecraft resource temperature", False
+        )),
+        ("resource_battery_soc", Quantity(
+            "spacecraft_resources", "battery_soc", "1", "Recorded battery state of charge", False
+        )),
+        ("resource_battery_energy_wh", Quantity(
+            "spacecraft_resources", "battery_energy_wh", "Wh", "Recorded battery energy", False
+        )),
+        ("resource_load_demand_w", Quantity(
+            "spacecraft_resources", "load_demand_w", "W", "Recorded spacecraft load demand", False
+        )),
+        ("resource_load_served_w", Quantity(
+            "spacecraft_resources", "load_served_w", "W", "Recorded spacecraft load served", False
+        )),
+        ("resource_unmet_load_w", Quantity(
+            "spacecraft_resources", "unmet_load_w", "W", "Recorded unmet spacecraft load", False
+        )),
+        *(
+            (f"{axis}_inertial_km", Quantity(
+                "planetary_state", f"{axis}_inertial_km", "km",
+                f"Planetary native inertial position {axis.upper()} component",
+                True, True,
+            ))
+            for axis in "xyz"
+        ),
+        *(
+            (f"v{axis}_inertial_km_s", Quantity(
+                "planetary_state", f"v{axis}_inertial_km_s", "km/s",
+                f"Planetary native inertial velocity {axis.upper()} component",
+                True, True,
+            ))
+            for axis in "xyz"
+        ),
+        ("altitude_km", Quantity(
+            "planetary_state", "altitude_km", "km", "Planetary primary-relative altitude", True, True
+        )),
+        *(
+            (f"accel_{axis}_inertial_km_s2", Quantity(
+                "planetary_thrust", f"accel_{axis}_inertial_km_s2", "km/s^2",
+                f"Interval-averaged applied acceleration along planetary inertial {axis.upper()}", True, True,
+            ))
+            for axis in "xyz"
+        ),
     )
 }
-_UNITS = {"km": ("length", 1000), "m": ("length", 1), "km/s": ("speed", 1000), "m/s": ("speed", 1)}
+_UNITS = {
+    "1": ("dimensionless", 1),
+    "K": ("temperature", 1),
+    "W": ("power", 1),
+    "Wh": ("energy", 1),
+    "km": ("length", 1000),
+    "m": ("length", 1),
+    "km/s": ("speed", 1000),
+    "m/s": ("speed", 1),
+    "km/s^2": ("acceleration", 1000),
+    "m/s^2": ("acceleration", 1),
+}
 
 
 def _object(properties, required):
@@ -53,6 +122,8 @@ def operation_schema():
         "source": {**label, "description": "Attribution for a supplied value; e.g. user question or dataset identifier."},
         "value": number, "units": units, "quantity_id": quantity, "object_id": label,
         "frame": label, "frame_model": label, "epoch_jd_utc": number,
+        "central_body": label, "origin_center_id": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
+        "inertial_axes": label,
     }, ("source", "value", "units", "quantity_id", "object_id", "epoch_jd_utc"))
     variants = {
         "describe": ({}, ()),
@@ -127,6 +198,82 @@ def _frame(workspace, columns, object_id):
         rows = _rows(workspace, f"SELECT {', '.join(fields)} FROM {table} {where} LIMIT 2", parameters)
         return rows[0] if len(rows) == 1 else {}
 
+    # Native non-Earth runs retain their body-centred state in a separate
+    # table.  Resolve the environment and the per-sample identity together;
+    # neither a bare ``planetary_inertial`` label nor a single environment row
+    # is enough to establish what the coordinates mean.  The writer stores
+    # these values as SQLite REALs, so receipts state the numeric precision
+    # explicitly instead of making downstream consumers infer it from a
+    # column name.
+    planetary_state_columns = columns.get("planetary_state", set())
+    planetary_environment_columns = columns.get("planetary_environment", set())
+    if planetary_state_columns:
+        required_state = {"object_id", "origin_center_id", "inertial_axes"}
+        required_environment = {"central_body", "origin_center_id", "inertial_axes"}
+        if required_state <= planetary_state_columns and required_environment <= planetary_environment_columns:
+            environment_rows = _rows(
+                workspace,
+                "SELECT central_body, origin_center_id, inertial_axes FROM planetary_environment LIMIT 2",
+            )
+            state_rows = _rows(
+                workspace,
+                "SELECT DISTINCT origin_center_id, inertial_axes FROM planetary_state WHERE object_id = ? LIMIT 2",
+                (object_id,),
+            )
+            if len(environment_rows) != 1:
+                raise _Unavailable(
+                    "planetary_coordinate_metadata_missing",
+                    "Select a planetary review store with one explicit environment identity.",
+                    environment_rows=len(environment_rows),
+                )
+            environment = environment_rows[0]
+            if (not isinstance(environment["origin_center_id"], int)
+                    or any(not isinstance(environment[key], str) or not environment[key].strip()
+                           for key in ("central_body", "inertial_axes"))):
+                raise _Unavailable(
+                    "planetary_coordinate_metadata_missing",
+                    "Restore the recorded central body, origin and inertial axes.",
+                    environment=environment,
+                )
+            if len(state_rows) > 1:
+                raise _Unavailable(
+                    "conflicting_coordinate_metadata",
+                    "Select a planetary object whose saved samples share one origin and inertial-axis definition.",
+                    object_id=object_id,
+                    samples=state_rows,
+                )
+            if state_rows and (
+                state_rows[0]["origin_center_id"] != environment["origin_center_id"]
+                or state_rows[0]["inertial_axes"] != environment["inertial_axes"]
+            ):
+                raise _Unavailable(
+                    "conflicting_coordinate_metadata",
+                    "Restore the planetary review store with matching state and environment coordinate metadata.",
+                    object_id=object_id,
+                    state=state_rows[0],
+                    environment=environment,
+                )
+            state_frame = lookup("object_state_frame", ("state_frame",), "WHERE object_id = ?", (object_id,))
+            return {
+                "frame": state_frame.get("state_frame") or "planetary_inertial",
+                "frame_model": None,
+                "time_scale_model": None,
+                "central_body": environment["central_body"],
+                "origin_center_id": environment["origin_center_id"],
+                "inertial_axes": environment["inertial_axes"],
+                "precision": "float64",
+                "provenance": {
+                    "kind": "planetary_native_state",
+                    "environment": environment,
+                },
+            }
+        raise _Unavailable(
+            "planetary_coordinate_metadata_missing",
+            "Select a planetary review store with central-body and inertial-axis provenance.",
+            missing_environment_columns=sorted(required_environment - planetary_environment_columns),
+            missing_state_columns=sorted(required_state - planetary_state_columns),
+        )
+
     label = lookup("object_state_frame", ("state_frame",), "WHERE object_id = ?", (object_id,))
     frame = lookup("frame_provenance", ("model", "legacy_frame_model", "time_scale_model",
                                          "polar_motion_applied", "nutation_corrections_applied"))
@@ -141,20 +288,54 @@ def _frame(workspace, columns, object_id):
             "time_scale_model": frame.get("time_scale_model"), "provenance": {**frame, **propagation}}
 
 
-def _catalog(workspace, columns, ids):
+def _catalog(workspace, columns, ids, object_id):
     stored = workspace.schema().get("tables", {})
     result = {}
+    table_has_rows = {}
     for identifier in ids:
         q = QUANTITIES[identifier]
         metadata = next((c for c in stored.get(q.table, {}).get("columns", []) if c["name"] == q.column), {})
-        recorded_units = metadata.get("unit")
-        available = {"sample_index", "time_s", "object_id", q.column} <= columns.get(q.table, set())
+        effective_units = metadata.get("effective_unit", metadata.get("unit"))
+        stored_units = metadata.get("stored_unit", metadata.get("unit"))
+        table_columns = columns.get(q.table, set())
+        required = {"time_s", "object_id", q.column}
+        if q.table == "object_state" or q.table == "object_orbital_elements":
+            required.add("sample_index")
+        available = required <= table_columns
+        if available:
+            # A catalog only needs to distinguish an empty table from one with
+            # recorded evidence.  Keep this bounded and cache it because a
+            # source table commonly contributes several quantities.
+            if q.table not in table_has_rows:
+                query = f"SELECT 1 AS present FROM {q.table}"
+                args = ()
+                if object_id is not None:
+                    query += " WHERE object_id = ?"
+                    args = (object_id,)
+                table_has_rows[q.table] = bool(_rows(workspace, query + " LIMIT 1", args))
+        availability = (
+            "column_unavailable"
+            if not available
+            else "column_present_no_rows"
+            if not table_has_rows[q.table]
+            else "column_present"
+        )
         result[identifier] = {
             "definition": q.definition, "units": q.units, "value_type": "finite_number",
             "table": q.table, "column": q.column, "frame_dependent": q.frame_dependent,
-            "recorded_unit": recorded_units,
-            "availability": ("metadata_conflict" if recorded_units and recorded_units != q.units
-                             else "column_present" if available else "column_unavailable"),
+            "origin_dependent": q.origin_dependent,
+            "coordinate_kind": "planetary_native" if q.origin_dependent else "earth_or_frame_neutral",
+            # ``recorded_unit`` remains the compatibility field and now means
+            # the effective unit used for the read. Legacy OEL sidecars expose
+            # the untouched value separately so a repaired unit never hides
+            # its provenance. Unrecognized/caller-owned metadata is left
+            # untouched and therefore continues to report conflicts here.
+            "recorded_unit": effective_units,
+            "effective_unit": effective_units,
+            "stored_unit": stored_units,
+            "unit_provenance": metadata.get("unit_provenance", "sidecar"),
+            "unit_corrected": bool(metadata.get("unit_corrected", False)),
+            "availability": ("metadata_conflict" if effective_units and effective_units != q.units else availability),
             "value_origin": "recorded_simulation_review",
         }
     return result
@@ -169,10 +350,22 @@ def _selection(workspace, source, request, catalog, frame, object_id):
     if any(c["availability"] != "column_present" for c in catalog.values()):
         raise _Unavailable("quantity_unavailable", "Inspect the registered quantity's recorded columns and metadata.",
                            availability={key: c["availability"] for key, c in catalog.items()})
-    fields = ", ".join(["object_id", "sample_index", "time_s", *(q.column for q in quantities)])
+    table_columns = {field["name"] for field in workspace.table_columns().get(table, [])}
+    has_sample_index = "sample_index" in table_columns
+    fields_list = ["object_id", "time_s", *(q.column for q in quantities)]
+    if has_sample_index:
+        fields_list.insert(1, "sample_index")
+    if any(q.origin_dependent for q in quantities):
+        # Keep the row self-describing as well as the receipt-level context.
+        # Older stores may lack one of the coordinate identity columns.
+        fields_list.extend(field for field in ("origin_center_id", "inertial_axes") if field in table_columns)
+    fields = ", ".join(fields_list)
     base = f"SELECT {fields} FROM {table} WHERE object_id = ?"
 
-    def sample(where, value, order="time_s ASC, sample_index ASC"):
+    ascending_order = "time_s ASC, sample_index ASC" if has_sample_index else "time_s ASC"
+    descending_order = "time_s DESC, sample_index ASC" if has_sample_index else "time_s DESC"
+
+    def sample(where, value, order=ascending_order):
         rows = _rows(workspace, f"{base} AND {where} ORDER BY {order} LIMIT 2", (object_id, value))
         if len(rows) == 2 and rows[0]["time_s"] == rows[1]["time_s"]:
             raise _Unavailable("ambiguous_sample", "Choose an explicit recorded sample index.",
@@ -180,7 +373,7 @@ def _selection(workspace, source, request, catalog, frame, object_id):
         return rows[0] if rows else None
 
     def neighbors(time):
-        before = sample("time_s <= ?", time, "time_s DESC, sample_index ASC")
+        before = sample("time_s <= ?", time, descending_order)
         after = sample("time_s >= ?", time)
         return [r for r in (before, after if after != before else None) if r is not None]
 
@@ -204,11 +397,18 @@ def _selection(workspace, source, request, catalog, frame, object_id):
                                samples=summary["samples"], values_present=summary["values_present"])
         direction = "ASC" if request["direction"] == "min" else "DESC"
         tie = "ASC" if request["tie"] == "earlier" else "DESC"
+        tie_order = ", sample_index ASC" if has_sample_index else ""
         rows = _rows(workspace, f"SELECT {fields} FROM {table}{where} "
-                     f"ORDER BY {column} {direction}, time_s {tie}, sample_index ASC LIMIT 1", args)
+                     f"ORDER BY {column} {direction}, time_s {tie}{tie_order} LIMIT 1", args)
         scope.update(start_s=start, stop_s=stop, inclusive=True, tie=request["tie"], **summary)
     elif operation in {"exact", "difference"}:
         if "sample_index" in request:
+            if not has_sample_index:
+                raise _Unavailable(
+                    "sample_index_unavailable",
+                    "Select an exact recorded time for this quantity; its source table has no sample index.",
+                    table=table,
+                )
             rows = _rows(workspace, f"{base} AND sample_index = ? LIMIT 2", (object_id, request["sample_index"]))
             if len(rows) > 1:
                 raise _Unavailable("ambiguous_sample", "Inspect the duplicate recorded sample identity.")
@@ -246,6 +446,29 @@ def _selection(workspace, source, request, catalog, frame, object_id):
     for row in rows:
         if not _finite(row["time_s"]) or not all(_finite(row[q.column]) for q in quantities):
             raise _Unavailable("incomplete_quantity", "Inspect the missing or nonfinite recorded sample values.")
+        if any(q.origin_dependent for q in quantities):
+            if (frame.get("central_body") is None
+                    or not all(field in row for field in ("origin_center_id", "inertial_axes"))):
+                raise _Unavailable(
+                    "planetary_coordinate_metadata_missing",
+                    "Select a planetary native-state row with explicit origin and inertial axes.",
+                )
+            if (
+                row["origin_center_id"] != frame.get("origin_center_id")
+                or row["inertial_axes"] != frame.get("inertial_axes")
+            ):
+                raise _Unavailable(
+                    "conflicting_coordinate_metadata",
+                    "Select a planetary native-state row matching its recorded environment identity.",
+                    row_origin_center_id=row["origin_center_id"],
+                    context_origin_center_id=frame.get("origin_center_id"),
+                    row_inertial_axes=row["inertial_axes"],
+                    context_inertial_axes=frame.get("inertial_axes"),
+                )
+            row.update(
+                central_body=frame.get("central_body"),
+                precision=frame.get("precision"),
+            )
         row["epoch_jd_utc"] = initial + row["time_s"] / 86400 if initial is not None else None
         row["sample_sha256"] = _sha(row)
     if operation == "difference":
@@ -256,15 +479,51 @@ def _selection(workspace, source, request, catalog, frame, object_id):
 def _difference(request, row, quantity, frame):
     reference = request.get("reference")
     if reference is None:
-        raise _Unavailable("reference_missing", "Supply the attributed reference value, units, object, frame and epoch.")
-    if reference["quantity_id"] != quantity.column or reference["object_id"] != row["object_id"]:
+        raise _Unavailable("reference_missing", "Supply the attributed reference value, units, object, coordinate context and epoch.")
+    quantity_id = str(request["quantity_ids"][0])
+    if reference["quantity_id"] not in {quantity_id, quantity.column} or reference["object_id"] != row["object_id"]:
         raise _Unavailable("reference_quantity_mismatch", "Supply a reference for the same physical quantity and object.")
     if row["epoch_jd_utc"] is None:
         raise _Unavailable("epoch_metadata_missing", "Select a run with a recorded absolute UTC epoch.")
     if reference["epoch_jd_utc"] != row["epoch_jd_utc"]:
         raise _Unavailable("reference_epoch_mismatch", "Supply a reference at the selected saved UTC epoch.",
                            saved_epoch_jd_utc=row["epoch_jd_utc"])
-    if quantity.frame_dependent:
+    if quantity.origin_dependent:
+        # A planetary position, velocity, or altitude is not portable on its
+        # numeric value alone.  Require the physical identity components in
+        # the caller-supplied operand and compare them to the source
+        # environment before doing unit arithmetic.  Numeric precision stays
+        # source provenance: an independently supplied reference may use a
+        # different representation without changing its physical frame.
+        required_context = ("central_body", "origin_center_id", "inertial_axes")
+        missing = [field for field in required_context if reference.get(field) in (None, "")]
+        if missing or any(frame.get(field) in (None, "") for field in required_context):
+            raise _Unavailable(
+                "reference_coordinate_context_missing" if missing else "coordinate_context_missing",
+                "Supply explicit central body, origin_center_id and inertial_axes for both operands.",
+                missing=missing,
+                saved_context={field: frame.get(field) for field in required_context},
+            )
+        mismatches = {
+            field: {"saved": frame.get(field), "reference": reference.get(field)}
+            for field in required_context
+            if frame.get(field) != reference.get(field)
+        }
+        if mismatches:
+            code = "reference_origin_mismatch" if "origin_center_id" in mismatches else "reference_coordinate_context_mismatch"
+            raise _Unavailable(
+                code,
+                "Supply reference evidence from the same planetary body, origin and inertial axes.",
+                mismatches=mismatches,
+            )
+        # Planetary stores identify their native inertial axes directly.  If a
+        # caller also supplies the legacy frame fields, honor them; otherwise
+        # the explicit native context above is the complete frame identity.
+        if reference.get("frame") and frame.get("frame") and reference["frame"].casefold() != frame["frame"].casefold():
+            raise _Unavailable("reference_frame_mismatch", "Supply reference evidence in the saved planetary frame.")
+        if reference.get("frame_model") and frame.get("frame_model") and reference["frame_model"].casefold() != frame["frame_model"].casefold():
+            raise _Unavailable("reference_frame_mismatch", "Supply reference evidence in the saved planetary frame model.")
+    elif quantity.frame_dependent:
         if not all((frame["frame"], frame["frame_model"], reference.get("frame"), reference.get("frame_model"))):
             raise _Unavailable("frame_metadata_missing", "Supply the recorded and reference frame and frame model.")
         if (reference["frame"].casefold(), reference["frame_model"].casefold()) != (
@@ -303,19 +562,27 @@ def scientific_evidence(workspace, request):
         columns = {table: {c["name"] for c in fields} for table, fields in workspace.table_columns().items()}
         result["source"] = _source(workspace, columns)
         ids = request.get("quantity_ids", sorted(QUANTITIES))
-        result["quantities"] = _catalog(workspace, columns, ids)
         objects = _rows(workspace, "SELECT object_id FROM objects ORDER BY object_id", limit=1024)
         object_ids = [r["object_id"] for r in objects]
         result["objects"] = object_ids
         object_id = request.get("object_id")
         if object_id is None and len(object_ids) == 1:
             object_id = object_ids[0]
+        result["quantities"] = _catalog(workspace, columns, ids, object_id)
         if object_id is None and request["operation"] != "describe":
             raise _Unavailable("object_ambiguous", "Choose the exact object from the recorded inventory.", objects=object_ids)
         if object_id is not None and object_id not in object_ids:
             raise _Unavailable("object_not_recorded", "Choose an object from the recorded inventory.", objects=object_ids)
         if object_id is not None:
-            result["coordinate_context"] = _frame(workspace, columns, object_id)
+            if any(QUANTITIES[key].frame_dependent for key in ids):
+                result["coordinate_context"] = _frame(workspace, columns, object_id)
+            else:
+                result["coordinate_context"] = {
+                    "frame": None,
+                    "frame_model": None,
+                    "time_scale_model": None,
+                    "provenance": {"kind": "frame_independent_quantity"},
+                }
         if request["operation"] != "describe":
             result["rows"], result["sampling"] = _selection(
                 workspace, result["source"], request, result["quantities"], result["coordinate_context"], object_id

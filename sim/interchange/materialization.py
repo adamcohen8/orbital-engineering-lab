@@ -214,6 +214,9 @@ def materialize_ogp(
     logical_scenario_path: str | Path | None = None,
     logical_manifest_path: str | Path | None = None,
     logical_output_dir: str | Path | None = None,
+    logical_product_path: str | Path | None = None,
+    validation_path_policy: Any | None = None,
+    source_digest_reader: Any | None = None,
     trust_plugins: bool = False,
     overwrite: bool = False,
 ) -> dict[str, Any]:
@@ -241,6 +244,11 @@ def materialize_ogp(
         if logical_output_dir is not None
         else Path(output_dir).expanduser().resolve()
     )
+    logical_source = (
+        Path(logical_product_path).expanduser().resolve()
+        if logical_product_path is not None
+        else product_path
+    )
     _ensure_distinct_materialization_paths(
         (("source product", product_path), ("scenario", destination), ("manifest", manifest_target)),
         OGPMaterializationError,
@@ -248,13 +256,24 @@ def materialize_ogp(
     if not str(scenario_name or "").strip() or float(duration_s) <= 0.0 or float(dt_s) <= 0.0:
         raise OGPMaterializationError("scenario_name must be non-empty and duration_s/dt_s must be positive.")
     product = load_interchange_document(product_path)
-    report = validate_product(product, source_path=product_path)
+    report = validate_product(
+        product,
+        source_path=logical_source,
+        source_digest_reader=source_digest_reader,
+    )
     created = _now_utc()
     source_id = str(product.get("product_id", "") or "")
+    source_hash = (
+        source_digest_reader(logical_source)
+        if source_digest_reader is not None
+        else sha256_file(product_path)
+    )
+    if not isinstance(source_hash, str) or len(source_hash) != 64:
+        raise OGPMaterializationError("The OGP source product digest could not be bound to its retained snapshot.")
     base = _manifest_base(
         created_utc=created,
         source_id=source_id,
-        source_hash=sha256_file(product_path),
+        source_hash=source_hash,
         product=product,
         scenario_name=scenario_name,
         destination=logical_destination,
@@ -303,6 +322,7 @@ def materialize_ogp(
         logical_destination=logical_destination,
         logical_manifest_target=logical_manifest_target,
         logical_output_dir=logical_output,
+        validation_path_policy=validation_path_policy,
         base_manifest=base,
         product_report=report.to_dict(),
         output_kind="ogp_scenario",

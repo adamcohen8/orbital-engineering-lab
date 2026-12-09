@@ -1698,6 +1698,7 @@ def public_contracts_for_profile(profile: str) -> tuple[ToolContract, ...]:
 
     from integrations.oel_mcp.fswdk_registry import FSWDK_TOOL_CONTRACTS
     from integrations.oel_mcp.local_analytics_registry import LOCAL_ANALYTICS_CONTRACTS
+    from integrations.oel_mcp.local_tool_families import CONTRACTS as domain_contracts
     from integrations.oel_mcp.od_registry import OD_TOOL_CONTRACTS
     from integrations.oel_mcp.twin_registry import TWIN_TOOL_CONTRACTS
 
@@ -1720,7 +1721,7 @@ def public_contracts_for_profile(profile: str) -> tuple[ToolContract, ...]:
             limits={**contract.limits, "entitlement_required": False},
         )
         for contract in local
-    )
+    ) + domain_contracts
 
 
 def public_contract_map(profile: str) -> dict[str, ToolContract]:

@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from sim.execution.run_lifecycle import service as lifecycle_service
 from sim.execution.run_lifecycle import store as lifecycle_store
 from sim.execution.run_lifecycle.models import (
     InvalidTransitionError,
@@ -25,6 +26,7 @@ from sim.execution.run_lifecycle.runner import prepare_foreground_run, run_foreg
 from sim.execution.run_lifecycle.service import await_run, inspect_run, reconcile_stale_run
 from sim.execution.run_lifecycle.store import LifecycleStore, _RunLock
 from sim.resource_limits import ResourceEstimate
+from sim.security import SecureReadChanged
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -222,6 +224,36 @@ def test_await_timeout_is_bounded_and_does_not_mutate_state(tmp_path: Path) -> N
         await_run(store, run_id, timeout_s=3600.1)
 
 
+def test_await_transient_manifest_observation_respects_zero_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path)
+    run_id, _ = _create(store)
+
+    def always_changed(_: str) -> object:
+        raise SecureReadChanged("synthetic concurrent manifest publication")
+
+    monkeypatch.setattr(store, "read_manifest", always_changed)
+    monkeypatch.setattr(
+        lifecycle_service.time,
+        "sleep",
+        lambda _: pytest.fail("zero-timeout observation must not sleep"),
+    )
+
+    result = await_run(
+        store,
+        run_id,
+        timeout_s=0.0,
+        monotonic=lambda: 0.0,
+        sleep=lambda _: pytest.fail("zero-timeout observation must not sleep"),
+    )
+
+    assert result.outcome == "observer_error"
+    assert result.wait_observed_s == 0.0
+    assert result.error is not None
+    assert result.error["code"] == "observer_error"
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf")])
 def test_await_rejects_nonfinite_wait_parameters(tmp_path: Path, value: float) -> None:
     store = _store(tmp_path)
@@ -339,6 +371,50 @@ def test_lost_owner_wakes_read_only_await_then_reconciles_interrupted(tmp_path: 
     repeated = reconcile_stale_run(store, run_id, process_alive=lambda _: False)
     assert repeated.outcome == "already_terminal"
     assert repeated.run_state_changed is False
+
+
+def test_reconcile_persistent_transient_owner_read_is_stable_observer_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = _store(tmp_path)
+    run_id, _ = _create(store)
+    store.create_owner(
+        run_id,
+        owner_token="transient-owner",
+        pid=999999,
+        host_sha256=local_host_sha256(),
+        heartbeat_interval_s=1.0,
+        stale_after_s=15.0,
+    )
+    store.transition(
+        run_id,
+        RunState.STARTING,
+        phase=RunPhase.MATERIALIZING,
+        event="starting",
+    )
+    store.transition(
+        run_id,
+        RunState.RUNNING,
+        phase=RunPhase.EXECUTING,
+        event="running",
+    )
+
+    attempts = 0
+
+    def always_changed(_: str) -> object:
+        nonlocal attempts
+        attempts += 1
+        raise SecureReadChanged("synthetic concurrent owner publication")
+
+    monkeypatch.setattr(store, "read_owner", always_changed)
+
+    result = reconcile_stale_run(store, run_id, process_alive=lambda _: False)
+
+    assert result.outcome == "observer_error"
+    assert result.error is not None
+    assert result.error["code"] == "observer_error"
+    assert attempts == 4
+    assert store.read_manifest(run_id).state is RunState.RUNNING
 
 
 def test_malformed_owner_nonfinite_heartbeat_is_reported_without_raw_json_error(tmp_path: Path) -> None:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import platform
@@ -451,6 +452,16 @@ def _run_sdk_lifecycle(root: Path, python_executable: Path) -> dict[str, Any]:
                 tools = await client.list_tools(cache_mode="reload")
                 listed_resources = await client.list_resources(cache_mode="reload")
                 operator_guide = await client.read_resource("oel://docs/operator-guide/v1", cache_mode="reload")
+                transfer = root / "examples" / "trajectory_targeting" / "hohmann_apoapsis.json"
+                validated = await client.call_tool(
+                    "oel.trajectory_design.validate.v1",
+                    {"problem_path": str(transfer), "handling": {"marking": "PUBLIC", "release_scope": "public"}},
+                )
+                envelope = validated.structured_content or {}
+                transfer_bound = (
+                    envelope.get("status") == "completed"
+                    and (envelope.get("result") or {}).get("source_sha256") == hashlib.sha256(transfer.read_bytes()).hexdigest()
+                )
                 sessions.append(
                     {
                         "session": index + 1,
@@ -458,6 +469,7 @@ def _run_sdk_lifecycle(root: Path, python_executable: Path) -> dict[str, Any]:
                         "tool_ids": [tool.name for tool in tools.tools],
                         "resource_uris": [resource.uri for resource in listed_resources.resources],
                         "operator_guide_read": bool(operator_guide.contents),
+                        "transfer_source_verified": transfer_bound,
                         "cancelled_request": cancelled_request,
                     }
                 )
@@ -465,7 +477,7 @@ def _run_sdk_lifecycle(root: Path, python_executable: Path) -> dict[str, Any]:
             sessions[0]["cancelled_request"]
             and all(tuple(row["tool_ids"]) == PUBLIC_TOOL_IDS for row in sessions)
             and all(tuple(row["resource_uris"]) == PUBLIC_RESOURCE_URIS for row in sessions)
-            and all(row["operator_guide_read"] for row in sessions)
+            and all(row["operator_guide_read"] and row["transfer_source_verified"] for row in sessions)
             and all(row["protocol_revision"] == MCP_SDK_PROTOCOL_VERSION for row in sessions)
         )
         return {

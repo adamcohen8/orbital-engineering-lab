@@ -283,6 +283,11 @@ impl Ephemeris {
         })
     }
     pub(crate) fn position(&self, target: i64, time: f64) -> Result<[f64; 3], String> {
+        let state = self.state(target, time)?;
+        Ok([state[0], state[1], state[2]])
+    }
+    pub(crate) fn state(&self, target: i64, time: f64) -> Result<[f64; 6], String> {
+        if !time.is_finite() { return Err("invalid ephemeris time".into()); }
         let index = self
             .targets
             .iter()
@@ -299,12 +304,9 @@ impl Ephemeris {
         let dt = self.times[upper] - self.times[lower];
         let u = (time - self.times[lower]) / dt;
         let values = &self.states[index];
-        Ok(std::array::from_fn(|i| {
-            (2. * u.powi(3) - 3. * u.powi(2) + 1.) * values[6 * lower + i]
-                + (u.powi(3) - 2. * u.powi(2) + u) * dt * values[6 * lower + 3 + i]
-                + (-2. * u.powi(3) + 3. * u.powi(2)) * values[6 * upper + i]
-                + (u.powi(3) - u.powi(2)) * dt * values[6 * upper + 3 + i]
-        }))
+        let left = values[6 * lower..6 * lower + 6].try_into().unwrap();
+        let right = values[6 * upper..6 * upper + 6].try_into().unwrap();
+        Ok(crate::conjunction::hermite(left, right, dt, u))
     }
 }
 
@@ -546,7 +548,11 @@ pub struct Stage {
     pub diagnostics: [f64; 4],
     pub components: Vec<[f64; 3]>,
 }
+// Half-open J2000 burn interval, vector in newtons or m/s², Isp zero for
+// prescribed acceleration. Mass has an exact solution on each constant-thrust arc.
+pub(crate) type Burn = (f64, f64, [f64; 3], f64);
 pub struct Plan {
+    burns: Vec<Burn>,
     s: [f64; 12],
     pub(crate) schwarzschild: bool,
     pub(crate) thermal: Option<ThermalRecoil>,
@@ -605,6 +611,7 @@ impl Plan {
         }
         let result = Self {
             s,
+            burns: Vec::new(),
             schwarzschild: false,
             thermal: None,
             seasonal: None,
@@ -633,7 +640,38 @@ impl Plan {
         }
         Ok(result)
     }
+    pub(crate) fn configure_burns(&mut self, burns: Vec<Burn>, dry_mass: f64) -> Result<(), String> {
+        if !dry_mass.is_finite() || dry_mass <= 0. || dry_mass > self.s[2] {
+            return Err("invalid planetary dry mass".into());
+        }
+        let mut end = 0.;
+        let mut mass = self.s[2];
+        for &(start, stop, vector, isp) in &burns {
+            if !finite(&[start, stop, isp]) || !finite(&vector) || start < end || stop <= start
+                || stop > self.s[7] || isp < 0. || !norm(vector).is_finite() {
+                return Err("invalid planetary burn interval or magnitude".into());
+            }
+            if isp > 0. { mass -= (stop-start) * norm(vector) / (9.80665 * isp); }
+            end = stop;
+        }
+        if mass < dry_mass { return Err("planetary burns exceed available propellant".into()); }
+        self.burns = burns;
+        Ok(())
+    }
+    pub(crate) fn mass_at(&self, t: f64) -> f64 {
+        self.burns.iter().filter(|b| b.3 > 0.).fold(self.s[2], |m, b| {
+            m - (t-b.0).clamp(0., b.1-b.0) * norm(b.2) / (9.80665*b.3)
+        })
+    }
+    pub(crate) fn center_state(&self, target: i64, t: f64) -> Result<[f64; 6], String> {
+        if !t.is_finite() || t < 0. || t > self.s[7] { return Err("epoch outside plan".into()); }
+        if target == self.center { return Ok([0.; 6]); }
+        self.ephemeris.state(target, tdb(self.s[6] + t).0)
+    }
     pub fn stage(&self, t: f64, x: [f64; 6]) -> Result<Stage, String> {
+        self.stage_on_arc(t, x, self.burns.iter().find(|b| b.0 <= t && t < b.1))
+    }
+    fn stage_on_arc(&self, t: f64, x: [f64; 6], burn: Option<&Burn>) -> Result<Stage, String> {
         if !t.is_finite() || t < 0. || t > self.s[7] + 1e-8 || !finite(&x) {
             return Err("planetary stage outside prepared time/state domain".into());
         }
@@ -662,8 +700,9 @@ impl Plan {
             [0.; 3],
             [0.; 3],
         ];
+        let mass = self.mass_at(t);
         if self.s[9] == 1. {
-            components[2] = relative.map(|v| -0.5 * rho * self.s[3] / self.s[2] * speed * v);
+            components[2] = relative.map(|v| -0.5 * rho * self.s[3] / mass * speed * v);
         }
         let time = tdb(self.s[6] + t).0;
         if self.s[10] == 1. {
@@ -691,7 +730,7 @@ impl Plan {
                 }
             }
             components[3] = delta.map(|v| {
-                shadow * (1361. / 299792458.) * (149597870.7 / d).powi(2) * self.s[4] / self.s[2]
+                shadow * (1361. / 299792458.) * (149597870.7 / d).powi(2) * self.s[4] / mass
                     * v
                     / d
                     / 1000.
@@ -717,6 +756,12 @@ impl Plan {
         }
         if let Some(seasonal) = &self.seasonal {
             components.push(seasonal.acceleration(r, v, distance, self.s[0])?);
+        }
+        if !self.burns.is_empty() {
+            components.push(burn.map_or([0.;3], |b| {
+                let scale = if b.3 > 0. { 0.001 / mass } else { 0.001 };
+                b.2.map(|a| a * scale)
+            }));
         }
         let acceleration = std::array::from_fn(|i| components.iter().map(|v| v[i]).sum());
         if !finite(&acceleration) {
@@ -750,8 +795,13 @@ impl Plan {
         {
             return Err("invalid planetary integration inputs".into());
         }
+        if self.burns.iter().any(|b| [b.0,b.1].iter().any(|v| *v > t && *v < t + dt - 8.*f64::EPSILON*(t+dt).abs())) {
+            return Err("planetary propagation interval crosses a burn boundary".into());
+        }
+        let middle = t + dt/2.;
+        let burn = self.burns.iter().find(|b| b.0 <= middle && middle < b.1);
         let derivative = |time: f64, state: [f64; 6]| -> Result<[f64; 6], String> {
-            let a = self.stage(time, state)?.acceleration;
+            let a = self.stage_on_arc(time, state, burn)?.acceleration;
             Ok([state[3], state[4], state[5], a[0], a[1], a[2]])
         };
         match method {
@@ -828,6 +878,19 @@ mod tests {
         assert_eq!(stage.diagnostics[2], 3000.);
     }
     #[test]
+    fn burn_boundary_uses_the_command_from_inside_each_interval() {
+        let mut p = plan(false);
+        let initial = [3996., 0., 0., 0., 3., 0.];
+        let off = p.propagate(initial, 0., 1., "rk4", 1e-12, 1e-12).unwrap().0;
+        p.configure_burns(vec![(1., 2., [2., 0., 0.], 100.)], 95.).unwrap();
+        assert_eq!(off, p.propagate(initial, 0., 1., "rk4", 1e-12, 1e-12).unwrap().0);
+        assert!(p.propagate(initial, 0., 3., "rk4", 1e-12, 1e-12).is_err());
+        assert_eq!(p.mass_at(0.), 100.);
+        assert_eq!(p.mass_at(1.5), 100. - 1. / 980.665);
+        assert_eq!(*p.stage(2., off).unwrap().components.last().unwrap(), [0.; 3]);
+    }
+
+    #[test]
     fn table_bounds_and_log_interpolation() {
         let air = Atmosphere::new((
             2,
@@ -886,6 +949,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(e.position(10, 1.).unwrap(), [1., 0., 0.]);
+        assert_eq!(e.state(10, 1.).unwrap(), [1., 0., 0., 3., 0., 0.]);
         assert!(e.position(10, 3.).is_err());
     }
 }

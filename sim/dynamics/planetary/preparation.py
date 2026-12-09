@@ -101,8 +101,8 @@ def prepare_environment(cfg):
         for resource in constants["resources"]
     )
     gravity = prepare_gravity(body, p["gravity"])
-    gf = prepare_rotation(body.body_id, p["gravity_frame"], s.initial_jd_utc, duration_s=s.duration_s)
-    af = prepare_rotation(body.body_id, p["atmosphere_frame"], s.initial_jd_utc, duration_s=s.duration_s)
+    gf = prepare_rotation(body.body_id, p["gravity_frame"], s.initial_jd_utc, duration_s=s.duration_s, assumed_tai_minus_utc_s=p.get("assumed_tai_minus_utc_s"))
+    af = prepare_rotation(body.body_id, p["atmosphere_frame"], s.initial_jd_utc, duration_s=s.duration_s, assumed_tai_minus_utc_s=p.get("assumed_tai_minus_utc_s"))
     if gravity.compiled is not None and gf.frame_id != gravity.frame_id:
         raise ValueError(
             f"Gravity frame mismatch: coefficients require {gravity.frame_id}, selected {gf.frame_id}"
@@ -203,6 +203,11 @@ def planetary_model_catalog():
                 "default": False,
             },
             "default": False,
+        },
+        "scheduled_propulsion": {
+            "setting_path": "simulator.planetary.propulsion.<object_id>",
+            "native_supported": hasattr(module().PlanetaryPlan, "mass_at"),
+            "axes": "J2000", "models": ["thrust_j2000_n", "acceleration_j2000_m_s2"],
         },
         "force_sampling": {
             "python_api": "sim.api.sample_planetary_forces", "frames": ["J2000", "RTN"],

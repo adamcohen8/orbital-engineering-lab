@@ -19,6 +19,7 @@ else:
 from sim.platform_compat import canonicalize_platform_compatibility_root
 from sim.security.input_reads import (
     DescriptorStore,
+    SecureReadChanged,
     SecureReadError,
     SecureReadRoot,
     SecureReadUnavailable,
@@ -194,6 +195,12 @@ def _read_json_object(path: Path) -> dict[str, Any]:
         value = json.loads(raw.decode("utf-8"))
     except FileNotFoundError as exc:
         raise MalformedRunStateError(f"Lifecycle JSON is missing: {path.name}.") from exc
+    except SecureReadChanged:
+        # A cooperating foreground owner may atomically publish the next
+        # manifest while an observer has the lifecycle directory open.  Keep
+        # this transient identity signal intact so the service layer can
+        # retry the observation; genuine malformed JSON remains fail-closed.
+        raise
     except (SecureReadError, OSError, UnicodeError, json.JSONDecodeError) as exc:
         raise MalformedRunStateError(f"Lifecycle JSON is unreadable: {path.name}.") from exc
     if not isinstance(value, dict):
@@ -973,6 +980,12 @@ class LifecycleStore:
                 try:
                     raw = store.read_bytes(EVENTS_NAME)
                     lines = raw.decode("utf-8").splitlines()
+                except SecureReadChanged:
+                    # Manifest commits and event publication are serialized by
+                    # the run lock, but descriptor-bound readers can still
+                    # overlap a legitimate publication.  Preserve the
+                    # transient signal for the bounded service retry.
+                    raise
                 except (FileNotFoundError, SecureReadError, UnicodeError) as exc:
                     raise MalformedRunStateError("Lifecycle event log is unreadable.") from exc
         events: list[RunEvent] = []

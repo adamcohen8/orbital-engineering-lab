@@ -171,6 +171,7 @@ def evaluate_pro_rf_closure(
     interference_bandwidth_hz: float | None = None,
     minimum_elevation_rad: float = np.deg2rad(5.0),
     maximum_range_km: float | None = None,
+    p676_table_bytes: bytes | None = None,
     numeric_backend: str = "rust",
 ) -> ProRfClosureLedger:
     """Evaluate the authoritative Pro RF closure equations for any broadcast shape."""
@@ -273,6 +274,7 @@ def evaluate_pro_rf_closure(
             profile.atmosphere,
             carrier_frequency_hz=profile.carrier_frequency_hz,
             elevation_rad=elevation[applicability],
+            p676_table_bytes=p676_table_bytes,
             numeric_backend=backend,
         )
         gaseous[applicability] = evaluated.gaseous_db
@@ -536,6 +538,7 @@ def evaluate_pro_link_budget(
     maximum_range_km: float | None = None,
     resource_limits: ResourceLimits | None = None,
     _prepared_inputs: _PreparedProLinkInputs | None = None,
+    p676_table_bytes: bytes | None = None,
     numeric_backend: str = "rust",
 ) -> ProLinkBudgetResult:
     """Evaluate a one-way Pro link from authoritative same-epoch geometry evidence."""
@@ -601,6 +604,7 @@ def evaluate_pro_link_budget(
         interference_bandwidth_hz=None if environment is None else environment.interference_bandwidth_hz,
         minimum_elevation_rad=minimum_elevation,
         maximum_range_km=maximum_range_km,
+        p676_table_bytes=p676_table_bytes,
         numeric_backend=backend,
     )
     atmospheric = rf.atmospheric_evidence

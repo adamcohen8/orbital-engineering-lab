@@ -11,7 +11,7 @@ Non-Earth primary bodies use a separate prepared Rust `PlanetaryPlan`. Omitting
 `simulator.central_body`, or selecting `earth`, preserves existing normalized
 Earth scenarios and Earth force dispatch. The new constructor is selected once;
 Earth force codes, scalar layouts, atmosphere models and derivative routines
-remain unchanged. This is deterministic serial passive trajectory propagation.
+remain unchanged. Propagation is deterministic and serial. Passive trajectories and [scheduled finite thrust](planetary-encounters.md) are supported.
 
 ## Available envelope
 
@@ -290,8 +290,7 @@ A custom `table` requires local JSON `data_path`, optional `sha256`, `body_id`,
 `density_kg_m3`, an N×3 `wind_body_m_s` array, and `altitude_domain_km` equal to
 its endpoints. Its `altitude_datum` is `radial_sphere` with `radius_km`, or
 `radial_ellipsoid`/`geodetic_ellipsoid` with `equatorial_radius_km` and
-`polar_radius_km`. Custom tables can later carry climatology selected upstream;
-the current evaluation is a fixed one-dimensional table.
+`polar_radius_km`. Custom tables can carry a fixed climatology column selected upstream. They may provide aligned positive arrays for temperature in K (`temperature_k`), pressure in Pa (`pressure_pa`) and sound speed in m/s (`sound_speed_m_s`). Supply all three together. The staged Mars launcher uses these fields for pressure-dependent propulsion and aerodynamic loads. See [the MAV ascent workflow](planetary-encounters.md#launch-the-mav-from-mars).
 
 `exponential` requires the same explicit datum and bounded altitude domain,
 positive reference density and scale height, reference altitude, and optional

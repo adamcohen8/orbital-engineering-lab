@@ -162,6 +162,24 @@ class ConfigPathPolicy:
         if must_exist and not path.is_file():
             raise FileNotFoundError(f"{purpose} file does not exist: {path}")
         self._ensure_allowed(path, roots=self.read_roots, purpose=purpose, access="read")
+        if self.require_secure_reads:
+            # ``resolve_input_file`` historically returned a pathname after a
+            # lexical policy check.  MCP lifecycle preparation also needs the
+            # no-follow descriptor check for every nested resource reference,
+            # including optional paths when they are present.  Resolve the
+            # original spelling again so a symlink cannot be normalized away
+            # before ``SecureReadRoot`` opens its parent.
+            lexical = self._resolve_lexical_path(
+                path_text,
+                base_dir=base_dir or self.config_dir,
+                purpose=purpose,
+            )
+            if lexical.is_symlink() or lexical.exists():
+                self.authorized_input_file(
+                    path_text,
+                    purpose=purpose,
+                    base_dir=base_dir or self.config_dir,
+                )
         return path
 
     def read_input_bytes(

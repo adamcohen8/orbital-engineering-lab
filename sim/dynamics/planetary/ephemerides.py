@@ -21,7 +21,7 @@ class PreparedEphemeris:
 
 
 def prepare_ephemeris(body, config, frame, start_s, end_s, targets):
-    if not targets:
+    if not targets and not config.get("data_path"):
         return None
     if config.get("model", "table") != "table":
         raise ValueError("Planetary ephemeris model must be table")

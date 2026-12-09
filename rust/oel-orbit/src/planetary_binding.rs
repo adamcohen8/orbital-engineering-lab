@@ -51,7 +51,7 @@ impl NativePlanetaryPlan {
     const SUPPORTS_SEASONAL_YARKOVSKY: bool = true;
 
     #[new]
-    #[pyo3(signature = (center, scalars, harmonic_dims, coefficients, gravity_rotation, air_rotation, atmosphere, ephemeris, third_bodies, *, schwarzschild=false, yarkovsky=None, seasonal_yarkovsky=None))]
+    #[pyo3(signature = (center, scalars, harmonic_dims, coefficients, gravity_rotation, air_rotation, atmosphere, ephemeris, third_bodies, *, schwarzschild=false, yarkovsky=None, seasonal_yarkovsky=None, propulsion=None))]
     #[allow(clippy::too_many_arguments)]
     fn new(
         center: i64,
@@ -66,6 +66,7 @@ impl NativePlanetaryPlan {
         schwarzschild: bool,
         yarkovsky: Option<crate::planetary::ThermalInput>,
         seasonal_yarkovsky: Option<crate::planetary::SeasonalInput>,
+        propulsion: Option<(Vec<crate::planetary::Burn>, f64)>,
     ) -> PyResult<Self> {
         let mut plan = Plan::new(
             center,
@@ -92,8 +93,15 @@ impl NativePlanetaryPlan {
             }
             plan.seasonal = Some(crate::planetary::SeasonalRecoil::new(input).map_err(plan_error)?);
         }
+        if let Some((burns, dry_mass)) = propulsion {
+            plan.configure_burns(burns, dry_mass).map_err(plan_error)?;
+        }
         Ok(Self { plan })
     }
+    fn center_state(&self, target: i64, t_s: f64) -> PyResult<[f64; 6]> {
+        self.plan.center_state(target, t_s).map_err(plan_error)
+    }
+    fn mass_at(&self, t_s: f64) -> f64 { self.plan.mass_at(t_s) }
     fn stage(
         &self,
         py: Python<'_>,

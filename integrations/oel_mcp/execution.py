@@ -6,6 +6,7 @@ import json
 import os
 import re
 import secrets
+from contextvars import ContextVar
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -31,6 +32,7 @@ from integrations.oel_mcp.secure_writes import (
 )
 from sim.api import SimulationWorkspace
 from sim.config import scenario_config_from_dict
+from sim.config.scenario.primitives import _load_unique_yaml
 from sim.resource_limits import apply_resource_profile_to_config_dict, estimate_resource_requirements
 from sim.security import ConfigPathPolicy
 from sim.security.sealed_mode import validate_sealed_mode
@@ -39,6 +41,69 @@ MAX_SCENARIO_BYTES = 2_000_000
 M4_RESOURCE_PROFILES = ("laptop-safe", "standard")
 EXECUTION_MANIFEST_NAME = "mcp_execution_manifest.json"
 _SAFE_ARTIFACT_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,79}$")
+
+
+_STAGED_OUTPUT_ENFORCER: ContextVar[Callable[[dict[str, int]], None] | None] = ContextVar(
+    "oel_mcp_staged_output_enforcer",
+    default=None,
+)
+_STAGED_OUTPUT_MEASUREMENT_REQUIRED: ContextVar[Callable[[], bool] | None] = ContextVar(
+    "oel_mcp_staged_output_measurement_required",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def bind_staged_output_enforcer(
+    enforcer: Callable[[dict[str, int]], None] | None,
+    *,
+    measurement_required: Callable[[], bool] | None = None,
+) -> Any:
+    """Bind the current MCP approval callback to shared staged publication."""
+
+    token = _STAGED_OUTPUT_ENFORCER.set(enforcer)
+    measurement_token = _STAGED_OUTPUT_MEASUREMENT_REQUIRED.set(measurement_required)
+    try:
+        yield enforcer
+    finally:
+        _STAGED_OUTPUT_MEASUREMENT_REQUIRED.reset(measurement_token)
+        _STAGED_OUTPUT_ENFORCER.reset(token)
+
+
+def current_staged_output_enforcer() -> Callable[[dict[str, int]], None] | None:
+    """Return the operation-local deferred output-grant callback, if any."""
+
+    return _STAGED_OUTPUT_ENFORCER.get()
+
+
+def current_staged_output_measurement_required() -> Callable[[], bool] | None:
+    """Return the operation-local output-grant activation predicate."""
+
+    return _STAGED_OUTPUT_MEASUREMENT_REQUIRED.get()
+
+
+def _staged_output_resource_metrics(transaction: SecureOutputTransaction) -> dict[str, int]:
+    """Measure one private stage through its retained descriptor before publish."""
+
+    files = transaction.staging.list_files()
+    total_bytes = 0
+    for relative in files:
+        record = transaction.staging.file_record(relative)
+        total_bytes += int(record["bytes"])
+    return {
+        "output_bytes": total_bytes,
+        "output_file_count": len(files),
+    }
+
+
+def _check_staged_output_before_publish(transaction: SecureOutputTransaction) -> None:
+    enforcer = current_staged_output_enforcer()
+    if enforcer is None:
+        return
+    measurement_required = current_staged_output_measurement_required()
+    if measurement_required is not None and not measurement_required():
+        return
+    enforcer(_staged_output_resource_metrics(transaction))
 
 
 class MCPExecutionCancelled(RuntimeError):
@@ -347,7 +412,7 @@ def prepare_scenario(
     profile = str(resource_profile).strip()
     if profile not in M4_RESOURCE_PROFILES:
         raise ValueError("M4 requires the laptop-safe or standard resource profile.")
-    raw = yaml.safe_load(raw_bytes)
+    raw = _load_unique_yaml(raw_bytes.decode("utf-8"))
     if not isinstance(raw, dict):
         raise ValueError("Scenario config must be a YAML mapping.")
     prepared = apply_resource_profile_to_config_dict(raw, profile)
@@ -533,6 +598,7 @@ def secure_staged_output(
         require_empty=require_empty,
         staging_parent=staging_parent,
         active_opid=active_opid,
+        before_publish=_check_staged_output_before_publish,
     )
 
 
@@ -772,6 +838,14 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def artifact_identity(manifest: dict[str, Any], path: Path) -> dict[str, Any]:
+    """Return the published byte identity of one artifact from its execution receipt."""
+    for record in manifest["artifact_records"]:
+        if record["path"] == str(path):
+            return {"sha256": record["sha256"], "bytes": record["bytes"]}
+    return {}
+
+
 def safe_artifact_id(value: str) -> str:
     artifact_id = str(value or "").strip()
     if not _SAFE_ARTIFACT_ID.fullmatch(artifact_id):
@@ -799,9 +873,12 @@ __all__ = [
     "ExecutionApprovalPolicy",
     "MCPExecutionCancelled",
     "PreparedScenario",
+    "bind_staged_output_enforcer",
     "bounded_config_path_policy",
     "cancellation_callback",
     "complete_manifest",
+    "current_staged_output_enforcer",
+    "current_staged_output_measurement_required",
     "ensure_new_output_dir",
     "manifest_base",
     "prepare_scenario",

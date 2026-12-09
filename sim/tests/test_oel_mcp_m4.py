@@ -667,3 +667,39 @@ def test_sdk_cancellation_reaches_execution_callback_and_finalizes_manifest(tmp_
     assert manifest["status"] == "cancelled"
     assert manifest["cancelled"] is True
     assert manifest["artifacts_complete"] is False
+
+
+def test_mcp_scenario_planning_uses_the_engine_duplicate_key_policy(tmp_path):
+    source = tmp_path / "ambiguous.yaml"
+    source.write_text("scenario_name: first\nscenario_name: second\n")
+    handler = PublicOELMCPHandlers(read_roots=(tmp_path,), write_roots=(tmp_path,))
+    result = handler.call("oel.plan_run.v1", {
+        "config_path": str(source), "output_dir": str(tmp_path / "output"),
+        "resource_profile": "laptop-safe", "handling": {"marking": "PUBLIC", "release_scope": "public"}})
+    assert result["status"] == "failed"
+    assert "duplicate" in result["error"]["message"].lower()
+
+
+def test_handler_enforces_declared_map_patterns_and_result_variants(tmp_path):
+    from integrations.oel_mcp.base_handlers import _validate_value
+    from integrations.oel_mcp.public_registry import public_contract_map
+
+    registry = public_contract_map("public_local")
+    export_args = registry["oel.io.export_table.v1"].input_schema["properties"]
+    decimals = export_args["column_decimal_places"]
+    _validate_value({"range": 2}, decimals, path="decimals")
+    _validate_value(None, decimals, path="decimals")
+    with pytest.raises(ValueError, match="supported range"):
+        _validate_value({"range": 16}, decimals, path="decimals")
+    with pytest.raises(ValueError, match="property count"):
+        _validate_value({str(i): 1 for i in range(129)}, decimals, path="decimals")
+    calibration = registry["oel.emit_relative_state_product.v1"].result_schema["properties"]["calibration_summary"]
+    _validate_value(None, calibration, path="calibration")
+    with pytest.raises(ValueError, match="exactly one"):
+        _validate_value("absent", calibration, path="calibration")
+    handlers = PublicOELMCPHandlers(read_roots=(tmp_path,))
+    with pytest.raises(ValueError, match="pattern"):
+        handlers.call("oel.trajectory_design.solve.v1", {
+            "expected_source_sha256": "invalid", "problem_path": str(tmp_path / "problem.json"),
+            "handling": {"marking": "PUBLIC", "release_scope": "public"}, "approval": {"scope": "execute", "approval_id": "run"},
+        })

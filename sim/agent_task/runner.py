@@ -7,7 +7,7 @@ import os
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import yaml
 
@@ -26,11 +26,14 @@ from sim.review import (
     ReviewQueryError,
     ReviewStoreNotFoundError,
     ReviewWorkspace,
+    discover_review_products,
     get_saved_review_query,
     load_workflow_manifest,
 )
 from sim.review.plotting import ReviewPlotArtifact, save_review_plot
+from sim.review.queries import workflow_view_queries
 from sim.security import ConfigPathPolicy
+from sim.security.input_reads import SecureReadError
 
 if TYPE_CHECKING:
     from sim.security.output_writes import OutputWriter
@@ -369,41 +372,59 @@ def inspect_output(
             if protected is None
             else ReviewWorkspace.open(outdir, protected=protected)
         )
-        effective_query_names = (
-            _default_inspection_queries(workspace)
-            if requested_query_names is None
-            else requested_query_names
-        )
-        review.update(
-            {
-                "db_path": str(workspace.db_path),
-                "tables": workspace.tables(),
-                "schema": workspace.schema(),
-                "saved_views": workspace.saved_views(),
-            }
-        )
-        review["queries"] = _run_saved_queries(
-            workspace,
-            effective_query_names,
-            max_rows=max_rows,
-            max_value_bytes=max_value_bytes,
-            max_result_bytes=max_result_bytes,
-        )
-        review["query_summary"] = _summarize_query_rows(review["queries"])
-        if not bool(review["query_summary"].get("evidence_complete", False)):
-            packet.status = "partial"
-            packet.failure_hints.append(
+        # Keep the named queries and derived-product parent identity on the
+        # same snapshot, including when a completed run is being replaced.
+        with workspace, workspace.frozen_query_batch():
+            effective_query_names = (
+                _default_inspection_queries(workspace)
+                if requested_query_names is None
+                else requested_query_names
+            )
+            review.update(
                 {
-                    "code": "review_queries_incomplete",
-                    "query_summary": dict(review["query_summary"]),
-                    "next_step": (
-                        "Run `python -m sim.review --list-saved-queries`, select a known query, "
-                        "and inspect schema columns before writing custom SQL."
-                    ),
+                    "db_path": str(workspace.db_path),
+                    "tables": workspace.tables(),
+                    "schema": workspace.schema(),
+                    "saved_views": workspace.saved_views(),
                 }
             )
-        packet.artifacts = _artifact_rows(review["queries"], output_dir=outdir)
-    except (ReviewStoreNotFoundError, ReviewQueryError, ValueError) as exc:
+            review["queries"] = _run_saved_queries(
+                workspace,
+                effective_query_names,
+                workflow_views=review["saved_views"] if requested_query_names is not None else (),
+                max_rows=max_rows,
+                max_value_bytes=max_value_bytes,
+                max_result_bytes=max_result_bytes,
+            )
+            review["query_summary"] = _summarize_query_rows(review["queries"])
+            try:
+                review["products"] = discover_review_products(
+                    outdir,
+                    protected=protected,
+                    workspace=workspace,
+                    reader=workspace.source_output_reader,
+                )
+            except (OSError, SecureReadError, ValueError) as exc:
+                review["products"] = {
+                    "schema": "oel.review.product_discovery.v1",
+                    "products": [],
+                    "product_count": 0,
+                    "error": str(exc),
+                }
+            if not bool(review["query_summary"].get("evidence_complete", False)):
+                packet.status = "partial"
+                packet.failure_hints.append(
+                    {
+                        "code": "review_queries_incomplete",
+                        "query_summary": dict(review["query_summary"]),
+                        "next_step": (
+                            "Run `python -m sim.review --list-saved-queries`, select a known query, "
+                            "and inspect schema columns before writing custom SQL."
+                        ),
+                    }
+                )
+            packet.artifacts = _artifact_rows(review["queries"], output_dir=outdir)
+    except (ReviewStoreNotFoundError, SecureReadError, ValueError) as exc:
         packet.status = "partial"
         packet.failure_hints = [hint.to_dict() for hint in diagnose_failure(str(exc), output_dir=outdir)]
         review["error"] = str(exc)
@@ -412,6 +433,19 @@ def inspect_output(
     if workflow_manifest:
         review["workflow_manifest"] = workflow_manifest
         packet.artifacts.extend(_workflow_artifacts(workflow_manifest, output_dir=outdir))
+    if "products" not in review:
+        # A standalone OD/engineering product may intentionally have no
+        # parent ``review/run.sqlite``. Keep its bounded manifest doorway
+        # discoverable even when ordinary review queries are unavailable.
+        try:
+            review["products"] = discover_review_products(outdir, protected=protected)
+        except (OSError, SecureReadError, ValueError) as exc:
+            review["products"] = {
+                "schema": "oel.review.product_discovery.v1",
+                "products": [],
+                "product_count": 0,
+                "error": str(exc),
+            }
     packet.artifact_summary = _summarize_artifacts(packet.artifacts)
     packet.review = review
     if write_packet:
@@ -422,23 +456,63 @@ def inspect_output(
 def _default_inspection_queries(workspace: ReviewWorkspace) -> tuple[str, ...]:
     """Add domain summaries only when the completed run contains that evidence."""
 
-    names = list(DEFAULT_INSPECTION_QUERIES)
     available = set(workspace.tables())
-    for table_name, query_names in (
-        (
-            "coverage_summary",
-            ("coverage_summary", "coverage_transition_summary"),
+    if "run_metadata" not in available:
+        # Standalone analysis outputs carry their own schema. Select only
+        # queries whose producer tables exist in this review database.
+        standalone_queries = (
+            "workflow_metadata", "workflow_artifacts", "iod_hypotheses",
+            "ogp_od_summary", "sequential_od_summary", "integrated_relative_od_summary",
+            "ground_od_summary",
+        )
+        if "slr_residuals" in available:
+            standalone_queries += ("slr_od_summary",)
+        applicable = tuple(
+            name for name in standalone_queries
+            if (query := get_saved_review_query(name)) and available.issuperset(query.source_tables)
+        )
+        if applicable:
+            return applicable
+    names = list(DEFAULT_INSPECTION_QUERIES)
+    summaries = {
+        "coverage_summary": ("coverage_summary", "coverage_transition_summary"),
+        "link_summary": ("directed_link_summary", "directed_link_windows"),
+        "access_chain_summary": ("access_chain_summary",),
+        "planetary_environment": ("planetary_burn_activity",),
+        "planetary_state": ("planetary_final_state",),
+        "spacecraft_resources": ("spacecraft_resource_extrema",),
+        "spacecraft_thermal_nodes": ("spacecraft_thermal_node_extrema",),
+        "ground_segment_contacts": ("ground_segment_contact_summary",),
+        "ground_segment_packets": ("ground_segment_packet_summary",),
+        "docking_samples": ("docking_peak_load",),
+        "impulsive_maneuvers": ("impulsive_maneuver_summary",),
+        "rocket_metrics": ("rocket_metric_inventory",),
+        "rocket_landing_contacts": (
+            "rocket_landing_contact_summary",
+            "rocket_landing_limit_failures",
+            "rocket_landing_leg_timeline",
         ),
-        (
-            "link_summary",
-            ("directed_link_summary", "directed_link_windows"),
-        ),
-    ):
-        if table_name not in available:
-            continue
-        result = workspace.query(f'SELECT EXISTS(SELECT 1 FROM "{table_name}" LIMIT 1) AS present', max_rows=1)
-        if result.rows and bool(result.rows[0].get("present")):
-            names.extend(query_names)
+        "reentry_metrics": ("reentry_metric_inventory",),
+        "aerodynamic_heating": ("aerodynamic_heating_summary",),
+        "knowledge_state": ("knowledge_track_inventory",),
+        "knowledge_measurements": ("knowledge_measurement_inventory",),
+        "covariance_state": ("object_covariance_summary",),
+        "object_state_covariance": ("object_covariance_provenance",),
+        "relative_covariance": ("relative_covariance_summary",),
+        "conjunction_screening": ("closest_approach_screening",),
+    }
+    # Empty conditional tables are common. Inspect their presence in a single
+    # read so an ordinary run does not pay a round trip for every feature.
+    probes = [
+        f'EXISTS(SELECT 1 FROM "{table}") AS "{table}"'
+        for table in summaries if table in available
+    ]
+    if probes:
+        rows = workspace.query("SELECT " + ", ".join(probes), max_rows=1).rows
+        if rows:
+            for table, query_names in summaries.items():
+                if rows[0].get(table):
+                    names.extend(query_names)
     return tuple(names)
 
 
@@ -786,13 +860,18 @@ def _run_saved_queries(
     workspace: ReviewWorkspace,
     query_names: tuple[str, ...],
     *,
+    workflow_views: Sequence[Mapping[str, Any]] = (),
     max_rows: int,
     max_value_bytes: int | None = None,
     max_result_bytes: int | None = None,
 ) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
+    local_queries = {query.name: query for query in workflow_view_queries(workflow_views)}
     for name in query_names:
         saved = get_saved_review_query(name)
+        local = saved is None
+        if saved is None:
+            saved = local_queries.get(name)
         if saved is None:
             rows.append(
                 {
@@ -819,6 +898,7 @@ def _run_saved_queries(
                 {
                     "name": saved.name,
                     "known": True,
+                    **({"source": "workflow_saved_views"} if local else {}),
                     "description": saved.description,
                     "sql": saved.sql,
                     "maturity": saved.maturity,
@@ -840,6 +920,7 @@ def _run_saved_queries(
                 {
                     "name": saved.name,
                     "known": True,
+                    **({"source": "workflow_saved_views"} if local else {}),
                     "description": saved.description,
                     "sql": saved.sql,
                     "maturity": saved.maturity,

@@ -31,6 +31,7 @@ import os
 import secrets
 import stat
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path
 from typing import BinaryIO, Iterator, Sequence
 
@@ -857,8 +858,8 @@ class SecureReadRoot:
         finally:
             _close_quietly(parent_fd)
 
-    def list_names(self, relative: str | Path = ".") -> tuple[str, ...]:
-        """List one anchored directory and reject a changed directory identity."""
+    def list_names(self, relative: str | Path = ".", *, max_entries: int | None = None) -> tuple[str, ...]:
+        """List an anchored directory, optionally limiting how many entries are visited."""
 
         if str(relative) == ".":
             parts: tuple[str, ...] = ()
@@ -867,7 +868,11 @@ class SecureReadRoot:
         directory_fd = _open_relative_directory(self.fd, parts)
         identity = _directory_identity(directory_fd)
         try:
-            names = tuple(sorted(str(name) for name in os.listdir(directory_fd)))
+            if max_entries is None:
+                names = tuple(sorted(os.listdir(directory_fd)))
+            else:
+                with os.scandir(directory_fd) as entries:
+                    names = tuple(sorted(entry.name for entry in islice(entries, max_entries)))
             if _directory_identity(directory_fd) != identity:
                 raise SecureReadChanged("Secure input directory changed during listing.")
             return names

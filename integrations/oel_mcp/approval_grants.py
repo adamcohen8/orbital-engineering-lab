@@ -644,6 +644,15 @@ def _artifact_paths(value: Any) -> tuple[str, ...]:
                 candidates.add(candidate)
 
     visit(value)
+    # Domain tools also return these primary files under their native names.
+    # Only the outer result names a published or replayed artifact here.
+    # Nested manifests may contain descriptive strings and relative entries.
+    result = value.get("result") if isinstance(value, Mapping) else None
+    if isinstance(result, Mapping):
+        for name in ("evidence_path", "solution_path", "result_path", "store_path", "manifest"):
+            path = result.get(name)
+            if isinstance(path, str) and Path(path).is_absolute():
+                candidates.add(path)
     return tuple(sorted(candidates))
 
 

@@ -94,6 +94,10 @@ def prepare_native_plan(plan):
     bodies = e.selections["third_bodies"]
     plan_type = module().PlanetaryPlan
     options = {}
+    if plan.schedule:
+        burns = [(b["start_s"], b["end_s"], b.get("thrust_j2000_n", b.get("acceleration_j2000_m_s2")), b.get("isp_s", 0.0))
+                 for b in plan.schedule["burns"]]
+        options["propulsion"] = (burns, plan.schedule["dry_mass_kg"])
     if "schwarzschild" in e.selections:
         if not getattr(plan_type, "supports_schwarzschild", False):
             raise ValueError("Planetary Schwarzschild requires rebuilding rust/oel-orbit from this checkout")

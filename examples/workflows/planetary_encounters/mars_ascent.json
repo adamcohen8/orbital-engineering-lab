@@ -1,0 +1,82 @@
+{
+  "schema": "oel.mars_ascent.v1",
+  "initial_jd_utc": 2465202.5,
+  "assumed_tai_minus_utc_s": 37,
+  "rotation": {
+    "model": "resource",
+    "data_path": "mars_rotation.json"
+  },
+  "atmosphere": {
+    "model": "table",
+    "data_path": "mars_launch_column.json",
+    "out_of_domain": "vacuum_above"
+  },
+  "site": {
+    "latitude_deg": -3,
+    "longitude_deg": 17,
+    "altitude_km": 0,
+    "azimuth_deg": 90
+  },
+  "vehicle": {
+    "payload_mass_kg": 1000,
+    "stages": [
+      {
+        "name": "Illustrative lower stage",
+        "dry_mass_kg": 1800,
+        "propellant_mass_kg": 16000,
+        "diameter_m": 3,
+        "length_m": 10,
+        "sea_level_thrust_n": 250000,
+        "vacuum_thrust_n": 300000,
+        "sea_level_isp_s": 290,
+        "vacuum_isp_s": 340
+      },
+      {
+        "name": "Illustrative upper stage",
+        "dry_mass_kg": 700,
+        "propellant_mass_kg": 6200,
+        "diameter_m": 2.5,
+        "length_m": 7,
+        "sea_level_thrust_n": 80000,
+        "vacuum_thrust_n": 100000,
+        "sea_level_isp_s": 310,
+        "vacuum_isp_s": 360
+      }
+    ]
+  },
+  "dt_s": 0.1,
+  "cutoff_s": 450,
+  "program": [
+    [
+      0,
+      90,
+      1
+    ],
+    [
+      10,
+      90,
+      1
+    ],
+    [
+      100,
+      21.28208286817192,
+      1
+    ],
+    [
+      200,
+      10,
+      1
+    ],
+    [
+      295,
+      -36.2043262917248,
+      1
+    ],
+    [
+      450,
+      -36.2043262917248,
+      1
+    ]
+  ],
+  "target_specific_energy_km2_s2": 5.0739380502115665
+}

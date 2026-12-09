@@ -6,6 +6,24 @@ This project follows semantic versioning. The notes below retain historical
 pre-1.0 behavior where relevant; v1.0.0 is the first stable public local
 release, and migration-sensitive behavior is called out explicitly.
 
+## Unreleased
+
+## 1.3.0 - 2026-12-08
+
+- Update the Python 3.11–3.14 ML and full profiles to filelock 4.3.3 to address dependency security advisories.
+
+- Extend completed-run review for planetary state and propulsion, rocket and
+  atmospheric telemetry, landing events, and observer measurements and estimates.
+  Run inspection discovers derived products, the CLI lists queries available
+  for each store, and portable review slices retain more feature histories. See the
+  [agent query guide](docs/agent-review-queries.md).
+
+- Expand the public local MCP with typed tools for v1.3 planetary encounters and handoffs, offline data interchange, mission analysis, evidence products, and durable execution. Workflow discovery lists the tools available on the active connection. See [OEL MCP](docs/oel-mcp.md#public-local-engineering-tools).
+
+- Build the orbit history and ground-link inputs for a schedule/power study through MCP. Validate study documents, sample synthetic observations from a TLE and retain a trajectory solve as a digest-identified file.
+
+- Add scheduled J2000 thrust and prescribed acceleration to planetary ONP, including propellant accounting, cooperative multi-encounter targeting, and verified Earth- and planet-centered state handoffs. See [planetary encounters](docs/planetary-encounters.md).
+
 ## 1.2.0 - 2026-12-04
 
 - Add experimental electro-optical framing and pushbroom imaging, stripmap and

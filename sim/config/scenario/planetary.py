@@ -37,6 +37,32 @@ def _finite_vector3(value, path):
     return [_parse_float(component, path) for component in value]
 
 
+def _propulsion_schedule(raw, path):
+    schedule = _as_dict(raw, path)
+    _reject_unknown_fields(schedule, path, {"dry_mass_kg", "burns"})
+    dry = _parse_float(schedule.get("dry_mass_kg"), f"{path}.dry_mass_kg")
+    burns = schedule.get("burns")
+    if dry <= 0 or not isinstance(burns, list) or not burns:
+        raise ValueError(f"{path} requires positive dry mass and a nonempty burn list")
+    normalized = []
+    previous_end = 0.0
+    for index, item in enumerate(burns):
+        key = f"{path}.burns[{index}]"
+        burn = _as_dict(item, key)
+        field = "thrust_j2000_n" if "thrust_j2000_n" in burn else "acceleration_j2000_m_s2"
+        fields = {"start_s", "end_s", field}
+        if field == "thrust_j2000_n":
+            fields.add("isp_s")
+        _reject_unknown_fields(burn, key, fields)
+        entry = {name: _parse_float(burn.get(name), f"{key}.{name}") for name in fields - {field}}
+        entry[field] = _finite_vector3(burn.get(field), f"{key}.{field}")
+        if entry["start_s"] < previous_end or entry["end_s"] <= entry["start_s"] or entry.get("isp_s", 1) <= 0:
+            raise ValueError(f"{key} requires ordered nonoverlapping positive-duration burns and positive Isp")
+        previous_end = entry["end_s"]
+        normalized.append(entry)
+    return {"dry_mass_kg": dry, "burns": normalized}
+
+
 def normalize_planetary(raw, body_id):
     from sim.dynamics.planetary.definitions import body_definition
 
@@ -57,10 +83,20 @@ def normalize_planetary(raw, body_id):
             "srp",
             "yarkovsky",
             "third_bodies",
+            "propulsion",
+            "assumed_tai_minus_utc_s",
             "ephemeris",
             "impact",
         },
     )
+    if "assumed_tai_minus_utc_s" in p:
+        offset = p["assumed_tai_minus_utc_s"]
+        if type(offset) is not int or not 0 < offset < 256:
+            raise ValueError("assumed_tai_minus_utc_s requires an explicit positive integer offset < 256")
+    if "propulsion" in p:
+        schedules = _as_dict(p["propulsion"], f"{path}.propulsion")
+        p["propulsion"] = {oid: _propulsion_schedule(item, f"{path}.propulsion.{oid}")
+                           for oid, item in schedules.items()}
     if "yarkovsky" in p:
         if body_id != "sun":
             raise ValueError("Planetary yarkovsky requires central_body=sun")
@@ -375,6 +411,23 @@ def validate_planetary_scenario(cfg):
         raise ValueError(
             "Planetary output plots/animations require planetary review recipes; Earth output recipes are unsupported"
         )
+    schedules = s.planetary.get("propulsion", {})
+    for oid, schedule in schedules.items():
+        if oid not in cfg.objects or not cfg.objects[oid].enabled:
+            raise ValueError(f"Planetary propulsion requires enabled object {oid}")
+        if enabled or s.additional_gravity or oid in s.planetary.get("yarkovsky", {}):
+            raise ValueError("Scheduled propulsion currently requires translational planetary dynamics without external harmonics or thermal recoil")
+        from sim.dynamics.planetary.native import module
+        if not hasattr(module().PlanetaryPlan, "mass_at"):
+            raise ValueError("Planetary propulsion requires rebuilding rust/oel-orbit")
+        mass = _parse_float(cfg.objects[oid].specs.get("mass_kg"), f"objects.{oid}.specs.mass_kg")
+        for burn in schedule["burns"]:
+            if burn["end_s"] > s.duration_s:
+                raise ValueError(f"Planetary burn for {oid} exceeds the scenario duration")
+            if "isp_s" in burn:
+                mass -= (burn["end_s"] - burn["start_s"]) * np.linalg.norm(burn["thrust_j2000_n"]) / (9.80665 * burn["isp_s"])
+        if mass < schedule["dry_mass_kg"]:
+            raise ValueError(f"Planetary burns for {oid} exceed available propellant")
     materials = s.planetary.get("yarkovsky", {})
     unknown = set(materials) - {obj.object_id for obj in cfg.objects.values() if obj.enabled}
     if unknown:

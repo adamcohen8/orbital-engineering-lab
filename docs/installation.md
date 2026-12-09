@@ -14,7 +14,7 @@ No Python 3.10 managed bundle or clean-audit claim is provided. See
 
 ## Managed Installation
 
-The v1.2.0 managed bundle targets macOS arm64 with CPython 3.11.
+The v1.3.0 managed bundle targets macOS arm64 with CPython 3.11.
 The signed bootstrap selects that installed Python minor, downloads the
 versioned GitHub bundle, verifies its manifest and every dependency wheel,
 and installs without consulting a package index. Install CPython 3.11 first

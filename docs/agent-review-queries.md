@@ -81,6 +81,18 @@ queries before parsing JSON/CSV artifacts by hand:
 .venv/bin/python -m sim.review outputs/<validation_output> --saved-query validation_benchmarks
 ```
 
+To list named queries whose source tables exist in a particular store, use
+`python -m sim.review outputs/my_run --list-saved-queries --json`. The result
+includes the SQL selected for that store. Table presence does not guarantee
+sample rows or compatible columns in a historical schema. Omit the run path
+to see the full catalog.
+
+Workflows can declare additional named queries in `review/saved_views.json`.
+For example, a ground-station OD run can supply `ground_od_exclusions`.
+Pass that name to `--saved-query` or request it in `oel.inspect_run.v1`
+with `query_names`. Built-in names take precedence. Workflow-local queries
+run only when requested and use the ordinary read-only query budget.
+
 Saved query names are conveniences for common public agent tasks. When a result
 matters, state either the saved query name or the SQL query used.
 Each saved query carries machine-readable metadata in `sim.review.queries`:
@@ -114,6 +126,7 @@ missing, the scenario did not record that evidence path.
 | `run_metadata` | `scenario_name`, `duration_s`, `dt_s`, `samples`, `oel_version`, `review_schema_version` |
 | `objects` | `object_id`, `object_type`, `role`, `mass_initial_kg`, `runtime_profile`, `flight_software_stack` |
 | `object_state` | `sample_index`, `time_s`, `object_id`, position/velocity in the recorded `object_state_frame`, attitude quaternion/body rate, `mass_kg` |
+| `object_belief` | `sample_index`, `time_s`, `object_id`, `component_index`, `component_name`, `value`, `units`, `coordinate_frame` |
 | `object_propagation` | resolved propagator family/name, `ogp_regime`, `orbital_period_min`, native/output/history frames, transform, TLE epoch/age/warning |
 | `object_state_frame` | `object_id`, `state_frame` |
 | `frame_provenance` | resolved frame model, epoch/time-scale, EOP source, and transform provenance |
@@ -124,6 +137,8 @@ missing, the scenario did not record that evidence path.
 | `attitude_error` | desired/actual quaternion components, shortest-arc quaternion error angle, and pointing-error alias |
 | `relative_state` | `time_s`, `deputy_id`, `chief_id`, `r_radial_km`, `i_intrack_km`, `c_crosstrack_km`, `range_km`, `range_rate_km_s` |
 | `thrust` | `time_s`, `object_id`, `burn_active`, `accel_norm_km_s2` |
+| `planetary_thrust` | `object_id`, `sample_index`, `time_s`, `origin_center_id`, `inertial_axes`, `accel_x_inertial_km_s2`, `accel_y_inertial_km_s2`, `accel_z_inertial_km_s2`, `accel_norm_km_s2`, `burn_active` |
+| `torque` | `sample_index`, `time_s`, `object_id`, `torque_x_body_n_m`, `torque_y_body_n_m`, `torque_z_body_n_m` |
 | `controller_decisions` | `time_s`, `object_id`, controller/mission identities, requested/applied command norms, `burn_requested`, `burn_applied`, `saturated`, `deadline_missed` |
 | `mission_modes` | `time_s`, `object_id`, `mission_strategy`, `mission_execution`, `mission_phase`, `executive_mode` |
 | `mission_transitions` | `time_s`, `object_id`, `from_mode`, `to_mode`, `trigger`, `reason` |
@@ -209,6 +224,63 @@ names:
 ```bash
 .venv/bin/python -m sim.review outputs/<scenario_name> --query "WITH bounds AS (SELECT object_id, MIN(sample_index) AS first_i, MAX(sample_index) AS last_i FROM object_state WHERE object_id = 'target' GROUP BY object_id) SELECT s.sample_index, s.time_s, s.object_id, s.pos_x_eci_km, s.pos_y_eci_km, s.pos_z_eci_km, s.vel_x_eci_km_s, s.vel_y_eci_km_s, s.vel_z_eci_km_s FROM object_state s JOIN bounds b ON s.object_id = b.object_id AND s.sample_index IN (b.first_i, b.last_i) ORDER BY s.sample_index"
 ```
+
+## Questions by feature
+
+| Question about the completed output | Saved query to start with |
+| --- | --- |
+| How low did the battery go? Which thermal node ran hottest? | `spacecraft_resource_extrema`, `spacecraft_thermal_node_extrema` |
+| Which ground packets arrived, and how long after measurement? | `ground_segment_packet_timeline` |
+| When did the docking interface see its largest recorded load? | `docking_peak_load` |
+| Which exact impulses were applied? | `impulsive_maneuver_history` |
+| Which rocket or atmospheric quantities have retained samples? | `rocket_metric_inventory`, `reentry_metric_inventory`, `aerodynamic_heating_summary` |
+| What happened at touchdown and which landing checks failed? | `rocket_landing_contact_summary`, `rocket_landing_limit_failures`, `rocket_landing_leg_timeline` |
+| Which observer/target estimates and measurements are present? | `knowledge_track_inventory`, `knowledge_measurement_inventory` |
+| What own-state estimate did a spacecraft retain, and how did its orbital estimate compare with truth? | `onboard_belief_history`, `onboard_navigation_comparison` |
+| Which body-axis torque components were applied at each step? | `applied_torque_history` |
+| What object covariance uncertainty and provenance were recorded? | `object_covariance_summary`, `object_covariance_provenance` |
+| How did relative-position uncertainty evolve for each pair? | `relative_covariance_summary`, `relative_covariance_history` |
+| What closest-approach screening evidence was recorded? | `closest_approach_screening` |
+| Which OD solutions or fit/holdout residuals are available? | `iod_hypotheses`, `ogp_od_summary`, `slr_od_residuals`, or `ground_od_residuals`, according to the store |
+
+Use the object's ID, observer/target pair, station, or thermal node from the
+result to narrow a follow-up query. Retained extrema describe sampled values.
+
+In the two knowledge inventories, `samples` counts retained time steps for each
+component. `samples_with_value` counts the steps with a recorded numeric value.
+`first_value_time_s` and `last_value_time_s` are null if the component has no
+values. A saved estimate can carry forward between updates. For sensor
+acquisition counts, consult the run's detection summary when available.
+
+`onboard_navigation_comparison` joins the saved belief to truth by object,
+sample index, and time. It reports **belief minus truth** for position in km
+and velocity in km/s when both records identify the same supported frame
+(ECI, TEME or CR3BP rotating). Missing values and
+incompatible frames give a null difference. The time is the history sample
+time. A flight-software stack may hold its last published navigation estimate
+across several samples.
+
+`applied_torque_history` returns the three components in spacecraft body axes
+in N m. For Earth satellite runs, a post-step row carries the actuator torque
+averaged over the dynamics interval. If termination clips the final sample
+time, its torque still describes the original dynamics step. A zero is a
+recorded value. A null component has no recorded value. For torque by device or command, use
+`actuator_realization`.
+
+For an object-filtered docking slice, select both the probe and receiver.
+For an access-chain window, select every spacecraft on that path, including
+its relays. Fixed ground sites require no object selection. Read
+`participant_object_ids_json` to see which spacecraft a row covers. The
+whole-chain summary requires the spacecraft on every configured path.
+
+For older stores, check the table inventory first. If onboard belief or applied
+torque histories are absent, a run saved with `outputs.stats.save_history_npz`
+can supply them in `master_run_history.npz`. Its embedded array manifest
+identifies each object's history. When historical docking or access-chain
+rows lack participant columns, object-scoped slices can recover them from
+the normalized configuration and supporting evidence in the original store.
+If that evidence is missing or inconsistent, use the full store or a
+time-only slice to inspect the unbound rows.
 
 ## First Checks
 
@@ -369,6 +441,38 @@ Directed-link availability, range, and margin:
 python -m sim.review outputs/<scenario_name> --saved-query directed_link_summary
 ```
 
+The `tx_object_id` and `rx_object_id` fields identify the configured endpoints,
+including fixed sites. Read `tx_endpoint_kind` and `rx_endpoint_kind` from
+`link_summary` for that analysis. For older stores without these columns,
+consult the source configuration or directed-link artifact.
+
+Directed-link windows:
+
+```bash
+python -m sim.review outputs/<scenario_name> --saved-query directed_link_windows --json
+```
+
+## Discover related products
+
+Pass the completed scenario or the standalone producer's output directory.
+
+```bash
+python -m sim.review outputs/my_run --products
+```
+
+The JSON identifies discovered products, their manifests and the supported
+inspection route for each. If `limit_reached` is true, inspect the relevant
+product directory directly. Normal agent-task inspection and local MCP
+`oel.inspect_run.v1` also return this inventory under `review.products`.
+For a workflow, `recommended_review_order` preserves the producer's suggested
+sequence. Use `--list-saved-queries` on that output to see the named queries
+available in its database.
+For a derived EO/SAR product, check how its recorded source identity compares
+with the selected run. A declared artifact digest describes the producer's
+receipt. Use the product's typed reader or verifier before citing its contents.
+Scheduling, constellation design, orbit lifetime, spacecraft power and OD
+workflows can each have a standalone output directory.
+
 ## Earth-imaging derived review
 
 Earth-imaging products are separate, content-bound stores derived from a
@@ -376,18 +480,6 @@ settled trajectory. They are not tables in the source `review/run.sqlite`.
 Use the typed imaging route for point selection and provenance-preserving
 answers; see [Earth-imaging coverage and review](imaging-coverage.md) for
 EO/SAR requests, map cells, temporal selectors, and validation boundaries.
-
-The link-table names `tx_object_id` and `rx_object_id` are legacy generalized
-endpoint-ID columns. A fixed WGS84 site is stored there by configured ID; the
-row has no endpoint-kind column. Confirm endpoint kind from the source config,
-orbital-analysis artifacts, or `master_run_summary.json` before calling either
-endpoint a spacecraft.
-
-Directed-link windows:
-
-```bash
-python -m sim.review outputs/<scenario_name> --saved-query directed_link_windows --json
-```
 
 ## Attitude And Applied Commands
 
@@ -423,7 +515,9 @@ it is not reaction-wheel torque, wheel speed, or full ADCS telemetry.
 - State the query used when a result matters.
 - Treat empty tables as evidence about what was not recorded, not as permission
   to invent a result.
-- Use `relative_state` only when the scenario has a primary object pair.
+- Use the recorded `deputy_id` and `chief_id` to select a pair from
+  `relative_state`. A run can contain the primary pair and additional configured
+  reference pairs.
 - For single-object propagation, use `object_state`, `metrics`, and artifacts.
 - For access questions, use `ground_access` plus the output reports when
   present.
@@ -451,7 +545,28 @@ FROM ground_segment_packets ORDER BY time_s, station_id, object_id
 
 ## Planetary trajectories
 
-For non-Earth runs query `planetary_state` and `planetary_environment`; Earth `object_state` is empty. See [Planetary ONP](planetary-onp.md) for origin/axes and diagnostic columns.
+For a non-Earth run, use the saved `object_final_state` or
+`object_state_first_last` query. The planetary result identifies the central
+body, origin and inertial axes alongside `x_inertial_km`,
+`vx_inertial_km_s` and the other Cartesian components. For custom SQL,
+use `planetary_state` and `planetary_environment`. The Earth's
+`object_state` table stays empty for these runs.
+
+Use `planetary_thrust_history` for each object's interval-averaged applied
+acceleration in km/s². The time identifies the saved sample at the end of
+the interval. The result includes the central body, origin ID and inertial
+axes. A recorded zero vector denotes zero net acceleration over that interval.
+An unavailable magnitude has a null activity flag.
+For a typed scientific receipt from a current store, select
+`accel_x_inertial_km_s2`, `accel_y_inertial_km_s2` or `accel_z_inertial_km_s2`.
+
+For older stores the same query reads the legacy `thrust` components and
+matches them to the planetary state at the same object, index and time and
+to its recorded environment. Only frame-qualified samples are returned.
+Use `planetary_burn_activity` for realized per-object delta-v. If an older
+store lacks burn rows and the delta-v metric, consult `thrust_stats` in
+the matching `master_run_summary.json`. See
+[Planetary ONP](planetary-onp.md) for the sampling and frame conventions.
 
 ## Read typed scientific evidence
 
@@ -476,8 +591,14 @@ discovery exposes its versioned input contract. Each operation is read only.
 | `extremum` | Minimum or maximum over an inclusive saved-sample interval, with explicit tie rule and coverage counts |
 | `difference` | Ordered subtraction at an exact saved time, with declared reference and output units |
 
-The initial catalog covers Cartesian position/velocity components and recorded
-radius/speed. Multiple quantities in one selection must share a source table.
+The catalog covers Earth Cartesian position and velocity, radius and speed,
+and planetary native inertial position, velocity and altitude. Planetary
+coordinates carry their recorded central body, origin and axes. Resource
+quantities cover spacecraft temperature, battery state of charge and energy,
+and demanded, served and unmet electrical load. Use a recorded time to select a spacecraft resource
+sample. Its table has no sample index. Multiple quantities in one selection
+must share a source table. A table with no rows is reported as
+`column_present_no_rows`.
 An omitted object is resolved only for a single-object inventory. Differences
 require a compatible quantity, object and UTC epoch. Frame-dependent quantities
 also require matching recorded and supplied frame labels and models. The receipt

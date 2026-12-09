@@ -256,15 +256,24 @@ class RocketAscentSimulator:
             cp_offset = cp_offset * scale
         return replace(cfg, reference_area_m2=area_m2, reference_length_m=ref_len_m, cp_offset_body_m=cp_offset)
 
-    def initial_state(self) -> RocketState:
-        r0, v0 = _launch_position_velocity_eci(
+    _mu_km3_s2 = EARTH_MU_KM3_S2
+
+    def _pad_pose(self, t_s):
+        position, velocity = _launch_position_velocity_eci(
             lat_deg=self.sim_cfg.launch_lat_deg,
             lon_deg=self.sim_cfg.launch_lon_deg,
             alt_km=self.sim_cfg.launch_alt_km,
-            t_s=0.0,
+            t_s=t_s,
             environment=self.sim_cfg.atmosphere_env,
         )
-        q0 = _initial_attitude_quaternion(r0, self.sim_cfg.launch_azimuth_deg)
+        return position, velocity, _initial_attitude_quaternion(position, self.sim_cfg.launch_azimuth_deg)
+
+    def _atmosphere(self, state):
+        env, atmos = rocket_atmosphere_at(state.position_eci_km, state.t_s, self.sim_cfg)
+        return env, atmos, None
+
+    def initial_state(self) -> RocketState:
+        r0, v0, q0 = self._pad_pose(0.0)
         mass0 = float(np.sum(self._stage_dry + self._stage_prop0) + self.vehicle_cfg.payload_mass_kg)
         return RocketState(
             t_s=0.0,
@@ -283,16 +292,7 @@ class RocketAscentSimulator:
     def hold_on_launch_pad(self, state: RocketState, *, t_s: float) -> RocketState:
         """Advance a prelaunch state while keeping it fixed to the rotating launch pad."""
         advance_held_gear(self, state, float(t_s))
-        r_eci, v_eci = _launch_position_velocity_eci(
-            lat_deg=self.sim_cfg.launch_lat_deg,
-            lon_deg=self.sim_cfg.launch_lon_deg,
-            alt_km=self.sim_cfg.launch_alt_km,
-            t_s=float(t_s),
-            environment=self.sim_cfg.atmosphere_env,
-        )
-        state.position_eci_km = r_eci
-        state.velocity_eci_km_s = v_eci
-        state.attitude_quat_bn = _initial_attitude_quaternion(r_eci, self.sim_cfg.launch_azimuth_deg)
+        state.position_eci_km, state.velocity_eci_km_s, state.attitude_quat_bn = self._pad_pose(float(t_s))
         state.angular_rate_body_rad_s = np.zeros(3, dtype=float)
         state.t_s = float(t_s)
         return state
@@ -587,7 +587,7 @@ class RocketAscentSimulator:
         mass_for_forces_kg = max(mass_start_kg, 1e-9)
         stage_separated = False
         pending_stage_separation = False
-        env, atmos = rocket_atmosphere_at(s.position_eci_km, s.t_s, self.sim_cfg)
+        env, atmos, air_velocity = self._atmosphere(s)
         ambient_pressure_pa = float(atmos["pressure_pa"])
 
         if stage_i < len(self._stage_dry):
@@ -679,21 +679,20 @@ class RocketAscentSimulator:
         last_cd = 0.0
         last_aero_force_n = 0.0
         last_aero_moment_nm = 0.0
-        v_rel_eci_m_s, wind_eci_m_s = rocket_air_relative_state_eci_m_s(
-            position_eci_km=s.position_eci_km,
-            velocity_eci_km_s=s.velocity_eci_km_s,
-            t_s=s.t_s,
-            sim_cfg=self.sim_cfg,
-            state=s,
-        )
+        if air_velocity is None:
+            air_velocity = rocket_air_relative_state_eci_m_s(
+                position_eci_km=s.position_eci_km, velocity_eci_km_s=s.velocity_eci_km_s,
+                t_s=s.t_s, sim_cfg=self.sim_cfg, state=s,
+            )
+        v_rel_eci_m_s, wind_eci_m_s = air_velocity
         v_rel_body_m_s = c_bn @ v_rel_eci_m_s
-        if self.sim_cfg.enable_drag or self.sim_cfg.aero.enabled:
+        if (self.sim_cfg.enable_drag or self.sim_cfg.aero.enabled) and not atmos.get("vacuum", False):
             speed_m_s = float(_norm3(v_rel_eci_m_s))
             last_q_dyn = 0.5 * float(atmos["density_kg_m3"]) * speed_m_s * speed_m_s
             sound_speed_m_s = float(max(float(atmos.get("sound_speed_m_s", 0.0)), 1e-9))
             last_mach = speed_m_s / sound_speed_m_s
             last_wind_body_m_s = c_bn @ wind_eci_m_s
-        if self.sim_cfg.aero.enabled:
+        if self.sim_cfg.aero.enabled and not atmos.get("vacuum", False):
             aero_state = compute_aero_state(
                 rho_kg_m3=float(atmos["density_kg_m3"]),
                 pressure_pa=ambient_pressure_pa,
@@ -727,7 +726,7 @@ class RocketAscentSimulator:
         x_orbit[:3] = s.position_eci_km
         x_orbit[3:] = s.velocity_eci_km_s
         ctx = OrbitContext(
-            mu_km3_s2=EARTH_MU_KM3_S2,
+            mu_km3_s2=self._mu_km3_s2,
             mass_kg=mass_for_forces_kg,
             area_m2=self._area_ref_m2,
             cd=self.sim_cfg.cd,
@@ -788,6 +787,9 @@ class RocketAscentSimulator:
         s._last_step_force_mass_kg = mass_for_forces_kg
         s._last_step_thrust_axis_eci = thrust_axis_eci.copy()
         s._last_step_thrust_accel_eci_km_s2 = accel_thrust_eci_km_s2.copy()
+        s._last_step_pressure_pa = ambient_pressure_pa
+        s._last_step_density_kg_m3 = float(atmos["density_kg_m3"])
+        s._last_step_vacuum = bool(atmos.get("vacuum", False))
         s._last_step_q_dyn_pa = last_q_dyn
         s._last_step_mach = last_mach
         s._last_step_wind_body_m_s = last_wind_body_m_s.copy()

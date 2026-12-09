@@ -20,6 +20,7 @@ class PreparedRotation:
     definition: dict
     epoch_jd_utc: float
     receipt: object | None = None
+    assumed_tai_minus_utc_s: int | None = None
     initial_tt_s: float = field(init=False)
 
     def __post_init__(self):
@@ -37,9 +38,21 @@ class PreparedRotation:
             )
         except OverflowError as exc:
             raise ValueError("Planetary rotation epoch is outside the supported UTC calendar") from exc
-        dat = tai_minus_utc(
-            parse_epoch(instant.isoformat().replace("+00:00", "Z"), "UTC")
-        )
+        if self.assumed_tai_minus_utc_s is None:
+            dat = tai_minus_utc(parse_epoch(instant.isoformat().replace("+00:00", "Z"), "UTC"))
+        else:
+            from sim.dynamics.orbit.frame_time import FrameTimeError
+            if type(self.assumed_tai_minus_utc_s) is not int or not 0 < self.assumed_tai_minus_utc_s < 256:
+                raise ValueError("Invalid assumed TAI-UTC offset")
+            try:
+                known = tai_minus_utc(parse_epoch(instant.isoformat().replace("+00:00", "Z"), "UTC"))
+            except FrameTimeError:
+                if instant.year < 1972:
+                    raise
+            else:
+                if known != self.assumed_tai_minus_utc_s:
+                    raise ValueError("Assumed TAI-UTC differs from the known epoch offset")
+            dat = self.assumed_tai_minus_utc_s
         object.__setattr__(
             self,
             "initial_tt_s",
@@ -116,6 +129,7 @@ class PreparedRotation:
             "inertial_axes": "J2000",
             "time_scale": "TDB",
             "time_conversion": "TAI elapsed + TT + low-order TDB",
+            **({"assumed_tai_minus_utc_s": self.assumed_tai_minus_utc_s} if self.assumed_tai_minus_utc_s is not None else {}),
             "time_conversion_limit": "Low-order TT-TDB approximation; does not claim SPICE ET accuracy",
             "definition": deepcopy(self.definition),
             "sha256": None if self.receipt is None else self.receipt.sha256,
@@ -221,9 +235,9 @@ def _validate_rotation_definition(data, path):
     raise ValueError(f"Unsupported planetary rotation kind in {path}")
 
 
-def prepare_rotation(body_id, selection, epoch_jd_utc, *, duration_s=0.0):
+def prepare_rotation(body_id, selection, epoch_jd_utc, *, duration_s=0.0, assumed_tai_minus_utc_s=None):
     receipt, data = rotation_resource(body_id, selection)
-    result = PreparedRotation(data["frame_id"], body_id, data, epoch_jd_utc, receipt)
+    result = PreparedRotation(data["frame_id"], body_id, data, epoch_jd_utc, receipt, assumed_tai_minus_utc_s)
     require_time_coverage(
         f"Planetary rotation {result.frame_id} ({Path(receipt.path).name})",
         data["valid_tdb_seconds"],

@@ -112,7 +112,7 @@ def test_declared_imaging_does_not_silently_skip_a_missing_review_store() -> Non
         _run_scenario_imaging(context=context, review_outputs={})
 
 
-def test_mcp_imaging_review_is_bounded_read_only_and_has_no_derive_route(tmp_path: Path) -> None:
+def test_mcp_imaging_review_is_read_only_and_derivation_requires_local_execution_approval(tmp_path: Path) -> None:
     read_root = tmp_path / "read"
     write_root = tmp_path / "write"
     product = read_root / "derived" / "eo"
@@ -170,8 +170,21 @@ def test_mcp_imaging_review_is_bounded_read_only_and_has_no_derive_route(tmp_pat
     )
     assert denied["status"] == "failed"
     assert denied["error"]["type"] in {"FileNotFoundError", "PermissionError"}
+    derive_args = {
+        "run_dir": str(read_root),
+        "output_dir": str(write_root / "derived"),
+        "request": {},
+        "handling": PUBLIC_HANDLING,
+        "approval": {"approval_id": "unconfigured", "scope": "execute"},
+    }
+    with pytest.raises(PermissionError):
+        handlers.call("oel.derive_imaging.v1", derive_args)
+    restricted = PublicOELMCPHandlers(
+        profile="direct_frontier_restricted", read_roots=(read_root,), write_roots=(write_root,)
+    )
     with pytest.raises(PermissionError, match="not available"):
-        handlers.call("oel.derive_imaging.v1", {"output_dir": str(product), "handling": PUBLIC_HANDLING})
+        restricted.call("oel.derive_imaging.v1", derive_args)
+    assert not write_root.exists()
 
 
 def test_oel_review_imaging_query_cli_reads_the_same_product_contract(tmp_path: Path) -> None:

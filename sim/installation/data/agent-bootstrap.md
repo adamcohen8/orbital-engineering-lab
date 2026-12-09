@@ -28,8 +28,9 @@ Use the deterministic OEL engine; never substitute agent-written physics.
   evidence. If a route is unavailable, explain the limit before offering an
   alternative that changes the study.
 
-Use the campaign, Scale, parallel execution, and Controller Bench entry
-points in `docs/v1-local-workflows.md`. Keep the scenario's resource limits
+With MCP, discover local analysis, offline interchange, durable runs, campaigns
+and Controller Bench through the active workflow catalog. For CLI use, find
+the campaign, Scale, parallel execution and Controller Bench entry points in `docs/v1-local-workflows.md`. Keep the scenario's resource limits
 and worker policy explicit.
 
 ## Construct and check the study
@@ -68,8 +69,9 @@ Use `oel io formats` and the bounded offline profiles in `docs/data-io.md`.
 Preflight source requirements with `oel io object describe-import` and the
 required source/format arguments; inspect completed-output routes with
 `oel io object describe-export` and an explicit object selector. The
-source-checkout entry point is `python -m sim.data_io`. These are CLI/Python
-routes; do not invent corresponding MCP tools.
+source-checkout entry point is `python -m sim.data_io`. On the local MCP,
+start with `oel.io.formats.v1` and the registered `oel.io.*` tools for
+preflight, conversion, object composition and export.
 
 Keep object/sample selection, frames, epochs, units, promotion gates and
 hash-bound receipts explicit. Imports and composition write a new scenario;
@@ -92,15 +94,18 @@ a separate local action.
   then the same command without `--validate-only`. Use a new output directory.
   For trusted runs expected to exceed about 30 seconds, prefer `oel runs start
   --jsonl`, retain the full accepted handle, and identity-bind bounded await and
-  inspect to its manifest reference and normalized-config digest. Lifecycle v1
-  is CLI/Python-only; MCP has its own progress/cancellation and execution manifest.
+  inspect to its manifest reference and normalized-config digest. On a
+  configured local MCP, `oel.start_run.v1`, `oel.await_run.v1` and
+  `oel.inspect_execution.v1` use the same lifecycle identities.
   Do not blindly retry an interrupted run or overwrite its evidence.
 - Inspect completion and provenance before answering. With MCP use
   `oel.inspect_run.v1` and `oel://review/saved-queries/v1`; use bounded read-only
   `SELECT`/`WITH` queries through `oel.query_review.v1` as needed. When listed,
   `oel.review_scientific.v1` supports typed quantity discovery, recorded-sample
   selection, and bounded derived evidence. Discover columns
-  before composing unfamiliar SQL. Empty, partial and truncated evidence have
+  before composing unfamiliar SQL. On the CLI, `python -m sim.review <output>
+  --list-saved-queries --json` lists recipes whose source tables exist in that
+  store. Empty, partial and truncated evidence have
   different meanings. Raw measurements, navigation belief and truth are distinct.
 - Use OEL review plot/animation recipes and typed plan/render tools for figures;
   inspect the returned figure, or contact sheet and movie, before handoff.

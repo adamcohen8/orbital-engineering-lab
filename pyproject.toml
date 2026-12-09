@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbital-engineering-lab"
-version = "1.2.0"
+version = "1.3.0"
 description = "Integrated spacecraft simulation and analysis platform for rendezvous, control, validation, and mission prototyping."
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.4,<0.19",
+  "oel-rust-orbit>=0.18.5,<0.19",
   "numpy>=2.1,<2.5",
   "jsonschema>=4.26,<5",
   "matplotlib>=3.8,<3.12",
@@ -67,7 +67,7 @@ dev = [
 ]
 game = [
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.4,<0.19",
+  "oel-rust-orbit>=0.18.5,<0.19",
   "pygame>=2.5,<3; python_version < '3.14'",
   "pygame-ce>=2.5,<3; python_version >= '3.14'",
   "Pillow==12.3.0; python_version < '3.11'",
@@ -79,7 +79,7 @@ ml = [
   "gymnasium>=0.29,<2",
   "torch>=2.13,<2.14",
   "filelock>=3.20.3,<4; python_version < '3.11'",
-  "filelock>=4.2.1,<5; python_version >= '3.11'",
+  "filelock>=4.3.3,<5; python_version >= '3.11'",
 ]
 accel = [
   "numba>=0.61,<0.67",
@@ -93,7 +93,7 @@ cross-platform = [
   "setuptools>=84.1,<85",
   "tomli>=2,<3; python_version < '3.11'",
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.4,<0.19",
+  "oel-rust-orbit>=0.18.5,<0.19",
   "pygame>=2.5,<3; python_version < '3.14'",
   "pygame-ce>=2.5,<3; python_version >= '3.14'",
   "Pillow==12.3.0; python_version < '3.11'",
@@ -113,7 +113,7 @@ full = [
   "setuptools>=84.1,<85",
   "tomli>=2,<3; python_version < '3.11'",
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.4,<0.19",
+  "oel-rust-orbit>=0.18.5,<0.19",
   "pygame>=2.5,<3; python_version < '3.14'",
   "pygame-ce>=2.5,<3; python_version >= '3.14'",
   "Pillow==12.3.0; python_version < '3.11'",
@@ -123,7 +123,7 @@ full = [
   "gymnasium>=0.29,<2",
   "torch>=2.13,<2.14",
   "filelock>=3.20.3,<4; python_version < '3.11'",
-  "filelock>=4.2.1,<5; python_version >= '3.11'",
+  "filelock>=4.3.3,<5; python_version >= '3.11'",
   "numba>=0.61,<0.67",
   "scipy>=1.14.1,<1.18",
   "sgp4>=2.24,<3",

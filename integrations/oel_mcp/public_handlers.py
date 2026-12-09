@@ -23,6 +23,7 @@ from integrations.oel_mcp.cr3bp_handlers import call_cr3bp_tool
 from integrations.oel_mcp.execution import (
     ExecutionApprovalPolicy,
     MCPExecutionCancelled,
+    artifact_identity,
     bounded_config_path_policy,
     cancellation_callback,
     complete_manifest,
@@ -137,6 +138,7 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
     ) -> None:
         """Enforce bounded grant ceilings against trusted public host metrics."""
 
+        self._record_approval_resource_plan(resource_plan)
         metrics = {"resource_plan": dict(resource_plan)} if resource_plan is not None else None
         seen: set[tuple[str, str]] = set()
         for decision in (self._current_approval(), self._current_trust()):
@@ -205,6 +207,15 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
 
     def materialize_onp_handoff(self, **arguments: Any) -> dict[str, Any]:
         return self.call("oel.materialize_onp_handoff.v1", arguments)
+
+    def export_satellite_checkpoint(self, **arguments: Any) -> dict[str, Any]:
+        return self.call("oel.export_satellite_checkpoint.v1", arguments)
+
+    def materialize_satellite_checkpoint(self, **arguments: Any) -> dict[str, Any]:
+        return self.call("oel.materialize_satellite_checkpoint.v1", arguments)
+
+    def materialize_ogp_handoff(self, **arguments: Any) -> dict[str, Any]:
+        return self.call("oel.materialize_ogp_handoff.v1", arguments)
 
     def materialize_scenario_patch(self, **arguments: Any) -> dict[str, Any]:
         return self.call("oel.materialize_scenario_patch.v1", arguments)
@@ -320,10 +331,13 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
         if self.profile == "public_local":
             from integrations.oel_mcp.fswdk_handlers import call_fswdk_tool
             from integrations.oel_mcp.fswdk_registry import FSWDK_TOOL_IDS
+            from integrations.oel_mcp.local_tool_families import DISPATCH
             from integrations.oel_mcp.od_handlers import call_od_tool
             from integrations.oel_mcp.twin_handlers import call_twin_tool
             from integrations.oel_mcp.twin_registry import TWIN_TOOL_IDS
 
+            if contract.tool_id in DISPATCH:
+                return DISPATCH[contract.tool_id](self, contract, arguments, cancel_event=cancel_event, progress=progress)
             if legacy_local_tool_id(contract.tool_id) in (*FSWDK_TOOL_IDS, *TWIN_TOOL_IDS):
                 self._enforce_approval_resource_ceiling(None)
             for dispatch in (call_od_tool, call_fswdk_tool, call_twin_tool, LocalAnalyticsMCPHandlers._call_local_analytics):
@@ -568,15 +582,24 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                 and execution_provenance["status"] == "completed"
                 and execution_provenance["artifacts_complete"]
             )
+            review_payload = {
+                key: review[key]
+                for key in ("db_path", "tables", "query_summary", "queries", "products", "error")
+                if key in review
+            }
+            # Product discovery uses output-root-relative paths so an agent
+            # can route the result to the typed query without receiving a
+            # host-local absolute path through the MCP frontier.
+            products = review_payload.get("products")
+            if isinstance(products, dict):
+                products = dict(products)
+                products.pop("output_dir", None)
+                review_payload["products"] = products
             return {
                 "output_dir": str(output),
                 "status": str(raw.get("status", "partial")),
                 "evidence_summary": evidence_summary,
-                "review": {
-                    key: review[key]
-                    for key in ("db_path", "tables", "query_summary", "queries", "error")
-                    if key in review
-                },
+                "review": review_payload,
                 "artifact_summary": artifact_summary,
                 "execution_provenance": execution_provenance,
                 "failure_hints": [dict(item) for item in list(raw.get("failure_hints", []) or [])],
@@ -1165,6 +1188,7 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                     writer=transaction.final,
                 )
                 artifact = transaction.rewrite(artifact)
+                artifact.update(artifact_identity(manifest, target))
                 manifest = transaction.rewrite(manifest)
                 manifest_path = write_execution_manifest(
                     target.parent,
@@ -1281,6 +1305,7 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                     writer=transaction.final,
                 )
                 artifact_payload = transaction.rewrite(artifact_payload)
+                artifact_payload.update(artifact_identity(manifest, target))
                 manifest = transaction.rewrite(manifest)
                 manifest_path = write_execution_manifest(
                     target.parent,
@@ -2525,8 +2550,13 @@ def _handoff_next_actions(*, document_type: str, product_kind: str, promotable: 
         return ["materialize_scenario_patch"]
     if product_kind == "oel.maneuver_detection":
         return ["prepare_measured_event_evidence"]
+    if product_kind == "oel.satellite_checkpoint":
+        # Active continuation is deliberately a dedicated consumer.  A
+        # generic ONP handoff must never silently downgrade or upgrade the
+        # recorded flight-software runtime posture.
+        return ["materialize_satellite_checkpoint"]
     if product_kind == "oel.ogp_mean_element_product":
-        return ["materialize_ogp_through_supported_cli"]
+        return ["materialize_ogp_handoff"]
     return ["inspect_only"]
 
 

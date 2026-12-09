@@ -1,0 +1,26 @@
+{
+  "schema": "oel.mars_insertion_design.v1",
+  "ascent_path": "mars_ascent.json",
+  "elevation_variables": [
+    {
+      "rows": [
+        2
+      ],
+      "lower_deg": 5,
+      "upper_deg": 85
+    },
+    {
+      "rows": [
+        4,
+        5
+      ],
+      "lower_deg": -80,
+      "upper_deg": 45
+    }
+  ],
+  "periapsis_radius_km": 3646.19,
+  "radial_speed_km_s": -0.1,
+  "radius_tolerance_km": 0.001,
+  "speed_tolerance_km_s": 1e-05,
+  "max_evaluations": 30
+}

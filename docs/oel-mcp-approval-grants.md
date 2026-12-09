@@ -29,6 +29,12 @@ producer must pass a host-computed resource plan or estimate before its first
 effect. A missing plan or metric, or an unsupported producer path, fails closed;
 a caller cannot satisfy a ceiling by supplying a model-controlled value.
 
+For public local tools that publish a staged product, an `output_bytes` or
+`output_file_count` ceiling is checked against the actual staged files before
+publication. Other ceilings use the producer's documented resource plan.
+Durable scenario start can estimate work before it accepts a run. It rejects
+absolute output ceilings that its background execution owner cannot enforce.
+
 A minimal exact-argument grant looks like this:
 
 ```json

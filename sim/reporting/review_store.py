@@ -17,10 +17,12 @@ from sim.dynamics.orbit.elements import rv_to_coe_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.platform_compat import canonicalize_platform_compatibility_root as _canonicalize_platform_compatibility_root
 from sim.plotting.style import get_oel_version
+from sim.reporting.runtime_telemetry import insert_belief_and_torque_histories
+from sim.review.column_metadata import review_column_metadata
 from sim.review.generated_artifacts import clear_generated_review_artifacts
 from sim.utils.frames import eci_relative_to_ric_rect
 
-REVIEW_SCHEMA_VERSION = "0.14"
+REVIEW_SCHEMA_VERSION = "0.17"
 REVIEW_SCHEMA_COMPATIBILITY_POLICY = "stable_1_x_additive"
 REVIEW_SCHEMA_STABLE_TABLES = (
     "run_metadata",
@@ -31,6 +33,8 @@ REVIEW_SCHEMA_STABLE_TABLES = (
     "object_state_covariance",
     "relative_state",
     "thrust",
+    "object_belief",
+    "torque",
     "controller_decisions",
     "mission_modes",
     "mission_transitions",
@@ -42,6 +46,14 @@ REVIEW_SCHEMA_STABLE_TABLES = (
     "actuator_commands",
     "actuator_command_receipts",
     "actuator_realization",
+    "rocket_metrics",
+    "reentry_metrics",
+    "aerodynamic_heating",
+    "knowledge_state",
+    "knowledge_measurements",
+    "rocket_landing_contacts",
+    "rocket_landing_limit_checks",
+    "rocket_landing_legs",
 )
 
 
@@ -204,8 +216,13 @@ def write_single_run_review_store(
                         include_debug_detail=include_debug_detail,
                     )
                     _insert_game_evidence(conn, payload=payload)
+                    _insert_runtime_histories(conn, cfg=cfg, payload=payload, t_s=t_s)
+                    insert_belief_and_torque_histories(conn, payload=payload, t_s=t_s)
                     _insert_ground_access(conn, t_s=t_s, payload=payload)
                     _insert_orbital_analysis(conn, payload=payload)
+                from sim.reporting.runtime_telemetry import insert_landing_evidence
+
+                insert_landing_evidence(conn, summary=summary)
                 from sim.spacecraft_resources.artifacts import insert_resource_review
 
                 insert_resource_review(conn, payload.get("spacecraft_resources", {}))
@@ -215,7 +232,13 @@ def write_single_run_review_store(
                 if docking:
                     from sim.reporting.docking import insert_docking_samples
 
-                    insert_docking_samples(conn, docking["samples"])
+                    docking_summary = dict(docking.get("summary", {}) or {})
+                    insert_docking_samples(
+                        conn,
+                        docking["samples"],
+                        probe_id=docking_summary.get("probe_id"),
+                        receiver_id=docking_summary.get("receiver_id"),
+                    )
                 _insert_events(conn, t_s=t_s, summary=summary, thrust_hist=thrust_hist,
                                impulsive_maneuvers=payload.get("impulsive_maneuvers", ()),
                                collision_events=payload.get("collision_events", ()), docking=docking)
@@ -528,6 +551,31 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX idx_thrust_object_time ON thrust(object_id, time_s);
 
+        CREATE TABLE object_belief (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            object_id TEXT NOT NULL,
+            component_index INTEGER NOT NULL,
+            component_name TEXT NOT NULL,
+            value REAL,
+            units TEXT,
+            coordinate_frame TEXT,
+            PRIMARY KEY (sample_index, object_id, component_index)
+        );
+        CREATE INDEX idx_object_belief_object_component_time
+            ON object_belief(object_id, component_name, time_s);
+
+        CREATE TABLE torque (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            object_id TEXT NOT NULL,
+            torque_x_body_n_m REAL,
+            torque_y_body_n_m REAL,
+            torque_z_body_n_m REAL,
+            PRIMARY KEY (sample_index, object_id)
+        );
+        CREATE INDEX idx_torque_object_time ON torque(object_id, time_s);
+
         CREATE TABLE controller_decisions (
             decision_index INTEGER,
             sample_index INTEGER,
@@ -799,6 +847,135 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             detail_json TEXT
         );
 
+        CREATE TABLE rocket_metrics (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            object_id TEXT NOT NULL,
+            metric_name TEXT NOT NULL,
+            value REAL,
+            units TEXT,
+            PRIMARY KEY (sample_index, object_id, metric_name)
+        );
+        CREATE INDEX idx_rocket_metrics_object_metric_time
+            ON rocket_metrics(object_id, metric_name, time_s);
+
+        CREATE TABLE reentry_metrics (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            object_id TEXT NOT NULL,
+            metric_name TEXT NOT NULL,
+            value REAL,
+            units TEXT,
+            PRIMARY KEY (sample_index, object_id, metric_name)
+        );
+        CREATE INDEX idx_reentry_metrics_object_metric_time
+            ON reentry_metrics(object_id, metric_name, time_s);
+
+        CREATE TABLE aerodynamic_heating (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            object_id TEXT NOT NULL,
+            metric_name TEXT NOT NULL,
+            value REAL,
+            units TEXT,
+            PRIMARY KEY (sample_index, object_id, metric_name)
+        );
+        CREATE INDEX idx_aerodynamic_heating_object_metric_time
+            ON aerodynamic_heating(object_id, metric_name, time_s);
+
+        CREATE TABLE knowledge_state (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            observer_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            component_index INTEGER NOT NULL,
+            component_name TEXT NOT NULL,
+            value REAL,
+            units TEXT,
+            coordinate_frame TEXT,
+            PRIMARY KEY (sample_index, observer_id, target_id, component_index)
+        );
+        CREATE INDEX idx_knowledge_state_observer_target_time
+            ON knowledge_state(observer_id, target_id, time_s);
+
+        CREATE TABLE knowledge_measurements (
+            sample_index INTEGER NOT NULL,
+            time_s REAL NOT NULL,
+            observer_id TEXT NOT NULL,
+            target_id TEXT NOT NULL,
+            component_index INTEGER NOT NULL,
+            component_name TEXT NOT NULL,
+            value REAL,
+            units TEXT,
+            coordinate_frame TEXT,
+            PRIMARY KEY (sample_index, observer_id, target_id, component_index)
+        );
+        CREATE INDEX idx_knowledge_measurements_observer_target_time
+            ON knowledge_measurements(observer_id, target_id, time_s);
+
+        CREATE TABLE rocket_landing_contacts (
+            object_id TEXT NOT NULL,
+            event_index INTEGER NOT NULL,
+            event_kind TEXT NOT NULL,
+            time_s REAL,
+            contact_point_id TEXT,
+            contact_point_status TEXT,
+            outcome TEXT,
+            reason TEXT,
+            normal_energy_j REAL,
+            normal_closing_speed_m_s REAL,
+            contact_normal_closing_speed_m_s REAL,
+            lateral_speed_m_s REAL,
+            tilt_deg REAL,
+            angular_rate_deg_s REAL,
+            surface_altitude_m REAL,
+            contact_height_m REAL,
+            first_rebound_time_s REAL,
+            failed_limit_count INTEGER,
+            failed_limits_json TEXT,
+            PRIMARY KEY (object_id, event_index)
+        );
+        CREATE INDEX idx_rocket_landing_contacts_object_time
+            ON rocket_landing_contacts(object_id, time_s, event_kind);
+
+        CREATE TABLE rocket_landing_limit_checks (
+            object_id TEXT NOT NULL,
+            event_index INTEGER NOT NULL,
+            event_kind TEXT NOT NULL,
+            limit_name TEXT NOT NULL,
+            value REAL,
+            limit_value REAL,
+            passed INTEGER,
+            PRIMARY KEY (object_id, event_index, limit_name),
+            FOREIGN KEY (object_id, event_index)
+                REFERENCES rocket_landing_contacts(object_id, event_index)
+        );
+        CREATE INDEX idx_rocket_landing_limit_checks_object_event
+            ON rocket_landing_limit_checks(object_id, event_index, limit_name);
+
+        CREATE TABLE rocket_landing_legs (
+            object_id TEXT NOT NULL,
+            event_index INTEGER NOT NULL,
+            event_kind TEXT NOT NULL,
+            time_s REAL,
+            leg_id TEXT NOT NULL,
+            status TEXT,
+            extension REAL,
+            compression_m REAL,
+            normal_load_n REAL,
+            peak_compression_m REAL,
+            peak_normal_load_n REAL,
+            last_command_time_s REAL,
+            last_lock_time_s REAL,
+            last_rejected_action TEXT,
+            last_rejection_time_s REAL,
+            PRIMARY KEY (object_id, event_index, leg_id),
+            FOREIGN KEY (object_id, event_index)
+                REFERENCES rocket_landing_contacts(object_id, event_index)
+        );
+        CREATE INDEX idx_rocket_landing_legs_object_event
+            ON rocket_landing_legs(object_id, event_index, leg_id);
+
         CREATE TABLE attitude_error (
             sample_index INTEGER,
             time_s REAL,
@@ -925,7 +1102,9 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             available_fraction REAL,
             path_count INTEGER,
             horizon_start_s REAL,
-            horizon_end_s REAL
+            horizon_end_s REAL,
+            source_object_id TEXT,
+            participant_object_ids_json TEXT
         );
 
         CREATE TABLE access_chain_windows (
@@ -935,6 +1114,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             end_s REAL,
             start_evidence_json TEXT,
             end_evidence_json TEXT,
+            participant_object_ids_json TEXT,
             PRIMARY KEY (analysis_id, path_id, start_s)
         );
 
@@ -944,6 +1124,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             end_s REAL,
             path_count INTEGER,
             path_ids_json TEXT,
+            participant_object_ids_json TEXT,
             PRIMARY KEY (analysis_id, start_s)
         );
 
@@ -952,6 +1133,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             time_s REAL,
             path_id TEXT,
             weakest_leg_margin_db REAL,
+            participant_object_ids_json TEXT,
             PRIMARY KEY (analysis_id, time_s)
         );
 
@@ -2465,6 +2647,18 @@ def _insert_game_evidence(conn: sqlite3.Connection, *, payload: dict[str, Any]) 
     conn.executemany("INSERT INTO game_scoring_events VALUES (?, ?, ?, ?, ?)", scoring_rows)
 
 
+def _insert_runtime_histories(
+    conn: sqlite3.Connection,
+    *,
+    cfg: Any,
+    payload: dict[str, Any],
+    t_s: np.ndarray,
+) -> None:
+    from sim.reporting.runtime_telemetry import insert_runtime_histories
+
+    insert_runtime_histories(conn, cfg=cfg, payload=payload, t_s=t_s)
+
+
 def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload: dict[str, Any]) -> None:
     rows = []
     window_rows = []
@@ -2660,27 +2854,58 @@ def _insert_orbital_analysis(conn: sqlite3.Connection, *, payload: dict[str, Any
     conn.executemany("INSERT INTO link_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", link_window_rows)
     conn.executemany("INSERT INTO link_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", link_transition_rows)
     for result in root.get("access_chains", []):
-        analysis_id = result["analysis_id"]
-        summary = result["summary"]
-        conn.execute("INSERT INTO access_chain_summary VALUES (?, ?, ?, ?, ?, ?, ?)", (
-            analysis_id, summary["available_duration_s"], summary["redundant_duration_s"],
-            summary["available_fraction"], summary["path_count"],
-            summary["horizon_start_s"], summary["horizon_end_s"],
-        ))
-        conn.executemany("INSERT INTO access_chain_windows VALUES (?, ?, ?, ?, ?, ?)", (
-            (analysis_id, path["path_id"], row["start_s"], row["end_s"],
-             json.dumps(row["start_evidence"], sort_keys=True), json.dumps(row["end_evidence"], sort_keys=True))
-            for path in result["paths"] for row in path["windows"]
-        ))
-        conn.executemany("INSERT INTO access_chain_segments VALUES (?, ?, ?, ?, ?)", (
-            (analysis_id, row["start_s"], row["end_s"], len(row["path_ids"]), json.dumps(row["path_ids"]))
-            for row in result["segments"]
-        ))
-        conn.executemany("INSERT INTO access_chain_ranked_samples VALUES (?, ?, ?, ?)", (
-            (analysis_id, row["time_s"], row["path_id"], row["weakest_leg_margin_db"])
-            for row in result["ranked_samples"]
-        ))
+        _insert_access_chain(conn, result)
 
+
+def _insert_access_chain(conn: sqlite3.Connection, result: dict[str, Any]) -> None:
+    analysis_id = result["analysis_id"]
+    summary = result["summary"]
+    paths = result["paths"]
+    participants_by_path = {}
+    source_object_id = None
+    for path in paths:
+        endpoints = path.get("endpoint_sequence")
+        if not endpoints or not all(
+            isinstance(e, (list, tuple)) and len(e) == 2 and e[0] in ("spacecraft", "fixed_wgs84_site")
+            and isinstance(e[1], str) and e[1] for e in endpoints
+        ):
+            # Preserve unbound historical rows for unfiltered review.
+            continue
+        participants_by_path[path["path_id"]] = {name for kind, name in endpoints if kind == "spacecraft"}
+        if endpoints[0][0] == "spacecraft":
+            source_object_id = endpoints[0][1]
+
+    def participant_json(path_ids):
+        if not path_ids or any(key not in participants_by_path for key in path_ids):
+            return None
+        participants = set().union(*(participants_by_path[key] for key in path_ids))
+        return json.dumps(sorted(participants), separators=(",", ":")) if participants else None
+
+    all_paths = [path["path_id"] for path in paths]
+    chain_scope = participant_json(all_paths)
+    path_scopes = {key: participant_json([key]) for key in participants_by_path}
+    conn.execute("INSERT INTO access_chain_summary VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
+        analysis_id, summary["available_duration_s"], summary["redundant_duration_s"],
+        summary["available_fraction"], summary["path_count"],
+        summary["horizon_start_s"], summary["horizon_end_s"],
+        source_object_id, chain_scope,
+    ))
+    conn.executemany("INSERT INTO access_chain_windows VALUES (?, ?, ?, ?, ?, ?, ?)", (
+        (analysis_id, path["path_id"], row["start_s"], row["end_s"],
+         json.dumps(row["start_evidence"], sort_keys=True), json.dumps(row["end_evidence"], sort_keys=True),
+         path_scopes.get(path["path_id"]))
+        for path in paths for row in path["windows"]
+    ))
+    conn.executemany("INSERT INTO access_chain_segments VALUES (?, ?, ?, ?, ?, ?)", (
+        (analysis_id, row["start_s"], row["end_s"], len(row["path_ids"]), json.dumps(row["path_ids"]),
+         participant_json(row["path_ids"]) if row["path_ids"] else chain_scope)
+        for row in result["segments"]
+    ))
+    conn.executemany("INSERT INTO access_chain_ranked_samples VALUES (?, ?, ?, ?, ?)", (
+        (analysis_id, row["time_s"], row["path_id"], row["weakest_leg_margin_db"],
+         path_scopes.get(row["path_id"]))
+        for row in result["ranked_samples"]
+    ))
 
 
 def _insert_impulsive_maneuvers(conn: sqlite3.Connection, *, payload: dict[str, Any]) -> None:
@@ -3182,6 +3407,15 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
                 "description": "RIC relative state for configured/default review object pairs."
             },
             "thrust": {"description": "Applied acceleration histories by object."},
+            "object_belief": {
+                "description": (
+                    "Published per-object onboard navigation belief components. The 6-, 10-, and "
+                    "13-component layouts record translation in the object's state frame, then optional attitude and body rates."
+                )
+            },
+            "torque": {
+                "description": "Full applied body-torque histories by object in N m; missing components are NULL."
+            },
             "controller_decisions": {
                 "description": "Compact always-on controller and command decision records by object."
             },
@@ -3232,6 +3466,30 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
             "game_scoring_events": {
                 "description": "Truth-derived game scoring events, kept outside the onboard input boundary."
             },
+            "rocket_metrics": {
+                "description": "Sampled rocket ascent and flight telemetry in long metric form, including stage, dynamics, guidance, loads, and propellant fields."
+            },
+            "reentry_metrics": {
+                "description": "Sampled per-object atmospheric entry and re-entry diagnostics in long metric form."
+            },
+            "aerodynamic_heating": {
+                "description": "Sampled atmospheric heating diagnostics in long metric form, including heat rate and integrated heat load."
+            },
+            "knowledge_state": {
+                "description": "Sampled observer-target published estimate state components in the producer's target ECI frame, with missing samples retained as NULL values."
+            },
+            "knowledge_measurements": {
+                "description": "Sampled observer-target measurement components with actual model dimension and RIC/ECI or MEASUREMENT:<model> labels, separate from estimate state and truth."
+            },
+            "rocket_landing_contacts": {
+                "description": "Typed first-contact, rebound, and terminal landing outcomes with impact scalars and failed-limit inventory."
+            },
+            "rocket_landing_limit_checks": {
+                "description": "One typed row per landing contact limit check, including value, limit, pass/fail, and geometric failures without numeric limits."
+            },
+            "rocket_landing_legs": {
+                "description": "Recorded per-leg landing-gear state and load evidence associated with touchdown or terminal events."
+            },
             "attitude_error": {
                 "description": "Attitude error histories; desired/actual quaternion fields are populated when retained, otherwise controller telemetry supplies the error angle."
             },
@@ -3276,6 +3534,10 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
             ]
             for table_name in table_names:
                 entry = dict(schema["tables"].get(table_name, {}) or {})
+                if table_name == "planetary_thrust":
+                    entry["description"] = "Applied acceleration in the recorded primary-centered inertial frame, in km/s^2."
+                elif table_name == "thrust" and "planetary_thrust" in table_names:
+                    entry["description"] = "Legacy planetary acceleration samples. Use planetary_thrust for frame-qualified vectors."
                 if table_name == "docking_samples":
                     entry["description"] = "Docking port pose, relative motion and interface loads at recorded substeps."
                 entry.setdefault("description", f"Review evidence table: {table_name}.")
@@ -3299,45 +3561,7 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
 
 def _review_column_metadata(column_name: str) -> dict[str, Any]:
     """Describe every discoverable column and expose units where applicable."""
-
-    name = str(column_name)
-    unit: str | None = None
-    for suffix, candidate in (
-        ("_n_m", "N m"),
-        ("_kg_s", "kg/s"),
-        ("_km_s", "km/s"),
-        ("_rad_s", "rad/s"),
-        ("_db_hz", "dB-Hz"),
-        ("_dbw", "dBW"),
-        ("_dbi", "dBi"),
-        ("_deg", "deg"),
-        ("_rad", "rad"),
-        ("_km", "km"),
-        ("_wh", "Wh"),
-        ("_hz", "Hz"),
-        ("_bytes", "byte"),
-        ("_ns", "ns"),
-        ("_n", "N"),
-        ("_s", "s"),
-        ("_fraction", "1"),
-    ):
-        if name.endswith(suffix):
-            unit = candidate
-            break
-    if name.endswith("_count") or name in {"samples", "sample_index", "interval_index"}:
-        unit = "count"
-    if name in {
-        "available",
-        "access",
-        "line_of_sight",
-        "start_censored",
-        "end_censored",
-    }:
-        unit = "boolean"
-    return {
-        "unit": unit,
-        "description": name.replace("_", " ").strip().capitalize() + ".",
-    }
+    return review_column_metadata(column_name)
 
 
 def _iter_artifact_paths(artifacts: dict[str, Any], prefix: str = ""):

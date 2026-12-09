@@ -73,3 +73,20 @@ def test_artifact_hash_rejects_symlinked_ancestor_even_inside_authorized_root(tm
     record = ledger.inspect("symlink-artifact")
     assert record["artifact_verification"] == "unverified"
     assert record["artifact_identities"] == []
+
+
+def test_replayed_domain_results_recheck_named_evidence_files(tmp_path: Path) -> None:
+    products = tmp_path / "products"
+    products.mkdir()
+    ledger = DurableOperationLedger(tmp_path / "ledger", artifact_roots=(products,))
+    for name in ("evidence_path", "solution_path", "result_path", "store_path", "manifest"):
+        artifact = products / (name + ".json")
+        artifact.write_text("original")
+        identity = dict(
+            operation_id=name, tool_id="tool.test.v1", request_digest="a" * 64, authority_id="grant"
+        )
+        ledger.begin(**identity)
+        ledger.finish(**identity, envelope={"status": "completed", "result": {name: str(artifact)}}, status="completed")
+        assert ledger.begin(**identity).replay_envelope["status"] == "completed"
+        artifact.write_text("changed")
+        assert ledger.begin(**identity).replay_envelope["error"]["type"] == "StoredArtifactStale"

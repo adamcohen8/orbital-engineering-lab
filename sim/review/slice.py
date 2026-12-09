@@ -10,9 +10,11 @@ import sqlite3
 import tempfile
 from contextlib import closing
 from decimal import Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Sequence
 
+from sim.review.legacy_slice_scope import recover_slice_participants
 from sim.review.workspace import ReviewWorkspace
 
 SLICE_SCHEMA = "oel.single_run_review_slice.v1"
@@ -22,11 +24,19 @@ FAMILIES = frozenset({"state", "relative", "control", "fsw", "access", "events",
 
 _TABLE_FAMILY = {
     "time_samples": "state", "object_state": "state", "object_state_covariance": "state",
+    "covariance_state": "state",
     "object_orbital_elements": "state", "attitude_error": "state",
+    "rocket_metrics": "state", "reentry_metrics": "state", "aerodynamic_heating": "state",
+    "knowledge_state": "state", "knowledge_measurements": "state",
+    "object_belief": "state", "torque": "control",
+    "rocket_landing_contacts": "state", "rocket_landing_limit_checks": "state",
+    "rocket_landing_legs": "state",
     "spacecraft_thermal_nodes": "state", "spacecraft_resources": "state", "planetary_state": "state", "planetary_attitude": "state",
     "additional_gravity_acceleration": "state",
     "relative_state": "relative",
-    "thrust": "control", "impulsive_maneuvers": "control",
+    "relative_covariance": "relative", "conjunction_screening": "relative",
+    "docking_samples": "relative",
+    "thrust": "control", "planetary_thrust": "control", "impulsive_maneuvers": "control",
     "controller_decisions": "control", "mission_modes": "control",
     "mission_transitions": "control", "command_gates": "control",
     "fsw_invocations": "fsw", "fsw_input_events": "fsw", "fsw_load_events": "fsw",
@@ -39,16 +49,15 @@ _TABLE_FAMILY = {
     "ground_segment_state": "access", "ground_segment_contacts": "access",
     "ground_segment_packets": "access",
     "events": "events", "metrics": "global_metrics",
-    "coverage_summary": None, "coverage_samples": None, "coverage_intervals": None,
-    "coverage_transitions": None, "link_summary": None, "link_samples": None,
-    "link_windows": None, "link_transitions": None,
-    "access_chain_summary": None, "access_chain_windows": None,
-    "access_chain_segments": None, "access_chain_ranked_samples": None,
-    "game_input_events": None, "game_observer_samples": None, "game_scoring_events": None,
-    "mission_recovery_summary": None, "mission_recovery_elements": None,
-    "mission_recovery_candidates": None, "mission_recovery_burns": None,
-    "mission_recovery_candidate_elements": None,
-    "docking_samples": None,
+    "coverage_summary": "access", "coverage_samples": "access", "coverage_intervals": "access",
+    "coverage_transitions": "access", "link_summary": "access", "link_samples": "access",
+    "link_windows": "access", "link_transitions": "access",
+    "access_chain_summary": "access", "access_chain_windows": "access",
+    "access_chain_segments": "access", "access_chain_ranked_samples": "access",
+    "game_input_events": "fsw", "game_observer_samples": "events", "game_scoring_events": "events",
+    "mission_recovery_summary": "global_metrics", "mission_recovery_elements": "global_metrics",
+    "mission_recovery_candidates": "global_metrics", "mission_recovery_burns": "global_metrics",
+    "mission_recovery_candidate_elements": "global_metrics",
     "artifacts": None,
 }
 _METADATA_TABLES = frozenset({
@@ -59,8 +68,51 @@ _METADATA_TABLES = frozenset({
 _FSW_INVOCATION_CHILDREN = frozenset({
     "fsw_input_events", "fsw_load_events", "fsw_objectives", "fsw_task_timing",
     "actuator_commands", "fsw_diagnostics", "fsw_diagnostic_fields",
-    "safety_requirement_evidence", "fsw_snapshots",
+    "safety_requirement_evidence", "fsw_snapshots", "game_input_events",
 })
+
+_ANALYSIS_SCOPE_TABLES = {
+    "coverage_samples": ("coverage_summary", "source_object_id"),
+    "coverage_intervals": ("coverage_summary", "source_object_id"),
+    "coverage_transitions": ("coverage_summary", "source_object_id"),
+    "link_samples": ("link_summary", "endpoint_object_id"),
+    "link_windows": ("link_summary", "endpoint_object_id"),
+    "link_transitions": ("link_summary", "endpoint_object_id"),
+    "mission_recovery_burns": ("mission_recovery_candidates", "candidate_id"),
+    "rocket_landing_limit_checks": ("rocket_landing_contacts", "landing_event"),
+    "rocket_landing_legs": ("rocket_landing_contacts", "landing_event"),
+}
+_FULL_RUN_FACT_TABLES = frozenset({
+    "metrics",
+    "coverage_summary", "link_summary", "access_chain_summary",
+    "mission_recovery_summary", "mission_recovery_elements",
+    "mission_recovery_candidates", "mission_recovery_candidate_elements",
+})
+
+
+def _link_object_predicate(
+    prefix: str,
+    ids: str,
+    *,
+    selected: tuple[str, ...],
+    endpoint_columns: set[str],
+) -> tuple[str, list[Any]]:
+    """Return a participant predicate compatible with old link summaries."""
+
+    tx = f"{prefix}.tx_object_id" if prefix else "tx_object_id"
+    rx = f"{prefix}.rx_object_id" if prefix else "rx_object_id"
+    if {"tx_endpoint_kind", "rx_endpoint_kind"} <= endpoint_columns:
+        tx_kind = f"{prefix}.tx_endpoint_kind" if prefix else "tx_endpoint_kind"
+        rx_kind = f"{prefix}.rx_endpoint_kind" if prefix else "rx_endpoint_kind"
+        sql = (
+            f"(({tx} IN {ids} AND (COALESCE({rx_kind}, 'spacecraft') = 'fixed_wgs84_site' "
+            f"OR {rx} IN {ids})) OR ({rx} IN {ids} AND "
+            f"(COALESCE({tx_kind}, 'spacecraft') = 'fixed_wgs84_site' OR {tx} IN {ids})))"
+        )
+        return sql, [*selected, *selected, *selected, *selected]
+    # Older stores did not record endpoint kind. Treat both IDs as spacecraft
+    # so a one-object slice cannot expose an unbound two-spacecraft link.
+    return f"{tx} IN {ids} AND {rx} IN {ids}", [*selected, *selected]
 
 
 def _sha256(path: Path) -> str:
@@ -87,6 +139,38 @@ def _columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in connection.execute(f'PRAGMA table_info("{table}")')}
 
 
+def _register_chain_scope(
+    connection: sqlite3.Connection, schema_columns: dict[str, set[str]], selected: Sequence[str],
+) -> None:
+    """Bind path membership to the original chain before any summary rows are deleted."""
+
+    @lru_cache(maxsize=256)
+    def participants(raw: str | None) -> frozenset[str]:
+        if not isinstance(raw, str):
+            return frozenset()
+        try:
+            values = json.loads(raw)
+        except (ValueError, RecursionError):
+            return frozenset()
+        if not isinstance(values, list) or not all(isinstance(item, str) and item for item in values):
+            return frozenset()
+        return frozenset(values)
+
+    chains: dict[str, frozenset[str]] = {}
+    if {"analysis_id", "participant_object_ids_json"} <= schema_columns.get("access_chain_summary", set()):
+        for chain, raw in connection.execute(
+            "SELECT analysis_id, participant_object_ids_json FROM access_chain_summary"
+        ):
+            chains[chain] = participants(raw)
+    selected_objects = frozenset(selected)
+
+    def in_scope(chain: str, raw: str | None) -> bool:
+        bound = participants(raw)
+        return bool(bound and chain in chains and bound <= selected_objects and bound <= chains[chain])
+
+    connection.create_function("chain_row_in_scope", 2, in_scope, deterministic=True)
+
+
 def _row_counts(connection: sqlite3.Connection, tables: Sequence[str]) -> dict[str, int]:
     """Count each known table with bounded multi-count statements."""
 
@@ -100,15 +184,82 @@ def _row_counts(connection: sqlite3.Connection, tables: Sequence[str]) -> dict[s
     return counts
 
 
-def _object_predicate(columns: set[str], selected: tuple[str, ...]) -> tuple[str, list[Any]]:
+def _object_predicate(
+    table: str,
+    columns: set[str],
+    selected: tuple[str, ...],
+    *,
+    schema_columns: dict[str, set[str]] | None = None,
+) -> tuple[str, list[Any]]:
     if not selected:
         return "1", []
     ids = "(" + ",".join("?" for _ in selected) + ")"
+    if table.startswith("access_chain_"):
+        if {"analysis_id", "participant_object_ids_json"} <= columns:
+            return "chain_row_in_scope(analysis_id, participant_object_ids_json)", []
+        return "0", []
     if {"deputy_id", "chief_id"} <= columns:
         return f"deputy_id IN {ids} AND chief_id IN {ids}", [*selected, *selected]
+    if {"observer_id", "target_id"} <= columns:
+        return f"observer_id IN {ids} AND target_id IN {ids}", [*selected, *selected]
+    if {"probe_id", "receiver_id"} <= columns:
+        return f"probe_id IN {ids} AND receiver_id IN {ids}", [*selected, *selected]
+    scope = _ANALYSIS_SCOPE_TABLES.get(table)
+    if scope is not None and scope[1] == "landing_event":
+        summary_table = scope[0]
+        parent_columns = (schema_columns or {}).get(summary_table)
+        if parent_columns is None:
+            return "0", []
+        return (
+            f"EXISTS (SELECT 1 FROM {summary_table} AS scope "
+            f"WHERE scope.object_id = \"{table}\".object_id "
+            f"AND scope.event_index = \"{table}\".event_index "
+            f"AND scope.object_id IN {ids})",
+            list(selected),
+        )
+    if {"tx_object_id", "rx_object_id"} <= columns:
+        return _link_object_predicate(
+            "", ids, selected=selected, endpoint_columns=columns,
+        )
     for name in ("object_id", "source_object_id"):
         if name in columns:
             return f"{name} IN {ids}", list(selected)
+    if scope is not None:
+        summary_table, endpoint_kind = scope
+        parent_columns = (schema_columns or {}).get(summary_table)
+        if parent_columns is None:
+            # A legacy store may retain child rows after a parent table was
+            # omitted. Exclude those rows instead of issuing invalid SQL.
+            return "0", []
+        if endpoint_kind == "source_object_id":
+            return (
+                f"EXISTS (SELECT 1 FROM {summary_table} AS scope "
+                f"WHERE scope.analysis_id = \"{table}\".analysis_id "
+                f"AND scope.source_object_id IN {ids})",
+                list(selected),
+            )
+        if endpoint_kind == "candidate_id":
+            return (
+                f"EXISTS (SELECT 1 FROM {summary_table} AS scope "
+                f"WHERE scope.candidate_id = \"{table}\".candidate_id "
+                f"AND scope.object_id IN {ids})",
+                list(selected),
+            )
+        link_sql, link_values = _link_object_predicate(
+            "scope", ids, selected=selected, endpoint_columns=parent_columns,
+        )
+        return (
+            f"EXISTS (SELECT 1 FROM {summary_table} AS scope "
+            f"WHERE scope.analysis_id = \"{table}\".analysis_id AND {link_sql})",
+            link_values,
+        )
+    # Tables whose rows have no object identity cannot be safely retained in
+    # an object-scoped slice. Keep them only when the caller selected the full
+    # run by leaving object_ids empty.
+    if table in {
+        "coverage_summary", "link_summary", "docking_samples",
+    }:
+        return "0", []
     return "1", []
 
 
@@ -118,14 +269,57 @@ def _nanosecond_bounds(start: float, end: float) -> tuple[int, int]:
     return math.ceil(Decimal(str(start)).scaleb(9)), math.floor(Decimal(str(end)).scaleb(9))
 
 
-def _time_predicate(table: str, columns: set[str], start: float, end: float) -> tuple[str, list[Any]]:
-    if table == "ground_access_windows":
+def _time_predicate(
+    table: str,
+    columns: set[str],
+    start: float,
+    end: float,
+    *,
+    schema_columns: dict[str, set[str]] | None = None,
+) -> tuple[str, list[Any]]:
+    if table in {"coverage_transitions", "link_transitions"} and {
+        "bracket_start_s", "bracket_end_s", "time_s",
+    } <= columns:
+        return (
+            "((bracket_start_s <= ? AND bracket_end_s >= ?) "
+            "OR (bracket_start_s IS NULL AND bracket_end_s IS NULL AND time_s >= ? AND time_s <= ?))",
+            [end, start, start, end],
+        )
+    if table in {
+        "ground_access_windows", "coverage_intervals", "link_windows", "access_chain_windows",
+        "access_chain_segments",
+    }:
         return "start_s <= ? AND end_s >= ?", [end, start]
+    if table == "mission_recovery_burns":
+        return "start_time_s <= ? AND start_time_s + duration_s >= ?", [end, start]
+    if table in {"rocket_landing_limit_checks", "rocket_landing_legs"}:
+        parent_columns = (schema_columns or {}).get("rocket_landing_contacts")
+        if parent_columns is None:
+            return "0", []
+        return (
+            f"EXISTS (SELECT 1 FROM rocket_landing_contacts AS parent "
+            f"WHERE parent.object_id = \"{table}\".object_id "
+            f"AND parent.event_index = \"{table}\".event_index "
+            "AND (parent.time_s IS NULL OR (parent.time_s >= ? AND parent.time_s <= ?)))",
+            [start, end],
+        )
+    if table == "mission_recovery_summary" and "assessment_time_s" in columns:
+        return "assessment_time_s IS NULL OR assessment_time_s >= ? AND assessment_time_s <= ?", [start, end]
+    if table == "conjunction_screening" and "time_of_closest_approach_s" in columns:
+        return "time_of_closest_approach_s >= ? AND time_of_closest_approach_s <= ?", [start, end]
+    if table == "access_chain_summary" and {"horizon_start_s", "horizon_end_s"} <= columns:
+        return (
+            "(horizon_start_s IS NULL OR horizon_start_s <= ?) "
+            "AND (horizon_end_s IS NULL OR horizon_end_s >= ?)",
+            [end, start],
+        )
     if "time_s" in columns:
         return "time_s >= ? AND time_s <= ?", [start, end]
     if table == "actuator_realization":
         start_ns, end_ns = _nanosecond_bounds(start, end)
         return "interval_start_ns <= ? AND interval_end_ns >= ?", [end_ns, start_ns]
+    if "time_ns" in columns:
+        return "time_ns >= ? AND time_ns <= ?", list(_nanosecond_bounds(start, end))
     for name in ("invocation_time_ns", "delivery_time_ns", "received_time_ns", "interval_start_ns"):
         if name in columns:
             return f"{name} >= ? AND {name} <= ?", list(_nanosecond_bounds(start, end))
@@ -218,20 +412,31 @@ def create_review_slice(
                     original.backup(sliced)
                     if workspace.evidence_identity()["sha256"] != source_identity["sha256"]:
                         raise ValueError("Source review store changed while the slice was being created.")
-                    sliced.execute(
-                        "UPDATE run_metadata SET output_dir = NULL, config_path = NULL, "
-                        "summary_json_path = NULL, run_log_json_path = NULL"
-                    )
-                    sliced.execute("CREATE TEMP TABLE keep_fsw AS SELECT object_id, invocation_id "
-                                   "FROM fsw_invocations WHERE invocation_time_ns BETWEEN ? AND ?",
-                                   _nanosecond_bounds(start, end))
+                    schema_columns = {name: _columns(sliced, name) for name in tables}
                     if selected:
-                        ids = ",".join("?" for _ in selected)
-                        sliced.execute(f"DELETE FROM keep_fsw WHERE object_id NOT IN ({ids})", selected)
-                    sliced.execute("CREATE TEMP TABLE keep_commands AS SELECT object_id, command_source_id, "
-                                   "command_boot_id, command_sequence FROM actuator_commands "
-                                   "WHERE EXISTS (SELECT 1 FROM keep_fsw k WHERE k.object_id = actuator_commands.object_id "
-                                   "AND k.invocation_id = actuator_commands.invocation_id)")
+                        recover_slice_participants(sliced, schema_columns, chosen, available)
+                    if selected and "access" in chosen:
+                        _register_chain_scope(sliced, schema_columns, selected)
+                    path_fields = ("output_dir", "config_path", "summary_json_path", "run_log_json_path")
+                    clear_paths = [f"{name} = NULL" for name in path_fields if name in schema_columns["run_metadata"]]
+                    if clear_paths:
+                        sliced.execute("UPDATE run_metadata SET " + ", ".join(clear_paths))
+                    # Older schemas can omit the FSW parent tables. Empty
+                    # selections suppress any children with no retained parent.
+                    sliced.execute("CREATE TEMP TABLE keep_fsw (object_id TEXT, invocation_id INTEGER)")
+                    sliced.execute("CREATE TEMP TABLE keep_commands (object_id TEXT, command_source_id TEXT, "
+                                   "command_boot_id TEXT, command_sequence INTEGER)")
+                    if "fsw" in chosen and "fsw_invocations" in tables:
+                        sliced.execute("INSERT INTO keep_fsw SELECT object_id, invocation_id FROM fsw_invocations "
+                                       "WHERE invocation_time_ns BETWEEN ? AND ?", _nanosecond_bounds(start, end))
+                        if selected:
+                            ids = ",".join("?" for _ in selected)
+                            sliced.execute(f"DELETE FROM keep_fsw WHERE object_id NOT IN ({ids})", selected)
+                        if "actuator_commands" in tables:
+                            sliced.execute("INSERT INTO keep_commands SELECT object_id, command_source_id, "
+                                           "command_boot_id, command_sequence FROM actuator_commands "
+                                           "WHERE EXISTS (SELECT 1 FROM keep_fsw k WHERE k.object_id = actuator_commands.object_id "
+                                           "AND k.invocation_id = actuator_commands.invocation_id)")
                     for table in tables:
                         if table == "run_metadata":
                             continue
@@ -241,12 +446,16 @@ def create_review_slice(
                         if family is None or (family != "metadata" and family not in chosen):
                             sliced.execute(f'DELETE FROM "{table}"')
                             continue
-                        columns = _columns(sliced, table)
-                        object_sql, object_values = _object_predicate(columns, selected)
+                        columns = schema_columns[table]
+                        object_sql, object_values = _object_predicate(
+                            table, columns, selected, schema_columns=schema_columns,
+                        )
                         if table == "metrics":
                             # This family explicitly carries full-run metrics.
                             object_sql, object_values = "1", []
-                        time_sql, time_values = _time_predicate(table, columns, start, end)
+                        time_sql, time_values = _time_predicate(
+                            table, columns, start, end, schema_columns=schema_columns,
+                        )
                         if table in _FSW_INVOCATION_CHILDREN or table == "fsw_invocations":
                             time_sql = ("EXISTS (SELECT 1 FROM keep_fsw k WHERE k.object_id = "
                                         f'"{table}".object_id AND k.invocation_id = "{table}".invocation_id)')
@@ -283,6 +492,16 @@ def create_review_slice(
                     },
                     "global_metadata_retained": True,
                     "global_metrics_retained": "global_metrics" in chosen,
+                    "full_run_facts": {
+                        "tables": sorted(
+                            table for table in _FULL_RUN_FACT_TABLES
+                            if table in tables and int(after.get(table, 0)) > 0
+                        ),
+                        "semantics": (
+                            "These summary tables retain run-level facts. Their rows are not sample histories. "
+                            "Rows with an object or analysis binding are filtered when the source schema permits it."
+                        ),
+                    },
                     "row_counts_before": before,
                     "row_counts_after": after,
                     "database": {"path": SLICE_DATABASE, "sha256": _sha256(database), "bytes": database.stat().st_size},
