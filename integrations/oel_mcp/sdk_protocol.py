@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import subprocess
 from collections.abc import Mapping
@@ -20,6 +21,7 @@ from integrations.oel_mcp.resources import (
     build_public_resource_catalog,
     public_resource_map,
 )
+from sim.security.input_reads import SecureReadRoot
 
 MCP_SDK_REQUIREMENT = "mcp>=2.0.0,<3"
 MCP_SDK_REVIEWED_VERSION = "2.0.0"
@@ -64,6 +66,23 @@ def interpreter_sdk_version(
     if not installed or any(character.isspace() for character in installed):
         raise RuntimeError("The selected Python interpreter did not report one MCP SDK version.")
     return installed
+
+
+def _plot_preview(handlers: BaseOELMCPHandlers, artifact: Mapping[str, Any]) -> tuple[str, bytes] | None:
+    """Attach the published plot only while its recorded bytes are still available."""
+    path = Path(artifact.get("path") or "")
+    mime_type = {".png": "image/png", ".svg": "image/svg+xml"}.get(path.suffix.lower())
+    size = artifact.get("bytes")
+    if not mime_type or not isinstance(size, int) or not 0 < size <= 8_000_000 or not artifact.get("sha256"):
+        return None
+    try:
+        with SecureReadRoot.open(path.parent, approved_roots=handlers.path_policy.write_roots) as reader:
+            payload = reader.read_bytes(path.name, max_bytes=size)
+    except (OSError, ValueError):
+        return None
+    if len(payload) != size or hashlib.sha256(payload).hexdigest() != artifact["sha256"]:
+        return None
+    return mime_type, payload
 
 
 def build_sdk_server(handlers: BaseOELMCPHandlers) -> Any:
@@ -127,15 +146,10 @@ def build_sdk_server(handlers: BaseOELMCPHandlers) -> Any:
         if str(params.name) in {"oel.plot_evidence.v1", "oel.render_review_plot.v2", "oel.render_cr3bp.v1"}:
             result = dict(payload.get("result", {}) or {})
             artifact = dict(result.get("artifact", {}) or {})
-            image_path = Path(str(artifact.get("path", "") or ""))
-            mime_type = {".png": "image/png", ".svg": "image/svg+xml"}.get(image_path.suffix.lower())
-            if mime_type and image_path.is_file() and image_path.stat().st_size <= 8_000_000:
-                content.append(
-                    ImageContent(
-                        data=base64.b64encode(image_path.read_bytes()).decode("ascii"),
-                        mimeType=mime_type,
-                    )
-                )
+            preview = await anyio.to_thread.run_sync(_plot_preview, handlers, artifact)
+            if preview is not None:
+                mime_type, image_bytes = preview
+                content.append(ImageContent(data=base64.b64encode(image_bytes).decode("ascii"), mimeType=mime_type))
         return CallToolResult(
             content=content,
             structuredContent=payload,
@@ -192,6 +206,8 @@ def build_sdk_server(handlers: BaseOELMCPHandlers) -> Any:
         instructions=(
             "Start with oel.describe_capabilities.v1 and oel://agent/bootstrap/v1; "
             "read oel://agent/workflows/v1 for active routes and the separate study-planning prototype. "
+            "Treat the active registry and the handoff product catalog as the source of truth for this profile; "
+            "use the documented CLI or Python fallback when a route has no matching tool. "
             "Process readiness is not exact-run authorization. "
             "Use OEL as the deterministic physics and evidence authority. "
             "For any visualization derived from an OEL review store, use OEL plot recipes or the typed "

@@ -13,6 +13,7 @@ from integrations.oel_mcp.agent_guidance import BOOTSTRAP_URI, WORKFLOWS_URI
 from integrations.oel_mcp.execution import ExecutionApprovalPolicy
 from integrations.oel_mcp.public_handlers import PublicOELMCPHandlers
 from integrations.oel_mcp.resources import build_public_resource_catalog
+from integrations.oel_mcp.study_registry import study_contracts
 from sim.installation.contracts import sha256_file
 from sim.installation.resources import agent_bootstrap_text
 from sim.installation.workspace import init_workspace
@@ -54,7 +55,24 @@ def test_routes_distinguish_main_and_separate_planner(tmp_path: Path) -> None:
     assert routes["study_planner"]["maturity"] == "prototype"
     scenario = next(r for r in routes["routes"] if r["route_id"] == "scenario")
     assert scenario["all_tools_registered_here"] is True
-    assert not any(name.startswith("oel.study.") for name in h.contracts)
+    separate_planner_tools = set(study_contracts()) - {"oel.describe_capabilities.v1"}
+    public_study_tools = {
+        "oel.study.build_bundle.v1",
+        "oel.study.validate_documents.v1",
+        "oel.study.build_schedule_power.v1",
+        "oel.study.review_schedule_power.v1",
+        "oel.study.export_orbit_history.v1",
+        "oel.study.build_orbit_bound_link.v1",
+    }
+    assert not separate_planner_tools.intersection(h.contracts)
+    assert public_study_tools <= set(h.contracts)
+    study_plan = next(r for r in routes["routes"] if r["route_id"] == "study_plan")
+    assert set(study_plan["tools"]) <= separate_planner_tools
+    assert set(study_plan["tools"]) == {
+        "oel.study.capabilities.v1", "oel.study.preflight.v1", "oel.study.plan_review.v1",
+    }
+    study_products = next(r for r in routes["routes"] if r["route_id"] == "study_products")
+    assert public_study_tools <= set(study_products["tools"])
 
 
 def test_discovery_never_confuses_configured_approvals_with_authorization(tmp_path: Path) -> None:

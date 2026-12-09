@@ -630,12 +630,12 @@ def test_saved_query_rows_flag_empty_result_policy(monkeypatch) -> None:
 def test_default_inspection_queries_include_present_coverage_and_link_evidence() -> None:
     class DomainWorkspace:
         def tables(self) -> list[str]:
-            return ["coverage_summary", "link_summary"]
+            return ["coverage_summary", "link_summary", "docking_samples", "rocket_metrics"]
 
         def query(self, sql: str, *, max_rows: int) -> SimpleNamespace:
             assert max_rows == 1
-            assert "coverage_summary" in sql or "link_summary" in sql
-            return SimpleNamespace(rows=[{"present": 1}])
+            assert all(name in sql for name in self.tables())
+            return SimpleNamespace(rows=[{"coverage_summary": 1, "link_summary": 1, "docking_samples": 1, "rocket_metrics": 0}])
 
     assert agent_task_runner._default_inspection_queries(DomainWorkspace()) == (
         "run_metadata",
@@ -645,7 +645,13 @@ def test_default_inspection_queries_include_present_coverage_and_link_evidence()
         "coverage_transition_summary",
         "directed_link_summary",
         "directed_link_windows",
+        "docking_peak_load",
     )
+
+
+def test_default_inspection_uses_a_dedicated_od_database():
+    workspace = SimpleNamespace(tables=lambda: ["iod_hypotheses"])
+    assert agent_task_runner._default_inspection_queries(workspace) == ("iod_hypotheses",)
 
 
 def test_saved_query_rows_flag_unknown_query() -> None:

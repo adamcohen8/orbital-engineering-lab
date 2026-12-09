@@ -1,4 +1,4 @@
-"""Additive planetary evidence schema; Earth ECI tables stay empty."""
+"""Write planetary review evidence in the central body's inertial frame."""
 
 from __future__ import annotations
 
@@ -7,6 +7,9 @@ import sqlite3
 from contextlib import closing, nullcontext
 from pathlib import Path
 
+import numpy as np
+
+from sim.reporting.runtime_telemetry import insert_applied_torque
 from sim.review.generated_artifacts import clear_generated_review_artifacts
 from sim.security.output_writes import staged_output_file
 
@@ -63,6 +66,11 @@ def _write_database(db_path, *, payload, context, artifacts, config_json, config
 
     summary = payload["summary"]
     stamp = summary["generated_utc"]
+    t_s = np.asarray(context.t_s, dtype=float).reshape(-1)
+    thrust_hist = {
+        str(object_id): np.asarray(history, dtype=float)
+        for object_id, history in dict(payload.get("applied_thrust_by_object", {}) or {}).items()
+    }
     with closing(sqlite3.connect(db_path)) as conn:
         conn.execute("PRAGMA foreign_keys=ON")
         shared._create_schema(conn)
@@ -79,6 +87,11 @@ def _write_database(db_path, *, payload, context, artifacts, config_json, config
               mass_kg REAL NOT NULL, altitude_km REAL NOT NULL,density_kg_m3 REAL NOT NULL,
               relative_speed_m_s REAL NOT NULL,within_atmosphere_domain INTEGER NOT NULL,
               forces_json TEXT NOT NULL, PRIMARY KEY(object_id,sample_index));
+            CREATE TABLE planetary_thrust (
+              object_id TEXT NOT NULL, sample_index INTEGER NOT NULL, time_s REAL NOT NULL,
+              origin_center_id INTEGER NOT NULL, inertial_axes TEXT NOT NULL,
+              accel_x_inertial_km_s2 REAL, accel_y_inertial_km_s2 REAL, accel_z_inertial_km_s2 REAL,
+              accel_norm_km_s2 REAL, burn_active INTEGER, PRIMARY KEY(object_id,sample_index));
         """)
         if summary["passive_attitude_propagated"]:
             conn.execute("""CREATE TABLE planetary_attitude (
@@ -113,12 +126,12 @@ def _write_database(db_path, *, payload, context, artifacts, config_json, config
             ),
         )
         if str(context.cfg.outputs.review.detail) != "compact":
-            shared._insert_time_samples(conn, t_s=context.t_s)
+            shared._insert_time_samples(conn, t_s=t_s)
             for oid, history in context.truth_hist.items():
                 rows = []
                 for i, (t, row, d) in enumerate(
                     zip(
-                        context.t_s,
+                        t_s,
                         history,
                         payload["planetary_diagnostics_by_object"][oid],
                     )
@@ -150,10 +163,22 @@ def _write_database(db_path, *, payload, context, artifacts, config_json, config
                         (oid, i, float(t), *map(float, row[6:13]),
                          json.dumps(diag["disturbance_torques_body_nm"], sort_keys=True, allow_nan=False))
                         for i, (t, row, diag) in enumerate(zip(
-                            context.t_s, history, payload["planetary_diagnostics_by_object"][oid]
+                            t_s, history, payload["planetary_diagnostics_by_object"][oid]
                         ))
                     ))
-        shared._insert_events(conn, t_s=context.t_s, summary=summary, thrust_hist={})
+            # Preserve the common thrust contract and project those exact samples
+            # into the native frame used by the planetary propagation history.
+            shared._insert_thrust(conn, t_s=t_s, thrust_hist=thrust_hist)
+            conn.execute("""
+                INSERT INTO planetary_thrust
+                SELECT t.object_id, t.sample_index, t.time_s, e.origin_center_id, e.inertial_axes,
+                       t.accel_x_eci_km_s2, t.accel_y_eci_km_s2, t.accel_z_eci_km_s2,
+                       t.accel_norm_km_s2, CASE WHEN t.accel_norm_km_s2 IS NOT NULL THEN t.burn_active END
+                FROM thrust t CROSS JOIN planetary_environment e
+            """)
+            insert_applied_torque(conn, payload=payload, t_s=t_s)
+        shared._insert_metrics(conn, summary=summary)
+        shared._insert_events(conn, t_s=t_s, summary=summary, thrust_hist=thrust_hist)
         shared._insert_artifacts(
             conn, artifacts=artifacts, outdir=Path(context.outdir), generated_utc=stamp, writer=writer
         )

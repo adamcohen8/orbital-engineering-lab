@@ -37,6 +37,7 @@ class AtmosphereSample:
     temperature_k: float | None = None
     pressure_pa: float | None = None
     within_domain: bool = True
+    sound_speed_m_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -52,13 +53,23 @@ class PreparedAtmosphere:
     receipt: object | None = None
     source_receipts: tuple = ()
 
+    thermodynamics: tuple | None = None
+
     def sample(self, r_body, *, t_s=0.0):
         from .native import atmosphere_input, module
 
         height, rho, wind, inside = module().planetary_atmosphere_sample(
             atmosphere_input(self), np.asarray(r_body, dtype=float).tolist()
         )
-        return AtmosphereSample(height, rho, np.asarray(wind), within_domain=inside)
+        if self.thermodynamics is None or not inside:
+            return AtmosphereSample(height, rho, np.asarray(wind), within_domain=inside)
+        temperature, log_pressure, sound_speed = self.thermodynamics
+        return AtmosphereSample(
+            height, rho, np.asarray(wind),
+            temperature_k=float(np.interp(height, self.heights, temperature)),
+            pressure_pa=float(np.exp(np.interp(height, self.heights, log_pressure))),
+            sound_speed_m_s=float(np.interp(height, self.heights, sound_speed)),
+        )
 
     def metadata(self):
         return {
@@ -69,7 +80,9 @@ class PreparedAtmosphere:
             "definition": deepcopy(self.definition),
             "sha256": None if self.receipt is None else self.receipt.sha256,
             "interpolation": "log_density_linear_wind",
-            "thermodynamic_properties": "unavailable",
+            "thermodynamic_properties": (
+                "unavailable" if self.thermodynamics is None else "linear_temperature_and_sound_speed_log_pressure"
+            ),
         }
 
 
@@ -157,6 +170,18 @@ def prepare_atmosphere(body, config, frame_id):
             ResourceReceipt.read(DATA_ROOT / product["file"], product["sha256"])[0]
             for product in data["source"]["products"]
         )
+    thermo = None
+    thermo_fields = ("temperature_k", "pressure_pa", "sound_speed_m_s")
+    if any(key in data for key in thermo_fields):
+        if not all(key in data for key in thermo_fields):
+            raise ValueError("Atmosphere table requires temperature, pressure and sound speed together")
+        temperature, pressure, sound = (np.asarray(data[key], dtype=float) for key in thermo_fields)
+        for column in (temperature, pressure, sound):
+            if column.shape != h.shape or not np.isfinite(column).all() or np.any(column <= 0):
+                raise ValueError("Atmosphere thermodynamic columns must be positive, finite and match heights")
+        thermo = (temperature, np.log(pressure), sound)
+        for column in thermo:
+            column.setflags(write=False)
     return PreparedAtmosphere(
         model,
         body.body_id,
@@ -168,4 +193,5 @@ def prepare_atmosphere(body, config, frame_id):
         wind,
         receipt,
         source_receipts,
+        thermo,
     )

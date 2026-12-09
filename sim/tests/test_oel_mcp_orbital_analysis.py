@@ -34,25 +34,75 @@ def test_analysis_workflow_resource_routes_typed_problems_without_expanding_exec
         if item["workflow_id"] == "source_schedule_power_study"
     )
     assert source_study["evidence"].startswith("oel.source_schedule_power_study.v1")
-    assert source_study["mcp_tools"] == []
+    assert source_study["mcp_tools"] == [
+        "oel.study.build_schedule_power.v1", "oel.study.review_schedule_power.v1",
+    ]
+    assert "oel.study.review_schedule_power.v1" in source_study["authoritative_replay"]
     orbit_bound = next(
         item for item in payload["workflows"] if item["workflow_id"] == "orbit_bound_source_study"
     )
     assert orbit_bound["evidence"].startswith("oel.orbit_bound_source_study.v1")
-    assert orbit_bound["mcp_tools"] == []
+    assert orbit_bound["mcp_tools"] == [
+        "oel.assess_collection_opportunities.v1",
+        "oel.study.build_orbit_bound_link.v1",
+        "oel.study.build_schedule_power.v1",
+        "oel.study.export_orbit_history.v1",
+        "oel.study.review_schedule_power.v1",
+    ]
+    assert "oel.study.review_schedule_power.v1" in orbit_bound["authoritative_replay"]
+    study = next(item for item in payload["workflows"] if item["workflow_id"] == "study_lifecycle")
+    assert "oel.study.build_bundle.v1" in study["mcp_tools"]
+    assert "oel.study.validate_documents.v1" in study["mcp_tools"]
     constellation = next(item for item in payload["workflows"] if item["workflow_id"] == "constellation_design")
     assert constellation["evidence"] == "oel.constellation_design_evidence.v1"
-    assert constellation["authoritative_replay"] == "python -m sim.constellation_design replay"
-    assert constellation["mcp_tools"] == []
+    assert "oel.replay_constellation_design.v1" in constellation["authoritative_replay"]
+    assert constellation["mcp_tools"] == [
+        "oel.replay_constellation_design.v1",
+        "oel.run_constellation_design.v1",
+        "oel.validate_constellation_design.v1",
+    ]
     by_id = {item["workflow_id"]: item for item in payload["workflows"]}
     assert by_id["constellation_optimization"]["interfaces"] == ["python -m sim.pro_constellation_optimization"]
+    assert by_id["constellation_optimization"]["mcp_support"] == "partial"
+    assert by_id["constellation_optimization"]["mcp_tools"] == [
+        "oel.replay_constellation_optimization.v1",
+        "oel.run_constellation_optimization.v1",
+        "oel.validate_constellation_optimization.v1",
+    ]
+    assert "oel.replay_constellation_optimization.v1" in by_id["constellation_optimization"]["authoritative_replay"]
+    assert all("constellation_optimization" not in tool_id for tool_id in by_id["constellation_design"]["mcp_tools"])
+    assert by_id["imaging_constellation_design"]["mcp_support"] == "partial"
+    assert by_id["imaging_constellation_design"]["mcp_tools"] == [
+        "oel.query_imaging_constellation.v1",
+        "oel.replay_imaging_constellation.v1",
+        "oel.run_imaging_constellation.v1",
+        "oel.validate_imaging_constellation.v1",
+    ]
+    trajectory = by_id["trajectory_targeting"]
+    assert "python -m sim.trajectory_design propagate" in trajectory["interfaces"]
+    assert "oel.trajectory_design.solve_to_file.v1" in trajectory["mcp_tools"]
+    orbit_bound_interfaces = by_id["orbit_bound_source_study"]["interfaces"]
+    assert any("--orbit-history-dir <orbit-history>" in item and "--output <collection-product>" in item
+               for item in orbit_bound_interfaces)
+    assert "oel.sample_sgp4_observation_treatments.v1" in by_id["precision_science"]["mcp_tools"]
+    assert by_id["imaging_constellation_design"]["nearest_public_workflow_exact"] is False
+    assert by_id["collection_analysis"]["mcp_support"] == "exact"
+    assert "constellation design search" in by_id["collection_analysis"]["mcp_scope"]
+    assert by_id["od_productization"]["mcp_support"] == "partial"
+    assert by_id["od_productization"]["mcp_tools"] == [
+        "oel.emit_relative_state_product.v1",
+        "oel.emit_sequential_state_products.v1",
+    ]
+    assert "oel.inspect_od_json.v1" in by_id["local_tracking_od"]["mcp_tools"]
+    assert by_id["rf_engineering"]["mcp_support"] == "partial"
+    assert by_id["rf_engineering"]["mcp_tools"] == ["oel.evaluate_rf_link_budget.v1"]
     assert "python -m sim.pro_slr_od" in by_id["local_tracking_and_slr"]["interfaces"]
     assert "oel.run_scale_refresh_to_onp.v1" in by_id["scale_catalog"]["mcp_tools"]
     assert "pro_escalation" not in by_id["collection_analysis"]
     assert payload["routing"]["hosted_pro_package_validator"] == "oel.hosted.validate_package.v1"
     assert payload["routing"]["hosted_pro_package_validation_is_not_execution"] is True
     assert payload["cross_cutting_pro_escalations"] == []
-    assert '"mcp_tools": []' in workflow.text
+    assert '"mcp_support": "partial"' in workflow.text
     assert "scenario YAML or typed orbital-analysis problem" in workflow.text
     assert "sim.intent_hypothesis" not in workflow.text
     assert "agents/pro" not in workflow.text

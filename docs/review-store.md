@@ -206,12 +206,37 @@ Timed events without an object are included when the slice has no object filter.
 Run/config identity remains, while output and source file paths that would
 point back into the original workspace are cleared from `run_metadata`.
 Available families are `state`, `relative`, `control`, `fsw`, `access`, `events`,
-and `global_metrics`; global metrics describe the original full run, even when
-the slice window is narrow. The `state` family includes planetary state,
-planetary attitude, and additional-gravity acceleration when available.
-The `access` family includes ground-segment records. Metadata stays for
-provenance. Artifact references, docking samples, recovery, game, and
-orbital-analysis tables are omitted.
+and `global_metrics`. The `state` family includes planetary state, planetary
+attitude, additional-gravity acceleration, covariance state, rocket and
+re-entry metrics, aerodynamic heating, and observer knowledge histories when
+available. Own-state belief components follow the `state` family and applied
+body-torque vectors follow `control`. Rocket landing contacts, limit checks, and landing-leg rows follow
+the `state` family and remain keyed to their recorded contact event. The
+`relative` family includes relative covariance, conjunction
+screening, and docking samples. The `access` family includes ground-segment,
+coverage, directed-link, and access-chain records. Docking rows record
+`probe_id` and `receiver_id`. Access-chain rows record their spacecraft
+participants in `participant_object_ids_json`. A slice can retain a fully
+selected path even when it omits the aggregate for the full chain. Whole-chain
+durations and ranks keep their original interpretation. Game input events follow
+their FSW invocation, while game observer and scoring events follow the
+`events` family. Mission-recovery summary and candidate tables follow
+`global_metrics`.
+
+The manifest's `full_run_facts.tables` field identifies summary tables retained
+as run-level facts. These rows do not become sample histories. Analysis child
+rows are retained only when their source summary remains in scope. Transition
+rows are selected by their recorded bracket when a bracket is present. Metadata
+stays for provenance. Artifact references remain omitted.
+
+For older stores, the slicer checks the embedded configuration against
+`run_metadata.config_sha256` before recovering participant IDs. Docking uses
+the configured probe and receiver, checked against recorded docking events
+when present. Access chains use their configured links and the original path
+resolver. The saved path counts, IDs and link endpoints must agree with that
+configuration. The slicer writes the recovered IDs into the slice copy.
+Rows whose participants cannot be established remain available in the source
+store and in time-only slices.
 
 A slice is partial review evidence, never a replacement for a completed run or
 a continuation source. The normal `ReviewWorkspace.open` path deliberately does
@@ -239,7 +264,14 @@ schema or sample one row instead of guessing column names:
 .venv/bin/python -m sim.review outputs/my_run --query "SELECT * FROM object_state LIMIT 1" --json
 ```
 
-The saved `review/schema.json` lists the tables available for that run. Common
+The saved `review/schema.json` lists the tables available for that run.
+For a recognized historical OEL sidecar, `ReviewWorkspace.schema()` exposes
+the stored and effective units and identifies each corrected column. For example,
+a recorded `speed_m_s` column could have the old generated unit `s`. The
+reader returns `m/s` while retaining `s` in `stored_unit` and preserving the
+source file and its digest.
+
+Common
 agent query recipes and column names are maintained in
 [`agent-review-queries.md`](agent-review-queries.md).
 
@@ -272,6 +304,20 @@ tables described below, current stores may include these conditional families:
 - game evidence: input events, observer policy, and scoring rows;
 - recovery evidence: summary, elements, metrics, candidates, burns, and
   `mission_recovery_candidate_elements`;
+- rocket and atmospheric time histories in `rocket_metrics`, `reentry_metrics`
+  and `aerodynamic_heating`. Each row identifies the object, sampled time,
+  metric and unit. Nonfinite recorded values appear as SQL NULL.
+- landing events in `rocket_landing_contacts`. Join the corresponding
+  `rocket_landing_limit_checks` and `rocket_landing_legs` rows by
+  `object_id` and `event_index` to inspect a recorded check or leg.
+- per-observer knowledge estimates in `knowledge_state` and measurement
+  components in `knowledge_measurements`. Filter on both observer and target.
+  A sample with a NULL component supplies no value for that component.
+- `object_belief` stores each object's own retained state, with one row per
+  component, object and saved sample. `torque` stores the three applied
+  body-axis torque components in N m at the producer's saved sample. Both
+  histories are available at standard and full detail independently of the
+  optional NPZ history archive.
 - normalized access windows: `ground_access_windows`;
 - coverage and link summaries/samples/windows/transitions.
 
@@ -447,6 +493,15 @@ Recommended columns:
 
 Future versions may add RIC components for pair-aware review. If both ECI and
 RIC components are present, column names must make the frame explicit.
+
+### `planetary_thrust`
+
+Standard and full planetary reviews record applied acceleration as
+`accel_x_inertial_km_s2`, `accel_y_inertial_km_s2` and
+`accel_z_inertial_km_s2`. Each sample carries its object, time, origin center
+ID and inertial axes. The `planetary_thrust_history` query also returns the
+central body. These rows travel with the `control` slice family.
+The legacy `thrust` columns remain readable by existing clients.
 
 ### GNC decision tables
 
@@ -880,7 +935,7 @@ Compatibility rules:
   added. Breaking successors require an independent schema version and must
   preserve the supported 1.x read contract. See the
   [compatibility policy](compatibility-policy.md).
-- The Earth single-run writer uses schema `0.14`, independently of the OEL
+- The single-run writer uses schema `0.17`, independently of the OEL
   release number. Use each store's schema for the applicable table inventory.
   Historical stores retain their original schema and compatibility metadata.
 - The authoritative stable-table inventory is `compatibility.stable_tables`

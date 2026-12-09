@@ -1,0 +1,94 @@
+{
+  "schema": "oel.planetary_encounter_problem.v1",
+  "scenario": {
+    "scenario_name": "mars_ascent_coast_check",
+    "simulator": {
+      "central_body": "mars",
+      "initial_jd_utc": 2465202.5,
+      "dt_s": 1,
+      "duration_s": 400,
+      "dynamics": {
+        "orbit": {
+          "integrator": "rkf78"
+        }
+      },
+      "planetary": {
+        "assumed_tai_minus_utc_s": 37,
+        "gravity_frame": {
+          "model": "resource",
+          "data_path": "examples/workflows/planetary_encounters/mars_rotation.json"
+        },
+        "atmosphere_frame": {
+          "model": "resource",
+          "data_path": "examples/workflows/planetary_encounters/mars_rotation.json"
+        }
+      }
+    },
+    "objects": {
+      "mav": {
+        "kind": "satellite",
+        "runtime_profile": "trajectory_only"
+      },
+      "reference": {
+        "kind": "satellite",
+        "runtime_profile": "trajectory_only",
+        "specs": {
+          "mass_kg": 100
+        },
+        "initial_state": {
+          "position_inertial_km": [
+            -1860.0836580671978,
+            -3047.018445089831,
+            -745.7696277552868
+          ],
+          "velocity_inertial_km_s": [
+            4.420812183461892,
+            -1.7688177200236774,
+            -3.310942099559819
+          ]
+        }
+      }
+    },
+    "metadata": {
+      "owner": "public",
+      "public_surface": "public-example",
+      "support_level": "demonstration",
+      "geometry": "The passive reference starts at the bundled ascent cutoff time with a 100 m J2000 X offset and identical velocity. Both objects coast in the same Mars gravity field."
+    }
+  },
+  "releases": {
+    "mav": {
+      "mars_ascent_path": "mars_ascent.json"
+    },
+    "reference": {
+      "center_id": 499,
+      "elapsed_s": 359.4095961708448,
+      "state_km_km_s": [
+        -1860.0836580671978,
+        -3047.018445089831,
+        -745.7696277552868,
+        4.420812183461892,
+        -1.7688177200236774,
+        -3.310942099559819
+      ]
+    }
+  },
+  "encounters": [
+    {
+      "name": "initial_coast",
+      "vehicle": "mav",
+      "partner": "reference",
+      "elapsed_s": 365,
+      "position_tolerance_km": 1,
+      "velocity_tolerance_km_s": 0.005
+    },
+    {
+      "name": "coast_check",
+      "vehicle": "mav",
+      "partner": "reference",
+      "elapsed_s": 375,
+      "position_tolerance_km": 1,
+      "velocity_tolerance_km_s": 0.005
+    }
+  ]
+}

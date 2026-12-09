@@ -852,12 +852,7 @@ class ObjectKnowledgeBase:
         for i, cfg in enumerate(tracked_objects):
             if cfg.target_id == observer_id:
                 continue
-            estimator_type = _normalize_estimator_type(cfg.estimator)
-            measurement_model = (
-                normalize_hcw_measurement_model(cfg.measurement_model)
-                if estimator_type in {"relative_hcw_ekf", "relative_ss_j2_ekf", "relative_th_ekf", "relative_ya_ekf"}
-                else _normalize_measurement_model(cfg.measurement_model)
-            )
+            estimator_type, measurement_model = resolve_knowledge_models(cfg.estimator, cfg.measurement_model)
             if estimator_type not in {
                 "ekf",
                 "measured_state",
@@ -1011,6 +1006,14 @@ def _relative_covariance_to_published_eci(
             observer_jac[:, idx] = (plus_state - minus_state) / (2.0 * step)
         out += observer_jac @ observer_covariance @ observer_jac.T
     return 0.5 * (out + out.T)
+
+
+def resolve_knowledge_models(estimator: str, measurement: str) -> tuple[str, str]:
+    """Resolve the estimator and its measurement coordinates for runtime and review."""
+    estimator_type = _normalize_estimator_type(estimator)
+    if estimator_type in {"relative_hcw_ekf", "relative_ss_j2_ekf", "relative_th_ekf", "relative_ya_ekf"}:
+        return estimator_type, normalize_hcw_measurement_model(measurement)
+    return estimator_type, _normalize_measurement_model(measurement)
 
 
 def _normalize_estimator_type(value: str) -> str:

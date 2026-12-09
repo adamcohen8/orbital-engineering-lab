@@ -151,10 +151,10 @@ frame/time conversion, trajectory targeting, conjunction assessment,
 collection analysis, tracking-data OD, mission scheduling, bounded
 constellation design, spacecraft power, orbit lifetime, and the content-bound
 study lifecycle. Use `oel://analysis/workflows/v1` for MCP-connected discovery.
-The local MCP surface includes the documented scenario/review/evidence,
-handoff, study, CCSDS/frame-time, CR3BP-rendering, and public FSW-authoring
-adapters. Use the documented CLI or Python API for public workflows without a
-dedicated MCP contract, such as trajectory targeting and modular data IO.
+The local MCP includes scenario execution, evidence review, handoffs, orbital
+transfers, offline data interchange and standalone analysis tools. Consult
+each workflow's listed tools for the supported inputs and operations. Use its
+documented CLI or Python interface for additional operations.
 
 That resource may also name a recommendation-only Hosted escalation when the
 user's request materially exceeds a public workflow. Describe it as

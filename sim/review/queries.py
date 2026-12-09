@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 if TYPE_CHECKING:
     from sim.review.workspace import ReviewWorkspace
@@ -13,6 +13,68 @@ _STATE_FRAME_ORDER = {
     "object_final_state": "samples.object_id",
     "object_state_first_last": "samples.object_id, samples.sample_index",
 }
+
+_PLANETARY_FINAL_STATE_SQL = (
+    "WITH bounds AS (SELECT object_id, MAX(sample_index) AS last_i FROM planetary_state "
+    "GROUP BY object_id) SELECT p.object_id, p.sample_index, p.time_s, "
+    "env.central_body, p.origin_center_id, p.inertial_axes, p.x_inertial_km, "
+    "p.y_inertial_km, p.z_inertial_km, p.vx_inertial_km_s, p.vy_inertial_km_s, "
+    "p.vz_inertial_km_s, p.mass_kg, "
+    "sqrt(p.x_inertial_km * p.x_inertial_km + p.y_inertial_km * p.y_inertial_km "
+    "+ p.z_inertial_km * p.z_inertial_km) AS radius_km, "
+    "sqrt(p.vx_inertial_km_s * p.vx_inertial_km_s + p.vy_inertial_km_s * p.vy_inertial_km_s "
+    "+ p.vz_inertial_km_s * p.vz_inertial_km_s) AS speed_km_s, "
+    "p.altitude_km, p.density_kg_m3, p.relative_speed_m_s, "
+    "p.within_atmosphere_domain, p.forces_json, f.state_frame "
+    "FROM planetary_state p JOIN bounds b ON p.object_id = b.object_id "
+    "AND p.sample_index = b.last_i JOIN planetary_environment env "
+    "ON env.origin_center_id = p.origin_center_id LEFT JOIN object_state_frame f USING (object_id) "
+    "ORDER BY p.object_id"
+)
+
+_PLANETARY_FIRST_LAST_SQL = (
+    "WITH bounds AS (SELECT object_id, MIN(sample_index) AS first_i, "
+    "MAX(sample_index) AS last_i FROM planetary_state GROUP BY object_id) "
+    "SELECT p.object_id, p.sample_index, p.time_s, env.central_body, p.origin_center_id, "
+    "p.inertial_axes, p.x_inertial_km, p.y_inertial_km, p.z_inertial_km, "
+    "p.vx_inertial_km_s, p.vy_inertial_km_s, p.vz_inertial_km_s, p.mass_kg, "
+    "p.altitude_km, p.density_kg_m3, p.relative_speed_m_s, p.within_atmosphere_domain, "
+    "p.forces_json, f.state_frame FROM planetary_state p JOIN bounds b "
+    "ON p.object_id = b.object_id AND p.sample_index IN (b.first_i, b.last_i) "
+    "JOIN planetary_environment env ON env.origin_center_id = p.origin_center_id "
+    "LEFT JOIN object_state_frame f USING (object_id) ORDER BY p.object_id, p.sample_index"
+)
+
+_PLANETARY_BURN_ACTIVITY_SQL = (
+    "WITH thrust_summary AS (SELECT object_id, COUNT(*) AS samples, "
+    "SUM(CASE WHEN accel_norm_km_s2 IS NOT NULL THEN burn_active END) AS active_samples, "
+    "MAX(accel_norm_km_s2) AS max_accel_km_s2 "
+    "FROM thrust GROUP BY object_id), "
+    "dv AS (SELECT object_id, MAX(value) AS realized_delta_v_m_s FROM metrics "
+    "WHERE metric_name = 'total_dv_m_s' GROUP BY object_id), "
+    "object_ids AS (SELECT object_id FROM thrust_summary UNION SELECT object_id FROM dv) "
+    "SELECT ids.object_id, t.samples, t.active_samples, t.max_accel_km_s2, "
+    "dv.realized_delta_v_m_s, "
+    "CASE WHEN t.object_id IS NULL THEN 'missing' ELSE 'recorded' END AS sample_history_status "
+    "FROM object_ids ids LEFT JOIN thrust_summary t USING (object_id) "
+    "LEFT JOIN dv USING (object_id) "
+    "WHERE EXISTS (SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'planetary_state') "
+    "ORDER BY ids.object_id"
+)
+
+_PLANETARY_THRUST_ENVIRONMENT = (
+    "WITH environment AS (SELECT central_body, origin_center_id, inertial_axes FROM planetary_environment "
+    "WHERE (SELECT COUNT(*) FROM planetary_environment) = 1 AND typeof(origin_center_id) = 'integer' "
+    "AND trim(central_body) <> '' AND trim(inertial_axes) <> '') "
+)
+_LEGACY_PLANETARY_THRUST_SQL = _PLANETARY_THRUST_ENVIRONMENT + (
+    "SELECT t.object_id, t.sample_index, t.time_s, e.central_body, s.origin_center_id, s.inertial_axes, "
+    "t.accel_x_eci_km_s2 AS accel_x_inertial_km_s2, t.accel_y_eci_km_s2 AS accel_y_inertial_km_s2, "
+    "t.accel_z_eci_km_s2 AS accel_z_inertial_km_s2, t.accel_norm_km_s2, "
+    "CASE WHEN t.accel_norm_km_s2 IS NOT NULL THEN t.burn_active END AS burn_active "
+    "FROM thrust t JOIN planetary_state s USING (object_id, sample_index, time_s) "
+    "JOIN environment e USING (origin_center_id, inertial_axes) ORDER BY t.object_id, t.sample_index"
+)
 
 
 @dataclass(frozen=True)
@@ -38,6 +100,30 @@ class SavedReviewQuery:
 
     def for_workspace(self, workspace: ReviewWorkspace) -> SavedReviewQuery:
         """Include the recorded frame on named state queries when available."""
+        if self.name in {"passive_final_state", "object_final_state", "object_state_first_last"}:
+            if "planetary_state" in workspace.tables():
+                return replace(
+                    self,
+                    sql=(
+                        _PLANETARY_FIRST_LAST_SQL
+                        if self.name == "object_state_first_last"
+                        else _PLANETARY_FINAL_STATE_SQL
+                    ),
+                    source_tables=("object_state_frame", "planetary_environment", "planetary_state"),
+                )
+        elif self.name == "planetary_thrust_history" and "planetary_thrust" not in workspace.tables():
+            return replace(
+                self,
+                sql=_LEGACY_PLANETARY_THRUST_SQL,
+                source_tables=("planetary_environment", "planetary_state", "thrust"),
+            )
+        elif self.name == "planetary_burn_activity":
+            # The explicit planetary table is the domain gate. Keep the
+            # source-table requirement so discovery omits this query from
+            # Earth-oriented stores, while the SQL's schema guard makes a
+            # direct nonplanetary invocation return no misleading rows.
+            if "planetary_state" not in workspace.tables():
+                return replace(self, sql=_PLANETARY_BURN_ACTIVITY_SQL)
         order = _STATE_FRAME_ORDER.get(self.name)
         if order is None or "object_state_frame" in self.source_tables:
             return self
@@ -107,6 +193,15 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
             "LEFT JOIN object_orbital_elements e USING (sample_index, time_s, object_id) "
             "ORDER BY s.object_id"
         ),
+    ),
+    "planetary_final_state": SavedReviewQuery(
+        name="planetary_final_state",
+        description=(
+            "Final body-centered planetary state with origin, axes, mass, atmospheric diagnostics, "
+            "derived radius/speed, and recorded frame provenance."
+        ),
+        sql=_PLANETARY_FINAL_STATE_SQL,
+        source_tables=("object_state_frame", "planetary_environment", "planetary_state"),
     ),
     "object_eci_radius_extrema": SavedReviewQuery(
         name="object_eci_radius_extrema",
@@ -205,6 +300,87 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
             "AND r.sample_index = b.last_i ORDER BY r.deputy_id, r.chief_id"
         ),
     ),
+    "object_covariance_summary": SavedReviewQuery(
+        name="object_covariance_summary",
+        description=(
+            "Per-object propagated covariance uncertainty, conditioning, and eigenvalue bounds. "
+            "This is engineering-analysis evidence, not calibrated estimator covariance."
+        ),
+        sql=(
+            "SELECT object_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, "
+            "MIN(sigma_pos_3d_km) AS minimum_sigma_pos_3d_km, "
+            "MAX(sigma_pos_3d_km) AS maximum_sigma_pos_3d_km, "
+            "MIN(sigma_vel_3d_km_s) AS minimum_sigma_vel_3d_km_s, "
+            "MAX(sigma_vel_3d_km_s) AS maximum_sigma_vel_3d_km_s, "
+            "MAX(condition_number) AS maximum_condition_number, "
+            "MIN(min_eigenvalue) AS minimum_eigenvalue, MAX(max_eigenvalue) AS maximum_eigenvalue "
+            "FROM covariance_state GROUP BY object_id ORDER BY object_id"
+        ),
+        source_tables=("covariance_state",),
+        allow_empty=True,
+    ),
+    "object_covariance_provenance": SavedReviewQuery(
+        name="object_covariance_provenance",
+        description=(
+            "Object covariance frame, component order, mathematical-validity, calibration, and source receipts."
+        ),
+        sql=(
+            "SELECT object_id, frame, component_order_json, units_json, mathematically_valid, calibrated, "
+            "calibration_scope, source, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s FROM object_state_covariance "
+            "GROUP BY object_id, frame, component_order_json, units_json, mathematically_valid, "
+            "calibrated, calibration_scope, source ORDER BY object_id, first_time_s"
+        ),
+        source_tables=("object_state_covariance",),
+        allow_empty=True,
+    ),
+    "relative_covariance_summary": SavedReviewQuery(
+        name="relative_covariance_summary",
+        description=(
+            "Per-pair relative-position uncertainty, range-to-sigma screening ratio, and Mahalanobis extrema."
+        ),
+        sql=(
+            "SELECT deputy_id, chief_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s, MIN(range_km) AS minimum_range_km, "
+            "MAX(range_km) AS maximum_range_km, MAX(sigma_rel_pos_3d_km) AS maximum_sigma_rel_pos_3d_km, "
+            "MAX(mahalanobis_distance_pos) AS maximum_mahalanobis_distance_pos, "
+            "MIN(range_to_sigma_pos_3d) AS minimum_range_to_sigma_pos_3d "
+            "FROM relative_covariance GROUP BY deputy_id, chief_id ORDER BY deputy_id, chief_id"
+        ),
+        source_tables=("relative_covariance",),
+        allow_empty=True,
+    ),
+    "relative_covariance_history": SavedReviewQuery(
+        name="relative_covariance_history",
+        description=(
+            "Time-indexed relative-position uncertainty and range evidence for each deputy/chief pair."
+        ),
+        sql=(
+            "SELECT sample_index, time_s, deputy_id, chief_id, r_radial_km, i_intrack_km, c_crosstrack_km, "
+            "range_km, sigma_r_radial_km, sigma_i_intrack_km, sigma_c_crosstrack_km, "
+            "sigma_rel_pos_3d_km, mahalanobis_distance_pos, range_to_sigma_pos_3d "
+            "FROM relative_covariance ORDER BY deputy_id, chief_id, time_s, sample_index"
+        ),
+        source_tables=("relative_covariance",),
+        allow_empty=True,
+    ),
+    "closest_approach_screening": SavedReviewQuery(
+        name="closest_approach_screening",
+        description=(
+            "Closest-approach conjunction screening rows with TCA, miss distance, hard-body radius, "
+            "encounter-plane uncertainty, and screening probability."
+        ),
+        sql=(
+            "SELECT deputy_id, chief_id, method, screening_label, time_of_closest_approach_s, sample_index, "
+            "interval_fraction, miss_distance_km, relative_speed_km_s, hard_body_radius_km, "
+            "hard_body_radius_m, pc_screening, pc_log10, mahalanobis_distance_plane, plane_miss_x_km, "
+            "plane_miss_y_km, plane_sigma_major_km, plane_sigma_minor_km, plane_cov_xx_km2, "
+            "plane_cov_xy_km2, plane_cov_yy_km2, range_to_hard_body_radius "
+            "FROM conjunction_screening ORDER BY time_of_closest_approach_s, deputy_id, chief_id"
+        ),
+        source_tables=("conjunction_screening",),
+        allow_empty=True,
+    ),
     "burn_activity": SavedReviewQuery(
         name="burn_activity",
         description="Applied acceleration and active burn sample counts by object.",
@@ -214,6 +390,28 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
             "ORDER BY object_id"
         ),
         max_vm_steps=500_000,
+    ),
+    "planetary_burn_activity": SavedReviewQuery(
+        name="planetary_burn_activity",
+        description=(
+            "Applied planetary thrust samples and the realized per-object delta-v summary. "
+            "Thrust values are recorded accelerations in km/s^2."
+        ),
+        sql=_PLANETARY_BURN_ACTIVITY_SQL,
+        source_tables=("metrics", "planetary_state", "thrust"),
+        allow_empty=True,
+        max_vm_steps=500_000,
+    ),
+    "planetary_thrust_history": SavedReviewQuery(
+        name="planetary_thrust_history",
+        description="Sampled applied acceleration in km/s^2 with the central body, origin and inertial axes.",
+        sql=_PLANETARY_THRUST_ENVIRONMENT + (
+            "SELECT t.object_id, t.sample_index, t.time_s, e.central_body, t.origin_center_id, t.inertial_axes, "
+            "t.accel_x_inertial_km_s2, t.accel_y_inertial_km_s2, t.accel_z_inertial_km_s2, "
+            "t.accel_norm_km_s2, t.burn_active FROM planetary_thrust t "
+            "JOIN environment e USING (origin_center_id, inertial_axes) ORDER BY t.object_id, t.sample_index"
+        ),
+        allow_empty=True,
     ),
     "burn_command_summary": SavedReviewQuery(
         name="burn_command_summary",
@@ -685,12 +883,467 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
         ),
         maturity="supported",
     ),
+    "spacecraft_resource_extrema": SavedReviewQuery(
+        name="spacecraft_resource_extrema",
+        description=(
+            "Per-object sampled resource extrema, including thermal state, battery state, load service, "
+            "and power-balance residuals."
+        ),
+        sql=(
+            "SELECT object_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, "
+            "MIN(temperature_k) AS minimum_temperature_k, MAX(temperature_k) AS maximum_temperature_k, "
+            "MIN(battery_soc) AS minimum_battery_soc, MAX(battery_soc) AS maximum_battery_soc, "
+            "MIN(battery_energy_wh) AS minimum_battery_energy_wh, MAX(battery_energy_wh) AS maximum_battery_energy_wh, "
+            "MAX(load_demand_w) AS maximum_load_demand_w, MAX(unmet_load_w) AS maximum_unmet_load_w, "
+            "MAX(ABS(power_balance_residual_w)) AS maximum_power_balance_residual_w "
+            "FROM spacecraft_resources GROUP BY object_id ORDER BY object_id"
+        ),
+        allow_empty=True,
+    ),
+    "spacecraft_resource_timeline": SavedReviewQuery(
+        name="spacecraft_resource_timeline",
+        description="Recorded per-object thermal, power, battery, and load timeline samples.",
+        sql=(
+            "SELECT object_id, time_s, temperature_k, battery_soc, battery_energy_wh, load_demand_w, "
+            "load_served_w, unmet_load_w, solar_generation_w, battery_charge_w, battery_discharge_w, "
+            "power_balance_residual_w FROM spacecraft_resources ORDER BY object_id, time_s"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_thermal_node_extrema": SavedReviewQuery(
+        name="spacecraft_thermal_node_extrema",
+        description="Per-node sampled temperature extrema and maximum radiated heat in watts.",
+        sql=(
+            "SELECT object_id, node_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s, MIN(temperature_k) AS minimum_temperature_k, "
+            "MAX(temperature_k) AS maximum_temperature_k, MAX(radiated_heat_w) AS maximum_radiated_heat_w "
+            "FROM spacecraft_thermal_nodes GROUP BY object_id, node_id ORDER BY object_id, node_id"
+        ),
+        allow_empty=True,
+    ),
+    "ground_segment_contact_summary": SavedReviewQuery(
+        name="ground_segment_contact_summary",
+        description="Tracking, downlink, and uplink availability counts by ground station and object.",
+        sql=(
+            "SELECT station_id, object_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s, SUM(tracking) AS tracking_samples, SUM(downlink) AS downlink_samples, "
+            "SUM(uplink) AS uplink_samples FROM ground_segment_contacts "
+            "GROUP BY station_id, object_id ORDER BY station_id, object_id"
+        ),
+        allow_empty=True,
+    ),
+    "ground_segment_packet_summary": SavedReviewQuery(
+        name="ground_segment_packet_summary",
+        description="Packet counts, dispositions, and measured processing delay by station, object, and kind.",
+        sql=(
+            "SELECT station_id, object_id, kind, disposition, COUNT(*) AS packets, "
+            "MIN(received_time_s - measurement_time_s) AS minimum_delay_s, "
+            "MAX(received_time_s - measurement_time_s) AS maximum_delay_s "
+            "FROM ground_segment_packets GROUP BY station_id, object_id, kind, disposition "
+            "ORDER BY station_id, object_id, kind, disposition"
+        ),
+        allow_empty=True,
+    ),
+    "ground_segment_packet_timeline": SavedReviewQuery(
+        name="ground_segment_packet_timeline",
+        description="Ground-segment packet processing, measurement, reception, kind, and disposition timeline.",
+        sql=(
+            "SELECT time_s, station_id, object_id, measurement_time_s, received_time_s, "
+            "received_time_s - measurement_time_s AS delivery_delay_s, kind, disposition "
+            "FROM ground_segment_packets ORDER BY time_s, station_id, object_id, kind"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "docking_contact_summary": SavedReviewQuery(
+        name="docking_contact_summary",
+        description="Sampled docking gap, relative motion, force, load, and torque extrema by phase.",
+        sql=(
+            "SELECT phase, COUNT(*) AS samples, MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, "
+            "MIN(gap_m) AS minimum_gap_m, MAX(gap_m) AS maximum_gap_m, "
+            "MAX(speed_m_s) AS maximum_speed_m_s, MAX(normal_speed_m_s) AS maximum_normal_speed_m_s, "
+            "MAX(interface_force_n) AS maximum_interface_force_n, MAX(normal_load_n) AS maximum_normal_load_n, "
+            "MAX(ABS(body_torque_n_m)) AS maximum_body_torque_n_m "
+            "FROM docking_samples GROUP BY phase ORDER BY first_time_s, phase"
+        ),
+        allow_empty=True,
+    ),
+    "docking_peak_load": SavedReviewQuery(
+        name="docking_peak_load",
+        description="Single sampled docking row with the greatest interface force, with associated loads and pose.",
+        sql=(
+            "SELECT time_s, phase, gap_m, lateral_m, normal_speed_m_s, speed_m_s, normal_load_n, "
+            "interface_force_n, body_torque_n_m FROM docking_samples "
+            "ORDER BY interface_force_n DESC, time_s ASC LIMIT 1"
+        ),
+        allow_empty=True,
+    ),
+    "docking_first_last": SavedReviewQuery(
+        name="docking_first_last",
+        description="First and final sampled docking contact rows.",
+        sql=(
+            "WITH ranked AS (SELECT d.*, ROW_NUMBER() OVER (ORDER BY time_s ASC) AS first_rank, "
+            "ROW_NUMBER() OVER (ORDER BY time_s DESC) AS last_rank FROM docking_samples d) "
+            "SELECT time_s, phase, gap_m, lateral_m, normal_speed_m_s, speed_m_s, normal_load_n, "
+            "interface_force_n, body_torque_n_m FROM ranked WHERE first_rank = 1 OR last_rank = 1 "
+            "ORDER BY time_s"
+        ),
+        allow_empty=True,
+    ),
+    "impulsive_maneuver_summary": SavedReviewQuery(
+        name="impulsive_maneuver_summary",
+        description="Impulsive maneuver count, vector magnitude, total delta-v, and event bounds by object.",
+        sql=(
+            "SELECT object_id, COUNT(*) AS maneuvers, MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, "
+            "SUM(sqrt(dv_x_eci_m_s * dv_x_eci_m_s + dv_y_eci_m_s * dv_y_eci_m_s + "
+            "dv_z_eci_m_s * dv_z_eci_m_s)) AS total_delta_v_m_s, "
+            "MAX(sqrt(dv_x_eci_m_s * dv_x_eci_m_s + dv_y_eci_m_s * dv_y_eci_m_s + "
+            "dv_z_eci_m_s * dv_z_eci_m_s)) AS maximum_delta_v_m_s "
+            "FROM impulsive_maneuvers GROUP BY object_id ORDER BY object_id"
+        ),
+        allow_empty=True,
+    ),
+    "impulsive_maneuver_history": SavedReviewQuery(
+        name="impulsive_maneuver_history",
+        description="Exact impulsive maneuver vectors, frames, sample indices, and pre/post state evidence.",
+        sql=(
+            "SELECT maneuver_id, object_id, sample_index, time_s, frame, dv_x_eci_m_s, dv_y_eci_m_s, "
+            "dv_z_eci_m_s, pre_vel_x_eci_km_s, pre_vel_y_eci_km_s, pre_vel_z_eci_km_s, "
+            "post_vel_x_eci_km_s, post_vel_y_eci_km_s, post_vel_z_eci_km_s "
+            "FROM impulsive_maneuvers ORDER BY time_s, object_id, maneuver_id"
+        ),
+        allow_empty=True,
+    ),
+    "iod_hypotheses": SavedReviewQuery(
+        name="iod_hypotheses",
+        description="Initial-orbit determination hypotheses with fit/holdout quality and physical diagnostics.",
+        sql=(
+            "SELECT hypothesis_id, method, eligible, score, fit_angular_rms_arcsec, "
+            "holdout_angular_rms_arcsec, perigee_radius_km, eccentricity FROM iod_hypotheses "
+            "ORDER BY eligible DESC, score, hypothesis_id"
+        ),
+        allow_empty=True,
+    ),
+    "ogp_od_summary": SavedReviewQuery(
+        name="ogp_od_summary",
+        description="OGP mean-element orbit-determination solver, fit/holdout quality, and evidence disposition.",
+        sql=(
+            "SELECT ogp_regime, propagator_name, regime_classification, parameterization, solver_success, "
+            "evidence_status, fit_sample_count, holdout_sample_count, fit_whitened_rms, holdout_whitened_rms "
+            "FROM ogp_od_run"
+        ),
+        allow_empty=True,
+    ),
+    "ogp_od_residuals": SavedReviewQuery(
+        name="ogp_od_residuals",
+        description="OGP OD fit and holdout residual rows by observation and component.",
+        sql=(
+            "SELECT observation_id, partition, jd_utc, component, residual, whitened_residual "
+            "FROM ogp_od_residuals ORDER BY jd_utc, observation_id, component"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "slr_od_summary": SavedReviewQuery(
+        name="slr_od_summary",
+        description="SLR orbit-determination fit/holdout quality and observation counts.",
+        sql=(
+            "SELECT method, evidence_status, fit_range_rms_m, holdout_range_rms_m, observation_count, station_count "
+            "FROM external_case_summary"
+        ),
+        allow_empty=True,
+    ),
+    "slr_od_residuals": SavedReviewQuery(
+        name="slr_od_residuals",
+        description="SLR normal-point residuals with normalized residual and station-bias context.",
+        sql=(
+            "SELECT partition, measurement_id, station_id, time_jd_utc, residual_m, normalized_residual, "
+            "aggregate_station_bias_km FROM slr_residuals ORDER BY time_jd_utc, station_id, measurement_id"
+        ),
+        allow_empty=True,
+    ),
+    "sequential_od_rejections": SavedReviewQuery(
+        name="sequential_od_rejections",
+        description="Sequential OD rejected observations, NIS thresholds, and immutable reasons.",
+        sql=(
+            "SELECT sample_index, time_s, nis, threshold, reason FROM sequential_od_rejections "
+            "ORDER BY sample_index"
+        ),
+        allow_empty=True,
+    ),
+    "sequential_od_maneuvers": SavedReviewQuery(
+        name="sequential_od_maneuvers",
+        description="Sequential OD maneuver-detection and recovery events.",
+        sql=(
+            "SELECT sample_index, time_s, nis, estimated_delta_v_json, action FROM sequential_od_maneuvers "
+            "ORDER BY sample_index"
+        ),
+        allow_empty=True,
+    ),
+    "integrated_relative_od_summary": SavedReviewQuery(
+        name="integrated_relative_od_summary",
+        description="Integrated relative OD selected model, observation counts, and evidence disposition.",
+        sql=(
+            "SELECT schema_version, selected_model, observation_count, holdout_count, evidence_status "
+            "FROM integrated_relative_od_run"
+        ),
+        allow_empty=True,
+    ),
+    "integrated_relative_od_arcs": SavedReviewQuery(
+        name="integrated_relative_od_arcs",
+        description="Integrated relative OD arc status and evidence rows.",
+        sql="SELECT arc_index, status, start_index, stop_index, evidence_json FROM relative_od_arcs ORDER BY arc_index",
+        allow_empty=True,
+    ),
+    "ground_od_summary": SavedReviewQuery(
+        name="ground_od_summary",
+        description="Ground-sensor OD residual coverage and fit/holdout summary from recorded residual rows.",
+        sql=(
+            "SELECT partition, COUNT(*) AS residual_components, COUNT(DISTINCT measurement_id) AS measurements, "
+            "COUNT(DISTINCT station_id) AS stations, MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, "
+            "sqrt(AVG(residual * residual)) AS residual_rms, "
+            "sqrt(AVG(whitened_residual * whitened_residual)) AS whitened_rms "
+            "FROM ground_od_residuals GROUP BY partition ORDER BY partition"
+        ),
+        source_tables=("ground_od_residuals",),
+        allow_empty=True,
+    ),
+    "ground_od_residuals": SavedReviewQuery(
+        name="ground_od_residuals",
+        description="Ground-sensor OD residuals with partition, time, correction, and weighting provenance.",
+        sql=(
+            "SELECT measurement_id, station_id, partition, time_jd_utc, time_s, component, residual, "
+            "whitened_residual, clock_shift_s, refraction_correction_deg, elevation_sigma_scale "
+            "FROM ground_od_residuals ORDER BY time_s, station_id, measurement_id, component"
+        ),
+        allow_empty=True,
+    ),
+    "rocket_metric_inventory": SavedReviewQuery(
+        name="rocket_metric_inventory",
+        description="Sampled rocket telemetry metric inventory, units, counts, and time bounds.",
+        sql=(
+            "SELECT object_id, metric_name, units, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s FROM rocket_metrics GROUP BY object_id, metric_name, units "
+            "ORDER BY object_id, metric_name"
+        ),
+        allow_empty=True,
+    ),
+    "rocket_metric_extrema": SavedReviewQuery(
+        name="rocket_metric_extrema",
+        description="Minimum, maximum, and final values for each recorded rocket telemetry metric.",
+        sql=(
+            "WITH ranked AS (SELECT r.*, ROW_NUMBER() OVER (PARTITION BY object_id, metric_name "
+            "ORDER BY time_s DESC, sample_index DESC) AS last_rank FROM rocket_metrics r) "
+            "SELECT object_id, metric_name, units, MIN(value) AS minimum_value, MAX(value) AS maximum_value, "
+            "MAX(CASE WHEN last_rank = 1 THEN value END) AS final_value, "
+            "MAX(CASE WHEN last_rank = 1 THEN time_s END) AS final_time_s "
+            "FROM ranked GROUP BY object_id, metric_name, units ORDER BY object_id, metric_name"
+        ),
+        allow_empty=True,
+    ),
+    "rocket_landing_contact_summary": SavedReviewQuery(
+        name="rocket_landing_contact_summary",
+        description="Typed rocket touchdown, rebound, and terminal landing outcomes with impact and failed-limit evidence.",
+        sql=(
+            "SELECT object_id, event_index, event_kind, time_s, contact_point_id, contact_point_status, "
+            "outcome, reason, normal_energy_j, normal_closing_speed_m_s, contact_normal_closing_speed_m_s, "
+            "lateral_speed_m_s, tilt_deg, angular_rate_deg_s, surface_altitude_m, contact_height_m, "
+            "first_rebound_time_s, failed_limit_count, failed_limits_json "
+            "FROM rocket_landing_contacts ORDER BY object_id, event_index"
+        ),
+        allow_empty=True,
+    ),
+    "rocket_landing_limit_failures": SavedReviewQuery(
+        name="rocket_landing_limit_failures",
+        description="Failed numeric and geometric rocket landing checks without parsing event messages.",
+        sql=(
+            "SELECT object_id, event_index, event_kind, limit_name, value, limit_value, passed "
+            "FROM rocket_landing_limit_checks WHERE passed = 0 "
+            "ORDER BY object_id, event_index, limit_name"
+        ),
+        allow_empty=True,
+    ),
+    "rocket_landing_leg_timeline": SavedReviewQuery(
+        name="rocket_landing_leg_timeline",
+        description="Per-leg landing gear state, compression, and normal-load evidence at retained contact events.",
+        sql=(
+            "SELECT object_id, event_index, event_kind, time_s, leg_id, status, extension, compression_m, "
+            "normal_load_n, peak_compression_m, peak_normal_load_n, last_command_time_s, last_lock_time_s, "
+            "last_rejected_action, last_rejection_time_s FROM rocket_landing_legs "
+            "ORDER BY object_id, event_index, leg_id"
+        ),
+        allow_empty=True,
+    ),
+    "reentry_metric_inventory": SavedReviewQuery(
+        name="reentry_metric_inventory",
+        description="Sampled per-object re-entry metric inventory, units, counts, and time bounds.",
+        sql=(
+            "SELECT object_id, metric_name, units, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s FROM reentry_metrics GROUP BY object_id, metric_name, units "
+            "ORDER BY object_id, metric_name"
+        ),
+        allow_empty=True,
+    ),
+    "reentry_metric_extrema": SavedReviewQuery(
+        name="reentry_metric_extrema",
+        description="Minimum, maximum, and final values for each recorded re-entry metric.",
+        sql=(
+            "SELECT object_id, metric_name, units, MIN(value) AS minimum_value, MAX(value) AS maximum_value, "
+            "MAX(CASE WHEN time_s = (SELECT MAX(r2.time_s) FROM reentry_metrics r2 "
+            "WHERE r2.object_id = r.object_id AND r2.metric_name = r.metric_name) THEN value END) AS final_value "
+            "FROM reentry_metrics r GROUP BY object_id, metric_name, units ORDER BY object_id, metric_name"
+        ),
+        allow_empty=True,
+    ),
+    "aerodynamic_heating_summary": SavedReviewQuery(
+        name="aerodynamic_heating_summary",
+        description="Sampled heating-rate and integrated heat-load extrema by object.",
+        sql=(
+            "SELECT object_id, MIN(CASE WHEN metric_name = 'heat_rate_w_m2' THEN value END) AS minimum_heat_rate_w_m2, "
+            "MAX(CASE WHEN metric_name = 'heat_rate_w_m2' THEN value END) AS peak_heat_rate_w_m2, "
+            "MAX(CASE WHEN metric_name = 'heat_load_j_m2' THEN value END) AS peak_heat_load_j_m2, "
+            "COUNT(DISTINCT sample_index) AS samples FROM aerodynamic_heating GROUP BY object_id ORDER BY object_id"
+        ),
+        allow_empty=True,
+    ),
+    "onboard_belief_history": SavedReviewQuery(
+        name="onboard_belief_history",
+        description="Each object's retained own-state belief components at each saved sample, with units and frame.",
+        sql=(
+            "SELECT sample_index, time_s, object_id, component_index, component_name, value, units, coordinate_frame "
+            "FROM object_belief ORDER BY sample_index, object_id, component_index"
+        ),
+        allow_empty=True,
+    ),
+    "onboard_navigation_comparison": SavedReviewQuery(
+        name="onboard_navigation_comparison",
+        description="Saved orbital belief and same-object truth at the same sample. The difference is belief minus truth "
+                    "and requires matching recorded orbit frames.",
+        sql=(
+            "WITH paired AS ("
+            "SELECT b.sample_index, b.time_s, b.object_id, b.component_name, b.units, "
+            "b.coordinate_frame AS belief_frame, f.state_frame AS truth_frame, b.value AS belief_value, "
+            "CASE WHEN LOWER(b.coordinate_frame) = LOWER(f.state_frame) "
+            "AND LOWER(f.state_frame) IN ('eci', 'teme', 'cr3bp_rotating') THEN "
+            "CASE b.component_name WHEN 'position_x' THEN s.pos_x_eci_km WHEN 'position_y' THEN s.pos_y_eci_km "
+            "WHEN 'position_z' THEN s.pos_z_eci_km WHEN 'velocity_x' THEN s.vel_x_eci_km_s "
+            "WHEN 'velocity_y' THEN s.vel_y_eci_km_s WHEN 'velocity_z' THEN s.vel_z_eci_km_s END END AS truth_value, "
+            "b.component_index FROM object_belief b LEFT JOIN object_state s "
+            "ON s.object_id = b.object_id AND s.sample_index = b.sample_index AND s.time_s = b.time_s "
+            "LEFT JOIN object_state_frame f ON f.object_id = b.object_id "
+            "WHERE (b.units = 'km' AND b.component_name IN ('position_x', 'position_y', 'position_z')) "
+            "OR (b.units = 'km/s' AND b.component_name IN ('velocity_x', 'velocity_y', 'velocity_z'))) "
+            "SELECT sample_index, time_s, object_id, component_name, units, belief_frame, truth_frame, belief_value, "
+            "truth_value, belief_value - truth_value AS belief_minus_truth FROM paired "
+            "ORDER BY sample_index, object_id, component_index"
+        ),
+        source_tables=("object_belief", "object_state", "object_state_frame"),
+        allow_empty=True,
+    ),
+    "applied_torque_history": SavedReviewQuery(
+        name="applied_torque_history",
+        description="Recorded applied torque vector in spacecraft body axes, in N m, by object and sample.",
+        sql=(
+            "SELECT sample_index, time_s, object_id, torque_x_body_n_m, torque_y_body_n_m, torque_z_body_n_m "
+            "FROM torque ORDER BY sample_index, object_id"
+        ),
+        allow_empty=True,
+    ),
+    "knowledge_track_inventory": SavedReviewQuery(
+        name="knowledge_track_inventory",
+        description=(
+            "Observer-target estimate component inventory with units, frames, sample bounds, and non-null value counts."
+        ),
+        sql=(
+            "SELECT observer_id, target_id, component_name, units, coordinate_frame, COUNT(*) AS samples, "
+            "MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, COUNT(value) AS samples_with_value, "
+            "MIN(CASE WHEN value IS NOT NULL THEN time_s END) AS first_value_time_s, "
+            "MAX(CASE WHEN value IS NOT NULL THEN time_s END) AS last_value_time_s FROM knowledge_state "
+            "GROUP BY observer_id, target_id, component_name, units, coordinate_frame "
+            "ORDER BY observer_id, target_id, MIN(component_index)"
+        ),
+        allow_empty=True,
+    ),
+    "knowledge_measurement_inventory": SavedReviewQuery(
+        name="knowledge_measurement_inventory",
+        description=(
+            "Observer-target measurement component inventory with units, frames, sample bounds, and non-null value counts."
+        ),
+        sql=(
+            "SELECT observer_id, target_id, component_name, units, coordinate_frame, COUNT(*) AS samples, "
+            "MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, COUNT(value) AS samples_with_value, "
+            "MIN(CASE WHEN value IS NOT NULL THEN time_s END) AS first_value_time_s, "
+            "MAX(CASE WHEN value IS NOT NULL THEN time_s END) AS last_value_time_s FROM knowledge_measurements "
+            "GROUP BY observer_id, target_id, component_name, units, coordinate_frame "
+            "ORDER BY observer_id, target_id, MIN(component_index)"
+        ),
+        allow_empty=True,
+    ),
+    "knowledge_state_timeline": SavedReviewQuery(
+        name="knowledge_state_timeline",
+        description="Recorded observer-target estimate components, separate from truth and raw measurements.",
+        sql=(
+            "SELECT sample_index, time_s, observer_id, target_id, component_index, component_name, value, units, "
+            "coordinate_frame FROM knowledge_state ORDER BY observer_id, target_id, time_s, component_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "knowledge_measurement_timeline": SavedReviewQuery(
+        name="knowledge_measurement_timeline",
+        description="Recorded observer-target measurement components, separate from filtered estimate state.",
+        sql=(
+            "SELECT sample_index, time_s, observer_id, target_id, component_index, component_name, value, units, "
+            "coordinate_frame FROM knowledge_measurements ORDER BY observer_id, target_id, time_s, component_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
 }
 
 
-def get_saved_review_query(name: str) -> SavedReviewQuery | None:
-    return SAVED_REVIEW_QUERIES.get(str(name or "").strip())
+def get_saved_review_query(name: str, *, workspace: ReviewWorkspace | None = None) -> SavedReviewQuery | None:
+    """Resolve a registered query or an explicitly selected workspace's local view."""
+    name = str(name or "").strip()
+    query = SAVED_REVIEW_QUERIES.get(name)
+    if workspace is None:
+        return query
+    if query is not None:
+        return query.for_workspace(workspace)
+    return next((q for q in workflow_view_queries(workspace.saved_views()) if q.name == name), None)
 
 
-def list_saved_review_queries() -> list[SavedReviewQuery]:
-    return [SAVED_REVIEW_QUERIES[name] for name in sorted(SAVED_REVIEW_QUERIES)]
+def list_saved_review_queries(*, workspace: ReviewWorkspace | None = None) -> list[SavedReviewQuery]:
+    queries = [SAVED_REVIEW_QUERIES[name] for name in sorted(SAVED_REVIEW_QUERIES)]
+    if workspace is None:
+        return queries
+    queries.extend(q for q in workflow_view_queries(workspace.saved_views()) if q.name not in SAVED_REVIEW_QUERIES)
+    available = set(workspace.tables())
+    bound = (q.for_workspace(workspace) for q in queries)
+    return [q for q in bound if available.issuperset(q.source_tables)]
+
+
+def workflow_view_queries(views: Iterable[Mapping[str, Any]]) -> list[SavedReviewQuery]:
+    """Read unique named SELECT/WITH declarations in producer order using the standard query budget."""
+    queries: dict[str, SavedReviewQuery] = {}
+    ambiguous: set[str] = set()
+    for view in views:
+        if not isinstance(view, Mapping):
+            continue
+        name, sql = view.get("name"), view.get("sql")
+        description = view.get("description", "Workflow-declared review query.")
+        if not isinstance(name, str) or not 0 < len(name.strip()) <= 512:
+            continue
+        if not isinstance(sql, str) or len(sql) > 100_000 or not isinstance(description, str):
+            continue
+        name = name.strip()
+        try:
+            query = SavedReviewQuery(name=name, sql=sql, description=description)
+        except ValueError:
+            continue
+        if name in queries:
+            ambiguous.add(name)
+        else:
+            queries[name] = query
+    return [query for name, query in queries.items() if name not in ambiguous]

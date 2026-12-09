@@ -10,6 +10,18 @@ compact subset of tools registered here and distinguish them from the separate
 from the route catalog. Configure that connection through the host operator
 only when needed.
 
+The route and analysis resources are generated from the active deployment
+registry. A route with no matching MCP tool is a documented CLI or Python
+fallback. A route with a partial tool set lists its missing steps explicitly.
+Do not infer a producer or consumer from a product name alone. Read the active
+handoff product catalog before using a typed product.
+
+The v1 tool-schema resource keeps complete inline definitions for existing MCP
+hosts and has a static 1 MB deployment bound. The other packaged resources use
+the 500 kB bound. A host should use the active resource text as the complete
+schema set for its profile and should not infer a second page or hidden tool
+registry.
+
 Discovery's `readiness.tools` reports process-configuration blockers and local
 entitlement status without exposing approval IDs or granting authority. A
 `configuration_ready` tool still checks input handling, exact approval IDs,
@@ -70,6 +82,12 @@ errors. These contain a stable code, the actor needed and an applicable action.
   problems and lists the supported evidence/replay path. Match specialized
   workflows against active tool schemas. Use the documented CLI or Python API
   when the connection has no matching tool.
+- In that analysis resource, `mcp_support: exact` means the listed active MCP
+  tools cover the declared workflow scope; `partial` means they cover only the
+  narrower `mcp_scope`; and `none` means the CLI or Python interface remains
+  the exact route. A `nearest_public_workflow` with
+  `nearest_public_workflow_exact: false` is only a discovery hint, never a
+  substitute for the named workflow.
 - `oel.inspect_study.v1`, `oel.replay_study.v1`, and
   `oel.compare_studies.v1` verify retained study identity and citations; they
   do not rerun domain physics. `oel.inspect_ccsds.v1` and
@@ -88,6 +106,10 @@ deterministic scenario run, completed-run comparison, allowlisted plots, and
 supported public scenario-task recipes. Validation never authorizes execution.
 Run tools require a matching trusted validation ID where applicable, a safe
 resource preflight, a new output directory, and a server-configured approval.
+When the active registry includes the run-lifecycle family, its start, await,
+inspect, events, and reconcile tools observe the same identity-bound lifecycle
+records as `oel runs`; retain the accepted manifest reference and normalized
+configuration digest for every observation.
 
 The ordinary scenario tools can run a supported existing config that opts into
 the headless `ground_segment` layer or ONP `specs.thermal`/`specs.power` models;
@@ -125,25 +147,57 @@ the active tool schemas and readiness first. Local analysis calls require
 local-only handling. Writes and runs require the applicable approval. FSWDK
 steps that run candidate code also require separate source-trust approval and
 an operator-provided host security boundary with `OEL_FSWDK_HOST_SANDBOX_ACTIVE=1`.
-Derived OD products remain subject to their quality gates and carry no
-execution authority.
+Scale's MCP family is intentionally partial: its contracts cover bounded
+catalog creation from acquired TLE/OGP products, aggregate inspection,
+targeted recompute planning, passive OGP propagation/screening, and validated
+refresh-to-ONP. Use `python -m sim.scale` for broader catalog inputs,
+screening/refinement modes, measurement fitting, or any operation outside
+those contracts. Derived OD products remain subject to their quality gates and
+carry no execution authority.
 
-Trajectory targeting still uses `python -m sim.trajectory_targeting ...`.
-Integrated-relative truth comparisons and general OD evidence packaging use
-the documented `sim.estimation` Python/CLI surfaces. Thermal and power
-resources use the generic scenario/review path; MCP has no dedicated typed
-authoring route for them. Use local fallbacks only within the host-authorized
-workflow and paths.
+Trajectory targeting uses `python -m sim.trajectory_design solve` or
+`python -m sim.trajectory_design propagate` with a validated problem. The
+public CLI has no standalone trajectory-targeting replay subcommand. Repeat
+the original operation with identical inputs when an independent replay is
+needed.
+The `local_tracking_od` route identifies the productized OD contracts; the
+dynamics producer can emit an `oel.state_estimate`, while the other legacy
+paths primarily retain report/evidence products. The separate tracking/TDM and
+SLR routes are bounded fit, holdout, and replay evidence routes and do not
+promote an `oel.state_estimate` handoff. When registered, the
+`oel.emit_sequential_state_products.v1` and
+`oel.emit_relative_state_product.v1` contracts cover their bounded product
+emissions. Integrated-relative truth comparisons, covariance materialization,
+and productization steps outside those contracts still use the documented
+`python -m sim.estimation` surfaces.
+Thermal and power resources use the generic scenario/review path unless the
+active registry advertises the bounded spacecraft-power analysis family. Use
+local fallbacks only within the host-authorized workflow and paths.
+
+RF engineering is a partial MCP family: when registered, use
+`oel.evaluate_rf_link_budget.v1` for its bounded one-way fixed-site closure.
+Use the public `sim.pro_communications` Python API for antenna, media, and
+link-budget operations outside that contract. Access-chain and directed-link
+MCP tools are the nearest generic geometry/free-space evidence routes, not
+RF-engineering substitutes.
+
+The imaging MCP family covers bounded collection and imaging post-processing,
+plus fixed-catalog EO/SAR constellation scoring and queries when the
+`imaging_constellation` tools are registered. Use
+`python -m sim.pro_constellation_optimization` for generated-orbit designs,
+refinement, path-referenced templates, or native imaging operations outside
+that fixed-catalog MCP subset. The exact-candidate `constellation_design` MCP
+route is nearby but is not an equivalent optimizer.
 
 For offline format conversion, shared object import/composition, or export of
 completed evidence, use the host-authorized `oel io` / `python -m sim.data_io`
 workflow in `docs/data-io.md`; discover profiles with `oel io formats`. The
-`local_workflows` metadata in `oel://agent/workflows/v1` identifies this fallback
-without advertising new tools. Object materialization writes a new validated
-scenario and never runs it. Exports select saved evidence and retain receipts;
-serializers do not propagate or fit an orbit. Review-to-OGP/TLE fitting uses
-the separate `oel io fit-review` command. The existing CCSDS, frame/time and
-handoff tools keep their advertised input and output contracts.
+`local_workflows` metadata in `oel://agent/workflows/v1` identifies the CLI
+fallback and lists any active dedicated MCP tools. Object materialization writes
+a new validated scenario and never runs it. Exports select saved evidence and
+retain receipts; serializers do not propagate or fit an orbit. Review-to-OGP/TLE
+fitting uses the separate `oel io fit-review` command. The existing CCSDS,
+frame/time and handoff tools keep their advertised input and output contracts.
 
 Experimental full-state innovation recovery is an opt-in knowledge-estimator
 setting; see `docs/innovation-recovery.md`. It is disabled by default and
@@ -151,8 +205,10 @@ requires full-state observations and positive-definite measurement covariance.
 Use an existing scenario through the ordinary validation/run tools and inspect
 saved recovery metrics through `oel.query_review.v1`. It has no dedicated MCP
 tool and does not configure flight-software navigation or sequential or
-continuous tracking OD. Use the documented local routes for advanced OD,
-calibration, SLR, and continuous tracking.
+continuous tracking OD. The workflow catalog separates the bounded tracking
+OD and SLR routes when their corresponding tools are registered. Use the
+documented local routes for any advanced OD or calibration step that is absent
+from the active MCP profile.
 
 Remote transport, arbitrary filesystem resources, prompts, sampling,
 unrestricted scenario generation, private campaigns, and frontier release

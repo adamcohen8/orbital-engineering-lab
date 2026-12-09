@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from typing import Any, Mapping
 
+from sim.data_io.common import strict_json
 from sim.pro_communications.contracts import (
     AdaptiveWaveformMode,
     AntennaPatternProfile,
@@ -176,8 +176,11 @@ def link_profile_from_mapping(value: Mapping[str, Any]) -> LinkBudgetProfile:
 
 def load_link_profiles(path: str | Path) -> dict[str, LinkBudgetProfile]:
     source = Path(path).expanduser().resolve()
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    record = _mapping(payload, "profile file")
+    return link_profiles_from_mapping(strict_json(source.read_text(encoding="utf-8")))
+
+
+def link_profiles_from_mapping(value: Mapping[str, Any]) -> dict[str, LinkBudgetProfile]:
+    record = _mapping(value, "profile file")
     _reject_unknown(record, {"schema_version", "profiles"}, "profile file")
     if record.get("schema_version") != "oel.pro-communications-profile-file.v0.1":
         raise ValueError("Unsupported Pro communications profile-file schema_version.")
@@ -193,6 +196,7 @@ def load_link_profiles(path: str | Path) -> dict[str, LinkBudgetProfile]:
 __all__ = [
     "antenna_profile_from_mapping",
     "link_profile_from_mapping",
+    "link_profiles_from_mapping",
     "load_link_profiles",
     "source_provenance_from_mapping",
 ]

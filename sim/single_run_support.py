@@ -528,13 +528,17 @@ class _SatelliteStepper:
                 env=environment,
                 dt_s=h,
             )
+        plan = getattr(getattr(agent.dynamics, "orbit_propagator", None), "plan", None)
+        average, delta_v, peak = (e.zero3.copy(), 0.0, 0.0)
+        if getattr(plan, "schedule", None):
+            average, delta_v, peak = plan.propulsion_interval(t_s, t_next)
         return _SatelliteStepResult(
             truth=tr_inner,
-            average_thrust_eci_km_s2=e.zero3.copy(),
+            average_thrust_eci_km_s2=average,
             average_torque_body_nm=e.zero3.copy(),
-            delta_v_m_s=0.0,
-            max_accel_km_s2=0.0,
-            burned=False,
+            delta_v_m_s=delta_v,
+            max_accel_km_s2=peak,
+            burned=delta_v > 0.0,
         )
 
 

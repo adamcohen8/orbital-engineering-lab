@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import hashlib
 import importlib.util
 import json
 import sqlite3
@@ -20,7 +22,7 @@ from integrations.oel_mcp.cr3bp_registry import (
 )
 from integrations.oel_mcp.execution import ExecutionApprovalPolicy
 from integrations.oel_mcp.public_handlers import PublicOELMCPHandlers
-from integrations.oel_mcp.sdk_protocol import build_sdk_server
+from integrations.oel_mcp.sdk_protocol import _plot_preview, build_sdk_server
 from sim.dynamics.orbit.cr3bp import cr3bp_halo_seed_state_km_s, propagate_cr3bp_state
 from sim.review.cr3bp import STATE_COLUMNS
 from sim.review.evidence_capsule import create_evidence_capsule
@@ -242,6 +244,8 @@ def test_render_writes_static_artifact_receipt_manifest_and_index(
     figure = Path(result["artifact"]["path"])
     receipt = Path(result["artifact"]["files"]["receipt"])
     manifest = Path(result["manifest_path"])
+    assert result["artifact"]["sha256"] == hashlib.sha256(figure.read_bytes()).hexdigest()
+    assert result["artifact"]["bytes"] == figure.stat().st_size
     assert figure.is_file() and figure.parent.name == "figures"
     assert receipt.is_file() and receipt.parent == figure.parent
     assert manifest.is_file() and manifest.parent.name == "mcp_cr3bp"
@@ -512,7 +516,10 @@ def test_official_sdk_lists_cr3bp_and_preserves_structured_content(cr3bp_output:
             result = await client.call_tool(CR3BP_RENDER_TOOL_ID, render_args)
             text_blocks = [block.text for block in result.content if getattr(block, "type", "") == "text"]
             assert text_blocks
-            return names, json.loads(text_blocks[0]), [str(block.type) for block in result.content]
+            payload = json.loads(text_blocks[0])
+            image = next(block for block in result.content if block.type == "image")
+            assert hashlib.sha256(base64.b64decode(image.data)).hexdigest() == payload["result"]["artifact"]["sha256"]
+            return names, payload, [str(block.type) for block in result.content]
 
     names, payload, content_types = anyio.run(exercise)
     assert CR3BP_PLAN_TOOL_ID in names
@@ -526,3 +533,15 @@ def test_official_sdk_lists_cr3bp_and_preserves_structured_content(cr3bp_output:
         payload["result"]["artifact"]["files"],
     )
     _assert_preserved_render_sidecars(sidecars)
+
+
+def test_plot_preview_uses_recorded_bytes_after_the_plot_call(tmp_path: Path) -> None:
+    handlers = _CR3BPHarness(tmp_path)
+    path = tmp_path / "plot.png"
+    path.write_bytes(b"first")
+    artifact = {"path": str(path), "bytes": 5, "sha256": hashlib.sha256(b"first").hexdigest()}
+    assert _plot_preview(handlers, artifact) == ("image/png", b"first")
+    path.write_bytes(b"later")
+    assert _plot_preview(handlers, artifact) is None
+    path.unlink()
+    assert _plot_preview(handlers, artifact) is None

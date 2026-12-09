@@ -45,6 +45,16 @@ def build_payload(c):
             for t, row, diagnostic in zip(c.t_s, history, diagnostics[oid]):
                 torques = rotation.torques(float(t), row[:6], row[6:10], diagnostic["forces_km_s2"])
                 diagnostic["disturbance_torques_body_nm"] = {k: v.tolist() for k, v in torques.items()}
+    thrust_stats = dict(c.thrust_stats)
+    if c.terminated_early:
+        for oid, plan in c.planetary_force_plans.items():
+            if plan.schedule:
+                intervals = [plan.propulsion_interval(a, b) for a,b in zip(c.t_s[:-1], c.t_s[1:])]
+                thrust_stats[oid] = {
+                    "burn_samples": sum(bool(dv > 0) for _, dv, _ in intervals),
+                    "max_accel_km_s2": max((peak for _, _, peak in intervals), default=0.0),
+                    "total_dv_m_s": sum(dv for _, dv, _ in intervals),
+                }
     summary = {
         "scenario_name": c.cfg.scenario_name,
         "scenario_description": c.cfg.scenario_description,
@@ -78,7 +88,7 @@ def build_payload(c):
         "runtime_profile": dict(c.runtime_profile),
         "object_runtime_profiles": {oid: "trajectory_only" for oid in c.object_ids},
         "installation_provenance": execution_provenance(),
-        "thrust_stats": c.thrust_stats,
+        "thrust_stats": thrust_stats,
         "plot_outputs": {},
         "animation_outputs": {},
         "attitude_guardrail_stats": c.attitude_guardrail_stats if attitude_enabled else {},

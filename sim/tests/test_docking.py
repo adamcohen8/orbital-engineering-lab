@@ -45,6 +45,10 @@ def test_docking_scenarios_publish_truth_and_review(tmp_path, case, phase, event
     with sqlite3.connect(tmp_path / "review" / "run.sqlite") as conn:
         rows = conn.execute("SELECT event_type FROM events WHERE source = 'docking_dynamics' ORDER BY time_s, event_id")
         assert [value for value, in rows] == [f"docking_{event}" for event in events]
+        participants = conn.execute(
+            "SELECT DISTINCT probe_id, receiver_id FROM docking_samples"
+        ).fetchall()
+        assert participants == [("chaser", "target")]
         count, = conn.execute("SELECT COUNT(*) FROM docking_samples").fetchone()
         assert count == len(evidence["samples"])
     assert max(row["time_s"] for row in evidence["samples"]) == pytest.approx(5)

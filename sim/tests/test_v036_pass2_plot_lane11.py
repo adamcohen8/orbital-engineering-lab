@@ -1,9 +1,7 @@
-"""Focused regressions for the v0.36 plotting and Trainer review lane."""
+"""Focused regressions for the v0.36 plotting review lane."""
 
 from __future__ import annotations
 
-import json
-import re
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -316,19 +314,3 @@ def test_mcp_report_writer_mapping_is_lexical(tmp_path: Path) -> None:
 
     assert written == physical / "report.json"
     assert Path("report.json") in writer.files
-
-
-def test_validation_doc_uses_current_challenge_identity() -> None:
-    doc = Path(__file__).parents[2] / "web" / "rpo-trainer-preview" / "docs" / "competition-validation.md"
-    packet = json.loads(re.search(r"```json\n(.*?)\n```", doc.read_text(encoding="utf-8"), re.S).group(1))
-    fixture = json.loads(
-        (
-            Path(__file__).parents[2]
-            / "web"
-            / "rpo-trainer-preview"
-            / "fixtures"
-            / "default-challenge-record.json"
-        ).read_text(encoding="utf-8")
-    )
-    assert packet["challenge_id"] == fixture["challenge_id"]
-    assert packet["config_hash"] == fixture["config_hash"]

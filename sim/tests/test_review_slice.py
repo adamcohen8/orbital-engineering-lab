@@ -7,7 +7,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
+from sim.api import SimulationConfig, SimulationSession
 from sim.ground_segment.artifacts import insert_ground_review
 from sim.reporting.additional_gravity import insert_review as insert_additional_gravity_review
 from sim.reporting.review_store import _config_json_and_sha256, _create_schema, write_single_run_review_store
@@ -104,6 +106,23 @@ def test_slice_is_partial_queryable_and_source_unchanged(tmp_path: Path, capsys:
     (target / "review_slice.sqlite").write_bytes(b"tampered")
     with pytest.raises(ValueError, match="digest mismatch"):
         query_review_slice(target, "SELECT * FROM time_samples")
+
+
+def test_belief_and_torque_follow_object_time_and_family(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute(
+            "INSERT INTO object_belief SELECT sample_index, time_s, object_id, 0, 'position_x', 7, 'km', 'ECI' "
+            "FROM object_state"
+        )
+        db.execute("INSERT INTO torque SELECT sample_index, time_s, object_id, 0.1, NULL, -0.3 FROM object_state")
+    for family, kept, dropped in (("state", "object_belief", "torque"), ("control", "torque", "object_belief")):
+        output = tmp_path / family
+        receipt = create_review_slice(run, output, start_s=1, end_s=2, object_ids=["chaser"], families=[family])
+        assert receipt["row_counts_after"][dropped] == 0
+        assert query_review_slice(output, f"SELECT object_id, time_s FROM {kept} ORDER BY time_s").rows == [
+            {"object_id": "chaser", "time_s": 1.0}, {"object_id": "chaser", "time_s": 2.0},
+        ]
 
 
 def test_slice_selects_impulsive_maneuvers_by_control_family_and_time(tmp_path: Path) -> None:
@@ -206,6 +225,169 @@ def test_slice_filters_current_earth_diagnostics_by_family_time_and_object(tmp_p
     assert manifest["row_counts_before"]["docking_samples"] == 1
     assert manifest["row_counts_after"]["docking_samples"] == 0
 
+
+def test_slice_scopes_bound_docking_pair_and_rejects_partial_pair(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute("INSERT INTO objects(object_id) VALUES ('other')")
+        db.execute(
+            "CREATE TABLE docking_samples (time_s REAL PRIMARY KEY, phase TEXT, probe_id TEXT, receiver_id TEXT)"
+        )
+        db.executemany(
+            "INSERT INTO docking_samples VALUES (?, 'contact', ?, ?)",
+            [(1.0, "chaser", "target"), (2.0, "chaser", "other")],
+        )
+
+    pair = tmp_path / "docking-pair"
+    pair_manifest = create_review_slice(
+        run, pair, start_s=1.0, end_s=2.0,
+        object_ids=["chaser", "target"], families=["relative"],
+    )
+    assert pair_manifest["row_counts_after"]["docking_samples"] == 1
+    assert query_review_slice(pair, "SELECT probe_id, receiver_id FROM docking_samples").rows == [
+        {"probe_id": "chaser", "receiver_id": "target"}
+    ]
+
+    partial = tmp_path / "docking-partial"
+    partial_manifest = create_review_slice(
+        run, partial, start_s=1.0, end_s=2.0,
+        object_ids=["chaser"], families=["relative"],
+    )
+    assert partial_manifest["row_counts_after"]["docking_samples"] == 0
+
+
+@pytest.mark.parametrize("case", ("docking", "access", "discovered"))
+def test_slice_recovers_legacy_bindings_from_real_store(tmp_path: Path, case: str) -> None:
+    root = Path(__file__).resolve().parents[2]
+    if case == "docking":
+        config = yaml.safe_load((root / "examples/configs/public_docking_capture.yaml").read_text())
+        selected, partial, families = ["chaser", "target"], ["chaser"], ["relative"]
+    else:
+        config = yaml.safe_load((root / "examples/configs/public_access_chains.yaml").read_text())
+        selected, partial, families = (
+            ["satellite_a", "satellite_b", "satellite_c"],
+            ["satellite_a", "satellite_b"],
+            ["access"],
+        )
+        if case == "discovered":
+            analysis = config["outputs"]["orbital_analysis"]
+            chain = analysis["access_chains"][0]
+            chain.pop("paths")
+            chain["discover"] = {
+                "source_object_id": "satellite_a",
+                "destination_ground_station_ids": ["north_site", "alternate_site"],
+                "link_analysis_ids": [row["analysis_id"] for row in analysis["directed_links"]],
+                "max_hops": 2,
+            }
+    config["outputs"]["output_dir"] = str(tmp_path / case)
+    SimulationSession.from_config(SimulationConfig.from_dict(config)).run()
+    run = Path(config["outputs"]["output_dir"])
+    source = run / "review" / "run.sqlite"
+    with sqlite3.connect(source) as db:
+        start_s, end_s = db.execute("SELECT MIN(time_s), MAX(time_s) FROM time_samples").fetchone()
+        if case == "docking":
+            full_expected = db.execute("SELECT COUNT(*) FROM docking_samples").fetchone()[0]
+            db.execute("ALTER TABLE docking_samples DROP COLUMN probe_id")
+            db.execute("ALTER TABLE docking_samples DROP COLUMN receiver_id")
+            partial_expected = 0
+        else:
+            def scopes(table: str) -> list[set[str]]:
+                return [
+                    set(json.loads(raw))
+                    for raw, in db.execute(
+                        f"SELECT participant_object_ids_json FROM {table} "
+                        "WHERE analysis_id = 'live_downlink'"
+                    ) if raw
+                ]
+            summary = json.loads(db.execute(
+                "SELECT participant_object_ids_json FROM access_chain_summary "
+                "WHERE analysis_id = 'live_downlink'"
+            ).fetchone()[0])
+            child_scopes = {
+                table: scopes(table)
+                for table in ("access_chain_windows", "access_chain_segments", "access_chain_ranked_samples")
+            }
+            full_expected = {table: len(rows) for table, rows in child_scopes.items()}
+            partial_expected = {
+                table: sum(set(partial) >= row for row in rows)
+                for table, rows in child_scopes.items()
+            }
+            full_expected["summary"] = int(set(selected) >= set(summary))
+            for table in (
+                "access_chain_windows", "access_chain_segments",
+                "access_chain_ranked_samples",
+            ):
+                db.execute(f"ALTER TABLE {table} DROP COLUMN participant_object_ids_json")
+            db.execute("ALTER TABLE access_chain_summary DROP COLUMN participant_object_ids_json")
+            db.execute("ALTER TABLE access_chain_summary DROP COLUMN source_object_id")
+    source_digest = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    full = tmp_path / f"{case}-full"
+    full_manifest = create_review_slice(
+        run, full, start_s=start_s, end_s=end_s, object_ids=selected, families=families,
+    )
+    if case == "docking":
+        assert full_manifest["row_counts_after"]["docking_samples"] == full_expected
+        assert query_review_slice(full, "SELECT DISTINCT probe_id, receiver_id FROM docking_samples").rows == [
+            {"probe_id": "chaser", "receiver_id": "target"}
+        ]
+    else:
+        assert full_manifest["row_counts_after"]["access_chain_summary"] == full_expected["summary"]
+        row, = query_review_slice(full, "SELECT source_object_id, participant_object_ids_json FROM access_chain_summary").rows
+        assert row["source_object_id"] == "satellite_a"
+        assert json.loads(row["participant_object_ids_json"]) == sorted(selected)
+        for table, count in full_expected.items():
+            if table != "summary":
+                assert full_manifest["row_counts_after"][table] == count
+
+    partial_slice = tmp_path / f"{case}-partial"
+    partial_manifest = create_review_slice(
+        run, partial_slice, start_s=start_s, end_s=end_s, object_ids=partial, families=families,
+    )
+    if case == "docking":
+        assert partial_manifest["row_counts_after"]["docking_samples"] == partial_expected
+    else:
+        assert partial_manifest["row_counts_after"]["access_chain_summary"] == 0
+        for table, count in partial_expected.items():
+            assert partial_manifest["row_counts_after"][table] == count
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_digest
+
+    if case == "docking":
+        with sqlite3.connect(source) as db:
+            db.execute("UPDATE run_metadata SET config_sha256 = ?", ("0" * 64,))
+        unbound = create_review_slice(
+            run, tmp_path / "unbound", start_s=start_s, end_s=end_s, object_ids=selected, families=families,
+        )
+        assert unbound["row_counts_after"]["docking_samples"] == 0
+
+    if case == "discovered":
+        with sqlite3.connect(source) as db:
+            db.execute(
+                "INSERT INTO access_chain_segments "
+                "(analysis_id, start_s, end_s, path_count, path_ids_json) "
+                "VALUES ('live_downlink', 1, 2, 1, '[\"path-999\"]')"
+            )
+        mismatch = tmp_path / "discovered-mismatch"
+        mismatch_manifest = create_review_slice(
+            run, mismatch, start_s=start_s, end_s=end_s, object_ids=selected, families=families,
+        )
+        assert mismatch_manifest["row_counts_after"]["access_chain_summary"] == 0
+        assert mismatch_manifest["row_counts_after"]["access_chain_windows"] == 0
+        assert mismatch_manifest["row_counts_after"]["access_chain_segments"] == 0
+        assert mismatch_manifest["row_counts_after"]["access_chain_ranked_samples"] == 0
+
+
+def test_slice_drops_legacy_rows_without_hash_checked_provenance(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute("CREATE TABLE docking_samples (time_s REAL PRIMARY KEY, phase TEXT)")
+        db.execute("INSERT INTO docking_samples VALUES (1.0, 'contact')")
+    target = tmp_path / "legacy-unbound"
+    manifest = create_review_slice(
+        run, target, start_s=1.0, end_s=2.0,
+        object_ids=["chaser", "target"], families=["relative"],
+    )
+    assert manifest["row_counts_after"]["docking_samples"] == 0
 
 def _planetary_review_inputs(outdir: Path, *, attitude: bool = False):
     cfg = SimpleNamespace(
@@ -368,3 +550,366 @@ def test_slice_excludes_rows_whose_object_or_time_cannot_match_scope(tmp_path: P
     all_objects = tmp_path / "all-objects"
     create_review_slice(run, all_objects, start_s=1, end_s=2, families=["events"])
     assert query_review_slice(all_objects, query).rows == [*selected_events, {"event_id": "global-timed"}]
+
+
+def test_slice_keeps_analysis_families_and_filters_their_time_rows(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.executescript(
+            """
+            CREATE TABLE covariance_state (sample_index INTEGER, time_s REAL, object_id TEXT);
+            CREATE TABLE relative_covariance (sample_index INTEGER, time_s REAL, deputy_id TEXT, chief_id TEXT);
+            CREATE TABLE conjunction_screening (deputy_id TEXT, chief_id TEXT, time_of_closest_approach_s REAL);
+            CREATE TABLE docking_samples (time_s REAL, phase TEXT);
+            """
+        )
+        db.executemany(
+            "INSERT INTO covariance_state (sample_index, time_s, object_id) VALUES (?, ?, ?)",
+            [(1, 1.0, "chaser"), (3, 3.0, "chaser")],
+        )
+        for table in ("rocket_metrics", "reentry_metrics", "aerodynamic_heating"):
+            db.executemany(
+                f"INSERT INTO {table} (sample_index, time_s, object_id, metric_name, value) "
+                "VALUES (?, ?, ?, 'metric', ?)",
+                [(1, 1.0, "chaser", 1.0), (3, 3.0, "chaser", 3.0)],
+            )
+        for table in ("knowledge_state", "knowledge_measurements"):
+            db.executemany(
+                f"INSERT INTO {table} "
+                "(sample_index, time_s, observer_id, target_id, component_index, component_name, value) "
+                "VALUES (?, ?, 'chaser', 'target', 0, 'position_x', ?)",
+                [(1, 1.0, 1.0), (3, 3.0, 3.0)],
+            )
+        db.executemany(
+            "INSERT INTO rocket_landing_contacts "
+            "(object_id, event_index, event_kind, time_s, outcome) VALUES ('chaser', ?, 'touchdown', ?, 'landing')",
+            [(0, 1.0), (1, 3.0)],
+        )
+        db.executemany(
+            "INSERT INTO rocket_landing_limit_checks "
+            "(object_id, event_index, event_kind, limit_name, value, passed) "
+            "VALUES ('chaser', ?, 'touchdown', 'tilt', ?, 1)",
+            [(0, 1.0), (1, 3.0)],
+        )
+        db.executemany(
+            "INSERT INTO rocket_landing_legs "
+            "(object_id, event_index, event_kind, time_s, leg_id, status) "
+            "VALUES ('chaser', ?, 'touchdown', ?, 'leg-1', 'locked')",
+            [(0, 1.0), (1, 3.0)],
+        )
+        db.executemany(
+            "INSERT INTO relative_covariance (sample_index, time_s, deputy_id, chief_id) VALUES (?, ?, ?, ?)",
+            [(1, 1.0, "chaser", "target"), (3, 3.0, "chaser", "target")],
+        )
+        db.execute(
+            "INSERT INTO conjunction_screening (deputy_id, chief_id, time_of_closest_approach_s) "
+            "VALUES ('chaser', 'target', 1.5)"
+        )
+        db.execute(
+            "INSERT INTO conjunction_screening (deputy_id, chief_id, time_of_closest_approach_s) "
+            "VALUES ('chaser', 'target', 3.0)"
+        )
+        db.execute(
+            "INSERT INTO coverage_summary (analysis_id, source_object_id) VALUES ('cov-a', 'chaser')"
+        )
+        db.executemany(
+            "INSERT INTO coverage_samples (analysis_id, sample_index, time_s) VALUES ('cov-a', ?, ?)",
+            [(1, 1.0), (3, 3.0)],
+        )
+        db.execute(
+            "INSERT INTO coverage_intervals (analysis_id, cell_index, interval_index, start_s, end_s) "
+            "VALUES ('cov-a', 0, 0, 0.0, 1.5)"
+        )
+        db.executemany(
+            "INSERT INTO coverage_transitions "
+            "(analysis_id, cell_index, transition_kind, time_s, bracket_start_s, bracket_end_s) "
+            "VALUES ('cov-a', 0, ?, ?, ?, ?)",
+            [("acquisition", 1.0, 1.0, 1.0), ("loss", 3.0, 1.5, 2.5)],
+        )
+        db.execute(
+            "INSERT INTO link_summary (analysis_id, tx_object_id, rx_object_id, tx_endpoint_kind, rx_endpoint_kind) "
+            "VALUES ('link-a', 'chaser', 'target', 'spacecraft', 'spacecraft')"
+        )
+        db.execute(
+            "INSERT INTO link_samples (analysis_id, sample_index, time_s) VALUES ('link-a', 1, 1.0)"
+        )
+        db.execute(
+            "INSERT INTO link_windows (analysis_id, interval_index, start_s, end_s) "
+            "VALUES ('link-a', 0, 0.5, 1.5)"
+        )
+        db.executemany(
+            "INSERT INTO link_transitions "
+            "(analysis_id, transition_kind, time_s, bracket_start_s, bracket_end_s) "
+            "VALUES ('link-a', ?, ?, ?, ?)",
+            [("acquisition", 1.0, 1.0, 1.0), ("loss", 3.0, 1.5, 2.5)],
+        )
+        db.executemany(
+            "INSERT INTO docking_samples (time_s, phase) VALUES (?, 'contact')", [(1.0,), (3.0,)]
+        )
+        db.executemany(
+            "INSERT INTO game_input_events (object_id, invocation_id) VALUES ('chaser', ?)", [(1,), (3,)]
+        )
+        db.executemany(
+            "INSERT INTO game_observer_samples (object_id, time_ns) VALUES ('chaser', ?)",
+            [(1000000000,), (3000000000,)],
+        )
+        db.executemany(
+            "INSERT INTO game_scoring_events (object_id, time_ns) VALUES ('chaser', ?)",
+            [(1000000000,), (3000000000,)],
+        )
+        db.executemany(
+            "INSERT INTO mission_recovery_summary (object_id, assessment_time_s) VALUES ('chaser', ?)",
+            [(1.0,), (3.0,)],
+        )
+        db.execute(
+            "INSERT INTO mission_recovery_burns (candidate_id, burn_index, start_time_s, duration_s) "
+            "VALUES ('candidate-a', 0, 0.5, 1.0)"
+        )
+        # The compact fixture above leaves interval end points null. Populate
+        # the real interval columns so overlap filtering is exercised here.
+        db.execute("UPDATE access_chain_windows SET end_s = 2.0")
+        db.execute("UPDATE access_chain_segments SET end_s = 2.0")
+        db.execute(
+            "UPDATE access_chain_summary SET horizon_start_s = 0.0, horizon_end_s = 4.0, "
+            "source_object_id = 'chaser', participant_object_ids_json = '[\"chaser\"]'"
+        )
+        db.execute("UPDATE access_chain_windows SET participant_object_ids_json = '[\"chaser\"]'")
+        db.execute("UPDATE access_chain_segments SET participant_object_ids_json = '[\"chaser\"]'")
+        db.execute("UPDATE access_chain_ranked_samples SET participant_object_ids_json = '[\"chaser\"]'")
+
+    target = tmp_path / "analysis-slice"
+    manifest = create_review_slice(
+        run,
+        target,
+        start_s=1.0,
+        end_s=2.0,
+        families=["state", "relative", "access", "events", "fsw", "global_metrics"],
+    )
+    assert manifest["row_counts_after"]["covariance_state"] == 1
+    assert manifest["row_counts_after"]["rocket_metrics"] == 1
+    assert manifest["row_counts_after"]["reentry_metrics"] == 1
+    assert manifest["row_counts_after"]["aerodynamic_heating"] == 1
+    assert manifest["row_counts_after"]["knowledge_state"] == 1
+    assert manifest["row_counts_after"]["knowledge_measurements"] == 1
+    assert manifest["row_counts_after"]["rocket_landing_contacts"] == 1
+    assert manifest["row_counts_after"]["rocket_landing_limit_checks"] == 1
+    assert manifest["row_counts_after"]["rocket_landing_legs"] == 1
+    assert manifest["row_counts_after"]["relative_covariance"] == 1
+    assert manifest["row_counts_after"]["conjunction_screening"] == 1
+    assert manifest["row_counts_after"]["coverage_summary"] == 1
+    assert manifest["row_counts_after"]["coverage_samples"] == 1
+    assert manifest["row_counts_after"]["coverage_intervals"] == 1
+    assert manifest["row_counts_after"]["coverage_transitions"] == 2
+    assert manifest["row_counts_after"]["link_summary"] == 1
+    assert manifest["row_counts_after"]["link_samples"] == 1
+    assert manifest["row_counts_after"]["link_windows"] == 1
+    assert manifest["row_counts_after"]["link_transitions"] == 2
+    assert manifest["row_counts_after"]["access_chain_summary"] == 1
+    assert manifest["row_counts_after"]["access_chain_windows"] == 1
+    assert manifest["row_counts_after"]["access_chain_segments"] == 1
+    assert manifest["row_counts_after"]["access_chain_ranked_samples"] == 1
+    # This is a full-run slice (no object selection), so legacy unbound rows
+    # remain available for inspection rather than being guessed into a scope.
+    assert manifest["row_counts_after"]["docking_samples"] == 1
+    assert manifest["row_counts_after"]["game_input_events"] == 1
+    assert manifest["row_counts_after"]["game_observer_samples"] == 1
+    assert manifest["row_counts_after"]["game_scoring_events"] == 1
+    assert manifest["row_counts_after"]["mission_recovery_summary"] == 1
+    assert manifest["row_counts_after"]["mission_recovery_burns"] == 1
+
+
+def test_slice_scopes_analysis_rows_to_selected_objects(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.executemany(
+            "INSERT INTO coverage_summary (analysis_id, source_object_id) VALUES (?, ?)",
+            [("cov-chaser", "chaser"), ("cov-target", "target")],
+        )
+        db.executemany(
+            "INSERT INTO coverage_samples (analysis_id, sample_index, time_s) VALUES (?, 1, 1.0)",
+            [("cov-chaser",), ("cov-target",)],
+        )
+        db.executemany(
+            "INSERT INTO link_summary "
+            "(analysis_id, tx_object_id, rx_object_id, tx_endpoint_kind, rx_endpoint_kind) "
+            "VALUES (?, ?, ?, 'spacecraft', 'spacecraft')",
+            [("link-chaser", "chaser", "target"), ("link-target", "target", "other")],
+        )
+        db.execute(
+            "INSERT INTO link_summary "
+            "(analysis_id, tx_object_id, rx_object_id, tx_endpoint_kind, rx_endpoint_kind) "
+            "VALUES ('link-site', 'chaser', 'site-1', 'spacecraft', 'fixed_wgs84_site')"
+        )
+        db.executemany(
+            "INSERT INTO link_samples (analysis_id, sample_index, time_s) VALUES (?, 1, 1.0)",
+            [("link-chaser",), ("link-target",), ("link-site",)],
+        )
+        db.executemany(
+            "INSERT INTO mission_recovery_candidates (candidate_id, object_id) VALUES (?, ?)",
+            [("candidate-chaser", "chaser"), ("candidate-target", "target")],
+        )
+        db.executemany(
+            "INSERT INTO mission_recovery_burns (candidate_id, burn_index, start_time_s, duration_s) "
+            "VALUES (?, 0, 1.0, 0.1)",
+            [("candidate-chaser",), ("candidate-target",)],
+        )
+
+    target = tmp_path / "object-scoped-analysis"
+    manifest = create_review_slice(
+        run,
+        target,
+        start_s=1.0,
+        end_s=2.0,
+        object_ids=["chaser"],
+        families=["access", "global_metrics"],
+    )
+    assert manifest["row_counts_after"]["coverage_summary"] == 1
+    assert manifest["row_counts_after"]["coverage_samples"] == 1
+    assert manifest["row_counts_after"]["link_summary"] == 1
+    assert manifest["row_counts_after"]["link_samples"] == 1
+    assert manifest["row_counts_after"]["mission_recovery_candidates"] == 1
+    assert manifest["row_counts_after"]["mission_recovery_burns"] == 1
+    assert query_review_slice(target, "SELECT analysis_id FROM coverage_summary").rows == [
+        {"analysis_id": "cov-chaser"}
+    ]
+    assert query_review_slice(target, "SELECT analysis_id FROM link_summary").rows == [
+        {"analysis_id": "link-site"}
+    ]
+    assert query_review_slice(target, "SELECT candidate_id FROM mission_recovery_burns").rows == [
+        {"candidate_id": "candidate-chaser"}
+    ]
+
+
+def test_slice_scopes_access_chain_paths_and_whole_chain_aggregates(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute(
+            "UPDATE access_chain_summary SET source_object_id = 'chaser', "
+            "participant_object_ids_json = '[\"chaser\",\"target\"]' "
+            "WHERE analysis_id = 'whole-run-chain'"
+        )
+        db.execute(
+            "UPDATE access_chain_windows SET end_s = 2.0, participant_object_ids_json = '[\"chaser\"]' "
+            "WHERE analysis_id = 'whole-run-chain'"
+        )
+        db.execute(
+            "UPDATE access_chain_segments SET end_s = 2.0, path_ids_json = '[\"path-a\"]', "
+            "participant_object_ids_json = '[\"chaser\"]' WHERE analysis_id = 'whole-run-chain'"
+        )
+        db.execute(
+            "UPDATE access_chain_ranked_samples SET path_id = 'path', participant_object_ids_json = '[\"chaser\"]' "
+            "WHERE analysis_id = 'whole-run-chain'"
+        )
+        db.execute(
+            "INSERT INTO access_chain_windows "
+            "(analysis_id, path_id, start_s, end_s, participant_object_ids_json) "
+            "VALUES ('whole-run-chain', 'path-b', 1.0, 2.0, '[\"chaser\",\"target\"]')"
+        )
+        db.execute(
+            "INSERT INTO access_chain_segments "
+            "(analysis_id, start_s, end_s, path_count, path_ids_json, participant_object_ids_json) "
+            "VALUES ('whole-run-chain', 2.0, 3.0, 1, '[\"path-b\"]', '[\"chaser\",\"target\"]')"
+        )
+        db.execute(
+            "INSERT INTO access_chain_segments "
+            "(analysis_id, start_s, end_s, path_count, path_ids_json, participant_object_ids_json) "
+            "VALUES ('whole-run-chain', 1.5, 1.75, 0, '[]', '[\"chaser\",\"target\"]')"
+        )
+        db.execute(
+            "INSERT INTO access_chain_ranked_samples "
+            "(analysis_id, time_s, path_id, participant_object_ids_json) "
+            "VALUES ('whole-run-chain', 2.0, 'path-b', '[\"chaser\",\"target\"]')"
+        )
+
+    chaser_only = tmp_path / "chain-chaser-only"
+    manifest = create_review_slice(
+        run, chaser_only, start_s=1.0, end_s=2.0,
+        object_ids=["chaser"], families=["access"],
+    )
+    # The aggregate describes both alternate paths and therefore needs the
+    # complete participant set. The path-a evidence remains portable alone.
+    assert manifest["row_counts_after"]["access_chain_summary"] == 0
+    assert query_review_slice(chaser_only, "SELECT path_id FROM access_chain_windows").rows == [
+        {"path_id": "path"}
+    ]
+    assert query_review_slice(chaser_only, "SELECT path_ids_json FROM access_chain_segments").rows == [
+        {"path_ids_json": '["path-a"]'}
+    ]
+    assert query_review_slice(chaser_only, "SELECT path_id FROM access_chain_ranked_samples").rows == [
+        {"path_id": "path"}
+    ]
+
+    complete = tmp_path / "chain-complete"
+    complete_manifest = create_review_slice(
+        run, complete, start_s=1.0, end_s=2.0,
+        object_ids=["chaser", "target"], families=["access"],
+    )
+    assert complete_manifest["row_counts_after"]["access_chain_summary"] == 1
+    assert complete_manifest["row_counts_after"]["access_chain_windows"] == 2
+    assert complete_manifest["row_counts_after"]["access_chain_segments"] == 3
+    assert query_review_slice(complete, "SELECT path_ids_json FROM access_chain_segments WHERE path_count = 0").rows == [
+        {"path_ids_json": "[]"}
+    ]
+    assert complete_manifest["row_counts_after"]["access_chain_ranked_samples"] == 2
+
+
+def test_slice_handles_legacy_and_missing_link_parents(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute("DROP TABLE link_summary")
+        db.execute(
+            "CREATE TABLE link_summary (analysis_id TEXT, tx_object_id TEXT, rx_object_id TEXT)"
+        )
+        db.execute(
+            "INSERT INTO link_summary VALUES ('legacy-link', 'chaser', 'target')"
+        )
+        db.execute(
+            "INSERT INTO link_samples (analysis_id, sample_index, time_s) VALUES ('legacy-link', 1, 1.0)"
+        )
+
+    legacy = tmp_path / "legacy-link-slice"
+    legacy_manifest = create_review_slice(
+        run,
+        legacy,
+        start_s=1.0,
+        end_s=2.0,
+        object_ids=["chaser"],
+        families=["access"],
+    )
+    assert legacy_manifest["row_counts_after"]["link_samples"] == 0
+
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute("DROP TABLE link_summary")
+
+    missing = tmp_path / "missing-link-parent-slice"
+    missing_manifest = create_review_slice(
+        run,
+        missing,
+        start_s=1.0,
+        end_s=2.0,
+        object_ids=["chaser"],
+        families=["access"],
+    )
+    assert missing_manifest["row_counts_after"]["link_samples"] == 0
+
+
+@pytest.mark.parametrize("omit_invocations", [True, False])
+def test_slice_handles_missing_fsw_parents_and_legacy_metadata(tmp_path: Path, omit_invocations: bool) -> None:
+    run = _run(tmp_path)
+    source = run / "review" / "run.sqlite"
+    with sqlite3.connect(source) as db:
+        db.execute("ALTER TABLE run_metadata DROP COLUMN run_log_json_path")
+        db.execute("DROP TABLE actuator_commands")
+        if omit_invocations:
+            db.execute("DROP TABLE fsw_invocations")
+    source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
+
+    target = tmp_path / "legacy-slice"
+    manifest = create_review_slice(
+        run, target, start_s=1, end_s=2, families=["state", "fsw"], object_ids=["chaser"],
+    )
+    assert manifest["row_counts_after"]["object_state"] == 2
+    assert manifest["row_counts_after"]["fsw_diagnostic_fields"] == (0 if omit_invocations else 2)
+    assert manifest["row_counts_after"]["actuator_command_receipts"] == 0
+    assert query_review_slice(target, "SELECT output_dir FROM run_metadata").rows == [{"output_dir": None}]
+    assert hashlib.sha256(source.read_bytes()).hexdigest() == source_hash

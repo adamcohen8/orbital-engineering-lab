@@ -15,8 +15,18 @@ from sim.pro_trajectory_optimization import (
 
 
 def main(argv: list[str] | None = None) -> int:
+    import sys
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["mars-insertion"]:
+        from .mars_insertion import main as insertion_main
+        return insertion_main(argv[1:])
+    if argv[:1] == ["encounters"]:
+        from .encounter_cli import main as encounters_main
+        return encounters_main(argv[1:])
     parser = argparse.ArgumentParser(description="Validate, solve, or replay a bounded OEL trajectory optimization.")
     subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers.add_parser("mars-insertion", help="Fit a Mars ascent to a departure orbit.")
+    subparsers.add_parser("encounters", help="Joint powered planetary encounter design and verified handoff.")
     validate = subparsers.add_parser("validate", help="Strictly validate and normalize a problem JSON file.")
     validate.add_argument("problem", type=Path)
     solve = subparsers.add_parser("solve", help="Solve a problem and write a complete evidence packet.")

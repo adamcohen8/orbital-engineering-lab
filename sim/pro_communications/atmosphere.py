@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import dataclass
 from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
@@ -232,7 +233,10 @@ def _p676_oxygen_effective_height_coefficients(path: Path) -> np.ndarray:
         raise FileNotFoundError(
             "Set OEL_P676_ANNEX2_PART1 to an authorized local ITU-R P.676-13 Annex 2 Part 1 file."
         )
-    values = np.loadtxt(path, dtype=float)
+    return _validate_oxygen_table(np.loadtxt(path, dtype=float))
+
+
+def _validate_oxygen_table(values: np.ndarray) -> np.ndarray:
     if values.shape != (700, 5) or not np.all(np.isfinite(values)):
         raise ValueError("P.676-13 Annex 2 Part 1 must contain exactly 700 five-column rows.")
     order = np.argsort(values[:, 0], kind="stable")
@@ -249,6 +253,7 @@ def p676_13_slant_attenuation(
     total_pressure_hpa: float | np.ndarray,
     temperature_k: float | np.ndarray,
     water_vapour_density_g_m3: float | np.ndarray,
+    p676_table_bytes: bytes | None = None,
     numeric_backend: str = "rust",
 ) -> GaseousSlantAttenuation:
     """Evaluate P.676-13 Annex 2 instantaneous method 1, equations (29)-(37)."""
@@ -271,9 +276,12 @@ def p676_13_slant_attenuation(
         water_vapour_density_g_m3=density,
         numeric_backend=numeric_backend,
     )
-    bundled = Path(__file__).with_name("data") / "p676-13-annex2-part1.txt"
-    coefficient_path = Path(os.environ.get("OEL_P676_ANNEX2_PART1", str(bundled))).expanduser()
-    coefficients = _p676_oxygen_effective_height_coefficients(coefficient_path.resolve())
+    if p676_table_bytes is None:
+        bundled = Path(__file__).with_name("data") / "p676-13-annex2-part1.txt"
+        coefficient_path = Path(os.environ.get("OEL_P676_ANNEX2_PART1", str(bundled))).expanduser()
+        coefficients = _p676_oxygen_effective_height_coefficients(coefficient_path.resolve())
+    else:
+        coefficients = _validate_oxygen_table(np.loadtxt(BytesIO(p676_table_bytes), dtype=float))
     flattened_frequency = frequency.reshape(-1)
     interpolated = np.column_stack(
         [np.interp(flattened_frequency, coefficients[:, 0], coefficients[:, column]) for column in range(1, 5)]
@@ -675,6 +683,7 @@ def evaluate_atmospheric_losses(
     *,
     carrier_frequency_hz: float,
     elevation_rad: float | np.ndarray,
+    p676_table_bytes: bytes | None = None,
     numeric_backend: str = "rust",
 ) -> AtmosphericLossLedger:
     if not isinstance(profile, AtmosphericProfile):
@@ -701,6 +710,7 @@ def evaluate_atmospheric_losses(
             total_pressure_hpa=float(profile.total_pressure_hpa),
             temperature_k=float(profile.temperature_k),
             water_vapour_density_g_m3=float(profile.water_vapour_density_g_m3),
+            p676_table_bytes=p676_table_bytes,
             numeric_backend=backend,
         ).total_db
         editions.append(P676_EDITION)

@@ -5,10 +5,13 @@ import json
 import sqlite3
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
-from sim.reporting.review_store import _create_schema, refresh_review_schema
+from sim.reporting.review_store import _create_schema, refresh_review_schema, write_single_run_review_store
 from sim.review import ReviewWorkspace, read_scientific_evidence, scientific_evidence
 
 
@@ -126,3 +129,272 @@ def test_public_local_mcp_returns_same_receipt(saved):
     })
     assert missing["status"] == "partial"
     assert missing["result"]["blocker"]["code"] == "epoch_not_recorded"
+
+
+@pytest.mark.parametrize("selector", [{"time_s": 7}, {"sample_index": 1}])
+def test_mcp_exact_sample_matches_native_receipt(saved, selector):
+    from integrations.oel_mcp import PublicOELMCPHandlers
+
+    handlers = PublicOELMCPHandlers(read_roots=(saved,))
+    args = {"output_dir": str(saved), "handling": {"marking": "PUBLIC", "release_scope": "public"},
+            "request": request("exact", **selector)}
+    reply = handlers.call("oel.review_scientific.v1", args)
+    assert reply["status"] == "completed", reply
+    assert reply["result"] == read_scientific_evidence(saved, args["request"])
+
+
+@pytest.mark.parametrize("spec", [
+    request("exact"), request("exact", time_s=7, sample_index=1),
+    request("exact", time_s=7, quantity_ids=["pos_x_eci_km", "pos_x_eci_km"]),
+])
+def test_mcp_rejects_ambiguous_scientific_request(saved, spec):
+    from integrations.oel_mcp import PublicOELMCPHandlers
+
+    handlers = PublicOELMCPHandlers(read_roots=(saved,))
+    with pytest.raises(ValueError, match="exactly one"):
+        handlers.call("oel.review_scientific.v1", {
+            "output_dir": str(saved), "request": spec, "handling": {"marking": "PUBLIC", "release_scope": "public"},
+        })
+
+
+def test_scientific_evidence_reads_resource_quantities_without_sample_index(saved):
+    db = saved / "review/run.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE spacecraft_resources (object_id TEXT, time_s REAL, temperature_k REAL, "
+            "battery_soc REAL, battery_energy_wh REAL, load_demand_w REAL, load_served_w REAL, "
+            "unmet_load_w REAL, PRIMARY KEY(object_id, time_s))"
+        )
+        conn.executemany(
+            "INSERT INTO spacecraft_resources VALUES ('target', ?, ?, ?, ?, ?, ?, ?)",
+            [(0.0, 290.0, 0.8, 80.0, 12.0, 12.0, 0.0),
+             (7.0, 295.0, 0.6, 60.0, 14.0, 13.0, 1.0)],
+        )
+    refresh_review_schema(db)
+
+    result = read_scientific_evidence(
+        saved,
+        {"operation": "exact", "object_id": "target", "quantity_ids": ["resource_battery_soc"], "time_s": 7.0},
+    )
+    assert result["status"] == "available"
+    assert result["rows"][0]["battery_soc"] == pytest.approx(0.6)
+    assert result["rows"][0]["epoch_jd_utc"] == pytest.approx(2462000.5 + 7.0 / 86400.0)
+    assert result["quantities"]["resource_battery_soc"]["units"] == "1"
+    assert result["coordinate_context"]["frame"] is None
+
+    minimum = read_scientific_evidence(
+        saved,
+        {"operation": "extremum", "object_id": "target", "quantity_ids": ["resource_temperature_k"],
+         "direction": "min", "tie": "earlier"},
+    )
+    assert minimum["rows"][0]["temperature_k"] == pytest.approx(290.0)
+
+    by_index = read_scientific_evidence(
+        saved,
+        {"operation": "exact", "object_id": "target", "quantity_ids": ["resource_battery_soc"], "sample_index": 1},
+    )
+    assert by_index["status"] == "unavailable"
+    assert by_index["blocker"]["code"] == "sample_index_unavailable"
+
+
+def test_scientific_evidence_keeps_external_unit_conflicts_visible(saved):
+    schema_path = saved / "review/schema.json"
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema["format"] = "external"
+    column = next(
+        item for item in schema["tables"]["object_state"]["columns"] if item["name"] == "pos_x_eci_km"
+    )
+    column["unit"] = "furlong"
+    schema_path.write_text(json.dumps(schema), encoding="utf-8")
+
+    result = read_scientific_evidence(saved, request("exact", sample_index=1))
+    assert result["quantities"]["pos_x_eci_km"]["availability"] == "metadata_conflict"
+    assert result["quantities"]["pos_x_eci_km"]["recorded_unit"] == "furlong"
+    assert result["quantities"]["pos_x_eci_km"]["stored_unit"] == "furlong"
+
+
+def test_describe_without_quantity_ids_preserves_frame_context(saved):
+    result = read_scientific_evidence(saved, {"operation": "describe", "object_id": "target"})
+    assert result["status"] == "available"
+    assert result["coordinate_context"]["frame"] == "eci"
+    assert result["coordinate_context"]["frame_model"] == "simple"
+
+
+def test_catalog_availability_is_scoped_to_selected_object(saved):
+    db = saved / "review/run.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM object_state WHERE object_id = 'target'")
+        conn.execute("INSERT INTO objects(object_id) VALUES ('other')")
+        conn.execute(
+            "INSERT INTO object_state(sample_index, time_s, object_id, pos_x_eci_km) "
+            "VALUES (10, 0, 'other', 123.0)"
+        )
+
+    inventory = read_scientific_evidence(saved, request("describe"))
+    assert inventory["quantities"]["pos_x_eci_km"]["availability"] == "column_present"
+    result = read_scientific_evidence(saved, request("exact", time_s=0, object_id="target"))
+    assert result["quantities"]["pos_x_eci_km"]["availability"] == "column_present_no_rows"
+    assert result["blocker"]["code"] == "quantity_unavailable"
+
+
+@pytest.mark.parametrize("mutation", ["delete_environment", "blank_body", "drop_environment"])
+def test_planetary_receipt_requires_environment_and_central_body(tmp_path, mutation):
+    run = _planetary_saved(tmp_path)
+    db = run / "review/run.sqlite"
+    with sqlite3.connect(db) as conn:
+        if mutation == "delete_environment":
+            conn.execute("DELETE FROM planetary_environment")
+        elif mutation == "drop_environment":
+            conn.execute("DROP TABLE planetary_environment")
+        else:
+            conn.execute("UPDATE planetary_environment SET central_body = ''")
+
+    result = read_scientific_evidence(
+        run,
+        {
+            "operation": "exact",
+            "object_id": "probe",
+            "quantity_ids": ["x_inertial_km"],
+            "sample_index": 1,
+        },
+    )
+    assert result["status"] == "unavailable"
+    assert result["blocker"]["code"] == "planetary_coordinate_metadata_missing"
+
+
+def _planetary_saved(tmp_path: Path):
+    """Build a native planetary store through the production writer."""
+    outdir = tmp_path / "planetary"
+    cfg = SimpleNamespace(
+        scenario_name="scientific-planetary-test",
+        scenario_description="",
+        objects={"probe": SimpleNamespace()},
+        simulator=SimpleNamespace(central_body="mars"),
+        outputs=SimpleNamespace(review=SimpleNamespace(enabled=True, detail="standard")),
+        to_dict=lambda: {
+            "simulator": {"initial_jd_utc": 2462000.5},
+            "outputs": {"output_dir": str(outdir)},
+        },
+    )
+    state = [4200.0, 0.0, 0.0, 0.0, 3.0, 0.0, 1.0, *([0.0] * 6), 100.0]
+    diagnostic = {
+        "altitude_km": 800.0,
+        "density_kg_m3": 0.0,
+        "relative_speed_m_s": 3000.0,
+        "within_atmosphere_domain": False,
+        "forces_km_s2": {},
+    }
+    payload = {
+        "summary": {
+            "scenario_name": cfg.scenario_name,
+            "objects": ["probe"],
+            "generated_utc": "2026-01-01T00:00:00Z",
+            "passive_attitude_propagated": False,
+        },
+        "planetary_environment": {
+            "origin_center_id": 499,
+            "central_body": "mars",
+            "environment_sha256": "model",
+        },
+        "planetary_diagnostics_by_object": {"probe": [diagnostic] * 3},
+    }
+    context = SimpleNamespace(
+        cfg=cfg,
+        outdir=outdir,
+        t_s=np.asarray([0.0, 1.0, 2.0], dtype=float),
+        truth_hist={"probe": np.asarray([state] * 3, dtype=float)},
+    )
+    config_json = json.dumps(cfg.to_dict(), sort_keys=True, separators=(",", ":"))
+    outputs = write_single_run_review_store(
+        payload=payload,
+        context=context,
+        artifacts={},
+        config_json=config_json,
+        config_sha256=hashlib.sha256(config_json.encode()).hexdigest(),
+    )
+    assert Path(outputs["sqlite"]).is_file()
+    return outdir
+
+
+def _planetary_reference(**overrides):
+    reference = {
+        "source": "native planetary check",
+        "quantity_id": "x_inertial_km",
+        "value": 4300000.0,
+        "units": "m",
+        "object_id": "probe",
+        "epoch_jd_utc": 2462000.5 + 1.0 / 86400.0,
+        "central_body": "mars",
+        "origin_center_id": 499,
+        "inertial_axes": "J2000",
+    }
+    return {**reference, **overrides}
+
+
+def test_scientific_evidence_reads_native_planetary_state_with_identity(tmp_path):
+    run = _planetary_saved(tmp_path)
+    result = read_scientific_evidence(
+        run,
+        {
+            "operation": "exact",
+            "object_id": "probe",
+            "quantity_ids": ["x_inertial_km", "vx_inertial_km_s", "altitude_km"],
+            "sample_index": 1,
+        },
+    )
+    assert result["status"] == "available"
+    assert result["quantities"]["x_inertial_km"]["table"] == "planetary_state"
+    assert result["quantities"]["altitude_km"]["origin_dependent"] is True
+    assert result["coordinate_context"] == {
+        "frame": "planetary_inertial",
+        "frame_model": None,
+        "time_scale_model": None,
+        "central_body": "mars",
+        "origin_center_id": 499,
+        "inertial_axes": "J2000",
+        "precision": "float64",
+        "provenance": {
+            "kind": "planetary_native_state",
+            "environment": {
+                "central_body": "mars",
+                "origin_center_id": 499,
+                "inertial_axes": "J2000",
+            },
+        },
+    }
+    row = result["rows"][0]
+    assert row["x_inertial_km"] == 4200.0
+    assert row["vx_inertial_km_s"] == 0.0
+    assert row["altitude_km"] == 800.0
+    assert row["central_body"] == "mars"
+    assert row["origin_center_id"] == 499
+    assert row["inertial_axes"] == "J2000"
+    assert row["precision"] == "float64"
+
+
+def test_native_planetary_difference_requires_and_checks_coordinate_identity(tmp_path):
+    run = _planetary_saved(tmp_path)
+    spec = {
+        "operation": "difference",
+        "object_id": "probe",
+        "quantity_ids": ["x_inertial_km"],
+        "time_s": 1.0,
+        "output_units": "m",
+        "order": "reference_minus_saved",
+    }
+    missing_reference = _planetary_reference()
+    missing_reference.pop("inertial_axes")
+    missing = read_scientific_evidence(run, {**spec, "reference": missing_reference})
+    assert missing["blocker"]["code"] == "reference_coordinate_context_missing"
+
+    mismatch = read_scientific_evidence(run, {**spec, "reference": _planetary_reference(origin_center_id=399)})
+    assert mismatch["blocker"]["code"] == "reference_origin_mismatch"
+    assert mismatch["blocker"]["facts"]["mismatches"]["origin_center_id"] == {
+        "saved": 499,
+        "reference": 399,
+    }
+
+    result = read_scientific_evidence(run, {**spec, "reference": _planetary_reference()})
+    assert result["status"] == "available"
+    assert result["rows"][0]["difference"] == 100000.0
+    assert result["rows"][0]["difference_units"] == "m"

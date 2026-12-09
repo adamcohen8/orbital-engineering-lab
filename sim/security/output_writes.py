@@ -27,7 +27,7 @@ import tempfile
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, BinaryIO, ContextManager, Iterator, Mapping, Protocol, Sequence
+from typing import Any, BinaryIO, Callable, ContextManager, Iterator, Mapping, Protocol, Sequence
 
 
 class SecureWriteError(PermissionError):
@@ -1182,6 +1182,7 @@ class SecureOutputTransaction:
 
     final: SecureWriteRoot
     staging: SecureWriteRoot
+    before_publish: Callable[[SecureOutputTransaction], None] | None = None
     _published: bool = False
 
     @property
@@ -1201,6 +1202,8 @@ class SecureOutputTransaction:
     def publish(self) -> tuple[Path, ...]:
         if self._published:
             return ()
+        if self.before_publish is not None:
+            self.before_publish(self)
         created = self.final.publish_staging(self.staging)
         self._published = True
         return created
@@ -1225,8 +1228,15 @@ def staged_output(
     require_empty: bool = True,
     staging_parent: str | Path | None = None,
     active_opid: str | None = None,
+    before_publish: Callable[[SecureOutputTransaction], None] | None = None,
 ) -> Iterator[SecureOutputTransaction]:
-    """Run a path-facing producer in private staging and publish on success."""
+    """Run a path-facing producer in private staging and publish on success.
+
+    ``before_publish`` is invoked by the transaction itself, including when a
+    producer calls :meth:`SecureOutputTransaction.publish` explicitly inside
+    the context.  This makes host-side approval checks a publication boundary
+    rather than a best-effort context-exit hook.
+    """
 
     if staging_parent is not None:
         raise SecureWriteError(
@@ -1246,7 +1256,11 @@ def staged_output(
     except BaseException:
         final.close()
         raise
-    transaction = SecureOutputTransaction(final=final, staging=staging)
+    transaction = SecureOutputTransaction(
+        final=final,
+        staging=staging,
+        before_publish=before_publish,
+    )
     try:
         yield transaction
         transaction.publish()

@@ -1,0 +1,40 @@
+scenario_name: powered_cruise
+scenario_description: Sun-centered thrust and coast with moving Earth and Mars gravity.
+objects:
+  carrier:
+    kind: satellite
+    runtime_profile: trajectory_only
+    specs: {mass_kg: 1000}
+    initial_state:
+      position_inertial_km: [150000000, 0, 0]
+      velocity_inertial_km_s: [0, 30, 0]
+simulator:
+  central_body: sun
+  initial_jd_utc: 2464880.5
+  duration_s: 3600
+  dt_s: 300
+  dynamics:
+    orbit: {integrator: rkf78}
+  planetary:
+    assumed_tai_minus_utc_s: 37
+    gravity_frame: &sun_frame
+      model: resource
+      data_path: examples/workflows/planetary_encounters/sun_rotation.json
+    atmosphere_frame: *sun_frame
+    ephemeris: {model: table, data_path: examples/workflows/planetary_encounters/earth_mars_2036_37.json}
+    third_bodies:
+      - {name: Earth, target_center_id: 399, mu_km3_s2: 398600.435507}
+      - {name: Mars, target_center_id: 499, mu_km3_s2: 42828.37362069909}
+    propulsion:
+      carrier:
+        dry_mass_kg: 950
+        burns:
+          - {start_s: 87, end_s: 687, thrust_j2000_n: [0, 2, 0], isp_s: 5000}
+          - {start_s: 1200, end_s: 2400, acceleration_j2000_m_s2: [0, 0.002, 0]}
+outputs:
+  output_dir: outputs/powered_cruise
+  review: {enabled: true, detail: standard}
+metadata:
+  owner: public
+  public_surface: public-example
+  support_level: demonstration

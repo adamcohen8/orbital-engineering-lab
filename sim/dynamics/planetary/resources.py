@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+import tempfile
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -57,6 +59,17 @@ def read_json(path: str | Path, expected_sha256: str | None = None):
     )
     json.dumps(result, allow_nan=False)
     return receipt, result
+
+
+def publish_json(path, value):
+    """Publish a complete JSON product without replacing an existing result."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf8") as f:
+        json.dump(value, f, indent=2, allow_nan=False)
+        f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
+        os.link(f.name, path)
 
 
 def semantic_digest(value) -> str:

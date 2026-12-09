@@ -128,7 +128,6 @@ def test_access_chain_completed_run_replay(tmp_path, target):
         assert json.loads((derived / "access_chain.json").read_text())["summary"]["lost_service_duration_s"] > 0
         assert (derived / "access_chain_review.html").is_file()
         assert (derived / "access_chain_timeline.quality.json").is_file()
-
     section["access_chains"] = [spec]
     output["output_dir"] = str(tmp_path / "with_chain")
     result = SimulationSession.from_config(SimulationConfig.from_dict(config)).run()
@@ -185,3 +184,27 @@ def test_access_chain_completed_run_replay(tmp_path, target):
         connection.commit()
     with pytest.raises(ValueError, match="incomplete window evidence"):
         evaluate_completed_run(db, spec)
+
+
+def test_access_chain_review_store_binds_each_alternate_path(tmp_path):
+    example = Path(__file__).resolve().parents[2] / "examples/configs/public_access_chains.yaml"
+    config = yaml.safe_load(example.read_text())
+    config["outputs"]["output_dir"] = str(tmp_path / "scenario")
+    SimulationSession.from_config(SimulationConfig.from_dict(config)).run()
+    db = Path(config["outputs"]["output_dir"]) / "review/run.sqlite"
+    with sqlite3.connect(db) as connection:
+        summary = connection.execute(
+            "SELECT source_object_id, participant_object_ids_json FROM access_chain_summary "
+            "WHERE analysis_id = 'live_downlink'"
+        ).fetchone()
+        assert summary == ("satellite_a", '["satellite_a","satellite_b","satellite_c"]')
+        path_participants = {
+            path_id: json.loads(participants)
+            for path_id, participants in connection.execute(
+                "SELECT path_id, participant_object_ids_json FROM access_chain_windows "
+                "WHERE analysis_id = 'live_downlink'"
+            )
+        }
+        assert {tuple(value) for value in path_participants.values()} == {
+            ("satellite_a", "satellite_b"), ("satellite_a", "satellite_c"),
+        }

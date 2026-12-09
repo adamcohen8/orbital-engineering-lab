@@ -138,8 +138,19 @@ class _OwnerHeartbeat:
             pass
 
 
-def _load_yaml_mapping(path: Path) -> tuple[bytes, dict[str, Any]]:
-    content = path.read_bytes()
+def _load_yaml_mapping(
+    path: Path,
+    *,
+    path_policy: ConfigPathPolicy | None = None,
+) -> tuple[bytes, dict[str, Any]]:
+    if path_policy is None:
+        content = path.read_bytes()
+    else:
+        _logical, content = path_policy.read_input_bytes(
+            path,
+            purpose="lifecycle scenario configuration",
+            max_bytes=MAX_CONFIG_BYTES,
+        )
     if len(content) > MAX_CONFIG_BYTES:
         raise RunPolicyError("Lifecycle scenario configuration exceeds the 2 MiB limit.")
     try:
@@ -204,6 +215,8 @@ def prepare_foreground_run(
     workspace_root: str | Path | None = None,
     resource_profile: str = SUPPORTED_RESOURCE_PROFILE,
     resource_estimator: Callable[[Any], ResourceEstimate] = estimate_resource_requirements,
+    read_roots: tuple[str | Path, ...] | None = None,
+    require_secure_reads: bool = False,
 ) -> PreparedLifecycleRun:
     if str(resource_profile) != SUPPORTED_RESOURCE_PROFILE:
         raise RunPolicyError(
@@ -227,16 +240,36 @@ def prepare_foreground_run(
     if target == root_path or root_path not in target.parents:
         raise RunPolicyError("Lifecycle output must be a child of the authorized output root.")
 
-    source_bytes, raw = _load_yaml_mapping(source)
+    workspace = Path(workspace_root or Path(__file__).resolve().parents[3]).expanduser().resolve()
+    if read_roots is None:
+        policy = ConfigPathPolicy.default(
+            config_path=source,
+            workspace_root=workspace,
+            read_roots=(source.parent,),
+            write_roots=(root_path,),
+            allow_config_dir_writes=False,
+            require_secure_reads=require_secure_reads,
+        )
+    else:
+        # MCP callers supply their complete, operator-authorized read roots.
+        # Constructing the policy directly avoids ConfigPathPolicy.default's
+        # ordinary CLI convenience roots (repository and workspace).
+        normalized_read_roots = tuple(
+            dict.fromkeys(Path(item).expanduser().resolve() for item in read_roots)
+        )
+        policy = ConfigPathPolicy(
+            config_path=source,
+            workspace_root=workspace,
+            read_roots=normalized_read_roots,
+            write_roots=(root_path,),
+            allow_external_config_paths=False,
+            allow_external_ai_prompt_files=False,
+            restrict_ai_prompt_to_read_roots=True,
+            require_secure_reads=require_secure_reads,
+        )
+    source_bytes, raw = _load_yaml_mapping(source, path_policy=policy)
     profiled = apply_resource_profile_to_config_dict(raw, resource_profile)
     materialized = _force_lifecycle_outputs(profiled, target)
-    policy = ConfigPathPolicy.default(
-        config_path=source,
-        workspace_root=workspace_root or Path(__file__).resolve().parents[3],
-        read_roots=(source.parent,),
-        write_roots=(root_path,),
-        allow_config_dir_writes=False,
-    )
     try:
         config = scenario_config_from_dict(materialized, source_path=source, path_policy=policy)
     except (TypeError, ValueError) as exc:
@@ -245,9 +278,14 @@ def prepare_foreground_run(
     execution = SimulationExecutionService()
     if execution.study_type(config) != "single_run":
         raise RunPolicyError("Lifecycle v1 accepts one deterministic foreground scenario, not analysis workflows.")
+    validation_read_roots = (
+        tuple(Path(item).expanduser().resolve() for item in read_roots)
+        if read_roots is not None
+        else (source.parent,)
+    )
     workspace = SimulationWorkspace(
-        workspace_root=workspace_root or Path(__file__).resolve().parents[3],
-        read_roots=(source.parent,),
+        workspace_root=workspace,
+        read_roots=validation_read_roots,
         write_roots=(root_path,),
         allow_config_dir_writes=False,
     )

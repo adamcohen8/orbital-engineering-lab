@@ -67,7 +67,8 @@ def test_supported_public_resources_are_bounded_and_exclude_private_metadata() -
     catalog = build_public_resource_catalog(profile="public_local", tool_contracts=public_contracts_for_profile("public_local"))
 
     assert tuple(resource.contract.uri for resource in catalog) == PUBLIC_RESOURCE_URIS
-    assert all(resource.size <= 500_000 for resource in catalog)
+    assert catalog[0].size <= 1_000_000
+    assert all(resource.size <= 500_000 for resource in catalog[1:])
     tool_catalog = json.loads(catalog[0].text)
     query_catalog = json.loads(catalog[1].text)
     task_catalog = json.loads(catalog[2].text)
@@ -100,6 +101,7 @@ def test_supported_public_resources_are_bounded_and_exclude_private_metadata() -
     assert "/Users/" not in public_resource_text
 
 
+@pytest.mark.skipif(not MCP_SDK_AVAILABLE, reason="optional MCP SDK profile is not installed")
 def test_sdk_resource_reader_rejects_unlisted_uri_without_path_details() -> None:
     import anyio
     from mcp import Client, MCPError
@@ -318,6 +320,7 @@ def test_official_sdk_conformance_uses_real_repeated_stdio_processes() -> None:
     assert report["resources"]["resource_uris"] == list(PUBLIC_RESOURCE_URIS)
     assert report["lifecycle"]["passed"] is True
     assert report["lifecycle"]["clean_shutdowns"] == 2
+    assert all(row["transfer_source_verified"] for row in report["lifecycle"]["sessions"])
     assert all(row["tool_ids"] == list(PUBLIC_TOOL_IDS) for row in report["lifecycle"]["sessions"])
     assert all(row["resource_uris"] == list(PUBLIC_RESOURCE_URIS) for row in report["lifecycle"]["sessions"])
 

@@ -11,6 +11,14 @@ The contract is available through the `oel runs` CLI and the
 particular model provider, so Codex, Claude Code, Grok Build, and local
 harnesses can use the same JSON records.
 
+On the public local MCP, configure a private, absolute
+`OEL_MCP_RUN_STATE_ROOT` outside the authorized read and write roots.
+`oel.start_run.v1` returns a run ID, normalized-config digest and manifest
+reference. Retain all three for `oel.await_run.v1`, `oel.inspect_execution.v1`,
+`oel.run_events.v1` and `oel.reconcile_run.v1`. The local server process
+owns the running scenario. After an interruption, inspect the retained state
+before deciding whether reconciliation is needed.
+
 ## Safety Boundary
 
 Lifecycle v1:
@@ -29,7 +37,7 @@ Lifecycle v1:
   `interrupted`.
 
 There is no background daemon, queue, automatic retry, cancellation endpoint,
-release-workflow integration, or MCP adapter in v1. The process invoking
+or release-workflow integration in v1. The process invoking
 `start` remains the execution owner.
 
 ## CLI Workflow
@@ -131,5 +139,4 @@ For long waits, let the host wait for command completion instead of repeatedly
 waking the model to poll status. A normal bounded timeout does not indicate failure.
 
 A host-native adapter can translate its own sleep or wake primitive around the
-same `start`, `await`, and `inspect` records. MCP may expose these operations in
-a later layer, but it is not the lifecycle's foundational protocol.
+same `start`, `await`, and `inspect` records. The public local MCP exposes these operations through the same lifecycle package.

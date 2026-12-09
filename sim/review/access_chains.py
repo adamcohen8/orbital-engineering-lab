@@ -164,9 +164,10 @@ def _sensor_evidence(workspace, gate, config, simulator, coverage, samples):
     )
 
 
-def evaluate_completed_run(path, request, *, exclude_ground_stations=()):
+def evaluate_completed_run(path, request, *, exclude_ground_stations=(), protected: bool | None = None,
+                           prepare_inputs=None):
     """Read persisted review evidence and return an independently replayable chain result."""
-    with ReviewWorkspace.open(path) as workspace:
+    with ReviewWorkspace.open(path, protected=protected) as workspace:
         metadata, = _rows(workspace, """
             SELECT run_id, scenario_name, samples, config_json, config_sha256 FROM run_metadata
         """, max_rows=1)
@@ -189,6 +190,12 @@ def evaluate_completed_run(path, request, *, exclude_ground_stations=()):
         chain = parse_chain(request, catalog, {
             key: (row["source_object_id"], row["order"]) for key, row in cover_config.items()
         })
+        # Embedding callers may enforce work limits and bind frame resources
+        # before any per-link or sensor evaluation. CLI callers retain the
+        # normalized simulator settings from the completed run.
+        simulator = config.get("simulator", {})
+        if prepare_inputs is not None:
+            simulator = prepare_inputs(chain, metadata, simulator)
         link_ids = sorted({link_id for route in chain.paths for link_id in route.links})
         links = {}
         for link_id in link_ids:
@@ -202,7 +209,7 @@ def evaluate_completed_run(path, request, *, exclude_ground_stations=()):
         if chain.sensor_gate is not None:
             coverage_id = chain.sensor_gate.coverage_analysis_id
             sensor = _sensor_evidence(
-                workspace, chain.sensor_gate, cover_config[coverage_id], config["simulator"],
+                workspace, chain.sensor_gate, cover_config[coverage_id], simulator,
                 cover_records[coverage_id], metadata["samples"],
             )
         result = evaluate_chain(

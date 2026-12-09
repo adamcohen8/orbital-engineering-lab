@@ -1,0 +1,223 @@
+{
+  "schema": "oel.planetary_encounter_problem.v1",
+  "scenario": {
+    "scenario_name": "independent_planetary_handoffs",
+    "scenario_description": "Two independent pairs verify local state handoffs near Earth and Mars.",
+    "objects": {
+      "earth_reference": {
+        "kind": "satellite",
+        "runtime_profile": "trajectory_only",
+        "specs": {
+          "mass_kg": 1000
+        },
+        "initial_state": {
+          "position_inertial_km": [
+            150000000,
+            0,
+            0
+          ],
+          "velocity_inertial_km_s": [
+            0,
+            30,
+            0
+          ]
+        }
+      },
+      "earth_probe": {
+        "kind": "satellite",
+        "runtime_profile": "trajectory_only",
+        "specs": {
+          "mass_kg": 1000
+        },
+        "initial_state": {
+          "position_inertial_km": [
+            150000000,
+            0,
+            0
+          ],
+          "velocity_inertial_km_s": [
+            0,
+            30,
+            0
+          ]
+        }
+      },
+      "mars_reference": {
+        "kind": "satellite",
+        "runtime_profile": "trajectory_only",
+        "specs": {
+          "mass_kg": 1000
+        },
+        "initial_state": {
+          "position_inertial_km": [
+            150000000,
+            0,
+            0
+          ],
+          "velocity_inertial_km_s": [
+            0,
+            30,
+            0
+          ]
+        }
+      },
+      "mars_probe": {
+        "kind": "satellite",
+        "runtime_profile": "trajectory_only",
+        "specs": {
+          "mass_kg": 1000
+        },
+        "initial_state": {
+          "position_inertial_km": [
+            150000000,
+            0,
+            0
+          ],
+          "velocity_inertial_km_s": [
+            0,
+            30,
+            0
+          ]
+        }
+      }
+    },
+    "simulator": {
+      "central_body": "sun",
+      "initial_jd_utc": 2464900.5,
+      "duration_s": 300,
+      "dt_s": 5,
+      "dynamics": {
+        "orbit": {
+          "integrator": "rkf78"
+        }
+      },
+      "planetary": {
+        "assumed_tai_minus_utc_s": 37,
+        "gravity_frame": {
+          "model": "resource",
+          "data_path": "examples/workflows/planetary_encounters/sun_rotation.json"
+        },
+        "atmosphere_frame": {
+          "model": "resource",
+          "data_path": "examples/workflows/planetary_encounters/sun_rotation.json"
+        },
+        "ephemeris": {
+          "model": "table",
+          "data_path": "examples/workflows/planetary_encounters/earth_mars_2036_37.json"
+        },
+        "third_bodies": [
+          {
+            "name": "Earth",
+            "target_center_id": 399,
+            "mu_km3_s2": 398600.435507
+          },
+          {
+            "name": "Mars",
+            "target_center_id": 499,
+            "mu_km3_s2": 42828.37362069909
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "owner": "public",
+      "public_surface": "public-example",
+      "support_level": "demonstration"
+    }
+  },
+  "releases": {
+    "earth_reference": {
+      "center_id": 399,
+      "elapsed_s": 0,
+      "state_km_km_s": [
+        10000,
+        0,
+        0,
+        0,
+        6.31,
+        0
+      ]
+    },
+    "earth_probe": {
+      "center_id": 399,
+      "elapsed_s": 0,
+      "state_km_km_s": [
+        10000,
+        0,
+        0,
+        0.001,
+        6.31,
+        0
+      ]
+    },
+    "mars_reference": {
+      "center_id": 499,
+      "elapsed_s": 150,
+      "state_km_km_s": [
+        5000,
+        0,
+        0,
+        0,
+        2.927,
+        0
+      ]
+    },
+    "mars_probe": {
+      "center_id": 499,
+      "elapsed_s": 150,
+      "state_km_km_s": [
+        5000,
+        0,
+        0,
+        0.001,
+        2.927,
+        0
+      ]
+    }
+  },
+  "encounters": [
+    {
+      "name": "earth_check",
+      "vehicle": "earth_reference",
+      "partner": "earth_probe",
+      "elapsed_s": 120,
+      "handoff_center_id": 399,
+      "position_tolerance_km": 0.001,
+      "velocity_tolerance_km_s": 1e-05
+    },
+    {
+      "name": "mars_check",
+      "vehicle": "mars_reference",
+      "partner": "mars_probe",
+      "elapsed_s": 270,
+      "handoff_center_id": 499,
+      "position_tolerance_km": 0.001,
+      "velocity_tolerance_km_s": 1e-05
+    },
+    {
+      "name": "mars_radius",
+      "vehicle": "mars_reference",
+      "center_id": 499,
+      "elapsed_s": 270,
+      "distance_km": 5000,
+      "position_tolerance_km": 2,
+      "velocity_tolerance_km_s": 0.0001
+    }
+  ],
+  "variables": [
+    {
+      "vehicle": "earth_probe",
+      "field": "release_state",
+      "component": 3,
+      "lower": -0.002,
+      "upper": 0.002
+    },
+    {
+      "vehicle": "mars_probe",
+      "field": "release_state",
+      "component": 3,
+      "lower": -0.002,
+      "upper": 0.002
+    }
+  ]
+}

@@ -73,6 +73,10 @@ _EXPORTS = {
     "restore_evidence_capsule": "sim.review.evidence_capsule",
     "workflow_manifest_path": "sim.review.manifest",
     "write_workflow_review": "sim.review.manifest",
+    "DISCOVERY_SCHEMA": "sim.review.discovery",
+    "discover_review_products": "sim.review.discovery",
+    "ANALYSIS_PRODUCT_DISCOVERY_SCHEMA": "sim.review.analysis_products",
+    "discover_analysis_product": "sim.review.analysis_products",
 }
 
 # Imaging is intentionally omitted from generated public exports. Discover

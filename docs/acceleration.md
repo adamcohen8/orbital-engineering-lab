@@ -7,7 +7,7 @@ available explicitly through `numeric_backend: python`. Trainer uses
 `--backend python` for its complete Python path. A missing native wheel or an
 unsupported explicitly selected Rust path is an error, not a model substitution.
 
-The v1.2 preview core profile requires `oel-rust-orbit>=0.18.4,<0.19` and
+The development core profile requires `oel-rust-orbit>=0.18.5,<0.19` and
 `oel-rust-game>=0.5.1,<0.6`. Install compatible wheels for the host before
 installing from source, or use the matching signed offline release bundle
 when available. Native ABI tags alone do not establish runtime or physics

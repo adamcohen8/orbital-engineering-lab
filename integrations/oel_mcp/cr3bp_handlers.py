@@ -26,6 +26,7 @@ from integrations.oel_mcp.cr3bp_registry import (
 )
 from integrations.oel_mcp.execution import (
     MCPExecutionCancelled,
+    artifact_identity,
     complete_manifest,
     manifest_base,
     safe_artifact_id,
@@ -543,20 +544,22 @@ def _operation_manifest(
 def _finish_operation_manifest(
     manifest_dir: Path,
     target: Path,
-    manifest: Mapping[str, Any],
+    manifest: dict[str, Any],
     *,
     manifest_writer: Any,
     status: str,
+    output_writer: Any,
     artifacts: list[Path],
     cancelled: bool = False,
     error_type: str = "",
 ) -> Path:
     completed = complete_manifest(
-        dict(manifest),
+        manifest,
         status=status,
         cancelled=cancelled,
         artifacts=[str(path) for path in artifacts if path.is_file() and not path.is_symlink()],
         error_type=error_type,
+        writer=output_writer,
     )
     return write_execution_manifest(
         manifest_dir,
@@ -705,6 +708,7 @@ def _render_cr3bp(
                                         manifest_target,
                                         manifest,
                                         manifest_writer=manifest_writer,
+                                        output_writer=output_writer,
                                         status="failed",
                                         artifacts=files,
                                         error_type="EvidenceChanged",
@@ -719,6 +723,7 @@ def _render_cr3bp(
                                         manifest_target,
                                         manifest,
                                         manifest_writer=manifest_writer,
+                                        output_writer=output_writer,
                                         status="cancelled",
                                         cancelled=True,
                                         artifacts=files,
@@ -737,6 +742,7 @@ def _render_cr3bp(
                                     manifest_target,
                                     manifest,
                                     manifest_writer=manifest_writer,
+                                    output_writer=output_writer,
                                     status="completed" if all(path.is_file() for path in files) else "partial",
                                     artifacts=files,
                                 )
@@ -753,6 +759,7 @@ def _render_cr3bp(
                                     manifest_target,
                                     manifest,
                                     manifest_writer=manifest_writer,
+                                    output_writer=output_writer,
                                     status="cancelled" if isinstance(exc, MCPExecutionCancelled) else "failed",
                                     cancelled=isinstance(exc, MCPExecutionCancelled),
                                     artifacts=artifacts,
@@ -768,6 +775,7 @@ def _render_cr3bp(
         artifact = {
             "artifact_id": artifact_id,
             "path": str(artifact_path),
+            **artifact_identity(manifest, artifact_path),
             "relative_path": str(artifact_path.relative_to(output)),
             "path_exists": artifact_path.is_file(),
             "kind": spec["kind"],

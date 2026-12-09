@@ -12,8 +12,9 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Mapping
 
+from sim.review.column_metadata import legacy_review_column_metadata, review_column_metadata
 from sim.review.evidence_capsule import (
     MAX_REVIEW_HYDRATION_BYTES,
     EvidenceCapsuleError,
@@ -37,11 +38,151 @@ from sim.security.input_reads import (
 REVIEW_QUERY_DEFAULT_MAX_VALUE_BYTES = 1_000_000
 REVIEW_QUERY_DEFAULT_MAX_RESULT_BYTES = 4_000_000
 
+# Review schema 0.15 corrected the suffix-derived unit metadata emitted by
+# the writer.  Older OEL sidecars are still valid evidence, so their reader
+# view gets a bounded, in-memory repair.  The source bytes and their digest
+# remain untouched.  Keep this allowlist deliberately narrow: a sidecar with
+# no recognizable OEL compatibility metadata may contain caller-supplied
+# units, and those must continue to surface as conflicts to consumers.
+_LEGACY_OEL_SCHEMA_CUTOFF = (0, 15)
+_LEGACY_OEL_COMPATIBILITY_POLICIES = frozenset({"pre_1_0_additive", "stable_1_x_additive"})
+_EXTERNAL_UNIT_MARKERS = frozenset({"external", "externally_supplied", "caller_supplied", "user_supplied"})
+
 
 def _protected_review_capabilities_available() -> bool:
     """Return whether the default review route can use its secure backend."""
 
     return secure_read_primitives_available()
+
+
+def _review_schema_version(value: Any) -> tuple[int, int] | None:
+    """Parse the deliberately small numeric review-sidecar version contract."""
+
+    if isinstance(value, bool):
+        return None
+    text = "" if value is None else str(value).strip()
+    match = re.fullmatch(r"(\d+)\.(\d+)", text)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2))
+
+
+def _recognized_legacy_oel_schema(schema: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Return a pre-0.15 OEL version, or ``None`` for caller metadata.
+
+    The format and compatibility policy checks are intentional.  A random
+    JSON sidecar that happens to call itself ``0.14`` must not receive OEL's
+    historical unit repair, because doing so would hide an externally
+    supplied metadata conflict.
+    """
+
+    version = _review_schema_version(schema.get("schema_version"))
+    if version is None or version >= _LEGACY_OEL_SCHEMA_CUTOFF:
+        return None
+    if str(schema.get("format") or "").strip().lower() != "sqlite":
+        return None
+    database = schema.get("database")
+    if database not in (None, "", "run.sqlite"):
+        return None
+    compatibility = schema.get("compatibility")
+    if not isinstance(compatibility, Mapping):
+        return None
+    if str(compatibility.get("policy") or "").strip() not in _LEGACY_OEL_COMPATIBILITY_POLICIES:
+        return None
+    source = str(schema.get("metadata_source") or schema.get("source") or "").strip().casefold()
+    if source in _EXTERNAL_UNIT_MARKERS:
+        return None
+    return version
+
+
+def _legacy_effective_unit(column_name: str) -> str | None:
+    """Return the current writer's suffix-derived unit for one column."""
+
+    return review_column_metadata(str(column_name)).get("unit")
+
+
+def _legacy_stored_default_unit(column_name: str) -> str | None:
+    """Return the pre-0.15 value that identifies an OEL-produced repair."""
+
+    return legacy_review_column_metadata(str(column_name)).get("unit")
+
+
+def _column_metadata_is_external(column: Mapping[str, Any]) -> bool:
+    """Recognize explicit caller-owned unit metadata inside an OEL sidecar."""
+
+    if bool(column.get("externally_supplied")) or bool(column.get("external")):
+        return True
+    for key in ("metadata_source", "unit_source", "source"):
+        marker = str(column.get(key) or "").strip().casefold()
+        if marker in _EXTERNAL_UNIT_MARKERS:
+            return True
+    return False
+
+
+def _effective_legacy_schema(schema: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy and repair recognized old sidecar units without writing the file."""
+
+    out = dict(schema)
+    version = _recognized_legacy_oel_schema(schema)
+    if version is None:
+        return out
+    tables = schema.get("tables")
+    if not isinstance(tables, Mapping):
+        return out
+    copied_tables: dict[str, Any] = {}
+    for table_name, table_value in tables.items():
+        if not isinstance(table_value, Mapping):
+            copied_tables[str(table_name)] = table_value
+            continue
+        table = dict(table_value)
+        raw_columns = table_value.get("columns")
+        if not isinstance(raw_columns, list):
+            copied_tables[str(table_name)] = table
+            continue
+        copied_columns: list[Any] = []
+        for raw_column in raw_columns:
+            if not isinstance(raw_column, Mapping):
+                copied_columns.append(raw_column)
+                continue
+            column = dict(raw_column)
+            name = str(column.get("name") or "")
+            stored_unit_present = "unit" in column
+            stored_unit = column.get("unit")
+            effective_unit = _legacy_effective_unit(name)
+            corrected = (
+                effective_unit is not None
+                and not _column_metadata_is_external(column)
+                and stored_unit == _legacy_stored_default_unit(name)
+                and stored_unit != effective_unit
+            )
+            if corrected:
+                column["unit"] = effective_unit
+            # Keep both sides of the repair visible to agents.  These fields
+            # live only in the returned reader view; the raw sidecar and its
+            # source identity remain byte-for-byte unchanged.
+            column["effective_unit"] = column.get("unit")
+            column["stored_unit"] = stored_unit
+            column["stored_unit_present"] = stored_unit_present
+            column["unit_corrected"] = corrected
+            column["unit_provenance"] = (
+                "corrected_legacy_oel_sidecar" if corrected else "legacy_oel_sidecar"
+            )
+            copied_columns.append(column)
+        table["columns"] = copied_columns
+        copied_tables[str(table_name)] = table
+    out["tables"] = copied_tables
+    out["legacy_unit_correction"] = {
+        "applied": any(
+            bool(column.get("unit_corrected"))
+            for table in copied_tables.values()
+            if isinstance(table, Mapping)
+            for column in (table.get("columns", []) if isinstance(table.get("columns", []), list) else [])
+            if isinstance(column, Mapping)
+        ),
+        "source_schema_version": f"{version[0]}.{version[1]}",
+        "source_unchanged": True,
+    }
+    return out
 
 
 def _optional_descriptor_record(
@@ -774,7 +915,7 @@ class ReviewWorkspace:
                 schema = json.loads(self.schema_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 schema = {}
-        out = dict(schema)
+        out = _effective_legacy_schema(schema)
         out["columns"] = self.table_columns()
         return out
 

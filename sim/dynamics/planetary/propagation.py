@@ -29,16 +29,53 @@ class PlanetaryForcePlan:
                 "Planetary ONP uses the Rust backend; select numeric_backend=rust"
             )
         self.environment = environment
+        self.object_id = object_id
         materials = environment.selections.get("yarkovsky", {})
         if materials and object_id is None:
             raise ValueError("PlanetaryForcePlan requires object_id for a per-object Yarkovsky selection")
         self.yarkovsky = materials.get(object_id)
+        schedules = environment.selections.get("propulsion", {})
+        if schedules and object_id is None:
+            raise ValueError("PlanetaryForcePlan requires object_id for a per-object propulsion schedule")
+        self.schedule = schedules.get(object_id)
+        self.boundaries = sorted({burn[key] for burn in (self.schedule or {}).get("burns", [])
+                                  for key in ("start_s", "end_s")})
         self.mass_kg, self.cd, self.drag_area_m2, self.cr, self.srp_area_m2 = map(
             float, (mass_kg, cd, drag_area_m2, cr, srp_area_m2)
         )
         from .native import prepare_native_plan
 
         self.native = prepare_native_plan(self)
+
+    def propulsion_interval(self, start_s, stop_s):
+        """Mean thrust acceleration, scalar delta-v and peak for a retained interval."""
+        impulse = np.zeros(3)
+        total_dv = 0.0
+        peak = 0.0
+        for burn in self.schedule["burns"]:
+            left = max(start_s, burn["start_s"])
+            right = min(stop_s, burn["end_s"])
+            if left >= right:
+                continue
+            if "isp_s" in burn:
+                force = np.asarray(burn["thrust_j2000_n"])
+                magnitude = np.linalg.norm(force)
+                if magnitude == 0.0:
+                    continue
+                exhaust = 9.80665 * burn["isp_s"]
+                fraction = magnitude * (right - left) / (exhaust * self.native.mass_at(left))
+                dv = -exhaust * math.log1p(-fraction)
+                impulse += (force / magnitude) * dv
+                peak = max(peak, magnitude / self.native.mass_at(right))
+            else:
+                accel = np.asarray(burn["acceleration_j2000_m_s2"])
+                magnitude = np.linalg.norm(accel)
+                impulse += accel * (right - left)
+                dv = magnitude * (right - left)
+                peak = max(peak, magnitude)
+            total_dv += dv
+        average = impulse / (1000.0 * (stop_s - start_s)) if stop_s > start_s else impulse
+        return average, total_dv, peak / 1000.0
 
     def stage(self, t_s, x):
         total, diagnostics, components = self.native.stage(
@@ -56,6 +93,8 @@ class PlanetaryForcePlan:
                 names.append("yarkovsky")
             if self.yarkovsky.get("seasonal", False):
                 names.append("seasonal_yarkovsky")
+        if self.schedule:
+            names.append("propulsion")
         if self.environment.additional_gravity is not None:
             names += [f"additional_gravity_{b['target_center_id']}" for b in self.environment.additional_gravity.sources]
         return np.asarray(total), {
@@ -86,6 +125,16 @@ class PlanetaryPropagator:
             raise ValueError("Planetary orbit_substep_s must be positive and finite")
 
     def propagate(self, x, dt_s, t_s):
+        end = t_s + dt_s
+        cuts = [edge for edge in self.plan.boundaries if t_s < edge < end]
+        if cuts:
+            for stop in [*cuts, end]:
+                x = self._propagate_interval(x, stop - t_s, t_s)
+                t_s = stop
+            return x
+        return self._propagate_interval(x, dt_s, t_s)
+
+    def _propagate_interval(self, x, dt_s, t_s):
         if self.substep_s is not None and dt_s > self.substep_s:
             remaining = float(dt_s)
             state = np.asarray(x, dtype=float)

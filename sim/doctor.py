@@ -102,7 +102,7 @@ def _pillow_spec(version: tuple[int, int]) -> DependencySpec:
 
 CORE_SPECS = (
     DependencySpec("oel-rust-game", "0.5.1", "0.6"),
-    DependencySpec("oel-rust-orbit", "0.18.4", "0.19"),
+    DependencySpec("oel-rust-orbit", "0.18.5", "0.19"),
     DependencySpec("numpy", "2.1", "2.5"),
     DependencySpec("jsonschema", "4.26", "5"),
     DependencySpec("matplotlib", "3.8", "3.12"),
@@ -128,7 +128,7 @@ ML_SPECS = (
     DependencySpec("gymnasium", "0.29", "2"),
     DependencySpec("torch", "2.13", "2.14"),
     (DependencySpec("filelock", "3.20.3", "4") if sys.version_info[:2] < (3, 11)
-     else DependencySpec("filelock", "4.2.1", "5")),
+     else DependencySpec("filelock", "4.3.3", "5")),
 )
 
 

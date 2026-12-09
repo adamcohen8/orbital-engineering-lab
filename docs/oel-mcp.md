@@ -5,12 +5,12 @@ Engineering Lab workflows. It does not replace `AGENTS.md`, scenario YAML, the
 CLI, Python APIs, deterministic physics, or saved evidence.
 
 The supported OEL tool surface is local. It uses the
-official Python MCP SDK v2 over stdio while preserving the frozen OEL handlers,
-policy, schemas, and result envelopes. In addition to the M3 discovery and
-read-only evidence tools, it supports bounded planning, structural-first
-validation, one deterministic scenario run, completed-run comparison,
-allowlisted evidence plots, content-bound review animations, and supported
-public task recipes. It cannot
+official Python MCP SDK v2 over stdio. Clients can discover available tools,
+validate inputs, run bounded scenarios and engineering analyses, inspect or
+exchange their evidence, and render plots and animations. See the
+[public local engineering tools](#public-local-engineering-tools) for domain
+entry points and the [active registry](#public-resources) for exact contracts.
+The adapter cannot
 authorize itself, execute an untrusted config, expose private resources, start
 remote transport, or communicate externally.
 
@@ -104,8 +104,8 @@ OEL_MCP_WRITE_ROOTS=/approved/write/root
 ```
 
 The legacy `OEL_MCP_ALLOWED_ROOTS` setting remains a temporary compatibility
-alias. M4 write and execution tools require separately authorized write roots;
-read authority never implies write authority.
+alias. Tools that publish artifacts require an authorized write root. Tools
+that perform a calculation in memory declare the required execution approval.
 
 ### Secure output writes
 
@@ -192,9 +192,9 @@ execution manifests.
 
 Start with `oel.describe_capabilities.v1` and the shared agent bootstrap at
 `oel://agent/bootstrap/v1`. `oel://agent/workflows/v1` connects common workflows
-to a compact subset of tools registered on this connection and identifies the
-separate study-planning prototype. Some registered workflows remain absent from
-this route catalog; it does not connect another server or change policy.
+to tools registered on this connection. The catalog also identifies local CLI
+entry points and the separate study-planning prototype. Check each contract
+for the supported operation and input type.
 
 Discovery includes additive `agent_guide_uri`, `workflow_routes_uri` and
 `readiness` fields. Per-tool `configuration_ready` describes configured process
@@ -259,11 +259,15 @@ It also replaces local paths under authorized roots with opaque
 `oel-local-ref:<digest>` values, including paths found inside projected query
 rows. Unexpected internal errors do not return local diagnostic details.
 
-All tools return a versioned envelope containing tool ID, risk class, status,
-effects, evidence completeness/empty/truncation state, structured error, a
-payload-free audit record, and an explicitly projected result. Beginning with
-v0.24.2, a projected result must satisfy the tool's advertised result schema
-before the adapter can return a successful envelope.
+After admission, a tool call returns a versioned envelope containing tool ID,
+risk class, status, effects, evidence completeness/empty/truncation state,
+structured error, a payload-free audit record, and an explicitly projected
+result. The SDK adapter places that same envelope in `structuredContent` and
+also emits it as JSON text content; plot tools may append image content. Input,
+handling, approval, or other admission failures are protocol-level MCP errors
+(SDK code `-32602`), not successful tool envelopes. Beginning with v0.24.2, a
+projected result must satisfy the tool's advertised result schema before the
+adapter can return a successful envelope.
 
 ## Execution Contract
 
@@ -352,8 +356,10 @@ that matching plan ID and an operator-configured write approval. The render
 records query, store, style, mapping, row/truncation, and QA provenance in the
 generated-artifact and operation manifests.
 
-PNG and SVG plot calls return image content in addition to the structured
-result. Automated QA checks file existence, non-empty output, query rows,
+The SDK includes a PNG or SVG preview when the published file is at most
+8 MB and its bytes still match the SHA-256 digest in the plot receipt.
+The structured result includes the artifact identity even when the preview
+is unavailable. Automated QA checks file existence, non-empty output, query rows,
 truncation, image dimensions, and obvious blank output. The result remains
 `visual_qa_status: pending_agent_review` until the calling agent inspects the
 image; automated QA never substitutes for visual review.
@@ -423,51 +429,47 @@ workflows. Registration and route completeness do not establish input trust,
 entitlement, approval, or execution authority. The typed study planner remains
 a separate prototype connection.
 
-## Current source-tree surfaces without dedicated MCP contracts
+## Public local engineering tools
 
-The generic scenario, review-query, and handoff tools can still be used when a
-workflow is expressed as an existing validated scenario or completed-run
-product. The current source tree also contains local workflows that are not
-represented by a dedicated MCP tool or recipe:
+Use `oel://agent/workflows/v1` to find the installed tools for a task. Use
+`oel://capabilities/tools/v1` for their exact inputs, outputs and effects.
+These tools call the same local domain implementations as the CLI. Each tool
+accepts its own inputs and can be called independently when its prerequisites
+are satisfied.
 
-- Experimental trajectory targeting remains a local CLI workflow. Use
-  `python -m sim.trajectory_targeting` or
-  `python -m sim.trajectory_targeting.two_burn_cli` with the maintained specs;
-  inspect the generated packet and any OEL review store separately.
-- Integrated-relative truth comparisons and general OD evidence
-  productization use their documented local Python/CLI workflows. The
-  [local OD tools](#local-analysis-tools) cover bounded fits and inspection.
-- Thermal and power resources are available through scenario YAML and the
-  ordinary scenario/review path, but have no typed MCP authoring or dedicated
-  MCP evidence route.
-- Modular offline data IO uses `oel io` or `python -m sim.data_io`. Discover
-  exact formats and optional dependencies with `oel io formats`. The shared
-  object interface can compose an imported orbit or attitude sample into a new
-  validated scenario; completed-evidence exports read saved review rows and
-  write new artifacts with hash-bound receipts. Neither action implicitly
-  executes a scenario, replays a history, or fits an orbit. Existing
-  `oel.inspect_ccsds.v1`, `oel.convert_frame_time.v1`, and typed handoff tools
-  retain their narrower advertised contracts. They do not expose the whole IO
-  catalog or the shared object interface. See [Modular data IO](data-io.md).
-- Experimental full-state innovation recovery is an opt-in knowledge-estimator
-  setting in existing scenario YAML or estimator Python APIs. It defaults off,
-  requires full-state observations and positive-definite measurement covariance,
-  and uses the ordinary scenario validation/run and completed-review query
-  routes. It does not configure flight-software navigation or extend the
-  separate tracking-OD workflows. See [Full-state innovation
-  recovery](innovation-recovery.md).
+| To work with | Start with | Available operations |
+| --- | --- | --- |
+| Scenario fields and orbital transfers | `oel.scenario.config_help.v1`, `oel.trajectory_design.validate.v1` | Look up public fields, then use the trajectory-design validate/propagate/solve contracts (or `oel.trajectory_design.solve_impulsive_transfer.v1` for a bounded one- or two-impulse Earth-orbit specification). Use `oel.trajectory_design.solve_to_file.v1` for a retained solver result. |
+| Planetary encounters | `oel.inspect_planetary_encounter.v1` | Validate, solve and replay a v1.3 encounter, export a state handoff and materialize a receiving scenario. |
+| Planetary models and measurements | `oel.inspect_planetary_models.v1`, `oel.compare_observation_treatments.v1` | Inspect model inputs, sample forces, solve Lambert transfers and compare observation treatments. Use `oel.sample_sgp4_observation_treatments.v1` to generate synthetic observations from a TLE. |
+| Mars ascent, insertion and atmospheric inputs | `oel.validate_mars_ascent.v1`, `oel.validate_mars_insertion.v1`, `oel.validate_mars_climate.v1` | Validate local inputs, run and replay the supported ascent and insertion cases, and materialize a coast scenario. |
+| Single-link RF engineering | `oel.evaluate_rf_link_budget.v1` | Evaluate a declared RF profile against supplied same-epoch geometry and inspect the link budget. |
+| Tracking and laser ranging | `oel.validate_tracking_od.v1`, `oel.validate_slr_od.v1`, `oel.validate_tdm_tracking_od.v1`, `oel.emit_sequential_state_products.v1`, `oel.emit_relative_state_product.v1` | Fit supported tracking, SLR and TDM inputs, replay retained fits, and emit sequential or relative products from retained OD evidence. Relative emission additionally requires an accepted chief state product. |
+| Offline catalogs and conjunction screening | `oel.create_scale_catalog.v1`, `oel.screen_scale_catalog.v1` | Build a local catalog from supplied TLEs or OGP mean-element products, then screen a bounded catalog and retain the results. |
+| Offline interchange | `oel.io.formats.v1` | Discover installed format capabilities, inspect and convert files, export review data, import or export an object, fit a review arc to OGP, and materialize a continuation. |
+| Imaging and communications access | `oel.validate_imaging_request.v1`, `oel.derive_access_chain.v1` | Derive EO/SAR products, query points, maps, fleets and intervals, and derive or replay same-epoch access chains. For a fixed catalog of imaging products, use `oel.validate_imaging_constellation.v1` to start a constellation search. |
+| Standalone studies | `oel://analysis/workflows/v1` | Validate and run constellation design, orbit lifetime, conjunction assessment, optical collection, mission scheduling and spacecraft power problems. |
+| State handoffs | `oel.inspect_handoff.v1`, `oel.export_satellite_checkpoint.v1` | Export a checkpoint, materialize a satellite continuation, or initialize a passive scenario from an accepted OGP mean-element product. |
+| Combined study products | `oel.study.validate_documents.v1`, `oel.study.build_bundle.v1`, `oel.study.build_schedule_power.v1`, `oel.study.review_schedule_power.v1` | Check requests, plans and claims, then bind retained evidence or build and review a schedule/power study. For a shared-orbit study, export a completed orbit with `oel.study.export_orbit_history.v1`, retain collection output with `oel.assess_collection_opportunities.v1` (`orbit_history_dir` plus `output_path`) or the CLI's `--orbit-history-dir ... --output ...`, and derive a ground link with `oel.study.build_orbit_bound_link.v1` before building the source study. |
+| Campaigns and Controller Bench | `oel.plan_campaign.v1`, `oel.plan_controller_bench.v1` | Inspect bounded inputs, validate, execute and inspect the resulting evidence. |
+| Durable single-scenario execution | `oel.start_run.v1` | Retain the accepted handle, await progress, inspect execution and events, and reconcile interrupted ownership. Configure a private lifecycle store with `OEL_MCP_RUN_STATE_ROOT`. |
 
-The existing `oel://agent/workflows/v1` resource includes `local_workflows`
-metadata for these IO and recovery entry points, with empty
-`dedicated_mcp_tools` lists. These are host-authorized local fallbacks, not
-additional callable MCP contracts. Review-to-OGP/TLE fitting remains outside
-ordinary format conversion and uses `oel io fit-review`. Advanced OD,
-calibration, SLR, and continuous tracking use their documented local entry
-points.
+Operators configure read roots, write roots, approvals and optional data on
+the local server. The active tool contract identifies which of those a call
+needs. Standalone trajectory propagation and solving return evidence directly
+and need an execution approval even with no writable root. The file-based
+solver also requires a writable destination and returns the file digest.
 
-These are capability gaps for a future MCP contract review, not permissions to
-broaden the current registry. Use the documented local fallback only when the
-host has authorized the corresponding source, paths, and workflow.
+For a single-link RF profile with gaseous attenuation, supply the local ITU-R
+P.676-13 Annex 2 Part 1 coefficient table through `p676_table_path` or
+`OEL_P676_ANNEX2_PART1` within a configured read root. The response records
+`p676_table_sha256` so a repeat evaluation can identify the same table.
+
+Scenario YAML remains the entry point for integrated thermal models and
+full-state innovation recovery. Use the documented local commands for external
+data acquisition, custom engineering scripts and provider-specific work.
+See [offline data interchange](data-io.md) and the
+[public local workflow inventory](v1-local-workflows.md).
 
 ## Public Resources
 
@@ -484,9 +486,9 @@ host has authorized the corresponding source, paths, and workflow.
 | `oel://review/animation-recipes/v1` | Supported animation recipes, evidence requirements, bounds, and quality policy | `sim.review.animation_recipes` |
 | `oel://analysis/workflows/v1` | Public standalone-analysis routing, evidence, replay, and MCP support | `docs/agent-capability-routing.md`; `sim.analysis` |
 
-Resource discovery is one bounded page. Each resource is at most 500,000
-encoded bytes, has an explicit media type, and resolves only from checked-in
-source. Arbitrary file URIs, resource templates, subscriptions, prompts, and
+Resource discovery is one bounded page. The static tool-schema catalog is at most
+1,000,000 encoded bytes. Every other resource is limited to 500,000 encoded
+bytes. Each has an explicit media type and resolves from packaged source. Arbitrary file URIs, resource templates, subscriptions, prompts, and
 private resource discovery are not supported.
 
 ## Boundaries
@@ -524,11 +526,12 @@ model-provider call:
   --output /tmp/oel-mcp-release-gate.json
 ```
 
-This verifies the restricted three-tool profile, then exercises the supported
-public workflow tools—including product export and inspection, ONP and patch
-materialization, semantic handoff comparison, maneuver readiness, and bounded
-FSW authoring, plus read-only study, CCSDS, and frame/time adapters—through
-real SDK stdio subprocesses. Dedicated CR3BP rendering is covered separately
+The gate verifies the restricted three-tool profile and the public registry
+through real SDK stdio subprocesses. It validates the shipped transfer example
+and checks its source digest across two sessions. The workflow checks exercise
+product export and inspection, ONP and patch materialization, semantic handoff
+comparison, maneuver readiness, bounded FSW authoring, and the study, CCSDS,
+and frame/time adapters. Dedicated CR3BP rendering is covered separately
 by its focused SDK/renderer tests. Generated exports record
 `oel_commit: unavailable_public_export` instead of requiring `.git`. Add
 `--with-hosts` only when model-backed Codex/Claude and Inspector checks are

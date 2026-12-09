@@ -5,6 +5,8 @@ import os
 import time
 from typing import Callable
 
+from sim.security.input_reads import SecureReadChanged
+
 from .models import (
     AwaitResult,
     ExecutionOwner,
@@ -23,6 +25,8 @@ from .store import LifecycleStore
 
 MAX_AWAIT_TIMEOUT_S = 3600.0
 DEFAULT_POLL_INTERVAL_S = 0.25
+_TRANSIENT_OBSERVATION_RETRIES = 4
+_TRANSIENT_OBSERVATION_DELAY_S = 0.01
 
 
 def _error_payload(code: str, message: str) -> dict[str, str]:
@@ -44,13 +48,28 @@ def _owner_observation(
     run_id: str,
     *,
     process_alive: Callable[[int], bool] = _process_alive,
+    _retry_deadline: float | None = None,
+    _monotonic: Callable[[], float] = time.monotonic,
+    _sleep: Callable[[float], None] = time.sleep,
 ) -> tuple[str, ExecutionOwner | None]:
-    owner = store.read_owner(run_id)
-    if owner is None:
-        return "no_owner", None
-    if owner.host_sha256 != local_host_sha256():
-        return "owner_unverifiable", owner
-    return ("owner_active", owner) if process_alive(owner.pid) else ("owner_lost", owner)
+    for attempt in range(_TRANSIENT_OBSERVATION_RETRIES):
+        try:
+            owner = store.read_owner(run_id)
+            if owner is None:
+                return "no_owner", None
+            if owner.host_sha256 != local_host_sha256():
+                return "owner_unverifiable", owner
+            return ("owner_active", owner) if process_alive(owner.pid) else ("owner_lost", owner)
+        except SecureReadChanged:
+            if attempt + 1 >= _TRANSIENT_OBSERVATION_RETRIES:
+                raise
+            if _retry_deadline is not None:
+                remaining = _retry_deadline - _monotonic()
+                if remaining <= 0.0:
+                    raise
+                _sleep(min(_TRANSIENT_OBSERVATION_DELAY_S, remaining))
+            else:
+                _sleep(_TRANSIENT_OBSERVATION_DELAY_S)
 
 
 def inspect_run(
@@ -59,33 +78,61 @@ def inspect_run(
     *,
     expected_normalized_config_sha256: str | None = None,
     expected_manifest_ref: str | None = None,
+    _retry_deadline: float | None = None,
+    _monotonic: Callable[[], float] = time.monotonic,
+    _sleep: Callable[[float], None] = time.sleep,
 ) -> RunInspection:
-    try:
-        manifest = store.read_manifest(run_id)
-        if (
-            expected_normalized_config_sha256 is not None
-            and manifest.identity.normalized_config_sha256 != expected_normalized_config_sha256
-        ):
-            raise RunIdentityMismatchError("Run normalized-config identity does not match the caller expectation.")
-        if expected_manifest_ref is not None and manifest.identity.manifest_ref != expected_manifest_ref:
-            raise RunIdentityMismatchError("Run manifest reference does not match the caller expectation.")
-        return RunInspection("found", run_id, state=manifest.state_dict())
-    except RunNotFoundError:
-        return RunInspection("not_found", run_id, error=_error_payload("not_found", "Run identity was not found."))
-    except RunIdentityMismatchError as exc:
-        return RunInspection("identity_mismatch", run_id, error=_error_payload("identity_mismatch", str(exc)))
-    except MalformedRunStateError:
-        return RunInspection(
-            "malformed_state",
-            run_id,
-            error=_error_payload("malformed_state", "Durable lifecycle state could not be verified."),
-        )
-    except (OSError, RunPolicyError):
-        return RunInspection(
-            "observer_error",
-            run_id,
-            error=_error_payload("observer_error", "Lifecycle state could not be observed."),
-        )
+    for attempt in range(_TRANSIENT_OBSERVATION_RETRIES):
+        try:
+            manifest = store.read_manifest(run_id)
+            if (
+                expected_normalized_config_sha256 is not None
+                and manifest.identity.normalized_config_sha256 != expected_normalized_config_sha256
+            ):
+                raise RunIdentityMismatchError("Run normalized-config identity does not match the caller expectation.")
+            if expected_manifest_ref is not None and manifest.identity.manifest_ref != expected_manifest_ref:
+                raise RunIdentityMismatchError("Run manifest reference does not match the caller expectation.")
+            return RunInspection("found", run_id, state=manifest.state_dict())
+        except SecureReadChanged:
+            if attempt + 1 < _TRANSIENT_OBSERVATION_RETRIES:
+                if _retry_deadline is not None:
+                    remaining = _retry_deadline - _monotonic()
+                    if remaining <= 0.0:
+                        break
+                    _sleep(min(_TRANSIENT_OBSERVATION_DELAY_S, remaining))
+                else:
+                    _sleep(_TRANSIENT_OBSERVATION_DELAY_S)
+                continue
+            return RunInspection(
+                "observer_error",
+                run_id,
+                error=_error_payload("observer_error", "Lifecycle state could not be observed."),
+            )
+        except RunNotFoundError:
+            return RunInspection("not_found", run_id, error=_error_payload("not_found", "Run identity was not found."))
+        except RunIdentityMismatchError as exc:
+            return RunInspection("identity_mismatch", run_id, error=_error_payload("identity_mismatch", str(exc)))
+        except MalformedRunStateError:
+            return RunInspection(
+                "malformed_state",
+                run_id,
+                error=_error_payload("malformed_state", "Durable lifecycle state could not be verified."),
+            )
+        except (OSError, RunPolicyError):
+            return RunInspection(
+                "observer_error",
+                run_id,
+                error=_error_payload("observer_error", "Lifecycle state could not be observed."),
+            )
+    # A caller-supplied await deadline may expire during the bounded
+    # descriptor-observation retries.  Do not fall through with ``None``;
+    # preserve the public inspection envelope and let await_run report the
+    # stable observer_error outcome.
+    return RunInspection(
+        "observer_error",
+        run_id,
+        error=_error_payload("observer_error", "Lifecycle state could not be observed before the wait deadline."),
+    )
 
 
 def await_run(
@@ -122,6 +169,9 @@ def await_run(
             run_id,
             expected_normalized_config_sha256=expected_normalized_config_sha256,
             expected_manifest_ref=expected_manifest_ref,
+            _retry_deadline=deadline,
+            _monotonic=monotonic,
+            _sleep=sleep,
         )
         observed = max(0.0, monotonic() - started)
         if inspection.outcome != "found" or inspection.state is None:
@@ -145,6 +195,31 @@ def await_run(
                     and matching[0].manifest_sha256 == state["manifest_sha256"]
                 ):
                     event = matching[0].to_dict()
+            except SecureReadChanged:
+                # A terminal manifest is authoritative; event publication is
+                # advisory and may still be in flight.  Return terminal state
+                # without a notification rather than exposing a transient
+                # malformed/observer result.
+                if terminal:
+                    return AwaitResult(
+                        "terminal",
+                        run_id,
+                        requested,
+                        observed,
+                        state=state,
+                    )
+                remaining = deadline - monotonic()
+                if remaining <= 0.0:
+                    return AwaitResult(
+                        "observer_error",
+                        run_id,
+                        requested,
+                        observed,
+                        state=state,
+                        error=_error_payload("observer_error", "Lifecycle events could not be observed."),
+                    )
+                sleep(min(interval, remaining))
+                continue
             except RunPolicyError:
                 return AwaitResult(
                     "observer_error",
@@ -173,7 +248,27 @@ def await_run(
                 event=event,
             )
         try:
-            owner_outcome, owner = _owner_observation(store, run_id, process_alive=process_alive)
+            owner_outcome, owner = _owner_observation(
+                store,
+                run_id,
+                process_alive=process_alive,
+                _retry_deadline=deadline,
+                _monotonic=monotonic,
+                _sleep=sleep,
+            )
+        except SecureReadChanged:
+            remaining = deadline - monotonic()
+            if remaining <= 0.0:
+                return AwaitResult(
+                    "observer_error",
+                    run_id,
+                    requested,
+                    observed,
+                    state=state,
+                    error=_error_payload("observer_error", "Execution-owner state could not be observed."),
+                )
+            sleep(min(interval, remaining))
+            continue
         except RunPolicyError:
             return AwaitResult(
                 "observer_error",
@@ -237,6 +332,13 @@ def reconcile_stale_run(
     try:
         owner_outcome, owner = _owner_observation(store, run_id, process_alive=process_alive)
     except RunPolicyError:
+        return ReconcileResult(
+            "observer_error",
+            run_id,
+            state=inspection.state,
+            error=_error_payload("observer_error", "Execution-owner state could not be observed."),
+        )
+    except SecureReadChanged:
         return ReconcileResult(
             "observer_error",
             run_id,

@@ -26,7 +26,7 @@ setuptools==84.1.0
 sgp4==2.27
 six==1.17.0
 tqdm==4.69.1
-oel-rust-orbit==0.18.4
+oel-rust-orbit==0.18.5
 oel-rust-game==0.5.1
 
-filelock==4.2.1
+filelock==4.3.3

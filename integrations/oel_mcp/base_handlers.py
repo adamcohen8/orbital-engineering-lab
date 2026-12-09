@@ -4,10 +4,11 @@ import hashlib
 import json
 import math
 import os
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, local
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
 from integrations.oel_mcp.agent_guidance import BOOTSTRAP_URI, WORKFLOWS_URI
 from integrations.oel_mcp.approval_grants import (
@@ -17,11 +18,14 @@ from integrations.oel_mcp.approval_grants import (
     derive_operation_id,
 )
 from integrations.oel_mcp.contracts import MAX_RESPONSE_BYTES, TOOL_CONTRACT_VERSION, ToolContract, effects
-from integrations.oel_mcp.execution import ExecutionApprovalPolicy
+from integrations.oel_mcp.execution import ExecutionApprovalPolicy, bind_staged_output_enforcer
 from integrations.oel_mcp.frontier_projection import frontier_safe_value
 from integrations.oel_mcp.policy import MCPPathPolicy, validate_handling
 from integrations.oel_mcp.recovery import annotate_error, recovery_details
 from sim.review.workspace import json_safe_query_number
+
+_RESOURCE_PLAN_UNSET = object()
+_RESOURCE_PLAN_UNSUPPORTED = object()
 
 
 class BaseOELMCPHandlers:
@@ -89,8 +93,10 @@ class BaseOELMCPHandlers:
         scope = "execute" if contract.executes else "write" if contract.writes else None
         if scope and not self._scope_configuration_ready(contract, scope):
             blockers.append(f"{scope}_approval_not_configured")
-        needs_write_root = contract.writes or contract.executes or contract.tool_id in {
-            "oel.plan_run.v1", "oel.validate_scenario.v1"
+        needs_write_root = contract.writes or contract.tool_id in {
+            "oel.plan_run.v1", "oel.validate_scenario.v1",
+            "oel.plan_campaign.v1", "oel.validate_campaign.v1",
+            "oel.plan_controller_bench.v1", "oel.validate_controller_bench.v1",
         }
         if needs_write_root and not self.path_policy.write_roots:
             blockers.append("write_root_not_configured")
@@ -105,6 +111,7 @@ class BaseOELMCPHandlers:
         entitlement = self._entitlement_readiness(contract)
         if entitlement not in {"not_required", "available"}:
             blockers.append("entitlement_" + entitlement)
+        blockers.extend(self._lifecycle_state_root_blockers(contract))
         return {
             "tool_id": contract.tool_id, "registered": True,
             "configuration_ready": not blockers, "blockers": blockers,
@@ -114,6 +121,17 @@ class BaseOELMCPHandlers:
             if "trust_approval" in contract.input_schema.get("properties", {}) else None,
             "execution_authorized": False,
         }
+
+    def _lifecycle_state_root_blockers(self, contract: ToolContract) -> list[str]:
+        environment_name = str(contract.limits.get("state_root_environment", "")).strip()
+        if not environment_name:
+            return []
+        # Import lazily to keep the base contract layer independent from the
+        # local lifecycle family while sharing the exact admission criteria.
+        from integrations.oel_mcp.lifecycle_tools import state_root_readiness_blockers
+
+        roots = (*self.path_policy.read_roots, *self.path_policy.write_roots)
+        return list(state_root_readiness_blockers(os.environ.get(environment_name), authorized_roots=roots))
 
     def _entitlement_readiness(self, contract: ToolContract) -> str:
         return "not_checked" if contract.required_entitlement or contract.required_entitlements else "not_required"
@@ -226,8 +244,17 @@ class BaseOELMCPHandlers:
         return bool(contract.limits.get("source_trust_approval_required", False)) or (
             (tool_id == "oel.validate_scenario.v1" and bool(arguments.get("trust_plugins", False)))
             or tool_id == "oel.run_scenario.v1"
+            or (tool_id == "oel.validate_campaign.v1" and bool(arguments.get("trust_plugins", False)))
+            or tool_id == "oel.run_campaign.v1"
+            or (tool_id == "oel.validate_controller_bench.v1" and bool(arguments.get("trust_plugins", False)))
+            or tool_id == "oel.run_controller_bench.v1"
             or (
-                tool_id in {"oel.materialize_onp_handoff.v1", "oel.materialize_scenario_patch.v1"}
+                tool_id in {
+                    "oel.materialize_onp_handoff.v1",
+                    "oel.materialize_scenario_patch.v1",
+                    "oel.materialize_satellite_checkpoint.v1",
+                    "oel.materialize_ogp_handoff.v1",
+                }
                 and bool(arguments.get("trust_plugins", False))
             )
         )
@@ -245,6 +272,73 @@ class BaseOELMCPHandlers:
             stack = []
             self._approval_context.trust_stack = stack
         return stack
+
+    def _resource_plan_stack(self) -> list[object | dict[str, Any] | None]:
+        stack = getattr(self._approval_context, "resource_plan_stack", None)
+        if stack is None:
+            stack = []
+            self._approval_context.resource_plan_stack = stack
+        return stack
+
+    def _record_approval_resource_plan(self, resource_plan: Mapping[str, Any] | None) -> None:
+        """Retain host metrics for the shared staged-output publication hook."""
+
+        stack = self._resource_plan_stack()
+        if not stack:
+            return
+        if resource_plan is None:
+            # An explicit unsupported-plan call must continue to fail closed;
+            # an output-only post-stage metric must not turn it into support.
+            stack[-1] = _RESOURCE_PLAN_UNSUPPORTED
+            return
+        current = stack[-1]
+        if current is _RESOURCE_PLAN_UNSUPPORTED:
+            return
+        merged = {} if current is _RESOURCE_PLAN_UNSET else dict(current)
+        merged.update(dict(resource_plan))
+        stack[-1] = merged
+
+    def _enforce_staged_output_metrics(self, output_metrics: dict[str, int]) -> None:
+        """Apply deferred ceilings to a private stage immediately before publish."""
+
+        enforce = getattr(self, "_enforce_approval_resource_ceiling", None)
+        if not callable(enforce):
+            return
+        stack = self._resource_plan_stack()
+        state = stack[-1] if stack else _RESOURCE_PLAN_UNSET
+        if state is _RESOURCE_PLAN_UNSUPPORTED:
+            enforce(None)
+            return
+        if state is _RESOURCE_PLAN_UNSET:
+            resource_plan = dict(output_metrics)
+        else:
+            resource_plan = {**dict(state), **dict(output_metrics)}
+        enforce(resource_plan)
+
+    def _staged_output_grant_configured(self) -> bool:
+        """Return whether the active bounded approval names an output metric."""
+
+        store = getattr(self.approval_policy, "grant_store", None)
+        if store is None:
+            return False
+        for decision in (self._current_approval(), self._current_trust()):
+            if decision is None or not decision.grant_id:
+                continue
+            grant = store.get(decision.grant_id)
+            if grant is None:
+                continue
+            ceilings = dict(grant.resource_ceiling or {})
+            if any(
+                key in {
+                    "output_bytes",
+                    "output_file_count",
+                    "resource_plan.output_bytes",
+                    "resource_plan.output_file_count",
+                }
+                for key in ceilings
+            ):
+                return True
+        return False
 
     def _current_approval(self) -> ApprovalDecision | None:
         stack = self._approval_stack()
@@ -398,9 +492,18 @@ class BaseOELMCPHandlers:
             self._operation_stack().append(operation_id)
             operation_started = True
 
+        resource_plan_stack = self._resource_plan_stack()
+        resource_plan_stack.append(_RESOURCE_PLAN_UNSET)
         try:
             try:
-                raw_result = operation()
+                if self.profile == "public_local":
+                    with bind_staged_output_enforcer(
+                        self._enforce_staged_output_metrics,
+                        measurement_required=self._staged_output_grant_configured,
+                    ):
+                        raw_result = operation()
+                else:
+                    raw_result = operation()
                 status = outcome_status(raw_result) if outcome_status else "completed"
                 evidence_status = evidence(raw_result) if evidence else _evidence(complete=status == "completed")
                 result = _json_safe_value(self._project_result(raw_result))
@@ -451,6 +554,7 @@ class BaseOELMCPHandlers:
                 )
             return envelope
         finally:
+            resource_plan_stack.pop()
             if operation_started:
                 self._operation_stack().pop()
 
@@ -487,19 +591,35 @@ def _validate_arguments(contract: ToolContract, arguments: dict[str, Any]) -> No
 
 
 def _validate_value(value: Any, schema: dict[str, Any], *, path: str) -> None:
+    if "oneOf" in schema:
+        matches = 0
+        for variant in schema["oneOf"]:
+            try:
+                _validate_value(value, variant, path=path)
+            except ValueError:
+                continue
+            matches += 1
+        if matches != 1:
+            raise ValueError(f"{path} must match exactly one supported schema.")
     expected = schema.get("type")
     if isinstance(expected, list):
         if value is None and "null" in expected:
-            return
-        candidates = [item for item in expected if item != "null"]
-        if len(candidates) != 1:
-            raise ValueError(f"{path} has an unsupported union schema.")
-        schema = {**schema, "type": candidates[0]}
-        expected = candidates[0]
-    if expected == "object":
+            expected = "null"
+        else:
+            candidates = [item for item in expected if item != "null"]
+            if len(candidates) != 1:
+                raise ValueError(f"{path} has an unsupported union schema.")
+            expected = candidates[0]
+    if expected == "null" and value is not None:
+        raise ValueError(f"{path} must be null.")
+    # JSON Schema object keywords also apply to objects in untyped subschemas.
+    if expected == "object" or (expected is None and isinstance(value, dict)):
         if not isinstance(value, dict):
             raise ValueError(f"{path} must be an object.")
+        if "maxProperties" in schema and len(value) > schema["maxProperties"]:
+            raise ValueError(f"{path} exceeds the supported property count.")
         properties = dict(schema.get("properties", {}) or {})
+        additional = schema.get("additionalProperties")
         required = set(schema.get("required", []) or [])
         missing = sorted(required - set(value))
         unexpected = sorted(set(value) - set(properties)) if schema.get("additionalProperties") is False else []
@@ -510,6 +630,8 @@ def _validate_value(value: Any, schema: dict[str, Any], *, path: str) -> None:
         for key, item in value.items():
             if key in properties:
                 _validate_value(item, dict(properties[key]), path=f"{path}.{key}")
+            elif isinstance(additional, dict):
+                _validate_value(item, additional, path=f"{path}.{key}")
     elif expected == "array":
         if not isinstance(value, list):
             raise ValueError(f"{path} must be an array.")
@@ -518,6 +640,11 @@ def _validate_value(value: Any, schema: dict[str, Any], *, path: str) -> None:
         item_schema = dict(schema.get("items", {}) or {})
         for index, item in enumerate(value):
             _validate_value(item, item_schema, path=f"{path}[{index}]")
+        if schema.get("uniqueItems"):
+            from jsonschema import Draft202012Validator
+
+            if not Draft202012Validator({"uniqueItems": True}).is_valid(value):
+                raise ValueError(f"{path} must contain unique items.")
     elif expected == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
             raise ValueError(f"{path} must be an integer.")
@@ -558,6 +685,8 @@ def _validate_value(value: Any, schema: dict[str, Any], *, path: str) -> None:
         text = str(value)
         if len(text) < int(schema.get("minLength", len(text))) or len(text) > int(schema.get("maxLength", len(text))):
             raise ValueError(f"{path} is outside its supported length.")
+        if "pattern" in schema and re.search(schema["pattern"], text) is None:
+            raise ValueError(f"{path} does not match the supported pattern.")
     if "enum" in schema and value not in schema["enum"]:
         raise ValueError(f"{path} is not one of the supported values.")
     if "const" in schema and value != schema["const"]:
