@@ -159,17 +159,19 @@ pub fn earth_occulted(
         if quadratic <= 0.0 || !quadratic.is_finite() {
             return Err("endpoint positions must be distinct".into());
         }
-        let linear = 2.0 * dot(tx_scaled, delta);
-        let constant = dot(tx_scaled, tx_scaled) - 1.0;
-        let discriminant = linear * linear - 4.0 * quadratic * constant;
-        let tangent_or_crossing = discriminant >= -1.0e-15;
-        let root = discriminant.max(0.0).sqrt();
-        let first = (-linear - root) / (2.0 * quadratic);
-        let second = (-linear + root) / (2.0 * quadratic);
-        let epsilon = 1.0e-12;
-        let open_segment_hit = (first > epsilon && first < 1.0 - epsilon)
-            || (second > epsilon && second < 1.0 - epsilon);
-        result.push((tangent_or_crossing && open_segment_hit) as u8);
+        // Minimize the ellipsoid level on the open segment. A fixed
+        // discriminant tolerance depends on the length of the link.
+        let fraction = -dot(tx_scaled, delta) / quadratic;
+        let closest = [
+            tx_scaled[0] + fraction * delta[0],
+            tx_scaled[1] + fraction * delta[1],
+            tx_scaled[2] + fraction * delta[2],
+        ];
+        let interior = fraction > 1.0e-12 && fraction < 1.0 - 1.0e-12;
+        let tolerance = 64.0 * f64::EPSILON;
+        let rx_scaled = [rx[0] / axes[0], rx[1] / axes[1], rx[2] / axes[2]];
+        let inside = dot(tx_scaled, tx_scaled).min(dot(rx_scaled, rx_scaled)) < 1.0 - tolerance;
+        result.push((inside || (interior && dot(closest, closest) <= 1.0 + tolerance)) as u8);
     }
     Ok(result)
 }
@@ -324,8 +326,9 @@ pub fn terminal_pattern(
         ];
         let parent_direction = mat_vec(parent_from_eci, peer);
         let terminal_direction = mat_vec(terminal_from_parent_t, parent_direction);
-        let cosine = (terminal_direction[2] / peer_norm).clamp(-1.0, 1.0);
-        let angle = cosine.acos();
+        let angle = terminal_direction[0]
+            .hypot(terminal_direction[1])
+            .atan2(terminal_direction[2]);
         angles.push(angle);
         pass.push((angle <= half_angle_rad + 1.0e-12) as u8);
     }

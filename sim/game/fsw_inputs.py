@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, ulp
 from typing import Iterable
 
 from sim.flight_software import (
@@ -42,6 +42,7 @@ class GameSimulationClock:
         self.paused = False
         self.speed_multiplier = 1.0
         self._fractional_ns = 0.0
+        self._roundoff_ns = 0.0
 
     @property
     def tag(self) -> ClockTag:
@@ -69,6 +70,14 @@ class GameSimulationClock:
         total_ns = self._fractional_ns + elapsed * self.speed_multiplier * 1.0e9
         ticks = int(total_ns // self.tick_period_ns)
         self._fractional_ns = total_ns - ticks * self.tick_period_ns
+        # Repeated frame intervals (e.g. 1/24 s) may end just short of an
+        # exact tick. Bound accumulated rounding error to one picosecond.
+        self._roundoff_ns = min(1.0e-3, self._roundoff_ns + 2 * ulp(total_ns))
+        if self.tick_period_ns - self._fractional_ns <= self._roundoff_ns:
+            ticks += 1
+            self._fractional_ns = 0.0
+        if self._fractional_ns == 0.0:
+            self._roundoff_ns = 0.0
         self.ticks += ticks
         return ticks
 

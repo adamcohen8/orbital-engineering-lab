@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import math
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,10 +14,19 @@ from typing import Any, Iterable
 
 import numpy as np
 
-from sim.dynamics.orbit.frame_time import EarthOrientation, Epoch, TimeScale, epoch_julian_date
+from sim.dynamics.orbit.frame_time import (
+    EarthOrientation,
+    Epoch,
+    FrameTimeError,
+    TimeScale,
+    _calendar_microseconds,
+    _utc_from_tai,
+    _utc_offset_for_seconds,
+    parse_epoch,
+)
 
 EOP_CONTRACT = "oel.iers-eop.v1"
-_MJD_OFFSET = 2400000.5
+_MJD_UNIX_EPOCH = 40587.0
 
 
 class EopError(ValueError):
@@ -65,21 +75,35 @@ class EopSeries:
         return self.records[-1].mjd_utc
 
     def sample(self, epoch: Epoch) -> EarthOrientation:
-        mjd = epoch_julian_date(epoch, TimeScale.UTC) - _MJD_OFFSET
+        # Form the MJD directly. Subtracting 2400000.5 from a scalar JD can
+        # round the last 20 microseconds of a leap day into the next DUT1 step.
+        _, _, offset, inside_leap = _utc_from_tai(epoch.tai_seconds)
+        if inside_leap:
+            raise FrameTimeError("Scalar Julian dates at a UTC leap-second instant are outside the v1 contract.")
+        days, seconds = divmod(epoch.tai_seconds - offset, 86400.0)
+        midnight = _MJD_UNIX_EPOCH + days
+        mjd = midnight + seconds / 86400.0
+        if seconds:
+            # Sub-microsecond synthetic epochs can still round to midnight.
+            mjd = min(max(mjd, math.nextafter(midnight, math.inf)), math.nextafter(midnight + 1.0, -math.inf))
         if mjd < self.start_mjd_utc or mjd > self.stop_mjd_utc:
             raise EopError(
                 f"EOP epoch MJD {mjd:.9f} is outside source coverage "
                 f"[{self.start_mjd_utc:.9f}, {self.stop_mjd_utc:.9f}]."
             )
-        grid = np.asarray([record.mjd_utc for record in self.records], dtype=float)
+        # Only the bracketing records affect linear interpolation. Any DUT1
+        # wraps before the left endpoint cancel when the UTC step is restored.
+        right = min(bisect_right(self.records, mjd, key=lambda row: row.mjd_utc), len(self.records) - 1)
+        records = self.records[right - 1 : right + 1]
+        grid = np.asarray([record.mjd_utc for record in records], dtype=float)
 
         def interpolate(field: str) -> float:
-            values = np.asarray([float(getattr(record, field)) for record in self.records], dtype=float)
+            values = np.asarray([float(getattr(record, field)) for record in records], dtype=float)
             return float(np.interp(mjd, grid, values))
 
         mas_to_rad = math.pi / (180.0 * 3600.0 * 1000.0)
         return EarthOrientation(
-            dut1_s=_interpolate_dut1(mjd, grid, self.records),
+            dut1_s=_interpolate_dut1(mjd, grid, records),
             xp_arcsec=interpolate("xp_arcsec"),
             yp_arcsec=interpolate("yp_arcsec"),
             dx_mas=interpolate("dx_mas"),
@@ -89,6 +113,31 @@ class EopSeries:
             source=f"{self.source_label} ({self.source_format}, linearly interpolated)",
             source_sha256=self.source_sha256,
         )
+
+    def resolve_ut1(self, text: str) -> Epoch:
+        """Invert sampled DUT1 without extrapolating or crossing a UTC leap."""
+        # UT1 and TAI have the same civil syntax. Use the linear calendar
+        # reading only to seed the nearest record, even if the UT1 label falls
+        # just outside the file's UTC bounds. Only the solved UTC is sampled.
+        nominal = parse_epoch(text, TimeScale.TAI).tai_seconds
+        mjd = _MJD_UNIX_EPOCH + nominal / 86400.0
+        right = bisect_left(self.records, mjd, key=lambda row: row.mjd_utc)
+        nearby = self.records[max(0, right - 1) : right + 1]
+        nearest = min(nearby, key=lambda row: abs(row.mjd_utc - mjd))
+        dut1 = nearest.dut1_s
+        # DUT1 can carry 0.1 us digits while the exchange format carries
+        # only whole microseconds. Preserve exact endpoint labels on replay.
+        if nearest is self.records[0] or nearest is self.records[-1]:
+            endpoint = (nearest.mjd_utc - _MJD_UNIX_EPOCH) * 86400.0
+            if _calendar_microseconds(nominal) == _calendar_microseconds(endpoint, offset_s=dut1):
+                return Epoch(endpoint + _utc_offset_for_seconds(endpoint), TimeScale.UT1, text)
+        for _ in range(6):
+            epoch = parse_epoch(text, TimeScale.UT1, dut1_s=dut1)
+            sampled = self.sample(epoch).dut1_s
+            if abs(sampled - dut1) < 0.25e-6:
+                return epoch
+            dut1 = sampled
+        raise EopError("UT1 input has no consistent sampled UTC epoch, possibly during a leap second.")
 
     def receipt(self, *, as_of: datetime | None = None, max_observed_age_days: float = 45.0) -> dict[str, Any]:
         maximum_age = float(max_observed_age_days)
@@ -114,7 +163,7 @@ class EopSeries:
             as_of_mjd = _datetime_to_mjd(as_of)
             eligible_observed = [record for record in observed if record.mjd_utc <= as_of_mjd]
             last_observed = eligible_observed[-1] if eligible_observed else None
-            observed_age = math.inf if last_observed is None else as_of_mjd - last_observed.mjd_utc
+            observed_age = None if last_observed is None else as_of_mjd - last_observed.mjd_utc
             right_index = min(int(np.searchsorted(
                 np.asarray([record.mjd_utc for record in self.records], dtype=float),
                 as_of_mjd,
@@ -129,7 +178,7 @@ class EopSeries:
                 status = "not-yet-valid"
             elif as_of_mjd > self.stop_mjd_utc:
                 status = "expired"
-            elif last_observed is None:
+            elif observed_age is None:
                 status = "prediction-only"
             elif observed_age > maximum_age:
                 status = "stale"
@@ -163,7 +212,7 @@ def load_iers_eop(path: str | Path, *, source_format: str = "auto") -> EopSeries
     elif selected == "c04_csv":
         records = tuple(_parse_c04_csv(text))
     else:
-        raise EopError("source_format must be auto, finals2000a, or c04_csv.")
+        raise EopError("source_format must be auto, finals2000a, c04_csv, or celestrak-csv.")
     return EopSeries(records, selected, source.name, digest)
 
 
@@ -279,6 +328,8 @@ def _parse_c04_csv(text: str) -> Iterable[EopRecord]:
     reader = csv.DictReader(io.StringIO(text))
     if reader.fieldnames is None:
         raise EopError("IERS C04 CSV has no header.")
+    if {"DPSI", "DEPS", "DAT", "DATA_TYPE"}.issubset(reader.fieldnames):
+        raise EopError("CelesTrak EOP units require explicit source_format='celestrak-csv'.")
     for line_number, row in enumerate(reader, start=2):
         normalized = {_column_key(key): str(value or "").strip() for key, value in row.items() if key is not None}
         try:
@@ -380,7 +431,7 @@ def _optional_float(value: str, default: float) -> float:
 
 def _datetime_to_mjd(value: datetime) -> float:
     unix_days = value.astimezone(timezone.utc).timestamp() / 86400.0
-    return 40587.0 + unix_days
+    return _MJD_UNIX_EPOCH + unix_days
 
 
 def _is_sha256(value: str) -> bool:

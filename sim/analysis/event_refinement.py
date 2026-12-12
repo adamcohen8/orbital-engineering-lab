@@ -7,7 +7,7 @@ from typing import Callable
 
 import numpy as np
 
-from sim.numeric_backend import normalize_numeric_backend
+from sim.numeric_backend import normalize_numeric_backend, validate_binary_mask
 
 
 @dataclass(frozen=True)
@@ -45,7 +45,7 @@ def _validated_samples(
     reasons: tuple[str, ...] | list[str] | np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
     times = np.asarray(times_s, dtype=float)
-    mask = np.asarray(available, dtype=bool)
+    mask = validate_binary_mask(available, name="available", expected_ndim=1, shape_description="(samples,)")
     reason_tuple = tuple(str(value) for value in reasons)
     if times.ndim != 1 or times.size < 2 or not np.all(np.isfinite(times)):
         raise ValueError("times_s must contain at least two finite epochs.")
@@ -168,7 +168,7 @@ def refine_availability_transitions(
         transitions.append(
             RefinedTransition(
                 transition_kind=kind,
-                time_s=0.5 * (left_time + right_time),
+                time_s=right_time if provider_unavailable else 0.5 * (left_time + right_time),
                 bracket_start_s=left_time,
                 bracket_end_s=right_time,
                 disposition=(

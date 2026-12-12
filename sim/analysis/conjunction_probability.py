@@ -54,7 +54,8 @@ def covariance_rtn_si_to_eci_km(matrix: Sequence[Sequence[float]], state_eci_km_
     transform[:3, :3] = rotation
     transform[3:, 3:] = rotation
     covariance_km = covariance_si * 1.0e-6
-    return 0.5 * (transform @ covariance_km @ transform.T + (transform @ covariance_km @ transform.T).T)
+    rotated = transform @ covariance_km @ transform.T
+    return 0.5 * (rotated + rotated.T)
 
 
 def project_combined_covariance(
@@ -65,11 +66,16 @@ def project_combined_covariance(
     primary = validate_covariance(primary_covariance_eci_km, dimension=6)
     secondary = validate_covariance(secondary_covariance_eci_km, dimension=6)
     basis = np.asarray(encounter_basis_rows_eci, dtype=float)
-    if basis.shape != (3, 3) or float(np.max(np.abs(basis @ basis.T - np.eye(3)))) > 1.0e-9:
+    if (
+        basis.shape != (3, 3)
+        or not np.all(np.isfinite(basis))
+        or float(np.max(np.abs(basis @ basis.T - np.eye(3)))) > 1.0e-9
+    ):
         raise ConjunctionProbabilityError("Encounter basis must be an orthonormal 3x3 matrix.")
     projection = basis[:2, :]
     combined_position = primary[:3, :3] + secondary[:3, :3]
-    plane = 0.5 * (projection @ combined_position @ projection.T + (projection @ combined_position @ projection.T).T)
+    projected = projection @ combined_position @ projection.T
+    plane = 0.5 * (projected + projected.T)
     validate_covariance(plane, dimension=2)
     eigenvalues = np.linalg.eigvalsh(plane)
     if float(np.min(eigenvalues)) <= 0.0:

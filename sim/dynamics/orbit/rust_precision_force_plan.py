@@ -167,12 +167,17 @@ def wrap_stages(base, plugins, env, ctx, *, immutable_resources=None):
             ])
         return result
 
+    # Ordinary per-state callbacks never build an immutable table. Avoid
+    # resolving source paths on every such step.
+    if immutable_resources is None:
+        return stage
+
     # Only canonical, native, time-only input owners qualify. Custom hooks and
     # atmosphere retain ordinary per-state callback semantics and call order.
     current=(FrameContext.at,eci_to_ecef_rotation_context,resolve_sun_moon_positions)
     canonical=all(a is b and Path(a.__code__.co_filename).resolve().parent == Path(__file__).resolve().parent
                   for a,b in zip(current,_TIME_OWNERS,strict=True))
-    if immutable_resources is not None and canonical and all(precision_code(p) in {9,10,11,12,13,14} for p in selected):
+    if canonical and all(precision_code(p) in {9,10,11,12,13,14} for p in selected):
         resources=tuple(sorted(set(immutable_resources) | {os.path.expanduser(p.frames.eop_path)
             for p in selected if hasattr(p,"frames") and p.frames.eop_path}
             | {str(p.coeff_path) for p in selected if precision_code(p)==12}))

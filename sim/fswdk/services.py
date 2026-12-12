@@ -1432,7 +1432,8 @@ def prepare_package(
         for path in source_files:
             digest = hashlib.sha256()
             size = 0
-            member = str(Path("evidence") / path.relative_to(evidence_root))
+            relative = path.relative_to(evidence_root)
+            member = (Path("evidence") / relative).as_posix()
             with path.open("rb") as source, bundle.open(member, "w") as archived:
                 while chunk := source.read(1024 * 1024):
                     archived.write(chunk)
@@ -1441,7 +1442,7 @@ def prepare_package(
             source_digest = digest.hexdigest()
             if not _package_source_unchanged(path, source_digest, size):
                 raise RuntimeError(f"Evidence source changed while creating FSWDK package: {path}")
-            rows.append({"path": str(path.relative_to(evidence_root)), "sha256": source_digest, "size_bytes": size})
+            rows.append({"path": relative.as_posix(), "sha256": source_digest, "size_bytes": size})
             captured_sources.append((path, source_digest, size))
         for path, digest, size in captured_sources:
             if not _package_source_unchanged(path, digest, size):
@@ -1504,7 +1505,7 @@ def verify_package(package_manifest: str | Path) -> dict[str, Any]:
         manifest_row_paths = [str(relative) for relative in relative_rows]
         manifest_rows_unique = len(manifest_row_paths) == len(set(manifest_row_paths))
         expected_names = {"fsw_package_manifest.json"} | {
-            str(Path("evidence") / relative) for relative in relative_rows
+            (Path("evidence") / relative).as_posix() for relative in relative_rows
         }
         exact_member_set = archive_member_names_unique and names == expected_names
         try:
@@ -1514,14 +1515,21 @@ def verify_package(package_manifest: str | Path) -> dict[str, Any]:
         external_common = {key: value for key, value in raw.items() if key not in {"package_path", "package_sha256"}}
         embedded_manifest_matches = embedded_manifest == external_common
         for row, relative in zip(rows, relative_rows, strict=True):
-            member = str(Path("evidence") / relative)
+            member = (Path("evidence") / relative).as_posix()
             present = member in names
-            digest = hashlib.sha256(bundle.read(member)).hexdigest() if present else ""
+            digest = hashlib.sha256()
+            size = 0
+            if present:
+                with bundle.open(member) as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        size += len(chunk)
+                        digest.update(chunk)
             verified_rows.append(
                 {
                     "path": str(relative),
                     "present": present,
-                    "sha256_matches": present and digest == str(row.get("sha256", "")),
+                    "sha256_matches": present and digest.hexdigest() == str(row.get("sha256", "")),
+                    "size_matches": present and type(row.get("size_bytes")) is int and size == row["size_bytes"],
                 }
             )
     passed = (
@@ -1529,7 +1537,7 @@ def verify_package(package_manifest: str | Path) -> dict[str, Any]:
         and exact_member_set
         and manifest_rows_unique
         and embedded_manifest_matches
-        and all(item["present"] and item["sha256_matches"] for item in verified_rows)
+        and all(item["present"] and item["sha256_matches"] and item["size_matches"] for item in verified_rows)
     )
     return {
         "schema": "oel.fswdk.package_verification.v1",

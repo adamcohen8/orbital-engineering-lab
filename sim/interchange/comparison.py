@@ -2,14 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
+import math
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Mapping
 
 import yaml
 
-from .manifests import write_json_document
+from .manifests import bind_output_path, write_json_document
 from .materialization import canonical_scenario_digest
 from .provenance import canonical_json_bytes, sha256_file
 from .validation import load_interchange_document, validate_document, validate_product
@@ -45,6 +45,18 @@ def compare_handoff(
         else scenario_source.with_name(f"{scenario_source.stem}.handoff_manifest.json")
     )
     product = load_interchange_document(product_source)
+    if output_path is not None:
+        target, logical_target = bind_output_path(output_path, writer=writer)
+        inputs = {product_source, scenario_source, manifest_source.resolve()}
+        if run_output_dir is not None:
+            review = Path(run_output_dir).expanduser().resolve() / "review"
+            inputs.update((review / name).resolve() for name in ("run.sqlite", "run.sqlite.gz", "schema.json"))
+        provenance = dict(product.get("provenance") or {})
+        for item in provenance.get("source_artifacts") or ():
+            if isinstance(item, Mapping) and isinstance(item.get("path"), str):
+                inputs.add((product_source.parent / item["path"]).resolve())
+        if target in inputs or logical_target in inputs:
+            raise HandoffComparisonError("Comparison output must be distinct from the source artifacts.")
     manifest = load_interchange_document(manifest_source)
     scenario = _load_yaml_mapping(scenario_source)
     product_report = validate_product(product, source_path=product_source)
@@ -79,11 +91,21 @@ def compare_handoff(
         str(dict(manifest.get("output", {}) or {}).get("digest", "") or ""),
         canonical_scenario_digest(scenario),
     )
+    product_kind = str(product.get("product_kind", "") or "")
+    markings = dict(product.get("data_markings", {}) or {})
+    if product_kind == "oel.relative_state_estimate":
+        from .adapters.relative_od import _merge_markings
+
+        # The relative OD product records the chief first. Materialization
+        # combines that chief and the relative product as separate inputs.
+        sources = markings.get("source_markings")
+        if isinstance(sources, list) and sources and isinstance(sources[0], Mapping):
+            markings = _merge_markings(sources[0], markings)
     _check(
         checks,
         "manifest.output_markings",
         "markings",
-        dict(product.get("data_markings", {}) or {}),
+        markings,
         dict(manifest.get("output_markings", {}) or {}),
     )
     _check(
@@ -94,7 +116,6 @@ def compare_handoff(
         _scenario_cites_product(scenario, product_id),
     )
 
-    product_kind = str(product.get("product_kind", "") or "")
     if product_kind in {"oel.state_estimate", "oel.completed_run_state"}:
         _compare_absolute_state(checks, product, scenario, manifest=manifest)
     elif product_kind == "oel.ogp_mean_element_product":
@@ -155,7 +176,6 @@ def compare_handoff(
     }
     packet["comparison_id"] = _comparison_id(packet)
     if output_path is not None:
-        target = Path(output_path).expanduser().resolve()
         write_json_document(packet, target, writer=writer, overwrite=True)
     return packet
 
@@ -410,6 +430,31 @@ def _overlay_value_matches(observed: Any, expected: Any) -> bool:
     return observed == expected
 
 
+def _initial_state(workspace, object_id: str, *, chief_id: str | None = None) -> list[Any] | None:
+    """Read exactly one initial review sample, never a later or ambiguous row."""
+    if chief_id is None:
+        columns = ("pos_x_eci_km", "pos_y_eci_km", "pos_z_eci_km",
+                   "vel_x_eci_km_s", "vel_y_eci_km_s", "vel_z_eci_km_s", "mass_kg")
+        selection = "object_state WHERE object_id = ?"
+        parameters = (object_id,)
+    else:
+        columns = ("r_radial_km", "i_intrack_km", "c_crosstrack_km",
+                   "v_radial_km_s", "v_intrack_km_s", "v_crosstrack_km_s")
+        selection = "relative_state WHERE deputy_id = ? AND chief_id = ?"
+        parameters = (object_id, chief_id)
+    for identity in parameters:
+        frames = workspace.query("SELECT state_frame FROM object_state_frame WHERE object_id = ?", (identity,), max_rows=2)
+        if frames.row_count != 1 or str(frames.rows[0]["state_frame"]).upper() != "ECI":
+            return None
+    result = workspace.query(
+        f"SELECT time_s, {', '.join(columns)} FROM {selection} AND sample_index = 0 LIMIT 2",
+        parameters, max_rows=2, max_vm_steps=60_000_000,
+    )
+    if result.row_count != 1 or result.rows[0]["time_s"] != 0.0:
+        return None
+    return [result.rows[0][name] for name in columns]
+
+
 def _execution_comparison(
     checks: list[dict[str, Any]],
     *,
@@ -420,20 +465,25 @@ def _execution_comparison(
 ) -> dict[str, Any]:
     if run_output_dir is None:
         return {"status": "not_supplied", "execution_occurred": False}
+    from sim.review import ReviewStoreNotFoundError, ReviewWorkspace
+
     root = Path(run_output_dir).expanduser().resolve()
     db = root / "review" / "run.sqlite"
-    if not db.is_file():
-        raise HandoffComparisonError(f"Run output has no review store: {db}")
     product_kind = str(product.get("product_kind", "") or "")
     payload = dict(product.get("payload", {}) or {})
     compared_row: dict[str, Any] | None = None
-    with sqlite3.connect(db) as connection:
-        metadata_rows = connection.execute(
-            "SELECT config_sha256, config_json FROM run_metadata LIMIT 2"
-        ).fetchall()
+    try:
+        workspace = ReviewWorkspace.open(db)
+    except ReviewStoreNotFoundError as exc:
+        raise HandoffComparisonError(f"Run output has no review store: {db}") from exc
+    with workspace, workspace.frozen_query_batch():
+        review_sha256 = workspace.evidence_identity()["sha256"]
+        metadata_rows = workspace.query(
+            "SELECT config_sha256, config_json FROM run_metadata LIMIT 2", max_rows=2,
+        ).rows
         if len(metadata_rows) != 1:
             raise HandoffComparisonError("Run review store must contain exactly one run_metadata row.")
-        config_sha256, config_json = metadata_rows[0]
+        config_sha256, config_json = metadata_rows[0]["config_sha256"], metadata_rows[0]["config_json"]
         config_text = str(config_json or "")
         recorded_hash = hashlib.sha256(config_text.encode("utf-8")).hexdigest()
         try:
@@ -452,12 +502,7 @@ def _execution_comparison(
         )
         if product_kind in {"oel.state_estimate", "oel.completed_run_state", "oel.satellite_checkpoint"}:
             object_id = str(dict(payload.get("object", {}) or {}).get("object_id", "") or "")
-            row = connection.execute(
-                "SELECT pos_x_eci_km, pos_y_eci_km, pos_z_eci_km, "
-                "vel_x_eci_km_s, vel_y_eci_km_s, vel_z_eci_km_s, mass_kg "
-                "FROM object_state WHERE object_id = ? ORDER BY sample_index LIMIT 1",
-                (object_id,),
-            ).fetchone()
+            row = _initial_state(workspace, object_id)
             observed = list(row[:6]) if row is not None else None
             _check(checks, "execution.initial_absolute_state", "execution", dict(payload.get("state", {}) or {}).get("values"), observed)
             if row is not None and payload.get("resource_state"):
@@ -472,26 +517,21 @@ def _execution_comparison(
         elif product_kind == "oel.relative_state_estimate":
             chief_id = str(dict(payload.get("chief", {}) or {}).get("object_id", "") or "")
             deputy_id = str(dict(payload.get("deputy", {}) or {}).get("object_id", "") or "")
-            row = connection.execute(
-                "SELECT r_radial_km, i_intrack_km, c_crosstrack_km, "
-                "vr_radial_km_s, vi_intrack_km_s, vc_crosstrack_km_s "
-                "FROM relative_state WHERE chief_id = ? AND deputy_id = ? ORDER BY sample_index LIMIT 1",
-                (chief_id, deputy_id),
-            ).fetchone()
-            observed = list(row) if row is not None else None
-            _check(checks, "execution.initial_relative_state", "execution", dict(payload.get("relative_state", {}) or {}).get("values"), observed)
-            compared_row = {"chief_id": chief_id, "deputy_id": deputy_id, "values": observed}
+            observed = _initial_state(workspace, deputy_id, chief_id=chief_id)
+            # The consumer reconstructs RIC from two absolute Cartesian
+            # states. Allow only roundoff from the RIC -> ECI -> RIC trip.
+            expected = dict(payload.get("relative_state", {}) or {}).get("values")
+            tolerance = [1e-10] * 3 + [1e-12] * 3
+            _check(checks, "execution.initial_relative_state", "execution", expected, observed,
+                   absolute_tolerance=tolerance)
+            compared_row = {"chief_id": chief_id, "deputy_id": deputy_id, "values": observed,
+                            "absolute_tolerance": tolerance}
         elif product_kind == "oel.completed_run_snapshot":
             rows = []
             for item_raw in list(payload.get("states", []) or []):
                 item = dict(item_raw)
                 object_id = str(dict(item.get("object", {}) or {}).get("object_id", "") or "")
-                row = connection.execute(
-                    "SELECT pos_x_eci_km, pos_y_eci_km, pos_z_eci_km, "
-                    "vel_x_eci_km_s, vel_y_eci_km_s, vel_z_eci_km_s, mass_kg "
-                    "FROM object_state WHERE object_id = ? ORDER BY sample_index LIMIT 1",
-                    (object_id,),
-                ).fetchone()
+                row = _initial_state(workspace, object_id)
                 observed = None if row is None else list(row[:6])
                 expected = list(dict(item.get("state", {}) or {}).get("values", []) or [])
                 _check(checks, f"execution.snapshot.{object_id}.initial_state", "execution", expected, observed)
@@ -510,7 +550,7 @@ def _execution_comparison(
         "status": "compared" if compared_row is not None else "not_applicable",
         "execution_occurred": True,
         "run_output_dir": str(root),
-        "review_db_sha256": sha256_file(db),
+        "review_db_sha256": review_sha256,
         "compared_row": compared_row,
     }
 
@@ -523,12 +563,24 @@ def _check(
     actual: Any,
     *,
     observed: Any | None = None,
+    absolute_tolerance: list[float] | None = None,
 ) -> None:
+    passed = actual == expected
+    if absolute_tolerance is not None:
+        passed = (
+            isinstance(expected, list) and isinstance(actual, list)
+            and len(expected) == len(actual) == len(absolute_tolerance)
+            and all(
+                type(a) in (int, float) and type(b) in (int, float)
+                and math.isclose(a, b, rel_tol=0, abs_tol=limit)
+                for a, b, limit in zip(expected, actual, absolute_tolerance, strict=True)
+            )
+        )
     checks.append(
         {
             "check_id": check_id,
             "category": category,
-            "passed": actual == expected,
+            "passed": passed,
             "expected": deepcopy(expected),
             "observed": deepcopy(actual if observed is None else observed),
         }

@@ -221,7 +221,10 @@ def test_public_handler_smoke_covers_fit_review(tmp_path):
 
 def test_public_handler_smoke_covers_review_evidence_exports(tmp_path):
     review_run = make_review(tmp_path / "review-run")
-    run = make_review(tmp_path / "run")
+    run = make_review(
+        tmp_path / "run",
+        states=[[7000, 0, 0, 0, 7.5, 0], [7000, 225, 0, 0.001, 7.502, 0.003], [7000, 450, 0, 0, 7.5, 0]],
+    )
     with sqlite3.connect(run / "review/run.sqlite") as connection:
         connection.execute(
             "INSERT INTO impulsive_maneuvers (maneuver_id, object_id, sample_index, time_s, frame, "
@@ -231,7 +234,7 @@ def test_public_handler_smoke_covers_review_evidence_exports(tmp_path):
             "post_vel_y_eci_km_s, post_vel_z_eci_km_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 "impulse-1", "SAT", 1, 30.0, "eci", 1.0, 2.0, 3.0,
-                7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 7000.0, 0.0, 0.0, 0.001, 7.502, 0.003,
+                7000.0, 225.0, 0.0, 0.0, 7.5, 0.0, 7000.0, 225.0, 0.0, 0.001, 7.502, 0.003,
             ),
         )
     output_root = tmp_path / "out"

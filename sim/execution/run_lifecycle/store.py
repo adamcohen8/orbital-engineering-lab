@@ -186,13 +186,20 @@ def _fsync_directory(path: Path) -> None:
         raise RunPolicyError("Lifecycle directory durability could not be verified.") from exc
 
 
+def _unique_record_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise MalformedRunStateError("Lifecycle JSON contains a duplicate field.")
+    return fields
+
+
 def _read_json_object(path: Path) -> dict[str, Any]:
     """Read a JSON object through the active descriptor binding."""
 
     bound = _bound_path(path)
     try:
         raw = bound.store.read_bytes(bound.relative)
-        value = json.loads(raw.decode("utf-8"))
+        value = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_record_fields)
     except FileNotFoundError as exc:
         raise MalformedRunStateError(f"Lifecycle JSON is missing: {path.name}.") from exc
     except SecureReadChanged:
@@ -201,7 +208,7 @@ def _read_json_object(path: Path) -> dict[str, Any]:
         # this transient identity signal intact so the service layer can
         # retry the observation; genuine malformed JSON remains fail-closed.
         raise
-    except (SecureReadError, OSError, UnicodeError, json.JSONDecodeError) as exc:
+    except (SecureReadError, OSError, ValueError, RecursionError) as exc:
         raise MalformedRunStateError(f"Lifecycle JSON is unreadable: {path.name}.") from exc
     if not isinstance(value, dict):
         raise MalformedRunStateError(f"Lifecycle JSON must contain an object: {path.name}.")
@@ -992,8 +999,8 @@ class LifecycleStore:
         previous = 0
         for line in lines:
             try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
+                value = json.loads(line, object_pairs_hook=_unique_record_fields)
+            except (ValueError, RecursionError) as exc:
                 raise MalformedRunStateError("Lifecycle event log contains malformed JSON.") from exc
             if not isinstance(value, dict):
                 raise MalformedRunStateError("Lifecycle event log contains a non-object record.")

@@ -108,9 +108,14 @@ def _energy(state):
 
 
 class MarsAscentProblem:
-    def __init__(self, path):
+    def __init__(self, path, *, identity_receipt=None):
         self.path = Path(path).resolve()
         self.receipt, data = read_json(self.path)
+        # ``receipt`` identifies the bytes actually opened by this owner.
+        # Callers that seal a pathname may provide a separate logical receipt
+        # for result identity while retaining this physical receipt for
+        # verification.  Ordinary local callers keep the historical behavior.
+        self.identity_receipt = self.receipt if identity_receipt is None else identity_receipt
         _fields(
             data,
             "schema initial_jd_utc assumed_tai_minus_utc_s rotation atmosphere site vehicle "
@@ -208,7 +213,15 @@ class MarsAscentProblem:
             attitude_mode="cheater",
         )
         self.flight = _MarsFlight(cfg, stack, rotation, atmosphere)
-        self.program = np.asarray(data["program"], dtype=float)
+        rows = data["program"]
+        if not isinstance(rows, list) or any(
+            not isinstance(row, list) or len(row) != 3 or any(isinstance(value, bool) for value in row)
+            for row in rows
+        ):
+            raise ValueError("Expected program rows of [time, elevation, throttle]")
+        if len(rows) > 1000001:
+            raise ValueError("Mars ascent exceeds one million integration steps")
+        self.program = np.asarray(rows, dtype=float)
         if (
             self.program.ndim != 2
             or self.program.shape[1] != 3
@@ -242,6 +255,8 @@ class MarsAscentProblem:
         return self._fly(self.program)
 
     def _fly(self, program):
+        from sim.resource_limits import _planned_step_count
+
         self.verify_inputs()
         f = self.flight
         state = f.initial_state()
@@ -254,8 +269,15 @@ class MarsAscentProblem:
         reason = "scheduled_cutoff"
         maximum_q = 0.0
         for left, right in zip(program[:-1], program[1:]):
+            # Count nominal steps from each program or stage boundary. Repeated
+            # addition of decimal dt can otherwise leave a spurious tiny step.
+            steps_left = _planned_step_count(right[0] - state.t_s, self.dt)
             while state.t_s < right[0]:
-                h = min(self.dt, right[0] - state.t_s)
+                if len(samples) >= 1000000:
+                    raise ValueError("Mars ascent exceeds one million integration steps")
+                remaining = right[0] - state.t_s
+                h = remaining if steps_left == 1 else min(self.dt, remaining)
+                steps_left -= 1
                 throttle = float(left[2])
                 if throttle:
                     h = min(h, f.burn_time_left(state, throttle))
@@ -278,6 +300,8 @@ class MarsAscentProblem:
                 altitude, _ = f.local_frame(state)
                 maximum_q = max(maximum_q, state._last_step_q_dyn_pa)
                 if state.active_stage_index != previous.active_stage_index:
+                    if state.t_s < right[0]:
+                        steps_left = _planned_step_count(right[0] - state.t_s, self.dt)
                     stages.append(
                         {
                             "stage": previous.active_stage_index,
@@ -330,7 +354,7 @@ class MarsAscentProblem:
             }
         return {
             "schema": "oel.mars_ascent_result.v1",
-            "input_sha256": self.receipt.sha256,
+            "input_sha256": self.identity_receipt.sha256,
             "rotation_sha256": f.rotation.receipt.sha256,
             "atmosphere_sha256": f.atmosphere.receipt.sha256,
             "launch_jd_utc": self.epoch,
@@ -354,23 +378,29 @@ class MarsAscentProblem:
             "samples": samples,
         }
 
+    def cutoff_above_atmosphere(self, result):
+        # Native planetary sampling includes the upper endpoint and one
+        # micrometre of numerical tolerance inside the atmosphere domain.
+        return bool(result["altitude_km"] > self.flight.atmosphere.heights[-1] + 1e-9)
+
     def coast_scenario(self, result, duration, dt, path):
         """Validate the exact receiving runtime before publishing a passive coast."""
         from sim.config.scenario.loader import load_simulation_yaml_bytes
         from sim.dynamics.planetary.runtime import create_runtime
-        from sim.interchange.planetary_handoff import planetary_utc_jd
+        from sim.interchange.planetary_handoff import planetary_utc_clock
 
         if semantic_digest(result) != semantic_digest(self.run()):
             raise ValueError("Mars ascent cutoff differs from fresh propagation")
         if result["reason"] == "below_launch_surface" or result["energy_target_met"] is False:
             raise ValueError("Mars ascent failed its cutoff condition")
-        if result["altitude_km"] < self.flight.atmosphere.heights[-1]:
+        if not self.cutoff_above_atmosphere(result):
             raise ValueError("Vacuum coast handoff requires cutoff above the atmosphere table")
         state = result["state_km_km_s"]
         frame = self.flight.rotation
         planet = {"gravity_frame": self.rotation_selection, "atmosphere_frame": self.rotation_selection}
-        if self.assumed is not None:
-            planet["assumed_tai_minus_utc_s"] = self.assumed
+        jd, assumed = planetary_utc_clock(frame, result["elapsed_tai_s"])
+        if assumed is not None:
+            planet["assumed_tai_minus_utc_s"] = assumed
         scenario = {
             "scenario_name": "mars_ascent_coast",
             "objects": {
@@ -383,7 +413,7 @@ class MarsAscentProblem:
             },
             "simulator": {
                 "central_body": "mars",
-                "initial_jd_utc": planetary_utc_jd(frame, result["elapsed_tai_s"]),
+                "initial_jd_utc": jd,
                 "duration_s": _positive(duration, "duration_s"),
                 "dt_s": _positive(dt, "dt_s"),
                 "planetary": planet,

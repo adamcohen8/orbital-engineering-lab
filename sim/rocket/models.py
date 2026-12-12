@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import Protocol
+from typing import Any, Protocol
 
 import numpy as np
 
@@ -53,6 +53,9 @@ class RocketSimConfig:
     touchdown: RocketTouchdownLimits | None = None
 
     def __post_init__(self) -> None:
+        for name in ("dt_s", "max_time_s", "attitude_substep_s", "insertion_hold_time_s", "tvc_time_constant_s"):
+            if not np.isfinite(getattr(self, name)):
+                raise ValueError(f"{name} must be finite.")
         if self.dt_s <= 0.0:
             raise ValueError("dt_s must be positive.")
         if self.max_time_s <= 0.0:
@@ -121,6 +124,8 @@ class RocketState:
     gear_settle_elapsed_s: float = 0.0
     gear_rebound_time_s: float | None = None
 
+    resource_state: dict[str, Any] | None = None
+
     def copy(self) -> RocketState:
         return RocketState(
             t_s=float(self.t_s),
@@ -138,6 +143,7 @@ class RocketState:
             gear_terminal=deepcopy(self.gear_terminal),
             gear_settle_elapsed_s=self.gear_settle_elapsed_s,
             gear_rebound_time_s=self.gear_rebound_time_s,
+            resource_state=None if self.resource_state is None else deepcopy(self.resource_state),
         )
 
 

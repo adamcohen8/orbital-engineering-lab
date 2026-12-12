@@ -335,7 +335,7 @@ def test_cylindrical_eclipse_duration_matches_closed_form_circular_case() -> Non
     assert retained_umbra_s == pytest.approx(expected_umbra_s, abs=0.05)
 
 
-@pytest.mark.parametrize("eclipse_center_s", (30.0, 22.5))
+@pytest.mark.parametrize("eclipse_center_s", (30.0, 22.5, 36.0))
 def test_whole_grazing_eclipse_inside_one_step_is_discovered_and_refined(
     eclipse_center_s: float,
 ) -> None:
@@ -357,9 +357,18 @@ def test_whole_grazing_eclipse_inside_one_step_is_discovered_and_refined(
     assert all(item.original_bracket_start_s == 0.0 for item in transitions)
     assert all(item.original_bracket_end_s == 60.0 for item in transitions)
     assert result.summary["totals"]["generated_energy_wh"] > 2.0
-    if eclipse_center_s == 30.0:
-        assert result.summary["totals"]["unmet_load_energy_wh"] == pytest.approx(0.0)
+    # With an empty initial battery, the 200 W capped panel and 100 W
+    # load give equal charge and discharge rates. At nominal center 30 s
+    # the refined eclipse lasts slightly longer than the first sunlit arc.
+    before, eclipse, _ = result.intervals
+    expected_unmet = max(0.0, eclipse.duration_s - before.duration_s) * 100.0 / 3600.0
+    assert result.summary["totals"]["unmet_load_energy_wh"] == pytest.approx(expected_unmet)
+    if eclipse_center_s == 36.0:
+        assert expected_unmet == 0.0
         assert result.summary["feasibility"] == "feasible"
+    else:
+        assert expected_unmet > 0.0
+        assert result.summary["feasibility"] == "infeasible"
 
 
 @pytest.mark.parametrize("eclipse_center_s", (4.0, 56.0))

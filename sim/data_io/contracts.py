@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 
 from sim.frame_time import Epoch
+from sim.trajectory import TrajectoryEvent, TrajectoryHistoryError
 
 MAX_BYTES = 64 * 1024 * 1024
 MAX_SAMPLES = 200_000
@@ -106,7 +107,43 @@ class Trajectory:
                 raise DataIOError("Covariance epochs must lie within trajectory coverage.")
             object.__setattr__(self, "covariance_times_s", ct)
             object.__setattr__(self, "covariances", cv)
+        if not isinstance(self.metadata, dict):
+            raise DataIOError("Trajectory metadata must be a mapping.")
+        breaks = self.metadata.get("discontinuity_sample_indices", ())
+        if not isinstance(breaks, (list, tuple)) or any(
+            type(index) is not int or not 0 <= index < len(times) for index in breaks
+        ):
+            raise DataIOError("Trajectory discontinuity indices must be integers within the sampled trajectory.")
+        if "trajectory_events" in self.metadata:
+            self._validate_events(set(breaks))
         json.dumps(self.metadata, allow_nan=False)
+
+    def _validate_events(self, breaks: set[int]) -> None:
+        events = self.metadata["trajectory_events"]
+        if not isinstance(events, (list, tuple)):
+            raise DataIOError("Trajectory events must be a sequence.")
+        indices, ids = set(), set()
+        for raw in events:
+            try:
+                event = TrajectoryEvent.from_mapping(raw)
+            except TrajectoryHistoryError as exc:
+                raise DataIOError(f"Invalid trajectory event: {exc}") from exc
+            index = event.sample_index
+            if event.object_id != self.object_id or event.frame.lower() != "eci":
+                raise DataIOError("Trajectory event must identify the same object and use canonical ECI.")
+            if index in indices or event.event_id in ids:
+                raise DataIOError("Trajectory event identifiers and sample indices must be unique.")
+            indices.add(index)
+            ids.add(event.event_id)
+            if index >= len(self.times_s) or abs(event.time_s - self.times_s[index]) > 1e-9:
+                raise DataIOError("Trajectory event time does not match its retained sample.")
+            if index and index not in breaks:
+                raise DataIOError("Missing discontinuity for a retained trajectory event.")
+            # Events retain the original ECI evidence across frame transforms.
+            if self.center.upper() == "EARTH" and self.frame.upper() == "EME2000" and not np.allclose(
+                event.post_state_eci, self.states[index], rtol=0, atol=1e-9
+            ):
+                raise DataIOError("Trajectory event differs from the saved post-event state.")
 
 
 @dataclass(frozen=True)

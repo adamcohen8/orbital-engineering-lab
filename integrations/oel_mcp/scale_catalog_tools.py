@@ -27,6 +27,7 @@ from integrations.oel_mcp.contracts import ToolContract, handling_properties, ob
 from integrations.oel_mcp.execution import cancellation_callback, secure_staged_file
 from sim.scale.ingest import ingest_ogp_mean_element_product, ingest_tle_file
 from sim.scale.store import summarize_store
+from sim.scale.windows import sample_count_for_window
 
 _PATH = {"type": "string", "minLength": 1, "maxLength": 4096}
 _APPROVAL = object_schema(
@@ -541,7 +542,11 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
         raise ValueError("duration_s exceeds the bounded civilian-screening horizon.")
     if step < _MIN_SCREEN_STEP_S:
         raise ValueError("step_s is below the bounded civilian-screening cadence.")
-    sample_count = int(math.floor(duration / step)) + 1
+    # The single propagation window is sampled after conversion to Julian
+    # dates. Reuse the owner's cadence tolerance for budgets and evidence.
+    sample_count = sample_count_for_window(
+        start_jd_utc=start, end_jd_utc=start + duration / 86400.0, step_s=step
+    )
     if sample_count > _MAX_SCREEN_SAMPLES_PER_OBJECT:
         raise ValueError("duration_s and step_s exceed the per-object sample budget.")
     if threshold <= 0.0 or threshold > 100_000.0:
@@ -549,7 +554,9 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
     raw_ids = arguments.get("object_ids", []) or []
     if not isinstance(raw_ids, (list, tuple)) or len(raw_ids) > _MAX_SCREEN_OBJECTS:
         raise ValueError("object_ids exceeds the bounded object-selection budget.")
-    object_ids = tuple(str(item) for item in raw_ids)
+    if any(not isinstance(item, str) or not item.strip() for item in raw_ids):
+        raise ValueError("object_ids must be nonblank strings.")
+    object_ids = tuple(item.strip() for item in raw_ids)
     if len(set(object_ids)) != len(object_ids):
         raise ValueError("object_ids must be unique.")
     output = handler.path_policy.resolve_write(arguments["output_path"])
@@ -560,6 +567,8 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
         _verify_sqlite(store)
         before = _store_limits(store, maximum_bytes=maximum, max_objects=_MAX_SCREEN_OBJECTS)
         summary = before["summary"]
+        if set(object_ids) - set(summary.current_object_ids):
+            raise ValueError("Some requested object_ids have no current state in this Scale store.")
         selected_count = len(object_ids) or int(summary.current_object_state_count)
         if selected_count <= 0:
             raise ValueError("Scale store has no current OGP/TLE states to screen.")
@@ -612,6 +621,8 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
             cancel_event=cancel_event,
             deadline=deadline,
         )
+        if propagation.get("selected_object_count") != selected_count or propagation.get("products_seen") != selected_count:
+            raise ValueError("Scale propagation did not cover all selected objects.")
         if progress:
             progress(1, 2, "Completed bounded passive OGP propagation.")
         check()
@@ -621,6 +632,8 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
             cancel_event=cancel_event,
             deadline=deadline,
         )
+        if screening.get("propagation_products_seen") != selected_count:
+            raise ValueError("Scale screening did not cover all selected propagation products.")
         limits = _store_limits(store, maximum_bytes=_MAX_STORE_BYTES, max_objects=_MAX_SCREEN_OBJECTS)
         table_counts = dict(limits["summary"].table_counts)
         if int(table_counts.get("propagation_products", 0)) > _MAX_SCREEN_PRODUCTS:

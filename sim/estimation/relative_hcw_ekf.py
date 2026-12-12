@@ -6,7 +6,7 @@ import numpy as np
 
 from sim.core.interfaces import Estimator
 from sim.core.models import Measurement, StateBelief
-from sim.dynamics.orbit.environment import EARTH_J2, EARTH_RADIUS_KM
+from sim.dynamics.orbit.environment import EARTH_J2, EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.relative_linear import RelativeLinearDynamics
 from sim.estimation.covariance import validate_covariance
 from sim.estimation.innovation_recovery import (
@@ -262,6 +262,7 @@ class SSJ2RelativeEKFEstimator(HCWRelativeEKFEstimator):
         meas_noise_diag: np.ndarray,
         measurement_model: str = "relative_state",
         measurement_origin: str = "chief",
+        mu_km3_s2: float = EARTH_MU_KM3_S2,
         j2: float = EARTH_J2,
         earth_radius_km: float = EARTH_RADIUS_KM,
         maximum_supported_eccentricity: float = 0.01,
@@ -270,6 +271,7 @@ class SSJ2RelativeEKFEstimator(HCWRelativeEKFEstimator):
     ) -> SSJ2RelativeEKFEstimator:
         dynamics = RelativeLinearDynamics.ss_j2_from_chief_state(
             chief_state_eci_km_s,
+            mu_km3_s2=mu_km3_s2,
             j2=j2,
             earth_radius_km=earth_radius_km,
             maximum_supported_eccentricity=maximum_supported_eccentricity,
@@ -491,9 +493,10 @@ def _measurement_covariance(value: np.ndarray, dimension: int) -> np.ndarray:
     if not np.allclose(covariance, covariance.T, rtol=1.0e-10, atol=1.0e-14):
         raise ValueError("meas_noise_covariance must be symmetric.")
     symmetric = 0.5 * (covariance + covariance.T)
-    if np.min(np.linalg.eigvalsh(symmetric)) < -1.0e-14:
-        raise ValueError("meas_noise_covariance must be positive semidefinite.")
-    return symmetric
+    try:
+        return validate_covariance(symmetric, dimension, name="meas_noise_covariance")
+    except ValueError as exc:
+        raise ValueError("meas_noise_covariance must be positive semidefinite.") from exc
 
 
 def _normalize_measurement_origin(value: str) -> str:

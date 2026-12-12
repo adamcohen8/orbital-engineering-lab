@@ -6,7 +6,7 @@ import math
 
 import numpy as np
 
-from sim.dynamics.orbit.integrators import AdaptiveStepInfo
+from sim.dynamics.orbit.integrators import AdaptiveStepInfo, combine_adaptive_step_info
 
 
 class PlanetaryForcePlan:
@@ -125,26 +125,36 @@ class PlanetaryPropagator:
             raise ValueError("Planetary orbit_substep_s must be positive and finite")
 
     def propagate(self, x, dt_s, t_s):
+        self.last_adaptive_info = None
         end = t_s + dt_s
+        if not math.isfinite(end):
+            raise ValueError("invalid planetary integration inputs")
         cuts = [edge for edge in self.plan.boundaries if t_s < edge < end]
         if cuts:
             for stop in [*cuts, end]:
-                x = self._propagate_interval(x, stop - t_s, t_s)
+                x = self._propagate_interval(x, stop - t_s, t_s, stop)
                 t_s = stop
             return x
-        return self._propagate_interval(x, dt_s, t_s)
+        return self._propagate_interval(x, dt_s, t_s, end)
 
-    def _propagate_interval(self, x, dt_s, t_s):
+    def _propagate_interval(self, x, dt_s, t_s, end):
         if self.substep_s is not None and dt_s > self.substep_s:
-            remaining = float(dt_s)
-            state = np.asarray(x, dtype=float)
+            # Anchor each substep to the arc start. Independently accumulating
+            # time and remaining duration can carry the last step across a burn.
+            if dt_s - self.substep_s == dt_s or end <= t_s:
+                raise ValueError("Planetary orbit_substep_s is below the time resolution")
             time = float(t_s)
-            while remaining > 1e-10:
-                step = min(self.substep_s, remaining)
-                state = self._propagate_segment(state, step, time)
-                time += step
-                remaining -= step
-            return state
+            index = 1
+            while time < end:
+                stop = t_s + index * self.substep_s
+                if math.nextafter(stop, math.inf) >= end:
+                    stop = end
+                if stop <= time:
+                    raise ValueError("Planetary orbit_substep_s is below the time resolution")
+                x = self._propagate_segment(x, stop - time, time)
+                time = stop
+                index += 1
+            return x
         return self._propagate_segment(x, dt_s, t_s)
 
     def _propagate_segment(self, x, dt_s, t_s):
@@ -157,7 +167,7 @@ class PlanetaryPropagator:
             self.rtol,
         )
         if self.integrator != "rk4":
-            self.last_adaptive_info = AdaptiveStepInfo(
+            segment = AdaptiveStepInfo(
                 method=self.integrator,
                 accepted_steps=int(info[0]),
                 rejected_steps=int(info[1]),
@@ -167,6 +177,10 @@ class PlanetaryPropagator:
                 final_step_s=info[5],
                 suggested_next_step_s=info[6],
                 max_error_ratio=info[7],
+            )
+            previous = self.last_adaptive_info
+            self.last_adaptive_info = segment if previous is None else combine_adaptive_step_info(
+                self.integrator, [previous, segment]
             )
         return np.asarray(result)
 

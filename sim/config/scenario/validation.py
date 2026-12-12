@@ -6,6 +6,7 @@ from sim.config.scenario.models import (
     SimulationScenarioConfig,
 )
 from sim.config.scenario.primitives import (
+    _as_dict,
     _parse_bool,
 )
 from sim.numeric_backend import normalize_numeric_backend
@@ -44,7 +45,7 @@ def _validate_orbital_analysis_references(cfg: SimulationScenarioConfig) -> None
     attitude_enabled = bool(
         dict(dict(cfg.simulator.dynamics or {}).get("attitude", {}) or {}).get("enabled", True)
     )
-    propagation_method = str(
+    default_method = str(
         dict(dict(cfg.simulator.dynamics or {}).get("orbit", {}) or {}).get(
             "propagation_method", "special"
         )
@@ -53,6 +54,7 @@ def _validate_orbital_analysis_references(cfg: SimulationScenarioConfig) -> None
 
     def require_achieved_attitude(item: object, path: str) -> None:
         trajectory_only = str(getattr(item, "runtime_profile", "") or "").strip().lower() == "trajectory_only"
+        propagation_method = str(getattr(item, "propagation_method", "") or default_method).strip().lower()
         if propagation_method == "general":
             raise ValueError(
                 f"{path} requires achieved attitude, but general OGP propagation retains only static "
@@ -169,6 +171,33 @@ def _require_rust_symbols(path: str, symbols: tuple[str, ...]) -> None:
     missing = [name for name in symbols if not callable(getattr(native, name, None))]
     if missing:
         raise ValueError(f"{path} requires an updated oel_rust_orbit wheel; missing kernels: {', '.join(missing)}.")
+
+
+_LEGACY_AERO_FIELDS = frozenset({
+    "cd", "cl", "drag_cd", "lift_axis_body", "lift_vector_body", "lift_coefficient",
+    "coefficient_of_lift", "drag_area_m2", "lift_area_m2", "cp_offset_body_m",
+    "center_of_pressure_offset_body_m",
+})
+
+
+def _validate_rocket_table(oid: str, specs: dict, aero: dict, rocket: dict) -> None:
+    """The table owns its reference geometry and all six aerodynamic coefficients."""
+    path = f"objects.{oid}.specs.aero.coefficient_table"
+    if not _parse_bool(rocket.get("aero_model_enabled", True), "simulator.dynamics.rocket.aero_model_enabled"):
+        raise ValueError(f"{path} requires simulator.dynamics.rocket.aero_model_enabled=true.")
+    if _parse_bool(
+        rocket.get("use_stagewise_aero_geometry", False), "simulator.dynamics.rocket.use_stagewise_aero_geometry"
+    ):
+        raise ValueError(f"{path} has fixed geometry and is incompatible with use_stagewise_aero_geometry=true.")
+    conflicts = (specs.keys() | aero.keys()) & (_LEGACY_AERO_FIELDS | {
+        "area_m2", "area_ref_m2", "reference_area_m2", "reference_length_m",
+    })
+    conflicts.update(aero.keys() - {"coefficient_table", "nose_radius_m", "reentry_nose_radius_m"})
+    conflicts.update({"cd", "area_ref_m2"}.intersection(rocket))
+    if rocket.get("aero"):
+        conflicts.add("simulator.dynamics.rocket.aero")
+    if conflicts:
+        raise ValueError(f"{path} requires no duplicate aero loads or dimensions. Conflicts: {sorted(conflicts)}")
 
 
 def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
@@ -432,6 +461,54 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
 
     env = dict(cfg.simulator.environment or {})
     heating = cfg.simulator.dynamics.get("aerodynamic_heating", {})
+    rocket = dynamics.get("rocket") or {}
+    rocket_aero = rocket.get("aero")
+    if "coefficient_table" in rocket or (isinstance(rocket_aero, dict) and "coefficient_table" in rocket_aero):
+        raise ValueError("Declare the rocket coefficient_table under objects.<id>.specs.aero.")
+    for oid, obj in cfg.objects.items():
+        specs = dict(getattr(obj, "specs", {}) or {})
+        thermal = dict(specs.get("thermal", {}) or {})
+        aero = _as_dict(specs.get("aero"), f"objects.{oid}.specs.aero")
+        if "coefficient_table" in specs:
+            raise ValueError(f"{oid}: put coefficient_table under specs.aero.")
+        if "coefficient_table" in aero:
+            from sim.aero.tables import CoefficientTable
+
+            CoefficientTable.from_spec(aero["coefficient_table"])
+            if obj.kind == "rocket":
+                _validate_rocket_table(oid, specs, aero, rocket)
+            else:
+                attitude = dynamics.get("attitude", {})
+                if (obj.kind != "satellite" or effective_propagation_method(obj) != "special" or integrator != "rk4"
+                        or not orbit.get("drag") or not attitude.get("enabled", True)
+                        or attitude.get("disturbance_torques", {}).get("drag")
+                        or _LEGACY_AERO_FIELDS.intersection(specs.keys() | aero.keys())):
+                    raise ValueError(f"{oid} coefficient_table requires ONP RK4 drag and attitude with no duplicate aero loads.")
+        coupling = dict(thermal.get("atmospheric_heating", {}) or {})
+        if bool(coupling.get("enabled", False)):
+            if not heating.get("enabled", False):
+                raise ValueError(
+                    f"{oid}.specs.thermal.atmospheric_heating requires "
+                    "simulator.dynamics.aerodynamic_heating.enabled=true."
+                )
+            selected = heating.get("object_ids") or tuple(cfg.objects)
+            if oid not in selected:
+                raise ValueError(
+                    f"{oid}.specs.thermal.atmospheric_heating requires the object in "
+                    "simulator.dynamics.aerodynamic_heating.object_ids."
+                )
+            if obj.kind == "rocket":
+                rocket_aero = cfg.simulator.dynamics.get("rocket", {}).get("aero_model_enabled", True)
+                if not rocket_aero and not orbit.get("drag", False):
+                    raise ValueError(
+                        f"{oid}.specs.thermal.atmospheric_heating requires rocket aero or orbit.drag=true "
+                        "so the coupling consumes the propagated atmospheric trajectory."
+                    )
+            elif not orbit.get("drag", False):
+                raise ValueError(
+                    f"{oid}.specs.thermal.atmospheric_heating requires orbit.drag=true "
+                    "so the coupling consumes the propagated atmospheric trajectory."
+                )
     if heating.get("enabled"):
         enabled_objects = {oid: obj for oid, obj in cfg.objects.items() if obj.enabled}
         selected = heating.get("object_ids") or enabled_objects
@@ -441,7 +518,7 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
                 raise ValueError(f"aerodynamic_heating.object_ids references unknown or disabled object {oid!r}.")
             if obj.kind == "rocket":
                 rocket_aero = cfg.simulator.dynamics.get("rocket", {}).get("aero_model_enabled", True)
-                if not rocket_aero and not orbit.get("drag", True):
+                if not rocket_aero and not orbit.get("drag", False):
                     raise ValueError("Aerodynamic heating requires rocket aero or drag.")
             elif not orbit.get("drag", False) or effective_propagation_method(obj) == "general":
                 raise ValueError("Spacecraft aerodynamic heating requires numerical propagation with orbit.drag=true.")
@@ -451,9 +528,26 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
                 "simulator.dynamics.reentry.enabled requires simulator.dynamics.orbit.drag=true "
                 "so reported atmospheric loads and heating use a trajectory propagated with drag."
             )
+        selected_ids = [oid.strip() for oid in reentry.get("object_ids", [])]
+        if (
+            "" in selected_ids
+            or len(selected_ids) != len(set(selected_ids))
+            or (len(selected_ids) > 1 and {"*", "all"}.intersection(selected_ids))
+        ):
+            raise ValueError("reentry.object_ids must be unique nonempty IDs or a single wildcard.")
+        if not selected_ids or selected_ids[0] in {"*", "all"}:
+            selected_ids = [oid for oid, obj in cfg.objects.items() if obj.enabled and obj.kind == "satellite"]
+        for oid in selected_ids:
+            obj = cfg.objects.get(oid)
+            if obj is None or not obj.enabled:
+                raise ValueError(f"reentry.object_ids references unknown or disabled object {oid!r}.")
+            if obj.kind == "satellite" and effective_propagation_method(obj) == "general":
+                raise ValueError(f"reentry requires ONP drag for satellite {oid!r}.")
         reentry_atmosphere = str(reentry.get("atmosphere_model", "") or "").strip().lower().replace("-", "_")
         environment_atmosphere = str(env.get("atmosphere_model", "") or "").strip().lower().replace("-", "_")
         atmosphere_aliases = {
+            "msis_86": "msis86",
+            "jacchia_70": "jacchia70",
             "hp": "harris_priester",
             "hpop_harris_priester": "harris_priester",
             "hpop_msis86": "msis86",
@@ -507,6 +601,10 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
     if model not in {"two_body", "cr3bp"}:
         raise ValueError("simulator.dynamics.orbit.model must be one of: cr3bp, two_body.")
     for oid, obj in cfg.objects.items():
+        if obj.enabled and model != "cr3bp" and ("cr3bp_rotating" in obj.initial_state or "cr3bp_halo" in obj.initial_state):
+            raise ValueError(
+                f"objects.{oid}.initial_state uses a rotating state and requires simulator.dynamics.orbit.model=cr3bp."
+            )
         if not obj.enabled or not obj.force_models:
             continue
         path = f"objects.{oid}.force_models"
@@ -564,6 +662,8 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
         for key in ("j2", "j3", "j4", "drag", "srp", "third_body_sun", "third_body_moon", "lift"):
             if _parse_bool(orbit.get(key, False), f"simulator.dynamics.orbit.{key}"):
                 unsupported.append(key)
+        if (orbit.get("spherical_harmonics") or {}).get("enabled", False):
+            unsupported.append("spherical_harmonics")
         if unsupported:
             raise ValueError(
                 "simulator.dynamics.orbit.model=cr3bp does not support two-body perturbation flags: "
@@ -611,6 +711,14 @@ def _validate_object_references(cfg: SimulationScenarioConfig) -> None:
             "chaser": cfg.chaser,
             "target": cfg.target,
         }
+    delivery = cfg.analysis.orbital_delivery
+    if delivery.get("enabled"):
+        if cfg.simulator.central_body != "earth":
+            raise ValueError("analysis.orbital_delivery requires central_body=earth.")
+        for field in ("deployed_object_id", "reference_object_id"):
+            oid = delivery[field]
+            if oid and (oid not in objects or not objects[oid].enabled):
+                raise ValueError(f"analysis.orbital_delivery.{field} references unknown or disabled object {oid!r}.")
     relative_forms = {
         "relative_to_target_ric",
         "relative_ric_rect",

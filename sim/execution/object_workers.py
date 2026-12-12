@@ -217,24 +217,35 @@ class ProcessPoolObjectStepExecutor:
         thread_env_previous = set_parallel_worker_thread_limits(default_threads="1")
         try:
             for worker_index, group in enumerate(groups):
+                # Build one explicit bounded object-step engine per object.
+                # The constructor excludes owner timeline and artifact state
+                # before this mapping crosses the process boundary.
                 snapshots = {
                     item.object_id: self.engine._process_worker_engine_snapshot(item)
                     for item in group
                 }
                 parent_connection, worker_connection = self._context.Pipe(duplex=True)
-                process = self._context.Process(
-                    target=_persistent_object_worker_loop,
-                    args=(worker_connection, snapshots),
-                    name=f"oel-object-worker-{worker_index}",
-                )
-                process.start()
-                worker_connection.close()
-                self._worker_processes.append(process)
-                self._worker_connections.append(parent_connection)
+                try:
+                    process = self._context.Process(
+                        target=_persistent_object_worker_loop,
+                        args=(worker_connection, snapshots),
+                        name=f"oel-object-worker-{worker_index}",
+                    )
+                    process.start()
+                except BaseException:
+                    parent_connection.close()
+                    raise
+                else:
+                    self._worker_processes.append(process)
+                    self._worker_connections.append(parent_connection)
+                finally:
+                    worker_connection.close()
                 for item in group:
                     self._executor_index_by_object[item.object_id] = worker_index
-        except Exception as exc:
+        except BaseException as exc:
             self.shutdown()
+            if not isinstance(exc, Exception):
+                raise
             raise ObjectStepBackendUnavailable(
                 "ProcessPoolObjectStepExecutor is unavailable in this environment. "
                 "Use simulator.execution.object_parallelism.backend=serial or disable object_parallelism."

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from sim.dynamics.orbit import _sdp4_equations
-from sim.dynamics.orbit.sgp4 import SGP4State, sgp4_orbital_period_min
+from sim.dynamics.orbit.sgp4 import SGP4State, _ogp_element_error, sgp4_orbital_period_min
 from sim.dynamics.orbit.tle import TLEElements
 
 _MINUTES_PER_DAY = 1440.0
@@ -40,6 +40,9 @@ def _sdp4_error_message(code: int, detail: str | None = None) -> str:
 
 
 def _sdp4_validation_error(elements: TLEElements) -> str | None:
+    error = _ogp_element_error(elements)
+    if error:
+        return error
     mean_motion = float(elements.mean_motion_rev_per_day)
     if mean_motion <= 0.0:
         return "SDP4 mean motion must be positive."

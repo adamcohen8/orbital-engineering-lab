@@ -592,13 +592,27 @@ discovery exposes its versioned input contract. Each operation is read only.
 | `difference` | Ordered subtraction at an exact saved time, with declared reference and output units |
 
 The catalog covers Earth Cartesian position and velocity, radius and speed,
-and planetary native inertial position, velocity and altitude. Planetary
+and planetary native inertial position, velocity and altitude. The resource
+catalog also includes `resource_atmospheric_heat_rate_w_m2`,
+`resource_atmospheric_heat_w`, `resource_atmospheric_heat_energy_j`, and
+`resource_atmospheric_heat_load_j_m2` when the trajectory-to-thermal coupling
+is recorded. Planetary
 coordinates carry their recorded central body, origin and axes. Resource
 quantities cover spacecraft temperature, battery state of charge and energy,
 and demanded, served and unmet electrical load. Use a recorded time to select a spacecraft resource
 sample. Its table has no sample index. Multiple quantities in one selection
 must share a source table. A table with no rows is reported as
 `column_present_no_rows`.
+
+For tabular atmospheric-heating evidence, use the named saved queries
+`spacecraft_atmospheric_heating_timeline` and
+`spacecraft_atmospheric_heating_extrema`. They are additive: on an older
+`spacecraft_resources` table that lacks the nullable atmospheric columns, the
+queries preserve their result shape with null atmospheric fields while typed
+scientific selection reports the individual quantity as unavailable.
+When heating is routed to a named thermal face, select
+`thermal_face_atmospheric_heat_w` or
+`thermal_face_atmospheric_heat_energy_j` with that face's `component_id`.
 An omitted object is resolved only for a single-object inventory. Differences
 require a compatible quantity, object and UTC epoch. Frame-dependent quantities
 also require matching recorded and supplied frame labels and models. The receipt

@@ -3,8 +3,9 @@
 The native-history thread executor lives beside this module, but it only
 prepares a narrow passive trajectory.  This executor handles the full object
 step contract used by the persistent process workers.  Each object receives a
-private engine snapshot and every message and result crosses a pickle
-round-trip before it crosses the thread boundary.  That deliberately keeps
+private engine built from the explicit bounded initialization record and every
+message and result crosses a pickle round-trip before it crosses the thread
+boundary. That deliberately keeps
 the ownership and aliasing rules close to the process implementation while
 retaining one process for the whole simulation.
 
@@ -251,6 +252,10 @@ class ThreadPoolObjectStepExecutor:
                 try:
                     results[index] = future.result(timeout=remaining_s)
                 except FutureTimeoutError as exc:
+                    # Python 3.11+ aliases concurrent.futures.TimeoutError to
+                    # TimeoutError, which the worker itself may have raised.
+                    if future.done() and not future.cancelled() and future.exception() is exc:
+                        raise
                     raise ThreadPoolObjectStepTimeout(
                         "ThreadPoolObjectStepExecutor response timed out after "
                         f"{self.response_timeout_s:.3f} s; running threads cannot be killed, "

@@ -31,7 +31,10 @@ _TABLE_FAMILY = {
     "object_belief": "state", "torque": "control",
     "rocket_landing_contacts": "state", "rocket_landing_limit_checks": "state",
     "rocket_landing_legs": "state",
-    "spacecraft_thermal_nodes": "state", "spacecraft_resources": "state", "planetary_state": "state", "planetary_attitude": "state",
+    "spacecraft_thermal_faces": "state", "spacecraft_thermal_nodes": "state", "spacecraft_resources": "state",
+    "resource_events": "events", "resource_loads": "state", "resource_limits": "state",
+    "resource_activities": "events", "resource_link_flows": "state",
+    "planetary_state": "state", "planetary_attitude": "state",
     "additional_gravity_acceleration": "state",
     "relative_state": "relative",
     "relative_covariance": "relative", "conjunction_screening": "relative",
@@ -432,11 +435,16 @@ def create_review_slice(
                         if selected:
                             ids = ",".join("?" for _ in selected)
                             sliced.execute(f"DELETE FROM keep_fsw WHERE object_id NOT IN ({ids})", selected)
+                        # Every child row probes these temporary tables. Index the
+                        # retained keys once instead of scanning for each probe.
+                        sliced.execute("CREATE INDEX temp.keep_fsw_key ON keep_fsw (object_id, invocation_id)")
                         if "actuator_commands" in tables:
                             sliced.execute("INSERT INTO keep_commands SELECT object_id, command_source_id, "
                                            "command_boot_id, command_sequence FROM actuator_commands "
                                            "WHERE EXISTS (SELECT 1 FROM keep_fsw k WHERE k.object_id = actuator_commands.object_id "
                                            "AND k.invocation_id = actuator_commands.invocation_id)")
+                            sliced.execute("CREATE INDEX temp.keep_commands_key ON keep_commands "
+                                           "(object_id, command_source_id, command_boot_id, command_sequence)")
                     for table in tables:
                         if table == "run_metadata":
                             continue
@@ -467,7 +475,7 @@ def create_review_slice(
                                         "actuator_command_receipts.command_boot_id AND k.command_sequence = "
                                         "actuator_command_receipts.command_sequence)")
                             time_values = []
-                        sliced.execute(f'DELETE FROM "{table}" WHERE ({object_sql} AND {time_sql}) IS NOT TRUE',
+                        sliced.execute(f'DELETE FROM "{table}" WHERE (({object_sql}) AND ({time_sql})) IS NOT TRUE',
                                        [*object_values, *time_values])
                     sliced.commit()
                     sliced.execute("VACUUM")
@@ -534,10 +542,15 @@ def query_review_slice(path: str | Path, sql: str, *, max_rows: int = 1000) -> A
 
     from sim.review.workspace import _validate_select_sql
 
-    verify_review_slice(path)
+    manifest = verify_review_slice(path)
     directory = Path(path).expanduser().resolve(strict=True)
     database = directory / SLICE_DATABASE
     with ReviewWorkspace.open(database) as workspace:
+        # Query the snapshot whose main file matches the manifest, never
+        # unrecorded WAL changes or a replacement after the initial check.
+        record = workspace.source_db_record()
+        if workspace.has_live_wal() or record["sha256"] != manifest["database"]["sha256"]:
+            raise ValueError("Review slice database digest mismatch.")
         return workspace.query(_validate_select_sql(sql), max_rows=max_rows)
 
 

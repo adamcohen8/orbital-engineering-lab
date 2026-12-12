@@ -139,6 +139,44 @@ def test_continuous_intervals_split_untrusted_history_gaps() -> None:
     assert intervals[1].end_censored is True
 
 
+@pytest.mark.parametrize("sample_times", [None, [4., 4.5, 5.]])
+def test_bounded_interval_cannot_insert_discovery_samples_in_history_gap(sample_times) -> None:
+    history = _history(np.array([0., 1., 10., 11.]))
+    assert find_continuous_intervals(
+        history, FrameContext(), EarthPoint(0., 0.), ImagingPointing.nadir(),
+        maximum_sample_gap_s=2., time_bounds_s=(4., 5.), sample_times_s=sample_times,
+        discovery_cadence_s=0.25,
+    ) == ()
+
+
+def test_refined_interval_returns_qualifying_side_of_both_transitions() -> None:
+    history = _history(np.array([0., 1., 2.]))
+    interval, = find_continuous_intervals(
+        history, FrameContext(), EarthPoint(0., 0.), ImagingPointing.nadir(),
+        predicate=lambda geometry: 0.2 <= geometry.time_s < 1.6,
+        transition_tolerance_s=0.01,
+    )
+    assert 0.2 <= interval.start_s <= 0.21
+    assert 1.59 <= interval.end_s < 1.6
+
+
+def test_transition_tolerance_smaller_than_time_resolution_still_terminates() -> None:
+    history = _history(np.array([1., 2.]))
+    calls = 0
+
+    def predicate(geometry):
+        nonlocal calls
+        calls += 1
+        assert calls < 64
+        return geometry.time_s >= 1.1
+
+    interval, = find_continuous_intervals(
+        history, FrameContext(), EarthPoint(0., 0.), ImagingPointing.nadir(),
+        predicate=predicate, transition_tolerance_s=1e-20,
+    )
+    assert interval.start_s == 1.1
+
+
 def test_earth_point_supports_surveyed_elevation() -> None:
     elevated = EarthPoint(45.0, 20.0, 0.25, point_id="reflector")
     assert elevated.point_id == "reflector"

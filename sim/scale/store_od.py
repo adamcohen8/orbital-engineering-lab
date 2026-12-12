@@ -146,7 +146,7 @@ def write_od_solution_records(
             inserted += 1
             # Retain rejected OGP fits for review without replacing an accepted
             # state, consuming observations, or invalidating downstream products.
-            if solution.method == "ogp_mean_elements_fit" and solution.status != "current_candidate":
+            if solution.method in {"ogp_mean_elements_fit", "sgp4_mean_elements_fit"} and solution.status != "current_candidate":
                 continue
             if update_current:
                 _upsert_current_od_solution(

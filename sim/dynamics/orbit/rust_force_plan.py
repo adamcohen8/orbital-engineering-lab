@@ -12,6 +12,7 @@ from dataclasses import fields
 from datetime import datetime
 from functools import partial
 from pathlib import Path
+from types import FunctionType
 
 import numpy as np
 
@@ -56,6 +57,17 @@ from sim.rust_environment_backend import (
     try_create_force_context,
 )
 
+_FRAME_FIELDS = tuple(field.name for field in fields(FrameContext))
+_SCALAR_TYPES = (str, bool, int, float, datetime)
+_FLOAT64 = np.dtype(np.float64)
+_INT64 = np.dtype(np.int64)
+_FLOAT64_LABEL = str(_FLOAT64)
+_INT64_LABEL = str(_INT64)
+
+_STANDARD_HARMONIC_FIELDS = tuple(field.name for field in fields(SphericalHarmonicTerm)) == (
+    "n", "m", "c_nm", "s_nm", "normalized",
+)
+
 _CODES = {
     spherical_harmonics_plugin: 1, drag_plugin: 2, srp_plugin: 3,
     third_body_sun_plugin: 4, third_body_moon_plugin: 5,
@@ -70,7 +82,12 @@ def force_codes(propagator, env):
     supports_precision_force_plan = getattr(rust_environment_backend, "supports_precision_force_plan", lambda: False)
     codes = []
     for plugin in propagator.plugins:
-        builtin = next((code for known, code in _CODES.items() if plugin is known), None)
+        # Ordinary Python functions have identity hash/equality. Never hash
+        # arbitrary callable objects or ask them to compare with built-ins.
+        if type(plugin) is FunctionType:
+            builtin = _CODES.get(plugin)
+        else:
+            builtin = next((code for known, code in _CODES.items() if plugin is known), None)
         code = builtin if builtin is not None else precision_code(plugin)
         if code is None or (code > 8 and (env.get("_rust_precision_force_plan_disabled") or not supports_precision_force_plan())):
             return None
@@ -117,15 +134,27 @@ def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None
 
     def frozen(value):
         if type(value) is SphericalHarmonicTerm:
+            # Thousands of terms can be revisited at each passive sample.
+            # Snapshot the loader's plain scalars directly, preserving field
+            # order and names. Other inputs still need recursive freezing.
+            if (
+                _STANDARD_HARMONIC_FIELDS
+                and type(value.n) is int and type(value.m) is int
+                and type(value.c_nm) is float and type(value.s_nm) is float
+                and type(value.normalized) is bool
+            ):
+                return ("SphericalHarmonicTerm", (
+                    ("n", value.n), ("m", value.m), ("c_nm", value.c_nm),
+                    ("s_nm", value.s_nm), ("normalized", value.normalized),
+                ))
             return ("SphericalHarmonicTerm", tuple(
                 (field.name, frozen(getattr(value, field.name)))
                 for field in fields(SphericalHarmonicTerm)
             ))
         if type(value) is FrameContext:
-            return ("FrameContext", tuple((field.name, frozen(getattr(value, field.name)))
-                    for field in fields(FrameContext)),
+            return ("FrameContext", tuple((name, frozen(getattr(value, name))) for name in _FRAME_FIELDS),
                     None if value.eop_path is None else _resource_signature(os.path.expanduser(value.eop_path)))
-        if value is None or isinstance(value, (str, bool, int, float, datetime)):
+        if value is None or isinstance(value, _SCALAR_TYPES):
             return value
         if isinstance(value, Path):
             return str(value)
@@ -181,7 +210,16 @@ def _resource_signature(path) -> tuple:
 
 def _table_signature(values) -> tuple:
     array = np.asarray(values)
-    return (array.shape, str(array.dtype), hashlib.sha256(array.tobytes()).hexdigest())
+    # The harmonic and nutation tables repeatedly use these exact native
+    # dtypes. Reuse only their labels, never the bytes or content digest.
+    dtype = array.dtype
+    if dtype is _FLOAT64:
+        label = _FLOAT64_LABEL
+    elif dtype is _INT64:
+        label = _INT64_LABEL
+    else:
+        label = str(dtype)
+    return (array.shape, label, hashlib.sha256(array.tobytes()).hexdigest())
 
 
 def _configure_native_environment_context(propagator, env: dict, *, need_de440: bool):
@@ -320,10 +358,18 @@ def make_plan(propagator, state, t_s, env, ctx):
     native_env = dict(env)
     native_env["_rust_numeric_backend"] = "rust"
     ephemeris_mode = str(env.get("ephemeris_mode", "analytic_enhanced") or "analytic_enhanced").strip().lower()
-    need_de440 = bool(
-        any(code in codes for code in (3, 4, 5))
-        and ephemeris_mode in {"de440", "hpop_de440", "de440_hpop"}
+    has_bodies = 3 in codes or 4 in codes or 5 in codes
+    # Drag can need the Sun for local solar time even without radiation
+    # or third-body gravity. A supplied Sun or fixed local time must not
+    # introduce a dependency on a coefficient file.
+    need_solar_time = (
+        2 in codes and env.get("density_kg_m3") is None
+        and str(env.get("atmosphere_model", "")).lower() == "nrlmsise00"
+        and env.get("nrlmsise00_lst_hr") is None
+        and not callable(env.get("ephemeris_callable"))
+        and not any(key in env for key in ("sun_pos_eci_km", "sun_ephemeris_time_s", "sun_ephemeris_eci_km"))
     )
+    need_de440 = (has_bodies or need_solar_time) and ephemeris_mode in {"de440", "hpop_de440", "de440_hpop"}
     need_native_frame = bool(
         (1 in codes and normalize_frame_model(env.get("spherical_harmonics_frame_model", "simple")) == FRAME_MODEL_IAU76_80_EOP)
         or (2 in codes and any(normalize_frame_model(model) == FRAME_MODEL_IAU76_80_EOP for model in (
@@ -333,8 +379,9 @@ def make_plan(propagator, state, t_s, env, ctx):
     )
     native_environment_context = _configure_native_environment_context(
         propagator, env, need_de440=need_de440,
-    ) if (need_de440 or need_native_frame or any(code in codes for code in (3, 4, 5))) else None
-    if native_environment_context is not None:
+    ) if (has_bodies or need_native_frame or need_de440) else None
+    # Never send a frame-only context to the ephemeris resolver.
+    if need_de440 and native_environment_context is not None:
         native_env["_rust_environment_context"] = native_environment_context
     harmonic_frame = _prepared_frame(
         propagator, env, "spherical_harmonics_frame_model", "spherical_harmonics_eop_path",
@@ -371,7 +418,6 @@ def make_plan(propagator, state, t_s, env, ctx):
         frame_cache = {}
         propagator._rust_atmosphere_frame_cache = frame_cache
     empty_stage = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] + [0.0] * 10
-    has_bodies = any(code in codes for code in (3, 4, 5))
 
     def stage_inputs(stage_time, raw_state, *, _density_only=False):
         nonlocal native_environment_context, de440_signature, eop_signature

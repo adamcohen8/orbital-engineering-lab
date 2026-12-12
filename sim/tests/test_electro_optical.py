@@ -118,6 +118,10 @@ def test_pushbroom_along_track_gsd_uses_projected_scene_motion_and_line_period()
         ground_velocity_along_m_s=120.0,
     )
     assert result.along_track_gsd_m == pytest.approx(120.0 * 0.02)
+    implicit = evaluate_eo_resolution(
+        slant_range_km=500., incidence_angle_rad=0., payload=payload, ground_velocity_along_m_s=120.,
+    )
+    assert implicit.along_track_smear_m == pytest.approx(result.along_track_smear_m)
     assert result.along_track_gsd_m != pytest.approx(
         payload.detector_pitch_along_m * 500_000.0 / payload.focal_length_m
     )
@@ -226,6 +230,18 @@ def test_measured_system_response_does_not_receive_exposure_smear_twice() -> Non
     assert result.along_track_resolution_m == pytest.approx(7.0)
     assert result.along_track_smear_m == pytest.approx(2.0)
     assert result.smear_treatment == "excluded_on_measured_axes_system_response_includes_smear"
+    assert result.limiting_cross_track == result.limiting_along_track == "measured_response"
+
+
+def test_explicit_fwhm_includes_directional_jitter() -> None:
+    payload = _payload(detector_ifov_urad=1.0, resolution_criterion="optics_detector_motion_fwhm")
+    result = evaluate_eo_resolution(
+        slant_range_km=500.0, incidence_angle_rad=0.0, payload=payload, jitter_cross_rad=2e-5,
+    )
+    # 10 m RMS jitter is independent of the Gaussian optical response.
+    combined = math.hypot(result.cross_track_optics_fwhm_m, 2 * math.sqrt(2 * math.log(2)) * 10)
+    assert result.cross_track_resolution_m == pytest.approx(combined, abs=0.01)
+    assert result.along_track_resolution_m < 4.0
 
 
 def test_payload_validation_rejects_unknown_fields_and_missing_pushbroom_timing() -> None:

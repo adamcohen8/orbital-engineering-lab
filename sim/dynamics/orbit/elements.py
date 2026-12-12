@@ -194,7 +194,7 @@ def coes_mapping_to_rv_eci(
         ecc=float(d.get("ecc", d.get("e", 0.0))),
         inc_deg=float(d.get("inc_deg", d.get("inclination_deg", 0.0))),
         raan_deg=float(d.get("raan_deg", 0.0)),
-        argp_deg=float(d.get("argp_deg", d.get("arg_periapsis_deg", 0.0))),
+        argp_deg=float(d.get("argp_deg", d.get("arg_periapsis_deg", d.get("argument_of_periapsis_deg", 0.0)))),
         true_anomaly_deg=ta_deg,
         mu_km3_s2=float(mu_km3_s2),
     )
@@ -356,7 +356,15 @@ def orbital_element_feedback_accel(
     _validate_target_coes_for_controlled_elements(dict(target_coes or {}), element_tokens)
 
     current_coes = rv_to_coe_eci(r, v, mu_km3_s2=mu)
-    target_energy, target_e_vec, target_hhat = coes_mapping_to_element_targets(target_coes, mu_km3_s2=mu)
+    # The feedback uses vectors, even when only one element was requested.
+    # Preserve missing directions instead of driving the plane or apsides to
+    # the zero-angle defaults for a newly constructed orbit.
+    target = dict(target_coes or {})
+    if element_tokens.intersection({"inc", "raan", "ecc"}):
+        target.setdefault("inclination_deg", current_coes.inc_deg)
+        target.setdefault("raan_deg", current_coes.raan_deg)
+        target.setdefault("argument_of_periapsis_deg", current_coes.argp_deg)
+    target_energy, target_e_vec, target_hhat = coes_mapping_to_element_targets(target, mu_km3_s2=mu)
     current_energy = 0.5 * v_norm * v_norm - mu / r_norm
     current_e_vec = _eccentricity_vector(r, v, mu)
     current_hhat = h / h_norm

@@ -62,6 +62,14 @@ fn add_in_place(left: &mut [f64], right: &[f64]) {
 
 /// Cholesky factorization of a positive-definite matrix.
 pub fn cholesky_lower(matrix: &[f64], dimension: usize) -> Result<Vec<f64>, String> {
+    cholesky_factor(matrix, dimension, false)
+}
+
+fn cholesky_factor(
+    matrix: &[f64],
+    dimension: usize,
+    allow_semidefinite: bool,
+) -> Result<Vec<f64>, String> {
     ensure_square(matrix, dimension, "matrix")?;
     let mut lower = vec![0.0; dimension * dimension];
     for row in 0..dimension {
@@ -69,6 +77,21 @@ pub fn cholesky_lower(matrix: &[f64], dimension: usize) -> Result<Vec<f64>, Stri
             let mut value = matrix[row * dimension + column];
             for index in 0..column {
                 value -= lower[row * dimension + index] * lower[column * dimension + index];
+            }
+            // A zero pivot is allowed only for sigma-point construction.
+            // Bounds use the original per-axis scales, not the largest
+            // element of a mixed position/velocity covariance.
+            if allow_semidefinite && value.is_finite() {
+                let tolerance = 64.0
+                    * f64::EPSILON
+                    * matrix[row * dimension + row].sqrt()
+                    * matrix[column * dimension + column].sqrt();
+                if ((row == column && value <= 0.0)
+                    || (row != column && lower[column * dimension + column] == 0.0))
+                    && value.abs() <= tolerance
+                {
+                    continue;
+                }
             }
             if row == column {
                 if !value.is_finite() || value <= 0.0 {
@@ -283,12 +306,9 @@ pub fn ukf_sigma_points(
     for value in &mut scaled_covariance {
         *value *= scale;
     }
-    // Match the Python reference's small diagonal regularization before
-    // factoring a semidefinite covariance.
-    for index in 0..n {
-        scaled_covariance[index * n + index] += 1.0e-12;
-    }
-    let lower = cholesky_lower(&scaled_covariance, n)?;
+    // Fixed diagonal jitter here would be amplified by 1 / scale in
+    // recombination, adding artificial process noise at every prediction.
+    let lower = cholesky_factor(&scaled_covariance, n, true)?;
     let count = 2 * n + 1;
     let mut sigma = vec![0.0; count * n];
     sigma[..n].copy_from_slice(state);
@@ -885,6 +905,17 @@ mod tests {
         assert!(nis.is_finite());
         assert!(updated.iter().all(|value| value.is_finite()));
         assert!(posterior.iter().all(|value| value.is_finite()));
+    }
+
+    #[test]
+    fn ukf_sigma_points_preserve_exact_and_small_variances() {
+        let (sigma, wm, wc) =
+            ukf_sigma_points(&[0.0; 2], &[0.0, 0.0, 0.0, 1.0e-12], 1.0e-3, 2.0, 0.0).unwrap();
+        let (_, result) = ukf_recombine(&sigma, &wm, &wc, &[0.0; 4]).unwrap();
+        assert_eq!(result[0], 0.0);
+        assert!((result[3] - 1.0e-12).abs() < 1.0e-25);
+        assert!(super::cholesky_lower(&[0.0], 1).is_err());
+        assert!(ukf_sigma_points(&[0.0; 2], &[0.0, 1.0, 1.0, 1.0], 1.0e-3, 2.0, 0.0).is_err());
     }
 
     #[test]

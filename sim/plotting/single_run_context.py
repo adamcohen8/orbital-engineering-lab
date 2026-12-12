@@ -9,7 +9,7 @@ import numpy as np
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.plotting.style import role_color, show_save_close_oel
 from sim.utils.frames import ric_dcm_ir_from_rv, ric_rect_to_curv
-from sim.utils.plot_windows import RIC_FOLLOW_MARGIN, windows_from_points
+from sim.utils.plot_windows import RIC_FOLLOW_MARGIN, axis_window_from_values
 from sim.utils.plotting import _draw_earth_sphere_3d
 
 ArrayMap = dict[str, np.ndarray]
@@ -175,28 +175,25 @@ def _ric_projection_axis_limits(
     axis_indices: tuple[int, int],
     keepout_radius_km: float | None = None,
 ) -> tuple[tuple[float, float], tuple[float, float]]:
-    points: list[np.ndarray] = []
-    if ric.ndim == 2 and ric.shape[1] >= 3:
+    # Pass whole coordinate columns to the same window calculation. Keep the
+    # three-component validity check even for a two-dimensional projection.
+    groups: list[np.ndarray] = []
+    if ric.ndim == 2 and ric.shape[1] >= 3 and max(axis_indices) < 3:
         finite = ric[np.all(np.isfinite(ric[:, :3]), axis=1), :3]
-        points.extend(np.array(row, dtype=float) for row in finite)
-    if keepout_radius_km is not None and np.isfinite(float(keepout_radius_km)) and float(keepout_radius_km) > 0.0:
-        radius = float(keepout_radius_km)
-        for sign in (-1.0, 1.0):
-            point = np.zeros(3, dtype=float)
-            point[axis_indices[0]] = sign * radius
-            points.append(point)
-            point = np.zeros(3, dtype=float)
-            point[axis_indices[1]] = sign * radius
-            points.append(point)
+        if finite.size:
+            groups.append(np.asarray(finite, dtype=float))
     min_span = 1.0
     if keepout_radius_km is not None and np.isfinite(float(keepout_radius_km)) and float(keepout_radius_km) > 0.0:
-        min_span = max(min_span, 2.0 * float(keepout_radius_km))
-    xlim, ylim = windows_from_points(
-        points,
-        axis_indices=axis_indices,
-        min_span=min_span,
-        margin=RIC_FOLLOW_MARGIN,
-    )
+        radius = float(keepout_radius_km)
+        keepout = np.zeros((4, 3), dtype=float)
+        keepout[::2, axis_indices[0]] = (-radius, radius)
+        keepout[1::2, axis_indices[1]] = (-radius, radius)
+        groups.append(keepout)
+        min_span = max(min_span, 2.0 * radius)
+    xlim, ylim = [
+        axis_window_from_values([group[:, axis] for group in groups], min_span=min_span, margin=RIC_FOLLOW_MARGIN)
+        for axis in axis_indices
+    ]
     return xlim, ylim
 
 

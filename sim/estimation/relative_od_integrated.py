@@ -21,7 +21,7 @@ from sim.estimation.relative_od import (
     propagate_relative_od_state,
     solve_batch_relative_od,
 )
-from sim.estimation.relative_onp_variational import onp_relative_variational_propagate
+from sim.estimation.relative_onp_variational import _chief_acceleration_or_none, onp_relative_variational_propagate
 from sim.estimation.relative_th_ekf import THRelativeEKFEstimator, YARelativeEKFEstimator
 from sim.utils.frames import eci_relative_to_ric_rect, ric_rect_state_to_eci
 from sim.utils.io import write_json
@@ -191,6 +191,8 @@ def run_integrated_relative_od(
         integration_substep_s, "integration_substep_s"
     )
     prop = propagator or OrbitPropagator(integrator="rk4", numeric_backend=backend)
+    if prop.state_frame != "eci":
+        raise ValueError("Relative ONP propagation requires an ECI propagator.")
     context = orbit_context or OrbitContext(mu_km3_s2=EARTH_MU_KM3_S2, mass_kg=100.0)
     env = dict(environment or {})
     truth = nonlinear_truth or generate_nonlinear_relative_truth(
@@ -237,7 +239,10 @@ def run_integrated_relative_od(
         )
         chief_relative = jacobian @ chief_covariances[index] @ jacobian.T
         effective = sensor_blocks[index] + chief_relative - cross_blocks[index] - cross_blocks[index].T
-        chief_relative_covariances.append(_project_covariance(chief_relative))
+        _require_positive_semidefinite(
+            effective, f"effective measurement covariance at index {index} must be positive semidefinite."
+        )
+        chief_relative_covariances.append(_project_covariance(chief_relative, floor=0.0))
         effective_covariances.append(_project_covariance(effective))
     effective_array = np.asarray(effective_covariances)
 
@@ -274,6 +279,8 @@ def run_integrated_relative_od(
         chief_initial_state_eci_km_s=chief0,
         truth_initial_relative_state_ric=truth_initial,
         sigma_clip_threshold=sigma_clip_threshold,
+        mu_km3_s2=context.mu_km3_s2,
+        integration_substep_s=integration_substep,
         numeric_backend=backend,
     )
     nonlinear_rows = []
@@ -289,6 +296,8 @@ def run_integrated_relative_od(
                     dynamics_model=model,
                     mean_motion_rad_s=mean_motion,
                     chief_initial_state_eci_km_s=chief0,
+                    mu_km3_s2=context.mu_km3_s2,
+                    integration_substep_s=integration_substep,
                     numeric_backend=backend,
                 )
                 for time_s in times
@@ -331,6 +340,8 @@ def run_integrated_relative_od(
             mean_motion_rad_s=mean_motion,
             chief_initial_state=chief0,
             truth=truth.relative_states_ric,
+            mu_km3_s2=context.mu_km3_s2,
+            integration_substep_s=integration_substep,
             numeric_backend=backend,
         )
         for model in applicable_models
@@ -344,6 +355,8 @@ def run_integrated_relative_od(
         mean_motion_rad_s=mean_motion,
         chief_states=chief_states,
         truth=truth.relative_states_ric,
+        mu_km3_s2=context.mu_km3_s2,
+        integration_substep_s=integration_substep,
         numeric_backend=backend,
     )
     onp_variational = onp_relative_variational_propagate(
@@ -460,6 +473,8 @@ def _run_relative_filter(
     mean_motion_rad_s: float,
     chief_initial_state: np.ndarray,
     truth: np.ndarray,
+    mu_km3_s2: float = EARTH_MU_KM3_S2,
+    integration_substep_s: float = 10.0,
     numeric_backend: str = "rust",
 ) -> dict[str, Any]:
     dt = float(np.median(np.diff(times)))
@@ -476,6 +491,7 @@ def _run_relative_filter(
     elif model == "ss_j2":
         estimator = SSJ2RelativeEKFEstimator.from_chief_state(
             chief_initial_state,
+            mu_km3_s2=mu_km3_s2,
             dt_s=dt,
             process_noise_diag=process_noise,
             meas_noise_diag=noise_diag,
@@ -484,6 +500,8 @@ def _run_relative_filter(
     elif model == "th":
         estimator = THRelativeEKFEstimator(
             chief_state_eci_km_s=chief_initial_state,
+            mu_km3_s2=mu_km3_s2,
+            integration_substep_s=integration_substep_s,
             chief_epoch_t_s=float(times[0]),
             dt_s=dt,
             process_noise_diag=process_noise,
@@ -493,6 +511,8 @@ def _run_relative_filter(
     elif model == "ya":
         estimator = YARelativeEKFEstimator(
             chief_state_eci_km_s=chief_initial_state,
+            mu_km3_s2=mu_km3_s2,
+            integration_substep_s=integration_substep_s,
             chief_epoch_t_s=float(times[0]),
             dt_s=dt,
             process_noise_diag=process_noise,
@@ -554,6 +574,8 @@ def _run_multi_arc(
     mean_motion_rad_s: float,
     chief_states: np.ndarray,
     truth: np.ndarray,
+    mu_km3_s2: float = EARTH_MU_KM3_S2,
+    integration_substep_s: float = 10.0,
     numeric_backend: str = "rust",
 ) -> dict[str, Any]:
     breaks = sorted({int(item) for item in list(arc_break_indices or []) if 0 < int(item) < len(times)})
@@ -570,7 +592,8 @@ def _run_multi_arc(
     bounds = [0, *breaks, len(times)]
     arcs = []
     for arc_index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:], strict=True)):
-        if stop - start < 3:
+        duration = float(times[stop - 1] - times[start])
+        if stop - start < 3 or times[start + 1] - times[start] > 0.7 * duration + 1.0e-9:
             arcs.append({"arc_index": arc_index, "status": "insufficient", "start_index": start, "stop_index": stop})
             continue
         arc = make_relative_od_arc(
@@ -580,7 +603,6 @@ def _run_multi_arc(
             noise_diag=np.diag(covariance_blocks[start]),
             covariance_blocks=covariance_blocks[start:stop],
         )
-        duration = float(times[stop - 1] - times[start])
         result = solve_batch_relative_od(
             arc,
             dynamics_model=model,
@@ -590,6 +612,8 @@ def _run_multi_arc(
             mean_motion_rad_s=mean_motion_rad_s,
             chief_initial_state_eci_km_s=chief_states[start],
             truth_initial_relative_state_ric=truth[start],
+            mu_km3_s2=mu_km3_s2,
+            integration_substep_s=integration_substep_s,
             numeric_backend=numeric_backend,
         )
         arcs.append(
@@ -649,7 +673,7 @@ def _propagate_state_and_covariance(
             integration_substep_s,
         )
         states.append(predicted)
-        covariances.append(_project_covariance(transition @ covariances[-1] @ transition.T))
+        covariances.append(_project_covariance(transition @ covariances[-1] @ transition.T, floor=0.0))
     return np.asarray(states), np.asarray(covariances)
 
 
@@ -870,29 +894,6 @@ def _propagate_interval(
         )
         elapsed += step
     return current
-
-
-def _chief_acceleration_or_none(
-    propagator: OrbitPropagator,
-    chief_state: np.ndarray,
-    t_s: float,
-    context: OrbitContext,
-    environment: Mapping[str, Any],
-) -> np.ndarray | None:
-    """Resolve the configured ONP force model for an ECI chief state."""
-
-    if propagator.state_frame != "eci":
-        return None
-    return np.asarray(
-        propagator.acceleration_at(
-            t_s=float(t_s),
-            x_eci=np.asarray(chief_state, dtype=float).reshape(6),
-            command_accel_eci_km_s2=np.zeros(3, dtype=float),
-            env=dict(environment),
-            ctx=context,
-        ),
-        dtype=float,
-    ).reshape(3)
 
 
 def _covariance_blocks(

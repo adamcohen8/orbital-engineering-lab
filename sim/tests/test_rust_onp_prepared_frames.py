@@ -185,6 +185,47 @@ def test_sampled_schedule_preserves_explicit_decimal_stage_epochs_and_history():
     assert prepared.last_numeric_path == 'rust_native_force_plan_sampled_history'
 
 
+def test_passive_harmonic_signature_preserves_fields_and_observes_mutations():
+    from dataclasses import fields, replace
+
+    from sim.dynamics.orbit.propagator import spherical_harmonics_plugin
+    from sim.dynamics.orbit.rust_force_plan import immutable_builtin_plan_signature
+    from sim.dynamics.orbit.spherical_harmonics import SphericalHarmonicTerm, compile_spherical_harmonic_terms
+
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[spherical_harmonics_plugin])
+    ctx = OrbitContext(398600.4418, 300., 1., 2.2, 1.2)
+    term = SphericalHarmonicTerm(2, 0, -4.84e-4, -0.0, True)
+    terms = [term]
+    compiled = compile_spherical_harmonic_terms(terms)
+    env = {"spherical_harmonics_terms": terms, "_compiled_spherical_harmonics_terms": compiled}
+
+    def signature():
+        return immutable_builtin_plan_signature(prop, env, ctx)
+
+    first = signature()
+    expected = ("SphericalHarmonicTerm", tuple((f.name, getattr(term, f.name)) for f in fields(term)))
+    assert first is not None
+    recorded = dict(first[-3])["spherical_harmonics_terms"]
+    assert recorded == (expected,)
+    assert np.signbit(dict(recorded[0][1])["s_nm"])
+    terms[0] = replace(term, c_nm=term.c_nm * 2.0)
+    assert signature() != first
+    terms[0] = term
+    assert signature() == first
+    compiled.c_nm[2, 0] *= 2.0
+    assert signature() != first
+
+    # Nonstandard field values still use the recursive snapshot policy.
+    flag = np.array(True)
+    terms[0] = replace(term, normalized=flag)
+    with_array = signature()
+    assert with_array is not None
+    flag[...] = False
+    assert signature() != with_array
+    terms[0] = replace(term, normalized=lambda: True)
+    assert signature() is None
+
+
 def test_speculative_signature_binds_state_independent_inputs_and_excludes_callbacks(tmp_path):
     from sim.dynamics.orbit.rust_force_plan import immutable_builtin_plan_signature
     prop = OrbitPropagator(numeric_backend='rust', plugins=[drag_plugin])

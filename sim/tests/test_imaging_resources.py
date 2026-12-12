@@ -87,6 +87,47 @@ def test_segment_validation_rejects_overlap_and_unknown_fields() -> None:
         validate_imaging_request(request)
 
 
+def test_acquisition_cadence_and_local_segments_have_preflight_limits() -> None:
+    request = _request()
+    request.pop("grid")
+    request["points"] = [{"latitude_deg": 0.0, "longitude_deg": 0.0}]
+    request["acquisitions"] = [{"acquisition_id": "x", "start_s": 0.0, "end_s": 2.0, "cadence_s": 0.8}]
+    # Two one-second retained spans each split in two, including the center.
+    request["limits"] = {"max_discovery_epochs": 4}
+    with pytest.raises(ImagingResourceError, match="max_discovery_epochs"):
+        estimate_imaging_work(request, [0.0, 1.0, 2.0])
+    request["acquisitions"][0]["segments"] = [{"start_s": 0., "end_s": 1.}, {"start_s": 1., "end_s": 2.}]
+    request["limits"] = {"max_segments": 1}
+    with pytest.raises(ImagingResourceError, match="max_segments"):
+        estimate_imaging_work(request, [0.0, 1.0, 2.0])
+
+
+def test_pushbroom_work_estimate_includes_retained_line_timing_arrays() -> None:
+    request = {
+        "points": [{"latitude_deg": 0., "longitude_deg": 0.}],
+        "payload": {"mode": "pushbroom", "line_count": 1000, "line_period_s": 0.001},
+        "acquisitions": [{"acquisition_id": "x", "start_s": 0., "end_s": 1.}],
+        "limits": {"max_estimated_bytes": 1_000_000},
+    }
+    with pytest.raises(ImagingResourceError, match="max_estimated_bytes"):
+        estimate_imaging_work(request, [0.0, 1.0])
+    request["acquisitions"][0]["line_index"] = 20
+    assert estimate_imaging_work(request, [0.0, 1.0]).estimated_bytes < 1_000_000
+
+
+@pytest.mark.parametrize("key", ["sample_step_s", "step_s"])
+def test_discovery_preflight_sees_cadence_alongside_sampling_tolerance(key) -> None:
+    request = {
+        "points": [{"latitude_deg": 0., "longitude_deg": 0.}],
+        "acquisitions": [{"acquisition_id": "x", "start_s": 0., "end_s": 1.}],
+        "sampling": {"transition_tolerance_s": 1.e-4},
+        key: 0.01,
+        "limits": {"max_discovery_epochs": 10},
+    }
+    with pytest.raises(ImagingResourceError, match="max_discovery_epochs"):
+        estimate_imaging_work(request, [0., 1.])
+
+
 def _native_broadside_request() -> dict:
     return {
         "analysis_id": "native-broadside",

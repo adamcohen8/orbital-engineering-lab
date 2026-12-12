@@ -6,7 +6,7 @@ import numpy as np
 
 from sim.core.interfaces import SensorModel
 from sim.core.models import Measurement, StateTruth
-from sim.sensors.access import AccessModel
+from sim.sensors.access import AccessModel, _cadence_due
 
 
 def _noise_vector(value: object, field_name: str, *, allow_empty: bool) -> np.ndarray:
@@ -51,7 +51,7 @@ def _deliver_ready(
     queue: list[tuple[float, float, np.ndarray]], t_s: float
 ) -> Measurement | None:
     for i, (ready_t, sample_t, vector) in enumerate(queue):
-        if ready_t <= t_s:
+        if ready_t <= t_s or _cadence_due(t_s, sample_t, ready_t - sample_t):
             queue.pop(i)
             return Measurement(vector=vector, t_s=sample_t)
     return None

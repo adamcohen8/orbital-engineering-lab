@@ -11,6 +11,7 @@ from sim.dynamics.orbit.frame_time import (
     TimeScale,
     epoch_julian_date,
     state_transform_matrix,
+    tai_minus_utc,
 )
 from sim.dynamics.planetary.resources import semantic_digest
 
@@ -95,17 +96,25 @@ def planetary_epoch(frame, elapsed_s):
     return Epoch(tai, TimeScale.TAI, "planetary handoff")
 
 
-def _utc_jd(epoch, assumed):
+def _utc_clock(epoch, assumed):
+    # The offset can change during the leg. Look up coverage separately so
+    # a known leap-second instant still fails scalar UTC conversion.
     try:
-        return epoch_julian_date(epoch, "UTC")
+        known = tai_minus_utc(epoch)
     except FrameTimeError:
         if assumed is None:
             raise
-        return 2440587.5 + (epoch.tai_seconds - assumed) / 86400
+        return 2440587.5 + (epoch.tai_seconds - assumed) / 86400, assumed
+    return epoch_julian_date(epoch, "UTC"), known if assumed is not None else None
+
+
+def planetary_utc_clock(frame, elapsed_s):
+    """Return the receiving UTC Julian date and optional mission offset."""
+    return _utc_clock(planetary_epoch(frame, elapsed_s), frame.assumed_tai_minus_utc_s)
 
 
 def planetary_utc_jd(frame, elapsed_s):
-    return _utc_jd(planetary_epoch(frame, elapsed_s), frame.assumed_tai_minus_utc_s)
+    return planetary_utc_clock(frame, elapsed_s)[0]
 
 
 def consumer_initial_conditions(plan, packet, *, earth_axes=None):
@@ -134,8 +143,7 @@ def consumer_initial_conditions(plan, packet, *, earth_axes=None):
         if primary is None or earth_axes is not None:
             raise ValueError("Expected a supported planetary consumer and no Earth axes override")
         pos, vel = "position_inertial_km", "velocity_inertial_km_s"
-    assumed = env.gravity_frame.assumed_tai_minus_utc_s
-    jd = _utc_jd(epoch, assumed)
+    jd, assumed = _utc_clock(epoch, env.gravity_frame.assumed_tai_minus_utc_s)
     simulator = {"central_body": primary, "initial_jd_utc": jd}
     if assumed is not None and primary != "earth":
         simulator["planetary"] = {"assumed_tai_minus_utc_s": assumed}
@@ -161,7 +169,8 @@ def verify_consumer_initial_conditions(plan, packet, consumer, *, earth_axes=Non
         raise ValueError("Consumer vehicle or mass differs from the handoff")
     if (
         sim.central_body != "earth"
-        and sim.planetary.get("assumed_tai_minus_utc_s") != plan.environment.gravity_frame.assumed_tai_minus_utc_s
+        and sim.planetary.get("assumed_tai_minus_utc_s")
+        != expected["simulator"].get("planetary", {}).get("assumed_tai_minus_utc_s")
     ):
         raise ValueError("Consumer mission clock assumption differs from the handoff")
     for key, values in expected["initial_state"].items():

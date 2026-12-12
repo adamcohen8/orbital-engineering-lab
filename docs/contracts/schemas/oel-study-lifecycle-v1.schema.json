@@ -37,7 +37,7 @@
           "minItems": 1,
           "uniqueItems": true,
           "items": {
-            "enum": ["conjunction_assessment", "constellation_design", "mission_scheduling", "orbit_lifetime", "spacecraft_power", "trajectory_targeting"]
+            "enum": ["aero_comparison", "aero_pass", "conjunction_assessment", "constellation_design", "mission_scheduling", "orbit_lifetime", "scheduled_resources", "spacecraft_power", "trajectory_targeting"]
           }
         },
         "assumptions": {
@@ -150,9 +150,30 @@
         },
         {
           "properties": {
+            "capability": {"const": "scheduled_resources"},
+            "analysis_interface": {"const": "oel study execute (scheduled_resources step)"},
+            "expected_evidence_schema": {"const": "oel.scheduled_resources_evidence.v1"}
+          }
+        },
+        {
+          "properties": {
             "capability": {"const": "trajectory_targeting"},
             "analysis_interface": {"const": "python -m sim.trajectory_design solve"},
             "expected_evidence_schema": {"const": "oel.trajectory_targeting_evidence.v1"}
+          }
+        },
+        {
+          "properties": {
+            "capability": {"const": "aero_pass"},
+            "analysis_interface": {"const": "oel study execute (aero_pass step)"},
+            "expected_evidence_schema": {"const": "oel.aero_pass_evidence.v1"}
+          }
+        },
+        {
+          "properties": {
+            "capability": {"const": "aero_comparison"},
+            "analysis_interface": {"const": "oel study execute (aero_comparison step)"},
+            "expected_evidence_schema": {"const": "oel.aero_comparison_evidence.v1"}
           }
         }
       ]
@@ -222,7 +243,7 @@
             "properties": {
               "step_id": {"$ref": "#/$defs/stepIdentifier"},
               "capability": {
-                "enum": ["conjunction_assessment", "constellation_design", "mission_scheduling", "orbit_lifetime", "spacecraft_power", "trajectory_targeting"]
+                "enum": ["aero_comparison", "aero_pass", "conjunction_assessment", "constellation_design", "mission_scheduling", "orbit_lifetime", "scheduled_resources", "spacecraft_power", "trajectory_targeting"]
               },
               "schema_version": {"type": "string", "minLength": 1},
               "status": {"type": "string", "minLength": 1},
@@ -242,6 +263,25 @@
       "properties": {
         "step_id": {"$ref": "#/$defs/stepIdentifier"},
         "json_pointer": {"type": "string", "pattern": "^/"}
+      }
+    },
+    "studyAssertion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["assertion_id", "evidence", "operator"],
+      "properties": {
+        "assertion_id": {"$ref": "#/$defs/stepIdentifier"},
+        "description": {"type": "string", "minLength": 1},
+        "evidence": {"$ref": "#/$defs/evidenceReference"},
+        "operator": {
+          "enum": ["equals", "not_equals", "less_than", "less_than_or_equal", "greater_than", "greater_than_or_equal", "in", "not_in", "is_true", "is_false", "exists", "not_exists"]
+        },
+        "expected": {},
+        "units": {"type": "string", "minLength": 1},
+        "tolerance": {"type": "number", "minimum": 0},
+        "scope": {
+          "enum": ["retained_evidence", "authoritative_replay", "independent_validation", "human_review"]
+        }
       }
     },
     "claims": {
@@ -272,6 +312,14 @@
               "evidence": {
                 "type": "array", "minItems": 1,
                 "items": {"$ref": "#/$defs/evidenceReference"}
+              },
+              "status": {"type": "string", "minLength": 1},
+              "verification_scope": {
+                "type": "array", "minItems": 1, "uniqueItems": true,
+                "items": {"enum": ["retained_evidence", "authoritative_replay", "independent_validation", "human_review"]}
+              },
+              "assertions": {
+                "type": "array", "items": {"$ref": "#/$defs/studyAssertion"}
               }
             }
           }

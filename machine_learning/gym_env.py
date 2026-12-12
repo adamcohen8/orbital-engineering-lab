@@ -40,7 +40,7 @@ except Exception as exc:  # pragma: no cover
     spaces = _FallbackSpaces()
 
 from sim.config import AlgorithmPointer, MonteCarloVariation, SimulationScenarioConfig, scenario_config_from_dict
-from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
+from sim.dynamics.orbit.cr3bp import cr3bp_system
 from sim.flight_software import (
     ControlAxisSample,
     InputEvent,
@@ -49,14 +49,16 @@ from sim.flight_software import (
     PilotInputPayload,
     Quality,
 )
+from sim.flight_software.navigation_reporting import NAVIGATION_STATE_TOPIC
 from sim.runtime_support import (
     _apply_chaser_relative_init_from_target,
     _build_knowledge_base,
     _create_satellite_runtime,
     _deep_set,
+    _earth_impact_policy_for_object,
     _sample_variation,
 )
-from sim.single_run_support import _SatelliteStepper
+from sim.single_run_support import _KnowledgeSynchronizer, _SatelliteStepper
 
 _LEGACY_SATELLITE_GNC_FIELDS = (
     "orbit_control",
@@ -123,9 +125,12 @@ def _enqueue_rl_action(owner: Any, agent_id: str, action_values: dict[str, float
     adapter = owner.action_adapter if hasattr(owner, "action_adapter") else owner.action_adapters_by_agent.get(agent_id)
     if adapter is None:
         adapter = DirectActionAdapter()
-    intent = adapter.adapt(action_values=action_values, env=owner) if hasattr(adapter, "adapt") else adapter(
-        action_values=action_values, env=owner
-    )
+    if type(adapter) is ThrustVectorToPointingAdapter:
+        intent = adapter.adapt(action_values=action_values, env=owner, agent_id=agent_id)
+    elif hasattr(adapter, "adapt"):
+        intent = adapter.adapt(action_values=action_values, env=owner)
+    else:
+        intent = adapter(action_values=action_values, env=owner)
     acceleration = intent.get("thrust_eci_km_s2", intent.get("fallback_thrust_eci_km_s2", (0.0, 0.0, 0.0)))
     values = [0.0 if value is None else float(value) for value in list(acceleration)]
     if len(values) != 3:
@@ -150,6 +155,15 @@ def _enqueue_rl_action(owner: Any, agent_id: str, action_values: dict[str, float
     )
 
 
+def _reset_episode_runtime(owner: GymSimulationEnv | MultiAgentSimulationEnv) -> None:
+    owner.command_decision_hist = defaultdict(list)
+    owner._rl_input_sequence = 0
+    owner._satellite_stepper = _SatelliteStepper(owner)
+    # Gym consumes the current snapshot only, without offline history arrays.
+    owner.knowledge_hist = {}
+    owner._knowledge_synchronizer = _KnowledgeSynchronizer(owner)
+
+
 def _step_agents_with_production_runtime(
     owner: Any,
     action_values_by_agent: dict[str, dict[str, float]],
@@ -165,10 +179,8 @@ def _step_agents_with_production_runtime(
     attitude_substep = max(float(attitude.get("attitude_substep_s", simulator.dt_s) or simulator.dt_s), 1.0e-9)
     owner.sim_substep_s = min(orbit_substep, attitude_substep) if owner.attitude_enabled else orbit_substep
     owner.zero3 = np.zeros(3, dtype=float)
-    if not hasattr(owner, "command_decision_hist"):
-        owner.command_decision_hist = defaultdict(list)
     world_truth = {agent_id: agent.truth for agent_id, agent in owner.agents.items() if agent.active}
-    stepper = _SatelliteStepper(owner)
+    stepper = owner._satellite_stepper
     t_next = owner.current_time_s + float(simulator.dt_s)
     for agent_id, agent in owner.agents.items():
         if not agent.active:
@@ -184,6 +196,69 @@ def _step_agents_with_production_runtime(
             sample_index=owner.step_count + 1,
         )
         agent.truth = result.truth
+    owner._knowledge_synchronizer.update_after_step(
+        world_truth={aid: agent.truth for aid, agent in owner.agents.items() if agent.active},
+        sample_index=owner.step_count + 1,
+        t_s=t_next,
+    )
+
+
+def _belief_snapshot(agents: dict[str, Any]) -> dict[str, Any]:
+    """Read the published navigation estimate at its onboard sample time."""
+    result = {}
+    for aid, agent in agents.items():
+        if not agent.active:
+            continue
+        runtime = agent.flight_software_runtime
+        if runtime is None:
+            if agent.belief is not None:
+                result[aid] = {
+                    "state": np.array(agent.belief.state, dtype=float),
+                    "last_update_t_s": float(agent.belief.last_update_t_s),
+                }
+            continue
+        state = runtime.onboard_state_vector()
+        if state is None:
+            continue
+        record = next(
+            (item for output in reversed(runtime.evidence.outputs) for item in output.telemetry
+             if item.topic == NAVIGATION_STATE_TOPIC),
+            None,
+        )
+        if record is None:
+            continue
+        epoch = next((field.value for field in record.fields if field.name == "state_epoch_ticks"), None)
+        result[aid] = {
+            "state": state,
+            "last_update_t_s": np.nan if epoch is None else epoch * record.generated_at.tick_period_ns * 1.0e-9,
+        }
+    return result
+
+
+def _configured_steps(duration_s: float, dt_s: float) -> int:
+    # Keep the whole-step convention when a decimal quotient such as
+    # 0.3 / 0.1 lands one representable value below an integer.
+    return max(1, int(np.floor(np.nextafter(duration_s / dt_s, np.inf))))
+
+
+def _impacted_agents(owner: GymSimulationEnv | MultiAgentSimulationEnv) -> list[str]:
+    simulator = owner.scenario_cfg.simulator
+    orbit = simulator.dynamics.orbit or {}
+    earth_center = np.zeros(3)
+    if str(orbit.get("model", "")).strip().lower() == "cr3bp":
+        # Match the rotating barycentric coordinates used by _TerminationMonitor.
+        system = cr3bp_system(orbit.get("cr3bp_system", "earth_moon"))
+        earth_center[0] = -system.mu * system.distance_km
+    impacted = []
+    for aid, agent in owner.agents.items():
+        if not agent.active:
+            continue
+        policy = _earth_impact_policy_for_object(simulator.termination, aid)
+        if not policy["earth_impact_enabled"]:
+            continue
+        if np.linalg.norm(agent.truth.position_eci_km - earth_center) <= policy["earth_radius_km"]:
+            impacted.append(aid)
+    return impacted
 
 
 class SupportsActionAdapter(Protocol):
@@ -307,7 +382,9 @@ def _pointer_from_any(spec: Any) -> AlgorithmPointer | None:
 
 
 def _load_callable(spec: Any) -> Any:
-    if spec is None or callable(spec):
+    if spec is None or callable(spec) or any(
+        callable(getattr(spec, method, None)) for method in ("adapt", "compute_reward", "check_termination")
+    ):
         return spec
     pointer = _pointer_from_any(spec)
     if pointer is None or pointer.module is None:
@@ -500,7 +577,10 @@ class ThrustVectorToPointingAdapter:
     throttle_key: str = "throttle"
     align_to_thrust: bool = True
 
-    def adapt(self, *, action_values: dict[str, float], env: GymSimulationEnv) -> dict[str, Any]:
+    def adapt(
+        self, *, action_values: dict[str, float], env: GymSimulationEnv | MultiAgentSimulationEnv,
+        agent_id: str | None = None,
+    ) -> dict[str, Any]:
         direction = np.array(
             [
                 float(action_values.get(f"{self.direction_key_prefix}[0]", 0.0)),
@@ -515,8 +595,8 @@ class ThrustVectorToPointingAdapter:
             thrust = np.zeros(3, dtype=float)
         else:
             direction /= norm
-            controlled = env.agents[env.controlled_agent_id]
-            max_accel = float(controlled.limits["orbital"].max_accel_km_s2)
+            controlled = env.agents[agent_id if agent_id is not None else env.controlled_agent_id]
+            max_accel = float(controlled.flight_software_runtime.stack.config.max_acceleration_m_s2) / 1.0e3
             thrust = direction * throttle * max_accel
         return {
             "fallback_thrust_eci_km_s2": thrust.tolist(),
@@ -650,9 +730,10 @@ class GymSimulationEnv(gym.Env):
             )
         self._observation_probe = runtime_probe
         self._build_agents()
+        _reset_episode_runtime(self)
         dt = float(self.scenario_cfg.simulator.dt_s)
         duration_s = float(self.scenario_cfg.simulator.duration_s)
-        configured_steps = max(1, int(np.floor(duration_s / dt)))
+        configured_steps = _configured_steps(duration_s, dt)
         self.max_steps = int(self.cfg.max_steps) if self.cfg.max_steps is not None else configured_steps
         self.step_count = 0
         self.current_time_s = 0.0
@@ -771,13 +852,11 @@ class GymSimulationEnv(gym.Env):
         terminated = False
         truncated = bool(self.step_count >= self.max_steps)
         info: dict[str, Any] = {}
-        for aid, agent in self.agents.items():
-            radius = float(np.linalg.norm(agent.truth.position_eci_km))
-            if radius <= EARTH_RADIUS_KM:
-                terminated = True
-                info["termination_reason"] = "earth_impact"
-                info["termination_object_id"] = aid
-                break
+        impacted_agents = _impacted_agents(self)
+        if impacted_agents:
+            terminated = True
+            info["termination_reason"] = "earth_impact"
+            info["termination_object_id"] = impacted_agents[0]
         if self.termination_fn is not None:
             checker = self.termination_fn
             if hasattr(checker, "check_termination"):
@@ -808,14 +887,7 @@ class GymSimulationEnv(gym.Env):
 
     def _snapshot(self) -> dict[str, Any]:
         truth = {aid: _snapshot_truth(agent.truth) for aid, agent in self.agents.items() if agent.active}
-        belief = {
-            aid: {
-                "state": np.array(agent.belief.state, dtype=float),
-                "last_update_t_s": float(agent.belief.last_update_t_s),
-            }
-            for aid, agent in self.agents.items()
-            if agent.active and agent.belief is not None
-        }
+        belief = _belief_snapshot(self.agents)
         knowledge: dict[str, Any] = {}
         for aid, agent in self.agents.items():
             if not agent.active or agent.knowledge_base is None:
@@ -945,9 +1017,10 @@ class MultiAgentSimulationEnv:
                 )
         self._observation_probe = runtime_probe
         self._build_agents()
+        _reset_episode_runtime(self)
         dt = float(self.scenario_cfg.simulator.dt_s)
         duration_s = float(self.scenario_cfg.simulator.duration_s)
-        configured_steps = max(1, int(np.floor(duration_s / dt)))
+        configured_steps = _configured_steps(duration_s, dt)
         self.max_steps = int(self.cfg.max_steps) if self.cfg.max_steps is not None else configured_steps
         self.step_count = 0
         self.current_time_s = 0.0
@@ -1070,11 +1143,7 @@ class MultiAgentSimulationEnv:
         terminations = {agent_id: False for agent_id in self.controlled_agent_ids}
         truncations = {agent_id: bool(self.step_count >= self.max_steps) for agent_id in self.controlled_agent_ids}
         infos = {agent_id: {} for agent_id in self.controlled_agent_ids}
-        impacted_agents = []
-        for aid, agent in self.agents.items():
-            radius = float(np.linalg.norm(agent.truth.position_eci_km))
-            if radius <= EARTH_RADIUS_KM:
-                impacted_agents.append(aid)
+        impacted_agents = _impacted_agents(self)
         if impacted_agents:
             for agent_id in self.controlled_agent_ids:
                 terminations[agent_id] = True
@@ -1165,14 +1234,7 @@ class MultiAgentSimulationEnv:
 
     def _snapshot(self) -> dict[str, Any]:
         truth = {aid: _snapshot_truth(agent.truth) for aid, agent in self.agents.items() if agent.active}
-        belief = {
-            aid: {
-                "state": np.array(agent.belief.state, dtype=float),
-                "last_update_t_s": float(agent.belief.last_update_t_s),
-            }
-            for aid, agent in self.agents.items()
-            if agent.active and agent.belief is not None
-        }
+        belief = _belief_snapshot(self.agents)
         knowledge: dict[str, Any] = {}
         for aid, agent in self.agents.items():
             if not agent.active or agent.knowledge_base is None:

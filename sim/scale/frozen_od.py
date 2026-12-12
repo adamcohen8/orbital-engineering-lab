@@ -31,11 +31,14 @@ def _digest(value):
 def _model_identity():
     import oel_rust_orbit
 
+    from sim.rust_orbit_backend import native_extension_path
+
     root = Path(__file__).resolve().parents[2]
     paths = [
         Path(__file__),
         Path(__file__).with_name("store_od.py"),
         Path(oel_rust_orbit.__file__),
+        native_extension_path(),
         root / "sim/rust_ogp_backend.py",
         root / "sim/dynamics/orbit/ogp.py",
         root / "sim/dynamics/orbit/tle.py",

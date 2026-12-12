@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
 
+from sim.config import iter_object_sections
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.plotting.output_context import PlotOutputContext
 from sim.plotting.output_helpers import (
@@ -44,10 +47,26 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
     frame_context = context.frame_context
     mode = context.mode
     out: dict[str, str] = {}
-    if "rocket_ascent_diagnostics" in figure_ids and "rocket" in truth_hist:
+    if not any(name in figure_ids for name in FIGURE_IDS):
+        return out
+    rockets = dict(iter_object_sections(cfg, enabled_only=True, kind="rocket"))
+    if "rocket" in rockets:
+        rocket_id = "rocket"
+    elif len(rockets) == 1:
+        rocket_id = next(iter(rockets))
+    else:
+        return out
+    if rocket_id not in truth_hist:
+        return out
+    if rocket_id != "rocket":
+        # The plot helpers read cfg.rocket, which is the inactive legacy
+        # default when the vehicle has a user-supplied object ID.
+        cfg = replace(cfg, rocket=rockets[rocket_id])
+
+    if "rocket_ascent_diagnostics" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist["rocket"]
+        x = truth_hist[rocket_id]
         r = x[:, 0:3]
         v = x[:, 3:6]
         m = x[:, 13]
@@ -66,7 +85,7 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
                 stage = np.array(rocket_metrics["stage_index"], dtype=float).reshape(-1)[: t_s.size]
             if "throttle_cmd" in rocket_metrics:
                 throttle = np.array(rocket_metrics["throttle_cmd"], dtype=float).reshape(-1)[: t_s.size]
-        a_cmd = np.linalg.norm(np.nan_to_num(thrust_hist.get("rocket", np.zeros((t_s.size, 3))), nan=0.0), axis=1)
+        a_cmd = np.linalg.norm(np.nan_to_num(thrust_hist.get(rocket_id, np.zeros((t_s.size, 3))), nan=0.0), axis=1)
 
         fig, ax = plt.subplots(4, 1, figsize=cap_figsize(11, 11), sharex=True)
 
@@ -114,7 +133,7 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         if mode == "save":
             plt.close(fig)
 
-    if "rocket_gnc_diagnostics" in figure_ids and "rocket" in truth_hist:
+    if "rocket_gnc_diagnostics" in figure_ids:
         import matplotlib.pyplot as plt
 
         def _metric(name: str, default: float = 0.0) -> np.ndarray:
@@ -178,10 +197,10 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         if mode == "save":
             plt.close(fig)
 
-    if "rocket_orbital_elements" in figure_ids and "rocket" in truth_hist:
+    if "rocket_orbital_elements" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist["rocket"]
+        x = truth_hist[rocket_id]
         a_km = np.full(t_s.size, np.nan, dtype=float)
         e = np.full(t_s.size, np.nan, dtype=float)
         for k in range(min(t_s.size, x.shape[0])):
@@ -205,10 +224,10 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         if mode == "save":
             plt.close(fig)
 
-    if "rocket_fuel_remaining" in figure_ids and "rocket" in truth_hist:
+    if "rocket_fuel_remaining" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist["rocket"]
+        x = truth_hist[rocket_id]
         m = np.array(x[:, 13], dtype=float).reshape(-1)
         stack = resolve_rocket_stack(dict(cfg.rocket.specs or {}))
         payload_kg = float((cfg.rocket.specs or {}).get("payload_mass_kg", 150.0))
@@ -235,10 +254,10 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         if mode == "save":
             plt.close(fig)
 
-    if "rocket_mission_timeline" in figure_ids and "rocket" in truth_hist:
+    if "rocket_mission_timeline" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist["rocket"]
+        x = truth_hist[rocket_id]
         target_alt_km, alt_tol_km, ecc_max = _rocket_target_altitude_cfg(cfg)
         alt_km = _rocket_metric_array(rocket_metrics, "altitude_km", t_s.size)
         if not np.any(np.isfinite(alt_km)):
@@ -298,10 +317,10 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         else:
             plt.close(fig)
 
-    if "rocket_downrange_altitude" in figure_ids and "rocket" in truth_hist:
+    if "rocket_downrange_altitude" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist["rocket"]
+        x = truth_hist[rocket_id]
         launch_site = _rocket_launch_site(cfg)
         lat, lon, _ = ground_track_from_eci_history(
             x[:, 0:3],
@@ -346,7 +365,7 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         else:
             plt.close(fig)
 
-    if "rocket_maxq_throttle" in figure_ids and "rocket" in truth_hist:
+    if "rocket_maxq_throttle" in figure_ids:
         import matplotlib.pyplot as plt
 
         q_dyn = _rocket_metric_array(rocket_metrics, "q_dyn_pa", t_s.size, 0.0)
@@ -397,7 +416,7 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         else:
             plt.close(fig)
 
-    if "rocket_tvc_aero_authority" in figure_ids and "rocket" in truth_hist:
+    if "rocket_tvc_aero_authority" in figure_ids:
         import matplotlib.pyplot as plt
 
         tvc = _rocket_metric_array(rocket_metrics, "tvc_gimbal_deg", t_s.size, 0.0)
@@ -451,7 +470,7 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         else:
             plt.close(fig)
 
-    if "rocket_insertion_scorecard" in figure_ids and "rocket" in truth_hist:
+    if "rocket_insertion_scorecard" in figure_ids:
         import matplotlib.pyplot as plt
 
         target_alt_km, alt_tol_km, ecc_max = _rocket_target_altitude_cfg(cfg)

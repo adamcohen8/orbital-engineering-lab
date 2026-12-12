@@ -7,6 +7,7 @@ from typing import Any
 import numpy as np
 
 from sim.aero import (
+    AeroLoads,
     AeroState,
     atmosphere_relative_velocity_eci_km_s,
     compute_aero_load_scalars,
@@ -184,34 +185,31 @@ def locate_reentry_termination_crossing(
     cfg: ReentryConfig,
     object_id: str | None = None,
 ) -> tuple[str, float] | None:
-    """Locate the earliest linearly bracketed threshold crossing in one integration segment."""
+    """Locate the first active crossing, integrating a linear rate for cumulative heat."""
     term = reentry_termination_for_object(cfg, object_id)
     if not bool(term.enabled):
         return None
+    active = float(current.get("active", 0.0)) > 0.5
+    if not active:
+        return None
     candidates: list[tuple[float, str]] = []
+    active_from = 0.0
+    previous_active = float(previous.get("active", 0.0))
+    if not np.isfinite(previous_active):
+        # A newly deployed object has no preceding trajectory to interpolate.
+        active_from = 1.0
+    elif previous_active <= 0.5:
+        previous_altitude = float(previous.get("altitude_km", float("nan")))
+        current_altitude = float(current.get("altitude_km", float("nan")))
+        if np.isfinite(previous_altitude) and np.isfinite(current_altitude) and current_altitude != previous_altitude:
+            active_from = float(np.clip(
+                (float(cfg.begin_altitude_km) - previous_altitude) / (current_altitude - previous_altitude),
+                0.0, 1.0,
+            ))
+        elif bool(term.terminate_on_entry):
+            active_from = 0.5
     if bool(term.terminate_on_entry):
-        a0 = float(previous.get("active", 0.0))
-        a1 = float(current.get("active", 0.0))
-        if a0 <= 0.5 < a1:
-            previous_altitude = float(previous.get("altitude_km", float("nan")))
-            current_altitude = float(current.get("altitude_km", float("nan")))
-            fraction = 0.5
-            if (
-                np.isfinite(previous_altitude)
-                and np.isfinite(current_altitude)
-                and current_altitude != previous_altitude
-            ):
-                fraction = float(
-                    np.clip(
-                        (float(cfg.begin_altitude_km) - previous_altitude)
-                        / (current_altitude - previous_altitude),
-                        0.0,
-                        1.0,
-                    )
-                )
-            candidates.append((fraction, "reentry_entry"))
-        elif a1 > 0.5:
-            candidates.append((0.0, "reentry_entry"))
+        return "reentry_entry", active_from
     checks = (
         ("altitude_km", term.min_altitude_km, "reentry_min_altitude", "le"),
         ("dynamic_pressure_pa", term.max_dynamic_pressure_pa, "reentry_dynamic_pressure", "ge"),
@@ -233,11 +231,22 @@ def locate_reentry_termination_crossing(
         if already:
             candidates.append((0.0, reason))
         elif crossed and v1 != v0:
-            candidates.append((float(np.clip((threshold_f - v0) / (v1 - v0), 0.0, 1.0)), reason))
+            fraction = float(np.clip((threshold_f - v0) / (v1 - v0), 0.0, 1.0))
+            if key == "heat_load_j_m2" and 0.0 < fraction < 1.0 and previous_active > 0.5:
+                start = float(previous.get("heat_rate_w_m2", float("nan")))
+                end = float(current.get("heat_rate_w_m2", float("nan")))
+                if np.isfinite(start) and np.isfinite(end) and min(start, end) >= 0.0 and start != end:
+                    # Invert the trapezoidal integral. The accumulated energy
+                    # fraction differs from elapsed time unless the rate is flat.
+                    scale = max(start, end)
+                    a, b = start / scale, end / scale
+                    rate = np.sqrt((1.0 - fraction) * a * a + fraction * b * b)
+                    fraction = float(fraction * (a + b) / (a + rate))
+            candidates.append((fraction, reason))
     if not candidates:
         return None
     fraction, reason = min(candidates, key=lambda item: item[0])
-    return reason, fraction
+    return reason, max(active_from, fraction)
 
 
 def radial_altitude_km(r_eci_km: np.ndarray) -> float:
@@ -254,8 +263,14 @@ def atmospheric_flow_for_state(
         model = str(model or cfg.atmosphere_model or env.get("atmosphere_model", "ussa1976")).lower()
         atmosphere = atmosphere_state_from_model(model, np.array(r_eci_km, dtype=float), float(t_s), env=env)
         rho = float(max(atmosphere.get("density_kg_m3", 0.0), 0.0))
+        sound = atmosphere.get("sound_speed_m_s")
     else:
         rho = float(max(float(density_override), 0.0))
+        sound = env.get("sound_speed_m_s")
+    # The mission adapter perturbs each resolved density, including RK stages
+    # and thermal midpoints, without freezing density across a full interval.
+    if "_aero_density_scale" in env:
+        rho *= env["_aero_density_scale"]
     omega_raw = env.get("drag_earth_rotation_rad_s", EARTH_ROT_RATE_RAD_S)
     v_rel = atmosphere_relative_velocity_eci_km_s(
         r_eci_km,
@@ -276,7 +291,7 @@ def atmospheric_flow_for_state(
         _numeric_backend=cfg.numeric_backend,
     )
     v_rel_m_s = v_rel * 1000.0
-    return AeroState.from_air_velocity(rho, v_rel_m_s)
+    return AeroState.from_air_velocity(rho, v_rel_m_s, sound_speed_m_s=sound)
 
 
 def reentry_metrics_for_state(
@@ -396,6 +411,7 @@ def record_atmospheric_sample(
     *, altitude_km: float, entry_active: bool, flow: AeroState | None,
     props: ReentryObjectProperties, cfg: ReentryConfig, dt_s: float, index: int,
     entry: dict[str, np.ndarray] | None, heating: dict[str, np.ndarray] | None,
+    table_loads: AeroLoads | None = None,
 ) -> None:
     """Write sample-aligned values; each history accumulates over its own window."""
     if entry is not None:
@@ -410,13 +426,29 @@ def record_atmospheric_sample(
     # when both observers are active at the same sample.
     primary = entry if entry_active else heating
     previous_rate = primary["heat_rate_w_m2"][index - 1] if index else None
-    first_sample = previous_rate is None or not np.isfinite(previous_rate)
+    # Preserve the entry-window convention for an existing inactive vehicle.
+    # A missing sample has no interval to integrate before deployment.
+    if entry_active:
+        first_sample = not index or not np.isfinite(entry["active"][index - 1])
+    else:
+        first_sample = previous_rate is None or not np.isfinite(previous_rate)
     metrics = atmospheric_metrics_for_flow(
-        flow, props, cfg, dt_s=0.0 if not entry_active and first_sample else dt_s,
+        flow, props, cfg, dt_s=0.0 if first_sample else dt_s,
         previous_heat_load_j_m2=primary["heat_load_j_m2"][index - 1] if index else 0.0,
         previous_heat_rate_w_m2=previous_rate,
     )
     if entry_active:
+        if table_loads is not None:
+            # The table owns the applied aerodynamic force, including side force.
+            # Keep the selected backend's heat integral and pressure diagnostics.
+            drag = float(np.linalg.norm(table_loads.drag_eci_n)) / props.mass_kg
+            lift = float(np.linalg.norm(table_loads.lift_eci_n)) / props.mass_kg
+            metrics.update(
+                drag_decel_m_s2=drag,
+                lift_accel_m_s2=lift,
+                lift_to_drag=lift / drag if drag > 0.0 else float("nan"),
+                g_load=float(np.linalg.norm(table_loads.force_eci_n)) / (props.mass_kg * G0_M_S2),
+            )
         for key, value in metrics.items():
             entry[key][index] = value
     if heating is not None:

@@ -124,12 +124,15 @@ class PPOLightningModule(LightningModule):
         roll = self._collect_rollouts()
         obs = torch.from_numpy(roll["obs"]).float().to(self.device)
         act_torque_raw = torch.from_numpy(roll["act_torque_raw"]).float().to(self.device)
-        act_thrust = torch.from_numpy(roll["act_thrust"]).float().to(self.device)
+        # Bernoulli logits have shape (batch,). A column of actions would
+        # broadcast to every state in the minibatch.
+        act_thrust = torch.from_numpy(roll["act_thrust"]).float().to(self.device).reshape(-1)
         old_logp = torch.from_numpy(roll["logp"]).float().to(self.device)
         adv = torch.from_numpy(roll["adv"]).float().to(self.device)
         ret = torch.from_numpy(roll["ret"]).float().to(self.device)
 
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        if adv.numel() > 1:
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         n = obs.shape[0]
         mb = min(self.cfg.minibatch_size, n)
         last_loss = torch.tensor(0.0, device=self.device)
@@ -143,7 +146,7 @@ class PPOLightningModule(LightningModule):
                 dist_torque = Normal(mu, std)
                 dist_thrust = Bernoulli(logits=thrust_logits)
                 logp_t = dist_torque.log_prob(act_torque_raw[idx]).sum(dim=1)
-                logp_b = dist_thrust.log_prob(act_thrust[idx]).squeeze(-1)
+                logp_b = dist_thrust.log_prob(act_thrust[idx])
                 logp = logp_t + logp_b
 
                 ratio = torch.exp(logp - old_logp[idx])

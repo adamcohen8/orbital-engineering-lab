@@ -240,6 +240,8 @@ def run_exact_impulse_apsis(
     try:
         applied = engine.apply_impulse("vehicle", result["delta_v_eci_m_s"], maneuver_id="target_impulse")
         while float(engine.t_s[engine.current_index]) < event_time - 1.0e-9:
+            if engine.done:
+                raise RuntimeError(f"Impulse replay ended before the planned {kind} event")
             now = float(engine.t_s[engine.current_index])
             engine.step(dt_s=min(10.0, event_time - now))
         event_index = engine.current_index

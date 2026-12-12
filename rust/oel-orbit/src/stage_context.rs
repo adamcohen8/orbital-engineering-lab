@@ -315,7 +315,10 @@ impl NativeStageContext {
         {
             return Err(error("invalid stage context specification"));
         }
-        if density_body_inputs && !codes.iter().any(|code| matches!(code, 3 | 4 | 5)) {
+        if density_body_inputs
+            && !codes.iter().any(|code| matches!(code, 3 | 4 | 5))
+            && !(codes.contains(&2) && body_mode == 1 && density_mode == 2)
+        {
             return Err(error(
                 "density body inputs require SRP or third-body forces",
             ));
@@ -383,6 +386,10 @@ impl NativeStageContext {
             .try_into()
             .map_err(|_| error("stage state must have six values"))?;
         Ok(self.flat(py, t, state)?.to_vec())
+    }
+    #[staticmethod]
+    fn supports_drag_only_solar_time() -> bool {
+        true
     }
     #[staticmethod]
     fn supports_density_body_inputs() -> bool {
@@ -476,7 +483,8 @@ impl NativeStageContext {
         }
         let mut row = [0.; 19];
         row[..9].copy_from_slice(&IDENTITY);
-        if self.codes.iter().any(|x| matches!(x, 3 | 4 | 5)) {
+        let body_forces = self.codes.iter().any(|x| matches!(x, 3 | 4 | 5));
+        if body_forces || self.density_body_inputs {
             let cached = self.bodies.lock().unwrap().get(t);
             let bodies = if let Some(bodies) = cached {
                 bodies
@@ -644,6 +652,10 @@ impl NativeStageContext {
                 mtv(&rot, std::array::from_fn(|a| vel[a] + rate[a]))
             };
             row[10..13].copy_from_slice(&relative);
+        }
+        if !body_forces && self.density_body_inputs {
+            // Preserve the public stage row for a drag-only plan.
+            row[13..19].fill(0.);
         }
         Ok(row)
     }

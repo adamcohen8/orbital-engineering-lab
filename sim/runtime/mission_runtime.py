@@ -28,6 +28,11 @@ def _deploy_from_rocket(agent: AgentRuntime, rocket: AgentRuntime, t_next: float
     inactive_truth = agent.truth
     mass_kg = float(inactive_truth.mass_kg) if inactive_truth is not None else 200.0
     resource_state = inactive_truth.resource_state if inactive_truth is not None else None
+    if resource_state is not None:
+        resource_state = {**resource_state, "time_s": float(t_next)}
+        for key in resource_state:
+            if key.startswith("thermal_node.") and key.endswith(".peak_time_s"):
+                resource_state[key] = float(t_next)
     agent.truth = StateTruth(
         position_eci_km=np.array(rs.position_eci_km, dtype=float),
         velocity_eci_km_s=np.array(rs.velocity_eci_km_s, dtype=float) + dv_eci_km_s,
@@ -35,7 +40,7 @@ def _deploy_from_rocket(agent: AgentRuntime, rocket: AgentRuntime, t_next: float
         angular_rate_body_rad_s=np.array(rs.angular_rate_body_rad_s, dtype=float),
         mass_kg=mass_kg,
         t_s=t_next,
-        resource_state=None if resource_state is None else {**resource_state, "time_s": float(t_next)},
+        resource_state=resource_state,
     )
     if agent.belief is not None and agent.belief.state.size >= 13:
         agent.belief = StateBelief(

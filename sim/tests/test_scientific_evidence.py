@@ -13,6 +13,7 @@ import pytest
 
 from sim.reporting.review_store import _create_schema, refresh_review_schema, write_single_run_review_store
 from sim.review import ReviewWorkspace, read_scientific_evidence, scientific_evidence
+from sim.review.slice import create_review_slice, query_review_slice
 
 
 @pytest.fixture
@@ -195,6 +196,214 @@ def test_scientific_evidence_reads_resource_quantities_without_sample_index(save
     )
     assert by_index["status"] == "unavailable"
     assert by_index["blocker"]["code"] == "sample_index_unavailable"
+
+
+def test_scientific_evidence_selects_thermal_component_ledgers_by_identity(saved):
+    db = saved / "review/run.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE spacecraft_thermal_nodes ("
+            "object_id TEXT, time_s REAL, node_id TEXT, temperature_k REAL, "
+            "internal_heat_w REAL, absorbed_heat_w REAL, conducted_heat_w REAL, "
+            "radiated_heat_w REAL, stored_heat_w REAL, applied_heat_w REAL, "
+            "peak_temperature_k REAL, peak_time_s REAL, "
+            "PRIMARY KEY(object_id, time_s, node_id))"
+        )
+        conn.executemany(
+            "INSERT INTO spacecraft_thermal_nodes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                ("target", 0.0, "core", 290.0, 2.0, 3.0, -1.0, 4.0, 0.5, 0.0, 290.0, 0.0),
+                ("target", 7.0, "core", 295.0, 2.0, 3.0, -1.0, 4.0, 0.5, 1.0, 295.0, 7.0),
+                ("target", 0.0, "skin", 280.0, 1.0, 2.0, -0.5, 3.0, 0.2, 0.0, 280.0, 0.0),
+                ("target", 7.0, "skin", 283.0, 1.0, 2.0, -0.5, 3.0, 0.2, 0.5, 283.0, 7.0),
+            ],
+        )
+        conn.execute(
+            "CREATE TABLE spacecraft_thermal_faces ("
+            "object_id TEXT, time_s REAL, face_id TEXT, area_m2 REAL, "
+            "applied_flux_w_m2 REAL, applied_heat_w REAL, applied_heat_energy_j REAL, "
+            "PRIMARY KEY(object_id, time_s, face_id))"
+        )
+        conn.executemany(
+            "INSERT INTO spacecraft_thermal_faces VALUES (?, ?, ?, ?, ?, ?, ?)",
+            [("target", 0.0, "panel", 2.5, 0.0, 0.0, 0.0),
+             ("target", 7.0, "panel", 2.5, 20.0, 50.0, 350.0)],
+        )
+    refresh_review_schema(db)
+
+    missing = read_scientific_evidence(
+        saved,
+        {"operation": "exact", "object_id": "target", "quantity_ids": ["thermal_node_temperature_k"], "time_s": 7.0},
+    )
+    assert missing["status"] == "unavailable"
+    assert missing["blocker"]["code"] == "component_ambiguous"
+
+    node = read_scientific_evidence(
+        saved,
+        {
+            "operation": "exact", "object_id": "target", "component_id": "core",
+            "quantity_ids": ["thermal_node_temperature_k", "thermal_node_radiated_heat_w"], "time_s": 7.0,
+        },
+    )
+    assert node["status"] == "available"
+    assert node["rows"][0]["component_id"] == "core"
+    assert node["rows"][0]["temperature_k"] == pytest.approx(295.0)
+    assert node["rows"][0]["radiated_heat_w"] == pytest.approx(4.0)
+    assert node["quantities"]["thermal_node_temperature_k"]["identity_kind"] == "thermal_node"
+    assert node["quantities"]["thermal_node_temperature_k"]["recorded_unit"] == "K"
+
+    peak = read_scientific_evidence(
+        saved,
+        {
+            "operation": "extremum", "object_id": "target", "component_id": "core",
+            "quantity_ids": ["thermal_node_temperature_k"], "direction": "max", "tie": "later",
+        },
+    )
+    assert peak["status"] == "available"
+    assert peak["rows"][0]["component_id"] == "core"
+    assert peak["rows"][0]["temperature_k"] == pytest.approx(295.0)
+    assert peak["sampling"]["component_id"] == "core"
+
+    face = read_scientific_evidence(
+        saved,
+        {
+            "operation": "exact", "object_id": "target", "component_id": "panel",
+            "quantity_ids": ["thermal_face_area_m2", "thermal_face_applied_flux_w_m2"], "time_s": 7.0,
+        },
+    )
+    assert face["status"] == "available"
+    assert face["rows"][0]["component_id"] == "panel"
+    assert face["rows"][0]["area_m2"] == pytest.approx(2.5)
+    assert face["quantities"]["thermal_face_area_m2"]["recorded_unit"] == "m^2"
+    assert face["quantities"]["thermal_face_applied_flux_w_m2"]["recorded_unit"] == "W/m^2"
+
+    with sqlite3.connect(db) as conn:
+        conn.executemany("INSERT INTO time_samples(sample_index, time_s) VALUES (?, ?)", [(0, 0.0), (1, 7.0)])
+    sliced = saved.parent / "thermal-slice"
+    create_review_slice(saved, sliced, start_s=0.0, end_s=7.0, object_ids=["target"], families=["state"])
+    slice_rows = query_review_slice(
+        sliced,
+        "SELECT object_id, time_s, node_id, temperature_k FROM spacecraft_thermal_nodes "
+        "WHERE time_s = 7.0 ORDER BY object_id, time_s, node_id",
+    ).rows
+    assert slice_rows == [{
+        "object_id": "target", "time_s": 7.0, "node_id": "core", "temperature_k": 295.0,
+    }, {
+        "object_id": "target", "time_s": 7.0, "node_id": "skin", "temperature_k": 283.0,
+    }]
+
+
+def test_scientific_evidence_exposes_atmospheric_heating_resource_ledger(saved):
+    db = saved / "review/run.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE spacecraft_resources ("
+            "object_id TEXT, time_s REAL, atmospheric_heat_rate_w_m2 REAL, "
+            "atmospheric_heat_w REAL, atmospheric_heat_energy_j REAL, "
+            "atmospheric_heat_load_j_m2 REAL, PRIMARY KEY(object_id, time_s))"
+        )
+        conn.executemany(
+            "INSERT INTO spacecraft_resources VALUES ('target', ?, ?, ?, ?, ?)",
+            [(0.0, 0.0, 0.0, 0.0, 0.0), (7.0, 30.0, 12.0, 84.0, 210.0)],
+        )
+    refresh_review_schema(db)
+
+    exact = read_scientific_evidence(
+        saved,
+        {
+            "operation": "exact",
+            "object_id": "target",
+            "quantity_ids": [
+                "resource_atmospheric_heat_rate_w_m2",
+                "resource_atmospheric_heat_energy_j",
+            ],
+            "time_s": 7.0,
+        },
+    )
+    assert exact["status"] == "available"
+    assert exact["rows"][0]["atmospheric_heat_rate_w_m2"] == pytest.approx(30.0)
+    assert exact["rows"][0]["atmospheric_heat_energy_j"] == pytest.approx(84.0)
+    assert exact["quantities"]["resource_atmospheric_heat_rate_w_m2"]["recorded_unit"] == "W/m^2"
+    assert exact["quantities"]["resource_atmospheric_heat_energy_j"]["recorded_unit"] == "J"
+
+    energy_id = "resource_atmospheric_heat_energy_j"
+    delta = read_scientific_evidence(saved, {
+        "operation": "difference", "object_id": "target", "quantity_ids": [energy_id],
+        "time_s": 7.0, "output_units": "J", "order": "reference_minus_saved",
+        "reference": {"source": "unit test", "object_id": "target", "quantity_id": energy_id,
+                      "value": 1.0, "units": "Wh", "epoch_jd_utc": exact["rows"][0]["epoch_jd_utc"]},
+    })
+    assert delta["rows"][0]["difference"] == pytest.approx(3600 - 84)
+
+    peak = read_scientific_evidence(
+        saved,
+        {
+            "operation": "extremum",
+            "object_id": "target",
+            "quantity_ids": ["resource_atmospheric_heat_load_j_m2"],
+            "direction": "max",
+            "tie": "later",
+        },
+    )
+    assert peak["status"] == "available"
+    assert peak["rows"][0]["atmospheric_heat_load_j_m2"] == pytest.approx(210.0)
+
+    from sim.review.queries import SAVED_REVIEW_QUERIES
+
+    with ReviewWorkspace.open(saved) as workspace:
+        timeline = workspace.query(
+            SAVED_REVIEW_QUERIES["spacecraft_atmospheric_heating_timeline"].for_workspace(workspace).sql
+        )
+        assert timeline.rows[-1]["atmospheric_heat_energy_j"] == pytest.approx(84.0)
+
+
+def test_atmospheric_heating_quantity_remains_unavailable_on_legacy_resource_table(saved):
+    db = saved / "review/run.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE spacecraft_resources (object_id TEXT, time_s REAL, temperature_k REAL, "
+            "PRIMARY KEY(object_id, time_s))"
+        )
+        conn.execute("INSERT INTO spacecraft_resources VALUES ('target', 0.0, 290.0)")
+    refresh_review_schema(db)
+    result = read_scientific_evidence(
+        saved,
+        {
+            "operation": "exact",
+            "object_id": "target",
+            "quantity_ids": ["resource_atmospheric_heat_w"],
+            "time_s": 0.0,
+        },
+    )
+    assert result["status"] == "unavailable"
+    assert result["quantities"]["resource_atmospheric_heat_w"]["availability"] == "column_unavailable"
+
+    from sim.review.queries import SAVED_REVIEW_QUERIES
+
+    with ReviewWorkspace.open(saved) as workspace:
+        for name in (
+            "spacecraft_atmospheric_heating_timeline",
+            "spacecraft_atmospheric_heating_extrema",
+        ):
+            query = SAVED_REVIEW_QUERIES[name].for_workspace(workspace)
+            rows = workspace.query(query.sql).rows
+            assert rows
+            fields = (
+                (
+                    "atmospheric_heat_rate_w_m2",
+                    "atmospheric_heat_w",
+                    "atmospheric_heat_energy_j",
+                    "atmospheric_heat_load_j_m2",
+                )
+                if name.endswith("timeline")
+                else (
+                    "maximum_atmospheric_heat_rate_w_m2",
+                    "maximum_atmospheric_heat_w",
+                    "final_atmospheric_heat_energy_j",
+                    "final_atmospheric_heat_load_j_m2",
+                )
+            )
+            assert all(row[field] is None for row in rows for field in fields)
 
 
 def test_scientific_evidence_keeps_external_unit_conflicts_visible(saved):
@@ -398,3 +607,9 @@ def test_native_planetary_difference_requires_and_checks_coordinate_identity(tmp
     assert result["status"] == "available"
     assert result["rows"][0]["difference"] == 100000.0
     assert result["rows"][0]["difference_units"] == "m"
+
+
+def test_all_registered_quantities_have_difference_units():
+    from sim.review.scientific import _UNITS, QUANTITIES
+
+    assert {quantity.units for quantity in QUANTITIES.values()} <= set(_UNITS)

@@ -295,12 +295,12 @@ def local_nadir_frame_sensor_from_eci(state_eci_km_km_s: Sequence[float]) -> np.
     if state.shape != (6,) or not np.all(np.isfinite(state)):
         raise ValueError("A local nadir frame requires one finite Cartesian state.")
     position_norm = float(np.linalg.norm(state[:3]))
-    if position_norm <= 0.0:
+    if not math.isfinite(position_norm) or position_norm <= 0.0:
         raise ValueError("A local nadir frame requires nonzero position.")
     z_axis = -state[:3] / position_norm
     along_track = state[3:] - float(state[3:] @ z_axis) * z_axis
     along_track_norm = float(np.linalg.norm(along_track))
-    if along_track_norm <= 1.0e-12:
+    if not math.isfinite(along_track_norm) or along_track_norm <= 1.0e-12:
         raise ValueError("A local nadir frame requires velocity transverse to position.")
     along_track /= along_track_norm
     # Public hard-FOV mounting semantics are +X cross-track, +Y along-track,
@@ -319,15 +319,22 @@ def sensor_frame_and_gimbal_vector(
 ) -> tuple[np.ndarray, np.ndarray, float]:
     state = np.asarray(state_eci_km_km_s, dtype=float)
     target = np.asarray(target_eci_km, dtype=float)
+    if target.shape != (3,) or not np.all(np.isfinite(target)):
+        raise ValueError("Pointing requires a finite three-component target position.")
+    if pointing_mode not in ("nadir_fixed", "target_track_gimbal"):
+        raise ValueError("Unsupported pointing mode.")
     local = local_nadir_frame_sensor_from_eci(state)
-    line_of_sight = target - state[:3]
-    line_of_sight /= float(np.linalg.norm(line_of_sight))
-    gimbal_vector = local @ line_of_sight
-    gimbal_angle = math.acos(float(np.clip(gimbal_vector[2], -1.0, 1.0)))
     if pointing_mode == "nadir_fixed":
         # The target may be off boresight while still inside a fixed sensor's
         # hard FOV.  A fixed mounting commands no gimbal motion.
         return local, np.array([0.0, 0.0, 1.0], dtype=float), 0.0
+    line_of_sight = target - state[:3]
+    distance = float(np.linalg.norm(line_of_sight))
+    if not math.isfinite(distance) or distance <= 0.0:
+        raise ValueError("Target tracking requires a distinct finite target position.")
+    line_of_sight /= distance
+    gimbal_vector = local @ line_of_sight
+    gimbal_angle = math.acos(float(np.clip(gimbal_vector[2], -1.0, 1.0)))
     z_axis = line_of_sight
     x_axis = local[0] - float(local[0] @ z_axis) * z_axis
     x_norm = float(np.linalg.norm(x_axis))

@@ -99,6 +99,7 @@ def _build_orbit_propagator(
     scenario_uses_aerodynamic_lift: bool | None = None,
     radiation_area_m2: float | None = None,
     force_models: list[AlgorithmPointer] | None = None,
+    table_aero: bool = False,
 ) -> OrbitPropagator:
     orbit = dict(cfg.simulator.dynamics.get("orbit", {}) or {})
     acceleration = dict(getattr(cfg.simulator, "acceleration", {}) or {})
@@ -168,7 +169,7 @@ def _build_orbit_propagator(
             acceleration_mode=str(acceleration.get("mode", "off")),
             pole_tide=bool(tides.get("pole_tide", True)),
         ))
-    if bool(orbit.get("drag", False)):
+    if bool(orbit.get("drag", False)) and not table_aero:
         plugins.append(drag_plugin)
         uses_aerodynamic_lift = (
             _scenario_uses_aerodynamic_lift(cfg)
@@ -312,10 +313,17 @@ def _create_satellite_runtime(
     )
     from sim.spacecraft_resources import SpacecraftResources
 
-    resource_model = SpacecraftResources.from_specs(specs, geometry=geometry_area_profile)
+    resource_model = SpacecraftResources.from_specs(
+        specs, geometry=geometry_area_profile, dynamics=cfg.simulator.dynamics,
+    )
     if resource_model is not None:
-        truth.resource_state = resource_model.initial_state()
+        truth.resource_state = resource_model.initial_state(truth.t_s)
+    table = None
+    if "coefficient_table" in (specs.get("aero") or {}):
+        from sim.aero.tables import CoefficientTable
+        table = CoefficientTable.from_spec(specs["aero"]["coefficient_table"])
     dynamics = OrbitalAttitudeDynamics(
+        coefficient_table=table, aero_center_body_m=tuple(center_of_mass_body_m),
         resource_model=resource_model,
         mu_km3_s2=EARTH_MU_KM3_S2,
         inertia_kg_m2=inertia_kg_m2,
@@ -340,6 +348,7 @@ def _create_satellite_runtime(
             radiation_area_m2=srp_area_m2,
             scenario_uses_aerodynamic_lift=scenario_uses_aerodynamic_lift,
             force_models=agent_cfg.force_models,
+            table_aero=table is not None,
         ),
         acceleration_mode=str(acceleration.get("mode", "off") or "off"),
     )

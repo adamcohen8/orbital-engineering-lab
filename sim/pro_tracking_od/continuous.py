@@ -21,9 +21,11 @@ import numpy as np
 from sim.estimation.augmented_dynamics import AugmentedONPDynamics, AugmentedParameter, canonical_digest
 from sim.estimation.covariance import validate_covariance
 from sim.estimation.maneuver_detection import chi_square_threshold
+from sim.estimation.partitioning import validate_selected_observations
 from sim.estimation.sequential_od import SequentialODConfig, run_sequential_orbit_od
 from sim.estimation.tracking_measurements import TrackingMeasurementModel
 from sim.observations import ObservationPacket
+from sim.rust_orbit_backend import native_extension_path
 from sim.utils.io import sha256_regular_file_nofollow
 
 SCHEMA = "oel.tracking_od_continuous.v1"
@@ -42,10 +44,6 @@ def file_sha(path):
 
 def source_identity():
     files = [
-        ROOT / "estimation" / name
-        for name in ("augmented_dynamics.py", "tracking_measurements.py", "sequential_od.py", "covariance.py")
-    ]
-    files += [
         Path(__file__),
         ROOT / "slr_tracking.py",
         ROOT / "pro_slr_od/media.py",
@@ -53,6 +51,8 @@ def source_identity():
         ROOT / "pro_tracking_od/batch.py",
         ROOT / "pro_tracking_od/slr_inputs.py",
         ROOT / "pro_tracking_od/__main__.py",
+        ROOT / "rust_orbit_backend.py",
+        ROOT / "rust_estimation_backend.py",
         ROOT / "utils/io.py",
     ]
     files += sorted((ROOT / "estimation").glob("*.py"))
@@ -62,10 +62,16 @@ def source_identity():
     files += [ROOT / "runtime/satellite_factory.py"]
     result = {str(p.relative_to(ROOT.parent)): file_sha(p) for p in files}
     try:
-        native = Path(importlib.import_module("oel_rust_orbit").__file__)
-        result["native"] = file_sha(native)
+        package = importlib.import_module("oel_rust_orbit")
     except ImportError:
         pass
+    else:
+        # Package wheels expose a Python shim at __file__. Verify the loaded
+        # binary as well, since different builds can share that same shim.
+        native = native_extension_path()
+        result["native"] = file_sha(native)
+        if Path(package.__file__).resolve() != native:
+            result["native_package"] = file_sha(package.__file__)
     return {"files": result, "python": sys.version, "numpy": np.__version__, "platform": platform.platform()}
 
 
@@ -172,16 +178,37 @@ def normalize_rows(rows):
     return sorted(by_id.values(), key=lambda r: (r["time_s"], r["measurement_id"])), duplicates
 
 
+def _covariances_by_epoch(raw):
+    if not isinstance(raw, Mapping):
+        raise ValueError("epoch_covariances must be a mapping keyed by epoch seconds")
+    result = {}
+    for key, value in raw.items():
+        try:
+            epoch = float(key)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("epoch covariance key must be a finite epoch in seconds") from exc
+        if not np.isfinite(epoch) or epoch < 0 or isinstance(key, bool) or value is None:
+            raise ValueError("epoch covariance requires a finite nonnegative epoch and a matrix")
+        name = str(epoch if epoch else 0.0)
+        if name in result:
+            raise ValueError("duplicate epoch covariance keys for the same measurement time")
+        result[name] = value
+    return result
+
+
 def epoch_rows(rows, *, independent, epoch_covariances):
+    covariances = _covariances_by_epoch(epoch_covariances)
     groups = []
     for row in rows:
         if not groups or groups[-1]["time_s"] != row["time_s"]:
             groups.append({"time_s": row["time_s"], "epoch_rows": [], "independent_measurements": independent})
         groups[-1]["epoch_rows"].append(row)
     for group in groups:
-        key = str(float(group["time_s"]))
-        if key in epoch_covariances:
-            group["epoch_covariance"] = epoch_covariances[key]
+        key = str(float(group["time_s"]) or 0.0)
+        if key in covariances:
+            group["epoch_covariance"] = covariances.pop(key)
+    if covariances:
+        raise ValueError("epoch covariance does not match a supplied measurement time")
     return groups
 
 
@@ -270,6 +297,7 @@ def validate_problem(problem):
     )
     source_digests = {r["sha256"] for r in problem.get("sources", [])}
     for row in rows:
+        validate_selected_observations((row,), fitting=row["time_s"] <= problem["fit_through_s"])
         for entry in row.get("corrections", {}).values():
             if entry.get("status") in {"applied", "model"} and entry.get("source_sha256") not in source_digests:
                 raise ValueError("correction provenance must bind a retained source file")
@@ -299,26 +327,66 @@ def run_continuous_tracking_od(problem, output_dir, *, append=False):
         lock.unlink()
 
 
+def _verified_revision(directory, *, pointer=None):
+    """Validate retained receipts before consuming or publishing a revision."""
+    manifest = json.loads((directory / "manifest.json").read_text())
+    if not isinstance(manifest, dict):
+        raise ValueError("invalid tracking manifest receipt")
+    if pointer is not None and canonical_digest(pointer) != canonical_digest(manifest):
+        raise ValueError("tracking manifest receipt does not match current.json")
+    index = manifest.get("index")
+    if (
+        manifest.get("schema") != SCHEMA
+        or type(index) is not int
+        or index < 0
+        or directory.name != f"revision-{index:06d}"
+        or manifest.get("revision") != directory.name
+    ):
+        raise ValueError("tracking revision identity mismatch")
+    problem = json.loads((directory / "problem.json").read_text())
+    if canonical_digest(problem) != manifest.get("problem_sha256"):
+        raise ValueError("prior tracking problem receipt mismatch")
+    if file_sha(directory / "filter_checkpoint.json") != manifest.get("checkpoint_sha256"):
+        raise ValueError("checkpoint source receipt mismatch")
+    if file_sha(directory / "result.json") != manifest.get("result_sha256"):
+        raise ValueError("replay result receipt mismatch")
+    if file_sha(directory / "filter/review/run.sqlite") != manifest.get("review_sha256"):
+        raise ValueError("review-store receipt mismatch")
+    return manifest, problem
+
+
+def _published_revision(root):
+    pointer = json.loads((root / "current.json").read_text())
+    index = pointer.get("index") if isinstance(pointer, dict) else None
+    if type(index) is not int or index < 0:
+        raise ValueError("invalid tracking revision index")
+    return _verified_revision(root / f"revision-{index:06d}", pointer=pointer)
+
+
 def _run_locked(problem, root, *, append):
     current = root / "current.json"
     previous = None
     if current.exists():
         if not append:
             raise ValueError("existing tracking ledger requires explicit append")
-        previous = json.loads(current.read_text())
-        prior_dir = root / previous["revision"]
-        old = json.loads((prior_dir / "problem.json").read_text())
-        if canonical_digest(old) != previous["problem_sha256"]:
-            raise ValueError("prior tracking problem receipt mismatch")
+        previous, old = _published_revision(root)
         if source_identity() != previous["sources"]:
             raise ValueError("estimation source/runtime drift; freeze a new candidate")
-        immutable = set(old) - {"measurements", "closed_through_s", "events", "epoch_covariances", "sources"}
+        mutable = {"measurements", "closed_through_s", "events", "epoch_covariances", "sources"}
+        immutable = (set(old) | set(problem)) - mutable
+        defaults = {"analysis_mode": "frozen_holdout", "gate_probability": 0.999,
+                    "frame_model": "simple", "parameters": []}
         if old.get("analysis_mode") == "continuous":
             immutable.discard("fit_through_s")
             if problem["fit_through_s"] < old["fit_through_s"]:
                 raise ValueError("continuous fit boundary cannot move backwards")
-        if any(canonical_digest(problem.get(k)) != canonical_digest(old[k]) for k in immutable):
+        if any(canonical_digest(problem.get(k, defaults.get(k))) != canonical_digest(old.get(k, defaults.get(k)))
+               for k in immutable):
             raise ValueError("append cannot change initial conditions, physics, parameters, fit boundary or gates")
+        old_events = [e for e in old.get("events", []) if e["time_s"] <= old["closed_through_s"]]
+        new_events = [e for e in problem.get("events", []) if e["time_s"] <= old["closed_through_s"]]
+        if canonical_digest(old_events) != canonical_digest(new_events):
+            raise ValueError("append cannot change the event digest for closed epochs")
         old_rows, _ = normalize_rows(old["measurements"])
         new_rows, _ = normalize_rows(problem["measurements"])
         known = {r["measurement_id"]: r for r in old_rows}
@@ -332,9 +400,9 @@ def _run_locked(problem, root, *, append):
             {canonical_digest(r): r for r in old.get("sources", []) + problem.get("sources", [])}.values()
         )
         # Epoch covariance for closed epochs cannot be rewritten or omitted.
-        merged = dict(old.get("epoch_covariances", {}))
-        for k, v in problem.get("epoch_covariances", {}).items():
-            if k in merged and canonical_digest(v) != canonical_digest(merged[k]):
+        merged = _covariances_by_epoch(old.get("epoch_covariances", {}))
+        for k, v in _covariances_by_epoch(problem.get("epoch_covariances", {})).items():
+            if float(k) <= old["closed_through_s"] and (k not in merged or canonical_digest(v) != canonical_digest(merged[k])):
                 raise ValueError("cannot change processed epoch covariance")
             merged[k] = v
         problem["epoch_covariances"] = merged
@@ -346,13 +414,11 @@ def _run_locked(problem, root, *, append):
     if (root / revision).exists():
         # Recover a completed revision whose atomic pointer was not yet published.
         completed = root / revision
-        manifest = json.loads((completed / "manifest.json").read_text())
+        manifest, _ = _verified_revision(completed)
         if (
             manifest["problem_sha256"] != canonical_digest(problem)
             or manifest["sources"] != source_identity()
             or manifest["parent"] != (None if previous is None else canonical_digest(previous))
-            or manifest["result_sha256"] != file_sha(completed / "result.json")
-            or manifest["checkpoint_sha256"] != file_sha(completed / "filter_checkpoint.json")
         ):
             raise ValueError("unpublished revision identity mismatch; retain for inspection")
         write(root / "current.next.json", manifest)
@@ -360,7 +426,8 @@ def _run_locked(problem, root, *, append):
         return json.loads((completed / "result.json").read_text())
     recovering = stage.exists()
     if recovering:
-        if json.loads((stage / "build_identity.json").read_text()) != build_identity:
+        if (json.loads((stage / "build_identity.json").read_text()) != build_identity
+                or canonical_digest(json.loads((stage / "problem.json").read_text())) != build_identity["problem_sha256"]):
             raise ValueError("incomplete revision request/source drift; preserve and use a new output")
     else:
         stage.mkdir(exist_ok=False)
@@ -369,8 +436,6 @@ def _run_locked(problem, root, *, append):
     checkpoint = stage / "filter_checkpoint.json"
     if previous and not recovering:
         prior_checkpoint = root / previous["revision"] / "filter_checkpoint.json"
-        if file_sha(prior_checkpoint) != previous["checkpoint_sha256"]:
-            raise ValueError("checkpoint source receipt mismatch")
         shutil.copyfile(prior_checkpoint, checkpoint)
     fit = [g for g in groups if g["time_s"] <= problem["fit_through_s"]]
     config = SequentialODConfig(
@@ -486,16 +551,10 @@ def _run_locked(problem, root, *, append):
 
 def replay_continuous_tracking_od(output_dir, replay_dir):
     root = Path(output_dir).resolve()
-    current = json.loads((root / "current.json").read_text())
-    revision = root / current["revision"]
-    problem = json.loads((revision / "problem.json").read_text())
-    if canonical_digest(problem) != current["problem_sha256"] or source_identity() != current["sources"]:
+    current, problem = _published_revision(root)
+    if source_identity() != current["sources"]:
         raise ValueError("replay problem or source identity mismatch")
-    result = revision / "result.json"
-    if file_sha(result) != current["result_sha256"]:
-        raise ValueError("replay result receipt mismatch")
-    if file_sha(revision / "filter/review/run.sqlite") != current["review_sha256"]:
-        raise ValueError("review-store receipt mismatch")
+    result = root / current["revision"] / "result.json"
     fresh = run_continuous_tracking_od(problem, replay_dir)
     old = json.loads(result.read_text())
     # Duplicate delivery counts are ingestion evidence, not numerical semantics.

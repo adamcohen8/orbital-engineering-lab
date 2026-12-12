@@ -69,7 +69,7 @@ class ProDesignTradeCase:
     rank: int
     alternative_id: str
     source_semantic_sha256: tuple[str, ...]
-    metrics: Mapping[str, float]
+    metrics: Mapping[str, float | None]
 
 
 @dataclass(frozen=True)
@@ -88,7 +88,7 @@ def _finish(
     trade_id: str,
     kind: str,
     objective: str,
-    raw_cases: list[tuple[str, tuple[str, ...], dict[str, float]]],
+    raw_cases: list[tuple[str, tuple[str, ...], dict[str, float | None]]],
 ) -> ProDesignTradeResult:
     ranked = sorted(raw_cases, key=lambda value: (-value[2][objective], value[0]))
     cases = tuple(
@@ -144,10 +144,8 @@ def run_ground_network_trade(
     if not alternatives or len({value.alternative_id for value in alternatives}) != len(alternatives):
         raise ValueError("Ground-network alternatives must be non-empty with unique IDs.")
     limits = resource_limits or ResourceLimits()
-    limits.enforce(
-        campaign_cases=len(alternatives),
-        terminals=max(len(value.sites) for value in alternatives),
-    )
+    site_count = max(len(value.sites) for value in alternatives)
+    limits.enforce(campaign_cases=len(alternatives), links=site_count, terminals=site_count + 1)
     raw_cases = []
     for alternative in sorted(alternatives, key=lambda value: value.alternative_id):
         links = [
@@ -176,8 +174,14 @@ def run_ground_network_trade(
                     "summed_estimated_delivered_data_bits": float(
                         sum(value.summary["estimated_delivered_data_bits"] for value in links)
                     ),
-                    "worst_minimum_margin_db": float(min(value.summary["minimum_margin_db"] for value in links)),
-                    "best_maximum_margin_db": float(max(value.summary["maximum_margin_db"] for value in links)),
+                    "worst_minimum_margin_db": min(
+                        (v.summary["minimum_margin_db"] for v in links if v.summary["minimum_margin_db"] is not None),
+                        default=None,
+                    ),
+                    "best_maximum_margin_db": max(
+                        (v.summary["maximum_margin_db"] for v in links if v.summary["maximum_margin_db"] is not None),
+                        default=None,
+                    ),
                 },
             )
         )

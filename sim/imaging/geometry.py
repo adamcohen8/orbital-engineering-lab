@@ -716,12 +716,14 @@ def _bisect_transition(
     left_is_true = bool(left_value)
     while right - left > tolerance_s:
         middle = 0.5 * (left + right)
+        if not left < middle < right:
+            break  # No representable epoch remains strictly inside the bracket.
         middle_is_true = bool(predicate(evaluate_point_geometry(history, frame_context, point, middle, pointing)))
         if middle_is_true == left_is_true:
             left = middle
         else:
             right = middle
-    return right if left_is_true else left
+    return left if left_is_true else right
 
 
 def find_continuous_intervals(
@@ -786,6 +788,16 @@ def find_continuous_intervals(
     base_times = base_times[(base_times >= requested_start) & (base_times <= requested_end)]
     boundaries = [requested_start, requested_end]
     discovery_base = np.unique(np.concatenate((base_times, np.asarray(boundaries, dtype=float))))
+    if maximum_gap is not None:
+        # Synthetic epochs cannot create support inside a missing trajectory
+        # span, even if they are mutually closer than the maximum gap.
+        retained = history.times_s
+        right = np.searchsorted(retained, discovery_base)
+        exact = retained[right] == discovery_base
+        trusted = retained[right] - retained[np.maximum(right - 1, 0)] <= maximum_gap
+        discovery_base = discovery_base[exact | trusted]
+        if not discovery_base.size:
+            return ()
     if cadence is None:
         times = discovery_base
     else:
@@ -798,7 +810,7 @@ def find_continuous_intervals(
             count = max(1, int(math.ceil(gap / cadence)))
             generated.append(np.linspace(left, right, count + 1, dtype=float)[:-1])
         generated.append(np.array([discovery_base[-1]], dtype=float))
-        times = np.unique(np.concatenate((*generated, np.asarray(boundaries, dtype=float))))
+        times = np.unique(np.concatenate(generated))
     times = times[(times >= requested_start) & (times <= requested_end)]
     if times.size == 0:
         return tuple()

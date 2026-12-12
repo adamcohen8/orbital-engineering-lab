@@ -73,20 +73,20 @@ def solve_scalar_target(
         return cache[variable]
 
     low_value = observed(problem.lower_bound).value
-    high_value = observed(problem.upper_bound).value
-    direction = 1.0 if high_value > low_value else -1.0
-    if low_value == high_value:
-        return ScalarTargetResult("unreachable", "Bound endpoints have the same event metric", None, None, None, ())
     if abs(low_value - problem.target_value) <= problem.tolerance:
         obs = observed(problem.lower_bound)
         return ScalarTargetResult(
             "converged", "Lower bound satisfies target", problem.lower_bound, obs, obs.value - problem.target_value, ()
         )
+    high_value = observed(problem.upper_bound).value
     if abs(high_value - problem.target_value) <= problem.tolerance:
         obs = observed(problem.upper_bound)
         return ScalarTargetResult(
             "converged", "Upper bound satisfies target", problem.upper_bound, obs, obs.value - problem.target_value, ()
         )
+    if low_value == high_value:
+        return ScalarTargetResult("unreachable", "Bound endpoints have the same event metric", None, None, None, ())
+    direction = 1.0 if high_value > low_value else -1.0
     if direction * (low_value - problem.target_value) > 0.0 or direction * (high_value - problem.target_value) < 0.0:
         return ScalarTargetResult(
             "unreachable", "Target is outside the evaluated variable bounds", None, None, None, ()
@@ -116,6 +116,16 @@ def solve_scalar_target(
             hi = variable
         perturbation = min(max(0.001, 1.0e-3 * max(abs(variable), 1.0)), 0.25 * (hi - lo))
         probe = variable + perturbation if variable + perturbation < hi else variable - perturbation
+        if probe == variable:
+            # A quarter of a tiny bracket can round to zero even when
+            # there is still a representable interior midpoint.
+            variable = 0.5 * (lo + hi)
+            if not lo < variable < hi:
+                return ScalarTargetResult(
+                    "nonconverged", "Variable bounds reached floating-point resolution",
+                    None, None, residual, tuple(rows),
+                )
+            continue
         derivative = (observed(probe).value - obs.value) / (probe - variable)
         proposal = variable - residual / derivative if direction * derivative > 0.0 else math.nan
         variable = proposal if math.isfinite(proposal) and lo < proposal < hi else 0.5 * (lo + hi)

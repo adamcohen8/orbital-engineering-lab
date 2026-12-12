@@ -90,7 +90,10 @@ errors. These contain a stable code, the actor needed and an applicable action.
   substitute for the named workflow.
 - `oel.inspect_study.v1`, `oel.replay_study.v1`, and
   `oel.compare_studies.v1` verify retained study identity and citations; they
-  do not rerun domain physics. `oel.inspect_ccsds.v1` and
+  do not rerun domain physics. Inspection and identity replay retain the
+  study's `assertion_count`, `assertion_status_counts`, `assertion_outcomes`,
+  and `verification_scopes` fields. A failed or unavailable assertion remains
+  evidence about that status and is not promoted to an acceptance. `oel.inspect_ccsds.v1` and
   `oel.convert_frame_time.v1` return bounded receipts and never execute a
   scenario.
 - Policy and approval denials occur before tool execution and may be returned

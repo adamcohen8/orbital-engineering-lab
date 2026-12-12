@@ -95,7 +95,7 @@ def build_parser(*, dispatch_commands_fn=dispatch_commands, installation_edition
     bundle = update_sub.add_parser("install-bundle")
     bundle.add_argument("bundle", type=Path)
     bundle.add_argument("--public-keys", type=Path)
-    bundle.add_argument("--profile", default="core")
+    bundle.add_argument("--profile", default=None, help="Dependency profile; defaults to the active installation profile.")
     bundle.add_argument("--developer-unsigned", action="store_true")
     bundle.add_argument("--no-runtime", action="store_true", help=argparse.SUPPRESS)
     activate = update_sub.add_parser("activate")

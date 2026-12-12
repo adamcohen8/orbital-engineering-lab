@@ -6,9 +6,10 @@ evidence-backed claims and non-claims, and a content receipt that detects stale
 or altered material.
 
 V1 supports completed public trajectory-targeting, conjunction-assessment,
-mission-scheduling, constellation-design, orbit-lifetime, and spacecraft-power
-evidence. It does not execute those analyses for you; produce evidence with
-the documented domain workflow first.
+mission-scheduling, constellation-design, orbit-lifetime, spacecraft-power,
+bounded atmospheric-pass, and atmospheric-comparison evidence. You can import
+completed domain results or
+[execute a local study](study-execution.md) from checked inputs.
 
 ## Run the canonical example
 
@@ -34,6 +35,11 @@ recomputation from lifecycle identity replay.
 The [constellation-design workflow](constellation-design.md) is the sixth
 registered capability and keeps its generation, propagation, coverage, link,
 scoring, and ranking replay separate from lifecycle identity replay.
+
+The bounded atmospheric-pass and comparison adapters retain OEL trajectory
+summaries and time-indexed samples. A comparison can bind the semantic digest
+of an upstream atmospheric-pass step, while recomputation reruns the declared
+cases and compares the retained evidence bundle.
 
 ## Build a schedule-coupled power study
 
@@ -180,7 +186,7 @@ Bind exactly one completed JSON evidence file to each plan step:
 ```
 
 The destination must not already exist. A successful build prints a verified
-summary and leaves the six lifecycle records plus retained evidence under the
+summary and leaves the lifecycle records plus retained evidence under the
 new directory.
 
 ## Inspect, replay identity, and compare
@@ -214,6 +220,47 @@ Every claim must:
 - carry an author-declared validation-level label from the `VC-0` through
   `VC-4` vocabulary, subject to the cited capability's maximum; and
 - coexist with at least one explicit non-claim.
+
+Claims may also include machine-verifiable assertions. An assertion names a
+retained evidence value, a comparison operator, and an explicit verification
+scope. Numeric comparisons declare units and may declare a nonnegative
+tolerance:
+
+```json
+{
+  "claim_id": "power-margin",
+  "statement": "The retained power result has at least 0.20 state of charge.",
+  "status": "supported",
+  "validation_level": "VC-1",
+  "criterion_ids": ["power-disposition"],
+  "evidence": [{"step_id": "power", "json_pointer": "/battery/minimum_soc_fraction"}],
+  "assertions": [{
+    "assertion_id": "minimum-soc",
+    "evidence": {"step_id": "power", "json_pointer": "/battery/minimum_soc_fraction"},
+    "operator": "greater_than_or_equal",
+    "expected": 0.20,
+    "units": "fraction",
+    "tolerance": 1.0e-12,
+    "scope": "retained_evidence"
+  }]
+}
+```
+
+`status` is an author-provided, freeform label. It does not turn a claim into
+machine-verified evidence and does not override assertion outcomes.
+
+The lifecycle verifier evaluates `retained_evidence` assertions directly from
+the bound JSON. Scopes for `authoritative_replay`, `independent_validation`,
+and `human_review` are retained as declarations and reported as
+`unsupported` until their owning workflow supplies that verification. A
+missing pointer is reported as `missing`; a comparison that does not hold is
+reported as `failed`. Those assertion outcomes are separate from the bundle's
+`verified` integrity status. A verified bundle therefore proves that the
+assertion and evidence are retained consistently, while
+`verification_scopes.assertions` reports whether the requested comparisons
+passed, failed, or remain unsupported. The inspection result also includes
+`assertion_outcomes` with one row per asserted claim and the individual
+assertion status and reason.
 
 A valid receipt proves content identity and internal lifecycle consistency. It
 does not substantiate the selected validation-level label. Every capability in

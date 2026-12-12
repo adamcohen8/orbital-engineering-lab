@@ -132,6 +132,10 @@ class SingleRunHistoryStore:
             engine.ground_segment.ground.retain_from(retained_start_time_s)
         for aid, rows in getattr(engine, "resource_hist", {}).items():
             engine.resource_hist[aid] = [row for row in rows if row["time_s"] >= retained_start_time_s]
+        for field, records in getattr(engine, "resource_records", {}).items():
+            engine.resource_records[field] = [
+                row for row in records if float(row["time_s"]) >= retained_start_time_s - 1.0e-9
+            ]
         engine.t_s = self.compact_axis0_latest(engine.t_s, start=start, count=keep)
         engine.target_reference_orbit_hist = self.compact_axis0_latest(
             engine.target_reference_orbit_hist,

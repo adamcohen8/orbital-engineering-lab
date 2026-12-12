@@ -263,7 +263,8 @@ def evaluate_pro_rf_closure(
             profile.atmosphere.cloud_model,
         )
     ):
-        applicability = elevation >= np.deg2rad(5.0) - 1.0e-12
+        # Keep the model domain separate from the inclusive user mask.
+        applicability = elevation >= np.deg2rad(5.0)
     gaseous = np.full(ranges.shape, np.nan, dtype=float)
     rain = np.full(ranges.shape, np.nan, dtype=float)
     cloud = np.full(ranges.shape, np.nan, dtype=float)
@@ -313,7 +314,7 @@ def evaluate_pro_rf_closure(
     else:
         selected_mode = np.full(ranges.shape, "", dtype=object)
         for mode in profile.waveform.adaptive_modes:
-            selected_mode = np.where(eb_n0 >= mode.required_eb_n0_db - 1.0e-10, mode.mode_id, selected_mode)
+            selected_mode = np.where(selected_rate == mode.data_rate_bps, mode.mode_id, selected_mode)
         data_rate_reason = "no_supported_waveform_mode"
     data_rate_pass = selected_rate > 0.0
     available = (
@@ -371,6 +372,26 @@ def evaluate_pro_rf_closure(
         available=available,
         primary_reason=reasons,
         atmospheric_evidence=atmospheric,
+    )
+
+
+def _receiver_thresholds(profile: LinkBudgetProfile, rf: ProRfClosureLedger) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate acquisition and tracking eligibility independently of supported data modes."""
+    eligible = (
+        rf.earth_clear
+        & rf.terrain_clear
+        & rf.elevation_pass
+        & rf.range_pass
+        & rf.tx_pattern_pass
+        & rf.rx_pattern_pass
+        & rf.atmospheric_applicability_pass
+    )
+    waveform = profile.waveform
+    if waveform.acquisition_required_eb_n0_db is None:
+        return eligible, eligible.copy()
+    return (
+        eligible & (rf.eb_n0_db >= waveform.acquisition_required_eb_n0_db - 1.0e-10),
+        eligible & (rf.eb_n0_db >= float(waveform.tracking_required_eb_n0_db) - 1.0e-10),
     )
 
 
@@ -467,6 +488,8 @@ def _semantic_hash(
     profile_sha256: str,
     samples: ProLinkSampleLedger,
     environment_source_id: str | None,
+    minimum_elevation_rad: float,
+    maximum_range_km: float | None,
 ) -> str:
     digest = hashlib.sha256(
         json.dumps(
@@ -476,6 +499,8 @@ def _semantic_hash(
                 "rf_conventions_version": RF_CONVENTIONS_VERSION,
                 "profile_sha256": profile_sha256,
                 "environment_source_id": environment_source_id,
+                "minimum_elevation_rad": float(minimum_elevation_rad),
+                "maximum_range_km": None if maximum_range_km is None else float(maximum_range_km),
             },
             sort_keys=True,
             separators=(",", ":"),
@@ -486,6 +511,8 @@ def _semantic_hash(
         "range_km",
         "range_rate_km_s",
         "elevation_rad",
+        "tx_off_axis_rad",
+        "rx_off_axis_rad",
         "tx_gain_dbi",
         "rx_gain_dbi",
         "free_space_path_loss_db",
@@ -611,26 +638,10 @@ def evaluate_pro_link_budget(
     editions = atmospheric.model_editions
     statistical_components = atmospheric.statistical_components
     margin = rf.margin_db
-    geometry_and_equipment_pass = (
-        rf.earth_clear
-        & rf.terrain_clear
-        & rf.elevation_pass
-        & rf.range_pass
-        & rf.tx_pattern_pass
-        & rf.rx_pattern_pass
-        & rf.atmospheric_applicability_pass
-    )
+    acquisition_pass, tracking_pass = _receiver_thresholds(profile, rf)
     if profile.waveform.acquisition_required_eb_n0_db is None:
-        acquisition_pass = geometry_and_equipment_pass.copy()
-        tracking_pass = geometry_and_equipment_pass.copy()
-        receiver_locked = geometry_and_equipment_pass.copy()
+        receiver_locked = acquisition_pass.copy()
     else:
-        acquisition_pass = geometry_and_equipment_pass & (
-            rf.eb_n0_db >= float(profile.waveform.acquisition_required_eb_n0_db) - 1.0e-10
-        )
-        tracking_pass = geometry_and_equipment_pass & (
-            rf.eb_n0_db >= float(profile.waveform.tracking_required_eb_n0_db) - 1.0e-10
-        )
         receiver_locked = np.zeros(count, dtype=bool)
         locked = False
         for index in range(count):
@@ -738,6 +749,8 @@ def evaluate_pro_link_budget(
         profile_sha256,
         samples,
         None if environment is None else environment.source_id,
+        minimum_elevation,
+        maximum_range_km,
     )
     summary["semantic_sha256"] = semantic_sha256
     return ProLinkBudgetResult(

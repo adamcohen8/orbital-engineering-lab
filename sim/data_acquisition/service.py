@@ -389,10 +389,17 @@ class AcquisitionService:
         if source.exists():
             if digest(read_snapshot(source, value["bytes"])) != value["sha256"]:
                 raise AcquisitionError("INTEGRITY_ERROR", "Previously materialized input changed.")
+            # Identical selected elements can come from different histories
+            # and carry different selection times or disclosure conditions.
+            adjacent = source.with_name(source.name + ".acquisition.json")
+            receipt = strict_json(read_snapshot(adjacent, 2 * 1024 * 1024))
+            if not isinstance(receipt, dict) or receipt.get("source_receipt") != value:
+                raise AcquisitionError("INTEGRITY_ERROR", "Previously materialized catalog receipt changed.")
         else:
             self.materialize(artifact, source)
         result = materialize_scenario(read_catalog(source, format="gp-json", provider_profile="strict"), destination,
             scenario_name=scenario_name, output_dir=output_dir, duration_s=duration_s, step_s=step_s,
-            start_epoch=parse_time(start), source_artifacts=(source,))
+            start_epoch=parse_time(start), source_artifacts=(source,),
+            expected_source_identities=[{"path": str(source.resolve()), "sha256": value["sha256"], "size_bytes": value["bytes"]}])
         self.store.pin(artifact, destination)
         return {"scenario_path": str(destination), "data_io_receipt": result, "execution_authorized": False}

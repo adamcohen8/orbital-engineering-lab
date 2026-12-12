@@ -533,6 +533,10 @@ def _objective_specifications(
         if objective.min_invocation_count is not None:
             criteria.append(ControllerBenchPassCriterion(metric=count_name, op=">=", value=objective.min_invocation_count))
         if objective.max_cadence_jitter_s is not None:
+            # The standalone jitter metric returns zero for an empty history.
+            # A qualification objective needs observed timing evidence.
+            if not objective.min_invocation_count:
+                criteria.append(ControllerBenchPassCriterion(metric=count_name, op=">", value=0))
             criteria.append(ControllerBenchPassCriterion(metric=jitter_name, op="<=", value=objective.max_cadence_jitter_s))
         if objective.max_missed_task_releases is not None:
             criteria.append(
@@ -873,9 +877,14 @@ def _run_single_bench_case_with_payload(
             hardware_profile=fsw_materialized.get("hardware_profile"),
             task_period_s=fsw_materialized.get("task_period_s"),
         ).to_config()
+    task_period_s = fsw_materialized.get("task_period_s")
+    if task_period_s is None and fsw_materialized.get("stack"):
+        from sim.runtime.satellites.factory import _stack_task_period_s
+
+        task_period_s = _stack_task_period_s(str(fsw_materialized["stack"]), None, cfg)
     payload["controller_bench_context"] = {
         "object_id": suite.controller_target.object_id,
-        "task_period_s": fsw_materialized.get("task_period_s"),
+        "task_period_s": task_period_s,
         "sensor_period_s": dict(target_materialized.get("knowledge", {}) or {}).get("refresh_rate_s"),
         "profile_id": fsw_materialized.get("profile"),
         "stack_id": fsw_materialized.get("stack"),

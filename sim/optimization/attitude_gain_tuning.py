@@ -16,6 +16,7 @@ from sim.core.interfaces import Controller
 from sim.core.models import StateBelief
 from sim.optimization.base import ParameterBound
 from sim.optimization.pso import ParticleSwarmOptimizer, PSOConfig
+from sim.utils.frames import ric_dcm_ir_from_rv
 from sim.utils.quaternion import dcm_to_quaternion_bn
 
 
@@ -319,21 +320,11 @@ def _run_case(algorithm: ControllerAlgorithm, params: dict[str, float], case: At
                 max_momentum_nms=rw.max_momentum_nms * float(case.wheel_scale),
             )
 
-    q_target_eci = None
-    if algorithm in ("pd", "pid"):
-        q_target_eci = dcm_to_quaternion_bn(
-            _rot_z(case.desired_eci_euler_rad[2])
-            @ _rot_y(case.desired_eci_euler_rad[1])
-            @ _rot_x(case.desired_eci_euler_rad[0])
-        )
-
-    n = int(np.ceil(case.duration_s / case.dt_s))
+    n = round(case.duration_s / case.dt_s)
     err = np.zeros(n + 1)
-    tau_norm = np.zeros(n + 1)
+    tau_norm = np.zeros(n)
     w_norm = np.zeros(n + 1)
-
-    if q_target_eci is not None:
-        err[0] = _quat_error_deg(q_target_eci, sat.truth.attitude_quat_bn)
+    w_norm[0] = np.linalg.norm(sat.truth.angular_rate_body_rad_s)
 
     for k in range(n):
         t_now = sat.truth.t_s
@@ -352,17 +343,23 @@ def _run_case(algorithm: ControllerAlgorithm, params: dict[str, float], case: At
             last_update_t_s=t_now,
         )
         cmd = ctrl.act(belief_att, t_s=t_now, budget_ms=1.0)
+        # A command describes the state at the start of its interval.
+        err[k] = float(cmd.mode_flags["attitude_error_deg"])
         applied = sat.actuator.apply(cmd, sat.limits, case.dt_s)
         sat.truth = sat.dynamics.step(sat.truth, applied, env={}, dt_s=case.dt_s)
-        tau_norm[k + 1] = float(np.linalg.norm(applied.torque_body_nm))
+        tau_norm[k] = float(np.linalg.norm(applied.torque_body_nm))
         w_norm[k + 1] = float(np.linalg.norm(sat.truth.angular_rate_body_rad_s))
 
-        if "attitude_error_deg" in cmd.mode_flags:
-            err[k + 1] = float(cmd.mode_flags["attitude_error_deg"])
-        elif q_target_eci is not None:
-            err[k + 1] = _quat_error_deg(q_target_eci, sat.truth.attitude_quat_bn)
-        else:
-            err[k + 1] = err[k]
+    # Score the final propagated attitude without advancing a PID controller.
+    # A RIC target must be transformed at the terminal orbit state.
+    if algorithm in ("ric_pd", "ric_pid"):
+        yaw_r, roll_i, pitch_c = case.desired_ric_euler_rad
+        c_br = _rot_z(pitch_c) @ _rot_y(roll_i) @ _rot_x(yaw_r)
+        c_ir = ric_dcm_ir_from_rv(sat.truth.position_eci_km, sat.truth.velocity_eci_km_s)
+        q_target_eci = dcm_to_quaternion_bn(c_br @ c_ir.T)
+    else:
+        q_target_eci = ctrl.desired_attitude_quat_bn
+    err[-1] = _quat_error_deg(q_target_eci, sat.truth.attitude_quat_bn)
 
     return TuneCaseResult(
         name=case.name,

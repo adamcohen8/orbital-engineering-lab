@@ -59,10 +59,14 @@ impl History {
         }
         let upper = self.times.partition_point(|t| *t <= query);
         let exact = upper > 0 && self.times[upper - 1] == query;
-        if exact && (!left_side || upper == 1) {
-            return Ok(self.states[upper - 1]);
+        if exact {
+            let mut state = self.states[upper - 1];
+            if left_side {
+                state[3..].copy_from_slice(&self.incoming[upper - 1]);
+            }
+            return Ok(state);
         }
-        let index = if exact { upper - 2 } else { upper - 1 }.min(self.times.len() - 2);
+        let index = upper - 1;
         let left = self.states[index];
         let mut right = self.states[index + 1];
         right[3..].copy_from_slice(&self.incoming[index + 1]);

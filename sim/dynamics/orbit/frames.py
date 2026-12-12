@@ -383,7 +383,7 @@ def _load_eop_records_cached(
     ddeps_rad = []
     with Path(eop_path).expanduser().resolve().open("r", encoding="utf-8", errors="ignore") as f:
         in_data = False
-        for raw in f:
+        for line_number, raw in enumerate(f, start=1):
             line = raw.strip()
             if not line:
                 continue
@@ -393,14 +393,21 @@ def _load_eop_records_cached(
             if not in_data or line.startswith("#") or line.startswith("VERSION") or line.startswith("UPDATED"):
                 continue
             parts = line.split()
-            if len(parts) < 13:
+            if not parts[0].isdigit():
+                # EOP-All section delimiters such as BEGIN/END OBSERVED.
                 continue
+            if len(parts) < 13:
+                raise ValueError(f"Incomplete EOP record at line {line_number} of {eop_path}.")
             try:
                 # EOP-All equinox corrections are in arcseconds (columns 8, 9
                 # after LOD), not the later celestial-pole dX/dY columns.
                 values = [float(parts[i]) for i in (3, 4, 5, 6, 12, 8, 9)]
-            except ValueError:
-                continue
+            except ValueError as exc:
+                raise ValueError(f"Invalid EOP numeric field at line {line_number} of {eop_path}.") from exc
+            if not all(math.isfinite(value) for value in values):
+                raise ValueError(f"Non-finite EOP field at line {line_number} of {eop_path}.")
+            if mjd and values[0] <= mjd[-1]:
+                raise ValueError(f"EOP MJD must increase strictly at line {line_number} of {eop_path}.")
             mjd.append(values[0])
             xp_arcsec.append(values[1])
             yp_arcsec.append(values[2])
@@ -854,7 +861,8 @@ def precession_nutation_rotation_hpop_like(
         ddpsi_rad=ddpsi_rad,
         ddeps_rad=ddeps_rad,
     )
-    return rbpn
+    # The internal matrix is shared by other frame consumers at this epoch.
+    return rbpn.copy()
 
 
 def _polar_motion_matrix(xp_rad: float, yp_rad: float, sp_rad: float) -> np.ndarray:

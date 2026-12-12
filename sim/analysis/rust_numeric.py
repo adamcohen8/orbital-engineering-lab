@@ -9,6 +9,11 @@ import numpy as np
 
 from sim.dynamics.orbit.epoch import sun_position_eci_km_enhanced, sun_position_eci_km_simple
 from sim.dynamics.orbit.frames import _load_nut80_table
+from sim.numeric_capabilities import (
+    NumericCapabilityError,
+    capability_for_symbols,
+    preflight_native_symbols,
+)
 
 
 def numeric_backend(value: str) -> str:
@@ -18,6 +23,25 @@ def numeric_backend(value: str) -> str:
 
 
 def require_native(*symbols: str):
+    capability_id = capability_for_symbols(tuple(symbols))
+    if capability_id is not None:
+        try:
+            # Run the version and symbol contract before importing the native
+            # object a caller is about to construct.  This gives analyses a
+            # stable, actionable failure for stale wheels.
+            from sim.numeric_capabilities import require_native_capability
+
+            require_native_capability(capability_id)
+        except NumericCapabilityError as exc:
+            raise ValueError(str(exc)) from exc
+    else:
+        try:
+            # Unregistered wrappers still get an early, version-aware symbol
+            # check.  This is intentionally only an ABI/compatibility check;
+            # a parity contract must be registered in sim.numeric_capabilities.
+            preflight_native_symbols(symbols)
+        except NumericCapabilityError as exc:
+            raise ValueError(str(exc)) from exc
     try:
         native = import_module("oel_rust_orbit")
     except ImportError as exc:

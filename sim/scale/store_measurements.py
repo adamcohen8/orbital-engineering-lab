@@ -645,4 +645,8 @@ def _ground_station_measurement_digest(record: GroundStationMeasurementRecord) -
         "station_metadata": record.station_metadata or {},
         "quality_flags": record.quality_flags or {},
     }
+    # Unlike simulated truth values, the applied rotation participates in
+    # reconstruction. Preserve existing identities for rows without it.
+    if record.truth_geometry and "ecef_from_eci" in record.truth_geometry:
+        payload["ecef_from_eci"] = record.truth_geometry["ecef_from_eci"]
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()

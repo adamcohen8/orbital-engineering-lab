@@ -16,7 +16,11 @@ from sim.dynamics.orbit.sgp4 import transform_teme_to_output_frame
 from sim.dynamics.orbit.tle import TLEElements
 from sim.estimation.batch_least_squares import solve_batch_least_squares
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
-from sim.estimation.partitioning import partition_time_arc
+from sim.estimation.partitioning import (
+    JULIAN_DATE_BOUNDARY_TOLERANCE_S,
+    partition_time_arc,
+    validate_selected_observations,
+)
 from sim.estimation.sgp4_od import (
     _element_vector,
     _elements_from_vector,
@@ -60,9 +64,12 @@ def fit_ogp_mean_elements_to_slr_normal_points(
         fit_duration_s=fit_duration_s,
         holdout_duration_s=holdout_duration_s,
         allow_repeated_epochs=True,
+        boundary_tolerance_s=JULIAN_DATE_BOUNDARY_TOLERANCE_S,
     )
     fit_rows = [row for idx, row in enumerate(rows) if bool(partition.fit_mask[idx])]
     holdout_rows = [row for idx, row in enumerate(rows) if bool(partition.holdout_mask[idx])]
+    validate_selected_observations(fit_rows, fitting=True)
+    validate_selected_observations(holdout_rows, fitting=False)
     if len(fit_rows) < 8:
         raise ValueError("SLR mean-element OD requires at least eight fit normal points.")
 
@@ -142,6 +149,7 @@ def fit_ogp_mean_elements_to_slr_normal_points(
         estimated_elements,
         frame_transform=frame_transform,
         state_cache=state_cache,
+        numeric_backend=numeric_backend,
     )(state_epoch_jd_utc)
     value_map = parameters.mapping(estimated_values)
     fit_records = _slr_residual_records(
@@ -225,20 +233,6 @@ def fit_ogp_mean_elements_to_slr_normal_points(
         "claim_boundary": "experimental actual-SLR tracking fit; not a calibrated geodetic orbit product",
     }
     product_path.write_text(json.dumps(product, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    solver_summary = {
-        "success": bool(solve.success),
-        "message": solve.message,
-        "nfev": int(solve.nfev),
-        "initial_cost": float(solve.initial_cost),
-        "final_cost": float(solve.cost),
-        "rms_weighted_residual": float(solve.rms_residual),
-        "diagnostics": solve.diagnostics,
-        "robust_loss": robust_loss,
-        "robust_f_scale": float(robust_f_scale),
-        "sigma_clip_threshold": sigma_clip_threshold,
-    }
-    if numeric_backend == "rust":
-        solver_summary["numeric_backend"] = numeric_backend
     report = {
         "schema_version": 1,
         "method": "ogp_mean_elements_to_ilrs_crd_v2_two_way_normal_points",

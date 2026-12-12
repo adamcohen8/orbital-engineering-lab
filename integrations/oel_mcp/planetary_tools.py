@@ -13,7 +13,7 @@ import hashlib
 import json
 import math
 import tempfile
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from threading import Event
 from typing import Any, Mapping
@@ -23,12 +23,19 @@ from integrations.oel_mcp.execution import cancellation_callback, secure_staged_
 from sim.config.scenario.loader import load_simulation_yaml, load_simulation_yaml_bytes
 from sim.config.scenario.primitives import _parse_float, _parse_int
 from sim.dynamics.planetary.preparation import prepare_environment
-from sim.dynamics.planetary.resources import semantic_digest
+from sim.dynamics.planetary.resources import ResourceReceipt, semantic_digest
 from sim.dynamics.planetary.runtime import create_runtime
 from sim.interchange.planetary_handoff import (
     consumer_initial_conditions,
     verify_consumer_initial_conditions,
     verify_planetary_handoff,
+)
+from sim.pro_trajectory_optimization.binding import (
+    BoundMarsAscent,
+    BoundPlanetaryEncounter,
+    SnapshotMetadata,
+    canonical_environment_digest,
+    restore_snapshot_paths,
 )
 from sim.pro_trajectory_optimization.planetary import load_problem
 from sim.security import ConfigPathPolicy
@@ -924,67 +931,6 @@ def _snapshot_encounter_problem(
     return problem_target, temporary, path_map
 
 
-def _restore_snapshot_paths(value: Any, path_map: Mapping[str, str]) -> Any:
-    if isinstance(value, str):
-        return path_map.get(value, value)
-    if isinstance(value, dict):
-        return {key: _restore_snapshot_paths(item, path_map) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_restore_snapshot_paths(item, path_map) for item in value]
-    if isinstance(value, tuple):
-        return tuple(_restore_snapshot_paths(item, path_map) for item in value)
-    return value
-
-
-def _canonical_environment_digest(environment: Any, path_map: Mapping[str, str]) -> str:
-    """Recompute the owner digest with original logical resource names.
-
-    Resource bytes and model metadata come from the sealed snapshot; only
-    path spellings differ.  Keeping the public path-bound digest stable makes
-    solve/replay packets comparable without reopening the user's files.
-    """
-
-    raw = {
-        "constants_manifest_sha256": environment.constants_receipts[0].sha256,
-        "body": asdict(environment.body),
-        "gravity": environment.gravity.metadata(),
-        "gravity_frame": environment.gravity_frame.metadata(),
-        "atmosphere": environment.atmosphere.metadata(),
-        "atmosphere_frame": environment.atmosphere_frame.metadata(),
-        "selections": environment.selections,
-        "ephemeris": None if environment.ephemeris is None else environment.ephemeris.receipt.sha256,
-        "initial_jd_utc": environment.initial_jd_utc,
-        "duration_s": environment.duration_s,
-    }
-    if environment.additional_gravity is not None:
-        raw["additional_gravity"] = environment.additional_gravity.metadata()
-    return semantic_digest(_restore_snapshot_paths(raw, path_map))
-
-
-def _canonicalize_encounter_result(problem: Any, value: Mapping[str, Any]) -> dict[str, Any]:
-    result = copy.deepcopy(dict(value))
-    environment_sha = getattr(problem, "_mcp_canonical_environment_sha256", None)
-    if environment_sha:
-        result["environment_sha256"] = environment_sha
-        for event in result.get("encounters", []) or []:
-            for packet in (event.get("handoffs", {}) or {}).values():
-                if not isinstance(packet, dict):
-                    continue
-                packet["environment_sha256"] = environment_sha
-                packet.pop("sha256", None)
-                packet["sha256"] = semantic_digest(packet)
-    return result
-
-
-def _bind_encounter_result_canonicalization(problem: Any) -> None:
-    native_evaluate = problem.evaluate
-
-    def evaluate(values: Any) -> dict[str, Any]:
-        return _canonicalize_encounter_result(problem, native_evaluate(values))
-
-    problem.evaluate = evaluate
-
-
 def _load_problem_snapshot(
     handler: Any,
     source: Path,
@@ -1006,28 +952,34 @@ def _load_problem_snapshot(
     snapshot_source, snapshot_lifetime, path_map = _snapshot_encounter_problem(
         handler, source, document, source_payload
     )
-    problem = load_problem(snapshot_source)
-    problem._mcp_snapshot_lifetime = snapshot_lifetime
-    problem._mcp_snapshot_path_map = path_map
-    problem._mcp_source_size_bytes = len(source_payload)
-    problem._mcp_snapshot_bytes = sum(
-        path.stat().st_size for path in Path(snapshot_source).parent.rglob("*") if path.is_file()
+    owner = load_problem(snapshot_source)
+    snapshot_root = Path(snapshot_source).parent
+    snapshot_bytes = sum(path.stat().st_size for path in snapshot_root.rglob("*") if path.is_file())
+    snapshot_files = sum(1 for path in snapshot_root.rglob("*") if path.is_file())
+    snapshot = SnapshotMetadata(
+        source_path=source,
+        snapshot_path=Path(snapshot_source),
+        source_digest=semantic_digest(document),
+        source_bytes=len(source_payload),
+        path_map=path_map,
+        snapshot_bytes=snapshot_bytes,
+        snapshot_files=snapshot_files,
+        lifetime=snapshot_lifetime,
     )
-    problem.source_digest = semantic_digest(document)
     if raw_digest != hashlib.sha256(source_payload).hexdigest():
         raise ValueError("Planetary problem changed while it was being loaded.")
-    if problem.budget != budget:
+    if owner.budget != budget:
         raise ValueError("Planetary encounter budget changed while it was being loaded.")
-    if not math.isfinite(problem.duration) or problem.duration <= 0:
+    if not math.isfinite(owner.duration) or owner.duration <= 0:
         raise ValueError("Planetary encounter duration must be finite and positive.")
     # Prepare once from the sealed owner inputs, then canonicalize only the
     # digest's path spellings back to the authorized logical source names.
-    sealed_cfg = problem._config(problem.data["scenario"])
+    sealed_cfg = owner._config(owner.data["scenario"])
     sealed_environment = prepare_environment(sealed_cfg)
-    problem._mcp_canonical_environment_sha256 = _canonical_environment_digest(
+    canonical_environment_sha = canonical_environment_digest(
         sealed_environment, path_map
     )
-    _bind_encounter_result_canonicalization(problem)
+    problem = BoundPlanetaryEncounter(owner, snapshot, canonical_environment_sha)
     return source, document, raw_digest, problem
 
 
@@ -1060,7 +1012,14 @@ def _verify_solution(problem: Any, packet: Mapping[str, Any]) -> tuple[dict[str,
     if not isinstance(decisions, list):
         raise ValueError("Planetary solution does not contain decision values.")
     fresh = problem.evaluate(decisions)
-    if fresh != solution:
+    # Forward replay checks the selected decision, not the optimizer's
+    # iteration history. Preserve its bounded count in the packet identity.
+    if "design_evaluations" in solution:
+        count = solution["design_evaluations"]
+        if not decisions or type(count) is not int or not 1 <= count <= problem.budget:
+            raise ValueError("Invalid planetary design evaluation count.")
+        fresh["design_evaluations"] = count
+    if semantic_digest(fresh) != semantic_digest(solution):
         raise ValueError("Planetary solution differs from fresh planetary ONP propagation.")
     return fresh, semantic_digest(fresh)
 
@@ -1068,8 +1027,8 @@ def _verify_solution(problem: Any, packet: Mapping[str, Any]) -> tuple[dict[str,
 def _resource_plan(problem: Any) -> dict[str, Any]:
     return {
         "action": "proceed" if problem.budget <= MAX_ENCOUNTER_EVALUATIONS else "refuse",
-        "problem_bytes": int(getattr(problem, "_mcp_source_size_bytes", problem.path.stat().st_size)),
-        "snapshot_bytes": int(getattr(problem, "_mcp_snapshot_bytes", problem.path.stat().st_size)),
+        "problem_bytes": int(problem.snapshot.source_bytes),
+        "snapshot_bytes": int(problem.snapshot_bytes),
         "max_evaluations": int(problem.budget),
         "encounter_count": len(problem.encounters),
         "vehicle_count": len(problem.releases),
@@ -1258,24 +1217,6 @@ def _snapshot_ascent_problem(
     return target, temporary, path_map
 
 
-def _bind_ascent_snapshot_verification(problem: Any, sealed_source_receipt: Any) -> None:
-    """Keep the owner's receipt check inside the sealed snapshot.
-
-    ``MarsAscentProblem.run`` calls ``verify_inputs`` immediately before and
-    after integration.  Its normal implementation reopens ``problem.receipt``
-    by pathname.  The public adapter exposes the caller's logical receipt
-    digest, so bind verification to the already-captured snapshot receipt
-    instead of reopening that logical source after authorization.
-    """
-
-    def verify_inputs() -> None:
-        sealed_source_receipt.verify()
-        problem.flight.rotation.receipt.verify()
-        problem.flight.atmosphere.receipt.verify()
-
-    problem.verify_inputs = verify_inputs
-
-
 def _load_ascent_problem(handler: Any, value: str | Path):
     source, document, raw_digest, source_payload = _read_json_with_payload(
         handler, value, maximum=MAX_ASCENT_BYTES
@@ -1286,14 +1227,20 @@ def _load_ascent_problem(handler: Any, value: str | Path):
     )
     from sim.rocket.mars_ascent import MarsAscentProblem
 
-    problem = MarsAscentProblem(snapshot_source)
-    sealed_source_receipt = problem.receipt
-    # The owner evaluates the sealed snapshot, but result identity remains
-    # bound to the exact bytes authorized at the caller's logical path.
-    problem.receipt = replace(problem.receipt, path=str(source), sha256=raw_digest, size_bytes=len(source_payload))
-    _bind_ascent_snapshot_verification(problem, sealed_source_receipt)
-    problem._mcp_snapshot_lifetime = snapshot_lifetime
-    problem._mcp_snapshot_path_map = path_map
+    logical_receipt = ResourceReceipt(str(source), raw_digest, len(source_payload))
+    owner = MarsAscentProblem(snapshot_source, identity_receipt=logical_receipt)
+    snapshot_root = Path(snapshot_source).parent
+    snapshot = SnapshotMetadata(
+        source_path=source,
+        snapshot_path=Path(snapshot_source),
+        source_digest=raw_digest,
+        source_bytes=len(source_payload),
+        path_map=path_map,
+        snapshot_bytes=sum(path.stat().st_size for path in snapshot_root.rglob("*") if path.is_file()),
+        snapshot_files=sum(1 for path in snapshot_root.rglob("*") if path.is_file()),
+        lifetime=snapshot_lifetime,
+    )
+    problem = BoundMarsAscent(owner, snapshot, logical_receipt)
     return source, document, raw_digest, problem, steps, program_rows
 
 
@@ -1505,17 +1452,20 @@ def _load_insertion_design(handler: Any, value: str | Path):
     from sim.rocket.mars_ascent import MarsAscentProblem
 
     owner_ascent = Path(snapshot_lifetime.name) / "ascent" / ascent_path.name
-    ascent_problem = MarsAscentProblem(owner_ascent)
-    sealed_source_receipt = ascent_problem.receipt
-    ascent_problem.receipt = replace(
-        ascent_problem.receipt,
-        path=str(ascent_source),
-        sha256=ascent_digest,
-        size_bytes=len(ascent_payload),
+    logical_receipt = ResourceReceipt(str(ascent_source), ascent_digest, len(ascent_payload))
+    owner = MarsAscentProblem(owner_ascent, identity_receipt=logical_receipt)
+    snapshot_root = Path(owner_ascent).parent.parent
+    snapshot = SnapshotMetadata(
+        source_path=ascent_source,
+        snapshot_path=owner_ascent,
+        source_digest=ascent_digest,
+        source_bytes=len(ascent_payload),
+        path_map=path_map,
+        snapshot_bytes=sum(path.stat().st_size for path in snapshot_root.rglob("*") if path.is_file()),
+        snapshot_files=sum(1 for path in snapshot_root.rglob("*") if path.is_file()),
+        lifetime=snapshot_lifetime,
     )
-    _bind_ascent_snapshot_verification(ascent_problem, sealed_source_receipt)
-    ascent_problem._mcp_snapshot_lifetime = snapshot_lifetime
-    ascent_problem._mcp_snapshot_path_map = path_map
+    ascent_problem = BoundMarsAscent(owner, snapshot, logical_receipt)
     info = _validate_insertion_document(design, ascent_problem, steps=steps, program_rows=program_rows)
     info["ascent_path"] = str(ascent_path)
     return source, design, raw_digest, ascent_path, ascent_problem, info, owner_design
@@ -1768,16 +1718,14 @@ def _materialize_mars_coast(handler: Any, contract: ToolContract, arguments: dic
         )
         # coast_scenario performs its own fresh native ascent replay and
         # validates epoch, state, mass, and receiving-runtime continuity.
-        snapshot_lifetime = getattr(problem, "_mcp_snapshot_lifetime", None)
+        snapshot_lifetime = problem.snapshot_lifetime
         validation_path = (
             Path(snapshot_lifetime.name) / "coast.yaml"
             if snapshot_lifetime is not None
             else Path(arguments["output_path"])
         )
         scenario = problem.coast_scenario(result, duration, dt, validation_path)
-        scenario = _restore_snapshot_paths(
-            scenario, getattr(problem, "_mcp_snapshot_path_map", {})
-        )
+        scenario = restore_snapshot_paths(scenario, problem.snapshot_path_map)
         scenario.setdefault("outputs", {})["output_dir"] = str(
             Path(arguments["output_path"]).resolve().with_name(
                 Path(arguments["output_path"]).stem + "_run"
@@ -1888,9 +1836,7 @@ def _run_mars_insertion(
                 generated = json.loads(staged.read_text(encoding="utf-8"))
                 if not isinstance(generated, dict) or generated.get("schema") != "oel.mars_ascent.v1":
                     raise ValueError("Mars insertion owner returned an invalid fitted ascent input.")
-                generated = _restore_snapshot_paths(
-                    generated, getattr(ascent_problem, "_mcp_snapshot_path_map", {})
-                )
+                generated = restore_snapshot_paths(generated, ascent_problem.snapshot_path_map)
                 staged.write_text(
                     json.dumps(generated, indent=2, sort_keys=True, allow_nan=False) + "\n",
                     encoding="utf-8",
@@ -2246,9 +2192,7 @@ def _verified_context(handler: Any, arguments: dict[str, Any]):
         scenario.setdefault("simulator", {}).setdefault("planetary", {})["propulsion"] = copy.deepcopy(solution["propulsion"])
     cfg = problem._config(scenario)
     env = prepare_environment(cfg)
-    canonical_environment_sha = getattr(problem, "_mcp_canonical_environment_sha256", None)
-    if canonical_environment_sha:
-        env = replace(env, digest=canonical_environment_sha)
+    env = replace(env, digest=canonical_environment_digest(env, problem.snapshot_path_map))
     return source, problem, solution_path, packet, solution_digest, event, cfg, env
 
 

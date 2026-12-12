@@ -8,10 +8,50 @@ from sim.dynamics.attitude.rigid_body import (
     new_attitude_guardrail_stats,
     propagate_attitude_exponential_map,
     reset_attitude_guardrail_stats,
+    rigid_body_derivatives,
 )
 
 
 class TestAttitudeGuardrailStats(unittest.TestCase):
+    def test_python_bounded_inputs_keep_layout_and_output_rate_limits(self) -> None:
+        self.addCleanup(reset_attitude_guardrail_stats)
+        reset_attitude_guardrail_stats(new_attitude_guardrail_stats(policy="error"))
+        q = np.array([1.0, 0.0, 0.0, 0.0])
+        w = np.array([1e6, 9.0, -0.0, 9.0, 0.0])[::2]
+        torque = np.array([1e12, 9.0, -1e12, 9.0, 0.0])[::2]
+        w.setflags(write=False)
+        torque.setflags(write=False)
+        args = q, w, np.eye(3), torque
+        _, derivative = rigid_body_derivatives(*args, numeric_backend="python")
+        np.testing.assert_array_equal(derivative, torque)
+        _, rate = propagate_attitude_exponential_map(*args, 0.1, numeric_backend="python")
+        np.testing.assert_array_equal(rate, [1e6, -1e6, 0.0])
+        self.assertFalse(np.shares_memory(w, rate))
+        self.assertTrue(np.signbit(w[1]))
+        self.assertFalse(any(get_attitude_guardrail_stats().values()))
+
+    def test_python_clamp_order_and_nonfinite_counts(self) -> None:
+        self.addCleanup(reset_attitude_guardrail_stats)
+        q = np.array([1.0, 0.0, 0.0, 0.0])
+        w = np.array([np.nextafter(1e6, np.inf), -np.inf, -0.0])
+        torque = np.array([np.nan, np.nextafter(-1e12, -np.inf), np.inf])
+        reset_attitude_guardrail_stats()
+        _, derivative = rigid_body_derivatives(q, w, np.eye(3), torque, numeric_backend="python")
+        np.testing.assert_array_equal(derivative, [0.0, -1e12, 1e12])
+        stats = get_attitude_guardrail_stats()
+        self.assertEqual(stats["non_finite_input_events"], 1)
+        self.assertEqual(stats["rate_clamp_events"], 2)
+        self.assertEqual(stats["torque_clamp_events"], 3)
+
+        reset_attitude_guardrail_stats(new_attitude_guardrail_stats(policy="error"))
+        with self.assertRaisesRegex(FloatingPointError, "non_finite_input_events"):
+            rigid_body_derivatives(q, w, np.eye(3), torque, numeric_backend="python")
+        self.assertEqual(get_attitude_guardrail_stats()["rate_clamp_events"], 0)
+        with self.assertRaisesRegex(FloatingPointError, "rate_clamp_events"):
+            rigid_body_derivatives(q, np.nan_to_num(w), np.eye(3), np.zeros(3), numeric_backend="python")
+        with self.assertRaisesRegex(FloatingPointError, "non_finite_input_events"):
+            rigid_body_derivatives(q, np.zeros(3), np.full((3, 3), np.nan), np.zeros(3), numeric_backend="python")
+
     def test_guardrail_collectors_are_isolated_and_fail_fast_when_requested(self) -> None:
         sanitize = new_attitude_guardrail_stats(policy="sanitize")
         strict = new_attitude_guardrail_stats(policy="error")

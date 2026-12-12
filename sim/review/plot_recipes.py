@@ -365,3 +365,169 @@ REVIEW_PLOT_RECIPES["planetary_drag"] = ReviewPlotRecipe(
     x_label="Elapsed TAI time (s)", y_label="Drag acceleration (km/s²)",
     artifact_id="evidence_planetary_drag", supported_tables=("planetary_state","planetary_environment"),
     required_columns=("time_s","object_id","drag_km_s2"))
+
+# Thermal/resource evidence recipes.  These are deliberately based on the
+# additive review tables rather than the JSON artifact files.  A recipe only
+# exposes quantities that are recorded by the owning model and keeps bulk-node
+# temperatures distinct from a resolved surface temperature field.
+REVIEW_PLOT_RECIPES.update({
+    "spacecraft_thermal_temperature_activity": ReviewPlotRecipe(
+        recipe_id="spacecraft_thermal_temperature_activity",
+        title="Thermal component temperature and activity",
+        description=(
+            "Bulk thermal-node temperatures over time. Activity and limit events "
+            "are overlaid when the corresponding event evidence is available."
+        ),
+        sql=(
+            "SELECT object_id, time_s, node_id, temperature_k "
+            "FROM spacecraft_thermal_nodes ORDER BY object_id, node_id, time_s"
+        ),
+        x_column="time_s",
+        y_columns=("temperature_k",),
+        group_column="node_id",
+        x_label="Time (s)",
+        y_label="Bulk node temperature (K)",
+        artifact_id="evidence_spacecraft_thermal_temperature_activity",
+        renderer_id="thermal_temperature_activity",
+        semantic_metric_names=("thermal_node_temperature_k", "thermal_node_peak_temperature_k"),
+        supported_tables=("spacecraft_thermal_nodes",),
+        required_columns=("object_id", "time_s", "node_id", "temperature_k"),
+        natural_language_triggers=(
+            "plot thermal component temperatures",
+            "show thermal activity timeline",
+            "show component temperature limits",
+        ),
+    ),
+    "spacecraft_thermal_heat_flow": ReviewPlotRecipe(
+        recipe_id="spacecraft_thermal_heat_flow",
+        title="Thermal heat-flow terms",
+        description=(
+            "Signed per-node heat terms. Conductive, absorbed, internal and "
+            "radiated power are shown in watts; retained interval-integrated "
+            "link energy is shown separately in joules when available."
+        ),
+        sql=(
+            "SELECT object_id, time_s, SUM(absorbed_heat_w) AS absorbed_heat_w, "
+            "SUM(internal_heat_w) AS internal_heat_w, SUM(conducted_heat_w) AS conducted_heat_w, "
+            "SUM(radiated_heat_w) AS radiated_heat_w "
+            "FROM spacecraft_thermal_nodes GROUP BY object_id, time_s ORDER BY object_id, time_s"
+        ),
+        x_column="time_s",
+        y_columns=("absorbed_heat_w", "internal_heat_w", "conducted_heat_w", "radiated_heat_w", "heat_energy_j"),
+        group_column="",
+        x_label="Time (s)",
+        y_label="Heat-flow term (W)",
+        artifact_id="evidence_spacecraft_thermal_heat_flow",
+        semantic_metric_names=("thermal_absorbed_heat_w", "thermal_conducted_heat_w", "thermal_radiated_heat_w"),
+        supported_tables=("spacecraft_thermal_nodes",),
+        required_columns=(
+            "object_id", "time_s", "absorbed_heat_w", "internal_heat_w",
+            "conducted_heat_w", "radiated_heat_w",
+        ),
+        renderer_id="thermal_heat_flow",
+        natural_language_triggers=("plot thermal heat flow", "show heat flow by component"),
+    ),
+    "spacecraft_thermal_network": ReviewPlotRecipe(
+        recipe_id="spacecraft_thermal_network",
+        title="Thermal network state",
+        description=(
+            "Node-level thermal network view at the retained evidence epochs. "
+            "The renderer labels bulk-node temperatures and draws links when "
+            "link topology is present in the query result."
+        ),
+        sql=(
+            "SELECT object_id, node_id, AVG(temperature_k) AS temperature_k, "
+            "AVG(conducted_heat_w) AS conducted_heat_w "
+            "FROM spacecraft_thermal_nodes GROUP BY object_id, node_id "
+            "ORDER BY object_id, node_id"
+        ),
+        x_column="node_id",
+        y_columns=("temperature_k",),
+        group_column="object_id",
+        x_label="Thermal node", y_label="Mean bulk temperature (K)",
+        artifact_id="evidence_spacecraft_thermal_network",
+        semantic_metric_names=("thermal_node_temperature_k", "thermal_node_conducted_heat_w"),
+        supported_tables=("spacecraft_thermal_nodes",),
+        required_columns=("object_id", "node_id", "temperature_k"),
+        renderer_id="thermal_network",
+        natural_language_triggers=("show thermal network", "plot thermal network state"),
+    ),
+    "spacecraft_thermal_energy_balance": ReviewPlotRecipe(
+        recipe_id="spacecraft_thermal_energy_balance",
+        title="Spacecraft thermal and electrical energy balance",
+        description=(
+            "Recorded resource power terms over time. The stored and emitted "
+            "terms are rates in watts; cumulative energy fields remain separate."
+        ),
+        sql=(
+            "SELECT object_id, time_s, solar_heat_w, internal_heat_w, radiated_heat_w, "
+            "stored_heat_w, atmospheric_heat_w, electrical_heat_w, "
+            "thermal_balance_residual_w, power_balance_residual_w "
+            "FROM spacecraft_resources ORDER BY object_id, time_s"
+        ),
+        x_column="time_s",
+        y_columns=(
+            "solar_heat_w", "internal_heat_w", "radiated_heat_w", "stored_heat_w",
+            "atmospheric_heat_w", "electrical_heat_w", "thermal_balance_residual_w", "power_balance_residual_w",
+        ),
+        group_column="object_id",
+        x_label="Time (s)", y_label="Power term (W)",
+        artifact_id="evidence_spacecraft_thermal_energy_balance",
+        semantic_metric_names=("thermal_balance_residual_w", "power_balance_residual_w"),
+        supported_tables=("spacecraft_resources",),
+        required_columns=(
+            "object_id", "time_s", "solar_heat_w", "internal_heat_w", "radiated_heat_w",
+            "stored_heat_w", "atmospheric_heat_w", "electrical_heat_w",
+        ),
+        renderer_id="thermal_energy_balance",
+        natural_language_triggers=("plot thermal energy balance", "show spacecraft energy balance"),
+    ),
+    "spacecraft_thermal_surface_loading": ReviewPlotRecipe(
+        recipe_id="spacecraft_thermal_surface_loading",
+        title="Thermal surface loading",
+        description=(
+            "Face-level applied heat loading. This view does not infer a "
+            "continuous surface temperature field; it uses recorded face flux "
+            "or power and labels unmapped geometry as unavailable."
+        ),
+        sql=(
+            "SELECT object_id, time_s, face_id, area_m2, applied_flux_w_m2, "
+            "applied_heat_w, applied_heat_energy_j, atmospheric_heat_w, "
+            "atmospheric_heat_energy_j "
+            "FROM spacecraft_thermal_faces ORDER BY object_id, face_id, time_s"
+        ),
+        x_column="face_id",
+        y_columns=("applied_flux_w_m2",),
+        group_column="object_id",
+        x_label="Thermal face", y_label="Applied heat flux (W/m²)",
+        artifact_id="evidence_spacecraft_thermal_surface_loading",
+        semantic_metric_names=("thermal_face_applied_flux_w_m2", "thermal_face_applied_heat_w"),
+        supported_tables=("spacecraft_thermal_faces",),
+        required_columns=("object_id", "time_s", "face_id", "area_m2", "applied_flux_w_m2", "applied_heat_w"),
+        renderer_id="thermal_surface",
+        natural_language_triggers=("plot thermal surface loading", "show heat loading by surface"),
+    ),
+    "spacecraft_thermal_comparison": ReviewPlotRecipe(
+        recipe_id="spacecraft_thermal_comparison",
+        title="Thermal-resource comparison",
+        description=(
+            "Compare retained resource histories by object. Series remain "
+            "in their recorded units and are not normalized or rescaled."
+        ),
+        sql=(
+            "SELECT object_id, time_s, temperature_k, battery_soc, load_served_w, "
+            "unmet_load_w "
+            "FROM spacecraft_resources ORDER BY object_id, time_s"
+        ),
+        x_column="time_s",
+        y_columns=("temperature_k", "battery_soc", "load_served_w", "unmet_load_w"),
+        group_column="object_id",
+        x_label="Time (s)", y_label="Recorded resource value",
+        artifact_id="evidence_spacecraft_thermal_comparison",
+        renderer_id="thermal_comparison",
+        semantic_metric_names=("thermal_node_temperature_k", "battery_soc", "unmet_load_w"),
+        supported_tables=("spacecraft_resources",),
+        required_columns=("object_id", "time_s", "temperature_k", "battery_soc", "load_served_w", "unmet_load_w"),
+        natural_language_triggers=("compare thermal resources", "compare spacecraft thermal runs"),
+    ),
+})

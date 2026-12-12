@@ -64,3 +64,22 @@ def test_dcm_to_quaternion_accepts_float32_rotation_matrix() -> None:
 def test_dcm_to_quaternion_rejects_degenerate_or_improper_rotation(matrix: np.ndarray) -> None:
     with pytest.raises(ValueError, match="proper orthonormal|finite"):
         dcm_to_quaternion_bn(matrix)
+
+
+@pytest.mark.parametrize("bad", [np.inf, -np.inf, np.nan])
+@pytest.mark.parametrize("component", range(4))
+def test_strided_invalid_quaternion_returns_identity(bad: float, component: int) -> None:
+    data = np.arange(8, dtype=np.float64)
+    q = data[::-2]
+    q[component] = bad
+    q.setflags(write=False)
+    np.testing.assert_array_equal(normalize_quaternion(q), [1.0, 0.0, 0.0, 0.0])
+    np.testing.assert_array_equal(quaternion_to_dcm_bn(q), np.eye(3))
+
+
+def test_normalization_preserves_signed_zero_and_division_bits() -> None:
+    q = np.array([-0.0, 0.125, -0.75, 0.0])
+    expected = q / float(np.sqrt(float(np.dot(q, q))))
+    actual = normalize_quaternion(q.reshape(2, 2))
+    np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+    assert not np.shares_memory(q, actual)

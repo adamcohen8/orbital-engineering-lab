@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from array import array
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -15,6 +15,7 @@ from sim.estimation.orbit_ekf import OrbitEKFEstimator, OrbitEKFUpdateDiagnostic
 from sim.estimation.relative_hcw_ekf import (
     HCWRelativeEKFEstimator,
     SSJ2RelativeEKFEstimator,
+    _normalize_measurement_origin,
     hcw_measurement_dimension,
     hcw_measurement_vector,
     normalize_hcw_measurement_model,
@@ -340,6 +341,7 @@ class _Track:
     init_cov_diag: np.ndarray
     process_noise_diag: np.ndarray
     estimator_dt_s: float
+    mu_km3_s2: float = field(default=EARTH_MU_KM3_S2, kw_only=True)
     initial_state_eci_km_s: np.ndarray | None = None
     initial_state_ric: np.ndarray | None = None
     hcw_mean_motion_rad_s: float | None = None
@@ -499,6 +501,7 @@ class _Track:
         if self.estimator_type == "relative_ya_ekf":
             self.estimator = YARelativeEKFEstimator(
                 chief_state_eci_km_s=reference_state,
+                mu_km3_s2=self.mu_km3_s2,
                 chief_epoch_t_s=float(t_s),
                 dt_s=self.estimator_dt_s,
                 process_noise_diag=np.array(self.process_noise_diag, dtype=float),
@@ -512,6 +515,7 @@ class _Track:
         elif self.estimator_type == "relative_th_ekf":
             self.estimator = THRelativeEKFEstimator(
                 chief_state_eci_km_s=reference_state,
+                mu_km3_s2=self.mu_km3_s2,
                 chief_epoch_t_s=float(t_s),
                 dt_s=self.estimator_dt_s,
                 process_noise_diag=np.array(self.process_noise_diag, dtype=float),
@@ -525,6 +529,7 @@ class _Track:
         elif self.estimator_type == "relative_ss_j2_ekf":
             self.estimator = SSJ2RelativeEKFEstimator.from_chief_state(
                 reference_state,
+                mu_km3_s2=self.mu_km3_s2,
                 dt_s=self.estimator_dt_s,
                 process_noise_diag=np.array(self.process_noise_diag, dtype=float),
                 meas_noise_diag=self._hcw_meas_noise_diag(),
@@ -592,7 +597,7 @@ class _Track:
             return np.array(self.initial_state_ric, dtype=float).reshape(6)
         model = normalize_hcw_measurement_model(self.measurement_model)
         if model == "relative_state":
-            sign = -1.0 if self.hcw_measurement_origin == "deputy" else 1.0
+            sign = -1.0 if _normalize_measurement_origin(self.hcw_measurement_origin) == "deputy" else 1.0
             return sign * np.array(measurement.vector, dtype=float).reshape(6)
         raise ValueError(
             f"tracked target {self.target_id!r} uses estimator={self.estimator_type!r} with "
@@ -613,15 +618,32 @@ class _Track:
         # separations.
         observer_state = np.hstack((observer_truth.position_eci_km, observer_truth.velocity_eci_km_s))
         observer_covariance = np.zeros((6, 6), dtype=float)
+        attitude = observer_truth.attitude_quat_bn
+        body_rate = observer_truth.angular_rate_body_rad_s
         if observer_belief is not None:
             candidate_state = np.asarray(observer_belief.state, dtype=float).reshape(-1)
             candidate_covariance = np.asarray(observer_belief.covariance, dtype=float)
             if candidate_state.size >= 6 and np.all(np.isfinite(candidate_state[:6])):
                 observer_state = candidate_state[:6].copy()
+                if candidate_state.size == 13 and np.all(np.isfinite(candidate_state[6:])):
+                    attitude, body_rate = candidate_state[6:10], candidate_state[10:13]
             if candidate_covariance.shape[0] >= 6 and candidate_covariance.shape[1] >= 6:
                 covariance_6x6 = candidate_covariance[:6, :6]
                 if np.all(np.isfinite(covariance_6x6)):
                     observer_covariance = covariance_6x6.copy()
+        if np.any(self.sensor.conditions.sensor_position_body_m):
+            # The relative measurement starts at the sensor. Apply its known
+            # lever arm and rotational velocity to the observer estimate.
+            # Published covariance still treats mounting and attitude as known.
+            reference = replace(
+                observer_truth,
+                position_eci_km=observer_state[:3],
+                velocity_eci_km_s=observer_state[3:],
+                attitude_quat_bn=attitude,
+                angular_rate_body_rad_s=body_rate,
+            )
+            position, velocity, _ = self.sensor._sensor_state_eci(reference)
+            observer_state = np.hstack((position, velocity))
         relative_state = np.array(self.relative_belief.state, dtype=float).reshape(6)
         target_from_observer_ric = -relative_state
         target_state = ric_rect_state_to_eci(target_from_observer_ric, observer_state[:3], observer_state[3:])
@@ -643,7 +665,7 @@ class _Track:
         r = float(np.linalg.norm(np.array(reference_state_eci_km_s, dtype=float).reshape(6)[:3]))
         if r <= 0.0:
             raise ValueError("Cannot derive HCW mean motion from zero reference radius.")
-        return float(np.sqrt(EARTH_MU_KM3_S2 / (r * r * r)))
+        return float(np.sqrt(self.mu_km3_s2 / (r * r * r)))
 
     def _hcw_measurement_sigma(self) -> np.ndarray:
         model = normalize_hcw_measurement_model(self.measurement_model)
@@ -898,6 +920,7 @@ class ObjectKnowledgeBase:
                 init_cov_diag=np.array(cfg.ekf.init_cov_diag, dtype=float),
                 process_noise_diag=np.array(cfg.ekf.process_noise_diag, dtype=float),
                 estimator_dt_s=float(dt_s),
+                mu_km3_s2=float(mu_km3_s2),
                 initial_state_eci_km_s=(
                     None
                     if cfg.ekf.initial_state_eci_km_s is None
@@ -977,33 +1000,30 @@ def _relative_covariance_to_published_eci(
     observer_state_eci_km_s: np.ndarray,
     observer_covariance_eci: np.ndarray | None = None,
 ) -> np.ndarray:
+    from sim.rust_relative_backend import ric_relative_to_eci_batch
+
     rel = np.asarray(relative_state_ric, dtype=float).reshape(6)
     cov = np.asarray(covariance_ric, dtype=float).reshape(6, 6)
     observer = np.asarray(observer_state_eci_km_s, dtype=float).reshape(6)
     eps = np.array([1.0e-5, 1.0e-5, 1.0e-5, 1.0e-8, 1.0e-8, 1.0e-8], dtype=float)
 
-    def publish_state(state_ric: np.ndarray) -> np.ndarray:
-        return ric_rect_state_to_eci(-state_ric, observer[:3], observer[3:])
+    def trials(state: np.ndarray) -> np.ndarray:
+        # Change only the perturbed component, retaining signed zeros elsewhere.
+        rows = np.repeat(state[None, :], 12, axis=0)
+        np.fill_diagonal(rows[::2], state + eps)
+        np.fill_diagonal(rows[1::2], state - eps)
+        return rows
 
-    jac = np.zeros((6, 6), dtype=float)
-    for idx, step in enumerate(eps):
-        plus = rel.copy()
-        minus = rel.copy()
-        plus[idx] += step
-        minus[idx] -= step
-        jac[:, idx] = (publish_state(plus) - publish_state(minus)) / (2.0 * step)
+    def jacobian(samples: np.ndarray) -> np.ndarray:
+        # Preserve the original C-order Jacobian for the covariance products.
+        return np.ascontiguousarray(((samples[::2] - samples[1::2]) / (2.0 * eps[:, None])).T)
+
+    # The fixed-plane scalar converter uses this same kernel on one row.
+    jac = jacobian(ric_relative_to_eci_batch(-trials(rel), np.broadcast_to(observer, (12, 6))))
     out = jac @ cov @ jac.T
     if observer_covariance_eci is not None:
         observer_covariance = np.asarray(observer_covariance_eci, dtype=float).reshape(6, 6)
-        observer_jac = np.zeros((6, 6), dtype=float)
-        for idx, step in enumerate(eps):
-            plus = observer.copy()
-            minus = observer.copy()
-            plus[idx] += step
-            minus[idx] -= step
-            plus_state = ric_rect_state_to_eci(-rel, plus[:3], plus[3:])
-            minus_state = ric_rect_state_to_eci(-rel, minus[:3], minus[3:])
-            observer_jac[:, idx] = (plus_state - minus_state) / (2.0 * step)
+        observer_jac = jacobian(ric_relative_to_eci_batch(np.broadcast_to(-rel, (12, 6)), trials(observer)))
         out += observer_jac @ observer_covariance @ observer_jac.T
     return 0.5 * (out + out.T)
 

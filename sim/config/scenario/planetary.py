@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from copy import deepcopy
 
 import numpy as np
@@ -35,6 +36,39 @@ def _finite_vector3(value, path):
     if not isinstance(value, (tuple, list)) or len(value) != 3:
         raise ValueError(f"{path} requires a three-vector")
     return [_parse_float(component, path) for component in value]
+
+
+def _propellant_margin_kg(initial_mass, schedule):
+    """Budget the same flow intervals as the native planetary plan."""
+    amounts = []
+    start = stop = rate = 0.0
+    for burn in schedule["burns"]:
+        if "isp_s" not in burn:
+            continue
+        x, y, z = burn["thrust_j2000_n"]
+        flow = math.sqrt(x * x + y * y + z * z) / (9.80665 * burn["isp_s"])
+        if not math.isfinite(flow):
+            return -math.inf
+        # Keep directional changes in the force schedule. For mass alone,
+        # contiguous equal flows are one interval regardless of partitioning.
+        if burn["start_s"] != stop or flow != rate:
+            if rate:
+                amounts.append((stop - start) * rate)
+            start, rate = burn["start_s"], flow
+        stop = burn["end_s"]
+    amounts.append((stop - start) * rate)
+    try:
+        used = math.fsum(amounts)
+    except OverflowError:
+        return -math.inf
+    dry = schedule["dry_mass_kg"]
+    # Compare the final double-precision mass, as returned by mass_at, with
+    # no tolerance. 100 - 0.1 equals the stored 99.9, whereas computing the
+    # available mass as 100 - 99.9 would spuriously reject that burn.
+    # A zero budget cannot fund even a sub-ULP consumption.
+    if initial_mass == dry:
+        return -used
+    return (initial_mass - used) - dry
 
 
 def _propulsion_schedule(raw, path):
@@ -424,9 +458,7 @@ def validate_planetary_scenario(cfg):
         for burn in schedule["burns"]:
             if burn["end_s"] > s.duration_s:
                 raise ValueError(f"Planetary burn for {oid} exceeds the scenario duration")
-            if "isp_s" in burn:
-                mass -= (burn["end_s"] - burn["start_s"]) * np.linalg.norm(burn["thrust_j2000_n"]) / (9.80665 * burn["isp_s"])
-        if mass < schedule["dry_mass_kg"]:
+        if _propellant_margin_kg(mass, schedule) < 0.0:
             raise ValueError(f"Planetary burns for {oid} exceed available propellant")
     materials = s.planetary.get("yarkovsky", {})
     unknown = set(materials) - {obj.object_id for obj in cfg.objects.values() if obj.enabled}
@@ -475,6 +507,9 @@ def validate_planetary_scenario(cfg):
                 f"Planetary objects.{oid} COEs require reference_axes=J2000 and explicit semimajor axis"
             )
         specs = obj.specs
+        aero = _as_dict(specs.get("aero"), f"objects.{oid}.specs.aero")
+        if "coefficient_table" in specs or "coefficient_table" in aero:
+            raise ValueError(f"Planetary objects.{oid} does not support aerodynamic coefficient_table loads.")
         if {"dry_mass_kg", "fuel_mass_kg"} & specs.keys():
             raise ValueError(
                 f"Planetary objects.{oid} requires fixed total mass_kg; dry_mass_kg/fuel_mass_kg are unsupported"

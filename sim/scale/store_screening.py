@@ -6,12 +6,14 @@ from typing import Any
 
 from sim.scale.store_connection import (
     _json,
+    _loads,
     _utc_stamp,
 )
 from sim.scale.store_models import (
     ConjunctionCandidateRecord,
     ScreeningWindowRecord,
 )
+from sim.scale.store_propagation import _superseded_propagation_product_ids
 from sim.scale.store_schema import (
     initialize_store,
 )
@@ -36,6 +38,15 @@ def write_screening_results(
         for window in windows:
             if _insert_screening_window(conn, window=window, now=now):
                 windows_inserted += 1
+                # A rescreened window can fall outside the threshold or lose
+                # its promotion slot. Its prior candidate is still obsolete.
+                if supersede_prior_candidates and window.status == "screened":
+                    prior = _current_candidate_for_pair_window(conn, candidate=window)
+                    if prior:
+                        candidates_superseded += _mark_candidate_superseded(conn, candidate_id=prior)
+                        hpop_packets_marked_stale += _mark_hpop_packets_stale_for_candidate(
+                            conn, candidate_id=prior,
+                        )
         for candidate in candidates:
             superseded_candidate_id = (
                 _current_candidate_for_pair_window(conn, candidate=candidate) if supersede_prior_candidates else None
@@ -187,25 +198,31 @@ def _insert_conjunction_candidate(
 def _current_candidate_for_pair_window(
     conn: sqlite3.Connection,
     *,
-    candidate: ConjunctionCandidateRecord,
+    candidate: ConjunctionCandidateRecord | ScreeningWindowRecord,
 ) -> str | None:
-    row = conn.execute(
+    window = conn.execute(
         """
-        SELECT cc.candidate_id
+        SELECT window_start_jd_utc, window_end_jd_utc, source_product_ids_json
+        FROM screening_windows WHERE screening_window_id = ?
+        """,
+        (candidate.screening_window_id,),
+    ).fetchone()
+    if window is None:
+        return None
+    product_ids = _loads(window[2], default=[])
+    if len(product_ids) != 2:
+        return None
+    # Different grids and frames can share the exact same time interval.
+    replaced = _superseded_propagation_product_ids(conn, product_ids=tuple(product_ids))
+    if not replaced:
+        return None
+    rows = conn.execute(
+        """
+        SELECT cc.candidate_id, sw.source_product_ids_json
         FROM conjunction_candidates cc
         JOIN screening_windows sw ON sw.screening_window_id = cc.screening_window_id
-        WHERE cc.deputy_id = ?
-          AND cc.chief_id = ?
-          AND sw.window_start_jd_utc = (
-              SELECT new_sw.window_start_jd_utc
-              FROM screening_windows new_sw
-              WHERE new_sw.screening_window_id = ?
-          )
-          AND sw.window_end_jd_utc = (
-              SELECT new_sw.window_end_jd_utc
-              FROM screening_windows new_sw
-              WHERE new_sw.screening_window_id = ?
-          )
+        WHERE cc.deputy_id = ? AND cc.chief_id = ?
+          AND sw.window_start_jd_utc = ? AND sw.window_end_jd_utc = ?
           AND cc.promotion_status != 'superseded'
           AND NOT EXISTS (
               SELECT 1
@@ -213,16 +230,14 @@ def _current_candidate_for_pair_window(
               WHERE newer.supersedes_candidate_id = cc.candidate_id
           )
         ORDER BY cc.created_utc DESC, cc.candidate_id DESC
-        LIMIT 1
         """,
-        (
-            candidate.deputy_id,
-            candidate.chief_id,
-            candidate.screening_window_id,
-            candidate.screening_window_id,
-        ),
-    ).fetchone()
-    return str(row[0]) if row and row[0] else None
+        (candidate.deputy_id, candidate.chief_id, window[0], window[1]),
+    )
+    for candidate_id, sources in rows:
+        prior_ids = set(_loads(sources, default=[]))
+        if prior_ids & replaced and prior_ids <= replaced.union(product_ids):
+            return str(candidate_id)
+    return None
 
 
 def _mark_candidate_superseded(conn: sqlite3.Connection, *, candidate_id: str) -> int:

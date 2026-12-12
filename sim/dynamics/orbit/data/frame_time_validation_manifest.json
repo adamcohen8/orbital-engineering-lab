@@ -23,22 +23,22 @@
     {
       "path": "../../../../tools/validate_frame_time.py",
       "role": "reference refresh and comparison workflow",
-      "sha256": "910f32ec0e3859d8519732ac086110f22401c99c4b6a07cd2d0cc580023bd830"
+      "sha256": "c3f6eff9ebe7a96799dfbded8ab62d0450bdf8f55e3317aa5f7c07d85a48be3b"
     },
     {
       "path": "../frame_time.py",
       "role": "authoritative frame/time implementation owner",
-      "sha256": "907627887a9338d22f90ae328848dcfd059c6bf54f555fb0766a7aa946511db6"
+      "sha256": "8befe98f87aba7965908aa2ecf17cf66e747310f2ac722892b8f3cdeb150553e"
     },
     {
       "path": "../eop.py",
       "role": "authoritative Earth-orientation input implementation owner",
-      "sha256": "94f5109887e29c07d7263c8a1a15049a98c84dc558dc61ea5bf73eee0848c09e"
+      "sha256": "e1f4929ad553648f1c2921bdb92ac8021732b88fc3777756a8e3db0307e483aa"
     },
     {
       "path": "../../../frame_time.py",
       "role": "public frame/time facade and CLI",
-      "sha256": "d1121288fa9890c04c1fea8ee842835ef8eb69d9dc1f9af594558fe64d0466ad"
+      "sha256": "e4baa4e13dd71f5cbdaecb16238dd1f8bf29e1c7064c9dfe2bf97b47499b0f0d"
     }
   ],
   "authorities": [

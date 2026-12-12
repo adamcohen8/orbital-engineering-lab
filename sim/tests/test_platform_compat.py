@@ -49,6 +49,39 @@ def test_file_version_stays_stable_after_timestamp_tick_settles(tmp_path, monkey
     assert file_version.file_version(resource) == first
 
 
+def test_file_version_distinguishes_matching_inodes_across_volumes(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from sim.utils import file_version
+
+    resource = tmp_path / "coefficients"
+    resource.write_bytes(b"data")
+    metadata = SimpleNamespace(
+        st_mode=resource.stat().st_mode, st_dev=3, st_ino=321, st_size=4,
+        st_mtime_ns=1, st_ctime_ns=1,
+    )
+    monkeypatch.setattr(file_version, "_stat", lambda path: metadata)
+    first = file_version.file_version(resource)
+    metadata.st_dev = 4
+    assert file_version.file_version(resource) != first
+
+
+def test_file_version_distinguishes_files_without_inode_numbers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from sim.utils import file_version
+
+    left, right = tmp_path / "left", tmp_path / "right"
+    left.write_bytes(b"left")
+    right.write_bytes(b"west")
+    metadata = SimpleNamespace(
+        st_mode=left.stat().st_mode, st_dev=3, st_ino=0, st_size=4,
+        st_mtime_ns=1, st_ctime_ns=1,
+    )
+    monkeypatch.setattr(file_version, "_stat", lambda path: metadata)
+    assert file_version.file_version(left) != file_version.file_version(right)
+
+
 def test_windows_folder_opener_preserves_path_with_spaces(tmp_path: Path) -> None:
     folder = tmp_path / "Orbital Engineering Lab" / "run output"
     folder.mkdir(parents=True)

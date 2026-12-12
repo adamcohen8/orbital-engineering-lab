@@ -11,7 +11,9 @@ from sim.review.plotting import (
     EVIDENCE_PLOT_RECIPES,
     EvidencePlotter,
     ReviewPlotSpec,
+    _adapt_thermal_recipe,
     _dry_run_from_result,
+    _finite_recipe_for_workspace,
     _normalize_style_alias,
     _resolve_output_path,
     _save_review_plot_from_result,
@@ -40,6 +42,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--y-label", default="")
     parser.add_argument("--format", default="png", choices=("png", "svg", "pdf"))
     parser.add_argument("--artifact-id", default="")
+    parser.add_argument(
+        "--surface-mesh",
+        help="Explicit JSON face-to-node layout for the thermal surface recipe.",
+    )
     parser.add_argument("--output", help="Output path, relative to the run output folder unless absolute.")
     parser.add_argument("--max-rows", type=int, default=5000)
     parser.add_argument("--dpi", type=int, default=150)
@@ -54,6 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     if not args.output_dir:
         parser.error("output_dir is required unless --list-recipes is used")
 
+    plotter = None
     try:
         plotter = EvidencePlotter(Path(args.output_dir))
         spec, result = _spec_from_args(plotter, args)
@@ -72,6 +79,9 @@ def main(argv: list[str] | None = None) -> int:
     except (ReviewStoreNotFoundError, ReviewQueryError, ValueError) as exc:
         print(f"review plot failed: {exc}", file=sys.stderr)
         return 2
+    finally:
+        if plotter is not None:
+            plotter.workspace.close()
 
     payload = {
         "artifact_id": artifact.artifact_id,
@@ -96,7 +106,21 @@ def _spec_from_args(
                 f"Unknown evidence plot recipe '{args.recipe}'. "
                 f"Available recipes: {', '.join(sorted(EVIDENCE_PLOT_RECIPES))}."
             )
+        if "planetary_environment" in plotter.workspace.tables() and "planetary_state" not in recipe.required_tables:
+            raise ValueError(f"Recipe {args.recipe!r} cannot consume planetary evidence; select a planetary recipe or explicit neutral SQL")
         plotter._require_tables(recipe.required_tables, recipe_id=recipe.recipe_id)
+        recipe = _finite_recipe_for_workspace(
+            plotter.workspace,
+            _adapt_thermal_recipe(plotter.workspace, recipe),
+            max_rows=max(int(args.max_rows), 1),
+        )
+        recipe_extra = {
+            "source": "oel_review_plot_cli",
+            "recipe_id": recipe.recipe_id,
+            "recipe_version": recipe.recipe_version,
+        }
+        if args.surface_mesh:
+            recipe_extra["surface_mesh_path"] = str(args.surface_mesh)
         spec = ReviewPlotSpec(
             sql=recipe.sql,
             x_column=args.x or recipe.x_column,
@@ -113,11 +137,7 @@ def _spec_from_args(
             dpi=args.dpi,
             max_rows=args.max_rows,
             renderer_id=recipe.renderer_id,
-            extra={
-                "source": "oel_review_plot_cli",
-                "recipe_id": recipe.recipe_id,
-                "recipe_version": recipe.recipe_version,
-            },
+            extra=recipe_extra,
         )
         return spec, None
     if args.sql:
@@ -125,7 +145,8 @@ def _spec_from_args(
     elif args.table:
         if not args.x and not args.y:
             return _auto_spec(plotter, table=args.table, args=args)
-        sql = f'SELECT * FROM "{args.table.replace(chr(34), chr(34) + chr(34))}" LIMIT {max(int(args.max_rows), 1)}'
+        # ReviewWorkspace reads one extra row to detect truncation.
+        sql = f'SELECT * FROM "{args.table.replace(chr(34), chr(34) + chr(34))}"'
     elif args.saved_query:
         return _auto_spec(plotter, saved_query=args.saved_query, args=args)
     else:
@@ -164,7 +185,7 @@ def _auto_spec(
 ) -> tuple[ReviewPlotSpec, ReviewQueryResult]:
     title = args.title
     if table:
-        source_sql = f'SELECT * FROM "{table.replace(chr(34), chr(34) + chr(34))}" LIMIT {max(int(args.max_rows), 1)}'
+        source_sql = f'SELECT * FROM "{table.replace(chr(34), chr(34) + chr(34))}"'
     elif saved_query:
         from sim.review.queries import get_saved_review_query
 

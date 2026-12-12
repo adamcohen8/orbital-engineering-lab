@@ -89,7 +89,18 @@ def solve_lambert_universal_variable(
     one_minus_cos = 1.0 - cos_dtheta
     if one_minus_cos <= 1.0e-14 or abs(sin_dtheta) <= 1.0e-14:
         raise ValueError("Lambert transfer angle is singular for the current solver.")
-    a_lambert = sin_dtheta * float(np.sqrt(r1_norm * r2_norm / one_minus_cos))
+    # Nearly parallel endpoints lose precision in both 1-cos(theta)
+    # and y. Either orientation needs an accurate transfer parameter.
+    parallel = cos_dtheta > 0.99
+    if parallel:
+        half_angle = 0.5 * float(np.arctan2(abs(sin_dtheta), cos_dtheta))
+        root1, root2 = np.sqrt(r1_norm), np.sqrt(r2_norm)
+        k = 2.0 * root1 * root2 * np.cos(half_angle)
+        a_lambert = (k if short_way else -k) / np.sqrt(2.0)
+        delta_root = (r1_norm - r2_norm) / (root1 + root2)
+        y_floor = delta_root**2 + 4.0 * root1 * root2 * np.sin(half_angle / 2.0) ** 2
+    else:
+        a_lambert = sin_dtheta * float(np.sqrt(r1_norm * r2_norm / one_minus_cos))
     if abs(a_lambert) <= 1.0e-14:
         raise ValueError("Lambert geometry produced a singular transfer parameter.")
 
@@ -98,46 +109,69 @@ def solve_lambert_universal_variable(
         s = _stumpff_s(z)
         if c <= 0.0:
             return float("nan"), float("nan"), c, s
-        y = r1_norm + r2_norm + a_lambert * ((z * s - 1.0) / float(np.sqrt(c)))
+        if parallel and short_way:
+            quarter = np.sqrt(abs(z)) / 4.0
+            offset = np.sin(quarter) ** 2 if z >= 0.0 else -(np.sinh(quarter) ** 2)
+            y = y_floor + 2.0 * k * offset
+        else:
+            y = r1_norm + r2_norm + a_lambert * ((z * s - 1.0) / float(np.sqrt(c)))
         if y < 0.0:
             return float("nan"), y, c, s
         x = float(np.sqrt(y / c))
         dt = (x * x * x * s + a_lambert * float(np.sqrt(y))) / float(np.sqrt(mu))
         return float(dt), float(y), c, s
 
-    lower = -4.0 * np.pi * np.pi
-    # Zero-revolution transfers live below the first positive Stumpff pole.
-    # Expand toward that pole by shrinking the angular gap; doubling z can
-    # cross the pole and make bisection converge to a later-revolution root.
-    upper = 0.0
-    dt_upper, _, _, _ = time_for_z(float(upper))
-    pole_gap_rad = float(np.pi)
-    expand_count = 0
-    while (not np.isfinite(dt_upper) or dt_upper < tof) and expand_count < 64:
-        candidate_upper = (2.0 * float(np.pi) - pole_gap_rad) ** 2
-        if candidate_upper <= upper:
-            break
-        candidate_dt, _, _, _ = time_for_z(float(candidate_upper))
-        if not np.isfinite(candidate_dt):
-            break
-        upper = float(candidate_upper)
-        dt_upper = float(candidate_dt)
-        pole_gap_rad *= 0.5
-        expand_count += 1
-    if not np.isfinite(dt_upper) or dt_upper < tof:
-        raise ValueError("Lambert solver could not bracket the requested time of flight.")
+    # Long-way solutions can approach the first pole so closely that
+    # bisection in z loses the gap itself. Above phase pi, solve for the
+    # negative gap directly. Time increases on [-pi, 0), with no extra turn.
+    use_gap = parallel and not short_way and tof >= time_for_z(np.pi**2)[0]
+    if use_gap:
+        lower, upper = -np.pi, 0.0
+    else:
+        lower = -4.0 * np.pi * np.pi
+        # Negative z has no Stumpff pole. Fast long-way transfers can
+        # require a more negative bracket than the initial elliptic scale.
+        for _ in range(8):
+            dt_lower = time_for_z(lower)[0]
+            if not np.isfinite(dt_lower) or dt_lower <= tof:
+                break
+            lower *= 2.0
+        # Zero-revolution transfers live below the first positive Stumpff pole.
+        # Expand toward that pole by shrinking the angular gap; doubling z can
+        # cross the pole and make bisection converge to a later-revolution root.
+        upper = 0.0
+        dt_upper, _, _, _ = time_for_z(float(upper))
+        pole_gap_rad = float(np.pi)
+        expand_count = 0
+        while (not np.isfinite(dt_upper) or dt_upper < tof) and expand_count < 64:
+            candidate_upper = (2.0 * float(np.pi) - pole_gap_rad) ** 2
+            if candidate_upper <= upper:
+                break
+            candidate_dt, _, _, _ = time_for_z(float(candidate_upper))
+            if not np.isfinite(candidate_dt):
+                break
+            upper = float(candidate_upper)
+            dt_upper = float(candidate_dt)
+            pole_gap_rad *= 0.5
+            expand_count += 1
+        if not np.isfinite(dt_upper) or dt_upper < tof:
+            raise ValueError("Lambert solver could not bracket the requested time of flight.")
 
     z_mid = 0.0
     dt_mid = float("nan")
     y_mid = float("nan")
-    c_mid = float("nan")
-    s_mid = float("nan")
     residual = float("inf")
     iterations = 0
     for iteration_index in range(1, max_iter + 1):
         iterations = int(iteration_index)
         z_mid = 0.5 * (float(lower) + float(upper))
-        dt_mid, y_mid, c_mid, s_mid = time_for_z(z_mid)
+        if use_gap:
+            gap = -z_mid
+            y_mid = y_floor + 2.0 * k * np.sin(gap / 4.0) ** 2
+            scale = np.sqrt(0.5 * y_mid) / np.sin(gap / 2.0)
+            dt_mid = (scale**3 * (2.0 * np.pi - gap + np.sin(gap)) + a_lambert * np.sqrt(y_mid)) / np.sqrt(mu)
+        else:
+            dt_mid, y_mid, _, _ = time_for_z(z_mid)
         if not np.isfinite(dt_mid) or y_mid < 0.0:
             lower = z_mid
             continue
@@ -156,8 +190,31 @@ def solve_lambert_universal_variable(
     gdot = 1.0 - y_mid / r2_norm
     if abs(g) <= 1.0e-14:
         raise ValueError("Lambert solver produced a singular Lagrange g coefficient.")
-    v1 = (r2 - f * r1) / g
-    v2 = (gdot * r2 - r1) / g
+    if use_gap or cos_dtheta < -0.99:
+        # Cancel the half-angle cosine in the Lagrange numerators and g.
+        # Resolve radial and transverse components before rotating to ECI
+        # so a near-complete revolution also preserves the orbital energy.
+        u1, u2 = r1 / r1_norm, r2 / r2_norm
+        tangent = np.cross(np.cross(r1, r2), u1)
+        tangent /= np.linalg.norm(tangent)
+        tangent2 = cos_dtheta * tangent - abs(sin_dtheta) * u1
+        half = 0.5 * np.arctan2(abs(sin_dtheta), cos_dtheta)
+        sign = 1.0 if short_way else -1.0
+        speed = sign * np.sqrt(2.0 * mu / y_mid) * np.sin(half)
+        if use_gap:
+            offset = 2.0 * np.sin(half) ** 2
+            radial1 = (r2_norm - r1_norm - r2_norm * offset + y_mid) / g
+            radial2 = (r2_norm - r1_norm + r1_norm * offset - y_mid) / g
+        else:
+            phase_cos = np.cos(np.sqrt(z_mid) / 2.0) if z_mid >= 0 else np.cosh(np.sqrt(-z_mid) / 2.0)
+            scale = np.sqrt(2.0 * mu / y_mid)
+            radial1 = scale * (sign * np.sqrt(r2_norm / r1_norm) * np.cos(half) - phase_cos)
+            radial2 = scale * (phase_cos - sign * np.sqrt(r1_norm / r2_norm) * np.cos(half))
+        v1 = radial1 * u1 + speed * np.sqrt(r2_norm / r1_norm) * tangent
+        v2 = radial2 * u2 + speed * np.sqrt(r1_norm / r2_norm) * tangent2
+    else:
+        v1 = (r2 - f * r1) / g
+        v2 = (gdot * r2 - r1) / g
     converged = bool(abs(residual) <= tolerance)
     return LambertSolution(
         v1_km_s=np.asarray(v1, dtype=float),
@@ -305,10 +362,10 @@ def _validated_tolerance(value: float) -> float:
 
 def _stumpff_c(z: float) -> float:
     zf = float(z)
-    if zf > 1.0e-8:
+    if zf > 1.0e-3:
         root = float(np.sqrt(zf))
         return float((1.0 - np.cos(root)) / zf)
-    if zf < -1.0e-8:
+    if zf < -1.0e-3:
         root = float(np.sqrt(-zf))
         return float((np.cosh(root) - 1.0) / (-zf))
     return 0.5 - zf / 24.0 + zf * zf / 720.0 - zf * zf * zf / 40320.0
@@ -316,10 +373,10 @@ def _stumpff_c(z: float) -> float:
 
 def _stumpff_s(z: float) -> float:
     zf = float(z)
-    if zf > 1.0e-8:
+    if zf > 1.0e-3:
         root = float(np.sqrt(zf))
         return float((root - np.sin(root)) / (root * root * root))
-    if zf < -1.0e-8:
+    if zf < -1.0e-3:
         root = float(np.sqrt(-zf))
         return float((np.sinh(root) - root) / (root * root * root))
     return 1.0 / 6.0 - zf / 120.0 + zf * zf / 5040.0 - zf * zf * zf / 362880.0

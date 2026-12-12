@@ -4,8 +4,8 @@ from dataclasses import dataclass, replace
 
 import numpy as np
 
-from sim.dynamics.orbit.atmosphere import atmosphere_state_from_model
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
+from sim.dynamics.orbit.frames import frame_context_from_environment
 from sim.rocket.models import GuidanceCommand, RocketGuidanceLaw, RocketSimConfig, RocketState, RocketVehicleConfig
 from sim.rocket.navigation import (
     _clip_scalar,
@@ -14,6 +14,7 @@ from sim.rocket.navigation import (
     _norm3,
     atmosphere_relative_velocity_rocket_eci_m_s,
     build_rocket_nav_state,
+    rocket_atmosphere_at,
 )
 from sim.utils.quaternion import dcm_to_quaternion_bn, quaternion_to_dcm_bn
 
@@ -202,7 +203,7 @@ class ClosedLoopInsertionGuidance(RocketGuidanceLaw):
         _, _, alt_geo_km = _geodetic_state_from_eci(
             state.position_eci_km,
             state.t_s,
-            jd_utc_start=sim_cfg.atmosphere_env.get("jd_utc_start"),
+            frame_context=frame_context_from_environment(sim_cfg.atmosphere_env),
         )
         alt_km = float(alt_geo_km if sim_cfg.use_wgs84_geodesy else r_norm - EARTH_RADIUS_KM)
         u = _unit(np.asarray(thrust_dir_eci, dtype=float).reshape(3))
@@ -389,15 +390,7 @@ class MaxQThrottleLimiterGuidance(RocketGuidanceLaw):
     min_throttle: float = 0.0
 
     def _estimate_dynamic_pressure_pa(self, state: RocketState, sim_cfg: RocketSimConfig) -> float:
-        env = {"atmosphere_model": sim_cfg.atmosphere_model, **dict(sim_cfg.atmosphere_env)}
-        if sim_cfg.use_wgs84_geodesy:
-            env["geodetic_model"] = "wgs84"
-        atmos = atmosphere_state_from_model(
-            model=str(sim_cfg.atmosphere_model).lower(),
-            r_eci_km=state.position_eci_km,
-            t_s=state.t_s,
-            env=env,
-        )
+        _, atmos = rocket_atmosphere_at(state.position_eci_km, state.t_s, sim_cfg)
         rho = float(max(atmos["density_kg_m3"], 0.0))
         c_bn = quaternion_to_dcm_bn(state.attitude_quat_bn)
         v_rel_eci_m_s = atmosphere_relative_velocity_rocket_eci_m_s(
@@ -450,7 +443,7 @@ class OrbitInsertionCutoffGuidance(RocketGuidanceLaw):
         _, _, alt_geo_km = _geodetic_state_from_eci(
             state.position_eci_km,
             state.t_s,
-            jd_utc_start=sim_cfg.atmosphere_env.get("jd_utc_start"),
+            frame_context=frame_context_from_environment(sim_cfg.atmosphere_env),
         )
         alt_km = float(alt_geo_km if sim_cfg.use_wgs84_geodesy else r_norm - EARTH_RADIUS_KM)
         v_mag = float(_norm3(v))

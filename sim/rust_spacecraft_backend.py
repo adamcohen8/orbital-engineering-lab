@@ -145,13 +145,12 @@ def earth_radiation(position: Any, sun_position: Any, order: int):
 def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, float]:
     """Advance one validated resource interval through native arithmetic."""
 
-    from sim.dynamics.orbit.eclipse import resolve_srp_geometry, srp_shadow_factor
     from sim.utils.quaternion import quaternion_to_dcm_bn
 
     h = float(dt_s)
     if not np.isfinite(h) or h <= 0.0:
         raise ValueError("resource timestep must be finite and positive")
-    old = start.resource_state if start.resource_state is not None else model.initial_state()
+    old = start.resource_state if start.resource_state is not None else model.initial_state(start.t_s)
     position = (np.asarray(start.position_eci_km, dtype=float) + np.asarray(end.position_eci_km, dtype=float)) / 2.0
     # Validate the public adapter inputs before eclipse geometry resolution.
     # The fused native path must preserve the same direct API errors as the
@@ -165,8 +164,7 @@ def advance(model, start, end, environment: dict, dt_s: float) -> dict[str, floa
     q = q / np.linalg.norm(q)
     c_bn = quaternion_to_dcm_bn(q)
     t = (float(start.t_s) + float(end.t_s)) / 2.0
-    geometry = resolve_srp_geometry(position, t, environment)
-    shadow = srp_shadow_factor(position, t, environment, srp_geometry=geometry)
+    position, geometry, shadow = model.radiation_geometry(position, t, environment)
     sun_body = c_bn @ np.asarray(geometry["sun_dir_sc_eci"], dtype=float)
     settings = model.thermal if model.thermal.get("enabled") else model.power
     solar_irradiance = float(settings["solar_irradiance_w_m2"])

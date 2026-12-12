@@ -10,9 +10,11 @@ the meaning of plotted evidence.
 
 Support posture: version 1 is supported for agent-native rectangular-RIC
 review animations and the saved single- and multi-object ground-track and
-multi-object RIC pilot renderers. Other legacy single-run, 3D, attitude,
-dashboard, Pro, validation, interactive, and game-recording families remain
-separate compatibility migrations.
+multi-object RIC pilot renderers. The atmospheric-pass recipe adds a separate
+bounded 60-second policy and consumes either standard review tables or a
+portable `oel.atmospheric_pass.v1` evidence document. Other legacy single-run,
+3D, attitude, dashboard, Pro, validation, interactive, and game-recording
+families remain separate compatibility migrations.
 
 ## Contract Layers
 
@@ -56,7 +58,9 @@ labels, and legend obstruction. Sequence-level checks additionally require:
 - stable numeric formatter signatures;
 - camera behavior consistent with the declared policy;
 - deterministic first/final frame inclusion and bounded stride;
-- a maximum of 600 encoded frames and 30 seconds under policy version 1;
+- a maximum of 600 encoded frames and 30 seconds under the strict review policy;
+- the atmospheric-pass policy permits at most 1,800 encoded frames and 60
+  seconds, with its policy ID recorded in the receipt;
 - no silently truncated review query.
 
 Presentation repairs apply globally. OEL may move a legend, reduce tick
@@ -91,9 +95,43 @@ Connected agents should read `oel://review/animation-recipes/v1`, call
 content-bound plan ID to `oel.render_review_animation.v1` with an
 operator-configured write approval.
 
-The initial supported recipe is `relative_position_ric_2d`. It reads recorded
-rectangular-RIC review columns and never reconstructs missing motion or invokes
-the physics engine.
+The supported recipes are `relative_position_ric_2d` and
+`atmospheric_pass_3d`. The latter reads recorded object state, thrust, and
+atmospheric-heating columns. It derives orbital-plane display coordinates and
+eccentricity from those states, while preserving supplied values when a typed
+portable study document includes them. It never invokes the physics engine or
+silently fills missing physical measurements.
+
+Portable atmospheric-pass evidence uses this shape.
+
+```json
+{
+  "schema_version": "oel.atmospheric_pass.v1",
+  "object_id": "spacecraft",
+  "samples": [
+    {
+      "time_s": 0.0,
+      "position_eci_km": [7000.0, 0.0, 0.0],
+      "velocity_eci_km_s": [0.0, 7.546, 0.0],
+      "attitude_quat_bn": [1.0, 0.0, 0.0, 0.0],
+      "mass_kg": 200.0,
+      "phase": "coast",
+      "burn_active": false,
+      "heat_rate_w_m2": 0.0,
+      "temperatures_k": {"windward": 300.0}
+    }
+  ],
+  "summary": {},
+  "config": {},
+  "events": []
+}
+```
+
+The loader also accepts the retained private aero-study export containing
+`config`, `summary`, and `samples` without a schema version. New products
+should always declare the version above. Sample times must be strictly
+increasing, state vectors must be finite, and an external evidence path is
+bounded by the animation specification's `max_rows` limit.
 
 ## Adoption
 

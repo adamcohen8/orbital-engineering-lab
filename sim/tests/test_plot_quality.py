@@ -10,7 +10,10 @@ except Exception as exc:  # pragma: no cover - depends on the optional plotting 
     pytest.skip(f"matplotlib is not usable in this environment: {exc}", allow_module_level=True)
 
 import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.transforms import Bbox
 
+from sim.plotting import quality
 from sim.plotting.quality import (
     PlotQualityPolicy,
     StableEngineeringFormatter,
@@ -99,6 +102,40 @@ def test_quality_assessment_detects_overlapping_and_clipped_text() -> None:
     check_ids = {issue.check_id for issue in issues}
     assert "text_overlap" in check_ids
     assert "text_inside_canvas" in check_ids
+
+
+def test_text_overlaps_preserve_issue_order_padding_and_legend_exclusions() -> None:
+    boxes = [
+        quality._TextBox("a", "title", None, Bbox.from_extents(0, 0, 10, 10)),
+        quality._TextBox("b", "legend", None, Bbox.from_extents(0, 0, 10, 10)),
+        quality._TextBox("c", "annotation", None, Bbox.from_extents(3, 2, 12, 14)),
+        quality._TextBox("d", "legend", None, Bbox.from_extents(5, 6, 8, 12)),
+        quality._TextBox("e", "annotation", None, Bbox.from_extents(9, 2, 12, 6)),
+    ]
+
+    issues = quality._text_overlap_issues(boxes, policy=PlotQualityPolicy(collision_padding_px=1.0))
+
+    assert [(issue.artists, issue.value["overlap_width_px"], issue.value["overlap_height_px"]) for issue in issues] == [
+        (("a", "c"), 7.0, 8.0),
+        (("b", "d"), 3.0, 4.0),
+        (("c", "e"), 3.0, 4.0),
+    ]
+
+
+def test_legend_coverage_matches_scalar_containment_at_edges_and_gaps() -> None:
+    vertices = np.array([
+        [0, -1], [1, 1], [0, 1], [1, -1], [0.5, 0], [np.nextafter(1.0, 2.0), 0],
+        [np.nan, 0], [1, np.nan], [np.inf, 1], [0, -np.inf],
+    ])
+
+    class OpenBox(Bbox):
+        def contains(self, x, y):
+            return self.fully_contains(x, y)
+
+    for bbox in (Bbox([[0, -1], [1, 1]]), Bbox([[1, 1], [0, -1]]), OpenBox([[0, -1], [1, 1]])):
+        for points in (vertices, vertices[::-2], vertices[:0], np.ma.array(vertices, mask=False)):
+            expected = sum(1 for x, y in points if bbox.contains(float(x), float(y)))
+            assert quality._count_legend_vertices(points, bbox) == expected
 
 
 def test_quality_assessment_detects_below_minimum_font_size() -> None:

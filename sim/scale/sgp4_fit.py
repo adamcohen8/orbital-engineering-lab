@@ -12,6 +12,7 @@ from sim.dynamics.orbit.sgp4 import sgp4_propagate_teme, sgp4_unsupported_reason
 from sim.dynamics.orbit.tle import TLEElements
 from sim.estimation.batch_least_squares import solve_batch_least_squares
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
+from sim.estimation.sgp4_od import _near_earth_bounds
 
 
 def fit_state_to_sgp4_mean_elements(
@@ -60,7 +61,7 @@ def fit_state_to_sgp4_mean_elements(
                 "mean_motion_rev_per_day",
                 seed_vector[5],
                 scale=0.01,
-                lower=1440.0 / 225.0,
+                lower=_near_earth_bounds(seed_elements)[0],
                 upper=18.0,
             ),
         ]

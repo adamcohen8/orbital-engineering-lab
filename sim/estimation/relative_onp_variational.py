@@ -74,64 +74,53 @@ def onp_relative_variational_propagate(
     )
 
     trial_relatives = [relative0]
-    for axis, step in enumerate(steps):
-        plus, minus = relative0.copy(), relative0.copy()
-        plus[axis] += step
-        minus[axis] -= step
-        trial_relatives.extend((plus, minus))
+    if dt > 0.0:
+        for axis, step in enumerate(steps):
+            plus, minus = relative0.copy(), relative0.copy()
+            plus[axis] += step
+            minus[axis] -= step
+            trial_relatives.extend((plus, minus))
+    initial_deputies = [
+        ric_rect_state_to_eci(value, chief0[:3], chief0[3:], chief_accel_eci_km_s2=chief_accel0)
+        for value in trial_relatives
+    ]
     trial_deputies = None
     if backend == "rust":
         from sim.rust_relative_backend import try_orbit_trial_batch
 
         trial_deputies = try_orbit_trial_batch(
-            propagator,
-            np.asarray([ric_rect_state_to_eci(
-                value, chief0[:3], chief0[3:], chief_accel_eci_km_s2=chief_accel0,
-            ) for value in trial_relatives]),
-            _interval_widths(dt, integration_substep_s), deputy_ctx,
+            propagator, np.asarray(initial_deputies), _interval_widths(dt, integration_substep_s), deputy_ctx,
         )
+    if trial_deputies is None:
+        trial_deputies = [
+            _propagate(propagator, value, epoch_t_s, dt, deputy_ctx, env, integration_substep_s)
+            for value in initial_deputies
+        ]
 
-    def relative_flow(relative_state: np.ndarray, index: int) -> tuple[np.ndarray, np.ndarray]:
-        deputy0 = ric_rect_state_to_eci(
-            relative_state,
-            chief0[:3],
-            chief0[3:],
-            chief_accel_eci_km_s2=chief_accel0,
-        )
-        deputy = (trial_deputies[index] if trial_deputies is not None else
-                  _propagate(propagator, deputy0, epoch_t_s, dt, deputy_ctx, env, integration_substep_s))
-        return eci_relative_to_ric_rect(
-            deputy,
-            chief,
-            chief_accel_eci_km_s2=chief_accel_final,
-        ), deputy
+    deputy = trial_deputies[0]
+    if dt == 0.0:
+        # The relative flow is exactly the identity. Differencing a round
+        # trip through a much larger ECI state adds spurious STM entries.
+        relative = relative0.copy()
+        transition = np.eye(6)
+    else:
+        final_relatives = [
+            eci_relative_to_ric_rect(value, chief, chief_accel_eci_km_s2=chief_accel_final)
+            for value in trial_deputies
+        ]
+        relative = final_relatives[0]
+        plus_minus = np.asarray(final_relatives[1:]).reshape(6, 12)
+        if backend == "rust":
+            from sim.rust_relative_backend import finite_difference_stm
 
-    relative, deputy = relative_flow(relative0, 0)
-    transition = np.zeros((6, 6), dtype=float)
-    plus_minus = np.zeros((6, 12), dtype=float)
-    for axis, step in enumerate(steps):
-        plus = relative0.copy()
-        minus = relative0.copy()
-        plus[axis] += step
-        minus[axis] -= step
-        plus_value = relative_flow(plus, 1 + 2 * axis)[0]
-        minus_value = relative_flow(minus, 2 + 2 * axis)[0]
-        if backend == "python":
-            transition[:, axis] = (plus_value - minus_value) / (2.0 * step)
+            transition = finite_difference_stm(plus_minus, steps)
         else:
-            plus_minus[axis, :6] = plus_value
-            plus_minus[axis, 6:] = minus_value
-    if backend == "rust":
-        # Eligible native zonal flows batch above. Other force/plugin owners
-        # retain their scalar propagation, including custom callbacks.
-        from sim.rust_relative_backend import finite_difference_stm
-
-        transition = finite_difference_stm(plus_minus, steps)
+            transition = ((plus_minus[:, :6] - plus_minus[:, 6:]) / (2.0 * steps[:, None])).T.copy()
 
     metadata = {
         "model": "onp_relative_variational",
         "state_basis": "rectangular_RIC_deputy_relative_to_chief",
-        "differencing": "centered",
+        "differencing": "centered" if dt > 0.0 else "identity_at_zero_duration",
         "perturbation_steps": steps.tolist(),
         "force_model_source": "supplied_OEL_Numerical_Propagator",
         "configured_plugin_count": len(propagator.plugins),
@@ -146,29 +135,6 @@ def onp_relative_variational_propagate(
         deputy_state_eci_km_s=deputy,
         metadata=metadata,
     )
-
-
-def _chief_acceleration_or_none(
-    propagator: OrbitPropagator,
-    chief_state: np.ndarray,
-    t_s: float,
-    context: OrbitContext,
-    environment: Mapping[str, Any],
-) -> np.ndarray | None:
-    """Resolve the supplied ONP force model for an ECI chief state."""
-
-    if propagator.state_frame != "eci":
-        return None
-    return np.asarray(
-        propagator.acceleration_at(
-            t_s=float(t_s),
-            x_eci=np.asarray(chief_state, dtype=float).reshape(6),
-            command_accel_eci_km_s2=np.zeros(3, dtype=float),
-            env=dict(environment),
-            ctx=context,
-        ),
-        dtype=float,
-    ).reshape(3)
 
 
 def _interval_widths(dt_s: float, integration_substep_s: float) -> list[float]:
@@ -216,7 +182,7 @@ def _chief_acceleration_or_none(
     """Resolve the supplied ONP force model for an ECI chief state."""
 
     if propagator.state_frame != "eci":
-        return None
+        raise ValueError("Relative ONP propagation requires an ECI propagator.")
     return np.asarray(
         propagator.acceleration_at(
             t_s=float(t_s),

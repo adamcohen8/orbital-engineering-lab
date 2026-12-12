@@ -917,6 +917,72 @@ parentheses; patterns without a registered name require explicit SQL:
 Recipes should be transparent: users should be able to inspect the generated
 query or the documented calculation.
 
+## Thermal component evidence
+
+Resource-enabled runs retain aggregate spacecraft resource samples in
+`spacecraft_resources`. Thermal-network runs also retain two component ledgers
+
+- `spacecraft_thermal_nodes` is keyed by `object_id`, `time_s`, and `node_id`.
+  It records node temperatures and heat terms, including optional stored,
+  applied, and peak fields when the configured network provides them.
+- `spacecraft_thermal_faces` is keyed by `object_id`, `time_s`, and `face_id`.
+  It records face area, applied flux, applied heat, and accumulated applied
+  heat energy. When trajectory atmospheric heating is routed to a named face,
+  the same row also records `atmospheric_heat_w` and
+  `atmospheric_heat_energy_j` for that face.
+
+Controlled resource runs may additionally retain sparse tables named
+`resource_events`, `resource_loads`, `resource_limits`,
+`resource_activities`, and `resource_link_flows`. They preserve threshold
+transitions, requested and served loads, requirement margins, planned versus
+realized activity windows, and signed conductive transfers when those records
+are available. Their rows include `record_index` so simultaneous records at
+one object and time remain distinct. These tables are additive and may be
+absent from older review stores.
+
+`resource_loads` and `resource_link_flows` also expose `interval_start_s`;
+load rows retain the per-load energy ledger and link rows retain signed
+`heat_w` plus interval-integrated `heat_energy_j`.
+
+When `specs.thermal.atmospheric_heating.enabled` is true, the aggregate
+`spacecraft_resources` row records the trajectory heat-rate diagnostic and
+resource transfer as `atmospheric_heat_rate_w_m2`, `atmospheric_heat_w`,
+`atmospheric_heat_energy_j`, and `atmospheric_heat_load_j_m2`. These are
+simulation-truth quantities, not sensor or estimator values. The initial row
+starts cumulative energy/load at zero; rate and absorbed-power fields are
+unevaluated until the first accepted resource interval.
+
+The ledgers are truth evidence from the deterministic resource model. They do
+not represent a sensor estimate or a qualified hardware temperature. The
+tables are additive review products, so readers must discover their columns in
+`review/schema.json` and tolerate older stores that contain only the aggregate
+resource table.
+
+The `oel.review.scientific.v1` operation exposes component quantities such as
+`thermal_node_temperature_k` and `thermal_face_applied_flux_w_m2`. Supply the
+recorded spacecraft as `object_id` and the exact `node_id` or `face_id` as
+`component_id`. Component identity is required for exact, nearest, bracket,
+extremum, and difference operations. Returned rows include `component_id`, and
+the selection receipt records the identity column and component kind. This
+keeps two nodes at the same saved epoch distinct and makes component queries
+safe to carry into review slices.
+
+Named atmospheric-heating faces additionally expose
+`thermal_face_atmospheric_heat_w` and
+`thermal_face_atmospheric_heat_energy_j`. The face timeline and extrema saved
+queries include these nullable fields; their workspace-bound query form emits
+nulls when reading a pre-coupling face table that lacks them.
+
+The aggregate atmospheric ledger is available through the registered
+`resource_atmospheric_heat_rate_w_m2`, `resource_atmospheric_heat_w`,
+`resource_atmospheric_heat_energy_j`, and
+`resource_atmospheric_heat_load_j_m2` quantities. The saved queries
+`spacecraft_atmospheric_heating_timeline` and
+`spacecraft_atmospheric_heating_extrema` expose the same fields. On a legacy
+resource table that predates these nullable columns, the named saved queries
+return null atmospheric fields and the typed catalog reports the new quantity
+as `column_unavailable`; older aggregate and thermal queries remain usable.
+
 ## Compatibility With Existing Outputs
 
 The review store must not break current output artifacts.

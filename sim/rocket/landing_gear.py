@@ -230,7 +230,11 @@ class GearContactModel:
             extension = 1.0 if extension >= 1.0 - 1e-12 else max(0.0, extension)
             if extension < 1e-12 and not current.target_deployed:
                 extension = 0.0
-            lock_time = state.t_s if extension == 1.0 and current.extension < 1.0 else current.last_lock_time_s
+            lock_time = current.last_lock_time_s
+            if extension == 1.0 and current.extension < 1.0:
+                # Pad holds may span the motion boundary of several legs.
+                remaining_s = (1.0 - current.extension) * leg.travel_time_s
+                lock_time = state.t_s - max(0.0, dt_s - remaining_s)
             state.landing_legs[leg.id] = replace(current, extension=extension, last_lock_time_s=lock_time)
 
     def motion_boundary(self, state: RocketState):

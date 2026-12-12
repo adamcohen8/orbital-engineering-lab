@@ -177,6 +177,18 @@ def load_simulation_yaml_bytes(
     return scenario_config_from_dict(raw, source_path=p, path_policy=policy)
 
 
+def _read_scenario_mapping(path: str | Path, policy: ConfigPathPolicy) -> tuple[Path, dict[str, Any]]:
+    """Read the original mapping once, including duplicate-key and size checks."""
+    p = Path(path)
+    logical, content = policy.read_input_bytes(
+        p,
+        purpose="simulation scenario config",
+        base_dir=Path.cwd() if not p.is_absolute() else None,
+        max_bytes=2_000_000,
+    )
+    return logical, _parse_yaml_mapping(content, logical)
+
+
 def load_simulation_yaml(
     path: str | Path,
     *,
@@ -190,16 +202,5 @@ def load_simulation_yaml(
         allow_external_config_paths=allow_external_config_paths,
         allow_external_ai_prompt_files=allow_external_ai_prompt_files,
     )
-    logical, content = policy.read_input_bytes(
-        p,
-        purpose="simulation scenario config",
-        base_dir=Path.cwd() if not p.is_absolute() else None,
-        max_bytes=2_000_000,
-    )
-    return load_simulation_yaml_bytes(
-        content,
-        source_path=logical,
-        path_policy=policy,
-        allow_external_config_paths=allow_external_config_paths,
-        allow_external_ai_prompt_files=allow_external_ai_prompt_files,
-    )
+    logical, raw = _read_scenario_mapping(p, policy)
+    return scenario_config_from_dict(raw, source_path=logical, path_policy=policy)

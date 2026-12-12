@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from sim.analysis.history_adapters import AnalysisHistory, history_from_review_store
-from sim.analysis.spacecraft_power import power_history_from_mapping, power_history_to_dict
+from sim.trajectory import LEGACY_POWER_HISTORY_SCHEMA, trajectory_history_from_mapping, trajectory_history_to_mapping
 from sim.utils.io import read_regular_file_nofollow
 
 ORBIT_HISTORY_PRODUCT_SCHEMA = "oel.orbit_history_product.v1"
@@ -27,8 +27,13 @@ class OrbitHistoryProductError(ValueError):
     """Raised when a retained orbit history fails its contract."""
 
 
+def _v1_history(history: AnalysisHistory) -> dict[str, Any]:
+    # The v1 orbit manifest predates the domain-neutral history schema.
+    return trajectory_history_to_mapping(history, schema_version=LEGACY_POWER_HISTORY_SCHEMA)
+
+
 def orbit_history_semantic_sha256(history: AnalysisHistory) -> str:
-    payload = power_history_to_dict(history)
+    payload = _v1_history(history)
     content = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
     return hashlib.sha256(content).hexdigest()
 
@@ -128,8 +133,8 @@ def verify_orbit_history_product(output_dir: str | Path) -> tuple[dict[str, Any]
     manifest = json.loads(manifest_bytes)
     if not isinstance(payload, dict) or not isinstance(manifest, dict):
         raise OrbitHistoryProductError("Orbit-history artifacts must be JSON objects.")
-    history = power_history_from_mapping(payload)
-    if payload != power_history_to_dict(history):
+    history = trajectory_history_from_mapping(payload)
+    if payload != _v1_history(history):
         raise OrbitHistoryProductError("Orbit history is not canonically normalized.")
     if set(manifest) != {
         "schema_version", "status", "asset_id", "epoch_jd_utc", "frame", "sample_count",
@@ -159,11 +164,15 @@ def export_orbit_history_product(
 ) -> dict[str, Any]:
     """Export one completed-run object's exact ECI review history."""
 
-    source = Path(completed_run).expanduser().resolve()
+    requested = Path(completed_run).expanduser()
+    if requested.is_symlink() and not requested.is_dir():
+        raise OrbitHistoryProductError("Completed-run review database is missing or symbolic.")
+    source = requested.resolve()
+    run_root = source if source.is_dir() else source.parent.parent
     database = source / "review" / "run.sqlite" if source.is_dir() else source
     if database.is_symlink() or not database.is_file():
         raise OrbitHistoryProductError("Completed-run review database is missing or symbolic.")
-    config = (source / "effective_config.json") if source.is_dir() else database.parent.parent / "effective_config.json"
+    config = run_root / "effective_config.json"
     if config.is_symlink() or not config.is_file():
         raise OrbitHistoryProductError("Completed run lacks effective configuration provenance.")
     with _consistent_review_database_snapshot(database) as (snapshot, source_review_sha256):
@@ -182,12 +191,12 @@ def export_orbit_history_product(
     if destination_input.is_symlink():
         raise OrbitHistoryProductError("Orbit-history destination must not be a symbolic link.")
     destination = destination_input.resolve()
-    if destination.exists() or source == destination or source in destination.parents:
+    if destination.exists() or destination.is_relative_to(run_root):
         raise OrbitHistoryProductError("Orbit-history destination must be absent and outside the completed run.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     staging = Path(tempfile.mkdtemp(prefix=f".{destination.name}.building-", dir=destination.parent))
     try:
-        payload = power_history_to_dict(history)
+        payload = _v1_history(history)
         history_path = staging / "normalized_history.json"
         history_path.write_text(json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n")
         manifest = {

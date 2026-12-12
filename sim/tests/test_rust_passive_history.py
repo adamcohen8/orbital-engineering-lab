@@ -160,6 +160,28 @@ def test_native_adaptive_sampled_zonal_history_validates_force_inputs(method, ti
         )
 
 
+@pytest.mark.parametrize("method", ["rkf78", "dopri5"])
+@pytest.mark.parametrize("substeps", [1, 20, 1024])
+def test_adaptive_telemetry_matches_scalar_at_each_sample(tmp_path, method, substeps):
+    if not hasattr(native, "propagate_adaptive_sampled_eci_bytes"):
+        pytest.skip("requires adaptive sampled history kernel")
+    dt = 0.125 * substeps
+    raw = _raw(tmp_path, j2=True, dt=dt, substep=0.125, duration=4 * dt)
+    raw["simulator"]["dynamics"]["orbit"]["integrator"] = method
+    batched, scalar = _engine(raw), _engine(raw, batch=False)
+    for index in range(1, 5):
+        batched.step()
+        scalar.step()
+        actual = batched.agents["satellite"].dynamics.orbit_propagator
+        expected = scalar.agents["satellite"].dynamics.orbit_propagator
+        assert actual.adaptive_step_info == expected.adaptive_step_info
+        assert actual.last_adaptive_step_info == expected.last_adaptive_step_info
+        assert actual._rkf78_h_next == expected._rkf78_h_next
+        assert actual._rkf78_last_t_s == expected._rkf78_last_t_s
+        assert batched.truth_hist["satellite"][index].tobytes() == scalar.truth_hist["satellite"][index].tobytes()
+    assert batched.satellite_stepper.passive_history.consumed_samples == 4
+
+
 def test_adaptive_history_invalidates_on_impulse_and_cadence_change(tmp_path):
     if not hasattr(native, "propagate_adaptive_sampled_eci_bytes"):
         pytest.skip("requires adaptive sampled history kernel")

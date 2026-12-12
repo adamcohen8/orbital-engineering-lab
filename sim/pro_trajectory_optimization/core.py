@@ -1096,13 +1096,23 @@ def _evaluate_trajectory(
                         left_value = left_actual - event_target
                         current_value = current_unwrapped - event_target
                     event_search_started = True
+                    left_hit = abs(left_value) <= problem.propagation["event_value_tolerance"] and (
+                        stop["direction"] == "either"
+                        or (stop["direction"] == "increasing" and current_value > left_value)
+                        or (stop["direction"] == "decreasing" and current_value < left_value)
+                    )
                     crossed = (
-                        abs(left_value) <= problem.propagation["event_value_tolerance"]
+                        left_hit
                         or (stop["direction"] in {"either", "increasing"} and left_value < 0 <= current_value)
                         or (stop["direction"] in {"either", "decreasing"} and left_value > 0 >= current_value)
                     )
                     if crossed:
                         right_state, right_time, right_value = state, elapsed, current_value
+                        # A root at the opening boundary needs no bisection.
+                        # Comparing signs against zero can otherwise discard
+                        # that endpoint and converge to the far end of the step.
+                        if left_hit:
+                            right_state, right_time, right_value = left_state, left_time, left_value
                         for _ in range(problem.propagation["event_max_iterations"]):
                             if right_time - left_time <= problem.propagation["event_time_tolerance_s"]:
                                 break
@@ -1378,7 +1388,30 @@ def _constraint_jacobian(
     rel_step: float,
     x: Sequence[float],
 ) -> np.ndarray:
-    function = partial(_constraint_vector, evaluator, key)
+    # Keep neighboring angular trials on the baseline residual's branch.
+    # Defects follow the equality rows and remain ordinary Cartesian values.
+    angular = {}
+    if key == "equality":
+        equalities = (item for item in evaluator.problem.constraints if item.equal is not None)
+        angular = {
+            i: item.tolerance for i, item in enumerate(equalities)
+            if item.scope == "terminal" and item.quantity in _ANGULAR_METRICS
+        }
+    if not angular:
+        return _central_jacobian(partial(_constraint_vector, evaluator, key), np.asarray(x), lower, upper, rel_step)
+    baseline = evaluator(x)
+
+    def function(at):
+        trial = evaluator(at)
+        values = np.asarray(trial["constraints"][key], dtype=float)
+        if trial["status"] == baseline["status"] == "completed":
+            reference = baseline["constraints"][key]
+            for i, tolerance in angular.items():
+                delta = (values[i] - reference[i]) * tolerance
+                if abs(delta) > 180.0:
+                    values[i] = reference[i] + _wrap_degrees(delta) / tolerance
+        return values
+
     return _central_jacobian(function, np.asarray(x), lower, upper, rel_step)
 
 
@@ -1434,11 +1467,9 @@ def _finite_difference_derivatives(
     scaled = (values - initial) / scale
     scaled_lower, scaled_upper = (lower - initial) / scale, (upper - initial) / scale
     step = parsed.solver["finite_difference_rel_step"]
-    equality = partial(_constraint_vector, evaluator, "equality")
-    inequality = partial(_constraint_vector, evaluator, "inequality")
     objective_gradient_scaled = _objective_gradient(evaluator, scaled_lower, scaled_upper, step, scaled)
-    equality_scaled = _central_jacobian(equality, scaled, scaled_lower, scaled_upper, step)
-    inequality_scaled = _central_jacobian(inequality, scaled, scaled_lower, scaled_upper, step)
+    equality_scaled = _constraint_jacobian(evaluator, "equality", scaled_lower, scaled_upper, step, scaled)
+    inequality_scaled = _constraint_jacobian(evaluator, "inequality", scaled_lower, scaled_upper, step, scaled)
     return {
         "objective_gradient": (objective_gradient_scaled / scale).tolist(),
         "equality_jacobian": (equality_scaled / scale[np.newaxis, :]).tolist(),

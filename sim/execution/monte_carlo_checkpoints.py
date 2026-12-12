@@ -1,5 +1,6 @@
 # ruff: noqa: F401,F403,F405,I001
 from .campaign_common import *
+from .metrics import _metric_paths_need_payload
 from .monte_carlo_preparation import prepare_monte_carlo_runs
 
 def can_run_monte_carlo_campaign(cfg: SimulationScenarioConfig) -> bool:
@@ -20,15 +21,6 @@ def _metric_gate_entries(gates: Any) -> list[dict[str, Any]]:
     return out
 
 
-def _metric_paths_need_payload(paths: list[str]) -> bool:
-    for metric_path in paths:
-        if metric_path.startswith("payload."):
-            return True
-        if metric_path in {"derived.final_altitude_km_min", "derived.final_altitude_km_max"}:
-            return True
-    return False
-
-
 def _metric_gates_need_payload(gates: Any) -> bool:
     paths = [
         str(gate.get("metric", "") or gate.get("path", "") or "").strip()
@@ -45,29 +37,7 @@ def _mc_checkpoint_path(outdir: Path, iteration: int) -> Path:
     return _mc_checkpoint_dir(outdir) / f"iteration_{int(iteration):04d}.json"
 
 
-def _config_fingerprint(config_dict: dict[str, Any]) -> str:
-    from sim.execution.provenance import external_physics_input_digests, runtime_implementation_digest
-
-    payload = json.dumps(
-        {
-            "config": _json_safe(config_dict),
-            "runtime_implementation_digest": runtime_implementation_digest(),
-            "external_physics_input_digests": external_physics_input_digests(config_dict),
-        },
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _checkpoint_result(raw: dict[str, Any], iteration: int) -> dict[str, Any] | None:
-    result = raw.get("result", raw)
-    if not isinstance(result, dict):
-        return None
-    stored_iteration = result.get("iteration")
-    if type(stored_iteration) is not int or stored_iteration != int(iteration):
-        return None
-    return dict(result)
+_checkpoint_result = _campaign_checkpoint_result
 
 
 def _load_mc_checkpoint(outdir: Path, iteration: int, config_hash: str | None = None) -> dict[str, Any] | None:
@@ -93,23 +63,6 @@ def _load_mc_checkpoint(outdir: Path, iteration: int, config_hash: str | None = 
         return None
     result["resumed_from_checkpoint"] = True
     return result
-
-
-def _json_safe(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_safe(v) for v in value]
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, (np.integer,)):
-        return int(value)
-    if isinstance(value, (np.floating,)):
-        fv = float(value)
-        return fv if np.isfinite(fv) else None
-    if isinstance(value, float):
-        return value if np.isfinite(value) else None
-    return value
 
 
 def _write_mc_checkpoint(outdir: Path, iteration: int, result: dict[str, Any], config_hash: str) -> None:
@@ -141,7 +94,7 @@ def monte_carlo_checkpoint_status(
     root: dict[str, Any] | None = None,
     _prepared: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    outdir = Path(cfg.outputs.output_dir)
+    outdir = Path(cfg.outputs.output_dir).expanduser().resolve()
     if _prepared is None:
         prepared = prepare_monte_carlo_runs(cfg=cfg, root=root or cfg.to_dict(), outdir=outdir)
     else:

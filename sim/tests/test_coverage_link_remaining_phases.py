@@ -52,7 +52,7 @@ from sim.analysis.directed_link_runtime import (
     RuntimeLinkMonitorConfig,
 )
 from sim.analysis.event_refinement import availability_intervals, refine_availability_transitions
-from sim.analysis.global_coverage import summarize_sampled_coverage_mask
+from sim.analysis.global_coverage import GlobalCoverageConfig, evaluate_global_coverage, summarize_sampled_coverage_mask
 from sim.analysis.healpix import healpix_npix, healpix_wgs84_centers
 from sim.dynamics.orbit.frames import (
     FrameContext,
@@ -270,6 +270,35 @@ def test_directed_link_spacecraft_geometry_directional_mounting_and_occultation(
         )
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_directed_link_occultation_is_independent_of_segment_length(backend: str) -> None:
+    config = _link_config(_identity_terminal("tx.constant", "tx"), _identity_terminal("rx.constant", "rx"))
+    for x, half_length, clear in ((7000.0, 0.00005, True), (WGS84_A_KM, 40000.0, False)):
+        result = evaluate_directed_link(
+            replace(config, numeric_backend=backend),
+            tx_history=_spacecraft_history("tx", np.array([x, -half_length, 0.0])),
+            rx_history=_spacecraft_history("rx", np.array([x, half_length, 0.0])),
+            frame_context=FrameContext(jd_utc_start=2451545.0),
+        )
+        np.testing.assert_array_equal(result.samples.earth_clear, clear)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_directed_link_resolves_small_angle_near_boresight(backend: str) -> None:
+    tx = _identity_terminal("tx.cone", "tx", pattern=TerminalPattern("axisymmetric_hard_cone", 0.0, 1e-9))
+    config = _link_config(tx, _identity_terminal("rx.constant", "rx"))
+    result = evaluate_directed_link(
+        replace(config, numeric_backend=backend),
+        tx_history=_spacecraft_history(
+            "tx", np.array([7000.0, 0.0, 0.0]), attitudes=np.tile([1.0, 0.0, 0.0, 0.0], (3, 1)),
+        ),
+        rx_history=_spacecraft_history("rx", np.array([7000.0, 5e-7, 100.0])),
+        frame_context=FrameContext(jd_utc_start=2451545.0),
+    )
+    np.testing.assert_allclose(result.samples.tx_off_axis_rad, 5e-9, atol=1e-12)
+    np.testing.assert_array_equal(result.samples.tx_pattern_pass, False)
+
+
 def test_directed_link_scalar_runtime_and_batch_samples_have_exact_parity() -> None:
     context = FrameContext(jd_utc_start=2451545.0)
     config = _link_config(
@@ -398,7 +427,8 @@ def test_event_refinement_converges_and_sample_bounded_fallback_is_explicit() ->
     assert intervals[0].end_censored is True
 
 
-def test_event_refinement_provider_failure_preserves_sample_bounded_evidence() -> None:
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_event_refinement_provider_failure_preserves_sample_bounded_evidence(backend: str) -> None:
     def unavailable(_time_s: float) -> tuple[bool, str]:
         raise RuntimeError("provider epoch unavailable")
 
@@ -409,11 +439,61 @@ def test_event_refinement_provider_failure_preserves_sample_bounded_evidence() -
         evaluator_at_time=unavailable,
         time_tolerance_s=0.1,
         max_iterations=16,
+        numeric_backend=backend,
     )
     assert transitions[0].disposition == "sample_bounded"
+    assert transitions[0].time_s == 10.0
     assert transitions[0].bracket_start_s == 0.0
     assert transitions[0].bracket_end_s == 10.0
     assert transitions[0].iterations == 0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_coverage_refinement_counts_failed_calls_and_restores_sampled_windows(backend: str) -> None:
+    times = np.array([0.0, 10.0])
+    cell_ids = np.array([0, healpix_npix(5) - 1])
+    cells = healpix_wgs84_centers(5, cell_ids)
+    frame = FrameContext(jd_utc_start=2451545.0)
+    positions, attitudes = [], []
+    for i, t in enumerate(times):
+        rotation = eci_to_ecef_rotation_context(t, frame)
+        normal = cells.outward_normal_ecef[i]
+        positions.append(rotation.T @ (cells.ecef_km[i] + 500.0 * normal))
+        attitudes.append(_attitude_for_boresight_eci(rotation.T @ -normal))
+    calls = []
+
+    def unavailable(time_s, indices):
+        calls.append((int(indices[0]), time_s))
+        if time_s != 5.0:
+            raise RuntimeError("provider unavailable after first bisection")
+        return np.array([True]), ("intermediate",)
+
+    config = GlobalCoverageConfig(
+        "coverage", "sat", "state", "achieved", "attitude", "sensor", 5, 0.01,
+        (1.0, 0.0, 0.0, 0.0), transition_time_tolerance_s=0.1, transition_max_iterations=2,
+        numeric_backend=backend,
+    )
+    inputs = dict(
+        times_s=times, positions_eci_km=np.array(positions), attitudes_quat_bn=np.array(attitudes),
+        frame_context=frame, evaluator_at_time=unavailable,
+    )
+    result = evaluate_global_coverage(config, **inputs)
+    assert result.summary["transition_refinement"]["evaluator_call_count"] == len(calls) == 4
+    assert [row.transition_kind for row in result.refined_transitions] == ["loss", "acquisition"]
+    for row in result.refined_transitions:
+        assert (row.bracket_start_s, row.time_s, row.bracket_end_s) == (0.0, 10.0, 10.0)
+        assert row.disposition == "sample_bounded" and row.iterations == 0
+        assert {row.reason_before, row.reason_after} == {"available", "not_covered"}
+    calls.clear()
+    with pytest.raises(ValueError, match="evaluation limit"):
+        evaluate_global_coverage(replace(config, max_transition_refinement_evaluations=2), **inputs)
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("bad", [np.nan, 2.0, -1.0, "false"])
+def test_availability_rejects_nonbinary_samples(bad) -> None:
+    with pytest.raises(ValueError, match="boolean"):
+        availability_intervals(np.array([0.0, 1.0]), np.array([0, bad]), ["blocked", "available"])
 
 
 def test_refined_intervals_preserve_boundary_reasons_and_reject_mismatched_evidence() -> None:
@@ -491,6 +571,21 @@ def test_authorized_runtime_monitor_delays_delivery_to_prevent_zero_time_loop() 
         monitor.deliver_due(5.0, consumer_id="different.consumer")
     delivered = monitor.deliver_due(5.0, consumer_id="mission.downlink_logic")
     assert delivered == (event,)
+
+
+def test_runtime_monitor_short_period_cannot_deliver_or_run_twice_at_commit() -> None:
+    monitor = AuthorizedLinkRuntimeMonitor(RuntimeLinkMonitorConfig("monitor", "link", "logic", "b" * 64, 1e-12))
+
+    def evaluator(_):
+        return RuntimeLinkEvaluation(True, 3.0, "available", "b" * 64, "c" * 64)
+
+    event = monitor.evaluate_after_state_commit(0.0, evaluator)
+    assert monitor.deliver_due(0.0, consumer_id="logic") == ()
+    assert monitor.evaluate_after_state_commit(0.0, evaluator) is None
+    assert monitor.deliver_due(1e-12, consumer_id="logic") == (event,)
+    invalid = AuthorizedLinkRuntimeMonitor(replace(monitor.config, start_time_s=1.0e12))
+    with pytest.raises(ValueError, match="advance"):
+        invalid.evaluate_after_state_commit(1.0e12, evaluator)
 
 
 def test_runtime_monitor_rejects_unbound_or_inconsistent_link_evidence() -> None:
@@ -1009,6 +1104,22 @@ def test_tasking_exactly_respects_slew_duty_storage_power_and_source_binding(tmp
             config,
             [replace(opportunities[0], asset_id="different_spacecraft")],
         )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_tasking_resolves_identical_and_nearby_pointings(backend: str) -> None:
+    config = CoverageTaskingConfig(
+        "slew", "spacecraft", TaskingConstraints(0.0, 2.0, 0.1, 0.0, 1.0, 1.0, 0.0, 4.0),
+    )
+    same = (1.0 / np.sqrt(2), 1.0 / np.sqrt(2), 0.0)
+    first = _opportunity("a", "observation", 0.0, 1.0, 1.0, 0.0, same)
+    second = _opportunity("b", "observation", 1.0, 2.0, 2.0, 0.0, same)
+    result = optimize_coverage_tasking(config, [first, second], numeric_backend=backend)
+    assert result.selected_opportunity_ids == ("a", "b")
+    first = replace(first, pointing_unit_eci=(1.0, 0.0, 0.0))
+    second = replace(second, pointing_unit_eci=(1.0, 1e-9, 0.0))
+    result = optimize_coverage_tasking(config, [first, second], numeric_backend=backend)
+    assert result.selected_opportunity_ids == ("b",)
 
 
 def test_tasking_uses_exact_objective_and_resource_inequalities() -> None:

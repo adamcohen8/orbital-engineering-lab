@@ -116,7 +116,10 @@ def guard_attitude_state_output(
     omega = np.asarray(omega_body_rad_s, dtype=float).reshape(-1)
     if quat.size != 4 or omega.size != 3:
         raise ValueError("attitude state override must provide a length-4 quaternion and length-3 body rate.")
-    if not np.all(np.isfinite(quat)) or not np.all(np.isfinite(omega)):
+    # A zero quaternion would otherwise silently select the identity even
+    # when the active policy requires invalid attitude overrides to fail.
+    norm_sq = float(np.dot(quat, quat))
+    if not np.isfinite(norm_sq) or norm_sq <= 0.0 or not np.all(np.isfinite(omega)):
         _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += 1
     if np.any(np.abs(np.nan_to_num(omega, nan=0.0)) > _MAX_ABS_RATE_RAD_S):
         _ATTITUDE_GUARDRAIL_STATS.rate_clamp_events += 1
@@ -156,6 +159,22 @@ def _add_guardrail_counts(counts: np.ndarray) -> None:
     _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += int(values[5])
 
 
+def _within_bounds(vector: np.ndarray, limit: float) -> bool:
+    # Inputs are length-three float64 arrays. Ordered comparisons also
+    # reject NaNs and infinities, which must take the full guardrail path.
+    x, y, z = vector.tolist()
+    return -limit <= x <= limit and -limit <= y <= limit and -limit <= z <= limit
+
+
+def _bounded_output_rate(rate: np.ndarray) -> np.ndarray:
+    if _within_bounds(rate, _MAX_ABS_RATE_RAD_S):
+        return rate
+    if not np.all(np.isfinite(rate)):
+        _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += 1
+    rate = np.nan_to_num(rate, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
+    return np.clip(rate, -_MAX_ABS_RATE_RAD_S, _MAX_ABS_RATE_RAD_S)
+
+
 def rigid_body_derivatives(
     quat_bn: np.ndarray,
     omega_body_rad_s: np.ndarray,
@@ -184,21 +203,29 @@ def rigid_body_derivatives(
     inertia = np.asarray(inertia_kg_m2, dtype=float).reshape(3, 3)
     tau = np.asarray(torque_body_nm, dtype=float).reshape(3)
 
-    # Clamp/sanitize extremes to keep attitude propagation numerically stable.
-    if not (np.all(np.isfinite(w)) and np.all(np.isfinite(tau)) and np.all(np.isfinite(inertia))):
-        _ATTITUDE_GUARDRAIL_STATS.non_finite_input_events += 1
-    w_nonfinite = ~np.isfinite(w)
-    tau_nonfinite = ~np.isfinite(tau)
-    w = np.nan_to_num(w, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
-    tau = np.nan_to_num(tau, nan=0.0, posinf=_MAX_ABS_TORQUE_NM, neginf=-_MAX_ABS_TORQUE_NM)
-    _ATTITUDE_GUARDRAIL_STATS.rate_clamp_events += int(np.sum(w_nonfinite))
-    _ATTITUDE_GUARDRAIL_STATS.torque_clamp_events += int(np.sum(tau_nonfinite))
-    w_pre_clip = w.copy()
-    tau_pre_clip = tau.copy()
-    w = np.clip(w, -_MAX_ABS_RATE_RAD_S, _MAX_ABS_RATE_RAD_S)
-    tau = np.clip(tau, -_MAX_ABS_TORQUE_NM, _MAX_ABS_TORQUE_NM)
-    _ATTITUDE_GUARDRAIL_STATS.rate_clamp_events += int(np.sum(w != w_pre_clip))
-    _ATTITUDE_GUARDRAIL_STATS.torque_clamp_events += int(np.sum(tau != tau_pre_clip))
+    # Bounded inputs need no replacement or clamping. Copy to keep the same
+    # contiguous layout for the matrix products, even for strided inputs.
+    if _within_bounds(w, _MAX_ABS_RATE_RAD_S) and _within_bounds(tau, _MAX_ABS_TORQUE_NM):
+        if not np.all(np.isfinite(inertia)):
+            _ATTITUDE_GUARDRAIL_STATS.non_finite_input_events += 1
+        w = w.copy()
+        tau = tau.copy()
+    else:
+        # Clamp/sanitize extremes to keep attitude propagation numerically stable.
+        if not (np.all(np.isfinite(w)) and np.all(np.isfinite(tau)) and np.all(np.isfinite(inertia))):
+            _ATTITUDE_GUARDRAIL_STATS.non_finite_input_events += 1
+        w_nonfinite = ~np.isfinite(w)
+        tau_nonfinite = ~np.isfinite(tau)
+        w = np.nan_to_num(w, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
+        tau = np.nan_to_num(tau, nan=0.0, posinf=_MAX_ABS_TORQUE_NM, neginf=-_MAX_ABS_TORQUE_NM)
+        _ATTITUDE_GUARDRAIL_STATS.rate_clamp_events += int(np.sum(w_nonfinite))
+        _ATTITUDE_GUARDRAIL_STATS.torque_clamp_events += int(np.sum(tau_nonfinite))
+        w_pre_clip = w.copy()
+        tau_pre_clip = tau.copy()
+        w = np.clip(w, -_MAX_ABS_RATE_RAD_S, _MAX_ABS_RATE_RAD_S)
+        tau = np.clip(tau, -_MAX_ABS_TORQUE_NM, _MAX_ABS_TORQUE_NM)
+        _ATTITUDE_GUARDRAIL_STATS.rate_clamp_events += int(np.sum(w != w_pre_clip))
+        _ATTITUDE_GUARDRAIL_STATS.torque_clamp_events += int(np.sum(tau != tau_pre_clip))
 
     q_dot = 0.5 * omega_matrix(w) @ q
     Iw = inertia @ w
@@ -212,7 +239,8 @@ def rigid_body_derivatives(
     )
     if not np.all(np.isfinite(coriolis)):
         _ATTITUDE_GUARDRAIL_STATS.non_finite_coriolis_events += 1
-    rhs = tau - np.nan_to_num(coriolis, nan=0.0, posinf=_MAX_ABS_TORQUE_NM, neginf=-_MAX_ABS_TORQUE_NM)
+        coriolis = np.nan_to_num(coriolis, nan=0.0, posinf=_MAX_ABS_TORQUE_NM, neginf=-_MAX_ABS_TORQUE_NM)
+    rhs = tau - coriolis
     try:
         omega_dot = np.linalg.solve(inertia, rhs)
     except np.linalg.LinAlgError:
@@ -220,7 +248,7 @@ def rigid_body_derivatives(
         omega_dot = np.zeros(3, dtype=float)
     if not np.all(np.isfinite(omega_dot)):
         _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += 1
-    omega_dot = np.nan_to_num(omega_dot, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
+        omega_dot = np.nan_to_num(omega_dot, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
     return q_dot, omega_dot
 
 
@@ -240,7 +268,9 @@ def propagate_attitude_euler(
         numeric_backend=numeric_backend,
     )
     dt = float(max(dt_s, 0.0))
-    q_candidate = np.array(quat_bn, dtype=float).reshape(4) + dt * q_dot
+    # The derivative uses the normalized quaternion, so the Euler increment
+    # must be added to that same representative.
+    q_candidate = normalize_quaternion(np.asarray(quat_bn, dtype=float).reshape(4)) + dt * q_dot
     if not np.all(np.isfinite(q_candidate)) or float(np.linalg.norm(q_candidate)) <= 0.0:
         _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += 1
     q_next = normalize_quaternion(q_candidate)
@@ -297,18 +327,10 @@ def propagate_attitude_exponential_map(
     )
     dt = float(max(dt_s, 0.0))
     omega_now = np.asarray(omega_body_rad_s, dtype=float).reshape(3)
-    omega_next = omega_now + dt * omega_dot
-    if not np.all(np.isfinite(omega_next)):
-        _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += 1
-    omega_next = np.nan_to_num(omega_next, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
-    omega_next = np.clip(omega_next, -_MAX_ABS_RATE_RAD_S, _MAX_ABS_RATE_RAD_S)
+    omega_next = _bounded_output_rate(omega_now + dt * omega_dot)
 
     # Use midpoint body rate to build quaternion delta via exponential map.
-    omega_mid = omega_now + 0.5 * dt * omega_dot
-    if not np.all(np.isfinite(omega_mid)):
-        _ATTITUDE_GUARDRAIL_STATS.non_finite_output_events += 1
-    omega_mid = np.nan_to_num(omega_mid, nan=0.0, posinf=_MAX_ABS_RATE_RAD_S, neginf=-_MAX_ABS_RATE_RAD_S)
-    omega_mid = np.clip(omega_mid, -_MAX_ABS_RATE_RAD_S, _MAX_ABS_RATE_RAD_S)
+    omega_mid = _bounded_output_rate(omega_now + 0.5 * dt * omega_dot)
     dq = quaternion_delta_from_body_rate(omega_mid, dt)
     # q_dot uses Omega(w) @ q with the convention equivalent to q ⊗ [0, w],
     # so the finite update must right-multiply by dq.

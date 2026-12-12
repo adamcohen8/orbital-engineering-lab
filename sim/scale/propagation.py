@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
@@ -54,7 +55,8 @@ def run_ogp_propagation(
     if cfg.propagation_backend not in {"scalar", "rust"}:
         raise ValueError("Scale OGP propagation supports propagation.backend: scalar or rust.")
     with staged_sqlite_store(cfg.store_path, writer=writer) as store_path:
-        states = load_current_tle_states(store_path, object_ids=resolve_selected_object_ids(cfg))
+        store_cfg = replace(cfg, store_path=store_path)
+        states = load_current_tle_states(store_path, object_ids=resolve_selected_object_ids(store_cfg))
         products, telemetry = build_ogp_products_with_telemetry(cfg, states=states)
         write_summary = write_propagation_products(store_path, products=products)
     sample_errors = int(dict(telemetry or {}).get("sample_error_count", 0) or 0)

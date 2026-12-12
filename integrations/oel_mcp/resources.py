@@ -356,7 +356,10 @@ def _plot_recipe_payload() -> dict[str, Any]:
 
 
 def _animation_recipe_payload() -> dict[str, Any]:
-    from sim.plotting.animation_quality import STRICT_AGENT_ANIMATION_QUALITY
+    from sim.plotting.animation_quality import (
+        ATMOSPHERIC_PASS_ANIMATION_QUALITY,
+        STRICT_AGENT_ANIMATION_QUALITY,
+    )
     from sim.review.animation_recipes import ANIMATION_RECIPE_SCHEMA_VERSION, list_review_animation_recipes
 
     recipes = [recipe.to_dict() for recipe in list_review_animation_recipes() if recipe.maturity == "supported"]
@@ -366,6 +369,20 @@ def _animation_recipe_payload() -> dict[str, Any]:
         "source": "sim.review.animation_recipes",
         "recipes": recipes,
         "recipe_count": len(recipes),
+        "quality_policies": [
+            {
+                "policy_id": STRICT_AGENT_ANIMATION_QUALITY.policy_id,
+                "policy_version": STRICT_AGENT_ANIMATION_QUALITY.version,
+                "max_frames": STRICT_AGENT_ANIMATION_QUALITY.max_frames,
+                "max_duration_s": STRICT_AGENT_ANIMATION_QUALITY.max_duration_s,
+            },
+            {
+                "policy_id": ATMOSPHERIC_PASS_ANIMATION_QUALITY.policy_id,
+                "policy_version": ATMOSPHERIC_PASS_ANIMATION_QUALITY.version,
+                "max_frames": ATMOSPHERIC_PASS_ANIMATION_QUALITY.max_frames,
+                "max_duration_s": ATMOSPHERIC_PASS_ANIMATION_QUALITY.max_duration_s,
+            },
+        ],
         "quality_policy": {
             "policy_id": STRICT_AGENT_ANIMATION_QUALITY.policy_id,
             "policy_version": STRICT_AGENT_ANIMATION_QUALITY.version,
@@ -374,6 +391,8 @@ def _animation_recipe_payload() -> dict[str, Any]:
             "contact_sheet_required": True,
             "visual_inspection_required": True,
         },
+        "contact_sheet_required": True,
+        "visual_inspection_required": True,
         "routing": {
             "prefer_supported_recipe": True,
             "plan_tool": "oel.plan_review_animation.v1",
@@ -512,6 +531,167 @@ def _analysis_workflow_payload(active_tools: frozenset[str]) -> dict[str, Any]:
             "evidence": "oel.spacecraft_power_evidence.v1",
             "authoritative_replay": "python -m sim.spacecraft_power replay",
             "mcp_tools": [],
+        },
+        {
+            "workflow_id": "coupled_spacecraft_resources",
+            "product_boundary": "public",
+            "interfaces": [
+                "python -m sim.study execute",
+                "python -m sim.study verify-execution",
+                "sim.analysis.scheduled_resources",
+                "sim.spacecraft_resources",
+            ],
+            "evidence": (
+                "Versioned scheduled-resource evidence with planned-versus-realized activity records, "
+                "battery and thermal histories, margins, event diagnostics, and source digests."
+            ),
+            "authoritative_replay": (
+                "Replay the retained study bundle and inspect its bound schedule, vehicle, trajectory, "
+                "attitude, resource-state and evidence identities."
+            ),
+            "mcp_tools": [
+                tool_id for tool_id in (
+                    "oel.inspect_study.v1", "oel.replay_study.v1", "oel.compare_studies.v1",
+                    "oel.query_review.v1", "oel.plan_review_plot.v1", "oel.render_review_plot.v2",
+                ) if tool_id in active_tools
+            ],
+            "mcp_scope": (
+                "MCP reads and plots retained evidence. Study execution, resource advancement, and "
+                "schedule realization remain the documented local Python/CLI workflow."
+            ),
+            "cli_fallback_reason": (
+                "Use the local study executor for fixed-plan schedule-to-resource assessment; no MCP "
+                "tool authorizes a new resource execution."
+            ),
+        },
+        {
+            "workflow_id": "engineering_requirements",
+            "product_boundary": "public",
+            "interfaces": [
+                "python -m sim.study verify-execution",
+                "python -m sim.study margins",
+                "sim.analysis.study_assertions",
+                "sim.analysis.engineering_margins",
+                "sim.study_requirements",
+            ],
+            "evidence": (
+                "Content-bound requirement and metric records that distinguish evaluated, unavailable, "
+                "unsupported, failed, and inconclusive evidence and retain signed margins."
+            ),
+            "authoritative_replay": (
+                "Verify the saved study bundle, then re-evaluate its retained assertions and compare the "
+                "normalized evidence record. Assertion verification does not rerun physics."
+            ),
+            "mcp_tools": [
+                tool_id for tool_id in (
+                    "oel.inspect_study.v1", "oel.replay_study.v1", "oel.compare_studies.v1",
+                    "oel.query_review.v1", "oel.plan_review_plot.v1", "oel.render_review_plot.v2",
+                ) if tool_id in active_tools
+            ],
+            "mcp_scope": (
+                "MCP can inspect, query, compare, and plot requirement evidence. It does not promote "
+                "a failed, missing, or unsupported metric to an engineering acceptance."
+            ),
+            "cli_fallback_reason": (
+                "Use the local study and assertion APIs to author or verify requirement records; the "
+                "MCP route is read-only except for approved evidence plots."
+            ),
+        },
+        {
+            "workflow_id": "numerical_convergence",
+            "product_boundary": "public",
+            "interfaces": [
+                "python -m sim.study convergence",
+                "python -m sim.convergence",
+                "sim.analysis.convergence",
+                "sim.execution.refinement",
+                "sim.analysis.event_refinement",
+            ],
+            "evidence": (
+                "Versioned refinement evidence with effective solver resolutions, event matches, metric "
+                "differences, tolerance decisions, resource estimates, and incomplete-level diagnostics."
+            ),
+            "authoritative_replay": (
+                "Re-run the declared refinement levels with the retained base inputs and compare the "
+                "content-bound convergence packet."
+            ),
+            "mcp_tools": [
+                tool_id for tool_id in (
+                    "oel.inspect_study.v1", "oel.replay_study.v1", "oel.compare_studies.v1",
+                    "oel.query_review.v1", "oel.plan_review_plot.v1", "oel.render_review_plot.v2",
+                ) if tool_id in active_tools
+            ],
+            "mcp_scope": (
+                "MCP inspects and plots retained refinement evidence. It does not start refinement work "
+                "or interpret numerical stability as independent physical validation."
+            ),
+            "cli_fallback_reason": (
+                "Use the documented local convergence command or Python owner to execute refinement, then "
+                "use MCP study and review routes for bounded inspection."
+            ),
+        },
+        {
+            "workflow_id": "vehicle_definitions",
+            "product_boundary": "public",
+            "interfaces": [
+                "scenario YAML",
+                "sim.analysis.vehicle_definition",
+                "sim.aero.tables",
+                "sim.spacecraft_resources",
+            ],
+            "evidence": (
+                "Resolved, versioned vehicle specifications with source digests, units, geometry, mass "
+                "properties, aerodynamic and thermal mappings, and model applicability limits."
+            ),
+            "authoritative_replay": (
+                "Resolve the same vehicle definition and compare its canonical digest before using it in "
+                "a scenario or study."
+            ),
+            "mcp_tools": [
+                tool_id for tool_id in (
+                    "oel.inspect_study.v1", "oel.replay_study.v1", "oel.query_review.v1",
+                    "oel.plan_review_plot.v1", "oel.render_review_plot.v2",
+                ) if tool_id in active_tools
+            ],
+            "mcp_scope": (
+                "MCP exposes retained vehicle-linked evidence and plots. Vehicle authoring, validation, "
+                "and scenario execution remain local configuration workflows."
+            ),
+            "cli_fallback_reason": (
+                "Use scenario validation and the versioned vehicle-definition API before execution; a "
+                "plot or inspection response cannot validate an unbound vehicle input."
+            ),
+        },
+        {
+            "workflow_id": "thermal_visualization",
+            "product_boundary": "public",
+            "interfaces": [
+                "oel.plot_evidence.v1",
+                "oel.plan_review_plot.v1",
+                "oel.render_review_plot.v2",
+                "sim.review.plot_recipes",
+            ],
+            "evidence": (
+                "Review-store plots for temperature, operating-limit events, heat-flow, energy balance, "
+                "network topology, and bounded comparisons with source provenance."
+            ),
+            "authoritative_replay": (
+                "Re-run the read-only plot query against the same review store and verify its content-bound "
+                "plot plan before rendering."
+            ),
+            "mcp_tools": [
+                tool_id for tool_id in (
+                    "oel.plot_evidence.v1", "oel.plan_review_plot.v1", "oel.render_review_plot.v2",
+                ) if tool_id in active_tools
+            ],
+            "mcp_scope": (
+                "The OEL review plotting route is authoritative for plots derived from OEL review evidence. "
+                "Plots do not reconstruct missing thermal state or validate model accuracy."
+            ),
+            "cli_fallback_reason": (
+                "Use sim.review or the local review CLI when a plot recipe is unavailable, while preserving "
+                "the same read-only query and visual-inspection contract."
+            ),
         },
         {
             "workflow_id": "orbit_lifetime",

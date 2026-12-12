@@ -97,6 +97,7 @@ from sim.handoff import (
 )
 from sim.reporting import build_maneuver_readiness_packet
 from sim.review import (
+    MAX_ATMOSPHERIC_PASS_EVIDENCE_BYTES,
     ReviewQueryError,
     ReviewStoreNotFoundError,
     ReviewWorkspace,
@@ -1336,8 +1337,8 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
     def _plan_review_animation(self, contract: ToolContract, arguments: dict[str, Any]) -> dict[str, Any]:
         def operation() -> dict[str, Any]:
             output = self.path_policy.resolve_read(arguments["output_dir"], kind="directory")
-            _authorize_review_inputs(self.path_policy, output, require_store=True)
             spec = animation_spec_from_mapping(arguments, source="oel_mcp_review_animation_v1")
+            _authorize_animation_inputs(self.path_policy, output, spec)
             return plan_review_animation(output, spec, protected=True)
 
         return self._envelope(
@@ -1354,7 +1355,6 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
     def _render_review_animation(self, contract: ToolContract, arguments: dict[str, Any]) -> dict[str, Any]:
         def operation() -> dict[str, Any]:
             output = self.path_policy.resolve_read(arguments["output_dir"], kind="directory")
-            _authorize_review_inputs(self.path_policy, output, require_store=True)
             self.path_policy.resolve_write(output)
             artifact_id = safe_artifact_id(str(arguments["artifact_id"]))
             file_format = str(arguments.get("format", "mp4"))
@@ -1368,9 +1368,10 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                 raise ValueError("The planned animation target already exists; choose a new artifact_id and re-plan.")
             target = self.path_policy.resolve_write(target)
             spec = animation_spec_from_mapping(arguments, source="oel_mcp_review_animation_v1")
+            _authorize_animation_inputs(self.path_policy, output, spec)
             preflight = plan_review_animation(output, spec, protected=True)
             frame_count = int(preflight["render_frame_count"])
-            metrics = _review_input_metrics(self.path_policy, output)
+            metrics = _animation_input_metrics(self.path_policy, output, spec)
             metrics.update({
                 "rows": int(preflight["row_count"]),
                 "query_rows": int(preflight["row_count"]),
@@ -2492,6 +2493,51 @@ def _review_input_metrics(path_policy: Any, output_dir: Path) -> dict[str, int]:
         file_count += 1
         seen.add(logical)
     return {"input_bytes": total_bytes, "input_file_count": file_count}
+
+
+def _authorize_animation_inputs(
+    path_policy: Any,
+    output_dir: Path,
+    spec: Any,
+) -> Path | None:
+    """Authorize either a review store or a typed portable study export.
+
+    The normal animation route is rooted at ``output_dir/review/run.sqlite``.
+    The atmospheric-pass recipe additionally accepts one caller-supplied JSON
+    evidence file, but it must pass the same read-root and bounded-file checks
+    as every other public MCP input.  Resolving it here also makes the path
+    part of the content-bound plan identity instead of trusting a later raw
+    argument during rendering.
+    """
+
+    extra = dict(getattr(spec, "extra", None) or {})
+    raw_evidence = str(extra.get("evidence_path", "") or "").strip()
+    if not raw_evidence:
+        _authorize_review_inputs(path_policy, output_dir, require_store=True)
+        return None
+    if str(getattr(spec, "recipe_id", "")) != "atmospheric_pass_3d":
+        raise ValueError("evidence_path is supported only by the atmospheric_pass_3d recipe.")
+    evidence = path_policy.resolve_read(raw_evidence, kind="file")
+    path_policy.authorized_file_record(evidence, maximum=MAX_ATMOSPHERIC_PASS_EVIDENCE_BYTES)
+    # Keep the canonical, authorized path in the spec that is hashed by the
+    # planner and passed to the renderer.
+    if isinstance(getattr(spec, "extra", None), dict):
+        spec.extra["evidence_path"] = str(evidence)
+    return evidence
+
+
+def _animation_input_metrics(path_policy: Any, output_dir: Path, spec: Any) -> dict[str, int]:
+    """Measure the bounded input for review-store or portable animation evidence."""
+
+    extra = dict(getattr(spec, "extra", None) or {})
+    raw_evidence = str(extra.get("evidence_path", "") or "").strip()
+    if not raw_evidence:
+        return _review_input_metrics(path_policy, output_dir)
+    evidence = path_policy.resolve_read(raw_evidence, kind="file")
+    _logical, record = path_policy.authorized_file_record(
+        evidence, maximum=MAX_ATMOSPHERIC_PASS_EVIDENCE_BYTES
+    )
+    return {"input_bytes": int(record["bytes"]), "input_file_count": 1}
 
 
 def _sha256_file(path: Path) -> str:

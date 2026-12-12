@@ -31,6 +31,7 @@ from sim.plotting.trajectory_animations import animate_multi_ric_2d_projections
 from sim.review import (
     ReviewAnimationSpec,
     animation_rendering,
+    plan_portable_atmospheric_pass,
     plan_review_animation,
     render_review_animation,
 )
@@ -567,3 +568,134 @@ def test_mcp_animation_plan_and_render_are_content_bound(tmp_path: Path) -> None
     }
     assert rendered["result"]["artifact"]["qa"]["automated_status"] == "passed"
     assert Path(rendered["result"]["manifest_path"]).is_file()
+
+
+def _write_atmospheric_review_store(root: Path, *, samples: int = 5) -> None:
+    review_dir = root / "review"
+    review_dir.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(review_dir / "run.sqlite") as conn:
+        conn.execute("CREATE TABLE run_metadata (scenario_name TEXT)")
+        conn.execute("INSERT INTO run_metadata VALUES ('atmospheric_fixture')")
+        conn.execute(
+            "CREATE TABLE object_state (sample_index INTEGER, time_s REAL, object_id TEXT, "
+            "pos_x_eci_km REAL, pos_y_eci_km REAL, pos_z_eci_km REAL, "
+            "vel_x_eci_km_s REAL, vel_y_eci_km_s REAL, vel_z_eci_km_s REAL, "
+            "quat_w REAL, quat_x REAL, quat_y REAL, quat_z REAL, mass_kg REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE aerodynamic_heating (sample_index INTEGER, time_s REAL, object_id TEXT, "
+            "metric_name TEXT, value REAL, units TEXT)"
+        )
+        conn.execute(
+            "CREATE TABLE thrust (sample_index INTEGER, time_s REAL, object_id TEXT, "
+            "accel_x_eci_km_s2 REAL, accel_y_eci_km_s2 REAL, accel_z_eci_km_s2 REAL, "
+            "accel_norm_km_s2 REAL, burn_active INTEGER)"
+        )
+        for index in range(samples):
+            time_s = float(index)
+            conn.execute(
+                "INSERT INTO object_state VALUES (?, ?, 'vehicle', ?, ?, 0, 0, 7.5, 0, 1, 0, 0, 0, 200)",
+                (index, time_s, 7000.0 - 0.1 * index, 10.0 * index),
+            )
+            for name, value, units in (("heat_rate_w_m2", 100.0 * index, "W/m^2"), ("density_kg_m3", 1e-9, "kg/m^3")):
+                conn.execute("INSERT INTO aerodynamic_heating VALUES (?, ?, 'vehicle', ?, ?, ?)",
+                             (index, time_s, name, value, units))
+            conn.execute("INSERT INTO thrust VALUES (?, ?, 'vehicle', 0, 0, 0, ?, ?)",
+                         (index, time_s, 0.01 if index == 1 else 0.0, int(index == 1)))
+
+
+def test_atmospheric_pass_recipe_has_long_policy_and_bounded_external_loader(tmp_path: Path) -> None:
+    _write_atmospheric_review_store(tmp_path)
+    evidence = tmp_path / "atmospheric.json"
+    samples = []
+    for index in range(5):
+        samples.append({
+            "time_s": float(index),
+            "position_eci_km": [7000.0 - 0.1 * index, 10.0 * index, 0.0],
+            "velocity_eci_km_s": [0.0, 7.5, 0.0],
+            "attitude_quat_bn": [1.0, 0.0, 0.0, 0.0],
+            "mass_kg": 200.0,
+            "burn_active": index == 1,
+            "heat_rate_w_m2": 100.0 * index,
+            "temperatures_k": {"windward": 300.0 + index},
+        })
+    evidence.write_text(json.dumps({"schema_version": "oel.atmospheric_pass.v1", "samples": samples}))
+    spec = ReviewAnimationSpec(
+        recipe_id="atmospheric_pass_3d", artifact_id="atmospheric_fixture", fps=2,
+        file_format="gif", max_rows=20, extra={"evidence_path": str(evidence)},
+    )
+    planned = plan_review_animation(tmp_path, spec)
+    assert planned["render_ready"] is True
+    assert planned["encoded_duration_s"] == 2.5
+    assert planned["resource_estimate"]["maximum_duration_s"] == 60.0
+    assert planned["recipe"]["renderer_id"] == "atmospheric_pass_2d"
+    assert planned["recipe"]["recipe_version"] == 1
+
+
+def test_portable_atmospheric_pass_plan_binds_evidence_digest(tmp_path: Path) -> None:
+    evidence = tmp_path / "atmospheric.json"
+    evidence.write_text(json.dumps({
+        "schema_version": "oel.atmospheric_pass.v1",
+        "samples": [
+            {
+                "time_s": float(index),
+                "position_eci_km": [7000.0 - index, 10.0 * index, 0.0],
+                "velocity_eci_km_s": [0.0, 7.5, 0.0],
+                "attitude_quat_bn": [1.0, 0.0, 0.0, 0.0],
+            }
+            for index in range(3)
+        ],
+    }))
+    spec = ReviewAnimationSpec("atmospheric_pass_3d", "portable", fps=2, max_rows=10)
+    planned = plan_portable_atmospheric_pass(evidence, spec)
+    assert planned["render_ready"] is True
+    assert planned["evidence_sha256"]
+    assert planned["animation_plan_id"].startswith("oel-review-animation-plan-v1:")
+
+
+def test_mcp_atmospheric_pass_accepts_authorized_portable_evidence(tmp_path: Path) -> None:
+    evidence = tmp_path / "entry-study.json"
+    evidence.write_text(json.dumps({
+        "schema_version": "oel.atmospheric_pass.v1",
+        "samples": [
+            {
+                "time_s": float(index),
+                "position_eci_km": [7000.0 - index, 10.0 * index, 0.0],
+                "velocity_eci_km_s": [0.0, 7.5, 0.0],
+                "attitude_quat_bn": [1.0, 0.0, 0.0, 0.0],
+            }
+            for index in range(3)
+        ],
+    }))
+    output = tmp_path / "animation-output"
+    output.mkdir()
+    handlers = PublicOELMCPHandlers(read_roots=(tmp_path,), write_roots=(tmp_path,))
+    planned = handlers.plan_review_animation(
+        output_dir=str(output),
+        evidence_path=str(evidence),
+        recipe_id="atmospheric_pass_3d",
+        artifact_id="portable_mcp",
+        format="gif",
+        fps=2,
+        max_rows=10,
+        handling={"marking": "PUBLIC", "release_scope": "public"},
+    )
+    assert planned["status"] == "completed"
+    assert planned["result"]["render_ready"] is True
+    assert planned["result"]["evidence_path"] == str(evidence.resolve())
+
+
+def test_atmospheric_pass_review_animation_renders_with_plume_and_contact_sheet(tmp_path: Path) -> None:
+    _write_atmospheric_review_store(tmp_path)
+    spec = ReviewAnimationSpec(
+        recipe_id="atmospheric_pass_3d", artifact_id="atmospheric_fixture", fps=2,
+        file_format="gif", max_rows=20, dpi=72,
+    )
+    planned = plan_review_animation(tmp_path, spec)
+    target = tmp_path / "review" / "atmospheric.gif"
+    artifact = render_review_animation(tmp_path, spec, animation_plan_id=planned["animation_plan_id"],
+                                       path=target, record=False)
+    assert artifact.qa["automated_status"] == "passed"
+    assert target.is_file()
+    assert artifact.contact_sheet_path.is_file()
+    assert artifact.quality_receipt_path.is_file()

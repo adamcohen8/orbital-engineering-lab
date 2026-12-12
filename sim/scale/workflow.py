@@ -34,7 +34,10 @@ def run_catalog_workflow(
     steps.append(_step("screen_pairs", screening))
     refinement = run_candidate_refinement(config_path, writer=writer)
     steps.append(_step("refine_candidates", refinement))
-    handoff = run_onp_handoff(config_path, writer=writer)
+    if cfg.onp_handoff_enabled:
+        handoff = run_onp_handoff(config_path, writer=writer)
+    else:
+        handoff = {"status": "completed", "execution_status": "not_needed", "reason": "ONP handoff disabled"}
     steps.append(_step("handoff_hpop", handoff))
     final_plan = run_recompute_plan(config_path, writer=writer)
     steps.append(_step("final_recompute_health", final_plan))
@@ -46,7 +49,7 @@ def run_catalog_workflow(
         steps=steps,
         final_plan=final_plan,
         non_claims=[
-            "Catalog workflow runs ordered OGP propagation, pair screening, candidate refinement, and ONP handoff packet writing.",
+            "Catalog workflow runs ordered OGP propagation, pair screening, candidate refinement, and optional ONP handoff packet writing.",
             "It does not run Monte Carlo or sensitivity campaigns; those are separate selected-object campaign workflows.",
             "ONP handoff remains manifest-only and does not execute ONP propagation.",
         ],

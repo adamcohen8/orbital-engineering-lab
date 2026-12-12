@@ -140,6 +140,21 @@ def test_reference_scatterer_can_report_snr_without_clutter_or_external_area():
     assert result.resolution_cell_area_provenance == "modeled_from_response"
 
 
+def test_quality_honors_declared_sample_weighting():
+    trace = dict(slant_range_history_m=(700000.0,) * 3,
+                 two_way_gain_history_linear=(10000.0, 40000.0, 10000.0))
+    def quality(**kwargs):
+        return evaluate_sar_quality(mode=_mode(), geometry=_geometry(**trace, **kwargs), sensitivity=_inputs())
+
+    equal = quality(aperture_sample_times_s=(0.0, 1.0, 5.0))
+    trapezoid = quality(integration_sample_policy="uniform_trapezoid", aperture_sample_times_s=(0.0, 1.0, 5.0))
+    assert equal.nesz_db == pytest.approx(quality().nesz_db)
+    # Equal samples average to 2x the reference gain. Trapezoidal weights
+    # put half the total weight on the central peak, giving 2.5x.
+    assert equal.nesz_db - trapezoid.nesz_db == pytest.approx(10.0 * math.log10(2.5 / 2))
+    assert quality(integration_sample_policy="uniform_trapezoid").nesz_db == pytest.approx(trapezoid.nesz_db)
+
+
 def test_reference_scatterer_external_area_is_preserved_as_provenance():
     result = evaluate_sar_quality(
         mode=_mode(),

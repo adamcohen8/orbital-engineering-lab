@@ -137,6 +137,13 @@ baseline starts at Python 3.11 and requires release-specific audit evidence.
   conversion, infer product freshness beyond content identity and declared
   epoch/horizon, or derive an absolute downlink pointing vector absent from the
   directed-link v0.1 product.
+- [Scheduled resources](scheduled-resources.md) evaluates a fixed schedule for
+  one asset over a prescribed trajectory. It cannot infer missing attitude,
+  recover an interrupted image, or change the schedule. The resource model
+  represents bulk temperatures. It omits ablation and temperature feedback
+  into the aerodynamic coefficients. [Control rules](models/resource-controls.md)
+  sample the committed state at declared ticks, so an excursion between ticks
+  may occur before a command takes effect.
 - Public spacecraft-power analysis accepts one retained ECI history and one
   declared load timeline for at most seven days. It uses an analytic Sun,
   cylindrical or conical Earth shadow, ideal Sun tracking or supplied retained

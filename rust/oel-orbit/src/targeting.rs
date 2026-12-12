@@ -14,11 +14,11 @@ pub struct LambertResult {
 }
 
 fn stumpff_pair(z: f64) -> (f64, f64) {
-    if z > 1.0e-8 {
+    if z > 1.0e-3 {
         let root = z.sqrt();
         let (sine, cosine) = root.sin_cos();
         ((1.0 - cosine) / z, (root - sine) / root.powi(3))
-    } else if z < -1.0e-8 {
+    } else if z < -1.0e-3 {
         let root = (-z).sqrt();
         (
             (root.cosh() - 1.0) / (-z),
@@ -82,7 +82,25 @@ pub fn solve_lambert(
     if one_minus_cos <= 1.0e-14 || sin_theta.abs() <= 1.0e-14 {
         return Err("Lambert transfer angle is singular for the current solver".into());
     }
-    let a = sin_theta * (r1_norm * r2_norm / one_minus_cos).sqrt();
+    // Nearly parallel endpoints lose precision in both 1-cos(theta)
+    // and y. Either orientation needs an accurate transfer parameter.
+    let parallel = cos_theta > 0.99;
+    let (a, k, y_floor) = if parallel {
+        let half_angle = 0.5 * sin_theta.abs().atan2(cos_theta);
+        let (root1, root2) = (r1_norm.sqrt(), r2_norm.sqrt());
+        let k = 2.0 * root1 * root2 * half_angle.cos();
+        let delta_root = (r1_norm - r2_norm) / (root1 + root2);
+        let y_floor =
+            delta_root.powi(2) + 4.0 * root1 * root2 * (half_angle / 2.0).sin().powi(2);
+        let signed_k = if short_way { k } else { -k };
+        (signed_k / 2.0_f64.sqrt(), k, y_floor)
+    } else {
+        (
+            sin_theta * (r1_norm * r2_norm / one_minus_cos).sqrt(),
+            0.0,
+            0.0,
+        )
+    };
     if a.abs() <= 1.0e-14 {
         return Err("Lambert geometry produced a singular transfer parameter".into());
     }
@@ -93,7 +111,17 @@ pub fn solve_lambert(
         if c <= 0.0 || !c.is_finite() || !s.is_finite() {
             return (f64::NAN, f64::NAN, c, s);
         }
-        let y = norm_sum + a * ((z * s - 1.0) / c.sqrt());
+        let y = if parallel && short_way {
+            let quarter = z.abs().sqrt() / 4.0;
+            let offset = if z >= 0.0 {
+                quarter.sin().powi(2)
+            } else {
+                -quarter.sinh().powi(2)
+            };
+            y_floor + 2.0 * k * offset
+        } else {
+            norm_sum + a * ((z * s - 1.0) / c.sqrt())
+        };
         if y < 0.0 || !y.is_finite() {
             return (f64::NAN, y, c, s);
         }
@@ -102,43 +130,70 @@ pub fn solve_lambert(
         (dt, y, c, s)
     };
 
-    let lower = -4.0 * std::f64::consts::PI.powi(2);
-    // Keep the zero-revolution bracket below the first positive Stumpff pole.
-    // Halving the angular gap reaches long times without crossing into a later
-    // revolution; the negative lower bound remains available for hyperbolic arcs.
-    let mut upper = 0.0;
-    let mut dt_upper = time_for_z(upper).0;
-    let mut pole_gap_rad = std::f64::consts::PI;
-    let mut expansion = 0;
-    while (!dt_upper.is_finite() || dt_upper < time_of_flight_s) && expansion < 64 {
-        let candidate_upper = (2.0 * std::f64::consts::PI - pole_gap_rad).powi(2);
-        if candidate_upper <= upper {
-            break;
+    // Long-way solutions can approach the first pole so closely that
+    // bisection in z loses the gap itself. Above phase pi, solve for the
+    // negative gap directly. Time increases on [-pi, 0), with no extra turn.
+    let use_gap = parallel
+        && !short_way
+        && time_of_flight_s >= time_for_z(std::f64::consts::PI.powi(2)).0;
+    let (mut lo, mut upper) = if use_gap {
+        (-std::f64::consts::PI, 0.0)
+    } else {
+        let mut lower = -4.0 * std::f64::consts::PI.powi(2);
+        // Negative z has no Stumpff pole. Fast long-way transfers can
+        // require a more negative bracket than the initial elliptic scale.
+        for _ in 0..8 {
+            let dt_lower = time_for_z(lower).0;
+            if !dt_lower.is_finite() || dt_lower <= time_of_flight_s {
+                break;
+            }
+            lower *= 2.0;
         }
-        let candidate_dt = time_for_z(candidate_upper).0;
-        if !candidate_dt.is_finite() {
-            break;
+        // Keep the zero-revolution bracket below the first positive Stumpff pole.
+        // Halving the angular gap reaches long times without crossing into a later
+        // revolution; the negative lower bound remains available for hyperbolic arcs.
+        let mut upper = 0.0;
+        let mut dt_upper = time_for_z(upper).0;
+        let mut pole_gap_rad = std::f64::consts::PI;
+        let mut expansion = 0;
+        while (!dt_upper.is_finite() || dt_upper < time_of_flight_s) && expansion < 64 {
+            let candidate_upper = (2.0 * std::f64::consts::PI - pole_gap_rad).powi(2);
+            if candidate_upper <= upper {
+                break;
+            }
+            let candidate_dt = time_for_z(candidate_upper).0;
+            if !candidate_dt.is_finite() {
+                break;
+            }
+            upper = candidate_upper;
+            dt_upper = candidate_dt;
+            pole_gap_rad *= 0.5;
+            expansion += 1;
         }
-        upper = candidate_upper;
-        dt_upper = candidate_dt;
-        pole_gap_rad *= 0.5;
-        expansion += 1;
-    }
-    if !dt_upper.is_finite() || dt_upper < time_of_flight_s {
-        return Err("Lambert solver could not bracket the requested time of flight".into());
-    }
+        if !dt_upper.is_finite() || dt_upper < time_of_flight_s {
+            return Err("Lambert solver could not bracket the requested time of flight".into());
+        }
 
-    let mut lo = lower;
+        (lower, upper)
+    };
+
+    let mut z = f64::NAN;
     let mut dt = f64::NAN;
     let mut y = f64::NAN;
     let mut residual = f64::INFINITY;
     let mut iterations = 0;
     for index in 1..=max_iterations {
         iterations = index;
-        let z = 0.5 * (lo + upper);
-        let (candidate_dt, candidate_y, _, _) = time_for_z(z);
-        dt = candidate_dt;
-        y = candidate_y;
+        z = 0.5 * (lo + upper);
+        if use_gap {
+            let gap = -z;
+            y = y_floor + 2.0 * k * (gap / 4.0).sin().powi(2);
+            let scale = (0.5 * y).sqrt() / (gap / 2.0).sin();
+            dt = (scale.powi(3) * (std::f64::consts::TAU - gap + gap.sin()) + a * y.sqrt())
+                / mu_root;
+        } else {
+            (dt, y, _, _) = time_for_z(z);
+        }
         if !dt.is_finite() || y < 0.0 {
             lo = z;
             continue;
@@ -162,16 +217,51 @@ pub fn solve_lambert(
     if g.abs() <= 1.0e-14 || !g.is_finite() {
         return Err("Lambert solver produced a singular Lagrange g coefficient".into());
     }
-    let v1 = [
-        (r2[0] - f * r1[0]) / g,
-        (r2[1] - f * r1[1]) / g,
-        (r2[2] - f * r1[2]) / g,
-    ];
-    let v2 = [
-        (gdot * r2[0] - r1[0]) / g,
-        (gdot * r2[1] - r1[1]) / g,
-        (gdot * r2[2] - r1[2]) / g,
-    ];
+    let (v1, v2) = if use_gap || cos_theta < -0.99 {
+        // Cancel the half-angle cosine in the Lagrange numerators and g.
+        // Resolve radial and transverse components before rotating to ECI
+        // so a near-complete revolution also preserves the orbital energy.
+        let u1 = r1.map(|x| x / r1_norm);
+        let u2 = r2.map(|x| x / r2_norm);
+        let tangent = cross(cross(r1, r2), u1);
+        let tangent_norm = norm(tangent);
+        let tangent = tangent.map(|x| x / tangent_norm);
+        let half = 0.5 * sin_theta.abs().atan2(cos_theta);
+        let sign = if short_way { 1.0 } else { -1.0 };
+        let scale = (2.0 * mu_km3_s2 / y).sqrt();
+        let speed = sign * scale * half.sin();
+        let (radial1, radial2) = if use_gap {
+            let offset = 2.0 * half.sin().powi(2);
+            (
+                (r2_norm - r1_norm - r2_norm * offset + y) / g,
+                (r2_norm - r1_norm + r1_norm * offset - y) / g,
+            )
+        } else {
+            let phase_cos = if z >= 0.0 {
+                (z.sqrt() / 2.0).cos()
+            } else {
+                ((-z).sqrt() / 2.0).cosh()
+            };
+            (
+                scale * (sign * (r2_norm / r1_norm).sqrt() * half.cos() - phase_cos),
+                scale * (phase_cos - sign * (r1_norm / r2_norm).sqrt() * half.cos()),
+            )
+        };
+        let transverse1 = speed * (r2_norm / r1_norm).sqrt();
+        let transverse2 = speed * (r1_norm / r2_norm).sqrt();
+        (
+            std::array::from_fn(|i| radial1 * u1[i] + transverse1 * tangent[i]),
+            std::array::from_fn(|i| {
+                let tangent2 = cos_theta * tangent[i] - sin_theta.abs() * u1[i];
+                radial2 * u2[i] + transverse2 * tangent2
+            }),
+        )
+    } else {
+        (
+            std::array::from_fn(|i| (r2[i] - f * r1[i]) / g),
+            std::array::from_fn(|i| (gdot * r2[i] - r1[i]) / g),
+        )
+    };
     if v1.iter().chain(v2.iter()).any(|value| !value.is_finite()) {
         return Err("Lambert solver produced non-finite endpoint velocities".into());
     }
@@ -628,6 +718,43 @@ mod lambert_tests {
         assert!((target_radius - norm(r2)).abs() < 1.0e-6);
         assert!((first_arrival - time_of_flight_s).abs() < 1.0e-3);
         assert_eq!(((time_of_flight_s - first_arrival) / period).round(), 0.0);
+    }
+
+    #[test]
+    fn lambert_handles_small_circular_and_fast_long_way_arcs() {
+        let angle = 1.0e-4_f64;
+        let r1 = [7000.0, 0.0, 0.0];
+        let r2 = [7000.0 * angle.cos(), 7000.0 * angle.sin(), 0.0];
+        let speed = (MU / 7000.0).sqrt();
+        let time = 7000.0 * angle / speed;
+        let small = solve_lambert(r1, r2, time, MU, true, 100, 1.0e-10).unwrap();
+        assert!(small.converged && (small.v1[1] - speed).abs() < 1.0e-8);
+        let fast = solve_lambert(r1, [0.0, 7000.0, 0.0], 200.0, MU, false, 100, 1.0e-10).unwrap();
+        assert!(fast.converged && fast.v1[1] < 0.0);
+    }
+
+    #[test]
+    fn lambert_approaches_one_turn_and_both_sides_of_the_antipode() {
+        let r1 = [7000.0, 0.0, 0.0];
+        let speed = (MU / 7000.0).sqrt();
+        for angle in [
+            TAU - 2.0e-7,
+            TAU - 1.0e-4,
+            TAU / 2.0 - 1.0e-13,
+            TAU / 2.0 + 1.0e-13,
+        ] {
+            let r2 = [7000.0 * angle.cos(), 7000.0 * angle.sin(), 0.0];
+            let time = if angle > 4.0 { 7000.0 * angle / speed } else { 4000.0 };
+            let result = solve_lambert(r1, r2, time, MU, angle < TAU / 2.0, 100, 1.0e-10).unwrap();
+            assert!(result.converged && result.v1[1] > 0.0);
+            if angle > 4.0 {
+                assert!(norm(sub(result.v1, [0.0, speed, 0.0])) < 1.0e-8);
+            } else {
+                let (arrival, period, _, radius) = first_arrival_and_period(r1, result.v1, r2);
+                assert!((arrival - time).abs() < 1.0e-7 && time < period);
+                assert!((radius - norm(r2)).abs() < 1.0e-7);
+            }
+        }
     }
 
     #[test]

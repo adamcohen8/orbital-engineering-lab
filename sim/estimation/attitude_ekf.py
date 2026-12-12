@@ -200,7 +200,7 @@ class AttitudeEKFEstimator(Estimator):
             )
         j = np.zeros((7, 7))
         for i in range(7):
-            xp = x.copy()
+            xp = np.asarray(x, dtype=float).reshape(7).copy()
             xp[i] += eps
             yp = self._propagate_state(xp, dt_s=step_dt_s)
             j[:, i] = (yp - base_eval) / eps

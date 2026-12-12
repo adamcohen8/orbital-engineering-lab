@@ -1,5 +1,6 @@
 
 from sim.numeric_backend import normalize_numeric_backend
+from sim.estimation.partitioning import validate_selected_observations
 from sim.security.output_writes import mkdir_output
 # ruff: noqa: F401,F403,F405,I001
 from collections import OrderedDict
@@ -99,6 +100,12 @@ def solve_dynamics_orbit_determination(
     fit_mask = partition.fit_mask
     holdout_mask = partition.holdout_mask
     active_mask = fit_mask | holdout_mask
+    fit_indices = np.flatnonzero(fit_mask)
+    holdout_indices = np.flatnonzero(holdout_mask)
+    fit_observations = [observations[index] for index in fit_indices]
+    holdout_observations = [observations[index] for index in holdout_indices]
+    validate_selected_observations(fit_observations, fitting=True)
+    validate_selected_observations(holdout_observations, fitting=False)
     active_indices = np.flatnonzero(active_mask)
     active_observations = [observations[index] for index in active_indices]
     velocities = velocity_sigmas = None
@@ -110,15 +117,17 @@ def solve_dynamics_orbit_determination(
         velocity_sigmas[active_mask] = [float(row.get("velocity_sigma_km_s") or 1.0e-3)
                                         for row in active_observations]
     if dt_s is None:
-        dt = _default_dt_from_times(times)
+        dt = _default_dt_from_times(times[fit_mask])
     else:
         dt = float(dt_s)
-    if dt <= 0.0:
-        raise ValueError("dt_s must be positive.")
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt_s must be positive and finite.")
 
-    preliminary_observations = [
-        dict(observations[index]) for index in np.flatnonzero(fit_mask)
-    ]
+    # The same time-window selection must drive initialization and fitting,
+    # including unassigned rows alongside explicitly labelled fit rows.
+    preliminary_observations = fit_observations
+    if any(row.get("partition") == "fit" for row in fit_observations):
+        preliminary_observations = [{**row, "partition": "fit"} for row in fit_observations]
     preliminary_packet_data = packet_obj.to_dict()
     preliminary_packet_data["observations"] = preliminary_observations
     preliminary_packet = observation_packet_from_dict(preliminary_packet_data)
@@ -128,8 +137,7 @@ def solve_dynamics_orbit_determination(
         role=out_role,
         epoch="first",
     )
-    preliminary_fit_observations = _fit_partition_observations(preliminary_observations)
-    x0, initial_guess_method = _local_initial_state(preliminary_fit_observations)
+    x0, initial_guess_method = _local_initial_state(preliminary_observations)
     epoch_jd_utc = preliminary_guess.get("epoch_jd_utc")
     selected = selected_orbit_od_parameters(estimate)
     parameters = build_orbit_od_parameter_set(selected)
@@ -175,10 +183,6 @@ def solve_dynamics_orbit_determination(
             attitude_controller=attitude_controller,
         )
     eval_counter = {"count": 0}
-    fit_indices = np.flatnonzero(fit_mask)
-    holdout_indices = np.flatnonzero(holdout_mask)
-    fit_observations = [observations[index] for index in fit_indices]
-    holdout_observations = [observations[index] for index in holdout_indices]
     fit_covariance_factors = _prepare_state_observation_factors(
         observations=fit_observations,
         position_sigmas=position_sigmas[fit_mask],

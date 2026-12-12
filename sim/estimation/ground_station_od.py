@@ -19,7 +19,11 @@ from sim.estimation.ground_systematics import (
     systematic_prediction,
 )
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
-from sim.estimation.partitioning import JULIAN_DATE_BOUNDARY_TOLERANCE_S, partition_time_arc
+from sim.estimation.partitioning import (
+    JULIAN_DATE_BOUNDARY_TOLERANCE_S,
+    partition_time_arc,
+    validate_selected_observations,
+)
 from sim.estimation.residual_audit import build_residual_audit
 from sim.estimation.weighting import (
     covariance_from_sigmas,
@@ -251,20 +255,24 @@ def solve_ground_station_measurement_od(
             "holdout_status": "evaluated" if bool(np.any(holdout_mask)) else "not_evaluated",
         }
     )
-    dt = float(dt_s) if dt_s is not None else _default_dt_from_times(times)
-    if dt <= 0.0:
-        raise ValueError("dt_s must be positive.")
+    fit_rows = [row for idx, row in enumerate(rows) if bool(fit_mask[idx])]
+    holdout_rows = [row for idx, row in enumerate(rows) if bool(holdout_mask[idx])]
+    validate_selected_observations(fit_rows, fitting=True)
+    validate_selected_observations(holdout_rows, fitting=False)
+    dt = float(dt_s) if dt_s is not None else _default_dt_from_times(times[fit_mask])
+    if not np.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt_s must be positive and finite.")
     sh = _normalize_spherical_harmonics(spherical_harmonics)
     if sh and any(bool(flag) for flag in (j2, j3, j4)):
         raise ValueError("spherical_harmonics cannot be combined with j2, j3, or j4.")
-    total_duration = max(fit_duration + holdout_duration, fit_duration, float(np.max(times)), dt)
+    total_duration = max(fit_duration + holdout_duration, float(np.max(times[fit_mask | holdout_mask])), dt)
     total_duration = _integer_multiple_duration(total_duration, dt)
     if initial_state_eci_km_s is not None:
         x0 = np.array(initial_state_eci_km_s, dtype=float).reshape(6)
         prior_source = str(initial_state_source or "provided_initial_state")
     else:
         x0 = _initial_guess_from_measurements(
-            rows,
+            fit_rows,
             object_id=object_id,
             epoch_jd_utc=epoch_jd_utc,
             frame_context=frame_ctx,
@@ -275,7 +283,6 @@ def solve_ground_station_measurement_od(
         systematic_error_model,
         station_ids=known_station_ids,
     )
-    fit_rows = [row for idx, row in enumerate(rows) if bool(fit_mask[idx])]
     parameters, systematic_parameter_records, systematic_prior_names, systematic_prior_mean, systematic_prior_cov = (
         extend_parameter_set_for_ground_systematics(
             base_parameters,
@@ -406,15 +413,14 @@ def solve_ground_station_measurement_od(
             numeric_backend=numeric_backend,
         )
 
-    prefit_rows = [row for idx, row in enumerate(rows) if bool(fit_mask[idx])]
     prefit_states, prefit_states_plus = evaluate_rows(
         parameters.initial_native(),
-        prefit_rows,
+        fit_rows,
         duration_s=fit_duration,
         scratch_name="prefit",
     )
     prefit_residuals = _measurement_residual_rows(
-        prefit_rows,
+        fit_rows,
         prefit_states,
         epoch_jd_utc=epoch_jd_utc,
         residual_kind="prefit",
@@ -454,7 +460,6 @@ def solve_ground_station_measurement_od(
         clock_fd_step_s=clock_fd_step_s,
         geometry_cache=geometry_cache,
     )
-    holdout_rows = [row for idx, row in enumerate(rows) if bool(holdout_mask[idx])]
     holdout_states, holdout_states_plus = evaluate_rows(
         solve.x_native,
         holdout_rows,
@@ -841,7 +846,7 @@ def _normalize_measurements(measurements: Sequence[Mapping[str, Any]]) -> list[d
                 ),
                 "time_system": "utc_julian_date",
                 "frame": "sensor_topocentric",
-                "partition": "unassigned",
+                "partition": str(raw.get("partition") or "unassigned").strip().lower(),
                 "measurement_type": str(raw.get("measurement_type", "") or "+".join(components)),
                 "arc_id": str(raw.get("arc_id", "ground_station_od") or "ground_station_od"),
                 "components": components,
@@ -1110,15 +1115,16 @@ def _initial_guess_from_measurements(
     from sim.observations import fit_state_from_position_observations, ingest_observations
 
     obs_rows = []
-    seen_times: set[float] = set()
+    previous_time_s = -np.inf
     for row in rows:
         time_s = float(row["time_s"])
-        if any(abs(time_s - seen) <= 1.0e-9 for seen in seen_times):
+        # Normalized rows are sorted. Only a full observation claims its epoch.
+        if time_s - previous_time_s <= 1.0e-9:
             continue
         values = dict(row["values"])
         if not {"azimuth_deg", "elevation_deg", "range_km"}.issubset(values):
             continue
-        seen_times.add(time_s)
+        previous_time_s = time_s
         station = dict(row["station"])
         lat_deg = float(station["lat_deg"])
         lon_deg = float(station["lon_deg"])
@@ -1148,7 +1154,7 @@ def _initial_guess_from_measurements(
         )
     if len(obs_rows) < 2:
         raise ValueError(
-            "automatic initial-state bootstrap requires at least two distinct measurements containing "
+            "automatic initial-state bootstrap requires at least two distinct fit measurements containing "
             "azimuth, elevation, and range; provide initial_state_eci_km_s for component-only data."
         )
     packet = ingest_observations(
@@ -1157,7 +1163,11 @@ def _initial_guess_from_measurements(
         source_label="ground_sensor_od_initial_guess",
     )
     fit = fit_state_from_position_observations(packet, object_id=object_id)
-    return np.array(fit["state_eci_km_s"], dtype=float).reshape(6)
+    # The preliminary constant-velocity line is anchored at its first complete
+    # fit row. A held-out station or a partial row can precede it at OD t=0.
+    state = np.array(fit["state_eci_km_s"], dtype=float).reshape(6)
+    state[:3] -= float(fit["epoch_time_s"]) * state[3:]
+    return state
 
 
 def _cartesian_state_parameter_set() -> ParameterSet:

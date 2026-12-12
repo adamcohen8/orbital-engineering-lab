@@ -18,7 +18,17 @@ def configured_objects(cfg: SimulationScenarioConfig) -> dict[str, AgentSection]
     }
 
 
+def _objects_for_lookup(cfg: SimulationScenarioConfig) -> dict[str, AgentSection]:
+    # Repeated point lookups during reference resolution should not copy the
+    # entire object map. Keep configured_objects' snapshot semantics for callers.
+    if type(cfg) is SimulationScenarioConfig and type(cfg.objects) is dict and cfg.objects:
+        return cfg.objects
+    return configured_objects(cfg)
+
+
 def object_section(cfg: SimulationScenarioConfig, object_id: str) -> AgentSection | None:
+    if type(object_id) is str:
+        return _objects_for_lookup(cfg).get(object_id)
     return configured_objects(cfg).get(str(object_id))
 
 
@@ -61,9 +71,9 @@ def relative_reference_for_object(cfg: SimulationScenarioConfig, object_id: str)
         return explicit
     if (
         "relative_to_target_ric" in initial_state or "relative_to_target_cislunar" in initial_state
-    ) and "target" in configured_objects(cfg):
+    ) and "target" in _objects_for_lookup(cfg):
         return "target"
-    if object_id == "chaser" and "target" in configured_objects(cfg):
+    if object_id == "chaser" and "target" in _objects_for_lookup(cfg):
         return "target"
     return None
 

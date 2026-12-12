@@ -5,10 +5,11 @@ from math import isnan
 
 import numpy as np
 
-from sim.aero.core import atmosphere_relative_velocity_eci_km_s
+from sim.aero.core import AeroState, atmosphere_relative_velocity_eci_km_s
 from sim.dynamics.orbit.atmosphere import atmosphere_state_from_model
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.frames import frame_context_from_environment, rotation_between, transform_position
+from sim.dynamics.reentry import atmospheric_flow_for_state
 from sim.rocket.models import RocketSimConfig, RocketState, RocketVehicleConfig
 from sim.utils.geodesy import ecef_to_geodetic_deg_km, enu_to_ecef_rotation
 from sim.utils.quaternion import quaternion_to_dcm_bn
@@ -127,9 +128,17 @@ def rocket_atmosphere_at(
 ) -> tuple[dict, dict[str, float]]:
     """Sample the force model's atmosphere, including its geodesy and environment."""
     env = rocket_atmosphere_environment(sim_cfg)
-    return env, atmosphere_state_from_model(
+    atmosphere = atmosphere_state_from_model(
         model=str(sim_cfg.atmosphere_model).lower(), r_eci_km=position_eci_km, t_s=t_s, env=env,
     )
+    # Density overrides govern aerodynamic loads and heating. The selected
+    # model still supplies ambient pressure for engine performance.
+    if env.get("density_kg_m3") is not None:
+        density = float(env["density_kg_m3"])
+        if not np.isfinite(density) or density < 0.0:
+            raise ValueError("Rocket density_kg_m3 must be finite and nonnegative")
+        atmosphere["density_kg_m3"] = density
+    return env, atmosphere
 
 
 def atmosphere_relative_velocity_rocket_eci_m_s(
@@ -149,6 +158,20 @@ def atmosphere_relative_velocity_rocket_eci_m_s(
         state=state,
     )
     return relative_velocity
+
+
+def rocket_heating_flow(position, velocity, t_s, cfg, *, sim_cfg, state) -> AeroState:
+    """Match the active rocket force owner, including any declared wind."""
+    if not sim_cfg.aero.enabled:
+        env = rocket_atmosphere_environment(sim_cfg)
+        return atmospheric_flow_for_state(position, velocity, t_s, cfg, env, model=env.get("atmosphere_model"))
+    _, atmosphere = rocket_atmosphere_at(position, t_s, sim_cfg)
+    relative = atmosphere_relative_velocity_rocket_eci_m_s(
+        position_eci_km=position, velocity_eci_km_s=velocity, t_s=t_s, sim_cfg=sim_cfg, state=state,
+    )
+    return AeroState.from_air_velocity(
+        atmosphere["density_kg_m3"], relative, sound_speed_m_s=atmosphere["sound_speed_m_s"],
+    )
 
 
 def rocket_air_relative_state_eci_m_s(
@@ -180,6 +203,10 @@ def rocket_air_relative_state_eci_m_s(
         eop_extrapolation=str(env.get("eop_extrapolation", "error") or "error"),
         _numeric_backend=sim_cfg.numeric_backend,
     )
+    if not sim_cfg.aero.enabled:
+        # Orbital drag and its heating diagnostics use atmospheric rotation
+        # alone. The detailed rocket force model owns local wind.
+        return v_rel_km_s * 1e3, np.zeros(3)
     wind_eci_m_s = _resolve_wind_eci_m_s(
         position_eci_km=position_eci_km,
         t_s=t_s,
@@ -235,8 +262,9 @@ def build_rocket_nav_state(
     vertical_speed = float(np.dot(v, r_hat)) if r_norm > 0.0 else 0.0
     horizontal_speed = float(max(speed * speed - vertical_speed * vertical_speed, 0.0) ** 0.5)
     fpa = float(np.rad2deg(np.arctan2(vertical_speed, max(horizontal_speed, 1e-12))))
-    jd_utc_start = dict(getattr(sim_cfg, "atmosphere_env", {}) or {}).get("jd_utc_start")
-    lat_deg, lon_deg, alt_geo_km = _geodetic_state_from_eci(r, state.t_s, jd_utc_start=jd_utc_start)
+    lat_deg, lon_deg, alt_geo_km = _geodetic_state_from_eci(
+        r, state.t_s, frame_context=frame_context_from_environment(sim_cfg.atmosphere_env),
+    )
     alt_km = float(alt_geo_km if sim_cfg.use_wgs84_geodesy else r_norm - EARTH_RADIUS_KM)
     apo_alt, peri_alt, sma_km, ecc = _apo_peri_alt_km(r, v, EARTH_MU_KM3_S2)
 
@@ -258,6 +286,12 @@ def build_rocket_nav_state(
     if rel_speed_m_s <= 1e-12:
         alpha_deg = 0.0
         beta_deg = 0.0
+    elif sim_cfg.aero.coefficient_table is not None:
+        # Table axes use +Z up, including the rear hemisphere. Keep the
+        # navigation observation consistent with the loads at the same state.
+        alpha, beta = sim_cfg.aero.coefficient_table.flow_angles_rad(v_rel_body_m_s / rel_speed_m_s)
+        alpha_deg = float(np.rad2deg(alpha))
+        beta_deg = float(np.rad2deg(beta))
     else:
         alpha_deg = float(np.rad2deg(np.arctan2(w, max(u, 1e-12))))
         beta_deg = float(np.rad2deg(np.arcsin(_clip_scalar(v_lat / rel_speed_m_s, -1.0, 1.0))))

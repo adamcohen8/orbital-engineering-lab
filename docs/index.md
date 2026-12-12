@@ -79,6 +79,7 @@ Start here when you already know the kind of work you want to run.
 | Create and QA agent-native review animations | [Animation Quality Contract](animation-quality-contract.md) |
 | View maintained plot examples | [Plot Gallery](plot-gallery.md) |
 | Understand physics model assumptions | [Physics Model Reference](physics-models.md) |
+| Navigate analysis ownership and dependency boundaries | [Analysis Architecture](analysis-architecture.md) |
 | Propagate a passive planetary trajectory or inspect its force components | [Planetary ONP](planetary-onp.md) |
 | Explore actuator models | [Actuators](actuators.md) |
 | Select built-in controllers and command modules | [Built-In Reference GNC Library](reference-gnc.md) |
@@ -103,9 +104,19 @@ Start here when you already know the kind of work you want to run.
 | Schedule supplied observations and downlinks across a small multi-asset fleet | [Bounded Multi-Asset Mission Scheduling](mission-scheduling.md) |
 | Compare a bounded set of Walker/shell constellations and ground networks | [Constellation And Ground-Network Design](constellation-design.md) |
 | Check eclipse-coupled solar-array and battery feasibility from a retained orbit and load timeline | [Spacecraft Power Analysis](spacecraft-power.md) |
-| Simulate one-node thermal and bounded battery state during ONP propagation | [Spacecraft Thermal and Power Resources](models/spacecraft-resources.md) |
+| Simulate thermal networks, materials and battery state | [Spacecraft Thermal and Power Resources](models/spacecraft-resources.md) |
+| Set trip, throttle, restart and heater rules | [Resource controls](models/resource-controls.md) |
+| Check completed observations, delivered data and power interruptions | [Scheduled resources](scheduled-resources.md) |
+| Find the limiting requirement and signed margin | [Engineering margins](engineering-margins.md) |
+| Check whether refinement changes a decision | [Numerical convergence](numerical-convergence.md) |
+| Inspect coupled engineering evidence as an agent | [Evidence workflows](engineering-confidence.md) |
+| Reproduce synthetic compute, observation and atmospheric cases | [Coupled examples](../examples/coupled_engineering/README.md) |
 | Model delayed ground tracking, telemetry, and service outages | [Headless Ground Segment](models/ground-segment.md) |
 | Propagate one deterministic drag-decay case or compare frozen atmosphere assumptions | [Deterministic Orbit Lifetime Analysis](orbit-lifetime.md) |
+| Couple trajectory heating to a thermal model | [Physical model coupling](physical-model-coupling.md) |
+| Rank atmospheric mission candidates and check holdouts | [Bounded atmospheric mission search](aero-mission-search.md) |
+| Reuse a validated vehicle definition across bounded studies | [Reusable vehicle definitions](models/vehicle-definitions.md) |
+| Check, execute and recompute a local study | [Local study execution](study-execution.md) |
 | Bind completed analyses into one evidence-cited, content-bound study | [Integrated Study Lifecycle](study-lifecycle.md) |
 
 ## Private Services And Development Workspace

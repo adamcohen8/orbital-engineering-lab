@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Mapping
 
 from sim.security.input_reads import SecureReadError, SecureReadRoot
@@ -165,9 +166,11 @@ def write_workflow_evidence(path: str | Path, payload: Mapping[str, Any]) -> Pat
     writer = current_output_writer()
     if writer is None:
         target.parent.mkdir(parents=True, exist_ok=True)
-        tmp = target.with_name(target.name + ".tmp")
-        tmp.write_text(serialized, encoding="utf-8")
-        tmp.replace(target)
+        # A fixed sibling .tmp can be an independent, referenced artifact.
+        with TemporaryDirectory(dir=target.parent, prefix=".oel-evidence-") as staging:
+            tmp = Path(staging) / target.name
+            tmp.write_text(serialized, encoding="utf-8")
+            tmp.replace(target)
     else:
         with staged_output_file(target) as staged:
             staged.write_text(serialized, encoding="utf-8")
@@ -196,13 +199,14 @@ def load_workflow_evidence(path: str | Path) -> dict[str, Any]:
         )
     if not isinstance(payload, dict):
         raise ValueError("OEL workflow evidence must contain a JSON object.")
-    if payload.get("schema_id") != SCHEMA_ID or payload.get("schema_version") != SCHEMA_VERSION:
-        raise ValueError("Unsupported OEL workflow-evidence schema.")
     _validate_workflow_evidence(payload, verify_artifacts=True)
     return payload
 
 
 def _validate_workflow_evidence(payload: Mapping[str, Any], *, verify_artifacts: bool) -> None:
+    if (payload.get("schema_id") != SCHEMA_ID or type(payload.get("schema_version")) is not int
+            or payload["schema_version"] != SCHEMA_VERSION):
+        raise ValueError("Unsupported OEL workflow-evidence schema.")
     required_keys = {
         "schema_id",
         "schema_version",
@@ -226,33 +230,39 @@ def _validate_workflow_evidence(payload: Mapping[str, Any], *, verify_artifacts:
     if missing or unknown:
         raise ValueError(f"Invalid workflow evidence fields; missing={sorted(missing)}, unknown={sorted(unknown)}")
     for key in ("workflow_id", "status", "disposition", "generated_utc"):
-        if not str(payload.get(key, "") or "").strip():
+        if not isinstance(payload[key], str) or not payload[key].strip():
             raise ValueError(f"Workflow evidence {key} must be non-empty.")
+    for key in ("quality_gates", "artifact_integrity", "provenance", "data_markings", "domain_summary"):
+        if not isinstance(payload[key], Mapping):
+            raise ValueError(f"Workflow evidence {key} must be an object.")
+    for key in ("inputs", "failures", "artifacts", "warnings", "non_claims"):
+        item_type = str if key in ("warnings", "non_claims") else Mapping
+        if not isinstance(payload[key], list) or not all(isinstance(item, item_type) for item in payload[key]):
+            raise ValueError(f"Invalid workflow evidence {key} array.")
     missing_required: list[str] = []
-    for index, raw in enumerate(list(payload.get("artifacts", []) or [])):
-        if not isinstance(raw, Mapping) or set(raw) != _ARTIFACT_KEYS:
+    for index, raw in enumerate(payload["artifacts"]):
+        if set(raw) != _ARTIFACT_KEYS:
             raise ValueError(f"Workflow evidence artifact[{index}] does not match the v1 artifact contract.")
-        artifact_id = str(raw.get("artifact_id", "") or "").strip()
-        path_text = str(raw.get("path", "") or "").strip()
-        media_type = str(raw.get("media_type", "") or "").strip()
-        if not artifact_id or not path_text or not media_type:
+        if not all(isinstance(raw[key], str) and raw[key].strip() for key in ("artifact_id", "path", "media_type")):
             raise ValueError(f"Workflow evidence artifact[{index}] identifiers, path, and media_type are required.")
+        artifact_id = raw["artifact_id"]
+        path_text = raw["path"]
         required = raw.get("required")
         exists = raw.get("exists")
         if not isinstance(required, bool) or not isinstance(exists, bool):
             raise ValueError(f"Workflow evidence artifact[{index}] required and exists must be booleans.")
         path, actual_exists, actual_sha = _artifact_state(path_text)
         declared_sha = raw.get("sha256")
-        if declared_sha is not None and not _SHA256_RE.fullmatch(str(declared_sha)):
+        if declared_sha is not None and (not isinstance(declared_sha, str) or not _SHA256_RE.fullmatch(declared_sha)):
             raise ValueError(f"Workflow evidence artifact[{index}] has an invalid sha256.")
         if verify_artifacts and (exists != actual_exists or declared_sha != actual_sha):
             raise ValueError(f"Workflow evidence artifact integrity mismatch for '{artifact_id}'.")
         if required and not actual_exists:
             missing_required.append(artifact_id)
-    integrity = dict(payload.get("artifact_integrity", {}) or {})
+    integrity = payload["artifact_integrity"]
     expected = {
         "required_artifacts_present": not missing_required,
         "missing_required_artifact_ids": missing_required,
     }
-    if integrity != expected:
+    if not isinstance(integrity.get("required_artifacts_present"), bool) or integrity != expected:
         raise ValueError("Workflow evidence artifact_integrity does not match the artifact list.")

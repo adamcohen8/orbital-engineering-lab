@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
-import yaml
 
 from sim.analysis.directed_link import (
     DirectedLinkConfig,
@@ -20,7 +19,7 @@ from sim.analysis.directed_link import (
     spacecraft_endpoint_history,
 )
 from sim.api import SimulationConfig
-from sim.dynamics.orbit.frames import FrameContext
+from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping
 from sim.pro_communications.campaign import LinkGeometryEvidence
 from sim.pro_communications.contracts import AntennaPatternProfile, LinkBudgetProfile, ResourceLimits
 from sim.pro_communications.coverage import (
@@ -154,11 +153,9 @@ def load_completed_scenario_object(
         source_path.relative_to(root)
     except ValueError as exc:
         raise ValueError("scenario_path must resolve inside the trusted workspace.") from exc
-    scenario = yaml.safe_load(source_path.read_text(encoding="utf-8"))
-    if not isinstance(scenario, dict):
-        raise ValueError("Scenario YAML must resolve to an object.")
+    scenario = SimulationConfig.from_yaml(source_path).to_dict()
     normalized_config_json = json.dumps(
-        SimulationConfig.from_yaml(source_path).to_dict(),
+        scenario,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -170,9 +167,14 @@ def load_completed_scenario_object(
     kind = str(attitude_source_kind or "").strip().lower()
     if kind not in {"achieved", "replay", "not_required"}:
         raise ValueError("Scenario adapter attitude_source_kind must be achieved, replay, or not_required.")
-    attitude_enabled = bool(scenario["simulator"]["dynamics"]["attitude"].get("enabled", False))
+    simulator = scenario["simulator"]
+    attitude = simulator.get("dynamics", {}).get("attitude", {}) or {}
+    runtime_profile = scenario["objects"][normalized_object_id].get("runtime_profile")
+    attitude_enabled = bool(attitude.get("enabled", True)) and runtime_profile != "trajectory_only"
     if kind == "achieved" and not attitude_enabled:
         raise ValueError("Achieved attitude was requested but scenario attitude dynamics are disabled.")
+    if simulator.get("initial_jd_utc") is None:
+        raise ValueError("Scenario adapter requires simulator.initial_jd_utc.")
     if kind == "not_required":
         if attitude_provider_id is not None:
             raise ValueError("attitude_provider_id must be absent when attitude is not required.")
@@ -186,7 +188,7 @@ def load_completed_scenario_object(
         raise ValueError("Scenario output_dir must resolve inside the trusted workspace.") from exc
     compact = scenario_output / "review" / "run.sqlite.gz"
     ordinary = scenario_output / "review" / "run.sqlite"
-    review_path = compact if compact.is_file() else ordinary
+    review_path = ordinary if ordinary.is_file() else compact
     if not review_path.is_file():
         raise FileNotFoundError(
             f"Completed review evidence is missing for {source_path}; validate and run the scenario first."
@@ -228,7 +230,11 @@ def load_completed_scenario_object(
             dtype=float,
         )
     )
-    stations = {_required(value.get("id"), "ground_station.id"): value for value in scenario.get("ground_stations", [])}
+    stations = {
+        _required(value.get("id"), "ground_station.id"): value
+        for value in scenario.get("ground_stations", [])
+        if value["enabled"]
+    }
     return CompletedScenarioObjectEvidence(
         scenario_name=_required(scenario.get("scenario_name"), "scenario_name"),
         scenario_path=source_path,
@@ -243,7 +249,9 @@ def load_completed_scenario_object(
         attitudes_quat_bn=attitudes,
         attitude_source_kind=kind,
         attitude_provider_id=provider,
-        frame_context=FrameContext(jd_utc_start=float(scenario["simulator"]["initial_jd_utc"])),
+        frame_context=frame_context_from_mapping(
+            simulator.get("frames"), jd_utc_start=float(simulator["initial_jd_utc"]),
+        ),
         ground_stations=stations,
     )
 
@@ -333,7 +341,7 @@ def evaluate_scenario_fixed_site_link(
                 + request.profile.implementation_loss_db
             ),
             min_fixed_site_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-            max_range_km=float(station["max_range_km"]),
+            max_range_km=station["max_range_km"],
         ),
         tx_history=tx_history,
         rx_history=rx_history,
@@ -359,7 +367,7 @@ def evaluate_scenario_fixed_site_link(
         range_rate_km_s=geometry.range_rate_km_s,
         earth_clear=geometry.earth_clear,
         minimum_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-        maximum_range_km=float(station["max_range_km"]),
+        maximum_range_km=station["max_range_km"],
         resource_limits=resource_limits,
     )
     provenance = {

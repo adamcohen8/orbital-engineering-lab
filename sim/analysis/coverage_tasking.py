@@ -204,7 +204,10 @@ def _transition_required_s(
         raise ValueError("Slew-constrained tasking requires pointing vectors for every opportunity.")
     previous_vector = np.asarray(previous.pointing_unit_eci)
     candidate_vector = np.asarray(candidate.pointing_unit_eci)
-    angle = float(np.arccos(np.clip(np.dot(previous_vector, candidate_vector), -1.0, 1.0)))
+    angle = math.atan2(
+        np.linalg.norm(np.cross(previous_vector, candidate_vector)),
+        np.dot(previous_vector, candidate_vector),
+    )
     return angle / constraints.maximum_slew_rate_rad_s + constraints.settling_time_s
 
 

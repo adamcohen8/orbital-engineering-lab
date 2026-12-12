@@ -38,6 +38,8 @@ def _process_alive(pid: int) -> bool:
         os.kill(int(pid), 0)
     except ProcessLookupError:
         return False
+    except OverflowError as exc:
+        raise MalformedRunStateError("Execution-owner pid is outside the local process ID range.") from exc
     except (PermissionError, OSError):
         return True
     return True
@@ -193,6 +195,9 @@ def await_run(
                     matching
                     and matching[0].sequence == sequence
                     and matching[0].manifest_sha256 == state["manifest_sha256"]
+                    and matching[0].state.value == state["state"]
+                    and matching[0].phase.value == state["phase"]
+                    and matching[0].emitted_at == state["updated_at"]
                 ):
                     event = matching[0].to_dict()
             except SecureReadChanged:

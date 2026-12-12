@@ -667,6 +667,7 @@ def apply_monte_carlo_baseline_comparison(
     study_brief: dict[str, Any] | None = None,
     config_path: str | Path,
     baseline_summary_json: str,
+    path_policy: Any | None = None,
 ) -> dict[str, Any]:
     from sim.execution.monte_carlo_support import build_baseline_comparison, load_json_file
 
@@ -676,7 +677,7 @@ def apply_monte_carlo_baseline_comparison(
     baseline_path = Path(baseline_path_text)
     if not baseline_path.is_absolute():
         baseline_path = Path(config_path).resolve().parent / baseline_path
-    baseline_payload = load_json_file(baseline_path)
+    baseline_payload = load_json_file(baseline_path, path_policy=path_policy)
     if baseline_payload is not None:
         comparison = build_baseline_comparison(agg, baseline_payload)
         agg["baseline_comparison"] = comparison

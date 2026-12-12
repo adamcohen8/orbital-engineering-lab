@@ -14,6 +14,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from sim.trajectory import hermite_state as _shared_hermite_state
+
 
 class ConjunctionGeometryError(ValueError):
     """Raised when closest-approach inputs cannot define valid geometry."""
@@ -65,19 +67,7 @@ class StateHistory:
 
 
 def _hermite_state(left: np.ndarray, right: np.ndarray, dt_s: float, fraction: float) -> np.ndarray:
-    u = float(fraction)
-    u2 = u * u
-    u3 = u2 * u
-    h00 = 2.0 * u3 - 3.0 * u2 + 1.0
-    h10 = u3 - 2.0 * u2 + u
-    h01 = -2.0 * u3 + 3.0 * u2
-    h11 = u3 - u2
-    position = h00 * left[:3] + h10 * dt_s * left[3:] + h01 * right[:3] + h11 * dt_s * right[3:]
-    dh00 = 6.0 * u2 - 6.0 * u
-    dh10 = 3.0 * u2 - 4.0 * u + 1.0
-    dh01 = -6.0 * u2 + 6.0 * u
-    dh11 = 3.0 * u2 - 2.0 * u
-    velocity = (dh00 * left[:3] + dh01 * right[:3]) / dt_s + dh10 * left[3:] + dh11 * right[3:]
+    position, velocity = _shared_hermite_state(left[:3], left[3:], right[:3], right[3:], dt_s, fraction)
     return np.hstack((position, velocity))
 
 
@@ -108,14 +98,14 @@ def _interpolate_prepared(history: StateHistory, times: np.ndarray, states: np.n
         raise ConjunctionGeometryError("Interpolation time lies outside the supplied history.")
     if side not in {"left", "right"}:
         raise ConjunctionGeometryError("Interpolation side must be 'left' or 'right'.")
-    exact = np.flatnonzero(times == query)
-    if exact.size and side == "right":
-        return states[int(exact[0])].copy()
-    if exact.size and int(exact[0]) == 0:
-        return states[0].copy()
-    search_side = "left" if side == "left" else "right"
-    index = min(int(np.searchsorted(times, query, side=search_side)) - 1, times.size - 2)
-    index = max(index, 0)
+    exact_index = int(np.searchsorted(times, query, side="left"))
+    exact = exact_index < times.size and times[exact_index] == query
+    if exact:
+        state = states[exact_index].copy()
+        if side == "left":
+            state[3:] = history.incoming_velocities_eci_km_s[exact_index]
+        return state
+    index = exact_index - 1
     dt = float(times[index + 1] - times[index])
     fraction = (query - float(times[index])) / dt
     return _interpolate_interval(history, states, index, fraction)
@@ -140,7 +130,8 @@ def _stationary_fractions(left_relative: np.ndarray, right_relative: np.ndarray,
     distance_derivative = np.zeros(6, dtype=float)
     for axis in range(3):
         distance_derivative += np.convolve(coefficients[:, axis], derivative[:, axis])
-    scale = max(1.0, float(np.max(np.abs(distance_derivative))))
+    # Keep root selection invariant under rescaling of the relative history.
+    scale = float(np.max(np.abs(distance_derivative)))
     while distance_derivative.size > 1 and abs(float(distance_derivative[-1])) <= 1.0e-14 * scale:
         distance_derivative = distance_derivative[:-1]
     roots = np.polynomial.polynomial.polyroots(distance_derivative)
@@ -277,15 +268,17 @@ def encounter_frame(
     if speed <= 1.0e-12:
         raise ConjunctionGeometryError("Encounter geometry requires nonzero relative velocity.")
     z_hat = velocity / speed
-    projected = position - float(position @ z_hat) * z_hat
-    projected_norm = float(np.linalg.norm(projected))
-    if projected_norm <= 1.0e-12:
+    # A small residual from subtracting nearly parallel vectors can point
+    # along z. Construct the normal first so x stays in the encounter plane.
+    normal = np.cross(z_hat, position)
+    normal_norm = float(np.linalg.norm(normal))
+    if normal_norm <= max(1.0e-12, 8.0 * np.finfo(float).eps * np.linalg.norm(position)):
         seed = np.array([1.0, 0.0, 0.0])
         if abs(float(seed @ z_hat)) > 0.9:
             seed = np.array([0.0, 1.0, 0.0])
-        projected = seed - float(seed @ z_hat) * z_hat
-        projected_norm = float(np.linalg.norm(projected))
-    x_hat = projected / projected_norm
+        normal = np.cross(z_hat, seed)
+    x_hat = np.cross(normal, z_hat)
+    x_hat /= np.linalg.norm(x_hat)
     y_hat = np.cross(z_hat, x_hat)
     basis = np.vstack((x_hat, y_hat, z_hat))
     coordinates = basis @ position

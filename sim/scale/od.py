@@ -141,6 +141,11 @@ def _run_mean_element_od_from_track_observations(
         )
         if ogp_dispatch:
             input_digest = hashlib.sha256(("ogp_mean_elements_fit_v1:" + input_digest + json.dumps({"estimate_bstar": estimate_bstar, "bstar_prior_sigma": bstar_prior_sigma, "max_nfev": max_nfev}, sort_keys=True)).encode()).hexdigest()
+        else:
+            # A retry with a larger solver budget must be a distinct fit.
+            input_digest = hashlib.sha256(
+                f"sgp4_mean_elements_fit_v1:{input_digest}:{int(max_nfev)}".encode()
+            ).hexdigest()
         od_solution_id = f"od:{prefix}_mean_elements_fit:{input_digest}"
         quality = dict(fit.get("quality_gates", {}) or {})
         warnings = list(quality.get("warnings", []) or [])

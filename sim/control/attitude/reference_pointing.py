@@ -133,21 +133,25 @@ class ReferencePointingController(QuaternionPDController):
     def _rate_limit_target(self, desired: np.ndarray, *, t_s: float) -> np.ndarray:
         desired = _normalize_quaternion(np.asarray(desired, dtype=float))
         previous = self._commanded_quaternion
-        dt_s = 0.0 if self._last_target_t_s is None else max(t_s - self._last_target_t_s, 0.0)
-        self._last_target_t_s = t_s
-        if previous is None or self.max_target_slew_rate_deg_s is None or dt_s <= 0.0:
+        last = self._last_target_t_s
+        rate = self.max_target_slew_rate_deg_s
+        if previous is None or last is None or rate is None or not np.isfinite(rate):
+            self._last_target_t_s = t_s
             self._commanded_quaternion = desired
             return desired
+        if t_s <= last:
+            return previous
         if float(np.dot(previous, desired)) < 0.0:
             desired = -desired
-        dot = float(np.clip(np.dot(previous, desired), -1.0, 1.0))
-        angle = 2.0 * float(np.arccos(dot))
-        max_angle = np.deg2rad(float(self.max_target_slew_rate_deg_s)) * dt_s
-        if angle <= max_angle or angle <= 1.0e-12:
+        # The arc between unit quaternions is half the physical rotation.
+        # Use the chord lengths to retain precision for small slews.
+        arc = 2.0 * np.arctan2(np.linalg.norm(previous - desired), np.linalg.norm(previous + desired))
+        step = 0.5 * np.deg2rad(rate) * (t_s - last)
+        if arc <= step:
             result = desired
         else:
-            fraction = float(np.clip(max_angle / angle, 0.0, 1.0))
-            result = _normalize_quaternion((1.0 - fraction) * previous + fraction * desired)
+            result = _normalize_quaternion(np.sin(arc - step) * previous + np.sin(step) * desired)
+        self._last_target_t_s = t_s
         self._commanded_quaternion = result
         return result
 

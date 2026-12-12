@@ -49,6 +49,12 @@ def build_mission_recovery_summary(
     assessment_idx = _assessment_index(times[:n], getattr(section, "assessment_time_s", "final"))
     initial_state = np.asarray(hist[0, :6], dtype=float)
     final_state = np.asarray(hist[assessment_idx, :6], dtype=float)
+    if not np.all(np.isfinite(initial_state)) or not np.all(np.isfinite(final_state)):
+        return _unavailable_summary(
+            section=section,
+            object_id=object_id,
+            notes=[f"Object '{object_id}' needs finite initial and assessment states for orbit recovery."],
+        )
     initial_elements = rv_to_coe_eci(initial_state[:3], initial_state[3:6])
     final_elements = rv_to_coe_eci(final_state[:3], final_state[3:6])
     target_orbit_configured = bool(getattr(section, "target_orbit", {}) or {})
@@ -78,6 +84,13 @@ def build_mission_recovery_summary(
         isp_s=isp_s,
     )
     tolerances = dict(getattr(section, "element_tolerances", {}) or {})
+    if "slot_phase_deg" in tolerances:
+        initial_at_assessment = (
+            _propagate_state(initial_state, float(times[assessment_idx]))
+            if target_orbit_configured else target_reference_at_assessment
+        )
+        element_errors["slot_phase_deg"] = _position_angle_error_deg(initial_at_assessment, final_state)
+        target_element_errors["slot_phase_deg"] = _position_angle_error_deg(target_reference_at_assessment, final_state)
     summary = {
         "enabled": True,
         "object_id": object_id,
@@ -376,6 +389,21 @@ def _state_from_elements(elements: ClassicalOrbitalElements) -> np.ndarray:
     return np.hstack((r_eci, v_eci))
 
 
+def _local_shape_target(elements: ClassicalOrbitalElements, state: np.ndarray) -> np.ndarray:
+    """Evaluate the reference orbit at the current radius direction projected into its plane.
+
+    A disturbance can rotate the line of apsides. The disturbed true anomaly
+    then describes a different direction in space from the reference anomaly.
+    """
+    coes = _elements_dict(elements)
+    coes["true_anomaly_deg"] = 0.0
+    periapsis, tangent = coe_to_rv_eci(**coes)
+    x = float(state[:3] @ periapsis) / np.linalg.norm(periapsis)
+    y = float(state[:3] @ tangent) / np.linalg.norm(tangent)
+    coes["true_anomaly_deg"] = math.degrees(math.atan2(y, x))
+    return np.hstack(coe_to_rv_eci(**coes))
+
+
 def _estimate_recovery(
     *,
     section: Any,
@@ -389,7 +417,7 @@ def _estimate_recovery(
     isp_s: float | None,
 ) -> dict[str, Any]:
     notes: list[str] = []
-    local_target = coes_target_state_at_current_true_anomaly(_elements_dict(initial_elements), final_state)
+    local_target = _local_shape_target(initial_elements, final_state)
     local_delta_v_m_s = float(np.linalg.norm(local_target[3:6] - final_state[3:6]) * 1000.0)
     local_position_error_km = float(np.linalg.norm(local_target[:3] - final_state[:3]))
     in_track = _inferred_intrack_impulse(initial_elements=initial_elements, final_elements=final_elements, final_state=final_state)
@@ -605,23 +633,36 @@ def _generate_recovery_candidates(
     )
     if "analytic_reconstitution" in sources:
         analytic_start = len(candidates)
-        initial_guess = _candidate_from_state_match(
-            candidate_id="candidate_001",
-            source="immediate_local_velocity_match",
-            description="Immediate burn that restores the initial orbit shape at the assessment position.",
-            recovery_time_s=0.0,
-            initial_elements=initial_elements,
-            disturbed_state=final_state,
-            mass_kg=mass_kg,
-            isp_s=isp_s,
-            max_thrust_n=max_thrust_n,
-            tolerances=tolerances,
-            max_delta_v_m_s=max_delta_v_m_s,
-            max_time_s=max_time_s,
-            simulate_candidates=simulate_candidates,
-        )
+
+        def append_state_match(wait_s: float) -> None:
+            disturbed_state = _propagate_state(final_state, wait_s) if wait_s else final_state
+            try:
+                candidate = _candidate_from_state_match(
+                    candidate_id=f"candidate_{len(candidates) + 1:03d}",
+                    source="sampled_coast_local_velocity_match" if wait_s else "immediate_local_velocity_match",
+                    description=(
+                        "Coast, then burn to restore the initial orbit shape at the recovery position."
+                        if wait_s else "Immediate burn that restores the initial orbit shape at the assessment position."
+                    ),
+                    recovery_time_s=wait_s,
+                    initial_elements=initial_elements,
+                    disturbed_state=disturbed_state,
+                    mass_kg=mass_kg,
+                    isp_s=isp_s,
+                    max_thrust_n=max_thrust_n,
+                    tolerances=tolerances,
+                    max_delta_v_m_s=max_delta_v_m_s,
+                    max_time_s=max_time_s,
+                    simulate_candidates=simulate_candidates,
+                )
+            except _UnsupportedOrbitTransferCandidate:
+                reason = "unsupported_local_recovery_orbit"
+                candidate_rejections[reason] = candidate_rejections.get(reason, 0) + 1
+            else:
+                candidates.append(candidate)
+
         if goal == "orbit_shape":
-            candidates.append(initial_guess)
+            append_state_match(0.0)
 
         in_track = _inferred_intrack_impulse(
             initial_elements=initial_elements,
@@ -650,28 +691,11 @@ def _generate_recovery_candidates(
                 )
             )
 
-        sample_count = max(candidate_count - len(candidates), 0)
+        sample_count = max(candidate_count - len(candidates) - sum(candidate_rejections.values()), 0)
         if goal == "orbit_shape" and sample_count > 0 and max_time_s > 0.0:
             sample_times = np.linspace(0.0, max_time_s, sample_count + 2, dtype=float)[1:-1]
             for dt_s in sample_times:
-                disturbed_state = _propagate_state(final_state, float(dt_s))
-                candidates.append(
-                    _candidate_from_state_match(
-                        candidate_id=f"candidate_{len(candidates) + 1:03d}",
-                        source="sampled_coast_local_velocity_match",
-                        description="Coast, then burn to restore the initial orbit shape at the recovery position.",
-                        recovery_time_s=float(dt_s),
-                        initial_elements=initial_elements,
-                        disturbed_state=disturbed_state,
-                        mass_kg=mass_kg,
-                        isp_s=isp_s,
-                        max_thrust_n=max_thrust_n,
-                        tolerances=tolerances,
-                        max_delta_v_m_s=max_delta_v_m_s,
-                        max_time_s=max_time_s,
-                        simulate_candidates=simulate_candidates,
-                    )
-                )
+                append_state_match(float(dt_s))
         for candidate in candidates[analytic_start:]:
             candidate["source_family"] = "analytic_reconstitution"
             candidate["target_basis"] = "initial_orbit"
@@ -936,7 +960,7 @@ def _orbit_transfer_candidate_row(
             rv_to_coe_eci(target_state[:3], target_state[3:6]) if goal == "orbit_slot" else target_elements
         )
         expected_element_errors = _element_errors(reference_elements, recovered_elements, target_state, recovered_state)
-        if goal == "orbit_slot":
+        if goal == "orbit_slot" or "slot_phase_deg" in tolerances:
             expected_element_errors["slot_phase_deg"] = _position_angle_error_deg(target_state, recovered_state)
         expected_final_elements = _elements_dict(recovered_elements)
         within_tolerances = _within_tolerances(expected_element_errors, tolerances)
@@ -1007,6 +1031,11 @@ def _orbit_transfer_candidate_row(
 
 def _candidate_rejection_warnings(candidate_rejections: dict[str, int]) -> list[str]:
     warnings: list[str] = []
+    local_rejections = candidate_rejections.get("unsupported_local_recovery_orbit", 0)
+    if local_rejections:
+        warnings.append(
+            f"Skipped {local_rejections} local velocity matches outside the supported elliptical orbit domain."
+        )
     solver_rejections = int(candidate_rejections.get("lambert_solver", 0) or 0)
     if solver_rejections:
         warnings.append(
@@ -1165,16 +1194,21 @@ def _candidate_from_state_match(
     max_time_s: float,
     simulate_candidates: bool,
 ) -> dict[str, Any]:
-    target_state = coes_target_state_at_current_true_anomaly(_elements_dict(initial_elements), disturbed_state)
+    target_state = _local_shape_target(initial_elements, disturbed_state)
     delta_v_eci_km_s = target_state[3:6] - disturbed_state[3:6]
     delta_v_m_s = float(np.linalg.norm(delta_v_eci_km_s) * 1000.0)
     recovered_state = np.hstack((disturbed_state[:3], disturbed_state[3:6] + delta_v_eci_km_s))
-    recovered_elements = rv_to_coe_eci(recovered_state[:3], recovered_state[3:6])
+    try:
+        recovered_elements = rv_to_coe_eci(recovered_state[:3], recovered_state[3:6])
+    except ValueError as exc:
+        raise _UnsupportedOrbitTransferCandidate("Unsupported local velocity match.") from exc
     errors = _element_errors(initial_elements, recovered_elements, target_state, recovered_state)
+    if "slot_phase_deg" in tolerances:
+        errors["slot_phase_deg"] = _position_angle_error_deg(target_state, recovered_state)
     within_tolerances = _within_tolerances(errors, tolerances)
     propellant = _propellant_for_delta_v(delta_v_m_s=delta_v_m_s, mass_kg=mass_kg, isp_s=isp_s)
     feasible = _candidate_feasible(delta_v_m_s, recovery_time_s, max_delta_v_m_s, max_time_s)
-    verified = bool(simulate_candidates and (within_tolerances is not False))
+    verified = bool(simulate_candidates and feasible and within_tolerances is not False)
     return {
         "candidate_id": candidate_id,
         "source": source,
@@ -1356,8 +1390,10 @@ def _simple_impulse_candidate(
             expected_element_errors = _element_errors(reference_elements, recovered_elements, reference_state, recovered_state)
             expected_element_errors["slot_phase_deg"] = _position_angle_error_deg(reference_state, recovered_state)
         else:
-            target_state = coes_target_state_at_current_true_anomaly(_elements_dict(initial_elements), recovered_state)
+            target_state = _local_shape_target(initial_elements, recovered_state)
             expected_element_errors = _element_errors(initial_elements, recovered_elements, target_state, recovered_state)
+            if "slot_phase_deg" in tolerances:
+                expected_element_errors["slot_phase_deg"] = _position_angle_error_deg(target_state, recovered_state)
         expected_final_elements = _elements_dict(recovered_elements)
         within_tolerances = _within_tolerances(expected_element_errors, tolerances)
     row = {
@@ -1427,7 +1463,12 @@ def _recommended_candidate_id(
         eligible = [
             item for item in candidates if item.get("source_family") == preferred_source_family
         ]
-    feasible = [item for item in eligible if bool(item.get("feasible", False))]
+    # A simulated miss is evidence against the candidate. Only an explicitly
+    # unsimulated search may recommend a budget-feasible unverified estimate.
+    feasible = [
+        item for item in eligible
+        if item.get("feasible") and (item.get("verified") or item.get("simulated_delta_v_m_s") is None)
+    ]
     if not feasible:
         return None
     verified = [item for item in feasible if bool(item.get("verified", False))]
@@ -1538,10 +1579,10 @@ def _intrack_unit(state: np.ndarray) -> np.ndarray:
 def _position_angle_error_deg(reference_state: np.ndarray, recovered_state: np.ndarray) -> float:
     ref = np.asarray(reference_state[:3], dtype=float).reshape(3)
     rec = np.asarray(recovered_state[:3], dtype=float).reshape(3)
-    denom = max(float(np.linalg.norm(ref) * np.linalg.norm(rec)), 1e-12)
-    unsigned = math.degrees(math.acos(max(-1.0, min(1.0, float(np.dot(ref, rec) / denom)))))
+    cross = np.cross(ref, rec)
+    unsigned = math.degrees(math.atan2(float(np.linalg.norm(cross)), float(np.dot(ref, rec))))
     h = np.cross(ref, np.asarray(reference_state[3:6], dtype=float).reshape(3))
-    sign = 1.0 if float(np.dot(h, np.cross(ref, rec))) >= 0.0 else -1.0
+    sign = 1.0 if float(np.dot(h, cross)) >= 0.0 else -1.0
     return float(sign * unsigned)
 
 
@@ -1664,7 +1705,7 @@ def _within_tolerances(errors: dict[str, float], tolerances: dict[str, float]) -
     if not tolerances:
         return None
     for key, tolerance in tolerances.items():
-        if abs(float(errors.get(key, 0.0))) > float(tolerance):
+        if key not in errors or not abs(float(errors[key])) <= float(tolerance):
             return False
     return True
 

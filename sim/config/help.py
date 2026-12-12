@@ -695,74 +695,42 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
         path="objects.<id>.orbit_control.builtin",
         title="Built-In Orbit Controller",
         description=(
-            "Selects a trusted OEL orbit controller by stable catalog ID. Constructor settings go in the sibling "
-            "params mapping; use the GNC catalog CLI to inspect parameter schemas, assumptions, limits, and evidence."
+            "Satellite YAML rejects this retired controller field. Select a flight_software stack or profile "
+            "for orbital control. The component catalog below remains available for reference."
         ),
         aliases=("orbit controller", "built in orbit control", "GNC orbit catalog", "RPO controller"),
         option_loader=_orbit_control_builtin_options,
-        example=(
-            "objects:\n"
-            "  chaser:\n"
-            "    orbit_control:\n"
-            "      builtin: orbit.vbar_approach\n"
-            "      params:\n"
-            "        approach_speed_m_s: 0.1"
-        ),
         notes=("Run `.venv/bin/python -m sim.gnc show orbit.vbar_approach` for the complete descriptor.",),
     ),
     ConfigHelpEntry(
         path="objects.<id>.attitude_control.builtin",
         title="Built-In Attitude Controller",
         description=(
-            "Selects a trusted OEL attitude controller by stable catalog ID. The catalog identifies Reference, "
-            "workbench, experimental, compatibility, and internal maturity honestly."
+            "Satellite YAML rejects this retired controller field. Select a flight_software stack or profile "
+            "for pointing control. The component catalog below remains available for reference."
         ),
         aliases=("attitude controller", "built in attitude control", "pointing controller", "attitude catalog"),
         option_loader=_attitude_control_builtin_options,
-        example=(
-            "objects:\n"
-            "  observer:\n"
-            "    attitude_control:\n"
-            "      builtin: attitude.nadir_pointing\n"
-            "      params:\n"
-            "        primary_axis_body: [1.0, 0.0, 0.0]"
-        ),
     ),
     ConfigHelpEntry(
         path="objects.<id>.mission_strategy.builtin",
         title="Built-In Mission Strategy",
         description=(
-            "Selects a trusted OEL mission-intent producer by stable catalog ID. Mission strategies express intent; "
-            "mission execution modules turn that intent into deterministic commands and gates."
+            "Satellite YAML rejects this retired strategy field. Specify satellite goals in "
+            "flight_software.mission_load. The component catalog below remains available for reference."
         ),
         aliases=("mission strategy", "mission intent", "built in mission strategy", "mission catalog"),
         option_loader=_mission_strategy_builtin_options,
-        example=(
-            "objects:\n"
-            "  chaser:\n"
-            "    mission_strategy:\n"
-            "      builtin: mission.stationkeep\n"
-            "      params:\n"
-            "        target_id: target"
-        ),
     ),
     ConfigHelpEntry(
         path="objects.<id>.mission_execution.builtin",
         title="Built-In Mission Execution",
         description=(
-            "Selects a trusted OEL command-execution or safety-gating module by stable catalog ID. Commands remain "
-            "inputs to OEL's deterministic dynamics and actuator paths; built-ins do not replace the physics engine."
+            "Satellite YAML rejects this retired execution field. Select a flight_software stack or profile "
+            "and specify satellite goals in flight_software.mission_load."
         ),
         aliases=("mission execution", "command module", "burn execution", "safety gate", "execution catalog"),
         option_loader=_mission_execution_builtin_options,
-        example=(
-            "objects:\n"
-            "  chaser:\n"
-            "    mission_execution:\n"
-            "      builtin: execution.integrated_command\n"
-            "      params:\n"
-            "        require_attitude_alignment: false"
-        ),
     ),
     ConfigHelpEntry(
         path="objects.<id>.flight_software.profile",
@@ -809,7 +777,7 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
             "runtime inertia",
         ),
         options=(
-            _option("mass_kg", "Object mass in kilograms when not supplied by another specs field."),
+            _option("mass_kg", "Mass reference for consistency checks. Set runtime mass in specs.mass_kg or specs.dry_mass_kg and specs.fuel_mass_kg."),
             _option("center_of_mass_body_m", "Center of mass in body-frame meters."),
             _option("inertia_kg_m2", "3x3 inertia matrix in kg m^2."),
             _option("inertia_reference_point", "Use `center_of_mass` for runtime inertia."),
@@ -830,10 +798,30 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
     ConfigHelpEntry(
         path="objects.<id>.specs.preset_satellite",
         title="Satellite Preset",
-        description="Named Python satellite hardware preset used by compatibility config paths.",
+        description="Compatibility label for a Python hardware preset. Use the object-level preset field to load the satellite specifications from YAML.",
         aliases=("satellite preset", "preset satellite", "spacecraft preset"),
         option_loader=_satellite_preset_options,
-        example="objects:\n  target:\n    specs:\n      preset_satellite: BASIC_SATELLITE",
+        example="objects:\n  target:\n    preset: basic_satellite",
+    ),
+    ConfigHelpEntry(
+        path="objects.<id>.specs.aero.coefficient_table",
+        title="Aerodynamic coefficient table",
+        description="Interpolate six force and moment coefficients for ONP satellites and Earth rockets.",
+        aliases=("rocket aero table", "coefficient table", "table aerodynamics"),
+        notes=(
+            "Use fixed reference geometry and omit legacy aerodynamic coefficients.",
+            "See examples/configs/public_rocket_coupled_resources.yaml and docs/models/entry-aero.md.",
+        ),
+    ),
+    ConfigHelpEntry(
+        path="objects.<id>.specs.power",
+        title="Electrical power and controlled loads",
+        description="Model panels, battery state and electrical demand for ONP satellites and Earth rockets.",
+        aliases=("rocket power", "controlled loads", "battery model"),
+        notes=(
+            "For thermal protection on a rocket, select a thermal network and specs.numeric_backend=python.",
+            "See examples/configs/public_rocket_coupled_resources.yaml and docs/models/resource-controls.md.",
+        ),
     ),
     ConfigHelpEntry(
         path="objects.<id>.specs.preset_stack",
@@ -910,6 +898,8 @@ def list_config_help_entries(*, scope: str = DEFAULT_HELP_SCOPE) -> list[ConfigH
 
 def load_config_help_context(path: str | Path) -> dict[str, Any]:
     """Load YAML as plain data for contextual help without resolving plugins or presets."""
+    from sim.config.scenario.primitives import _load_unique_yaml
+
     try:
         import yaml  # type: ignore
     except Exception as exc:
@@ -918,7 +908,7 @@ def load_config_help_context(path: str | Path) -> dict[str, Any]:
     config_path = Path(path)
     with config_path.open("r", encoding="utf-8") as f:
         try:
-            raw = yaml.safe_load(f)
+            raw = _load_unique_yaml(f.read())
         except yaml.YAMLError as exc:
             raise ValueError(f"Invalid config YAML: {exc}") from exc
     if raw is None:

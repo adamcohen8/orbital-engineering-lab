@@ -225,7 +225,11 @@ def write_single_run_review_store(
                 insert_landing_evidence(conn, summary=summary)
                 from sim.spacecraft_resources.artifacts import insert_resource_review
 
-                insert_resource_review(conn, payload.get("spacecraft_resources", {}))
+                resource_payload = payload.get("spacecraft_resources", {})
+                resource_records = payload.get("spacecraft_resource_records")
+                if resource_records:
+                    resource_payload = {"objects": resource_payload, **dict(resource_records)}
+                insert_resource_review(conn, resource_payload)
                 from sim.ground_segment.artifacts import insert_ground_review
                 insert_ground_review(conn, payload.get("ground_segment", []))
                 docking = payload.get("docking")
@@ -1559,9 +1563,12 @@ def _insert_object_state(
         padding = (None,) * max(0, 14 - hist.shape[1])
         batch_size = 8_192
         for start in range(0, n, batch_size):
-            for i, values in enumerate(hist[start : min(start + batch_size, n), :14].tolist(), start):
-                state_values = [value if math.isfinite(value) else None for value in values]
-                rows.append((i, _finite_float(t_s[i]), object_id, *state_values, *padding))
+            block = hist[start : min(start + batch_size, n), :14]
+            finite = np.isfinite(block).all()
+            for i, values in enumerate(block.tolist(), start):
+                if not finite:
+                    values = [value if math.isfinite(value) else None for value in values]
+                rows.append((i, _finite_float(t_s[i]), object_id, *values, *padding))
     conn.executemany(
         """
         INSERT INTO object_state VALUES (
@@ -1584,16 +1591,19 @@ def _insert_object_orbital_elements(
         if str(object_state_frames.get(object_id, "eci") or "eci").strip().lower() != "eci" or hist.shape[1] < 6:
             continue
         n = int(min(t_s.size, hist.shape[0]))
-        batched = _batched_orbital_elements(np.asarray(hist[:n, :6], dtype=float))
-        for i in range(n):
-            state = np.asarray(hist[i, :6], dtype=float)
-            radius = float(np.linalg.norm(state[:3])) if np.all(np.isfinite(state[:3])) else None
-            speed = float(np.linalg.norm(state[3:6])) if np.all(np.isfinite(state[3:6])) else None
+        states = np.asarray(hist[:n, :6], dtype=float)
+        batched = _batched_orbital_elements(states)
+        # Keep the two scalar norms for exact rounding and independent NULLs.
+        position_ok = np.isfinite(states[:, :3]).all(axis=1)
+        velocity_ok = np.isfinite(states[:, 3:6]).all(axis=1)
+        for i, state in enumerate(states):
+            radius = float(np.linalg.norm(state[:3])) if position_ok[i] else None
+            speed = float(np.linalg.norm(state[3:6])) if velocity_ok[i] else None
             values: tuple[Any, ...] = (None,) * 6
             circular = None
             equatorial = None
             status = "unavailable"
-            if np.all(np.isfinite(state)):
+            if position_ok[i] and velocity_ok[i]:
                 batch_values = batched[i]
                 if batch_values is not None:
                     values = batch_values
@@ -1759,11 +1769,12 @@ def _insert_attitude_error(
         if actual is None or actual.ndim != 2 or actual.shape[1] < 10 or desired.ndim != 2 or desired.shape[1] < 4:
             continue
         n = int(min(t_s.size, actual.shape[0], desired.shape[0]))
-        for i in range(n):
+        # Disabled attitude control can leave the entire desired history empty.
+        usable = np.isfinite(desired[:n, :4]).all(axis=1) & np.isfinite(actual[:n, 6:10]).all(axis=1)
+        for index in np.flatnonzero(usable):
+            i = int(index)
             q_actual = np.asarray(actual[i, 6:10], dtype=float)
             q_desired = np.asarray(desired[i, :4], dtype=float)
-            if not np.all(np.isfinite(q_actual)) or not np.all(np.isfinite(q_desired)):
-                continue
             actual_norm = float(np.linalg.norm(q_actual))
             desired_norm = float(np.linalg.norm(q_desired))
             if actual_norm <= 0.0 or desired_norm <= 0.0:
@@ -1846,6 +1857,30 @@ def _insert_attitude_error(
     )
 
 
+def _relative_review_vectors(deputy: np.ndarray, chief: np.ndarray, numeric_backend: str):
+    """Use the same per-pair RIC kernel in bounded batches, retaining gaps."""
+    batch_size = 8192
+    for start in range(0, len(deputy), batch_size):
+        dep = deputy[start : start + batch_size]
+        ref = chief[start : start + batch_size]
+        valid = np.isfinite(dep).all(axis=1) & np.isfinite(ref).all(axis=1)
+        if numeric_backend == "rust" and valid.any():
+            from sim.rust_relative_backend import eci_relative_to_ric_batch
+
+            if valid.all():
+                yield from eci_relative_to_ric_batch(dep, ref)
+            else:
+                vectors = np.full(dep.shape, np.nan)
+                vectors[valid] = eci_relative_to_ric_batch(dep[valid], ref[valid])
+                yield from vectors
+        else:
+            for i, present in enumerate(valid):
+                yield (
+                    eci_relative_to_ric_rect(dep[i], ref[i], numeric_backend=numeric_backend)
+                    if present else np.full(6, np.nan)
+                )
+
+
 def _insert_relative_state(
     conn: sqlite3.Connection,
     *,
@@ -1869,12 +1904,7 @@ def _insert_relative_state(
         if deputy is None or chief is None or deputy.shape[1] < 6 or chief.shape[1] < 6:
             continue
         n = int(min(t_s.size, deputy.shape[0], chief.shape[0]))
-        for i in range(n):
-            rel = (
-                eci_relative_to_ric_rect(deputy[i, :6], chief[i, :6], numeric_backend=relative_backend)
-                if np.isfinite(deputy[i, :6]).all() and np.isfinite(chief[i, :6]).all()
-                else np.full(6, np.nan)
-            )
+        for i, rel in enumerate(_relative_review_vectors(deputy[:n, :6], chief[:n, :6], relative_backend)):
             rng = float(np.linalg.norm(rel[:3]))
             range_rate = (
                 float(np.dot(rel[:3], rel[3:]) / rng)
@@ -1933,8 +1963,14 @@ def _insert_thrust(conn: sqlite3.Connection, *, t_s: np.ndarray, thrust_hist: di
         if hist.shape[1] < 3:
             continue
         n = int(min(t_s.size, hist.shape[0]))
-        for i in range(n):
-            vec = np.asarray(hist[i, :3], dtype=float)
+        vectors = np.asarray(hist[:n, :3], dtype=float)
+        # Only skip the norm of an exact zero vector. Tiny burns and nonfinite
+        # components retain the existing scalar norm and activity semantics.
+        nonzero = np.any(vectors, axis=1)
+        for i, vec in enumerate(vectors):
+            if not nonzero[i]:
+                rows.append((i, _finite_float(t_s[i]), object_id, *vec.tolist(), 0.0, 0))
+                continue
             norm = float(np.linalg.norm(vec))
             rows.append(
                 (

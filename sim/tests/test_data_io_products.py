@@ -81,7 +81,10 @@ def test_historical_review_impulses_become_a_new_opm(tmp_path):
     from sim.data_io.products import opm_from_review_maneuvers
     from sim.tests.data_io_helpers import make_review
 
-    run = make_review(tmp_path / "run")
+    run = make_review(
+        tmp_path / "run",
+        states=[[7000, 0, 0, 0, 7.5, 0], [7000, 225, 0, 0.001, 7.502, 0.003], [7000, 450, 0, 0, 7.5, 0]],
+    )
     with sqlite3.connect(run / "review/run.sqlite") as conn:
         conn.execute(
             "INSERT INTO impulsive_maneuvers (maneuver_id, object_id, sample_index, time_s, frame, dv_x_eci_m_s, dv_y_eci_m_s, dv_z_eci_m_s, pre_pos_x_eci_km,pre_pos_y_eci_km,pre_pos_z_eci_km,pre_vel_x_eci_km_s,pre_vel_y_eci_km_s,pre_vel_z_eci_km_s,post_pos_x_eci_km,post_pos_y_eci_km,post_pos_z_eci_km,post_vel_x_eci_km_s,post_vel_y_eci_km_s,post_vel_z_eci_km_s) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -95,13 +98,13 @@ def test_historical_review_impulses_become_a_new_opm(tmp_path):
                 2.0,
                 3.0,
                 7000.0,
-                0.0,
+                225.0,
                 0.0,
                 0.0,
                 7.5,
                 0.0,
                 7000.0,
-                0.0,
+                225.0,
                 0.0,
                 0.001,
                 7.502,

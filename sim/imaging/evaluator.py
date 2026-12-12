@@ -570,24 +570,17 @@ def _eo_payload_mapping(value: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _sample_times(history: AnalysisHistory, start_s: float, end_s: float) -> np.ndarray:
+    from .resources import _sample_epochs
+
     if end_s <= start_s:
         raise ValueError("Acquisition end_s must be greater than start_s.")
     if start_s < float(history.times_s[0]) or end_s > float(history.times_s[-1]):
         return np.empty(0, dtype=float)
-    selected = history.times_s[(history.times_s >= start_s - _EPS) & (history.times_s <= end_s + _EPS)]
     # Retain one sample on either side of an acquisition when available. This
     # lets interval refinement distinguish a known acquisition boundary from a
     # trajectory boundary. The resulting interval is clipped back to the
     # requested acquisition below.
-    before = history.times_s[history.times_s < start_s - _EPS]
-    after = history.times_s[history.times_s > end_s + _EPS]
-    neighbors = []
-    if before.size:
-        neighbors.append(float(before[-1]))
-    if after.size:
-        neighbors.append(float(after[0]))
-    values = np.concatenate((np.asarray(selected, dtype=float), np.asarray([start_s, end_s]), np.asarray(neighbors)))
-    return np.unique(np.round(values[np.isfinite(values)], decimals=12))
+    return _sample_epochs(history.times_s, start_s, end_s)
 
 
 def _trusted_subsegments(
@@ -1248,6 +1241,13 @@ def _threshold(acquisition: Mapping[str, Any], request: Mapping[str, Any], name:
     return request.get(name)
 
 
+def _pointing_constraint(acquisition, request, name, default=None):
+    for source in (acquisition, acquisition.get("constraints"), request.get("constraints"), request):
+        if isinstance(source, Mapping) and source.get(name) is not None:
+            return _number(source[name], name, minimum=0.0)
+    return default
+
+
 def _sun_bounds(acquisition: Mapping[str, Any], request: Mapping[str, Any]) -> tuple[float | None, float | None]:
     constraints = request.get("constraints", {})
     local = acquisition.get("constraints", {})
@@ -1456,6 +1456,19 @@ def _pushbroom_surface_velocity(
     return abs(float(displacement_sensor_m[0])) / delta_time, abs(float(displacement_sensor_m[1])) / delta_time
 
 
+def _geometry_metrics(geometry: PointGeometry) -> dict[str, Any]:
+    return {
+        "range_km": geometry.range_km,
+        "off_nadir_rad": geometry.target_off_nadir_rad,
+        "incidence_rad": geometry.incidence_rad,
+        "sensor_horizontal_rad": geometry.sensor_horizontal_rad,
+        "sensor_vertical_rad": geometry.sensor_vertical_rad,
+        "sensor_off_axis_rad": geometry.sensor_off_axis_rad,
+        "squint_rad": geometry.signed_squint_rad,
+        "look_side": geometry.look_side,
+    }
+
+
 def _eo_quality_metrics(base_metrics: Mapping[str, Any], values: Mapping[str, Any]) -> dict[str, Any]:
     """Merge one EO line/exposure ledger with shared point geometry fields."""
 
@@ -1486,6 +1499,7 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
     from .electro_optical import (
         DetectorFootprintUnavailableError,
         EOPayload,
+        _framing_scene_velocity,
         evaluate_eo_resolution_at_target,
         framing_timing,
         pushbroom_timing,
@@ -1499,7 +1513,8 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
     acquisition_start = _number(acquisition.get("_acquisition_start_s", interval.start_s), "acquisition.start_s")
     acquisition_end = _number(acquisition.get("_acquisition_end_s", interval.end_s), "acquisition.end_s")
     midpoint = 0.5 * (interval.start_s + interval.end_s)
-    exposure = acquisition.get("exposure_s", payload.nominal_exposure_s)
+    exposure = acquisition.get("exposure_s", request.get("exposure_s", payload.nominal_exposure_s))
+    settling = _pointing_constraint(acquisition, request, "settling_time_s", 0.0)
     timing = None
     quality_time = midpoint
     line_index = None
@@ -1526,13 +1541,6 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
             declared_end = _number(exposure_end_value, "exposure_end_s")
             if abs(declared_end - exposure_end) > _EPS:
                 raise ValueError("exposure_end_s must equal exposure_start_s + exposure_s.")
-        constraints = request.get("constraints", {})
-        settling = acquisition.get("settling_time_s")
-        if settling is None and isinstance(constraints, Mapping):
-            settling = constraints.get("settling_time_s")
-        if settling is None:
-            settling = request.get("settling_time_s", 0.0)
-        settling = _number(settling, "settling_time_s", minimum=0.0)
         if exposure_start < acquisition_start + settling - _EPS:
             return {
                 "disposition": "settling_not_complete",
@@ -1615,6 +1623,8 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
                 "reason": "selected pushbroom line lies outside acquisition bounds",
             }
         support_times = (line_start_time, quality_time, line_end_time)
+        if timing.line_period_s != payload.line_period_s:
+            payload = replace(payload, line_period_s=timing.line_period_s, line_exposure_s=timing.exposure_s)
 
     geometry = evaluate_point_geometry(history, frame_context, point, quality_time, pointing)
     # ``EOAcquisitionTiming.start_s/end_s`` describe the whole pushbroom
@@ -1629,6 +1639,7 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
         exposure_start_s = float(timing.start_s)
         exposure_end_s = float(timing.end_s)
     timing_values: dict[str, Any] = {
+        **_geometry_metrics(geometry),
         "quality_time_s": quality_time,
         "timing": timing.to_dict() if timing is not None else None,
         "exposure_start_s": exposure_start_s,
@@ -1636,6 +1647,12 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
     }
     if line_index is not None:
         timing_values["line_index"] = int(line_index)
+        if exposure_start_s < acquisition_start + settling - _EPS:
+            return {
+                **timing_values,
+                "disposition": "settling_not_complete",
+                "reason": "pushbroom line starts before declared settling time",
+            }
     fov = _eo_fov(payload_data, request, acquisition)
     fov_predicate = _geometry_predicate(
         0.0,
@@ -1688,9 +1705,9 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
         velocity_cross = acquisition.get("ground_velocity_cross_m_s", default_cross)
         velocity_along = acquisition.get("ground_velocity_along_m_s", default_along)
     else:
-        velocity_sensor = geometry.pointing.sensor_from_ecef @ geometry.pointing.earth_relative_velocity_ecef_km_s
-        velocity_cross = acquisition.get("ground_velocity_cross_m_s", velocity_sensor[0] * 1000.0)
-        velocity_along = acquisition.get("ground_velocity_along_m_s", velocity_sensor[1] * 1000.0)
+        default_cross, default_along = _framing_scene_velocity(geometry)
+        velocity_cross = acquisition.get("ground_velocity_cross_m_s", default_cross)
+        velocity_along = acquisition.get("ground_velocity_along_m_s", default_along)
     jitter_cross = acquisition.get("jitter_cross_rad", request.get("jitter_cross_rad", 0.0))
     jitter_along = acquisition.get("jitter_along_rad", request.get("jitter_along_rad", 0.0))
     try:
@@ -1814,10 +1831,14 @@ def _declared_segments(request: Mapping[str, Any], start_s: float, end_s: float)
 def _history_gap_in_window(history: AnalysisHistory, start_s: float, end_s: float, maximum_gap_s: float | None) -> bool:
     if maximum_gap_s is None:
         return False
-    times = history.times_s[(history.times_s >= start_s - _EPS) & (history.times_s <= end_s + _EPS)]
+    times = history.times_s
     if times.size < 2:
         return True
-    return bool(np.any(np.diff(times) > maximum_gap_s + _EPS))
+    # Include the two bracketing epochs. A short window between samples
+    # can be fully supported, or overlap a gap on either side.
+    first = max(0, int(np.searchsorted(times, start_s + _EPS, side="right")) - 1)
+    stop = int(np.searchsorted(times, end_s - _EPS)) + 1
+    return bool(np.any(np.diff(times[first:stop]) > maximum_gap_s + _EPS))
 
 
 def _uncensor_default_acquisition_boundary(
@@ -1878,7 +1899,8 @@ def evaluate_point(
     if _is_independent_broadside_pointing(pointing) or _is_independent_target_pointing(pointing):
         from .opportunities import search_opportunities
         search = search_opportunities(history, frame_context, point, request,
-                                      max_candidates=int(request.get("max_candidates", 10000)))
+                                      max_candidates=int(request.get("max_candidates", 10000)),
+                                      max_windows_per_interval=int(request.get("max_windows_per_interval", 256)))
         parents = {a["acquisition_id"]: a for a in request.get("acquisitions", ())}
         acquisitions = [
             c.resolved_acquisition(request, parents.get(c.acquisition_id, {}), c.candidate_id)
@@ -2000,19 +2022,14 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
         sampling = _sampling_config(request, acquisition, history)
         max_gap = sampling["maximum_sample_gap_s"]
         effective_start = start_s
-        settling_value = acquisition.get("settling_time_s")
-        if settling_value is None and isinstance(acquisition.get("constraints"), Mapping):
-            settling_value = acquisition["constraints"].get("settling_time_s")
-        if settling_value is None:
-            settling_value = request.get("settling_time_s", 0.0)
-        settling_s = _number(settling_value, "settling_time_s", minimum=0.0)
         if kind == "sar":
-            effective_start = start_s + settling_s
+            effective_start = start_s + _pointing_constraint(acquisition, request, "settling_time_s", 0.0)
         segment_request = (
             request if acquisition.get("segments") is None else {**request, "segments": acquisition.get("segments")}
         )
         declared_segments = _declared_segments(segment_request, effective_start, end_s)
         sun_min, sun_max = _sun_bounds(acquisition, request)
+        maximum_slew = _pointing_constraint(acquisition, request, "maximum_slew_rate_rad_s")
         if kind == "sar":
             mode = _sar_mode(acquisition.get("payload", payload))
             sar_payload = acquisition.get("payload", payload)
@@ -2032,11 +2049,6 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
             if mode.antenna_azimuth_length_m is not None and mode.nominal_stripmap_beamwidth_rad is not None:
                 beam_angle = 0.5 * mode.nominal_stripmap_beamwidth_rad
                 maximum_beam_angle = beam_angle if maximum_beam_angle is None else min(maximum_beam_angle, beam_angle)
-            maximum_slew = acquisition.get("maximum_slew_rate_rad_s")
-            if maximum_slew is None and isinstance(acquisition.get("constraints"), Mapping):
-                maximum_slew = acquisition["constraints"].get("maximum_slew_rate_rad_s")
-            if maximum_slew is None:
-                maximum_slew = request.get("maximum_slew_rate_rad_s")
             predicate = _geometry_predicate(
                 float(acquisition.get("minimum_off_nadir_rad", mode.minimum_off_nadir_rad)),
                 float(acquisition.get("maximum_off_nadir_rad", mode.maximum_off_nadir_rad)),
@@ -2055,11 +2067,6 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
             )
         else:
             fov = _eo_fov(acquisition.get("payload", payload), request, acquisition)
-            maximum_slew = acquisition.get("maximum_slew_rate_rad_s")
-            if maximum_slew is None and isinstance(acquisition.get("constraints"), Mapping):
-                maximum_slew = acquisition["constraints"].get("maximum_slew_rate_rad_s")
-            if maximum_slew is None:
-                maximum_slew = request.get("maximum_slew_rate_rad_s")
             predicate = _geometry_predicate(
                 0.0,
                 0.5 * math.pi,
@@ -2158,14 +2165,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
             midpoint = 0.5 * (interval.start_s + interval.end_s)
             geometry = evaluate_point_geometry(history, frame_context, earth_point, midpoint, pointing)
             metrics: dict[str, Any] = {
-                "range_km": geometry.range_km,
-                "off_nadir_rad": geometry.target_off_nadir_rad,
-                "incidence_rad": geometry.incidence_rad,
-                "sensor_horizontal_rad": geometry.sensor_horizontal_rad,
-                "sensor_vertical_rad": geometry.sensor_vertical_rad,
-                "sensor_off_axis_rad": geometry.sensor_off_axis_rad,
-                "squint_rad": geometry.signed_squint_rad,
-                "look_side": geometry.look_side,
+                **_geometry_metrics(geometry),
                 "aperture_duration_s": interval.duration_s,
                 "geometry_pass": True,
                 "aperture_pass": not (interval.start_censored or interval.end_censored),
@@ -2511,6 +2511,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                     extra_row["reason"] = extra_reason
                     extra_row["quality"] = _jsonable(extra_metrics)
                     extra_row["metadata"] = extra_metadata
+                    extra_row["aperture_pass"] = extra_metadata["aperture_pass"]
                     for key in (
                         "resolution_axis_1_m",
                         "resolution_axis_2_m",

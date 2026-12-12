@@ -14,12 +14,16 @@ from typing import Any, Callable
 import numpy as np
 
 from sim.config import SimulationScenarioConfig, scenario_config_from_dict, validate_scenario_plugins
-from sim.execution.campaign_common import _drain_parallel_progress_events, _raise_if_cancellation
+from sim.execution.campaign_common import (
+    _campaign_checkpoint_result,
+    _drain_parallel_progress_events,
+    _raise_if_cancellation,
+    _shutdown_campaign_transport,
+)
 from sim.execution.campaigns import _config_fingerprint, _json_safe
 from sim.execution.hierarchical import (
     apply_hierarchical_worker_env,
     plan_hierarchical_execution,
-    restore_hierarchical_worker_env,
 )
 from sim.execution.parameter_paths import set_parameter_path_value, validate_parameter_path_claims
 from sim.execution.thread_campaign import (
@@ -74,19 +78,11 @@ def _load_sensitivity_checkpoint(output_dir: str | Path, iteration: int, config_
         return None
     if not isinstance(raw, dict) or str(raw.get("config_hash", "") or "") != str(config_hash):
         return None
-    result = raw.get("result")
-    if not isinstance(result, dict):
+    result = _campaign_checkpoint_result(raw, iteration)
+    if result is None or "result" not in raw or result.get("status") != "completed":
         return None
-    stored_iteration = result.get("iteration")
-    if (
-        type(stored_iteration) is not int
-        or stored_iteration != int(iteration)
-        or result.get("status") != "completed"
-    ):
-        return None
-    resumed_result = dict(result)
-    resumed_result["resumed_from_checkpoint"] = True
-    return resumed_result
+    result["resumed_from_checkpoint"] = True
+    return result
 
 
 def _write_sensitivity_checkpoint(output_dir: str | Path, iteration: int, result: dict[str, Any], config_hash: str) -> None:
@@ -103,13 +99,10 @@ def _write_sensitivity_checkpoint(output_dir: str | Path, iteration: int, result
     )
 
 
-def _load_json_file(path: Path) -> dict[str, Any] | None:
-    try:
-        with path.open("r", encoding="utf-8") as f:
-            data = json.load(f)
-        return data if isinstance(data, dict) else None
-    except (OSError, json.JSONDecodeError, TypeError):
-        return None
+def _load_json_file(path: Path, *, path_policy: Any | None = None) -> dict[str, Any] | None:
+    from sim.execution.monte_carlo_support import load_json_file
+
+    return load_json_file(path, path_policy=path_policy, purpose="analysis.baseline.summary_json")
 
 
 def _prepare_analysis_run_config(
@@ -429,7 +422,7 @@ def run_sensitivity_runs(
 ) -> dict[str, Any]:
     from sim.execution.campaign_retention import compact_iteration_result, policy_from_config
     from sim.execution.metrics import closest_approach_from_run_payload
-    from sim.execution.workers import restore_env_vars, run_mc_iteration_from_dict, set_parallel_worker_thread_limits
+    from sim.execution.workers import run_mc_iteration_from_dict, set_parallel_worker_thread_limits
     from sim.reporting.sensitivity import analysis_metric_specs
 
     parallel_enabled = bool(cfg.analysis.execution.parallel_enabled)
@@ -526,6 +519,7 @@ def run_sensitivity_runs(
                         except ThreadCampaignBackendUnavailable:
                             raise
                         except Exception as exc:
+                            _raise_if_cancellation(exc)
                             if not continue_on_error:
                                 raise
                             completed[idx] = _failed_sensitivity_run(idx, exc)
@@ -578,7 +572,6 @@ def run_sensitivity_runs(
                     "Parallel sensitivity cancellation transport is unavailable; falling back to serial execution: %s",
                     exc,
                 )
-                manager = None
                 progress_queue = None
                 cancel_event = None
                 raise
@@ -622,6 +615,7 @@ def run_sensitivity_runs(
                             except _PARALLEL_FUTURE_TRANSPORT_ERRORS:
                                 raise
                             except Exception as exc:
+                                _raise_if_cancellation(exc)
                                 if not continue_on_error:
                                     raise
                                 completed[idx] = _failed_sensitivity_run(idx, exc)
@@ -649,24 +643,23 @@ def run_sensitivity_runs(
                     raise
                 else:
                     executor.shutdown(wait=True, cancel_futures=False)
+        except TimeoutError:
+            # An expired campaign deadline is not a process startup failure.
+            raise
         except _PARALLEL_STARTUP_ERRORS as exc:
             parallel_active = False
             parallel_fallback_reason = format_parallel_fallback_reason(exc)
             logger.warning("Parallel sensitivity analysis unavailable, falling back to serial execution: %s", exc)
         finally:
-            step_callback, batch_progress_callback = _drain_parallel_progress_events(
-                progress_queue,
-                step_callback=step_callback,
-                batch_progress_callback=batch_progress_callback,
-                callback_label="analysis",
-            )
-            if manager is not None:
-                try:
-                    manager.shutdown()
-                except Exception:
-                    pass
-            restore_env_vars(thread_env_prev)
-            restore_hierarchical_worker_env(hierarchy_env_prev)
+            try:
+                step_callback, batch_progress_callback = _drain_parallel_progress_events(
+                    progress_queue,
+                    step_callback=step_callback,
+                    batch_progress_callback=batch_progress_callback,
+                    callback_label="analysis",
+                )
+            finally:
+                _shutdown_campaign_transport(manager, thread_env_prev, hierarchy_env_prev)
 
     if not parallel_active:
         completed_count = 0
@@ -708,6 +701,7 @@ def run_sensitivity_runs(
                         output_dir, iteration, completed[iteration], config_hash_by_idx.get(iteration, "")
                     )
             except Exception as exc:
+                _raise_if_cancellation(exc)
                 if not continue_on_error:
                     raise
                 completed[iteration] = _failed_sensitivity_run(iteration, exc)
@@ -793,17 +787,21 @@ def run_sensitivity_analysis(
             raise ValueError("analysis.baseline.mode=file requires analysis.baseline.summary_json.")
         if not bpath.is_file():
             raise FileNotFoundError(f"Sensitivity baseline summary not found: {bpath}")
-        baseline_payload = _load_json_file(bpath)
+        baseline_payload = _load_json_file(bpath, path_policy=path_policy)
         if baseline_payload is None:
             raise ValueError(f"Sensitivity baseline summary is not a valid JSON object: {bpath}")
-        baseline_summary = dict(baseline_payload.get("summary", baseline_payload.get("run", {})) or {})
-        if not baseline_summary:
+        baseline_summary = baseline_payload.get("summary", baseline_payload.get("run"))
+        if "summary" not in baseline_payload and "run" not in baseline_payload:
+            # master_run_summary.json is the summary itself.
+            if {"duration_s", "samples"} <= baseline_payload.keys():
+                baseline_summary = baseline_payload
+        if not isinstance(baseline_summary, dict) or not baseline_summary:
             raise ValueError(f"Sensitivity baseline contains no summary/run object: {bpath}")
         baseline = {
             "source": "file",
             "path": str(bpath),
             "summary": baseline_summary,
-            "metrics": extract_analysis_metrics(baseline_payload, metric_specs),
+            "metrics": extract_analysis_metrics({**baseline_payload, "summary": baseline_summary}, metric_specs),
         }
     elif baseline_mode == "run" or (baseline_mode == "none" and bool(cfg.analysis.baseline.enabled)):
         baseline_root = deepcopy(root)
@@ -817,7 +815,12 @@ def run_sensitivity_analysis(
 
             configure_iteration(baseline_root)
             baseline_root["outputs"]["review"] = {"enabled": False}
-        baseline_payload = _run_single_config(scenario_config_from_dict(baseline_root))
+        baseline_cfg = scenario_config_from_dict(
+            baseline_root,
+            source_path=config_path if path_policy is not None else None,
+            path_policy=path_policy,
+        )
+        baseline_payload = _run_single_config(baseline_cfg)
         baseline = {
             "source": "run",
             "output_dir": str(outdir / "sensitivity_baseline"),
@@ -872,7 +875,11 @@ def run_sensitivity_analysis(
         sensitivity_result.get("hierarchical_execution", {}) or {}
     )
     agg["parallel_backend"] = parallel_backend
-    from sim.execution.campaign_retention import policy_from_config, retire_iteration_review, write_campaign_dataset
+    from sim.execution.campaign_retention import (
+        retire_iteration_review,
+        verify_retained_review,
+        write_campaign_dataset,
+    )
 
     retention_policy = policy_from_config(root)
     if retention_policy:
@@ -885,8 +892,8 @@ def run_sensitivity_analysis(
                          or iteration in retention_policy.get("full_iterations", [])
                          or bool(retention_policy.get("full_on_failure", False) and run["status"] != "completed"))
             review_path = run_dir / "review" / "run.sqlite"
-            if keep_full and run["status"] == "completed" and not review_path.is_file():
-                raise FileNotFoundError(f"Retained full campaign review store missing: {review_path}")
+            if keep_full and run["status"] == "completed":
+                verify_retained_review(review_path, result)
             if not keep_full:
                 retire_iteration_review(
                     run_dir, expected_sha256=dict(result.get("retained_evidence", {}) or {}).get("source_review_sha256")

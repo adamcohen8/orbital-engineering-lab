@@ -1,10 +1,14 @@
 # Spacecraft thermal and electrical resources
 
-OEL ONP satellites can opt into `specs.thermal` and `specs.power` independently.
+For named loads, thermal operating limits, throttling, suspension, restart and
+heater accounting, see [resource controls](resource-controls.md).
+
+Earth-centered ONP satellites and rockets can enable `specs.thermal` and
+`specs.power` independently.
 These are deterministic simulation-truth models, not received telemetry,
 sensors, navigation estimates, or an operator-training interface. Disabled
-models leave the mechanical stepping path unchanged. The default thermal model
-uses one body temperature. Select the [conductive thermal network](#conductive-thermal-network)
+models leave the mechanical stepping path unchanged. The default satellite thermal
+model uses one body temperature. Rockets require a network for thermal modeling. Select the [conductive thermal network](#conductive-thermal-network)
 to resolve individual component temperatures.
 
 See [`configs/spacecraft_resources_demo.yaml`](../../configs/spacecraft_resources_demo.yaml)
@@ -91,8 +95,13 @@ assumptions, not weather-, geography-, or season-resolved Earth products.
 Solar absorptivity applies to direct and reflected shortwave light. IR
 emissivity also supplies IR absorptivity under a gray-surface approximation.
 Emission uses total exposed radiating area and a negligible deep-space
-background. This scalar model treats the body as isothermal. Atmospheric convection,
-reentry heating coupling and heater control are outside its scope.
+background. This scalar model treats the body as isothermal. Atmospheric
+convection and heater control remain outside its scope. An opt-in
+trajectory-to-thermal coupling can route the existing Sutton--Graves
+atmospheric heat-rate diagnostic into a declared thermal area or network face.
+This coupling uses the same atmospheric model and relative-velocity convention
+as aerodynamic diagnostics. It is a prescribed surface heat input and does not
+model ablation, catalytic chemistry, or material loss.
 
 Orbit and attitude advance on resource substeps bounded by the smaller enabled
 `max_step_s`. Forcing is evaluated at midpoint position and sign-corrected
@@ -102,6 +111,91 @@ first-order method trades accuracy for stability; reduce `max_step_s` and
 increase Earth quadrature order to demonstrate convergence for a study.
 
 ## Electrical balance and thermal coupling
+
+### Trajectory atmospheric heating coupling
+
+The coupling is disabled by default. Enable it under the thermal model and
+enable the shared aerodynamic-heating diagnostic in the scenario dynamics:
+
+```yaml
+simulator:
+  dynamics:
+    orbit:
+      drag: true
+    aerodynamic_heating:
+      enabled: true
+      object_ids: [spacecraft]
+  environment:
+    atmosphere_model: ussa1976
+objects:
+  spacecraft:
+    specs:
+      numeric_backend: python
+      aero:
+        drag_area_m2: 1.0
+        cd: 2.2
+        nose_radius_m: 0.5
+      thermal:
+        enabled: true
+        # External heat ports currently use the reference Python backend.
+        # Set numeric_backend at the object specs level.
+        atmospheric_heating:
+          enabled: true
+          area_m2: 0.2
+```
+
+For a conductive thermal network, choose exactly one destination. Use `face_id`
+to route heat to one declared surface; its declared `area_m2` supplies the
+absorbing area. Or use a `node_id` plus `area_m2` to route the heat directly to
+that node. A scalar thermal model uses only `area_m2`. The
+coupled resource path records `atmospheric_heat_rate_w_m2`,
+`atmospheric_heat_w`, `atmospheric_heat_energy_j`, and
+`atmospheric_heat_load_j_m2` in the resource history. The area and absorption
+fraction are explicit so the diagnostic's heat flux is not silently counted as
+vehicle-wide heat.
+
+For a distributed fixed-mass TPS model, a network may declare `receivers`
+instead of one destination. Each receiver names a face or a node, has a
+positive `weight`, and may set its own `absorption_fraction`. Set
+`distribution_model: normal_incidence` to weight exposed faces by the
+air-relative incoming-flow angle. `angle_exponent` controls that weighting.
+`regime_factors` may provide declared multipliers for `subsonic`, `transonic`,
+`supersonic`, and `hypersonic` flow. The selected regime and capture fraction
+are recorded in each resource row. Receiver powers retain those factors and
+their sum is the vehicle atmospheric heat ledger exactly. This is a fixed-mass, non-ablating engineering
+model. It does not supply a boundary-layer solution, surface chemistry,
+catalytic recombination, or material loss.
+
+`sim.spacecraft_resources.entry.demo_specs()` returns an eight-node illustrative
+lifting-body network with nose, leading-edge, windward, leeward, structure, and
+avionics zones. Its properties are assumptions and do not qualify a flight
+vehicle.
+
+These fields are retained in `spacecraft_resources.json`, CSV, and the
+`spacecraft_resources` review table. The initial row starts cumulative energy
+and per-area load at zero; the interval heat-rate and absorbed-power fields
+remain unevaluated until the first accepted resource interval. Use the saved
+review queries `spacecraft_atmospheric_heating_timeline` or
+`spacecraft_atmospheric_heating_extrema`, or the typed scientific quantities
+`resource_atmospheric_heat_rate_w_m2`, `resource_atmospheric_heat_w`,
+`resource_atmospheric_heat_energy_j`, and
+`resource_atmospheric_heat_load_j_m2`.
+
+The runtime validates the model dependencies and checks each resource interval. The atmosphere diagnostic is evaluated at the resource substep
+midpoint, and its energy contribution is recorded once in the thermal balance.
+The existing aerodynamic-heating history remains a diagnostic view of the
+same trajectory. It is not added again as a second thermal source.
+
+The current native resource ABI does not accept external heat ports. Coupled
+resource specifications must set `numeric_backend: python`. Uncoupled models
+can continue to use the native backend. The default absorption fraction is
+1.0. The coefficient and fallback nose radius come from the scenario reentry
+model. An explicit receiver `heat_rate_coefficient` overrides that coefficient
+for the thermal input only. An explicit vehicle nose radius takes precedence
+over the scenario default. See [physical model coupling](../physical-model-coupling.md)
+for the energy balance and limitations.
+
+### Electrical generation
 
 Each fixed, one-sided panel generates `S * sunlit_fraction * area *
 max(0, normal dot Sun_direction) * cell_efficiency`. Generation reported at the
@@ -141,8 +235,15 @@ electrical load there. The electrical panel model excludes panel temperature and
 - `StateTruth.resource_state` contains the optional physical state and ledger.
 - `SimulationSnapshot.spacecraft_resources` exposes per-object truth snapshots.
 - Completed payloads contain `spacecraft_resources` histories.
+- When a controlled resource owner emits sparse transitions or a fixed-plan
+  assessment, payloads may also contain `spacecraft_resource_records`. These
+  records retain event, per-load, limit, activity, and thermal-link evidence
+  independently of output sample cadence.
 - Saved runs with models enabled write `spacecraft_resources.json` and
   `spacecraft_resources.csv`, including when full-log JSON is disabled.
+- Resource records are written to `spacecraft_resource_records.json` and to
+  additive review tables named `resource_events`, `resource_loads`,
+  `resource_limits`, `resource_activities`, and `resource_link_flows`.
 - Enabled review stores include a `spacecraft_resources` table and schema
   sidecar entries, including compact review mode.
 
@@ -152,6 +253,12 @@ averages over the dashboard or output cadence. The initial row contains state
 and zero cumulative energy, with unevaluated rates absent/null. Cumulative
 `*_energy_j` fields integrate every resource substep so coarse output does not
 lose the energy ledger. Thermal and bus power balance residuals are retained.
+
+Sparse load and link rows use the same endpoint `time_s` plus
+`interval_start_s`, so a dynamics output step that contains multiple accepted
+resource substeps remains reviewable. Per-load rows include requested,
+enabled, served, withheld, unmet, heat, and cumulative energy fields; link
+rows retain signed `heat_w` and its interval-integrated `heat_energy_j`.
 
 Example read-only review query:
 
@@ -165,7 +272,32 @@ These outputs deliberately do not inject perfect resource knowledge into
 flight software or ground estimation. Sensor and downlink models can consume
 them through a separately specified observation boundary.
 
-The initial scope is Earth-centered ONP satellite propagation. OGP and CR3BP
+Use the saved queries `spacecraft_resource_event_timeline`,
+`spacecraft_resource_load_timeline`, `spacecraft_resource_limit_timeline`,
+`spacecraft_resource_activity_timeline`, and
+`spacecraft_resource_link_flow_timeline` to inspect these sparse products.
+Older stores omit the tables and remain readable. A control transition is
+associated with its committed event time. It is not inferred at an earlier
+sample merely because a later row contains the control state.
+
+## Earth rockets
+
+The [rocket example](entry-aero.md#earth-rockets) combines a battery, a
+protected instrument and atmospheric heat on a separate skin node. Power
+alone can track panels, loads, battery state and unmet demand. When combining
+power and a thermal network, declare `network.load_node`. The optional
+`network.loss_node` defaults to it. Use `specs.numeric_backend: python` for
+active controls and atmospheric coupling independently of the rocket dynamics
+backend.
+
+The retained rocket owns its resource history from the pad through flight.
+Stage changes do not transfer battery or thermal state to detached vehicles
+or deployed payloads. Electrical protection acts on declared loads only.
+It does not shut down propulsion or change guidance.
+
+## Continuation limits
+
+OGP and CR3BP
 resource configurations are rejected. Existing interchange continuation
 materializers reject resource-enabled objects rather than silently resetting
 temperature and battery state; a versioned resource-state handoff is future work.
@@ -237,6 +369,96 @@ FROM spacecraft_thermal_nodes
 WHERE object_id = 'spacecraft' AND node_id = 'radiator'
 ORDER BY time_s;
 ```
+
+## Non-ablating material nodes and prescribed surface heating
+
+The [instrument heater example](../../configs/thermal_material_pulse.yaml) applies a
+known heater pulse to a housing, conducts heat through a spacer into its mount,
+and continues through cooldown. The masses and properties are illustrative.
+One node represents one bulk temperature. Several connected nodes can represent
+layers or cells within a single solid. A cell average represents the material
+inside that cell. Resolving an exposed face or a bondline requires an appropriate
+discretization and a spatial convergence check.
+
+Each entry in `network.materials` supplies `specific_heat_j_kg_k`,
+`conductivity_w_m_k`, optional `density_kg_m3`, and optional `source` text.
+A node references a material by name and specifies either `mass_kg` or
+`volume_m3`. A volume requires a material density. An explicitly specified
+`heat_capacity_j_k` remains available for lumped components.
+Specific heat and conductivity accept a positive number or a table of
+`{temperature_k, value}` rows in strictly increasing temperature order.
+Property values can rise or fall. The model interpolates linearly,
+integrates specific heat across all crossed intervals, and rejects a converged
+temperature outside a property's table. Supply property data over the expected
+temperature range. Material mass stays fixed throughout the simulation.
+
+A material-to-material link can specify `area_m2`, `from_distance_m`,
+`to_distance_m`, and optional `contact_resistance_k_w`. Each distance runs
+from the node center to the interface. The two material resistances and the
+contact resistance add in series. Explicit `conductance_w_k` links can join
+any pair of nodes. At each substep all links transfer equal and opposite heat
+between their endpoints. The aggregate temperature uses instantaneous heat
+capacity weights, while the stored energy uses integrated heat capacity.
+
+A named face can receive an `applied_flux_schedule` of
+`{time_s, flux_w_m2}` pairs. Flux is **net applied power per physical area**
+from the prescribed heat source. The solver multiplies it by face area once.
+Solar absorption, Earth irradiation, and thermal emission retain their own
+energy terms. Flux begins at zero and each scheduled value holds until the
+next change. Add a final zero to end the pulse. The integrator splits intervals
+at each change, including between saved samples. Atmospheric heating diagnostics
+are independent of this prescribed source.
+
+A launch vehicle carries the network on the retained vehicle across pad hold,
+liftoff, and stage changes. Use nodes for parts that stay with that vehicle.
+Thermal subdivisions interpolate position and attitude between mechanical step
+endpoints. The thermal calculation does not alter propulsion, mass, guidance,
+or stage mechanics. Near an ellipsoidal launch pad inside the Earth radiation
+model's spherical reference radius, the Earth view uses its surface limit.
+The eclipse calculation uses the surface of the configured shadow model for
+a pad at or below that surface, preserving local day and night.
+This network models applied heating, internal heat, conduction, and radiation.
+It omits ambient-air convection, ground contact, and thermal transfer between
+separating bodies.
+
+The JSON and CSV histories and the SQLite review tables use the same object,
+time, node, and face identities. With materials or a scheduled face, each node
+records stored and applied power and its running peak temperature and time.
+Peak tracking starts at activation and includes accepted thermal substep
+endpoints. Rates on saved rows describe the final subinterval. Use cumulative
+`applied_heat_energy_j` to measure total deposited energy when samples are sparse.
+Each scheduled face also records its own `applied_heat_energy_j` in
+`spacecraft_thermal_faces`. It starts at zero at activation and accumulates
+through every thermal subinterval, including changes between saved samples.
+JSON and CSV expose the same value as `thermal_face.<face_id>.applied_heat_energy_j`.
+Restarting from an older state that supplies only a vehicle total leaves the
+individual face totals unavailable for that history.
+If a termination event falls between saved samples, the thermal history can
+end at the preceding sample. Check the row timestamp when reporting a peak.
+
+```sql
+SELECT node_id, peak_temperature_k, peak_time_s
+FROM spacecraft_thermal_nodes
+WHERE object_id = 'launch_vehicle'
+  AND time_s = (SELECT MAX(time_s) FROM spacecraft_thermal_nodes WHERE object_id = 'launch_vehicle')
+ORDER BY peak_time_s;
+```
+
+Verification in `sim/tests/test_thermal_materials.py` includes exact pulse
+energy with tabulated specific heat, two-material contact resistance, a
+closed-form slab diffusion transient, independent integration with variable
+conductivity, and rocket and satellite artifact parity. These establish
+numerical behavior for fixed-mass solids.
+
+A separate room-temperature bench comparison uses the 3.12 mm copper coupon
+from Parker et al. OEL uses the paper's independent handbook property values
+and an ideal short surface pulse. At 32 cells, the rear cell reaches half of
+its final temperature rise at 12.10 ms. The authors' reported half-rise
+diffusivity implies 11.84 ms using their equation (7). The timing difference
+is 2.3%, within the selected 5% comparison tolerance. Halving cell width and
+timestep changes the answer by 0.23%. Pulse amplitude is normalized for this
+timing comparison. Absolute flight temperatures and multi-material assembly
+response require separate measurements. [Parker et al., Tables I and II](https://doi.org/10.1063/1.1728417).
 
 ## Scheduled electrical load
 

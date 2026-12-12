@@ -370,3 +370,50 @@ def test_avoidance_candidate_is_targeted_repropagated_and_secondarily_rescreened
         adverse_candidate["assessment"]["closest_approach"]["miss_distance_km"]
         < adverse_evidence["baseline"]["closest_approach"]["miss_distance_km"]
     )
+
+
+def test_initial_impulse_preserves_both_sides_of_state() -> None:
+    initial = [7000.0, 0.0, 0.0, 0.0, 7.546, 0.0]
+    history = propagate_history(
+        initial, 10.0, PropagationSettings.from_mapping({"step_s": 10.0, "integrator": "rk4"}),
+        burn_time_s=0.0, burn_frame="eci", delta_v_m_s=[100.0, 0.0, 0.0],
+    )
+    assert interpolate_history(history, 0.0, side="left") == pytest.approx(initial)
+    assert interpolate_history(history, 0.0, side="right")[3] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.0e-8])
+def test_tca_stationary_roots_are_independent_of_distance_scale(scale: float) -> None:
+    history = StateHistory.from_arrays([0.0, 1.0], scale * np.array([
+        [1, 0, 0, -2, 0, 0], [-1, 0, 0, -2, 0, 0]
+    ]))
+    reference = StateHistory.from_arrays([0.0, 1.0], np.zeros((2, 6)))
+    result = refine_time_of_closest_approach(history, reference, numeric_backend="python")
+    assert result["time_s"] == pytest.approx(0.5)
+    assert result["miss_distance_km"] == pytest.approx(0.0, abs=scale * 1e-14)
+
+
+@pytest.mark.parametrize("offset", [0.0, 1.0e-6])
+def test_encounter_frame_handles_nearly_parallel_vectors(offset: float) -> None:
+    geometry = encounter_frame([7000.0 + offset, 7000.0, 7000.0], [1.0, 1.0, 1.0])
+    assert geometry["orthonormality_max_abs_error"] < 1e-14
+    assert np.linalg.norm(geometry["plane_miss_km"]) == pytest.approx(offset * math.sqrt(2 / 3), abs=5e-12)
+
+
+def test_projection_rejects_nonfinite_normal() -> None:
+    basis = np.eye(3)
+    basis[2, 2] = np.nan
+    with pytest.raises(ConjunctionProbabilityError, match="orthonormal"):
+        project_combined_covariance(np.eye(6), np.eye(6), basis)
+
+
+def test_burn_just_after_sample_does_not_shift_orbit_before_its_epoch() -> None:
+    settings = PropagationSettings.from_mapping({"step_s": 10.0, "integrator": "rk4"})
+    burn_time = 10.0 + 5e-11
+    history = propagate_history(
+        [7000.0, 0.0, 0.0, 0.0, 7.546, 0.0], 30.0, settings,
+        burn_time_s=burn_time, burn_frame="eci", delta_v_m_s=[100.0, 0.0, 0.0],
+    )
+    assert burn_time in history.times_s
+    assert interpolate_history(history, 10.0, side="left") == pytest.approx(interpolate_history(history, 10.0))
+    assert interpolate_history(history, burn_time)[3] - interpolate_history(history, burn_time, side="left")[3] == pytest.approx(0.1)

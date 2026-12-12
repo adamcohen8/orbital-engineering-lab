@@ -120,6 +120,8 @@ def ingest_relative_ric_state(
     oid = _clean_id(object_id, "object_id")
     ref = _clean_id(reference_id, "reference_id")
     frame_value = _ric_frame(frame)
+    if isinstance(state, (str, bytes, Mapping)):
+        raise ValueError("relative RIC state must contain exactly six numeric values.")
     values = list(state)
     if len(values) != 6:
         raise ValueError("relative RIC state must contain exactly six numeric values.")
@@ -202,6 +204,8 @@ def ingest_ephemeris_object_set(
     out: dict[str, Any] = {}
     for raw_oid, raw_obj in dict(objects or {}).items():
         oid = _clean_id(str(raw_oid), "object_id")
+        if oid in out:
+            raise ValueError(f"duplicate object_id {oid!r} after ephemeris identifier normalization.")
         item = dict(raw_obj or {})
         item_source_metadata = {
             **dict(source_metadata or {}),

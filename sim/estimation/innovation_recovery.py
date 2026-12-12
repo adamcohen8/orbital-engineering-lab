@@ -135,7 +135,10 @@ class FullStateInnovationRecovery:
         pending = self.pending
         if pending is not None and not _same_belief(belief, pending.expected):
             pending = None  # External corrections, covariance edits and replaced tracks invalidate history.
-        if pending is not None and float(t_s) - pending.last_measurement_t_s > cfg.max_gap_s:
+        # The gap is between acquisitions. Output latency may carry the
+        # posterior past the deadline even for a timely observation.
+        epoch = float(t_s if measurement is None else measurement.t_s)
+        if pending is not None and epoch - pending.last_measurement_t_s > cfg.max_gap_s:
             pending = None
         if measurement is None:
             if pending is not None:
@@ -153,7 +156,6 @@ class FullStateInnovationRecovery:
             self.reset()
             return raw
 
-        epoch = float(measurement.t_s)
         if pending is not None and epoch <= pending.last_measurement_t_s:
             raise ValueError("innovation recovery requires strictly increasing measurement epochs.")
         r = _measurement_covariance(estimator)

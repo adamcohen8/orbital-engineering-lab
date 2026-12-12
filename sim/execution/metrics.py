@@ -228,6 +228,15 @@ def normalize_study_metric_specs(raw_metrics: list[Any] | tuple[Any, ...] | None
     return specs
 
 
+def _metric_paths_need_payload(paths: list[str]) -> bool:
+    for metric_path in paths:
+        if metric_path.startswith("payload."):
+            return True
+        if metric_path in {"derived.final_altitude_km_min", "derived.final_altitude_km_max"}:
+            return True
+    return False
+
+
 def _numeric_values(values: list[Any]) -> np.ndarray:
     out: list[float] = []
     for value in values:
@@ -352,10 +361,10 @@ def _compare_gate(actual: Any, op: str, expected: Any) -> bool:
         return actual == expected
     if op_norm in {"!=", "<>", "ne"}:
         return actual != expected
-    if op_norm in {"in"}:
-        return actual in list(expected or []) if isinstance(expected, (list, tuple, set)) else False
-    if op_norm in {"not_in", "not in"}:
-        return actual not in list(expected or []) if isinstance(expected, (list, tuple, set)) else True
+    if op_norm in {"in", "not_in", "not in"}:
+        if not isinstance(expected, (list, tuple, set)):
+            raise ValueError(f"Study metric gate {op!r} requires a list of values.")
+        return actual in expected if op_norm == "in" else actual not in expected
     actual_num = _coerce_gate_value(actual)
     expected_num = _coerce_gate_value(expected)
     if not isinstance(actual_num, (int, float)) or isinstance(actual_num, bool):

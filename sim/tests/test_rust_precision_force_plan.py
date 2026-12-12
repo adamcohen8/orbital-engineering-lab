@@ -122,6 +122,26 @@ def test_zero_radiation_skips_missing_frame_and_ephemeris_resources():
     np.testing.assert_array_equal(result, reference.propagate(X, 10., 0., np.zeros(3), {}, CTX))
 
 
+def test_precision_source_checks_only_gate_immutable_tables():
+    from sim.dynamics.orbit import rust_precision_force_plan as precision
+
+    def base(time, state):
+        return [0.0] * 19
+
+    forces = [SchwarzschildAcceleration()]
+    with patch.object(precision, "Path", side_effect=AssertionError("unexpected source lookup")):
+        ordinary = precision.wrap_stages(base, forces, ENV, CTX)
+    assert not hasattr(ordinary, "_oel_time_only_key")
+    sampled = precision.wrap_stages(base, forces, ENV, CTX, immutable_resources=())
+    assert sampled._oel_time_only_resources == ()
+    assert sampled._oel_time_only_key[0] is base
+    assert ordinary(1.0, X) == sampled(1.0, X)
+    with patch.object(precision, "resolve_sun_moon_positions"):
+        hooked = precision.wrap_stages(base, forces, ENV, CTX, immutable_resources=())
+    assert not hasattr(hooked, "_oel_time_only_key")
+    assert ordinary(1.0, X) == hooked(1.0, X)
+
+
 def test_context_refresh_and_speculative_signature_bind_model_settings():
     forces = models()
     prop = OrbitPropagator(numeric_backend="rust", plugins=forces)

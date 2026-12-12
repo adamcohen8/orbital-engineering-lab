@@ -308,11 +308,26 @@ where
     let mut info = StepInfo::default();
     let mut steps = 0;
 
+    // Accumulating epochs can round the last stage beyond a strict provider
+    // boundary. Limit the callback epoch, keeping the integrated width intact.
+    let mut bounded_derivative = |time: f64, state| derivative(time.min(t_end), state);
+    let rounding_scale = f64::EPSILON * dt_s;
     while remain > 0.0 && steps < 4096 {
         h = h.min(remain);
+        let tail = remain - h;
+        let trial_end = t + h;
+        // Budget one rounding error per subtraction. Only fold in a tail
+        // that cannot advance the clock within the requested interval.
+        if tail > 0.0
+            && tail <= rounding_scale * (info.accepted_steps + 1) as f64
+            && trial_end > t
+            && (trial_end >= t_end || trial_end + tail == trial_end)
+        {
+            h = remain;
+        }
         let (next, err) = match method {
-            Method::Rkf78 => rkf78_step(xk, t, h, &mut derivative)?,
-            Method::Dopri5 => dopri5_step(xk, t, h, &mut derivative)?,
+            Method::Rkf78 => rkf78_step(xk, t, h, &mut bounded_derivative)?,
+            Method::Dopri5 => dopri5_step(xk, t, h, &mut bounded_derivative)?,
         };
         if next
             .iter()
@@ -367,6 +382,49 @@ where
     }
     info.suggested_next_step_s = Some(h);
     Ok((xk, info))
+}
+
+#[cfg(test)]
+mod endpoint_tests {
+    use super::*;
+
+    #[test]
+    fn decimal_steps_include_the_entire_last_interval() {
+        for method in [Method::Rkf78, Method::Dopri5] {
+            for (start, first, duration, count) in [
+                (100.0, 0.09, 0.27, 2),
+                (100.0, 0.47, 3.29, 3),
+                (100.0, 0.03, 0.45, 4),
+                (1000.0, 0.1, 0.3, 2),
+                (0.0, 0.47, 3.29, 3),
+                (0.0, 1.0, 1.0 + f64::EPSILON, 2),
+            ] {
+                let (out, info) = integrate_adaptive(
+                    [0.0],
+                    start,
+                    duration,
+                    1e-9,
+                    1e-7,
+                    Some(first),
+                    method,
+                    |time, _| {
+                        assert!((start..=start + duration).contains(&time));
+                        Ok([1.0])
+                    },
+                )
+                .unwrap();
+                let mut expected_final = duration;
+                let mut width = first;
+                for _ in 1..count {
+                    expected_final -= width;
+                    width *= 2.0;
+                }
+                assert_eq!(info.accepted_steps, count);
+                assert_eq!(info.final_step_s, Some(expected_final));
+                assert!((out[0] - duration).abs() < 2e-15);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

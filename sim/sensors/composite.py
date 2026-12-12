@@ -32,6 +32,6 @@ class CompositeSensorModel(SensorModel):
         if not parts or len(parts) != len(self.sensors):
             return None
         sample_time = sample_times[0]
-        if any(abs(sample_t - sample_time) > self.time_tolerance_s for sample_t in sample_times[1:]):
+        if not np.all(np.isfinite(sample_times)) or max(sample_times) - min(sample_times) > self.time_tolerance_s:
             return None
         return Measurement(vector=np.concatenate(parts), t_s=sample_time)

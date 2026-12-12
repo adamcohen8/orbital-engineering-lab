@@ -114,6 +114,27 @@
         }
       }
     },
+    "trajectoryEvent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["event_id", "object_id", "sample_index", "time_s", "kind", "frame", "pre_state_eci", "post_state_eci", "delta_v_eci_m_s"],
+      "properties": {
+        "event_id": {"$ref": "#/$defs/nonempty"},
+        "object_id": {"$ref": "#/$defs/nonempty"},
+        "sample_index": {"type": "integer", "minimum": 0},
+        "time_s": {"type": "number"},
+        "kind": {"$ref": "#/$defs/nonempty"},
+        "frame": {"$ref": "#/$defs/nonempty"},
+        "pre_state_eci": {"type": "array", "minItems": 6, "maxItems": 6, "items": {"type": "number"}},
+        "post_state_eci": {"type": "array", "minItems": 6, "maxItems": 6, "items": {"type": "number"}},
+        "delta_v_eci_m_s": {
+          "oneOf": [
+            {"type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"}},
+            {"type": "null"}
+          ]
+        }
+      }
+    },
     "history": {
       "type": "object",
       "additionalProperties": false,
@@ -139,6 +160,12 @@
           "minItems": 2,
           "maxItems": 200000,
           "items": {"$ref": "#/$defs/historySample"}
+        },
+        "frame_model": {"$ref": "#/$defs/nonempty"},
+        "time_scale_model": {"$ref": "#/$defs/nonempty"},
+        "max_gap_s": {"type": "number", "exclusiveMinimum": 0},
+        "events": {
+          "type": "array", "items": {"$ref": "#/$defs/trajectoryEvent"}
         }
       }
     },

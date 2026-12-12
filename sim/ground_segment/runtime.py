@@ -110,32 +110,41 @@ class GroundSegment:
         packets = deepcopy(list(packets))
         for p in packets:
             self._validate_packet(p, now)
+        # Publish a whole receiver epoch together. An estimator failure for
+        # any object must leave even the other objects at the previous epoch.
+        # Updates replace beliefs and packet rows, so only copy the maps.
+        posterior = self.posterior.copy()
+        predicted = self.predicted.copy()
+        last_tracking = self.last_tracking.copy()
+        last_assimilated = self.last_assimilated.copy()
+        tracking_by_object = {oid: rows.copy() for oid, rows in self.tracking.items()}
+        telemetry_by_object = {oid: rows.copy() for oid, rows in self.telemetry.items()}
         audits = []
         received_channels = set()
         for p in sorted(packets, key=lambda p: (p["received_time_s"], p["time_s"], p["station_id"])):
             oid, epoch = p["object_id"], p["time_s"]
             status = "accepted"
             if p["kind"] == "tracking":
-                belief = self.posterior.get(oid)
-                previous = self.last_tracking.get((oid, p["station_id"]), -np.inf)
+                belief = posterior.get(oid)
+                previous = last_tracking.get((oid, p["station_id"]), -np.inf)
                 if epoch <= previous:
                     status = "duplicate_or_out_of_order"
                 elif belief is None:
                     status = "no_prior"
-                    self.last_tracking[(oid, p["station_id"])] = epoch
+                    last_tracking[(oid, p["station_id"])] = epoch
                 elif epoch < belief.last_update_t_s:
                     status = "older_than_posterior"
                 else:
-                    self.posterior[oid] = self.estimator.update(belief, p["data"], self.stations[p["station_id"]])
-                    self.predicted.pop(oid, None)
-                    self.last_assimilated[oid] = {
+                    posterior[oid] = self.estimator.update(belief, p["data"], self.stations[p["station_id"]])
+                    predicted.pop(oid, None)
+                    last_assimilated[oid] = {
                         "measurement_time_s": epoch,
                         "received_time_s": p["received_time_s"],
                         "station_id": p["station_id"],
                     }
-                    self.last_tracking[(oid, p["station_id"])] = epoch
+                    last_tracking[(oid, p["station_id"])] = epoch
             else:
-                held = self.telemetry.setdefault(oid, {})
+                held = telemetry_by_object.setdefault(oid, {})
                 accepted = False
                 for channel, value in p["data"].items():
                     if channel not in held or epoch > held[channel]["measurement_time_s"]:
@@ -150,7 +159,7 @@ class GroundSegment:
                 if not accepted:
                     status = "duplicate_or_out_of_order"
             if p["kind"] == "tracking" and status in {"accepted", "no_prior"}:
-                self.tracking.setdefault(oid, {})[p["station_id"]] = {
+                tracking_by_object.setdefault(oid, {})[p["station_id"]] = {
                     "measurement_time_s": epoch,
                     "received_time_s": p["received_time_s"],
                     "data": deepcopy(p["data"]),
@@ -160,10 +169,10 @@ class GroundSegment:
         states = {}
         for oid in sorted(self.objects):
             orbit = None
-            if oid in self.posterior:
-                b = self.estimator.predict(self.predicted.get(oid, self.posterior[oid]), now)
-                self.predicted[oid] = b
-                epoch = self.posterior[oid].last_update_t_s
+            if oid in posterior:
+                b = self.estimator.predict(predicted.get(oid, posterior[oid]), now)
+                predicted[oid] = b
+                epoch = posterior[oid].last_update_t_s
                 orbit = {
                     "state": b.state.tolist(),
                     "covariance": b.covariance.tolist(),
@@ -176,7 +185,7 @@ class GroundSegment:
                     "units": "km, km/s",
                     "prediction_model": "two_body",
                 }
-            telemetry = deepcopy(self.telemetry.get(oid, {}))
+            telemetry = deepcopy(telemetry_by_object.get(oid, {}))
             for channel, row in telemetry.items():
                 row.update(
                     age_s=now - row["measurement_time_s"],
@@ -184,9 +193,9 @@ class GroundSegment:
                     status="received" if (oid, channel) in received_channels else "held",
                 )
             if orbit is not None:
-                orbit["source"] = "tracking" if oid in self.last_assimilated else "configured_prior"
-                orbit["last_measurement"] = deepcopy(self.last_assimilated.get(oid))
-            tracking = deepcopy(self.tracking.get(oid, {}))
+                orbit["source"] = "tracking" if oid in last_assimilated else "configured_prior"
+                orbit["last_measurement"] = deepcopy(last_assimilated.get(oid))
+            tracking = deepcopy(tracking_by_object.get(oid, {}))
             for row in tracking.values():
                 row.update(
                     age_s=now - row["measurement_time_s"],
@@ -194,6 +203,9 @@ class GroundSegment:
                 )
             states[oid] = {"orbit": orbit, "telemetry": telemetry, "tracking": tracking}
         snapshot = {"time_s": now, "contacts": deepcopy(contacts or {}), "objects": states, "packets": audits}
+        self.posterior, self.predicted = posterior, predicted
+        self.last_tracking, self.last_assimilated = last_tracking, last_assimilated
+        self.tracking, self.telemetry = tracking_by_object, telemetry_by_object
         self.time_s = now
         self.history.append(snapshot)
         return deepcopy(snapshot)

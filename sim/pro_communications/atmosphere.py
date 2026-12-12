@@ -488,14 +488,10 @@ def p618_14_rain_attenuation(
     if not np.any(active):
         return result
     theta = np.deg2rad(elevation)
-    delta_height = rain_height - station_height
-    earth_radius = 8500.0
-    high = elevation >= 5.0
-    slant = np.where(
-        high,
-        delta_height / np.sin(theta),
-        2.0 * delta_height / (np.sqrt(np.sin(theta) ** 2 + 2.0 * delta_height / earth_radius) + np.sin(theta)),
-    )
+    # The supported elevation range starts at five degrees. Inactive
+    # stations in a mixed batch have zero path through the rain layer.
+    delta_height = np.where(active, rain_height - station_height, 0.0)
+    slant = delta_height / np.sin(theta)
     horizontal = slant * np.cos(theta)
     gamma = p838_3_specific_rain_attenuation(
         frequency,

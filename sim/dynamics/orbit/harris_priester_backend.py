@@ -11,6 +11,7 @@ from sim.dynamics.orbit.frames import (
     normalize_frame_model,
     precession_nutation_rotation_hpop_like,
 )
+from sim.utils.file_version import file_version
 from sim.utils.geodesy import ecef_to_geodetic_deg_km
 
 _BACKEND_PATH = Path(__file__).resolve()
@@ -23,15 +24,19 @@ def _default_coeff_path() -> Path:
 
 
 @lru_cache(maxsize=4)
-def _load_coefficients(path: str) -> dict[int, np.ndarray]:
+def _load_coefficients(path: str, version: tuple = ()) -> dict[int, np.ndarray]:
     arr = np.loadtxt(path, delimiter=",", comments="#", skiprows=3)
     if arr.ndim != 2 or arr.shape[1] != 4:
         raise ValueError(f"Unexpected Harris-Priester coefficient shape {arr.shape} from {path}")
+    if not np.all(np.isfinite(arr)):
+        raise ValueError(f"Harris-Priester coefficients must be finite in {path}.")
     tables: dict[int, np.ndarray] = {}
     for f107 in sorted({int(v) for v in arr[:, 0]}):
         table = arr[arr[:, 0] == float(f107), 1:4]
         if table.shape[0] < 2:
             raise ValueError(f"Harris-Priester F10.7 table {f107} from {path} has too few rows.")
+        if np.any(np.diff(table[:, 0]) <= 0.0) or np.any(table[:, 1:] <= 0.0):
+            raise ValueError(f"Harris-Priester table {f107} requires increasing altitudes and positive densities.")
         table.setflags(write=False)
         tables[f107] = table
     return tables
@@ -44,7 +49,8 @@ def _resolved_coeff_path(raw: str | None) -> str:
     p = Path(raw).expanduser()
     if not p.is_absolute():
         p = _PROJECT_ROOT / p
-    return str(p.resolve())
+    # Cache the input path, so file_version follows the current symlink target.
+    return str(p)
 
 
 def _resolve_coeff_path(env: dict) -> str:
@@ -53,8 +59,8 @@ def _resolve_coeff_path(env: dict) -> str:
 
 
 @lru_cache(maxsize=64)
-def _selected_f107_table(path: str, f107: float) -> tuple[int, np.ndarray]:
-    tables = _load_coefficients(path)
+def _selected_f107_table(path: str, f107: float, version: tuple = ()) -> tuple[int, np.ndarray]:
+    tables = _load_coefficients(path, version)
     key = min(tables, key=lambda candidate: abs(float(candidate) - f107))
     return key, tables[key]
 
@@ -78,7 +84,10 @@ def clear_trajectory_epoch_caches() -> None:
 def _sun_position_from_env(jd_utc: float | None, env: dict) -> np.ndarray:
     r_sun = env.get("sun_pos_eci_km")
     if r_sun is not None:
-        return np.asarray(r_sun, dtype=float).reshape(3)
+        sun = np.asarray(r_sun, dtype=float).reshape(3)
+        if not np.all(np.isfinite(sun)):
+            raise ValueError("sun_pos_eci_km must contain exactly three finite values.")
+        return sun
     if jd_utc is None:
         return np.array([1.0, 0.0, 0.0], dtype=float)
     sun_model = str(env.get("atmosphere_sun_model", env.get("sun_model", ""))).strip().lower()
@@ -99,16 +108,18 @@ def harris_priester_density(
     """
     env_local = {} if env is None else env
     coeff_path = _resolve_coeff_path(env_local)
-    raw_f107 = (
-        env_local.get("harris_priester_f107")
-        or env_local.get("hp_f107")
-        or env_local.get("solar_flux_f107")
-        or env_local.get("f107")
-        or 175.0
-    )
-    _, table = _selected_f107_table(coeff_path, float(raw_f107))
-
+    raw_f107 = 175.0
+    for name in ("harris_priester_f107", "hp_f107", "solar_flux_f107", "f107"):
+        if env_local.get(name) is not None:
+            raw_f107 = env_local[name]
+            break
     r_sat = np.asarray(r_eci_km, dtype=float).reshape(3)
+    if not np.all(np.isfinite(r_sat)):
+        raise ValueError("r_eci_km must contain exactly three finite values.")
+    f107 = float(raw_f107)
+    if not np.isfinite(f107) or f107 <= 0.0:
+        raise ValueError("Harris-Priester F10.7 must be finite and positive.")
+    _, table = _selected_f107_table(coeff_path, f107, file_version(coeff_path))
     r_eval = r_sat
     rbpn = None
     frame_model = str(env_local.get("density_frame_model", env_local.get("drag_frame_model", ""))).strip().lower()
@@ -185,5 +196,5 @@ def harris_priester_density(
     )
     c_psi2 = 0.5 + 0.5 * float(np.dot(r_eval, bulge_unit)) / r_norm
     c_psi2 = float(np.clip(c_psi2, 0.0, 1.0))
-    density_g_km3 = d_min + (d_max - d_min) * c_psi2**n_prm
-    return float(max(density_g_km3, 0.0) * 1.0e-9)
+    density_kg_km3 = d_min + (d_max - d_min) * c_psi2**n_prm
+    return float(max(density_kg_km3, 0.0) * 1.0e-9)

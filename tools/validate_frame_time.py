@@ -16,6 +16,7 @@ import numpy as np
 from sim.dynamics.orbit.eop import load_iers_eop
 from sim.frame_time import (
     EarthOrientation,
+    Epoch,
     FrameTransformContext,
     TimeScale,
     epoch_conversion_receipt,
@@ -35,6 +36,16 @@ EPOCH_UTC = "2024-01-01T00:00:00"
 POSITION_KM = np.array([7000.0, 120.0, 30.0], dtype=float)
 VELOCITY_KM_S = np.array([-0.2, 7.45, 1.1], dtype=float)
 EOP_FIXTURE = REPO_ROOT / "sim/dynamics/orbit/data/finals2000a_2024_01_01_04_excerpt.txt"
+
+
+def _tt_offset_matches(epoch: Epoch, expected_s: float) -> bool:
+    receipt = epoch_conversion_receipt(epoch, "TT")
+    tt = datetime.fromisoformat(format_epoch(epoch, "TT"))
+    tai = datetime.fromisoformat(format_epoch(epoch, "TAI"))
+    return (
+        abs(float(receipt["tt_minus_tai_s"]) - expected_s) <= 1.0e-12
+        and abs((tt - tai).total_seconds() - expected_s) <= 1.0e-12
+    )
 
 
 def validate_frame_time_with_orekit(
@@ -165,7 +176,7 @@ def validate_frame_time_with_orekit(
         "seconds_before_to_leap": abs((leap.tai_seconds - before.tai_seconds) - float(orekit["seconds_before_to_leap"])) <= 1.0e-12,
         "seconds_leap_to_after": abs((after.tai_seconds - leap.tai_seconds) - float(orekit["seconds_leap_to_after"])) <= 1.0e-12,
         "utc_minus_tai_2026": abs(-float(epoch_conversion_receipt(current, "TAI")["tai_minus_utc_s"]) - float(orekit["utc_minus_tai_2026_s"])) <= 1.0e-12,
-        "tt_minus_tai_2026": abs(32.184 - float(orekit["tt_minus_tai_2026_s"])) <= 1.0e-12,
+        "tt_minus_tai_2026": _tt_offset_matches(current, float(orekit["tt_minus_tai_2026_s"])),
         "eme2000_itrf_position": frame_position_max_m <= 2.0,
         "eme2000_itrf_velocity": frame_velocity_max_m_s <= 0.003,
         "teme_eme2000_position": teme_position_max_m <= 2.0,

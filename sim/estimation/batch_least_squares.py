@@ -99,7 +99,10 @@ def solve_batch_least_squares(
         key = scaled.tobytes()
         if residual_cache_key == key and residual_cache_value is not None:
             return residual_cache_value.copy()
-        value = np.asarray(residual_fn_native(parameters.to_native(scaled)), dtype=float).reshape(-1)
+        # A callback may reuse its scratch array on the next trial. SciPy
+        # retains the baseline across finite differences and can modify its
+        # working residual for robust losses. Keep both copies independent.
+        value = np.array(residual_fn_native(parameters.to_native(scaled)), dtype=float, copy=True).reshape(-1)
         residual_cache_key = key
         residual_cache_value = value.copy()
         return value
@@ -190,7 +193,7 @@ def solve_batch_least_squares(
             return values
 
         def clipped_batch(trials: np.ndarray) -> np.ndarray:
-            values = residual_batch_scaled(trials)
+            values = residual_batch_scaled(trials).copy()
             values[:, rejected] = 0.0
             return values
 

@@ -26,7 +26,23 @@ from sim.dynamics.orbit.rust_force_plan import immutable_builtin_plan_signature
 
 
 def _optional_adaptive_float(value: float) -> float | None:
+    if type(value) is np.float64:
+        scalar = float(value)
+        return None if math.isnan(scalar) else scalar
     return None if np.isnan(value) else float(value)
+
+
+def _same_history_state(row: np.ndarray, state: np.ndarray) -> bool:
+    # For six doubles, comparing two short lists avoids a temporary boolean
+    # array and reduction. Numeric equality keeps signed zeros equal and
+    # rejects NaNs, including when both sides carry the same NaN payload.
+    if (
+        type(row) is np.ndarray and type(state) is np.ndarray
+        and row.shape == state.shape == (6,)
+        and row.dtype == state.dtype == np.float64
+    ):
+        return row.tolist() == state.tolist()
+    return np.array_equal(row, state)
 
 
 @dataclass
@@ -474,7 +490,7 @@ class PassiveHistoryCache:
             or prepared.index >= len(prepared.intervals)
             or prepared.intervals[prepared.index] != (float(t_s), float(t_next))
             or prepared.truth_times[prepared.index] != float(initial.t_s)
-            or not np.array_equal(prepared.states[prepared.index], state)
+            or not _same_history_state(prepared.states[prepared.index], state)
         ):
             prepared = None
             self.entries.pop(aid, None)
@@ -529,9 +545,9 @@ class PassiveHistoryCache:
                     prepared.step_times[step_index] + prepared.step_widths[step_index]
                 )
                 propagator.last_adaptive_step_info = info
-                previous = [] if propagator.adaptive_step_info is None else [propagator.adaptive_step_info]
+                previous = propagator.adaptive_step_info
                 propagator.adaptive_step_info = combine_adaptive_step_info(
-                    prepared.adaptive_method, [*previous, info],
+                    prepared.adaptive_method, [info] if previous is None else [previous, info],
                 )
         if definition[-2] == "cr3bp":
             propagator = agent.dynamics.orbit_propagator

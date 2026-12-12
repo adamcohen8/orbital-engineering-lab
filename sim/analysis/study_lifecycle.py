@@ -13,6 +13,21 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping
 
+from sim.analysis.study_assertions import (
+    ASSERTION_SCOPES,
+    StudyAssertionError,
+    evaluate_claim_assertions,
+    normalize_assertion,
+)
+from sim.analysis.study_graph import (
+    CAPABILITY_GRAPH_CONTRACTS,
+    CapabilityGraphError,
+    capability_outcome_class,
+    supported_outcome_statuses,
+    validate_capability_graph,
+    validate_semantic_dependencies,
+)
+from sim.data_io.common import strict_json
 from sim.utils.io import SafeReadError, read_regular_file_nofollow
 
 STUDY_REQUEST_SCHEMA = "oel.study_request.v1"
@@ -64,13 +79,43 @@ CAPABILITY_CONTRACTS: dict[str, dict[str, Any]] = {
         "accepted_statuses": ("completed",),
         "max_validation_level": "VC-1",
     },
+    "scheduled_resources": {
+        "analysis_interface": "oel study execute (scheduled_resources step)",
+        "evidence_schema": "oel.scheduled_resources_evidence.v1",
+        "accepted_statuses": ("completed",),
+        "max_validation_level": "VC-1",
+    },
     "trajectory_targeting": {
         "analysis_interface": "python -m sim.trajectory_design solve",
         "evidence_schema": "oel.trajectory_targeting_evidence.v1",
         "accepted_statuses": ("converged",),
         "max_validation_level": "VC-1",
     },
+    "aero_pass": {
+        "analysis_interface": "oel study execute (aero_pass step)",
+        "evidence_schema": "oel.aero_pass_evidence.v1",
+        "accepted_statuses": ("completed",),
+        "max_validation_level": "VC-1",
+    },
+    "aero_comparison": {
+        "analysis_interface": "oel study execute (aero_comparison step)",
+        "evidence_schema": "oel.aero_comparison_evidence.v1",
+        "accepted_statuses": ("completed",),
+        "max_validation_level": "VC-1",
+    },
 }
+
+# Keep the v1 transport contract stable while exposing the richer product and
+# outcome semantics to planners, runners, and discovery surfaces.  These
+# fields are metadata only and are intentionally absent from serialized v1
+# request/plan records.
+for _capability_name, _graph_contract in CAPABILITY_GRAPH_CONTRACTS.items():
+    _portable_graph_contract = dict(_graph_contract)
+    _portable_graph_contract["dependency_rules"] = [
+        item.to_dict() if hasattr(item, "to_dict") else dict(item)
+        for item in _graph_contract.get("dependency_rules", ())
+    ]
+    CAPABILITY_CONTRACTS[_capability_name].update(_portable_graph_contract)
 
 _REQUEST_FILE = "study_request.json"
 _PLAN_FILE = "study_plan.json"
@@ -324,6 +369,14 @@ def _normalize_plan(value: Mapping[str, Any], request: Mapping[str, Any]) -> dic
         for step_id in ready:
             resolved.add(step_id)
             pending.pop(step_id)
+    try:
+        validate_capability_graph(
+            steps,
+            requested_capabilities=sorted(request["capabilities"]),
+            contract_catalog=CAPABILITY_CONTRACTS,
+        )
+    except CapabilityGraphError as exc:
+        raise StudyLifecycleError(str(exc)) from exc
     planned_capabilities = {item["capability"] for item in steps}
     if planned_capabilities != set(request["capabilities"]):
         raise StudyLifecycleError("Every requested capability must appear in the study plan.")
@@ -362,7 +415,17 @@ def _normalize_claims(value: Mapping[str, Any], request: Mapping[str, Any], plan
     for index, item in enumerate(claims_raw):
         claim = _object(item, f"claims[{index}]")
         claim_fields = {"claim_id", "statement", "validation_level", "criterion_ids", "evidence"}
-        _exact_keys(claim, required=claim_fields, field=f"claims[{index}]")
+        optional_claim_fields = {"status", "verification_scope", "assertions"}
+        unknown_claim_fields = sorted(set(claim) - claim_fields - optional_claim_fields)
+        if unknown_claim_fields:
+            raise StudyLifecycleError(
+                f"claims[{index}] contains unknown fields: {', '.join(unknown_claim_fields)}."
+            )
+        missing_claim_fields = sorted(claim_fields - set(claim))
+        if missing_claim_fields:
+            raise StudyLifecycleError(
+                f"claims[{index}] is missing required fields: {', '.join(missing_claim_fields)}."
+            )
         level = _required_text(claim["validation_level"], "validation_level").upper()
         if level not in _VALIDATION_LEVELS:
             raise StudyLifecycleError(f"validation_level must be one of: {', '.join(sorted(_VALIDATION_LEVELS))}.")
@@ -406,15 +469,79 @@ def _normalize_claims(value: Mapping[str, Any], request: Mapping[str, Any], plan
             raise StudyLifecycleError(
                 f"Claim validation_level {level} exceeds the cited evidence-step maximum {supported}."
             )
-        claims.append(
+        authored_status = claim.get("status", "freeform")
+        if not isinstance(authored_status, str) or not authored_status.strip():
+            raise StudyLifecycleError(f"claims[{index}].status must be a non-empty string when supplied.")
+        authored_status = authored_status.strip()
+        authored_scope = claim.get("verification_scope")
+        if authored_scope is not None:
+            if not isinstance(authored_scope, list) or not authored_scope:
+                raise StudyLifecycleError(f"claims[{index}].verification_scope must be a non-empty JSON array.")
+            if any(not isinstance(item, str) or not item.strip() for item in authored_scope):
+                raise StudyLifecycleError(
+                    f"claims[{index}].verification_scope must contain non-empty strings."
+                )
+            normalized_scope = [item.strip() for item in authored_scope]
+            if len(normalized_scope) != len(set(normalized_scope)):
+                raise StudyLifecycleError(f"claims[{index}].verification_scope must not contain duplicates.")
+            authored_scope = sorted(normalized_scope)
+            if any(item not in ASSERTION_SCOPES for item in authored_scope):
+                raise StudyLifecycleError(
+                    f"claims[{index}].verification_scope must contain only: {', '.join(ASSERTION_SCOPES)}."
+                )
+        raw_assertions = claim.get("assertions", [])
+        if not isinstance(raw_assertions, list):
+            raise StudyLifecycleError(f"claims[{index}].assertions must be a JSON array when supplied.")
+        try:
+            assertions = [
+                normalize_assertion(
+                    assertion,
+                    field=f"claims[{index}].assertions[{assertion_index}]",
+                    step_ids=step_ids,
+                )
+                for assertion_index, assertion in enumerate(raw_assertions)
+            ]
+        except StudyAssertionError as exc:
+            raise StudyLifecycleError(str(exc)) from exc
+        cited_step_ids = {reference["step_id"] for reference in references}
+        uncited_assertion_steps = sorted(
             {
-                "claim_id": _identifier(claim["claim_id"], "claim_id", step=True),
-                "statement": _required_text(claim["statement"], "claim statement"),
-                "validation_level": level,
-                "criterion_ids": cited_criteria,
-                "evidence": sorted(references, key=lambda item: (item["step_id"], item["json_pointer"])),
+                assertion["evidence"]["step_id"]
+                for assertion in assertions
+                if assertion["evidence"]["step_id"] not in cited_step_ids
             }
         )
+        if uncited_assertion_steps:
+            raise StudyLifecycleError(
+                f"claims[{index}].assertions must reference a step cited by the claim: "
+                + ", ".join(uncited_assertion_steps)
+                + "."
+            )
+        assertion_ids = [item["assertion_id"] for item in assertions]
+        if len(assertion_ids) != len(set(assertion_ids)):
+            raise StudyLifecycleError(f"claims[{index}].assertions assertion_id values must be unique.")
+        assertion_scopes = sorted({item["scope"] for item in assertions})
+        if authored_scope is not None and not set(assertion_scopes).issubset(set(authored_scope)):
+            raise StudyLifecycleError(
+                f"claims[{index}].verification_scope must include every assertion scope."
+            )
+        normalized_claim = {
+            "claim_id": _identifier(claim["claim_id"], "claim_id", step=True),
+            "statement": _required_text(claim["statement"], "claim statement"),
+            "validation_level": level,
+            "criterion_ids": cited_criteria,
+            "evidence": sorted(references, key=lambda item: (item["step_id"], item["json_pointer"])),
+        }
+        # Preserve the byte/semantic shape of authored v1 claims that do not
+        # opt into the assertion extension.  New metadata is emitted only when
+        # the author supplied it or when assertions require it.
+        if "status" in claim:
+            normalized_claim["status"] = authored_status
+        if authored_scope is not None:
+            normalized_claim["verification_scope"] = authored_scope
+        if assertions:
+            normalized_claim["assertions"] = sorted(assertions, key=lambda item: item["assertion_id"])
+        claims.append(normalized_claim)
     claim_ids = [item["claim_id"] for item in claims]
     if len(claim_ids) != len(set(claim_ids)):
         raise StudyLifecycleError("Study claim_id values must be unique.")
@@ -494,8 +621,8 @@ def _read_json_bytes(
     except SafeReadError as exc:
         raise StudyLifecycleError(f"Could not safely read {field}: {exc}") from exc
     try:
-        value = json.loads(content.decode("utf-8"), parse_constant=_reject_constant)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = strict_json(content.decode("utf-8"))
+    except ValueError as exc:
         raise StudyLifecycleError(f"Could not parse {field} as finite UTF-8 JSON: {exc}") from exc
     if not isinstance(value, dict):
         raise StudyLifecycleError(f"{field} must contain a JSON object.")
@@ -553,6 +680,52 @@ def _domain_text_list(value: Any, field: str) -> list[str]:
 
 def _validate_trajectory_targeting_evidence(value: Mapping[str, Any]) -> None:
     field = "trajectory-targeting evidence"
+    status = str(value.get("status", ""))
+    if status != "converged":
+        _domain_fields(
+            value,
+            {
+                "problem_name",
+                "problem_sha256",
+                "numeric_backend",
+                "execution_sha256",
+                "status",
+                "converged",
+                "message",
+                "variables",
+                "constraints",
+                "decision_values",
+                "convergence_history",
+                "best_execution",
+                "best_constraint_evaluation",
+                "authoritative_repropagation",
+                "resources",
+                "limitations",
+            },
+            field,
+        )
+        if status not in set(supported_outcome_statuses("trajectory_targeting", contract_catalog=CAPABILITY_CONTRACTS)):
+            raise StudyLifecycleError(f"{field} has unsupported outcome status {status!r}.")
+        if value.get("converged") is not False:
+            raise StudyLifecycleError(f"{field} non-success outcomes must declare converged=false.")
+        _required_text(value["problem_name"], f"{field} problem_name")
+        _required_text(value["numeric_backend"], f"{field} numeric_backend")
+        _domain_digest(value["problem_sha256"], f"{field} problem_sha256")
+        _domain_digest(value["execution_sha256"], f"{field} execution_sha256")
+        _required_text(value["message"], f"{field} message")
+        _domain_list(value["variables"], f"{field} variables", allow_empty=True)
+        _domain_list(value["constraints"], f"{field} constraints")
+        decisions = _domain_list(value["decision_values"], f"{field} decision_values", allow_empty=True)
+        for index, decision in enumerate(decisions):
+            _domain_number(decision, f"{field} decision_values[{index}]")
+        _domain_list(value["convergence_history"], f"{field} convergence_history", allow_empty=True)
+        for name in ("best_execution", "best_constraint_evaluation", "resources"):
+            if value[name] is not None:
+                _domain_object(value[name], f"{field} {name}")
+        if value["authoritative_repropagation"] is not None:
+            _domain_object(value["authoritative_repropagation"], f"{field} authoritative_repropagation")
+        _domain_text_list(value["limitations"], f"{field} limitations")
+        return
     _domain_fields(
         value,
         {
@@ -700,6 +873,21 @@ def _validate_conjunction_assessment_evidence(value: Mapping[str, Any]) -> None:
         {"primary_id", "secondary_id", "closest_approach", "encounter_frame", "covariance_projection", "probability"},
         f"{field} baseline",
     )
+    if value.get("status") == "incomplete_search_window":
+        _required_text(baseline["primary_id"], f"{field} baseline primary_id")
+        _required_text(baseline["secondary_id"], f"{field} baseline secondary_id")
+        closest = _domain_object(baseline["closest_approach"], f"{field} baseline closest_approach")
+        _domain_number(closest.get("time_s"), f"{field} closest_approach time_s", minimum=0.0)
+        _domain_number(closest.get("miss_distance_km"), f"{field} closest_approach miss_distance_km", minimum=0.0)
+        _domain_number(closest.get("relative_speed_km_s"), f"{field} closest_approach relative_speed_km_s", minimum=0.0)
+        if any(baseline[key] is not None for key in ("encounter_frame", "covariance_projection", "probability")):
+            raise StudyLifecycleError(f"{field} incomplete search-window evidence must withhold derived encounter products.")
+        _domain_list(value["avoidance_candidates"], f"{field} avoidance_candidates", allow_empty=True)
+        resources = _domain_object(value["resources"], f"{field} resources")
+        for name in ("primary_samples", "secondary_samples", "screening_object_count", "candidate_count"):
+            _domain_count(resources.get(name), f"{field} resources {name}")
+        _domain_text_list(value["limitations"], f"{field} limitations")
+        return
     _required_text(baseline["primary_id"], f"{field} baseline primary_id")
     _required_text(baseline["secondary_id"], f"{field} baseline secondary_id")
     closest = _domain_object(baseline["closest_approach"], f"{field} baseline closest_approach")
@@ -749,6 +937,9 @@ def _validate_mission_scheduling_evidence(value: Mapping[str, Any]) -> None:
         },
         field,
     )
+    status = str(value.get("status", "complete"))
+    if status not in {"complete", "infeasible"}:
+        raise StudyLifecycleError(f"{field} status must be complete or infeasible.")
     _required_text(value["analysis_id"], f"{field} analysis_id")
     if value["solver"] != "deterministic_exact_exhaustive_enumeration":
         raise StudyLifecycleError(f"{field} has an unsupported solver declaration.")
@@ -764,6 +955,8 @@ def _validate_mission_scheduling_evidence(value: Mapping[str, Any]) -> None:
         _domain_count(value[name], f"{field} {name}")
     if value["selected_count"] > value["candidate_count"]:
         raise StudyLifecycleError(f"{field} selected_count exceeds candidate_count.")
+    if status == "infeasible" and (value["selected_count"] != 0 or value["selected_observation_count"] != 0):
+        raise StudyLifecycleError(f"{field} infeasible evidence must not select activities.")
     if value["feasible_subset_count"] > value["evaluated_subset_count"]:
         raise StudyLifecycleError(f"{field} feasible_subset_count exceeds evaluated_subset_count.")
     _domain_number(value["objective_value"], f"{field} objective_value", minimum=0.0)
@@ -870,14 +1063,468 @@ def _validate_spacecraft_power_evidence(value: Mapping[str, Any]) -> None:
     _domain_text_list(value["claim_limits"], f"{field} claim_limits")
 
 
+_AERO_SUMMARY_FIELDS = {
+    "feasible", "status", "plane_change_deg", "plane_error_deg", "fuel_kg",
+    "remaining_kg", "delta_v_m_s", "recovery_dv_m_s", "coast_min_km",
+    "coast_max_km", "peri_km", "peak_flux_w_m2", "peak_temp_k", "duration_s",
+}
+
+_AERO_METRIC_AVAILABILITY_STATUSES = {
+    "available", "evaluated", "not_evaluated", "missing", "out_of_domain", "failed", "insufficient",
+}
+
+_AERO_COMPARISON_RESULT_SCHEMAS = {
+    "oel.aero_comparison_result.v1",
+    "oel.aero_comparison_result.v2",
+}
+
+
+def _validate_aero_metric_availability(value: Any, field: str) -> None:
+    availability = _domain_object(value, field)
+    for metric, item in availability.items():
+        if metric not in _AERO_SUMMARY_FIELDS:
+            raise StudyLifecycleError(f"{field} contains unknown metric {metric!r}.")
+        record = _domain_object(item, f"{field}.{metric}")
+        _domain_fields(record, {"status", "units"}, f"{field}.{metric}")
+        status = _required_text(record["status"], f"{field}.{metric}.status")
+        if status not in _AERO_METRIC_AVAILABILITY_STATUSES:
+            raise StudyLifecycleError(f"{field}.{metric}.status is unsupported: {status!r}.")
+        _required_text(record["units"], f"{field}.{metric}.units")
+        if "reason" in record:
+            _required_text(record["reason"], f"{field}.{metric}.reason")
+
+
+def _validate_aero_summary(summary: Mapping[str, Any], field: str) -> None:
+    _domain_fields(summary, _AERO_SUMMARY_FIELDS, field)
+    if not isinstance(summary["feasible"], bool):
+        raise StudyLifecycleError(f"{field}.feasible must be Boolean.")
+    _required_text(summary["status"], f"{field}.status")
+    for name in sorted(_AERO_SUMMARY_FIELDS - {"feasible", "status"}):
+        _domain_number(summary[name], f"{field}.{name}")
+    if summary["fuel_kg"] < 0 or summary["remaining_kg"] < 0:
+        raise StudyLifecycleError(f"{field} fuel values must be nonnegative.")
+    if summary["coast_max_km"] < summary["coast_min_km"]:
+        raise StudyLifecycleError(f"{field} coast altitude bounds are reversed.")
+
+
+def _validate_aero_identity(value: Mapping[str, Any], result: Mapping[str, Any], field: str) -> None:
+    """Check the adapter's semantic identities before binding an external packet."""
+    if value["input_semantic_sha256"] != value["problem_sha256"]:
+        raise StudyLifecycleError(f"{field} input_semantic_sha256 does not match problem_sha256.")
+    if value["result_semantic_sha256"] != _semantic_sha256(result):
+        raise StudyLifecycleError(f"{field} result_semantic_sha256 does not match the retained result.")
+    execution = {name: value[name] for name in ("problem_sha256", "result_semantic_sha256")}
+    if value["execution_sha256"] != _semantic_sha256(execution):
+        raise StudyLifecycleError(f"{field} execution_sha256 does not match the problem and result.")
+
+
+def _validate_aero_pass_evidence(value: Mapping[str, Any]) -> None:
+    field = "aero-pass evidence"
+    required = {
+        "schema_version", "status", "analysis_id", "input_semantic_sha256",
+        "problem_sha256", "execution_sha256", "result_semantic_sha256", "summary",
+        "sample_count", "samples_digest", "samples", "resources", "claim_limits",
+    }
+    _domain_fields(value, required, field)
+    _required_text(value["analysis_id"], f"{field}.analysis_id")
+    for name in ("input_semantic_sha256", "problem_sha256", "execution_sha256", "result_semantic_sha256", "samples_digest"):
+        _domain_digest(value[name], f"{field}.{name}")
+    summary = _domain_object(value["summary"], f"{field} summary")
+    _validate_aero_summary(summary, f"{field} summary")
+    if "metric_availability" in value:
+        _validate_aero_metric_availability(value["metric_availability"], f"{field} metric_availability")
+    count = _domain_count(value["sample_count"], f"{field} sample_count")
+    samples = _domain_list(value["samples"], f"{field} samples", allow_empty=True)
+    if count != len(samples):
+        raise StudyLifecycleError(f"{field} sample_count does not match samples length.")
+    previous_time = None
+    sample_fields = {
+        "time_s", "dt_s", "altitude_km", "mass_kg", "inclination_deg", "eccentricity",
+        "pressure_pa", "alpha_deg", "beta_deg", "bank_deg", "load_g", "heat_rate_w_m2",
+        "delta_v_m_s", "mach",
+    }
+    for index, sample in enumerate(samples):
+        sample = _domain_object(sample, f"{field} samples[{index}]")
+        _domain_fields(sample, sample_fields, f"{field} samples[{index}]")
+        current_time = _domain_number(sample["time_s"], f"{field} samples[{index}].time_s")
+        if previous_time is not None and current_time < previous_time:
+            raise StudyLifecycleError(f"{field} samples must be ordered by time_s.")
+        previous_time = current_time
+        for name in sorted(sample_fields - {"time_s"}):
+            _domain_number(sample[name], f"{field} samples[{index}].{name}")
+    _domain_object(value["resources"], f"{field} resources")
+    _domain_text_list(value["claim_limits"], f"{field} claim_limits")
+    status = _required_text(value["status"], f"{field} status")
+    if status != summary["status"]:
+        raise StudyLifecycleError(f"{field} status does not match summary.status.")
+    if status == "completed" and summary["feasible"] is not True:
+        raise StudyLifecycleError(f"{field} completed evidence must declare summary.feasible=true.")
+    if status != "completed" and summary["feasible"] is True:
+        raise StudyLifecycleError(f"{field} non-completed evidence cannot declare summary.feasible=true.")
+    if value["samples_digest"] != _semantic_sha256(samples):
+        raise StudyLifecycleError(f"{field} samples_digest does not match the retained samples.")
+    _validate_aero_identity(value, {"summary": summary, "samples": samples}, field)
+
+
+def _validate_aero_comparison_evidence(value: Mapping[str, Any]) -> None:
+    field = "aero-comparison evidence"
+    required = {
+        "schema_version", "status", "analysis_id", "input_semantic_sha256",
+        "problem_sha256", "execution_sha256", "result_semantic_sha256", "case_results",
+        "comparison", "resources", "source_product_sha256s", "claim_limits",
+    }
+    _domain_fields(value, required, field)
+    comparison_schema = value.get("comparison_schema_version", "oel.aero_comparison_result.v1")
+    if comparison_schema not in _AERO_COMPARISON_RESULT_SCHEMAS:
+        raise StudyLifecycleError(f"{field} comparison_schema_version is unsupported: {comparison_schema!r}.")
+    _required_text(value["analysis_id"], f"{field}.analysis_id")
+    for name in ("input_semantic_sha256", "problem_sha256", "execution_sha256", "result_semantic_sha256"):
+        _domain_digest(value[name], f"{field}.{name}")
+    cases = _domain_list(value["case_results"], f"{field} case_results")
+    if comparison_schema == "oel.aero_comparison_result.v2" and not cases:
+        raise StudyLifecycleError(f"{field} v2 case_results must not be empty.")
+    case_ids: set[str] = set()
+    for index, case in enumerate(cases):
+        record = _domain_object(case, f"{field} case_results[{index}]")
+        _domain_fields(record, {"case_id", "summary"}, f"{field} case_results[{index}]")
+        case_id = _required_text(record["case_id"], f"{field} case_results[{index}].case_id")
+        if case_id in case_ids:
+            raise StudyLifecycleError(f"{field} case_results contains duplicate case_id {case_id!r}.")
+        case_ids.add(case_id)
+        _validate_aero_summary(_domain_object(record["summary"], f"{field} case summary"), f"{field} case summary")
+        if "metric_availability" in record:
+            _validate_aero_metric_availability(
+                record["metric_availability"], f"{field} case_results[{index}] metric_availability"
+            )
+        if "runner_feasible" in record and not isinstance(record["runner_feasible"], bool):
+            raise StudyLifecycleError(f"{field} case_results[{index}] runner_feasible must be Boolean.")
+        if "eligible" in record and not isinstance(record["eligible"], bool):
+            raise StudyLifecycleError(f"{field} case_results[{index}] eligible must be Boolean.")
+        if "eligibility_reasons" in record:
+            _string_list(
+                record["eligibility_reasons"],
+                f"{field} case_results[{index}] eligibility_reasons",
+                allow_empty=True,
+            )
+        if "config_sha256" in record:
+            _domain_digest(record["config_sha256"], f"{field} case_results[{index}] config_sha256")
+        for digest_name in ("result_semantic_sha256", "samples_digest"):
+            if digest_name in record:
+                _domain_digest(record[digest_name], f"{field} case_results[{index}] {digest_name}")
+    comparison = _domain_object(value["comparison"], f"{field} comparison")
+    comparison_fields = {
+        "case_count", "feasible_case_count", "baseline_case_id", "baseline_feasible", "best_case_id",
+        "best_fuel_kg", "fuel_savings_kg", "fuel_savings_percent", "eligible_case_count",
+        "objective_quantity", "objective_sense", "disposition",
+    }
+    _domain_fields(comparison, comparison_fields, f"{field} comparison")
+    if comparison_schema == "oel.aero_comparison_result.v2":
+        _domain_fields(
+            comparison,
+            {"eligible_case_count", "objective_quantity", "objective_sense", "disposition"},
+            f"{field} v2 comparison",
+        )
+    case_count = _domain_count(comparison["case_count"], f"{field} comparison.case_count")
+    _domain_count(comparison["feasible_case_count"], f"{field} comparison.feasible_case_count")
+    if case_count != len(cases):
+        raise StudyLifecycleError(f"{field} comparison.case_count does not match case_results.")
+    _required_text(comparison["baseline_case_id"], f"{field} comparison.baseline_case_id")
+    if not isinstance(comparison["baseline_feasible"], bool):
+        raise StudyLifecycleError(f"{field} comparison.baseline_feasible must be Boolean.")
+    if comparison["best_case_id"] is not None:
+        _required_text(comparison["best_case_id"], f"{field} comparison.best_case_id")
+    for name in ("best_fuel_kg", "fuel_savings_kg", "fuel_savings_percent"):
+        if comparison[name] is not None:
+            _domain_number(comparison[name], f"{field} comparison.{name}")
+        elif name == "best_fuel_kg" and comparison["best_case_id"] is not None:
+            raise StudyLifecycleError(f"{field} comparison.best_fuel_kg is required when best_case_id is present.")
+    if "eligible_case_count" in comparison:
+        eligible_count = _domain_count(
+            comparison["eligible_case_count"], f"{field} comparison eligible_case_count"
+        )
+        if eligible_count != comparison["feasible_case_count"]:
+            raise StudyLifecycleError(f"{field} comparison eligible and feasible case counts differ.")
+    if "objective_quantity" in comparison:
+        if comparison["objective_quantity"] != "fuel_kg" or comparison.get("objective_sense", "minimize") != "minimize":
+            raise StudyLifecycleError(f"{field} comparison has an unsupported objective.")
+    if "disposition" in comparison:
+        _required_text(comparison["disposition"], f"{field} comparison disposition")
+    objective_quantity = comparison.get("objective_quantity", "fuel_kg")
+    if objective_quantity != "fuel_kg":
+        raise StudyLifecycleError(f"{field} comparison objective must be fuel_kg.")
+    by_id = {str(item["case_id"]): item for item in cases}
+    baseline_id = str(comparison["baseline_case_id"])
+    if baseline_id not in by_id:
+        raise StudyLifecycleError(f"{field} comparison baseline_case_id is absent from case_results.")
+    eligible: list[Mapping[str, Any]] = []
+    for record in cases:
+        summary = record["summary"]
+        if comparison_schema == "oel.aero_comparison_result.v2":
+            expected_eligible = bool(summary.get("feasible")) and str(summary.get("status")) == "completed"
+            availability = record.get("metric_availability")
+            if not isinstance(availability, Mapping):
+                raise StudyLifecycleError(f"{field} v2 case result is missing metric_availability.")
+            metric = availability.get(objective_quantity)
+            expected_eligible = expected_eligible and isinstance(metric, Mapping) and str(metric.get("status")) in {
+                "available", "evaluated",
+            }
+            if "eligible" not in record or bool(record["eligible"]) != expected_eligible:
+                raise StudyLifecycleError(f"{field} case eligibility does not match retained evidence.")
+            if "result_semantic_sha256" not in record or "samples_digest" not in record or "config_sha256" not in record:
+                raise StudyLifecycleError(f"{field} v2 case result is missing identity digests.")
+            is_eligible = expected_eligible
+        else:
+            is_eligible = bool(summary.get("feasible"))
+        if is_eligible:
+            eligible.append(record)
+    eligible_ids = {str(item["case_id"]) for item in eligible}
+    if bool(comparison["baseline_feasible"]) != (baseline_id in eligible_ids):
+        raise StudyLifecycleError(f"{field} comparison baseline_feasible disagrees with case evidence.")
+    if comparison["feasible_case_count"] != len(eligible):
+        raise StudyLifecycleError(f"{field} comparison feasible_case_count disagrees with case evidence.")
+    if "eligible_case_count" in comparison and comparison["eligible_case_count"] != len(eligible):
+        raise StudyLifecycleError(f"{field} comparison eligible_case_count disagrees with case evidence.")
+    ordered = sorted(eligible, key=lambda item: float(item["summary"][objective_quantity]))
+    expected_best = ordered[0] if ordered else None
+    best_id = comparison["best_case_id"]
+    if expected_best is None:
+        if best_id is not None or comparison["best_fuel_kg"] is not None:
+            raise StudyLifecycleError(f"{field} comparison reports a best case without eligible evidence.")
+    else:
+        if best_id != expected_best["case_id"]:
+            raise StudyLifecycleError(f"{field} comparison best_case_id disagrees with objective evidence.")
+        expected_best_fuel = float(expected_best["summary"][objective_quantity])
+        if comparison["best_fuel_kg"] is None or not math.isclose(
+            float(comparison["best_fuel_kg"]), expected_best_fuel, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise StudyLifecycleError(f"{field} comparison best_fuel_kg disagrees with objective evidence.")
+    baseline_record = by_id[baseline_id]
+    baseline_eligible = baseline_id in eligible_ids
+    if baseline_eligible and len(eligible) > 1:
+        expected_savings = float(baseline_record["summary"][objective_quantity]) - float(expected_best["summary"][objective_quantity])
+        if comparison["fuel_savings_kg"] is None or not math.isclose(
+            float(comparison["fuel_savings_kg"]), expected_savings, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise StudyLifecycleError(f"{field} comparison fuel_savings_kg disagrees with case evidence.")
+        baseline_fuel = float(baseline_record["summary"][objective_quantity])
+        expected_percent = 100.0 * expected_savings / baseline_fuel if baseline_fuel > 0 else None
+        if expected_percent is None:
+            if comparison["fuel_savings_percent"] is not None:
+                raise StudyLifecycleError(f"{field} comparison fuel_savings_percent should be absent at zero baseline fuel.")
+        elif comparison["fuel_savings_percent"] is None or not math.isclose(
+            float(comparison["fuel_savings_percent"]), expected_percent, rel_tol=1e-12, abs_tol=1e-12
+        ):
+            raise StudyLifecycleError(f"{field} comparison fuel_savings_percent disagrees with case evidence.")
+    elif comparison_schema == "oel.aero_comparison_result.v2":
+        if comparison["fuel_savings_kg"] is not None or comparison["fuel_savings_percent"] is not None:
+            raise StudyLifecycleError(f"{field} v2 comparison must omit savings without a matched alternate case.")
+    if comparison_schema == "oel.aero_comparison_result.v2":
+        expected_disposition = (
+            "baseline_only_eligible" if baseline_eligible and len(eligible) == 1 else
+            "completed" if baseline_eligible and eligible else
+            "baseline_infeasible_alternative_found" if eligible else
+            "no_eligible_candidate"
+        )
+        if comparison["disposition"] != expected_disposition:
+            raise StudyLifecycleError(f"{field} comparison disposition disagrees with case evidence.")
+    _domain_object(value["resources"], f"{field} resources")
+    digests = value["source_product_sha256s"]
+    if not isinstance(digests, list):
+        raise StudyLifecycleError(f"{field} source_product_sha256s must be a JSON array.")
+    for index, digest in enumerate(digests):
+        _domain_digest(digest, f"{field} source_product_sha256s[{index}]")
+    if digests != sorted(set(digests)):
+        raise StudyLifecycleError(f"{field} source_product_sha256s must be unique and sorted.")
+    if comparison_schema == "oel.aero_comparison_result.v2":
+        expected_status = "completed" if baseline_eligible else ("inconclusive" if eligible else "infeasible")
+        if value["status"] != expected_status:
+            raise StudyLifecycleError(f"{field} status disagrees with retained case eligibility.")
+        if not set(digests) <= {case["result_semantic_sha256"] for case in cases}:
+            raise StudyLifecycleError(f"{field} source_product_sha256s do not match the retained case results.")
+        _validate_aero_identity(value, {"case_results": cases, "comparison": comparison}, field)
+    _domain_text_list(value["claim_limits"], f"{field} claim_limits")
+
+
+def _validate_scheduled_resources_evidence(value: Mapping[str, Any]) -> None:
+    """Validate the fixed-plan schedule/resource product envelope."""
+    field = "scheduled-resources evidence"
+    required = {
+        "schema_version", "status", "analysis_id", "asset_id",
+        "problem_semantic_sha256", "result_semantic_sha256", "sample_count",
+        "history_semantic_sha256", "resource_problem_sha256",
+        "event_count", "activity_count", "completed_activity_count",
+        "interrupted_activity_count", "missed_activity_count", "activities",
+        "resource_summary", "source_product_sha256s", "claim_limits",
+    }
+    _domain_fields(value, required, field)
+    _required_text(value["analysis_id"], f"{field} analysis_id")
+    _required_text(value["asset_id"], f"{field} asset_id")
+    for name in (
+        "problem_semantic_sha256", "result_semantic_sha256",
+        "history_semantic_sha256", "resource_problem_sha256",
+    ):
+        _domain_digest(value[name], f"{field} {name}")
+    for name in ("sample_count", "event_count", "activity_count", "completed_activity_count",
+                 "interrupted_activity_count", "missed_activity_count"):
+        _domain_count(value[name], f"{field} {name}")
+    activities = _domain_list(value["activities"], f"{field} activities", allow_empty=True)
+    if value["activity_count"] != len(activities):
+        raise StudyLifecycleError(f"{field} activity_count does not match activities.")
+    allowed_statuses = {"completed", "interrupted", "missed", "infeasible", "unsupported", "inconclusive"}
+    seen_ids: set[str] = set()
+    counts = {"completed": 0, "interrupted": 0, "missed": 0}
+    for index, raw in enumerate(activities):
+        item = _domain_object(raw, f"{field} activities[{index}]")
+        _domain_fields(item, {
+            "activity_id", "opportunity_id", "asset_id", "kind", "start_s", "end_s",
+            "delivery_deadline_s", "data_planned_bytes", "data_realized_bytes",
+            "requested_energy_wh", "served_energy_wh", "unmet_energy_wh",
+        }, f"{field} activities[{index}]")
+        if "status" not in item and "disposition" not in item:
+            raise StudyLifecycleError(f"{field} activities[{index}] is missing status or disposition.")
+        activity_id = _required_text(item["activity_id"], f"{field} activities[{index}].activity_id")
+        if activity_id in seen_ids:
+            raise StudyLifecycleError(f"{field} activities contain duplicate activity_id {activity_id!r}.")
+        seen_ids.add(activity_id)
+        _required_text(item["opportunity_id"], f"{field} activities[{index}].opportunity_id")
+        _required_text(item["asset_id"], f"{field} activities[{index}].asset_id")
+        if item["asset_id"] != value["asset_id"]:
+            raise StudyLifecycleError(f"{field} activities[{index}].asset_id does not match the assessed asset.")
+        _required_text(item["kind"], f"{field} activities[{index}].kind")
+        start = _domain_number(item["start_s"], f"{field} activities[{index}].start_s")
+        end = _domain_number(item["end_s"], f"{field} activities[{index}].end_s")
+        if end < start:
+            raise StudyLifecycleError(f"{field} activities[{index}] has a reversed interval.")
+        deadline = item["delivery_deadline_s"]
+        if deadline is not None:
+            deadline = _domain_number(deadline, f"{field} activities[{index}].delivery_deadline_s")
+            if deadline < end - 1.0e-12:
+                raise StudyLifecycleError(
+                    f"{field} activities[{index}] delivery deadline precedes its activity interval."
+                )
+        status = _required_text(item.get("status", item.get("disposition")), f"{field} activities[{index}].status")
+        if "disposition" in item and item["disposition"] != status:
+            raise StudyLifecycleError(f"{field} activities[{index}] status and disposition disagree.")
+        if status not in allowed_statuses:
+            raise StudyLifecycleError(f"{field} activities[{index}] has unsupported status {status!r}.")
+        if status in counts:
+            counts[status] += 1
+        _domain_number(item["data_planned_bytes"], f"{field} activities[{index}].data_planned_bytes", minimum=0.0)
+        _domain_number(item["data_realized_bytes"], f"{field} activities[{index}].data_realized_bytes", minimum=0.0)
+        if item["data_realized_bytes"] > item["data_planned_bytes"] + 1.0e-12:
+            raise StudyLifecycleError(f"{field} activities[{index}] realizes more data than planned.")
+        for name in ("requested_energy_wh", "served_energy_wh", "unmet_energy_wh"):
+            _domain_number(item[name], f"{field} activities[{index}].{name}", minimum=0.0)
+        if item["served_energy_wh"] > item["requested_energy_wh"] + 1e-12:
+            raise StudyLifecycleError(f"{field} activities[{index}] serves more energy than requested.")
+        if abs((item["requested_energy_wh"] - item["served_energy_wh"]) - item["unmet_energy_wh"]) > 1e-8:
+            raise StudyLifecycleError(f"{field} activities[{index}] energy totals do not reconcile.")
+    for name, status in (("completed_activity_count", "completed"),
+                         ("interrupted_activity_count", "interrupted"),
+                         ("missed_activity_count", "missed")):
+        if value[name] != counts[status]:
+            raise StudyLifecycleError(f"{field} {name} does not match activity statuses.")
+    resources = _domain_object(value["resource_summary"], f"{field} resource_summary")
+    _domain_fields(resources, {
+        "requested_energy_wh", "served_energy_wh", "unmet_energy_wh",
+        "minimum_soc_fraction", "peak_temperature_k", "storage_peak_bytes",
+        "initial_storage_bytes", "initial_storage_delivered_bytes",
+        "data_produced_bytes", "data_delivered_bytes", "data_undelivered_bytes",
+        "delivery_deadline_miss_count",
+    }, f"{field} resource_summary")
+    for name in (
+        "requested_energy_wh", "served_energy_wh", "unmet_energy_wh",
+        "initial_storage_bytes", "initial_storage_delivered_bytes",
+        "data_produced_bytes", "data_delivered_bytes", "data_undelivered_bytes",
+    ):
+        _domain_number(resources[name], f"{field} resource_summary {name}", minimum=0.0)
+    for name in ("minimum_soc_fraction", "peak_temperature_k", "storage_peak_bytes"):
+        if resources[name] is not None:
+            _domain_number(resources[name], f"{field} resource_summary {name}", minimum=0.0)
+    _domain_count(resources["delivery_deadline_miss_count"], f"{field} resource_summary delivery_deadline_miss_count")
+    soc = resources["minimum_soc_fraction"]
+    if soc is not None and soc > 1.0:
+        raise StudyLifecycleError(f"{field} resource_summary minimum_soc_fraction must not exceed 1.")
+    if resources["served_energy_wh"] > resources["requested_energy_wh"] + 1e-12:
+        raise StudyLifecycleError(f"{field} resource_summary serves more energy than requested.")
+    if abs((resources["requested_energy_wh"] - resources["served_energy_wh"]) - resources["unmet_energy_wh"]) > 1e-8:
+        raise StudyLifecycleError(f"{field} resource summary energy does not reconcile.")
+    if resources["data_delivered_bytes"] > resources["data_produced_bytes"] + resources["initial_storage_bytes"] + 1e-12:
+        raise StudyLifecycleError(f"{field} resource summary delivers more data than available.")
+    if resources["initial_storage_delivered_bytes"] > min(
+        resources["initial_storage_bytes"], resources["data_delivered_bytes"]
+    ) + 1e-8:
+        raise StudyLifecycleError(f"{field} initial storage delivery exceeds available or delivered data.")
+    if abs(
+        resources["data_produced_bytes"] + resources["initial_storage_bytes"] - resources["data_delivered_bytes"]
+        - resources["data_undelivered_bytes"]
+    ) > 1e-8:
+        raise StudyLifecycleError(f"{field} resource summary data totals do not reconcile.")
+    digests = _domain_list(value["source_product_sha256s"], f"{field} source_product_sha256s")
+    if "schedule_semantic_sha256" in value and digests != [value["schedule_semantic_sha256"]]:
+        raise StudyLifecycleError(f"{field} schedule_semantic_sha256 does not match the source product.")
+    for index, digest in enumerate(digests):
+        _domain_digest(digest, f"{field} source_product_sha256s[{index}]")
+    if digests != sorted(set(digests)):
+        raise StudyLifecycleError(f"{field} source_product_sha256s must be unique and sorted.")
+    _domain_text_list(value["claim_limits"], f"{field} claim_limits")
+
+
 _CAPABILITY_EVIDENCE_VALIDATORS = {
     "constellation_design": _validate_constellation_design_evidence,
     "conjunction_assessment": _validate_conjunction_assessment_evidence,
     "mission_scheduling": _validate_mission_scheduling_evidence,
     "orbit_lifetime": _validate_orbit_lifetime_evidence,
     "spacecraft_power": _validate_spacecraft_power_evidence,
+    "scheduled_resources": _validate_scheduled_resources_evidence,
     "trajectory_targeting": _validate_trajectory_targeting_evidence,
+    "aero_pass": _validate_aero_pass_evidence,
+    "aero_comparison": _validate_aero_comparison_evidence,
 }
+
+
+def _has_extended_outcome_shape(capability: str, value: Mapping[str, Any]) -> bool:
+    """Keep v1 fail-closed status checks while admitting real failure packets."""
+
+    if capability == "trajectory_targeting":
+        return (
+            all(
+                field in value
+                for field in (
+                    "numeric_backend",
+                    "execution_sha256",
+                    "message",
+                    "convergence_history",
+                    "best_execution",
+                    "best_constraint_evaluation",
+                    "resources",
+                )
+            )
+            and value.get("converged") is False
+        )
+    if capability == "mission_scheduling":
+        return all(
+            field in value
+            for field in (
+                "solver",
+                "candidate_count",
+                "evaluated_subset_count",
+                "feasible_subset_count",
+                "selected_count",
+                "selected_observation_count",
+                "schedule_semantic_sha256",
+            )
+        )
+    if capability == "conjunction_assessment":
+        return all(field in value for field in ("baseline", "resources", "limitations"))
+    if capability in {"aero_pass", "aero_comparison"}:
+        return all(field in value for field in ("execution_sha256", "result_semantic_sha256", "resources"))
+    if capability == "scheduled_resources":
+        return all(field in value for field in (
+            "problem_semantic_sha256", "result_semantic_sha256", "activities",
+            "resource_summary", "source_product_sha256s",
+        ))
+    return False
 
 
 def _validate_domain_evidence(step: Mapping[str, Any], value: Mapping[str, Any]) -> str:
@@ -888,11 +1535,16 @@ def _validate_domain_evidence(step: Mapping[str, Any], value: Mapping[str, Any])
             f"expected {contract['evidence_schema']!r}."
         )
     status = _required_text(value.get("status"), f"evidence status for {step['step_id']}")
-    if status not in contract["accepted_statuses"]:
-        raise StudyLifecycleError(
-            f"Evidence for step {step['step_id']!r} has non-accepted status {status!r}; "
-            f"expected one of {', '.join(contract['accepted_statuses'])}."
-        )
+    accepted_statuses = set(contract["accepted_statuses"])
+    supported_statuses = set(
+        supported_outcome_statuses(str(step["capability"]), contract_catalog=CAPABILITY_CONTRACTS)
+    )
+    if status not in accepted_statuses:
+        if status not in supported_statuses or not _has_extended_outcome_shape(str(step["capability"]), value):
+            raise StudyLifecycleError(
+                f"Evidence for step {step['step_id']!r} has non-accepted status {status!r}; "
+                f"expected one of {', '.join(contract['accepted_statuses'])}."
+            )
     _CAPABILITY_EVIDENCE_VALIDATORS[str(step["capability"])](value)
     return status
 
@@ -939,20 +1591,14 @@ def _evidence_record(
                 "semantic_sha256": _semantic_sha256(value),
             }
         )
-    steps_by_id = {step["step_id"]: step for step in plan["steps"]}
-    for step in plan["steps"]:
-        if step["capability"] != "spacecraft_power":
-            continue
-        power_sources = set(values[step["step_id"]]["source_product_sha256s"])
-        for dependency_id in step["depends_on"]:
-            if steps_by_id[dependency_id]["capability"] != "mission_scheduling":
-                continue
-            schedule_digest = values[dependency_id]["schedule_semantic_sha256"]
-            if schedule_digest not in power_sources:
-                raise StudyLifecycleError(
-                    f"Power step {step['step_id']!r} does not bind the retained schedule "
-                    f"from dependency {dependency_id!r}."
-                )
+    try:
+        validate_semantic_dependencies(
+            plan["steps"],
+            values,
+            contract_catalog=CAPABILITY_CONTRACTS,
+        )
+    except CapabilityGraphError as exc:
+        raise StudyLifecycleError(str(exc)) from exc
     return (
         {
             "schema_version": STUDY_EVIDENCE_SCHEMA,
@@ -992,6 +1638,35 @@ def _validate_claim_citations(claims: Mapping[str, Any], evidence_values: Mappin
                 reference["json_pointer"],
                 f"claim {claim['claim_id']!r} evidence pointer",
             )
+
+
+def _assertion_verification(
+    claims: Mapping[str, Any], evidence_values: Mapping[str, Mapping[str, Any]]
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    """Evaluate optional machine assertions and return stable status counts."""
+
+    def resolve_assertion_pointer(value: Any, pointer: str) -> Any:
+        try:
+            return _resolve_json_pointer(value, pointer, "study assertion")
+        except StudyLifecycleError as exc:
+            # The assertion evaluator classifies absent paths as `missing`.
+            # Keep the lifecycle resolver's detailed errors out of that
+            # classification boundary while retaining them for regular claim
+            # citations.
+            raise KeyError(str(exc)) from exc
+
+    outcomes = evaluate_claim_assertions(
+        claims,
+        evidence_values,
+        resolve_pointer=resolve_assertion_pointer,
+    )
+    counts = {status: 0 for status in ("passed", "failed", "missing", "unsupported", "error", "not_evaluated")}
+    for outcome in outcomes:
+        for assertion in outcome["assertions"]:
+            status = str(assertion["status"])
+            if status in counts:
+                counts[status] += 1
+    return outcomes, {key: value for key, value in counts.items() if value}
 
 
 def _file_receipt(name: str, value: Mapping[str, Any], content: bytes) -> dict[str, Any]:
@@ -1132,7 +1807,7 @@ def _validate_evidence_inventory(root: Path, plan: Mapping[str, Any]) -> None:
 
 def _verify_study_bundle_snapshot(
     bundle_dir: str | Path,
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, str]]:
     root_input = Path(bundle_dir).expanduser()
     if root_input.is_symlink():
         raise StudyLifecycleError(f"Study bundle must not be a symbolic link: {root_input}.")
@@ -1152,6 +1827,7 @@ def _verify_study_bundle_snapshot(
     if records[_EVIDENCE_FILE] != expected_evidence:
         raise StudyLifecycleError("Study evidence record does not match the retained evidence files.")
     _validate_claim_citations(claims, evidence_values)
+    assertion_outcomes, assertion_status_counts = _assertion_verification(claims, evidence_values)
     expected_run = _run_record(request["study_id"], plan, expected_evidence)
     if records[_RUN_FILE] != expected_run:
         raise StudyLifecycleError("Study run record does not match the bound completed evidence.")
@@ -1167,6 +1843,9 @@ def _verify_study_bundle_snapshot(
     if rechecked_evidence != expected_evidence:
         raise StudyLifecycleError("Study evidence changed during verification.")
     _validate_claim_citations(claims, rechecked_values)
+    rechecked_assertion_outcomes, rechecked_assertion_status_counts = _assertion_verification(claims, rechecked_values)
+    if rechecked_assertion_outcomes != assertion_outcomes or rechecked_assertion_status_counts != assertion_status_counts:
+        raise StudyLifecycleError("Study assertions changed during verification.")
     rechecked_records, rechecked_root_receipts = _read_bundle_records(root)
     if rechecked_root_receipts != root_receipts or rechecked_records[_RECEIPT_FILE] != receipt:
         raise StudyLifecycleError("Study records changed during verification.")
@@ -1183,19 +1862,45 @@ def _verify_study_bundle_snapshot(
         "step_count": len(plan["steps"]),
         "claim_count": len(claims["claims"]),
         "non_claim_count": len(claims["non_claims"]),
+        "assertion_count": sum(len(item.get("assertions", [])) for item in claims["claims"]),
+        "assertion_status_counts": assertion_status_counts,
+        "assertion_outcomes": assertion_outcomes,
+        "verification_scopes": {
+            "integrity": "verified",
+            "citations": "verified",
+            "assertions": (
+                "not_evaluated"
+                if not assertion_outcomes
+                else "failed"
+                if any(assertion_status_counts.get(key, 0) for key in ("failed", "missing", "error"))
+                else "not_evaluated"
+                if assertion_status_counts.get("not_evaluated", 0)
+                else "unsupported"
+                if assertion_status_counts.get("unsupported", 0)
+                else "passed"
+            ),
+        },
     }
-    return verification, records
+    outcomes = {
+        item["step_id"]: capability_outcome_class(
+            item["capability"],
+            rechecked_values[item["step_id"]],
+            contract_catalog=CAPABILITY_CONTRACTS,
+        )
+        for item in plan["steps"]
+    }
+    return verification, records, outcomes
 
 
 def verify_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
     """Verify every record, retained evidence file, citation, and content receipt."""
 
-    verification, _ = _verify_study_bundle_snapshot(bundle_dir)
+    verification, _, _ = _verify_study_bundle_snapshot(bundle_dir)
     return verification
 
 
 def inspect_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
-    verification, records = _verify_study_bundle_snapshot(bundle_dir)
+    verification, records, outcomes = _verify_study_bundle_snapshot(bundle_dir)
     request = records[_REQUEST_FILE]
     plan = records[_PLAN_FILE]
     claims = records[_CLAIMS_FILE]
@@ -1204,12 +1909,22 @@ def inspect_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
         "title": request["title"],
         "question": request["question"],
         "capabilities": request["capabilities"],
-        "steps": [{"step_id": item["step_id"], "capability": item["capability"]} for item in plan["steps"]],
+        "steps": [
+            {
+                "step_id": item["step_id"],
+                "capability": item["capability"],
+                "outcome_class": outcomes[item["step_id"]],
+            }
+            for item in plan["steps"]
+        ],
         "claims": [
             {
                 "claim_id": item["claim_id"],
                 "statement": item["statement"],
                 "validation_level": item["validation_level"],
+                "status": item.get("status", "freeform"),
+                **({"verification_scope": item["verification_scope"]} if "verification_scope" in item else {}),
+                **({"assertions": item["assertions"]} if "assertions" in item else {}),
             }
             for item in claims["claims"]
         ],
@@ -1223,8 +1938,8 @@ def replay_study_bundle(bundle_dir: str | Path) -> dict[str, Any]:
 
 
 def compare_study_bundles(left_dir: str | Path, right_dir: str | Path) -> dict[str, Any]:
-    left, left_records = _verify_study_bundle_snapshot(left_dir)
-    right, right_records = _verify_study_bundle_snapshot(right_dir)
+    left, left_records, _ = _verify_study_bundle_snapshot(left_dir)
+    right, right_records, _ = _verify_study_bundle_snapshot(right_dir)
     record_differences = [
         name for name in _ROOT_RECORD_FILES
         if _semantic_sha256(left_records[name]) != _semantic_sha256(right_records[name])

@@ -1,0 +1,100 @@
+scenario_name: public_coefficient_table_aero
+metadata:
+  owner: public
+  public_surface: public-validation
+  support_level: supported
+  notes: Minimal coefficient-table smoke case with a synthetic, explicitly labeled table.
+objects:
+  orbiter:
+    enabled: true
+    role: spacecraft
+    kind: satellite
+    specs:
+      mass_kg: 100.0
+      aero:
+        coefficient_table:
+          version: 1
+          source: Synthetic public smoke fixture
+          uncertainty: Synthetic values for interface verification only
+          area_m2: 2.0
+          span_m: 2.0
+          chord_m: 1.0
+          reference_body_m: [0.0, 0.0, 0.0]
+          axes:
+            alpha_deg: [0.0, 10.0]
+            beta_deg: [-5.0, 5.0]
+            mach: [0.0, 50.0]
+            log10_kn: [-12.0, 1.0]
+          coefficients:
+            - # alpha = 0
+              - # beta = -5
+                - - &c0 [0.0, 0.5, 0.0, 0.0, 0.0, 0.0]
+                  - *c0
+                - - *c0
+                  - *c0
+              - # beta = +5
+                - - *c0
+                  - *c0
+                - - *c0
+                  - *c0
+            - # alpha = 10
+              - # beta = -5
+                - - *c0
+                  - *c0
+                - - *c0
+                  - *c0
+              - # beta = +5
+                - - *c0
+                  - *c0
+                - - *c0
+                  - *c0
+    initial_state:
+      position_eci_km: [0.0, 7000.0, 0.0]
+      velocity_eci_km_s: [7.5, 0.0, 0.0]
+      attitude_quat_bn: [1.0, 0.0, 0.0, 0.0]
+      angular_rate_body_rad_s: [0.0, 0.0, 0.0]
+    flight_software:
+      stack: fsw.passive
+      hardware_profile: hardware.passive.v1
+      params: {}
+simulator:
+  initial_jd_utc: 2460310.5
+  duration_s: 0.5
+  dt_s: 0.5
+  resource_profile: laptop-safe
+  environment:
+    density_kg_m3: 1.0e-5
+  dynamics:
+    orbit:
+      model: two_body
+      integrator: rk4
+      numeric_backend: python
+      orbit_substep_s: 0.25
+      drag: true
+      j2: false
+      j3: false
+      j4: false
+      srp: false
+    attitude:
+      enabled: true
+      numeric_backend: python
+      attitude_substep_s: 0.25
+      disturbance_torques:
+        gravity_gradient: false
+        magnetic: false
+        drag: false
+        srp: false
+    aerodynamic_heating:
+      enabled: false
+  termination:
+    earth_impact_enabled: false
+outputs:
+  mode: save
+  output_dir: outputs/public_coefficient_table_aero
+  review:
+    enabled: true
+    detail: standard
+  plots:
+    enabled: false
+  animations:
+    enabled: false

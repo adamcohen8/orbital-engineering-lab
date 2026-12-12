@@ -501,18 +501,17 @@ def _earth_occulted_segment(
     tx = tx_position / axes[None, :]
     delta = (rx_position - tx_position) / axes[None, :]
     quadratic = np.einsum("ij,ij->i", delta, delta)
-    linear = 2.0 * np.einsum("ij,ij->i", tx, delta)
-    constant = np.einsum("ij,ij->i", tx, tx) - 1.0
-    discriminant = linear * linear - 4.0 * quadratic * constant
-    tangent_or_crossing = discriminant >= -1.0e-15
-    root = np.sqrt(np.clip(discriminant, 0.0, None))
-    first = (-linear - root) / (2.0 * quadratic)
-    second = (-linear + root) / (2.0 * quadratic)
-    epsilon = 1.0e-12
-    open_segment_hit = ((first > epsilon) & (first < 1.0 - epsilon)) | (
-        (second > epsilon) & (second < 1.0 - epsilon)
-    )
-    return tangent_or_crossing & open_segment_hit
+    if np.any(quadratic <= 0.0) or not np.all(np.isfinite(quadratic)):
+        raise ValueError("Endpoint positions must be distinct.")
+    # Minimize ellipsoid level along the open segment. Its roundoff
+    # tolerance is independent of the distance between terminals.
+    fraction = -np.einsum("ij,ij->i", tx, delta) / quadratic
+    closest = tx + fraction[:, None] * delta
+    interior = (fraction > 1.0e-12) & (fraction < 1.0 - 1.0e-12)
+    tolerance = 64.0 * np.finfo(float).eps
+    rx = rx_position / axes[None, :]
+    inside = np.minimum(np.einsum("ij,ij->i", tx, tx), np.einsum("ij,ij->i", rx, rx)) < 1.0 - tolerance
+    return inside | (interior & (np.einsum("ij,ij->i", closest, closest) <= 1.0 + tolerance))
 
 
 def _pattern_geometry(
@@ -545,7 +544,7 @@ def _pattern_geometry(
         history.dcm_parent_from_eci,
         peer_direction_eci,
     )
-    off_axis = np.arccos(np.clip(direction_terminal[:, 2], -1.0, 1.0))
+    off_axis = np.arctan2(np.hypot(direction_terminal[:, 0], direction_terminal[:, 1]), direction_terminal[:, 2])
     passed = off_axis <= float(terminal.pattern.half_angle_rad) + _ANGULAR_TOLERANCE_RAD
     return off_axis, passed
 

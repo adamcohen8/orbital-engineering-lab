@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from bisect import bisect_left
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -13,6 +12,7 @@ import numpy as np
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
 from sim.frame_time import tai_minus_utc
 from sim.review import ReviewWorkspace
+from sim.trajectory import REVIEW_IMPULSE_COLUMNS, TrajectoryEvent, TrajectoryHistoryError
 
 from .common import digest
 from .contracts import MAX_SAMPLES, AttitudeHistory, DataIOError, Trajectory
@@ -63,6 +63,10 @@ def select_review_sample(selection, *, sample_index=None, final=False):
         "mass_kg_by_sample": [trajectory.metadata["mass_kg_by_sample"][index]],
     }
     metadata.pop("discontinuity_sample_indices", None)
+    events = [dict(event, sample_index=0) for event in metadata.pop("trajectory_events", ())
+              if event["sample_index"] == index]
+    if events:
+        metadata["trajectory_events"] = events
     trajectory = replace(
         trajectory,
         times_s=trajectory.times_s[index : index + 1],
@@ -177,16 +181,40 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
         scalar_times = [float(row["time_s"]) for row in rows]
         elapsed_times = review_elapsed_si_seconds(epoch, scalar_times)
         discontinuities = []
-        if not planetary and len(rows) > 1 and "impulsive_maneuvers" in tables:
+        trajectory_events = []
+        if not planetary and "impulsive_maneuvers" in tables:
+            # A complete selection must account for every event, including
+            # an orphan whose index falls outside the saved state history.
+            bounded = start_s is not None or stop_s is not None
+            bounds = "AND sample_index BETWEEN ? AND ?" if bounded else ""
             impulses = _rows(
                 workspace,
-                "SELECT DISTINCT sample_index FROM impulsive_maneuvers "
-                "WHERE object_id = ? AND sample_index > ? AND sample_index <= ? ORDER BY sample_index",
-                (object_id, sample_indices[0], sample_indices[-1]),
+                f"SELECT {', '.join(REVIEW_IMPULSE_COLUMNS)} FROM impulsive_maneuvers "
+                f"WHERE object_id = ? {bounds} ORDER BY sample_index, maneuver_id",
+                (object_id, sample_indices[0], sample_indices[-1]) if bounded else (object_id,),
             )
-            # The event sample is post-impulse. A selection starting there
-            # has no preceding interval that crosses the velocity jump.
-            discontinuities = sorted({bisect_left(sample_indices, row["sample_index"]) for row in impulses})
+            if impulses and declared != "ECI":
+                raise DataIOError("Review impulse evidence requires canonical ECI state samples.")
+            selected_indices = {sample: index for index, sample in enumerate(sample_indices)}
+            for row in impulses:
+                try:
+                    event = TrajectoryEvent.from_review_row(row)
+                except TrajectoryHistoryError as exc:
+                    raise DataIOError(f"Unsupported review impulse evidence: {exc}") from exc
+                index = selected_indices.get(event.sample_index)
+                if index is None:
+                    raise DataIOError("Review impulse evidence references an unretained sample.")
+                if abs(event.time_s - scalar_times[index]) > 1e-9:
+                    raise DataIOError("Review impulse time does not match its retained sample.")
+                event = replace(event, sample_index=index, time_s=float(elapsed_times[index]))
+                if event.frame.strip().lower() != "eci":
+                    raise DataIOError("Review impulse evidence must use canonical ECI frame.")
+                trajectory_events.append(event.to_mapping())
+            # A selection beginning at the post-event sample does not contain
+            # a crossing interval. Preserve the event for side-aware clients,
+            # while retaining the legacy sampler's discontinuity guard only
+            # for intervals whose right endpoint is the event sample.
+            discontinuities = sorted({int(event["sample_index"]) for event in trajectory_events if int(event["sample_index"]) > 0})
         covariance_times, matrices = [], []
         covariance_sample_indices = []
         covariance_dispositions = []
@@ -255,6 +283,7 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
                 "review": receipt,
                 "mass_kg_by_sample": [row["mass_kg"] for row in rows],
                 **({"discontinuity_sample_indices": discontinuities} if discontinuities else {}),
+                **({"trajectory_events": trajectory_events} if trajectory_events else {}),
                 "object_specs": config.get("objects", {}).get(object_id, {}).get("specs", {}),
                 "seed_simulator": {
                     **{

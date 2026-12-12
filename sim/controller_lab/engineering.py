@@ -24,6 +24,15 @@ from typing import Any, Iterable
 import numpy as np
 import yaml
 
+from sim.controller_lab.metrics import (
+    _clock_ns,
+    _command_disposition,
+    _nominal_release_errors,
+    _nominal_release_times,
+    _onboard_offset_ns,
+    _packet_key,
+    _realizable_command_keys,
+)
 from sim.controller_lab.models import (
     ControllerBenchConfig,
     ControllerBenchObjective,
@@ -327,17 +336,7 @@ def analyze_stack_conformance(payload: dict[str, Any], root: dict[str, Any], obj
         if _command_disposition(item.get("disposition")) in {"accepted", "duplicate"}
     }
     realized_keys = {_packet_key(item.get("source_command_id")) for item in realizations if item.get("source_command_id")}
-    latest_realization_end_ns = max(
-        (int(item.get("interval_end_ns", -1) or -1) for item in realizations),
-        default=-1,
-    )
-    latest_evidence_ns = max(latest_realization_end_ns, max(times, default=-1))
-    realizable_keys = {
-        _packet_key(item.get("command_id"))
-        for item in commands
-        if _clock_ns(dict(item.get("validity", {}) or {}).get("not_before"))
-        < latest_evidence_ns
-    }
+    realizable_keys = _realizable_command_keys(evidence, commands)
     check("command_receipt_traceability", command_keys <= receipt_keys, f"commands={len(command_keys)}, receipts={len(receipt_keys)}")
     check(
         "command_receipt_acceptance",
@@ -469,6 +468,9 @@ def analyze_cadences(payload: dict[str, Any], root: dict[str, Any], object_id: s
     )
     periods = np.diff(invocation_times)
     configured_task = _positive_float(fsw.get("task_period_s"))
+    bench_context = dict(payload.get("controller_bench_context", {}) or {})
+    if configured_task is None and bench_context.get("object_id") == object_id:
+        configured_task = _positive_float(bench_context.get("task_period_s"))
     actual_median = float(np.median(periods)) if periods.size else None
     jitter = float(np.max(np.abs(periods - (configured_task or np.median(periods))))) if periods.size else None
     orbit_step = _positive_float(orbit.get("orbit_substep_s", simulator.get("dt_s")))
@@ -477,10 +479,9 @@ def analyze_cadences(payload: dict[str, Any], root: dict[str, Any], object_id: s
     expected_releases = None
     nominal_release_errors: list[float] = []
     if configured_task is not None:
-        expected_releases = int(math.floor(duration / configured_task + 1.0e-10)) + 1
-        expected_times = np.arange(expected_releases, dtype=float) * configured_task
-        if invocation_times.size:
-            nominal_release_errors = [float(np.min(np.abs(invocation_times - expected))) for expected in expected_times]
+        expected_times = _nominal_release_times(payload, evidence, configured_task, duration)
+        expected_releases = int(expected_times.size)
+        nominal_release_errors = _nominal_release_errors(invocation_times, expected_times)
     max_nominal_error = max(nominal_release_errors, default=None)
     return {
         "schema": ENGINEERING_SCHEMA,
@@ -500,7 +501,7 @@ def analyze_cadences(payload: dict[str, Any], root: dict[str, Any], object_id: s
             "minimum_task_period_s": float(np.min(periods)) if periods.size else None,
             "maximum_task_period_s": float(np.max(periods)) if periods.size else None,
             "max_nominal_release_timing_error_s": max_nominal_error,
-            "missed_nominal_release_count": sum(
+            "missed_nominal_release_count": (expected_releases or 0) if not invocation_times.size else sum(
                 error > max(1.0e-9, (configured_task or 1.0) * 1.0e-9) for error in nominal_release_errors
             ),
         },
@@ -613,10 +614,11 @@ def analyze_stability_response(
     recovery_threshold = 0.1 * float(norms[peak_index])
     recovery_time_s = None
     if time_values.size == len(norms):
-        for idx in range(peak_index, len(norms)):
-            if np.all(norms[idx:] <= recovery_threshold):
-                recovery_time_s = float(time_values[idx] - time_values[peak_index])
-                break
+        # The first permanently recovered sample follows the last violation.
+        violations = np.flatnonzero(~(norms[peak_index:] <= recovery_threshold))
+        idx = peak_index + int(violations[-1]) + 1 if violations.size else peak_index
+        if idx < len(norms):
+            recovery_time_s = float(time_values[idx] - time_values[peak_index])
     response = {
         "initial_error_norm": float(norms[0]),
         "final_error_norm": float(norms[-1]),
@@ -661,6 +663,14 @@ def analyze_stability_response(
     }
 
 
+def _interval_counts(times: np.ndarray, left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Count packets in each (left, right] interval without reordering the evidence."""
+    if not np.all(times[1:] >= times[:-1]):
+        times = np.sort(times)
+    counts = np.searchsorted(times, right, side="right") - np.searchsorted(times, left, side="right")
+    return np.where(right > left, counts, 0)
+
+
 def build_aligned_flight_data_timeline(
     payload: dict[str, Any],
     *,
@@ -687,7 +697,8 @@ def build_aligned_flight_data_timeline(
     evidence = _evidence(payload, object_id)
     inv_times = np.asarray([float(dict(item or {}).get("invocation_time_ns", 0)) * 1.0e-9 for item in list(evidence.get("invocations", []) or [])])
     input_events = [dict(item or {}) for item in list(evidence.get("input_events", []) or [])]
-    input_times = np.asarray([_clock_ns(item.get("delivery_time")) * 1.0e-9 for item in input_events])
+    offset_ns = _onboard_offset_ns(evidence)
+    input_times = np.asarray([(_clock_ns(item.get("delivery_time")) - offset_ns) * 1.0e-9 for item in input_events])
     measurement_event_indices = [
         idx for idx, event in enumerate(input_events) if str(event.get("kind", "")) == "measurement"
     ]
@@ -696,11 +707,20 @@ def build_aligned_flight_data_timeline(
     realizations = [dict(item or {}) for item in list(evidence.get("realizations", []) or [])]
     realization_times = np.asarray([float(item.get("interval_start_ns", 0)) * 1.0e-9 for item in realizations])
     receipt_times = np.asarray(
-        [_clock_ns(dict(item or {}).get("received_at")) * 1.0e-9 for item in list(evidence.get("receipts", []) or [])]
+        [(_clock_ns(dict(item or {}).get("received_at")) - offset_ns) * 1.0e-9 for item in evidence.get("receipts", []) or []]
     )
     diagnostics = _diagnostic_rows(evidence)
+    # A retained row counts events since its immediate source predecessor,
+    # even when downsampling omitted that predecessor from the output.
+    ends = time_s[indices]
+    starts = np.where(indices > 0, time_s[indices - 1], -np.inf)
+    invocation_counts = _interval_counts(inv_times, starts, ends)
+    input_counts = _interval_counts(input_times, starts, ends)
+    measurement_counts = _interval_counts(measurement_times, starts, ends)
+    receipt_counts = _interval_counts(receipt_times, starts, ends)
+    realization_counts = _interval_counts(realization_times, starts, ends)
     rows: list[dict[str, Any]] = []
-    for index in indices:
+    for i, index in enumerate(indices):
         row: dict[str, Any] = {"sample_index": int(index), "time_s": float(time_s[index])}
         _put_vector(row, "truth_position_eci_km", truth[index, :3] if truth.shape[1] >= 3 else None, ("x", "y", "z"))
         _put_vector(row, "truth_velocity_eci_km_s", truth[index, 3:6] if truth.shape[1] >= 6 else None, ("x", "y", "z"))
@@ -719,16 +739,12 @@ def build_aligned_flight_data_timeline(
             _put_vector(row, "applied_acceleration_eci_m_s2", thrust[index, :3] * 1.0e3, ("x", "y", "z"))
         if torque.ndim == 2 and index < len(torque) and torque.shape[1] >= 3:
             _put_vector(row, "applied_torque_body_n_m", torque[index, :3], ("x", "y", "z"))
-        left = float(time_s[index - 1]) if index > 0 else -float("inf")
         right = float(time_s[index])
-        row["fsw_invocations_since_previous_sample"] = int(np.count_nonzero((inv_times > left) & (inv_times <= right)))
-        interval_inputs = np.where((input_times > left) & (input_times <= right))[0]
-        row["input_events_since_previous_sample"] = int(interval_inputs.size)
-        row["measurement_events_since_previous_sample"] = sum(
-            str(input_events[int(item)].get("kind", "")) == "measurement" for item in interval_inputs
-        )
-        row["actuator_receipts_since_previous_sample"] = int(np.count_nonzero((receipt_times > left) & (receipt_times <= right)))
-        row["actuator_intervals_started_since_previous_sample"] = int(np.count_nonzero((realization_times > left) & (realization_times <= right)))
+        row["fsw_invocations_since_previous_sample"] = int(invocation_counts[i])
+        row["input_events_since_previous_sample"] = int(input_counts[i])
+        row["measurement_events_since_previous_sample"] = int(measurement_counts[i])
+        row["actuator_receipts_since_previous_sample"] = int(receipt_counts[i])
+        row["actuator_intervals_started_since_previous_sample"] = int(realization_counts[i])
         diagnostic_index = int(np.searchsorted(inv_times, right, side="right") - 1) if inv_times.size else -1
         if 0 <= diagnostic_index < len(diagnostics):
             for key in (
@@ -1281,26 +1297,6 @@ def _diagnostic_rows(evidence: dict[str, Any]) -> list[dict[str, Any]]:
                     row[str(field["name"])] = field.get("value")
         rows.append(row)
     return rows
-
-
-def _clock_ns(value: Any) -> int:
-    row = dict(value or {}) if isinstance(value, dict) else {}
-    return int(row.get("ticks", 0) or 0) * int(row.get("tick_period_ns", 1) or 1)
-
-
-def _packet_key(value: Any) -> tuple[str, str, int]:
-    row = dict(value or {}) if isinstance(value, dict) else {}
-    sequence = row.get("sequence")
-    return (
-        str(row.get("source_id", "") or ""),
-        str(row.get("boot_id", "") or ""),
-        int(sequence if sequence is not None else -1),
-    )
-
-
-def _command_disposition(value: Any) -> str:
-    raw = getattr(value, "value", value)
-    return str(raw or "").rsplit(".", 1)[-1].lower()
 
 
 def _all_numeric_finite(value: Any) -> bool:

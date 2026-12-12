@@ -170,6 +170,12 @@ def _study_records(
                 "validation_level": "VC-1",
                 "criterion_ids": ["schedule-selected"],
                 "evidence": [{"step_id": "schedule", "json_pointer": "/selected_count"}],
+                "assertions": [{
+                    "assertion_id": "check-schedule",
+                    "evidence": {"step_id": "schedule", "json_pointer": "/selected_count"},
+                    "operator": "greater_than", "expected": 0, "units": "count",
+                    "scope": "retained_evidence",
+                }],
             },
             {
                 "claim_id": "power-assessed",
@@ -177,6 +183,12 @@ def _study_records(
                 "validation_level": "VC-1",
                 "criterion_ids": ["power-disposition"],
                 "evidence": [{"step_id": "power", "json_pointer": "/feasibility"}],
+                "assertions": [{
+                    "assertion_id": "check-power",
+                    "evidence": {"step_id": "power", "json_pointer": "/feasibility"},
+                    "operator": "equals", "expected": feasibility,
+                    "scope": "retained_evidence",
+                }],
             },
         ],
         "non_claims": list(_LIMITS),

@@ -35,6 +35,7 @@ from integrations.oel_mcp.execution import (
     write_materialized_config,
 )
 from integrations.oel_mcp.policy import MCPPathPolicy
+from sim.data_io.common import strict_json
 
 _PUBLIC_PROFILES = ("public_local",)
 _MAX_CAMPAIGN_BYTES = 2_000_000
@@ -45,6 +46,20 @@ _MAX_BENCH_RUNS = 64
 _MAX_QUEUE_STEPS = 2_000_000
 _MAX_SCENARIO_DURATION_S = 7_200.0
 _MAX_OUTPUT_FILES = 256
+
+# Keep the current writer names and prior inspection aliases together.
+_CAMPAIGN_SUMMARIES = {
+    "campaign_summary.json": "config_queue",
+    "sensitivity_summary.json": "sensitivity",
+    "master_monte_carlo_summary.json": "monte_carlo",
+    "master_analysis_sensitivity_summary.json": "sensitivity",
+    "master_sensitivity_summary.json": "sensitivity",
+    "covariance_summary.json": "covariance",
+    "master_covariance_summary.json": "covariance",
+    "master_run_summary.json": "single_run",
+}
+_QUEUE_COMPANIONS = ("campaign_runs.csv", "campaign_summary.md", "campaign_summary.csv", "output_index.md")
+_BENCH_SUMMARIES = ("controller_bench_summary.json", "controller_bench_evidence_manifest.json")
 
 
 def _json_result() -> dict[str, Any]:
@@ -177,22 +192,6 @@ CAMPAIGN_TOOL_CONTRACTS: tuple[ToolContract, ...] = (
 )
 
 
-def _summary_candidates(root: Path) -> tuple[Path, ...]:
-    return tuple(
-        path for path in (
-            root / "campaign_summary.json",
-            root / "sensitivity_summary.json",
-            root / "master_monte_carlo_summary.json",
-            root / "master_sensitivity_summary.json",
-            root / "master_covariance_summary.json",
-            root / "master_run_summary.json",
-            root / "controller_bench_summary.json",
-            root / "controller_bench_evidence_manifest.json",
-            root / EXECUTION_MANIFEST_NAME,
-        ) if path.is_file()
-    )
-
-
 def _workflow_from_cfg(cfg: Any) -> str:
     from sim.execution.study import analysis_study_type
 
@@ -285,7 +284,15 @@ def _validate_sampled_variants(owner: Any, prepared: Any, workflow: str) -> dict
             cfg=prepared.config,
             root=dict(prepared.config_dict),
             outdir=prepared.output_dir,
+            sensitivity_method=prepared.config.analysis.sensitivity.method,
         )
+        baseline = prepared.config.analysis.baseline
+        mode = str(baseline.mode or "none").strip().lower()
+        if mode == "run" or (mode == "none" and baseline.enabled):
+            # The execution owner also runs the unvaried scenario once.
+            unvaried = deepcopy(prepared.config_dict)
+            unvaried["analysis"]["enabled"] = False
+            generated.append({"config_dict": unvaried})
     else:
         return {"scheduled_runs": 1, "total_steps": 0, "max_steps_per_run": 0}
     if len(generated) > _MAX_RUNS:
@@ -563,7 +570,7 @@ def _run_config_queue(
             payload = transaction.rewrite(dict(payload or {}))
             artifact_paths = [
                 str(output / name)
-                for name in ("campaign_summary.json", "campaign_summary.csv", "output_index.md")
+                for name in ("campaign_summary.json", *_QUEUE_COMPANIONS)
                 if (output / name).is_file()
             ]
             run_status = _campaign_result_status(dict(payload or {}), "config_queue", artifact_paths)
@@ -871,17 +878,10 @@ def _run_campaign(owner: Any, contract: ToolContract, arguments: dict[str, Any],
                 _enforce_staged_output_budget(transaction.staging_path)
                 transaction.publish()
                 _adopt_published_manifest(transaction)
+                payload = transaction.rewrite(dict(payload or {}))
                 artifacts = [
                     str(output / name)
-                    for name in (
-                        "master_run_summary.json",
-                        "sensitivity_summary.json",
-                        "campaign_summary.json",
-                        "covariance_summary.json",
-                        "master_monte_carlo_summary.json",
-                        "master_sensitivity_summary.json",
-                        "master_covariance_summary.json",
-                    )
+                    for name in _CAMPAIGN_SUMMARIES
                     if (output / name).is_file()
                 ]
                 run_status = _campaign_result_status(dict(payload or {}), workflow, artifacts)
@@ -907,29 +907,82 @@ def _run_campaign(owner: Any, contract: ToolContract, arguments: dict[str, Any],
     return owner._envelope(contract=contract, arguments=arguments, operation=operation, outcome_status=lambda r: "completed" if r.get("status") == "completed" else "partial", evidence=lambda r: {"complete": r.get("status") == "completed", "empty": False, "truncated": False})
 
 
+def _campaign_artifacts_match(
+    reader: Any, manifest: dict[str, Any], summaries: dict[str, tuple[int, str]],
+) -> bool:
+    """Compare the receipt with the exact summary bytes and bounded companion files."""
+    artifacts = manifest.get("artifacts")
+    records = manifest.get("artifact_records")
+    if (
+        manifest.get("artifacts_complete") is not True or manifest.get("cancelled", False) is not False
+        or not summaries or not isinstance(artifacts, list) or not isinstance(records, list)
+        or not all(isinstance(path, str) for path in artifacts)
+        or len(records) != len(artifacts) or len(set(artifacts)) != len(artifacts)
+    ):
+        return False
+    pending = set(artifacts)
+    seen: set[str] = set()
+    for record in records:
+        if not isinstance(record, dict) or type(record.get("bytes")) is not int:
+            return False
+        raw = record.get("path")
+        if not isinstance(raw, str) or raw not in pending:
+            return False
+        pending.remove(raw)
+        name = Path(raw).name
+        path = reader.logical_root / name
+        if name in seen or raw not in (name, str(path)):
+            return False
+        seen.add(name)
+        if name in summaries:
+            identity = summaries[name]
+        elif name in (*_QUEUE_COMPANIONS, "controller_bench_report.html"):
+            try:
+                actual = reader.file_record(path, max_bytes=_MAX_OUTPUT_BYTES)
+            except FileNotFoundError:
+                return False
+            identity = (actual["bytes"], actual["sha256"])
+        else:
+            return False
+        if identity != (record["bytes"], record.get("sha256")):
+            return False
+    return not pending and summaries.keys() <= seen
+
+
 def _inspect_campaign(owner: Any, contract: ToolContract, arguments: dict[str, Any]) -> dict[str, Any]:
     def operation() -> dict[str, Any]:
-        root = owner.path_policy.resolve_read(arguments["output_dir"], kind="directory")
-        candidates = _summary_candidates(root)
-        if not candidates:
-            raise FileNotFoundError("No supported campaign summary or evidence manifest was found.")
         summaries: list[dict[str, Any]] = []
+        identities: dict[str, tuple[int, str]] = {}
         inspection_status = "completed"
-        for path in candidates:
-            logical, content = owner.path_policy.read_authorized_bytes(path, maximum=_MAX_OUTPUT_BYTES)
-            try:
-                summary = json.loads(content)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Campaign evidence summary is not valid JSON: {logical}") from exc
-            if not isinstance(summary, dict):
-                raise ValueError(f"Campaign evidence summary must be a JSON object: {logical}")
-            if path.name == EXECUTION_MANIFEST_NAME:
-                manifest_status = str(summary.get("status", "partial")).strip().lower()
-                if manifest_status not in {"completed", "partial", "failed", "cancelled"}:
-                    manifest_status = "partial"
-                if manifest_status != "completed" or not bool(summary.get("artifacts_complete", False)):
-                    inspection_status = manifest_status if manifest_status != "completed" else "partial"
-            summaries.append({"path": str(logical), "sha256": hashlib.sha256(content).hexdigest(), "summary": summary})
+        with owner.path_policy.bind_read_root(arguments["output_dir"]) as reader:
+            root = reader.logical_root
+            for name in (*_CAMPAIGN_SUMMARIES, *_BENCH_SUMMARIES, EXECUTION_MANIFEST_NAME):
+                logical = root / name
+                try:
+                    content = reader.read_bytes(logical, max_bytes=_MAX_OUTPUT_BYTES)
+                except FileNotFoundError:
+                    continue
+                try:
+                    summary = strict_json(content.decode("utf-8"))
+                except ValueError as exc:
+                    raise ValueError(f"Campaign evidence summary is not valid JSON: {logical}") from exc
+                if not isinstance(summary, dict):
+                    raise ValueError(f"Campaign evidence summary must be a JSON object: {logical}")
+                digest = hashlib.sha256(content).hexdigest()
+                summaries.append({"path": str(logical), "sha256": digest, "summary": summary})
+                if name == EXECUTION_MANIFEST_NAME:
+                    status = str(summary.get("status", "partial")).strip().lower()
+                    if status in {"failed", "cancelled"}:
+                        inspection_status = status
+                    elif status != "completed" or not _campaign_artifacts_match(reader, summary, identities):
+                        inspection_status = "partial"
+                else:
+                    identities[name] = (len(content), digest)
+                    status = _campaign_result_status(summary, _CAMPAIGN_SUMMARIES.get(name, "controller_bench"), [name])
+                    if status != "completed":
+                        inspection_status = status
+        if not summaries:
+            raise FileNotFoundError("No supported campaign summary or evidence manifest was found.")
         return {"status": inspection_status, "output_dir": str(root), "summaries": summaries, "non_claims": ["Inspection verifies retained artifacts but does not rerun or qualify the campaign."]}
 
     return owner._envelope(
@@ -1312,11 +1365,7 @@ def _run_controller_bench(owner: Any, contract: ToolContract, arguments: dict[st
                 _adopt_published_manifest(transaction)
                 artifact_paths = [
                     str(output / name)
-                    for name in (
-                        "controller_bench_summary.json",
-                        "controller_bench_evidence_manifest.json",
-                        "controller_bench_report.html",
-                    )
+                    for name in (*_BENCH_SUMMARIES, "controller_bench_report.html")
                     if (output / name).is_file()
                 ]
                 run_status = _campaign_result_status(result, "controller_bench", artifact_paths)

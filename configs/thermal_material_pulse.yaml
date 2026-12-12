@@ -1,0 +1,57 @@
+# Synthetic instrument heater experiment. All material values are illustrative.
+scenario_name: thermal_material_pulse
+scenario_description: A prescribed pulse on an instrument housing, followed by cooling.
+metadata:
+  owner: public
+  public_surface: public-example
+  support_level: experimental
+objects:
+  launch_vehicle:
+    kind: rocket
+    specs:
+      preset_stack: BASIC_TWO_STAGE_STACK
+      thermal:
+        enabled: true
+        max_step_s: 0.25
+        solar_irradiance_w_m2: 0
+        earth_ir_w_m2: 0
+        earth_albedo: 0
+        network:
+          materials:
+            housing_alloy: {specific_heat_j_kg_k: 900, conductivity_w_m_k: 150, source: illustrative}
+            spacer: {density_kg_m3: 1200, specific_heat_j_kg_k: 1000, conductivity_w_m_k: 1, source: illustrative}
+          nodes:
+            - {id: housing, material: housing_alloy, mass_kg: 0.1, initial_temperature_k: 300}
+            - {id: spacer, material: spacer, volume_m3: 0.00002, initial_temperature_k: 300}
+            - {id: mount, material: housing_alloy, mass_kg: 0.12, initial_temperature_k: 300}
+          links:
+            - {from: housing, to: spacer, area_m2: 0.01, from_distance_m: 0.002, to_distance_m: 0.001}
+            - {from: spacer, to: mount, area_m2: 0.01, from_distance_m: 0.001, to_distance_m: 0.002}
+          surfaces:
+            - id: heater
+              node: housing
+              area_m2: 0.02
+              normal_body: [1, 0, 0]
+              solar_absorptivity: 0
+              infrared_emissivity: 0.5
+              applied_flux_schedule:
+                - {time_s: 1.25, flux_w_m2: 4500}
+                - {time_s: 12.75, flux_w_m2: 0}
+            - {node: mount, area_m2: 0.02, normal_body: [-1, 0, 0], solar_absorptivity: 0, infrared_emissivity: 0.5}
+    initial_state: {launch_lat_deg: 28.5, launch_lon_deg: -80.6, launch_alt_km: 0}
+simulator:
+  duration_s: 75
+  dt_s: 1
+  initial_jd_utc: 2461303.5
+  dynamics:
+    orbit: {model: two_body}
+    rocket: {attitude_mode: cheater}
+  environment: {sun_pos_eci_km: [149597870.7, 0, 0]}
+  termination: {earth_impact_enabled: false}
+outputs:
+  output_dir: outputs/thermal_material_pulse
+  mode: save
+  stats: {enabled: true, print_summary: false, save_json: true, save_full_log: false}
+  review: {enabled: true, detail: standard}
+  plots: {enabled: false}
+  animations: {enabled: false}

@@ -294,7 +294,9 @@ def _within(
 
     if right <= left or not items:
         return []
-    ordered_starts = list(starts) if starts is not None else [float(item["start_s"]) for item in items]
+    # Reuse the sorted index across gaps. Copying it for every binary
+    # search would make alternating look and gap sequences quadratic.
+    ordered_starts = starts if starts is not None else [float(item["start_s"]) for item in items]
     index = max(0, bisect_right(ordered_starts, left) - 1)
     result: list[Mapping[str, Any]] = []
     while index < len(items) and items[index]["start_s"] < right:

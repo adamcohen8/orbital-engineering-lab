@@ -140,6 +140,17 @@ def test_invalid_packet_does_not_advance_time():
     assert g.advance(0.0)["time_s"] == 0
 
 
+def test_failed_prediction_does_not_leak_packets_into_earlier_snapshots():
+    g = receiver()
+    with pytest.raises(ValueError, match="bounded step count"):
+        g.advance(10001.0, packets=[tracking(0.0), packet(10001.0)])
+    assert not g.snapshot()
+    first = g.advance(0.0)
+    assert first == receiver().advance(0.0)
+    retry = g.advance(1.0, packets=[tracking(0.0, arrival=1.0)])
+    assert retry["packets"][0]["disposition"] == "accepted"
+
+
 def test_snapshot_copy_isolation():
     g = receiver()
     s = g.advance(0.0, packets=[packet(0.0)])

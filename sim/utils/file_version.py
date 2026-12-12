@@ -26,11 +26,15 @@ def file_version(path: str | os.PathLike[str]) -> tuple:
     metadata = _stat(path)
     if not stat.S_ISREG(metadata.st_mode):
         raise OSError("Numeric resource must be a regular file.")
-    metadata_key = (metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)
-    key = (os.path.abspath(path), *metadata_key)
-    with _lock:
-        digest = _digests.get(key)
-    if time.time_ns() - max(metadata.st_mtime_ns, metadata.st_ctime_ns) <= 2_000_000_000:
+    # Inode numbers are unique only within a device. Use the identity from
+    # stat (which follows symlinks) and resolve paths only on filesystems
+    # that do not supply an inode number.
+    identity = metadata.st_ino or os.path.realpath(path)
+    key = (metadata.st_dev, identity, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)
+    if time.time_ns() - max(metadata.st_mtime_ns, metadata.st_ctime_ns) > 2_000_000_000:
+        with _lock:
+            digest = _digests.get(key)
+    else:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
         with os.fdopen(descriptor, "rb") as stream:
             if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
@@ -44,4 +48,4 @@ def file_version(path: str | os.PathLike[str]) -> tuple:
             _digests.move_to_end(key)
             while len(_digests) > 256:
                 _digests.popitem(last=False)
-    return (*metadata_key, digest)
+    return (*key, digest)

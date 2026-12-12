@@ -1,10 +1,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 import numpy as np
 
 from sim.numeric_backend import normalize_numeric_backend
+
+if TYPE_CHECKING:
+    from sim.aero.tables import CoefficientTable
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,17 @@ class RocketAeroConfig:
     cl_roll_per_rad: float = -0.01
     alpha_limit_deg: float = 20.0
     beta_limit_deg: float = 20.0
+    # The rocket engine supplies the resolved flow for table loads.
+    coefficient_table: CoefficientTable | None = None
+
+    def __post_init__(self) -> None:
+        if self.coefficient_table is not None:
+            from sim.aero.tables import CoefficientTable
+
+            if not self.enabled:
+                raise ValueError("coefficient_table requires aero enabled=True")
+            if not isinstance(self.coefficient_table, CoefficientTable):
+                raise TypeError("coefficient_table must be a CoefficientTable created with from_spec")
 
 
 @dataclass(frozen=True)
@@ -130,6 +145,11 @@ def compute_aero_loads(
     cfg: RocketAeroConfig,
     numeric_backend: str = "rust",
 ) -> RocketAeroLoads:
+    if cfg.coefficient_table is not None:
+        raise ValueError(
+            "coefficient_table requires state-aware CoefficientTable.evaluate_flow; "
+            "compute_aero_loads cannot evaluate a table"
+        )
     backend = normalize_numeric_backend(numeric_backend, error_message="numeric_backend must be python or rust")
     if backend == "rust":
         from sim.rust_vehicle_backend import rocket_aero_loads

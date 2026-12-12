@@ -138,7 +138,7 @@ def _parse_nonnegative_int(value: Any, field_name: str) -> int:
         raise ValueError(f"{field_name} must be a nonnegative integer.")
     try:
         out = int(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise ValueError(f"{field_name} must be a nonnegative integer.") from exc
     if not isinstance(value, int) and str(value).strip() not in {str(out), f"+{out}"}:
         raise ValueError(f"{field_name} must be a nonnegative integer.")
@@ -635,6 +635,8 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
             "earth_radiation",
         },
     )
+    if "lift" in orbit:
+        orbit["lift"] = _parse_bool(orbit["lift"], "simulator.dynamics.orbit.lift")
     if "schwarzschild" in orbit:
         path = "simulator.dynamics.orbit.schwarzschild"
         relativity = _as_dict(orbit["schwarzschild"], path)
@@ -723,6 +725,11 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
         attitude["numeric_backend"] = _normalize_numeric_backend(
             attitude["numeric_backend"], "simulator.dynamics.attitude.numeric_backend",
         )
+    if "disturbance_torques" in attitude:
+        path = "simulator.dynamics.attitude.disturbance_torques"
+        torques = _as_dict(attitude["disturbance_torques"], path)
+        _reject_unknown_fields(torques, path, {"gravity_gradient", "magnetic", "drag", "srp"})
+        attitude["disturbance_torques"] = torques
     if attitude.get("attitude_substep_s") is not None:
         attitude["attitude_substep_s"] = _parse_float(
             attitude["attitude_substep_s"],

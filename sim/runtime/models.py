@@ -13,6 +13,7 @@ from sim.rocket import RocketAscentSimulator, RocketState
 
 if TYPE_CHECKING:
     from sim.knowledge.object_tracking import ObjectKnowledgeBase
+    from sim.spacecraft_resources import SpacecraftResources
 
 
 @dataclass
@@ -54,3 +55,4 @@ class AgentRuntime:
     mass_properties: dict[str, Any] = field(default_factory=dict)
     flight_software_runtime: Any | None = None
     runtime_profile: str = "flight_software"
+    rocket_resources: SpacecraftResources | None = None

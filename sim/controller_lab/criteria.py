@@ -7,23 +7,7 @@ def _evaluate_pass_criteria(
 ) -> tuple[bool, list[str]]:
     failures: list[str] = []
     for criterion in criteria:
-        lhs = metrics.get(criterion.metric)
-        rhs = criterion.value
-        ok = False
-        if criterion.op == "<=":
-            ok = lhs is not None and float(lhs) <= float(rhs)
-        elif criterion.op == "<":
-            ok = lhs is not None and float(lhs) < float(rhs)
-        elif criterion.op == ">=":
-            ok = lhs is not None and float(lhs) >= float(rhs)
-        elif criterion.op == ">":
-            ok = lhs is not None and float(lhs) > float(rhs)
-        elif criterion.op == "==":
-            ok = lhs == rhs
-        elif criterion.op == "!=":
-            ok = lhs != rhs
-        else:
-            raise ValueError(f"Unsupported pass-criterion op: {criterion.op}")
+        ok, _, _ = _evaluate_single_pass_criterion(metrics.get(criterion.metric), criterion)
         if not ok:
             failures.append(f"{criterion.metric} {criterion.op} {criterion.value}")
     return (len(failures) == 0, failures)
@@ -48,6 +32,8 @@ def _evaluate_single_pass_criterion(
         return False, "missing_metric", None
     if value_f is not None and not math.isfinite(value_f):
         return False, "invalid_metric", None
+    if threshold_f is not None and not math.isfinite(threshold_f):
+        return False, "invalid_threshold", None
     if criterion.op in {"<=", "<", ">=", ">"}:
         if value_f is None or threshold_f is None:
             return False, "non_numeric_metric", None

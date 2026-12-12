@@ -8,13 +8,13 @@ from typing import Any
 import numpy as np
 
 from sim.core.models import Command, StateBelief, StateTruth
-from sim.dynamics.model import OrbitalAttitudeDynamics
+from sim.dynamics.model import OrbitalAttitudeDynamics, _ResourceRecordBatch
 from sim.dynamics.orbit.cr3bp import cr3bp_system
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.dynamics.orbit.epoch import TIME_DEPENDENT_ENV_CACHE_KEY
 from sim.dynamics.reentry import evaluate_reentry_termination, locate_reentry_termination_crossing
 from sim.execution.passive_history import PassiveHistoryCache, _trajectory_only_interval_widths
-from sim.rocket.navigation import build_rocket_nav_state
+from sim.rocket.navigation import build_rocket_nav_state, rocket_heating_flow
 from sim.rocket.touchdown import RocketTouchdown
 from sim.runtime.satellites.flight_software_runtime import SatellitePhysicalCommand
 from sim.runtime_support import (
@@ -156,6 +156,18 @@ class _RocketStepper:
     def __init__(self, engine: Any) -> None:
         self.engine = engine
 
+    def _record_truth(self, agent, previous):
+        following = _rocket_state_to_truth(agent.rocket_state)
+        if agent.rocket_resources is not None and following.t_s > previous.t_s:
+            from functools import partial
+
+            flow_at = partial(rocket_heating_flow, sim_cfg=agent.rocket_sim.sim_cfg, state=agent.rocket_state)
+            following.resource_state = agent.rocket_resources.advance(
+                previous, following, self.engine.base_environment, following.t_s - previous.t_s, subdivide=True, flow_at=flow_at,
+            )
+            agent.rocket_state.resource_state = dict(following.resource_state)
+        agent.truth = following
+
     def _guidance_phase_code(self, guidance: Any) -> float:
         phase_map = {
             "ascent": 1.0,
@@ -196,8 +208,9 @@ class _RocketStepper:
         launch_auth = bool(mission_out.get("launch_authorized", True))
         agent.waiting_for_launch = not launch_auth
         if not launch_auth:
+            previous = agent.truth
             agent.rocket_sim.hold_on_launch_pad(agent.rocket_state, t_s=float(t_next))
-            agent.truth = _rocket_state_to_truth(agent.rocket_state)
+            self._record_truth(agent, previous)
             if agent.belief is not None:
                 agent.belief.state[:6] = _truth_state6(agent.truth, agent.belief.state[:6])
                 agent.belief.last_update_t_s = t_next
@@ -224,7 +237,7 @@ class _RocketStepper:
         start = agent.rocket_state
         agent.rocket_state = agent.rocket_sim.step(start, cmd, dt_s=step_dt_s)
         touchdown = agent.rocket_sim.resolve_touchdown(start, agent.rocket_state, cmd)
-        agent.truth = _rocket_state_to_truth(agent.rocket_state)
+        self._record_truth(agent, agent.truth)
         if agent.belief is not None:
             agent.belief.state[:6] = _truth_state6(agent.truth, agent.belief.state[:6])
             agent.belief.last_update_t_s = agent.rocket_state.t_s
@@ -356,6 +369,7 @@ class _SatelliteStepper:
         missing_forecast_dynamics = object()
         substep_ns = max(1, int(round(float(e.sim_substep_s) * 1.0e9)))
         resource_dynamics = isinstance(agent.dynamics, OrbitalAttitudeDynamics) and agent.dynamics.resource_model is not None
+        batch = _ResourceRecordBatch() if resource_dynamics else None
         while current_ns < final_interval_ns:
             start_ns = current_ns
             maximum_end_ns = min(start_ns + substep_ns, final_interval_ns)
@@ -441,6 +455,8 @@ class _SatelliteStepper:
             )
             physical_env = {**env_inner, **runtime.physics_environment(tr_inner, physical)}
             tr_inner = agent.dynamics.step(state=tr_inner, command=command, env=physical_env, dt_s=h)
+            if batch is not None:
+                batch.collect(tr_inner)
             applied_acceleration = np.asarray(command.thrust_eci_km_s2, dtype=float)
             accel_time_integral += applied_acceleration * h
             torque_time_integral += torque_body * h
@@ -449,6 +465,8 @@ class _SatelliteStepper:
             step_max_accel_km_s2 = max(step_max_accel_km_s2, accel_mag)
             burned_this_step = burned_this_step or accel_mag > 1.0e-15
             current_ns = end_ns
+        if batch is not None:
+            batch.publish(tr_inner)
         realizations, cursor = runtime.realizations_since(self._realization_cursor_by_object.get(aid, 0))
         self._realization_cursor_by_object[aid] = cursor
         e.command_decision_hist[aid].extend(
@@ -520,6 +538,7 @@ class _SatelliteStepper:
         # zero command across internal substeps while retaining the historical
         # fresh-command behavior for third-party dynamics implementations.
         zero_command = Command.zero() if isinstance(agent.dynamics, OrbitalAttitudeDynamics) else None
+        batch = _ResourceRecordBatch() if zero_command is not None and agent.dynamics.resource_model is not None else None
         for h in _trajectory_only_interval_widths(t_s, t_next, e.sim_substep_s):
             environment["world_truth"] = {**world_truth_decision, aid: tr_inner}
             tr_inner = agent.dynamics.step(
@@ -528,6 +547,10 @@ class _SatelliteStepper:
                 env=environment,
                 dt_s=h,
             )
+            if batch is not None:
+                batch.collect(tr_inner)
+        if batch is not None:
+            batch.publish(tr_inner)
         plan = getattr(getattr(agent.dynamics, "orbit_propagator", None), "plan", None)
         average, delta_v, peak = (e.zero3.copy(), 0.0, 0.0)
         if getattr(plan, "schedule", None):
@@ -585,18 +608,28 @@ def _retime_decision_truth(
         if object_id == own_id:
             continue
         dynamics = None if dynamics_by_object is None else dynamics_by_object.get(object_id)
+        # Coefficient-table forces and moments require coupled attitude at
+        # every RK stage. The translational forecast batch has no such port.
+        coupled_table = isinstance(dynamics, OrbitalAttitudeDynamics) and dynamics.coefficient_table is not None
         cache_key = (float(source_time_s), float(target_time_s), str(object_id), id(truth), id(dynamics))
         predicted = None if forecast_cache is None else forecast_cache.get(cache_key)
-        if predicted is None and eligible(dynamics, truth, elapsed, prediction_environment):
+        if predicted is None and not coupled_table and eligible(dynamics, truth, elapsed, prediction_environment):
             pending.append((object_id, cache_key, dynamics, truth))
             continue
         # Flush before a callback, cached row or fallback to retain serial order.
         if pending:
             flush()
         if predicted is None:
-            if elapsed > 0.0 and dynamics is not None:
+            ephemeris = getattr(dynamics, "canonical_state_at", None)
+            if elapsed > 0.0 and callable(ephemeris):
+                predicted = ephemeris(float(target_time_s))
+            elif elapsed > 0.0 and dynamics is not None:
+                forecast_env = dict(prediction_environment)
+                forecast_env["object_id"] = object_id
+                if coupled_table:
+                    forecast_env["attitude_disabled"] = False
                 predicted = dynamics.step(state=truth.copy(), command=Command.zero(),
-                                          env=dict(prediction_environment), dt_s=elapsed)
+                                          env=forecast_env, dt_s=elapsed)
             else:
                 predicted = truth.copy()
                 predicted.position_eci_km = np.asarray(truth.position_eci_km, dtype=float) + elapsed * np.asarray(
@@ -757,7 +790,10 @@ class _TerminationMonitor:
                     if float(np.linalg.norm(r1)) <= re:
                         crossing_fraction = _segment_sphere_entry_fraction(r0, r1, re)
                     impact = bool(impact or crossing_fraction is not None)
-            if agent.kind == "rocket" and agent.rocket_sim is not None:
+            # Match the standalone rocket owner: a custom radius explicitly
+            # selects a sphere, independently of navigation geodesy.
+            if (agent.kind == "rocket" and agent.rocket_sim is not None and re == EARTH_RADIUS_KM
+                    and getattr(agent.rocket_sim.sim_cfg, "use_wgs84_geodesy", False)):
                 impact = bool(_rocket_altitude_km(truth.position_eci_km, truth.t_s, agent.rocket_sim.sim_cfg) <= 0.0)
             if not impact:
                 continue
@@ -857,7 +893,7 @@ class _TerminationMonitor:
             e.terminated_early = True
             e.termination_reason = "rocket_orbit_insertion"
             e.termination_time_s = float(e.rocket_insertion_time_s if e.rocket_insertion_time_s is not None else t_s)
-            e.termination_object_id = "rocket"
+            e.termination_object_id = rocket.object_id
 
 
 def _segment_sphere_entry_fraction(r0: np.ndarray, r1: np.ndarray, radius_km: float) -> float | None:

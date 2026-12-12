@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Mapping
 
 import numpy as np
-import yaml
 
 from sim.analysis.coverage_sensitivity import CoverageSensitivityCriteria
 from sim.analysis.coverage_tasking import TaskingConstraints
@@ -205,8 +204,10 @@ def _reference_geometry(
     times: np.ndarray,
     positions: np.ndarray,
     velocities: np.ndarray,
+    frame_context: FrameContext | None = None,
 ) -> tuple[LinkGeometryEvidence, np.ndarray]:
-    frame_context = FrameContext(jd_utc_start=jd_utc)
+    if frame_context is None:
+        frame_context = FrameContext(jd_utc_start=jd_utc)
     spacecraft = spacecraft_endpoint_history(
         asset_id=object_id,
         state_provider_id=f"review:{scenario_name}:{object_id}",
@@ -254,7 +255,7 @@ def _reference_geometry(
             rx_line_loss_db=profile.receiver.line_loss_db,
             misc_loss_db=profile.legacy_misc_loss_db + fixed_named_loss,
             min_fixed_site_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-            max_range_km=float(station["max_range_km"]),
+            max_range_km=station["max_range_km"],
         ),
         tx_history=spacecraft,
         rx_history=site,
@@ -287,7 +288,7 @@ def _evaluate(
         range_rate_km_s=geometry.range_rate_km_s,
         earth_clear=geometry.earth_clear,
         minimum_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-        maximum_range_km=float(station["max_range_km"]),
+        maximum_range_km=station["max_range_km"],
     )
 
 
@@ -303,17 +304,19 @@ def run_flagship_workflow(
     config = _load_workflow(config_source, root)
     scenario_path = config["_scenario_path"]
     profile_path = config["_profile_path"]
-    scenario = yaml.safe_load(scenario_path.read_text(encoding="utf-8"))
     library = load_governed_equipment_library(config["_equipment_library_path"])
     if library.profile_file != profile_path:
         raise ValueError("The governed equipment library does not bind the configured profile_path.")
     profiles = {key: value.profile for key, value in library.entries.items()}
     s_profile = profiles[str(config["s_band_profile_id"])]
     ka_profile = profiles[str(config["ka_band_profile_id"])]
-    station = next(
-        (value for value in scenario["ground_stations"] if value["id"] == config["station_id"]),
-        None,
+    source = load_completed_scenario_object(
+        scenario_path,
+        object_id=str(config["object_id"]),
+        attitude_source_kind="not_required",
+        workspace_root=root,
     )
+    station = source.ground_stations.get(str(config["station_id"]))
     if station is None:
         raise ValueError("Configured station_id is absent from the scenario.")
     p837_result = None
@@ -333,23 +336,19 @@ def run_flagship_workflow(
                 exceedance_percentage=float(ka_profile.atmosphere.rain_exceedance_percentage),
             ),
         )
-    source = load_completed_scenario_object(
-        scenario_path,
-        object_id=str(config["object_id"]),
-        attitude_source_kind="not_required",
-        workspace_root=root,
-    )
     review_source = source.review_path
     times = source.times_s
     positions = source.positions_eci_km
     velocities = source.velocities_eci_km_s
-    jd_utc = float(scenario["simulator"]["initial_jd_utc"])
+    frame_context = source.frame_context
+    jd_utc = float(frame_context.jd_utc_start)
     reference_profile = _free_space_variant(s_profile, "free-space")
     geometry, public_reference_margin = _reference_geometry(
         reference_profile,
         object_id=str(config["object_id"]),
         station=station,
-        scenario_name=str(scenario["scenario_name"]),
+        scenario_name=source.scenario_name,
+        frame_context=frame_context,
         jd_utc=jd_utc,
         times=times,
         positions=positions,
@@ -370,7 +369,6 @@ def run_flagship_workflow(
     if stride <= 0:
         raise ValueError("coverage_stride must be positive.")
     coverage_slice = slice(None, None, stride)
-    frame_context = FrameContext(jd_utc_start=jd_utc)
     coverages = {
         "s-band-gas": evaluate_pro_communications_coverage(
             ProCommunicationsCoverageConfig(
@@ -385,7 +383,7 @@ def run_flagship_workflow(
                 order=int(config["coverage_order"]),
                 link_profile=s_profile,
                 minimum_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-                maximum_range_km=float(station["max_range_km"]),
+                maximum_range_km=station["max_range_km"],
             ),
             times_s=times[coverage_slice],
             positions_eci_km=positions[coverage_slice],
@@ -405,7 +403,7 @@ def run_flagship_workflow(
                 order=int(config["coverage_order"]),
                 link_profile=ka_clear_profile,
                 minimum_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-                maximum_range_km=float(station["max_range_km"]),
+                maximum_range_km=station["max_range_km"],
             ),
             times_s=times[coverage_slice],
             positions_eci_km=positions[coverage_slice],
@@ -425,7 +423,7 @@ def run_flagship_workflow(
                 order=int(config["coverage_order"]),
                 link_profile=ka_profile,
                 minimum_elevation_rad=np.deg2rad(float(station["min_elevation_deg"])),
-                maximum_range_km=float(station["max_range_km"]),
+                maximum_range_km=station["max_range_km"],
             ),
             times_s=times[coverage_slice],
             positions_eci_km=positions[coverage_slice],
@@ -563,7 +561,7 @@ def run_flagship_workflow(
             ),
         )
     }
-    scenario_stations = {str(value["id"]): value for value in scenario["ground_stations"]}
+    scenario_stations = source.ground_stations
     site_geometry: dict[str, LinkGeometryEvidence] = {str(station["id"]): geometry}
     site_definitions: dict[str, Mapping[str, Any]] = {str(station["id"]): station}
     ground_alternatives: list[GroundNetworkAlternative] = []
@@ -590,7 +588,8 @@ def run_flagship_workflow(
                     s_profile,
                     object_id=str(config["object_id"]),
                     station=site_definition,
-                    scenario_name=str(scenario["scenario_name"]),
+                    scenario_name=source.scenario_name,
+                    frame_context=frame_context,
                     jd_utc=jd_utc,
                     times=times,
                     positions=positions,
@@ -600,7 +599,7 @@ def run_flagship_workflow(
             sites[site_id] = GroundNetworkSite(
                 geometry=site_geometry[site_id],
                 minimum_elevation_rad=np.deg2rad(float(site_definition["min_elevation_deg"])),
-                maximum_range_km=float(site_definition["max_range_km"]),
+                maximum_range_km=site_definition["max_range_km"],
             )
         ground_alternatives.append(GroundNetworkAlternative(str(alternative_record["alternative_id"]), sites))
     design_trades = {

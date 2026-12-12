@@ -77,8 +77,8 @@ The same module provides `propagate_attitude_euler` for direct use.
 The Earth dynamics wrapper is `sim.dynamics.model.OrbitalAttitudeDynamics`.
 With attitude enabled, Earth ECI dynamics and nonzero realized force or
 positive mass flow use the stage-consistent coupled integrator. It advances
-translation, mass and body rate with RK4 stages, and uses quaternion
-exponential-map increments for attitude. The other Earth intervals use the
+translation, mass, body rate and quaternion with RK4 stages, normalizing
+the intermediate and final quaternions. The other Earth intervals use the
 sequential path:
 
 1. Propagates the translational state through the configured orbit propagator.
@@ -119,7 +119,7 @@ Supported terms:
   ```
 
   If no magnetic field is supplied in the environment, OEL uses a simple
-  centered Earth dipole aligned with inertial +Z.
+  centered Earth dipole aligned with inertial −Z.
 
 - Drag torque:
 

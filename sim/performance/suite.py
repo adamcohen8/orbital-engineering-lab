@@ -336,7 +336,13 @@ def _evaluate_checks(payload: dict[str, Any], checks: dict[str, dict[str, Any]])
     for path, rule in sorted(checks.items()):
         record: dict[str, Any] = {"metric": path, "rule": dict(rule)}
         try:
+            supported = {"equals", "min", "max", "truthy", "one_of", "min_length", "path_exists"}
+            if not rule or not set(rule) <= supported:
+                raise ValueError(f"Invalid performance check for {path}: {rule}")
             actual = _extract_metric(payload, path)
+            for bound in ("min", "max"):
+                if bound in rule and not (np.isfinite(float(actual)) and np.isfinite(float(rule[bound]))):
+                    raise ValueError(f"Performance check for {path} requires finite numeric values")
             passed = True
             if "equals" in rule:
                 passed = passed and actual == rule["equals"]
@@ -359,6 +365,19 @@ def _evaluate_checks(payload: dict[str, Any], checks: dict[str, dict[str, Any]])
             record.update({"actual": None, "passed": False, "error": str(exc)})
         out.append(record)
     return out
+
+
+def _check_repeat(
+    payload: dict[str, Any], case: PerformanceCase, previous: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Keep the first observation per metric unless a measured repeat fails."""
+    checks = _evaluate_checks(payload, case.checks)
+    if not previous:
+        return checks
+    return [
+        current if first["passed"] and not current["passed"] else first
+        for first, current in zip(previous, checks, strict=True)
+    ]
 
 
 def _median_stage_totals(profiles: list[dict[str, Any]]) -> dict[str, float]:
@@ -555,6 +574,7 @@ def _run_scenario_case(
     elapsed: list[float] = []
     propagation_elapsed: list[float] = []
     hashes: list[str] = []
+    checks: list[dict[str, Any]] = []
     runtime_profiles: list[dict[str, Any]] = []
     first_measurements: dict[str, Any] | None = None
     measurement_cache_policy = "warm_process_state"
@@ -570,6 +590,7 @@ def _run_scenario_case(
         payload = execute(cfg, raw, scratch_dir / f"repeat_{index:03d}.yaml")
         elapsed.append(float(time.perf_counter() - started))
         hashes.append(physics_payload_hash(payload))
+        checks = _check_repeat(payload, case, checks)
         runtime_profile = _aggregate_runtime_profile(payload)
         runtime_profiles.append(runtime_profile)
         propagation_elapsed.append(
@@ -594,7 +615,6 @@ def _run_scenario_case(
             first_measurements = {
                 "duration_s": _simulated_duration_s(payload, float(base_cfg.scenario.simulator.duration_s)),
                 "work_counts": _scenario_work_counts(payload),
-                "checks": _evaluate_checks(payload, case.checks),
                 "runtime_backend": _runtime_backend(payload, runtime_profile),
                 "summary_excerpt": {
                     "scenario_name": excerpt_source.get("scenario_name", payload.get("scenario_name")),
@@ -614,7 +634,6 @@ def _run_scenario_case(
     median_propagation_elapsed = float(statistics.median(propagation_elapsed))
     duration_s = float(first_measurements["duration_s"])
     work_counts = dict(first_measurements["work_counts"])
-    checks = list(first_measurements["checks"])
     return {
         "status": "passed" if all(item["passed"] for item in checks) and len(set(hashes)) == 1 else "failed",
         "warmups": warmups,
@@ -690,6 +709,7 @@ def _run_attitude_reference_case(case: PerformanceCase, case_profile: dict[str, 
         gc.collect()
     elapsed: list[float] = []
     hashes: list[str] = []
+    checks: list[dict[str, Any]] = []
     sample_count = 0
     for _ in range(repeats):
         gc.collect()
@@ -702,12 +722,14 @@ def _run_attitude_reference_case(case: PerformanceCase, case_profile: dict[str, 
             "rate_body_rad_s": history.rate_body_rad_s,
         }
         hashes.append(physics_payload_hash(payload))
+        checks = _check_repeat(payload, case, checks)
         sample_count = int(history.t_s.size)
         del history
     median_elapsed = float(statistics.median(elapsed))
     nominal_steps = int(round(duration_s / step_s))
+    coverage = all(item["passed"] for item in checks)
     return {
-        "status": "passed" if len(set(hashes)) == 1 else "failed",
+        "status": "passed" if coverage and len(set(hashes)) == 1 else "failed",
         "warmups": warmups,
         "repeats": repeats,
         "elapsed_s": elapsed,
@@ -723,8 +745,8 @@ def _run_attitude_reference_case(case: PerformanceCase, case_profile: dict[str, 
         "dynamics_steps_per_wall_second": nominal_steps / max(median_elapsed, 1.0e-12),
         "physics_hashes": hashes,
         "deterministic_parity": len(set(hashes)) == 1,
-        "coverage_checks": [],
-        "coverage_passed": True,
+        "coverage_checks": checks,
+        "coverage_passed": coverage,
         "runtime_backend": {
             "engine": case.engine,
             "acceleration_mode": case.acceleration_mode,

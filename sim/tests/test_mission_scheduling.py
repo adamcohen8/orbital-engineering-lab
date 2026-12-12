@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -151,6 +152,30 @@ def test_station_contention_is_cross_asset() -> None:
     result = solve_mission_schedule(payload)
 
     assert result.status == "infeasible"
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ([0.99999999999, 0, 0], [0.99999999999, 0, 0], "complete"),
+        ([1, 0, 0], [1, 1e-9, 0], "infeasible"),
+    ],
+)
+def test_slew_at_exact_settling_boundary(backend, first, second, expected) -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 1
+    payload["opportunities"] = payload["opportunities"][:2]
+    payload["opportunities"][0].update(pointing_unit_eci=first)
+    payload["opportunities"][1].update(start_s=12.0, pointing_unit_eci=second)
+    assert solve_mission_schedule(payload, numeric_backend=backend).status == expected
+
+
+def test_typed_schedule_cannot_bypass_asset_bound() -> None:
+    problem = _problem()
+    extra = tuple(replace(problem.assets[0], asset_id=f"EXTRA-{index}") for index in range(17))
+    with pytest.raises(MissionSchedulingError, match="bounded public inventory"):
+        replace(problem, assets=(*problem.assets, *extra))
 
 
 def test_native_station_contention_uses_chronological_overlap() -> None:

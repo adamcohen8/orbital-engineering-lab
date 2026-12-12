@@ -23,11 +23,16 @@ from sim.analysis.rust_numeric import AnalyticSunEvaluator
 from sim.analysis.rust_numeric import numeric_backend as validate_numeric_backend
 from sim.dynamics.orbit.eclipse import resolve_srp_geometry, srp_shadow_factor
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM, SUN_RADIUS_KM
+from sim.trajectory import (
+    LEGACY_POWER_HISTORY_SCHEMA,
+    trajectory_history_from_mapping,
+    trajectory_history_to_mapping,
+)
 from sim.utils.io import SafeReadError, read_regular_file_nofollow
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
 SPACECRAFT_POWER_PROBLEM_SCHEMA = "oel.spacecraft_power_problem.v1"
-SPACECRAFT_POWER_HISTORY_SCHEMA = "oel.spacecraft_power_history.v1"
+SPACECRAFT_POWER_HISTORY_SCHEMA = LEGACY_POWER_HISTORY_SCHEMA
 SPACECRAFT_POWER_EVIDENCE_SCHEMA = "oel.spacecraft_power_evidence.v1"
 SPACECRAFT_POWER_MANIFEST_SCHEMA = "oel.spacecraft_power_manifest.v1"
 
@@ -63,7 +68,7 @@ def _finite(value: Any, field: str) -> float:
         raise SpacecraftPowerError(f"{field} must be a finite number.")
     try:
         result = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise SpacecraftPowerError(f"{field} must be a finite number.") from exc
     if not math.isfinite(result):
         raise SpacecraftPowerError(f"{field} must be a finite number.")
@@ -375,8 +380,7 @@ class SpacecraftPowerProblem:
             raise SpacecraftPowerError(
                 f"integration_step_s must lie in (0, {MAX_INTEGRATION_STEP_S}]."
             )
-        count = int(math.ceil(duration / self.integration_step_s)) + 1
-        if count > MAX_POWER_SAMPLES:
+        if duration / self.integration_step_s > MAX_POWER_SAMPLES - 1:
             raise SpacecraftPowerError(f"The integration grid may not exceed {MAX_POWER_SAMPLES} samples.")
         if not 0.0 < self.transition_time_tolerance_s < self.integration_step_s:
             raise SpacecraftPowerError(
@@ -486,97 +490,17 @@ class SpacecraftPowerArtifacts:
 
 
 def power_history_to_dict(history: AnalysisHistory) -> dict[str, Any]:
-    samples = []
-    for index, time_s in enumerate(history.times_s):
-        samples.append(
-            {
-                "time_s": float(time_s),
-                "position_eci_km": [float(item) for item in history.position_eci_km[index]],
-                "velocity_eci_km_s": [float(item) for item in history.velocity_eci_km_s[index]],
-                "attitude_quat_bn": (
-                    None
-                    if history.attitude_quat_bn is None
-                    else [float(item) for item in history.attitude_quat_bn[index]]
-                ),
-            }
-        )
-    return {
-        "schema_version": SPACECRAFT_POWER_HISTORY_SCHEMA,
-        "asset_id": history.object_id,
-        "epoch_jd_utc": history.initial_jd_utc,
-        "frame": "eci",
-        "product_kind": history.product_kind,
-        "state_provider_id": history.state_provider_id,
-        "attitude_source_kind": history.attitude_source_kind,
-        "attitude_provider_id": history.attitude_provider_id,
-        "refinement_source": history.refinement_source,
-        "samples": samples,
-    }
+    return trajectory_history_to_mapping(history, schema_version=SPACECRAFT_POWER_HISTORY_SCHEMA)
 
 
 def power_history_from_mapping(value: Mapping[str, Any]) -> AnalysisHistory:
-    raw = _mapping(value, "spacecraft-power history")
-    fields = {
-        "schema_version",
-        "asset_id",
-        "epoch_jd_utc",
-        "frame",
-        "product_kind",
-        "state_provider_id",
-        "attitude_source_kind",
-        "attitude_provider_id",
-        "refinement_source",
-        "samples",
-    }
-    _exact_fields(raw, fields, "spacecraft-power history")
-    if raw["schema_version"] != SPACECRAFT_POWER_HISTORY_SCHEMA:
-        raise SpacecraftPowerError(f"Unsupported spacecraft-power history schema {raw['schema_version']!r}.")
-    samples = raw["samples"]
-    if not isinstance(samples, list) or not 2 <= len(samples) <= MAX_POWER_SAMPLES:
-        raise SpacecraftPowerError(f"History samples must contain between 2 and {MAX_POWER_SAMPLES} rows.")
-    times: list[float] = []
-    positions: list[Sequence[float]] = []
-    velocities: list[Sequence[float]] = []
-    attitudes: list[Sequence[float]] = []
-    attitude_present: bool | None = None
-    for index, item in enumerate(samples):
-        sample = _mapping(item, f"samples[{index}]")
-        _exact_fields(
-            sample,
-            {"time_s", "position_eci_km", "velocity_eci_km_s", "attitude_quat_bn"},
-            f"samples[{index}]",
-        )
-        times.append(_finite(sample["time_s"], f"samples[{index}].time_s"))
-        positions.append(sample["position_eci_km"])
-        velocities.append(sample["velocity_eci_km_s"])
-        present = sample["attitude_quat_bn"] is not None
-        if attitude_present is None:
-            attitude_present = present
-        elif attitude_present != present:
-            raise SpacecraftPowerError("Every history sample must use the same attitude presence.")
-        if present:
-            attitudes.append(sample["attitude_quat_bn"])
     try:
-        return AnalysisHistory(
-            object_id=_required_text(raw["asset_id"], "history.asset_id"),
-            product_kind=_required_text(raw["product_kind"], "history.product_kind"),
-            state_provider_id=_required_text(raw["state_provider_id"], "history.state_provider_id"),
-            frame=_required_text(raw["frame"], "history.frame"),
-            initial_jd_utc=_finite(raw["epoch_jd_utc"], "history.epoch_jd_utc"),
-            times_s=np.asarray(times, dtype=float),
-            position_eci_km=np.asarray(positions, dtype=float),
-            velocity_eci_km_s=np.asarray(velocities, dtype=float),
-            attitude_quat_bn=(np.asarray(attitudes, dtype=float) if attitude_present else None),
-            attitude_source_kind=_required_text(
-                raw["attitude_source_kind"], "history.attitude_source_kind"
-            ),
-            attitude_provider_id=(
-                None
-                if raw["attitude_provider_id"] is None
-                else _required_text(raw["attitude_provider_id"], "history.attitude_provider_id")
-            ),
-            refinement_source=_required_text(raw["refinement_source"], "history.refinement_source"),
-        )
+        if not isinstance(value, Mapping):
+            raise ValueError("spacecraft-power history must be an object")
+        sample_count = len(value.get("samples", ()))
+        if not 2 <= sample_count <= MAX_POWER_SAMPLES:
+            raise ValueError(f"History samples must contain between 2 and {MAX_POWER_SAMPLES} rows.")
+        return trajectory_history_from_mapping(value, error_type=SpacecraftPowerError)
     except (TypeError, ValueError) as exc:
         raise SpacecraftPowerError(f"Invalid spacecraft-power history: {exc}") from exc
 
@@ -704,7 +628,7 @@ def _instantaneous(
     history: AnalysisHistory,
     time_s: float,
     geometry_evaluator: _PowerGeometryEvaluator | None = None,
-) -> tuple[float, float, float, float, str]:
+) -> tuple[float, float, float, float, str, float]:
     if geometry_evaluator is not None and geometry_evaluator.instantaneous_cache is not None:
         cached = geometry_evaluator.instantaneous_cache.get(time_s)
         if cached is not None:
@@ -740,14 +664,16 @@ def _instantaneous(
         normal_eci = body_from_eci.T @ np.asarray(problem.solar_array.normal_body, dtype=float)
         sun_direction = np.asarray(geometry["sun_dir_sc_eci"], dtype=float)
         incidence = max(0.0, float(np.dot(normal_eci, sun_direction)))
-    generation = min(
-        problem.solar_array.maximum_generation_w,
+    incident_power = (
         problem.solar_array.area_m2
         * problem.solar_array.efficiency
         * problem.solar_array.solar_flux_w_m2
         * float(geometry["distance_scale"])
-        * shadow
-        * incidence,
+    )
+    generation = min(problem.solar_array.maximum_generation_w, incident_power * shadow * incidence)
+    sunlit_generation = (
+        min(problem.solar_array.maximum_generation_w, incident_power * incidence)
+        if problem.shadow_model == "cylindrical" and shadow == 0.0 else generation
     )
     load = (
         geometry_evaluator.load_at(problem, time_s)
@@ -758,7 +684,7 @@ def _instantaneous(
         load = problem.base_load_w + sum(
             item.load_power_w for item in problem.activities if item.start_s <= time_s < item.end_s
         )
-    result = shadow, incidence, generation, load, _illumination_class(shadow)
+    result = shadow, incidence, generation, load, _illumination_class(shadow), sunlit_generation
     if geometry_evaluator is not None and geometry_evaluator.instantaneous_cache is not None:
         geometry_evaluator.instantaneous_cache[time_s] = result
         if len(geometry_evaluator.instantaneous_cache) > 4096:
@@ -1067,7 +993,13 @@ def assess_spacecraft_power(
         left_values = _instantaneous(parsed, normalized_history, left, geometry_evaluator)
         middle_values = _instantaneous(parsed, normalized_history, midpoint, geometry_evaluator)
         right_values = _instantaneous(parsed, normalized_history, right, geometry_evaluator)
-        generation_w = (left_values[2] + 4.0 * middle_values[2] + right_values[2]) / 6.0
+        if parsed.shadow_model == "cylindrical":
+            # A cylindrical eclipse is a step at the refined boundary.
+            # Use the interval's one-sided illumination at both Simpson
+            # endpoints, retaining each endpoint's own distance and attitude.
+            generation_w = middle_values[0] * (left_values[5] + 4.0 * middle_values[5] + right_values[5]) / 6.0
+        else:
+            generation_w = (left_values[2] + 4.0 * middle_values[2] + right_values[2]) / 6.0
         load_w = middle_values[3]
         generated_wh = generation_w * dt_hours
         load_wh = load_w * dt_hours
@@ -1084,7 +1016,7 @@ def assess_spacecraft_power(
             charge_power_w = min(surplus_w, battery.maximum_charge_power_w)
             possible_stored_wh = charge_power_w * battery.charge_efficiency * dt_hours
             actual_stored_wh = min(possible_stored_wh, max(0.0, maximum_energy - stored))
-            stored += actual_stored_wh
+            stored = min(maximum_energy, stored + actual_stored_wh)
             charged_stored += actual_stored_wh
             charge_input_wh = actual_stored_wh / battery.charge_efficiency
             curtailed_wh = max(0.0, surplus_w * dt_hours - charge_input_wh)
@@ -1103,7 +1035,7 @@ def assess_spacecraft_power(
             available_bus_wh = max(0.0, stored - minimum_energy) * battery.discharge_efficiency
             delivered_bus_wh = min(discharge_bus_power_w * dt_hours, available_bus_wh)
             removed_stored_wh = delivered_bus_wh / battery.discharge_efficiency
-            stored -= removed_stored_wh
+            stored = max(minimum_energy, stored - removed_stored_wh)
             discharged_stored += removed_stored_wh
             served_wh += delivered_bus_wh
             unmet_wh = max(0.0, deficit_w * dt_hours - delivered_bus_wh)
@@ -1431,34 +1363,35 @@ def verify_spacecraft_power_artifacts(evidence_dir: str | Path) -> dict[str, Any
     receipts = manifest.get("artifacts")
     if not isinstance(receipts, list) or len(receipts) != len(_ARTIFACT_FILES):
         raise SpacecraftPowerError("Spacecraft-power manifest has an invalid receipt set.")
-    received: set[str] = set()
+    received: dict[str, str] = {}
     for receipt_value in receipts:
         receipt = _mapping(receipt_value, "artifact receipt")
         _exact_fields(receipt, {"path", "bytes", "sha256"}, "artifact receipt")
         name = _required_text(receipt["path"], "artifact receipt path")
         if name not in _ARTIFACT_FILES or name in received or Path(name).name != name:
             raise SpacecraftPowerError("Spacecraft-power manifest has an invalid artifact path.")
-        received.add(name)
         path = root / name
         try:
             content = read_regular_file_nofollow(path, min_bytes=1, max_bytes=MAX_POWER_JSON_BYTES)
         except SafeReadError as exc:
             raise SpacecraftPowerError(f"Could not safely read retained artifact {name}: {exc}") from exc
-        if len(content) != receipt.get("bytes") or hashlib.sha256(content).hexdigest() != receipt.get("sha256"):
+        received[name] = hashlib.sha256(content).hexdigest()
+        if type(receipt["bytes"]) is not int or len(content) != receipt["bytes"] or received[name] != receipt["sha256"]:
             raise SpacecraftPowerError(f"Artifact receipt mismatch for {name}.")
-    if received != _ARTIFACT_FILES:
+    if received.keys() != _ARTIFACT_FILES:
         raise SpacecraftPowerError("Spacecraft-power manifest does not bind the exact artifact set.")
     retained_problem = _read_json(root / "normalized_problem.json", "problem")
     problem = SpacecraftPowerProblem.from_mapping(retained_problem)
-    if retained_problem != problem.to_dict():
+    if received["normalized_problem.json"] != hashlib.sha256(_json_bytes(problem.to_dict())).hexdigest():
         raise SpacecraftPowerError("Retained spacecraft-power problem is not canonically normalized.")
     retained_history = _read_json(root / "normalized_history.json", "history")
     history = power_history_from_mapping(retained_history)
-    if retained_history != power_history_to_dict(history):
+    if received["normalized_history.json"] != hashlib.sha256(_json_bytes(power_history_to_dict(history))).hexdigest():
         raise SpacecraftPowerError("Retained spacecraft-power history is not canonically normalized.")
     result = assess_spacecraft_power(problem, history)
-    retained_summary = _read_json(root / "spacecraft_power_summary.json", "summary")
-    if retained_summary != result.summary:
+    # Python mapping comparison equates False with 0.0. Replay requires
+    # the exact canonical bytes, including the JSON types of every metric.
+    if received["spacecraft_power_summary.json"] != hashlib.sha256(_json_bytes(result.summary)).hexdigest():
         raise SpacecraftPowerError("Retained spacecraft-power summary differs from authoritative replay.")
     expected_csv = {
         "spacecraft_power_timeseries.csv": _csv_bytes(
@@ -1472,7 +1405,7 @@ def verify_spacecraft_power_artifacts(evidence_dir: str | Path) -> dict[str, Any
         ),
     }
     for name, expected_content in expected_csv.items():
-        if read_regular_file_nofollow(root / name, min_bytes=1, max_bytes=MAX_POWER_JSON_BYTES) != expected_content:
+        if received[name] != hashlib.sha256(expected_content).hexdigest():
             raise SpacecraftPowerError(f"Retained {name} differs from authoritative replay.")
     for field in (
         "analysis_id",

@@ -65,16 +65,36 @@ class AnimationQualityPolicy:
 
 STRICT_AGENT_ANIMATION_QUALITY = AnimationQualityPolicy()
 
+# Atmospheric-pass studies need enough temporal resolution to retain a short
+# burn, the atmospheric corridor, and the outbound recovery sequence in one
+# evidence-bound movie. Existing RIC animations keep the strict policy above.
+ATMOSPHERIC_PASS_ANIMATION_QUALITY = AnimationQualityPolicy(
+    policy_id="oel.atmospheric_pass_animation",
+    version=1,
+    max_frames=1800,
+    max_duration_s=60.0,
+    max_file_bytes=250_000_000,
+    contact_sheet_frames=12,
+)
+
+
+def animation_quality_policy_for_recipe(recipe_id: str) -> AnimationQualityPolicy:
+    """Return the bounded presentation policy for a supported recipe."""
+
+    if str(recipe_id or "").strip() == "atmospheric_pass_3d":
+        return ATMOSPHERIC_PASS_ANIMATION_QUALITY
+    return STRICT_AGENT_ANIMATION_QUALITY
+
 
 def select_bounded_animation_frames(
     source_frame_count: int,
     *,
     fps: float,
     frame_stride: int,
+    policy: AnimationQualityPolicy = STRICT_AGENT_ANIMATION_QUALITY,
 ) -> tuple[tuple[int, ...], int]:
     """Keep both endpoint samples within the strict frame and duration budgets."""
 
-    policy = STRICT_AGENT_ANIMATION_QUALITY
     maximum_frames = min(policy.max_frames, max(2, math.floor(policy.max_duration_s * fps)))
     # Reserve one frame for the final sample before calculating how many
     # strided steps can fit between the endpoints.
@@ -764,11 +784,13 @@ def _sha256_file(path: Path) -> str:
 
 __all__ = [
     "ANIMATION_QUALITY_POLICY_VERSION",
+    "ATMOSPHERIC_PASS_ANIMATION_QUALITY",
     "STRICT_AGENT_ANIMATION_QUALITY",
     "AnimationEncodingReport",
     "AnimationQualityPolicy",
     "AnimationQualityReport",
     "animation_time_decimal_places",
+    "animation_quality_policy_for_recipe",
     "fixed_time_text_width",
     "format_animation_time",
     "save_animation_with_quality",

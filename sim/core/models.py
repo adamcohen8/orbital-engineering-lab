@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -14,7 +15,7 @@ class StateTruth:
     angular_rate_body_rad_s: np.ndarray
     mass_kg: float
     t_s: float
-    resource_state: dict[str, float] | None = None
+    resource_state: dict[str, Any] | None = None
 
     def copy(self) -> StateTruth:
         return StateTruth(
@@ -24,7 +25,9 @@ class StateTruth:
             angular_rate_body_rad_s=self.angular_rate_body_rad_s.copy(),
             mass_kg=float(self.mass_kg),
             t_s=float(self.t_s),
-            resource_state=None if self.resource_state is None else dict(self.resource_state),
+            # Resource state includes mutable control ledgers and subinterval
+            # evidence. A decision snapshot must not share these with truth.
+            resource_state=None if self.resource_state is None else deepcopy(self.resource_state),
         )
 
 

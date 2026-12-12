@@ -1,17 +1,24 @@
 from __future__ import annotations
 
+from math import isfinite as _isfinite
+
 import numpy as np
+
+
+def _finite_quaternion(x: np.ndarray) -> bool:
+    # For four doubles, scalar checks avoid a NumPy mask and reduction.
+    return x.size == 4 and all(map(_isfinite, x.tolist()))
 
 
 def normalize_quaternion(q: np.ndarray) -> np.ndarray:
     x = np.asarray(q, dtype=float).reshape(-1)
-    if x.size != 4 or not np.all(np.isfinite(x)):
+    if not _finite_quaternion(x):
         return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
     n2 = float(np.dot(x, x))
-    if n2 <= 0.0 or not np.isfinite(n2):
+    if n2 <= 0.0 or not _isfinite(n2):
         return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
     n = float(np.sqrt(n2))
-    if n <= 0.0 or not np.isfinite(n):
+    if n <= 0.0 or not _isfinite(n):
         return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
     return x / n
 
@@ -82,17 +89,17 @@ def quaternion_delta_from_body_rate(omega_body_rad_s: np.ndarray, dt_s: float) -
 
 def quaternion_to_dcm_bn(q_bn: np.ndarray) -> np.ndarray:
     x = np.asarray(q_bn, dtype=float).reshape(-1)
-    if x.size != 4 or not np.all(np.isfinite(x)):
+    if not _finite_quaternion(x):
         q0, q1, q2, q3 = 1.0, 0.0, 0.0, 0.0
     else:
         n2 = float(np.dot(x, x))
-        if n2 <= 0.0 or not np.isfinite(n2):
+        if n2 <= 0.0 or not _isfinite(n2):
             q0, q1, q2, q3 = 1.0, 0.0, 0.0, 0.0
         elif n2 == 1.0:
             q0, q1, q2, q3 = x
         else:
             n = float(np.sqrt(n2))
-            if n <= 0.0 or not np.isfinite(n):
+            if n <= 0.0 or not _isfinite(n):
                 q0, q1, q2, q3 = 1.0, 0.0, 0.0, 0.0
             else:
                 q0, q1, q2, q3 = x / n

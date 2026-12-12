@@ -53,10 +53,18 @@ def solve_multi_revolution_lambert(
     r2 = _validated_endpoint(r2_km, "r2_km")
     n1, n2 = float(np.linalg.norm(r1)), float(np.linalg.norm(r2))
     u1, u2 = r1 / n1, r2 / n2
-    sine = float(np.linalg.norm(np.cross(u1, u2)))
+    normal = np.cross(u1, u2)
+    sine = float(np.linalg.norm(normal))
     if sine <= 1.0e-14:
         raise ValueError("Multi-revolution Lambert requires noncollinear endpoints.")
     angle = math.atan2(sine, float(np.dot(u1, u2)))
+    # Resolve the unit bisector in the transfer plane. Adding nearly
+    # antipodal unit vectors directly would discard its radial component.
+    tangent = np.cross(normal, u1)
+    tangent /= np.linalg.norm(tangent)
+    bisector = math.cos(angle / 2) * u1 + math.sin(angle / 2) * tangent
+    if not short_way:
+        bisector = -bisector
     geometric_mean = math.sqrt(n1) * math.sqrt(n2)
     k = 2.0 * geometric_mean * math.cos(angle / 2)
     # Evaluate r1+r2-|k| without subtracting nearly equal orbital radii.
@@ -96,11 +104,13 @@ def solve_multi_revolution_lambert(
 
     def branch(phase, label, iterations):
         actual, _, y = evaluate(phase)
-        g = a * math.sqrt(y / mu)
-        f, gdot = 1 - y / n1, 1 - y / n2
+        # Cancel the common cos(angle / 2) in the Lagrange velocity
+        # numerators and g analytically before resolving either velocity.
+        speed_scale = math.sqrt(2.0 * mu / y)
+        phase_cos = math.cos(phase / 2)
         return MultiRevolutionLambertBranch(
-            v1_km_s=(r2 - f * r1) / g,
-            v2_km_s=(gdot * r2 - r1) / g,
+            v1_km_s=speed_scale * (math.sqrt(n2 / n1) * bisector - phase_cos * u1),
+            v2_km_s=speed_scale * (phase_cos * u2 - math.sqrt(n1 / n2) * bisector),
             time_of_flight_s=tof,
             short_way=short_way,
             revolutions=int(revolutions),

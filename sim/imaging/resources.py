@@ -167,8 +167,8 @@ def normalize_resource_limits(value: Mapping[str, Any] | None) -> dict[str, int]
     return result
 
 
-def _cadence_s(request: Mapping[str, Any]) -> float | None:
-    sampling = request.get("sampling")
+def _cadence_s(request: Mapping[str, Any], *, nested: bool = True) -> float | None:
+    sampling = request.get("sampling") if nested else None
     if sampling is not None and not isinstance(sampling, Mapping):
         raise ValueError("sampling must be a mapping.")
     values = sampling if isinstance(sampling, Mapping) else request
@@ -178,9 +178,8 @@ def _cadence_s(request: Mapping[str, Any]) -> float | None:
     ]
     # Opportunity requests use a top-level cadence.  A nested sampling
     # cadence remains authoritative when both forms are present.
-    if sampling is not None and not candidates and request.get("discovery_cadence_s") is not None:
-        candidates = ["discovery_cadence_s"]
-        values = request
+    if sampling is not None and not candidates:
+        return _cadence_s(request, nested=False)
     if len(candidates) > 1:
         raise ValueError(f"sampling declares multiple discovery cadence fields: {candidates}")
     if not candidates:
@@ -198,6 +197,24 @@ def _segment_mapping(segment: Mapping[str, Any], index: int) -> tuple[float, flo
     if end <= start:
         raise ValueError(f"segments[{index}] must have end_s greater than start_s.")
     return start, end
+
+
+def _segment_bounds(segments: Any, limit: int) -> list[tuple[float, float]]:
+    if segments is None:
+        return []
+    if not isinstance(segments, Sequence) or isinstance(segments, (str, bytes)):
+        raise ValueError("segments must be a sequence of mappings.")
+    if len(segments) > limit:
+        raise ImagingResourceError(f"imaging request has {len(segments)} segments, over max_segments={limit}")
+    result = []
+    for index, segment in enumerate(segments):
+        if not isinstance(segment, Mapping):
+            raise ValueError(f"segments[{index}] must be a mapping.")
+        start, end = _segment_mapping(segment, index)
+        if result and start < result[-1][1]:
+            raise ValueError("segments must be sorted and non-overlapping.")
+        result.append((start, end))
+    return result
 
 
 def _opportunity_window(request: Mapping[str, Any], history_times_s: np.ndarray) -> tuple[float, float]:
@@ -254,19 +271,9 @@ def _sample_epochs(
 
     if end_s <= start_s:
         return np.empty(0, dtype=float)
-    selected = history_times_s[
-        (history_times_s >= start_s - 1.0e-12)
-        & (history_times_s <= end_s + 1.0e-12)
-    ]
-    values: list[float] = [float(start_s), float(end_s)]
-    values.extend(float(item) for item in selected)
-    before = history_times_s[history_times_s < start_s - 1.0e-12]
-    after = history_times_s[history_times_s > end_s + 1.0e-12]
-    if before.size:
-        values.append(float(before[-1]))
-    if after.size:
-        values.append(float(after[0]))
-    return np.unique(np.asarray(values, dtype=float))
+    left = max(0, int(np.searchsorted(history_times_s, start_s - 1.0e-12)) - 1)
+    right = int(np.searchsorted(history_times_s, end_s + 1.0e-12, side="right")) + 1
+    return np.unique(np.concatenate((history_times_s[left:right], [start_s, end_s])))
 
 
 @dataclass(frozen=True)
@@ -330,7 +337,7 @@ class ImagingResourceEstimate:
                 "bytes_formula": (
                     "trajectory_vectors*56 + points*2048 + grid_peak_bytes"
                     if self.shared_broadside_dot_sample_count
-                    else "candidate_evaluations*1024 + points*512 + history_epochs*128"
+                    else "candidate_evaluations*1024 + points*512 + history_epochs*128 + line_timing_values*8"
                 ),
                 "shared_broadside_dot_formula": (
                     "selected_points * retained_history_epochs_per_window"
@@ -379,22 +386,9 @@ def estimate_imaging_work(
             f"imaging request has {acquisition_count} acquisitions, over max_acquisitions="
             f"{limits['max_acquisitions']}"
         )
-    segments = request.get("segments")
-    declared_segments: list[tuple[float, float, int]] = []
-    if segments is not None:
-        if not isinstance(segments, Sequence) or isinstance(segments, (str, bytes)):
-            raise ValueError("segments must be a sequence of mappings.")
-        if len(segments) > limits["max_segments"]:
-            raise ImagingResourceError(
-                f"imaging request has {len(segments)} segments, over max_segments="
-                f"{limits['max_segments']}"
-            )
-        for index, segment in enumerate(segments):
-            if not isinstance(segment, Mapping):
-                raise ValueError(f"segments[{index}] must be a mapping.")
-            start, end = _segment_mapping(segment, index)
-            declared_segments.append((start, end, index))
-    cadence = _cadence_s(request)
+    declared_segments = _segment_bounds(request.get("segments"), limits["max_segments"])
+    request_cadence = _cadence_s(request)
+    independent_broadside = _uses_shared_broadside(request)
     literal_points = request.get("points") or ()
     if not isinstance(literal_points, Sequence) or isinstance(literal_points, (str, bytes)):
         raise ValueError("points must be a sequence of literal point mappings.")
@@ -416,6 +410,8 @@ def estimate_imaging_work(
     first, last = float(times[0]), float(times[-1])
     total_history = 0
     total_discovery = 0
+    line_rows = 0
+    line_timing_values = 0
     windows: list[Mapping[str, Any]] = []
     for acq_index, acquisition in enumerate(acquisitions):
         if not isinstance(acquisition, Mapping):
@@ -432,30 +428,45 @@ def estimate_imaging_work(
             end = min(end, target_window[1])
             if end <= start:
                 continue
-        history_in_window = times[(times >= start - 1.0e-12) & (times <= end + 1.0e-12)]
-        history_count = int(history_in_window.size)
-        segment_specs = declared_segments or [(start, end, 0)]
+        left = int(np.searchsorted(times, start - 1.0e-12))
+        right = int(np.searchsorted(times, end + 1.0e-12, side="right"))
+        history_count = right - left
+        cadence = _cadence_s(acquisition, nested=False) or request_cadence
+        segment_specs = declared_segments
+        if acquisition.get("segments") is not None:
+            segment_specs = _segment_bounds(acquisition["segments"], limits["max_segments"])
         segment_epochs: list[np.ndarray] = []
         active_segments = 0
-        for segment_start, segment_end, _segment_index in segment_specs:
+        interior_epochs = 0
+        for segment_start, segment_end in segment_specs or [(start, end)]:
             clipped_start = max(start, segment_start)
             clipped_end = min(end, segment_end)
             if clipped_end <= clipped_start:
                 continue
             active_segments += 1
-            segment_epochs.append(_sample_epochs(times, clipped_start, clipped_end))
+            epochs = _sample_epochs(times, clipped_start, clipped_end)
+            segment_epochs.append(epochs)
+            if cadence is not None and not independent_broadside:
+                # Discovery subdivides *each* retained span independently.
+                # Ceiling the entire window once misses interior samples.
+                if (clipped_end - clipped_start) / cadence > limits["max_discovery_epochs"]:
+                    raise ImagingResourceError("sampling cadence exceeds max_discovery_epochs")
+                inside = epochs[(epochs >= clipped_start) & (epochs <= clipped_end)]
+                interior_epochs += int(np.sum(np.ceil(np.diff(inside) / cadence) - 1))
         if segment_epochs:
-            discovery_count = int(np.unique(np.concatenate(segment_epochs)).size)
+            discovery_count = int(np.unique(np.concatenate(segment_epochs)).size) + interior_epochs
         else:
             discovery_count = 0
-        # Independent broadside searches solve the along-track crossing once
-        # for all selected cells. Their refinement uses the retained history
-        # directly, so a legacy sub-second discovery cadence must not turn a
-        # shared trajectory pass into a point-by-epoch Cartesian estimate.
-        # Ordinary point searches retain the historical cadence upper bound.
-        if cadence is not None and not _uses_shared_broadside(request):
-            cadence_count = int(math.ceil((end - start) / cadence)) + 1
-            discovery_count = max(discovery_count, cadence_count)
+        # Declared pushbroom lines retain the entire timing vector on each
+        # emitted row. Independent-target candidates instead resolve one line.
+        payload = {**request.get("payload", {}), **acquisition.get("payload", {})}
+        if not independent_target and str(payload.get("mode", "")).strip().lower() == "pushbroom":
+            count = acquisition.get("line_count", payload.get("line_count"))
+            if count is not None:
+                count = _positive_integer(count, "line_count")
+                rows = 1 if acquisition.get("line_index") is not None else count
+                line_rows += rows
+                line_timing_values += 2 * count * rows
         total_history += history_count
         total_discovery += discovery_count
         windows.append({
@@ -479,7 +490,6 @@ def estimate_imaging_work(
             f"windowed discovery estimate {total_discovery} exceeds max_discovery_epochs="
             f"{limits['max_discovery_epochs']}"
         )
-    independent_broadside = _uses_shared_broadside(request)
     shared_broadside_dot_samples = 0
     if independent_broadside:
         # BroadsideSearch reuses the trajectory vectors, but its signed
@@ -505,11 +515,13 @@ def estimate_imaging_work(
         # from the smallest trusted retained span, so pathological values do
         # not disappear from preflight merely because the trajectory pass is
         # shared.  The runtime retains its own candidate/window caps.
-        if cadence is None or minimum_retained_gap <= 0.0:
-            refinement_per_point = 1
-        else:
-            refinement_per_point = max(1, int(math.ceil(minimum_retained_gap / cadence)))
-        refinement_work = int(point_count * acquisition_count * refinement_per_point)
+        refinement_work = 0
+        for window in windows:
+            cadence = window["cadence_s"]
+            ratio = 1.0 if cadence is None else minimum_retained_gap / cadence
+            if not math.isfinite(ratio):
+                raise ImagingResourceError("imaging candidate evaluation estimate exceeds max_candidate_evaluations")
+            refinement_work += point_count * max(1, math.ceil(ratio))
         candidates = int(total_discovery + refinement_work)
         # The prepared broadside context holds time, observer and along-track
         # arrays.  A point's signed-dot output is released before the next
@@ -521,8 +533,9 @@ def estimate_imaging_work(
             + (0 if grid_receipt is None else int(grid_receipt.get("peak_bytes", 0)))
         )
     else:
-        candidates = int(point_count * total_discovery)
-        estimated_bytes = int(candidates * 1024 + point_count * 512 + total_history * 128)
+        candidates = int(point_count * (total_discovery + line_rows))
+        estimated_bytes = int(candidates * 1024 + point_count * 512 + total_history * 128
+                              + point_count * line_timing_values * 8)
     if candidates > limits["max_candidate_evaluations"]:
         raise ImagingResourceError(
             f"imaging candidate evaluation estimate {candidates} exceeds "

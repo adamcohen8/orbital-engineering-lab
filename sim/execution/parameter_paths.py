@@ -127,20 +127,41 @@ def validate_parameter_path_exists(
     return existing_paths
 
 
-def validate_parameter_path_claims(root: dict[str, Any], claims: list[tuple[str, str, bool]]) -> None:
-    """Validate campaign paths and reject aliases that target one field twice."""
+def _claim_components(path: str) -> tuple[str | int, ...]:
+    """Normalize list indices the same way as deep_set, including a.[0]."""
+    components: list[str | int] = []
+    for token in _path_parts(path):
+        if "[" in token and token.endswith("]"):
+            key, index = token[:-1].split("[", 1)
+            if key:
+                components.append(key)
+            components.append(int(index))
+        else:
+            components.append(token)
+    return tuple(components)
 
-    claimed: dict[frozenset[str], tuple[str, str]] = {}
+
+def validate_parameter_path_claims(root: dict[str, Any], claims: list[tuple[str, str, bool]]) -> None:
+    """Reject aliases and overlapping writes that invalidate recorded draws."""
+
+    claimed: dict[tuple[str | int, ...], tuple[str, str]] = {}
+    ancestors: dict[tuple[str | int, ...], tuple[str, str]] = {}
     for owner, path, allow_input_file in claims:
-        resolved = frozenset(validate_parameter_path_exists(root, path, allow_input_file=allow_input_file))
-        previous = claimed.get(resolved)
-        if previous is not None:
-            previous_owner, previous_path = previous
-            raise ValueError(
-                "Monte Carlo parameter paths must assign distinct fields; "
-                f"{previous_owner} path '{previous_path}' and {owner} path '{path}' resolve to the same field."
-            )
-        claimed[resolved] = (owner, path)
+        for resolved in validate_parameter_path_exists(root, path, allow_input_file=allow_input_file):
+            field = _claim_components(resolved)
+            previous = claimed.get(field) or ancestors.get(field)
+            for length in range(1, len(field)):
+                prefix = field[:length]
+                previous = previous or claimed.get(prefix)
+                ancestors.setdefault(prefix, (owner, path))
+            if previous is not None:
+                previous_owner, previous_path = previous
+                relation = "resolve to the same field" if field in claimed else "overlap"
+                raise ValueError(
+                    "Monte Carlo parameter paths must assign distinct fields; "
+                    f"{previous_owner} path '{previous_path}' and {owner} path '{path}' {relation}."
+                )
+            claimed[field] = (owner, path)
 
 
 def _dedupe(paths: list[str]) -> list[str]:

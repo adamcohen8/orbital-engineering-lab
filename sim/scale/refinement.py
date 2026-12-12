@@ -7,7 +7,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from sim.dynamics.orbit.sgp4 import sgp4_propagate_teme, transform_teme_to_output_frame
+from sim.dynamics.orbit.ogp import ogp_propagate_teme
+from sim.dynamics.orbit.sgp4 import transform_teme_to_output_frame
 from sim.scale._output import staged_sqlite_store
 from sim.scale.planner import (
     ScalePlannerConfig,
@@ -73,7 +74,7 @@ def _run_candidate_refinement(cfg: ScalePlannerConfig, *, store_path: Path) -> d
         "refinement_half_window_s": cfg.refinement_half_window_s,
         "ranking_policy": cfg.ranking_policy,
         "non_claims": [
-            "Candidate refinement used scalar SGP4 only.",
+            "Candidate refinement used scalar OGP sampling.",
             "Closest approach is still selected from a sampled grid, not an analytic interpolation.",
             "No covariance, collision probability, or ONP propagation was generated.",
         ],
@@ -269,7 +270,7 @@ def _propagate(
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]] | None:
     tsince_min = (float(jd_utc) - float(elements.epoch_jd_utc)) * 1440.0
     if rust_context is None:
-        propagated = sgp4_propagate_teme(elements, tsince_min)
+        propagated = ogp_propagate_teme(elements, tsince_min, backend="python")
         if propagated.error:
             return None
         position_teme_km, velocity_teme_km_s = propagated.position_teme_km, propagated.velocity_teme_km_s

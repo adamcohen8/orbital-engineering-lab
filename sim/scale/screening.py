@@ -157,6 +157,12 @@ def build_pair_screening_results_for_product_pairs(
     for left, right in product_pairs:
         if left.object_id == right.object_id:
             continue
+        # Recompute groups pairs by replacement product. Retain only rows
+        # and indexes shared with the next pair, even across window changes.
+        active_ids = {left.propagation_product_id, right.propagation_product_id}
+        for product_id in samples_by_product.keys() - active_ids:
+            del samples_by_product[product_id]
+            sample_indices_by_product.pop(product_id, None)
         result = _screen_product_pair(
             cfg,
             left=left,
@@ -182,22 +188,23 @@ def _screen_product_pair(
     sample_indices_by_product: dict[str, dict[int, PropagationSampleRecord]] | None = None,
     precomputed_best: tuple[float, float, float] | None = None,
 ) -> tuple[ScreeningWindowRecord, ConjunctionCandidateRecord | None] | None:
-    sample_cache = samples_by_product or {}
-    left_samples = sample_cache.get(left.propagation_product_id)
-    if left_samples is None:
-        left_samples = load_product_samples(cfg.store_path, propagation_product_id=left.propagation_product_id)
-        sample_cache[left.propagation_product_id] = left_samples
-    right_samples = sample_cache.get(right.propagation_product_id)
-    if right_samples is None:
-        right_samples = load_product_samples(cfg.store_path, propagation_product_id=right.propagation_product_id)
-        sample_cache[right.propagation_product_id] = right_samples
-    index_cache = sample_indices_by_product if sample_indices_by_product is not None else {}
-    right_by_index = index_cache.get(right.propagation_product_id)
-    if right_by_index is None:
-        right_by_index = {sample.sample_index: sample for sample in right_samples}
-        index_cache[right.propagation_product_id] = right_by_index
+    # Spatial discovery already resolved the minimum and its tie order.
     best = precomputed_best
     if best is None:
+        sample_cache = samples_by_product if samples_by_product is not None else {}
+        left_samples = sample_cache.get(left.propagation_product_id)
+        if left_samples is None:
+            left_samples = load_product_samples(cfg.store_path, propagation_product_id=left.propagation_product_id)
+            sample_cache[left.propagation_product_id] = left_samples
+        right_samples = sample_cache.get(right.propagation_product_id)
+        if right_samples is None:
+            right_samples = load_product_samples(cfg.store_path, propagation_product_id=right.propagation_product_id)
+            sample_cache[right.propagation_product_id] = right_samples
+        index_cache = sample_indices_by_product if sample_indices_by_product is not None else {}
+        right_by_index = index_cache.get(right.propagation_product_id)
+        if right_by_index is None:
+            right_by_index = {sample.sample_index: sample for sample in right_samples}
+            index_cache[right.propagation_product_id] = right_by_index
         if cfg.screening_numeric_backend == "rust":
             best = _rust_pair_closest_approach(left_samples, right_by_index)
         else:

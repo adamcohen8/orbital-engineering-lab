@@ -5,9 +5,9 @@ from __future__ import annotations
 from dataclasses import replace
 
 import numpy as np
-from scipy.interpolate import CubicHermiteSpline
 
 from sim.frame_time import FrameTransformContext, transform_cartesian_state, transform_covariance
+from sim.trajectory import hermite_state
 
 from .contracts import DataIOError, Trajectory
 from .time import at
@@ -27,9 +27,7 @@ class TrajectorySampler:
             raise DataIOError("Explicit finite positive max_gap_s is required.")
         self.trajectory = trajectory
         self.max_gap_s = max_gap_s
-        self._spline = CubicHermiteSpline(
-            trajectory.times_s, trajectory.states[:, :3], trajectory.states[:, 3:], extrapolate=False
-        )
+        self._discontinuity_sample_indices = frozenset(trajectory.metadata.get("discontinuity_sample_indices", ()))
 
     def state_at(self, time_s: float) -> np.ndarray:
         t = float(time_s)
@@ -39,11 +37,18 @@ class TrajectorySampler:
         upper = int(np.searchsorted(times, t))
         if upper < len(times) and times[upper] == t:
             return self.trajectory.states[upper].copy()
-        if upper in self.trajectory.metadata.get("discontinuity_sample_indices", []):
-            raise DataIOError("Interpolation across a declared trajectory discontinuity is forbidden.")
         if times[upper] - times[upper - 1] > self.max_gap_s:
             raise DataIOError("Interpolation interval exceeds max_gap_s.")
-        return np.concatenate((self._spline(t), self._spline(t, 1)))
+        if upper in self._discontinuity_sample_indices:
+            raise DataIOError("Interpolation across a declared trajectory discontinuity is forbidden.")
+        right_velocity = self.trajectory.states[upper, 3:]
+        fraction = (t - float(times[upper - 1])) / float(times[upper] - times[upper - 1])
+        position, velocity = hermite_state(
+            self.trajectory.states[upper - 1, :3], self.trajectory.states[upper - 1, 3:],
+            self.trajectory.states[upper, :3], right_velocity,
+            float(times[upper] - times[upper - 1]), fraction,
+        )
+        return np.concatenate((position, velocity))
 
 
 def transform_trajectory(trajectory: Trajectory, target_frame: str, *, eop_series=None) -> Trajectory:

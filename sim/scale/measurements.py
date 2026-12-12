@@ -17,7 +17,7 @@ from sim.estimation.sgp4_od import (
     fit_ogp_mean_elements_to_ground_station_measurements,
     fit_sgp4_mean_elements_to_ground_station_measurements,
 )
-from sim.ground_stations import _ground_measurement_physical_validity
+from sim.ground_stations import _ground_measurement_physical_validity, _validated_ecef_from_eci
 from sim.observations import ObservationPacket, ingest_observations
 from sim.scale.store import (
     GroundStationMeasurementQualityRecord,
@@ -617,6 +617,7 @@ def _records_from_ground_station_payload(
                         "truth_elevation_deg",
                         "truth_range_km",
                         "truth_range_rate_km_s",
+                        "ecef_from_eci",
                     )
                     if key in row
                 }
@@ -677,13 +678,18 @@ def _observation_packet_from_store_rows(
         )
         target_ecef = station_ecef + enu_to_ecef @ enu
         jd = float(row["time_jd_utc"])
-        target_eci = transform_position(
-            target_ecef,
-            "ecef",
-            "eci",
-            t_s=_relative_time_s(jd, first_jd),
-            context=frame_ctx,
-        )
+        geometry = row.get("truth_geometry") or {}
+        if frame_context is None and "ecef_from_eci" in geometry:
+            target_eci = _validated_ecef_from_eci(geometry["ecef_from_eci"]).T @ target_ecef
+        else:
+            frame_epoch = frame_ctx.jd_utc_start if frame_ctx.jd_utc_start is not None else first_jd
+            target_eci = transform_position(
+                target_ecef,
+                "ecef",
+                "eci",
+                t_s=_relative_time_s(jd, frame_epoch),
+                context=frame_ctx,
+            )
         obs_rows.append(
             {
                 "time_s": _relative_time_s(jd, first_jd),

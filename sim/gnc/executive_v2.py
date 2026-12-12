@@ -147,6 +147,27 @@ class ReferenceMissionExecutive:
 
     def update(self, now: ClockTag, observation: ExecutiveObservation) -> ExecutiveResult:
         delta_s = 0.0 if self._last_update is None else max(_elapsed_seconds(self._last_update, now), 0.0)
+        goal = self.config.primary_goal
+        interval = goal.valid_during
+        before_start = interval is not None and _elapsed_seconds(interval.not_before, now) < 0.0
+        deadline = None if interval is None else interval.expires_at
+        expired = deadline is not None and now.ticks >= deadline.ticks
+        if interval is not None and goal.mode is GoalMode.MAINTENANCE:
+            # A task release may straddle either end of the requested window.
+            # Only the portion within the window contributes to maintenance.
+            start = max((self._last_update or now).ticks, interval.not_before.ticks)
+            end = now.ticks if deadline is None else min(now.ticks, deadline.ticks)
+            delta_s = max(end - start, 0) * now.tick_period_ns * 1.0e-9
+            if expired and self._activated_at is None:
+                # No primary observation occurred within this window.
+                delta_s = 0.0
+            elif (
+                self._phase is ExecutivePhase.WAITING_NAVIGATION
+                and self._last_update is not None
+                and self._last_update.ticks >= interval.not_before.ticks
+            ):
+                # Reacquisition cannot establish compliance while navigation was unavailable.
+                delta_s = 0.0
         self._last_update = now
         constraints = self._evaluate_constraints(now, observation)
         constraint_recovery = any(
@@ -157,27 +178,48 @@ class ReferenceMissionExecutive:
 
         if recovery_required:
             self._enter_recovery(now)
-        elif not observation.navigation_ready:
-            self._phase = ExecutivePhase.WAITING_NAVIGATION
-            self._goal_state = GoalState.PENDING
-            self._preempt_action(now)
-        elif self._phase is ExecutivePhase.RECOVERY:
-            if self._recovery_clear_started is None:
-                self._recovery_clear_started = now
-            if _elapsed_seconds(self._recovery_clear_started, now) >= self.config.recovery_clear_dwell_s:
-                self._leave_recovery(now)
         elif self._phase is ExecutivePhase.TERMINAL:
             # Terminal goal outcomes are latched.  A new goal may only enter
             # through an accepted mission load, which constructs a new
             # executive rather than silently reopening this one.
             pass
+        elif self._phase is ExecutivePhase.RECOVERY:
+            if not observation.navigation_ready:
+                self._recovery_clear_started = None
+            else:
+                if self._recovery_clear_started is None:
+                    self._recovery_clear_started = now
+                if _elapsed_seconds(self._recovery_clear_started, now) >= self.config.recovery_clear_dwell_s:
+                    self._leave_recovery(now)
+        elif not observation.navigation_ready or before_start:
+            self._phase = ExecutivePhase.WAITING_NAVIGATION
+            self._goal_state = GoalState.PENDING
+            self._dwell_started = None
+            self._preempt_action(now)
         else:
             self._phase = ExecutivePhase.PRIMARY
             if self._activated_at is None:
                 self._activated_at = now
             self._goal_state = GoalState.ACTIVE
-            self._update_goal(now, delta_s, observation.goal_satisfied)
-            self._update_action(now, observation)
+            # A sample at the deadline can confirm a completed dwell. A later
+            # sample can only close a clipped maintenance accounting interval.
+            if goal.mode is GoalMode.MAINTENANCE or deadline is None or now.ticks <= deadline.ticks:
+                self._update_goal(now, delta_s, observation.goal_satisfied)
+            if not expired:
+                self._update_action(now, observation)
+
+        if expired and self._phase in (ExecutivePhase.PRIMARY, ExecutivePhase.WAITING_NAVIGATION):
+            # Recovery is independent of the primary deadline. Resolve any
+            # outstanding primary goal before returning control after recovery.
+            self._phase = ExecutivePhase.TERMINAL
+            self._goal_state = GoalState.FAILED
+            self._dwell_started = None
+            self._preempt_action(now)
+            if goal.mode is GoalMode.MAINTENANCE and interval is not None and deadline is not None:
+                required_ticks = deadline.ticks - interval.not_before.ticks
+                compliant_ticks = round(self._compliant_elapsed_s * 1.0e9 / now.tick_period_ns)
+                if required_ticks > 0 and compliant_ticks == required_ticks and self._excursion_elapsed_s == 0.0:
+                    self._goal_state = GoalState.ACHIEVED
 
         selected_mode = self._selected_mode()
         objective_role = ObjectiveRole.RECOVERY if self._phase is ExecutivePhase.RECOVERY else ObjectiveRole.PRIMARY
@@ -228,6 +270,7 @@ class ReferenceMissionExecutive:
             selected_mode,
             constraints,
             observation.navigation_ready
+            and (not before_start or self._phase is ExecutivePhase.RECOVERY)
             and selected_mode is not None
             and (self._goal_state is GoalState.ACTIVE or self._phase is ExecutivePhase.RECOVERY),
         )
@@ -285,10 +328,6 @@ class ReferenceMissionExecutive:
                 self._compliant_elapsed_s += delta_s
             else:
                 self._excursion_elapsed_s += delta_s
-            if goal.valid_during is not None and goal.valid_during.expires_at is not None:
-                if _elapsed_seconds(goal.valid_during.expires_at, now) >= 0.0:
-                    self._goal_state = GoalState.ACHIEVED if self._excursion_elapsed_s == 0.0 else GoalState.FAILED
-                    self._phase = ExecutivePhase.TERMINAL
             return
         if satisfied:
             if self._dwell_started is None:
@@ -337,6 +376,7 @@ class ReferenceMissionExecutive:
             self._pre_recovery_phase = self._phase
         self._phase = ExecutivePhase.RECOVERY
         self._goal_state = GoalState.SUSPENDED
+        self._dwell_started = None
         self._recovery_clear_started = None
         self._preempt_action(now)
 

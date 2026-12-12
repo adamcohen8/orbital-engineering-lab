@@ -9,8 +9,6 @@ from __future__ import annotations
 
 import math
 import os
-from dataclasses import fields
-from datetime import datetime
 from pathlib import Path
 
 import numpy as np
@@ -23,6 +21,10 @@ from sim.dynamics.orbit.frames import (
     FrameContext,
     _load_eop_stage_table,
 )
+
+# Missing frame slots always use this frozen, resource-free definition.
+# _frame_spec still builds independent numeric lists for each slot.
+_EMPTY_FRAME = FrameContext()
 
 _NRL_OWNERS = (
     (_atmosphere, "density_from_model", _atmosphere.density_from_model),
@@ -157,7 +159,7 @@ def _explicit_nrlmsise00_inputs(env):
 
 def _frame_spec(context: FrameContext | None, *, guard=False):
     if context is None:
-        context = FrameContext()
+        context = _EMPTY_FRAME
     path = context.eop_path
     mode = 0
     if context.model == FRAME_MODEL_IAU76_80_EOP and context.eop_rotation_available:
@@ -181,8 +183,8 @@ def try_native_stage_context(
     from sim.dynamics.orbit import atmosphere as atmosphere_owner
 
     density_from_model = atmosphere_owner.density_from_model
-    from sim.dynamics.orbit.epoch import resolve_sun_moon_positions, resolve_time_dependent_env
-    from sim.dynamics.orbit.rust_force_plan import _resource_signature
+    from sim.dynamics.orbit.epoch import active_epoch_eop_paths, resolve_sun_moon_positions, resolve_time_dependent_env
+    from sim.dynamics.orbit.rust_force_plan import _FRAME_FIELDS, _SCALAR_TYPES, _resource_signature
     from sim.rust_environment_backend import _extension
 
     constructor = getattr(_extension(), "ONPStageContext", None)
@@ -190,8 +192,9 @@ def try_native_stage_context(
         return None
     # Keep arbitrary hooks on the original adapter, including their environment
     # dictionaries and observable invocation order.
-    if any(callable(value) for key, value in env.items() if not str(key).startswith("_")):
-        return None
+    for key, value in env.items():
+        if not str(key).startswith("_") and callable(value):
+            return None
     paths = {
         os.path.expanduser(str(value))
         for key, value in env.items()
@@ -206,12 +209,12 @@ def try_native_stage_context(
     signatures = {path: _resource_signature(path) for path in paths}
 
     def frozen(value):
-        if value is None or isinstance(value, (str, bool, int, float, datetime)):
+        if value is None or isinstance(value, _SCALAR_TYPES):
             return value
         if isinstance(value, Path):
             return str(value)
         if type(value) is FrameContext:
-            return tuple((field.name, frozen(getattr(value, field.name))) for field in fields(value))
+            return tuple((name, frozen(getattr(value, name))) for name in _FRAME_FIELDS)
         if isinstance(value, np.ndarray):
             return value.shape, str(value.dtype), value.tobytes()
         if isinstance(value, np.generic):
@@ -257,19 +260,22 @@ def try_native_stage_context(
         frames = [(mode, jd, values, table[:5], path) for mode, jd, values, table, path in frames]
     jd = env.get("jd_utc_start")
     mode = str(env.get("ephemeris_mode", "analytic_enhanced")).lower()
+    # Route either half of a sampled history through the Python owner, which
+    # validates completeness before selecting any fallback ephemeris.
+    explicit_bodies = any(
+        key in env for key in (
+            "sun_pos_eci_km", "moon_pos_eci_km",
+            "sun_ephemeris_time_s", "moon_ephemeris_time_s",
+            "sun_ephemeris_eci_km", "moon_ephemeris_eci_km",
+        )
+    )
     de440 = bool(
         de440_path is not None
         and de440_path.suffix.lower() == ".npz"
         and native is not None
         and mode in {"de440", "hpop_de440", "de440_hpop"}
         and (jd is not None or "jd_utc" in env)
-        and not any(
-            key in env for key in ("sun_pos_eci_km", "moon_pos_eci_km", "sun_ephemeris_time_s", "moon_ephemeris_time_s")
-        )
-    )
-
-    explicit_bodies = any(
-        key in env for key in ("sun_pos_eci_km", "moon_pos_eci_km", "sun_ephemeris_time_s", "moon_ephemeris_time_s")
+        and not explicit_bodies
     )
     body_mode = 1 if de440 else 0
     if not explicit_bodies:
@@ -280,7 +286,11 @@ def try_native_stage_context(
         elif mode in {"analytic_enhanced", "enhanced", ""}:
             body_mode = 3
 
-    if not any(code in codes for code in (3, 4, 5)):
+    # Older stage adapters only populate Sun vectors for body forces.
+    # In a drag-only plan, de440_path is set only for computed solar time.
+    if not any(code in codes for code in (3, 4, 5)) and not (
+        de440 and getattr(constructor, "supports_drag_only_solar_time", lambda: False)()
+    ):
         body_mode = 0
     body_path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
     body_context = FrameContext(
@@ -289,22 +299,14 @@ def try_native_stage_context(
     # Ephemeris interpolation always has error-on-coverage policy, independent
     # of the frame's configured hold policy.
     frames.append(_frame_spec(body_context if body_mode == 1 else None))
-    epoch_path = next(
-        (
-            env.get(key)
-            for key in (
-                "eop_path",
-                "de440_eop_path",
-                "spherical_harmonics_eop_path",
-                "drag_eop_path",
-                "density_eop_path",
-            )
-            if env.get(key) not in (None, "")
-        ),
-        None,
-    )
+    # The stage ABI has one elapsed-time guard. Use the same active
+    # resources as resolved_jd_utc, including its multi-table validation.
+    epoch_paths = active_epoch_eop_paths(env) if body_mode in (1, 2, 3) else ()
+    if len(epoch_paths) > 1:
+        return None
+    epoch_path = next(iter(epoch_paths), None)
     frames.append(
-        _frame_spec(FrameContext(jd_utc_start=jd, eop_path=epoch_path if body_mode in (1, 2, 3) else None), guard=True)
+        _frame_spec(FrameContext(jd_utc_start=jd, eop_path=epoch_path), guard=True)
     )
 
     def bodies(time):

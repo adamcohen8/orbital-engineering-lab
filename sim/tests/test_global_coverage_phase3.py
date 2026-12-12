@@ -10,7 +10,7 @@ import pytest
 from sim.analysis.coverage_plotting import _boundary_plot_vectors
 from sim.analysis.coverage_queries import CoverageRegionMask, evaluate_coverage_queries
 from sim.analysis.global_coverage import GlobalCoverageConfig, evaluate_global_coverage
-from sim.analysis.healpix import healpix_npix
+from sim.analysis.healpix import healpix_npix, healpix_wgs84_centers
 from sim.analysis.rich_coverage import (
     BOUNDARY_DISPOSITION_NAMES,
     RichCoverageConfig,
@@ -149,7 +149,7 @@ def test_rich_coverage_native_cell_gates_preserve_full_product_hash(
     )
     inputs = dict(times_s=times, positions_eci_km=positions, attitudes_quat_bn=attitudes,
                   frame_context=context, sun_positions_eci_km=sun)
-    reference = evaluate_rich_coverage(config, **inputs)
+    reference = evaluate_rich_coverage(replace(config, numeric_backend="python"), **inputs)
     native_result = evaluate_rich_coverage(replace(config, numeric_backend="rust"), **inputs)
     np.testing.assert_array_equal(native_result.primary_reason_count, reference.primary_reason_count)
     np.testing.assert_array_equal(native_result.covered_cell_count, reference.covered_cell_count)
@@ -229,6 +229,20 @@ def test_rich_cone_matches_frozen_phase1_membership_and_intervals() -> None:
     )
 
 
+@pytest.mark.parametrize("tolerance", [-1.0, np.nan])
+def test_surface_targets_reject_invalid_range_tolerance(tolerance: float) -> None:
+    targets, normals = _surface_targets()
+    with pytest.raises(ValueError, match="range_tolerance_km"):
+        evaluate_rich_surface_targets_ecef(
+            observer_ecef_km=np.array([WGS84_A_KM + 500.0, 0.0, 0.0]),
+            target_ecef_km=targets,
+            target_outward_normal_ecef=normals,
+            dcm_sensor_from_ecef=_nadir_sensor_from_ecef(),
+            pattern=HardFOVPattern.axisymmetric_cone(np.deg2rad(20.0)),
+            range_tolerance_km=tolerance,
+        )
+
+
 def test_rectangular_and_pushbroom_axes_have_distinct_membership() -> None:
     targets, normals = _surface_targets()
     observer = np.array([WGS84_A_KM + 500.0, 0.0, 0.0])
@@ -250,6 +264,28 @@ def test_rectangular_and_pushbroom_axes_have_distinct_membership() -> None:
     np.testing.assert_array_equal(pushbroom.inside_pattern[:3], [True, False, True])
     assert rectangular.sensor_horizontal_angle_rad[1] > 0.0
     assert rectangular.sensor_vertical_angle_rad[2] < 0.0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_off_nadir_uses_geodetic_normal_at_the_subpoint(backend: str) -> None:
+    # A spacecraft and a surface target sharing WGS84 latitude and longitude
+    # are on the same normal even away from the equator and poles.
+    cell = healpix_wgs84_centers(5, np.array([768]))
+    times = np.array([0.0, 20.0])
+    context, positions, attitudes = _fixed_geodetic_evidence(
+        times, latitude_deg=np.rad2deg(cell.geodetic_latitude_rad[0]),
+        longitude_deg=np.rad2deg(cell.longitude_rad[0]),
+    )
+    config = _rich_config(
+        constraints=SurfaceServiceConstraints(maximum_target_off_nadir_rad=0.0, maximum_incidence_rad=0.0),
+    )
+    result = evaluate_rich_coverage(
+        replace(config, numeric_backend=backend), times_s=times, positions_eci_km=positions,
+        attitudes_quat_bn=attitudes, frame_context=context,
+    )
+    np.testing.assert_array_equal(result.covered_cell_count, [1, 1])
+    assert result.cell_metrics.dwell_s[768] == 20.0
+    np.testing.assert_allclose(result.footprint_boundary.boresight_off_nadir_rad, 0.0, atol=1.0e-12)
 
 
 def test_service_constraints_and_primary_reason_precedence() -> None:

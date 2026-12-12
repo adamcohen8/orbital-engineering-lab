@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 from dataclasses import dataclass
+from typing import Any
 
 from sim.review.workspace import ReviewQueryError, ReviewStoreNotFoundError, ReviewWorkspace
 from sim.security.input_reads import SecureReadChanged
@@ -26,6 +27,11 @@ class Quantity:
     # frame/frame-model contract while native body-centred evidence gets the
     # stronger origin guard below.
     origin_dependent: bool = False
+    # Resource ledgers are keyed by an object plus a stable component identity
+    # (for example ``node_id`` or ``face_id``). Keep that identity in the
+    # quantity contract so consumers do not infer it from SQL schema.
+    identity_column: str | None = None
+    identity_kind: str | None = None
 
 
 QUANTITIES = {
@@ -63,6 +69,86 @@ QUANTITIES = {
         ("resource_unmet_load_w", Quantity(
             "spacecraft_resources", "unmet_load_w", "W", "Recorded unmet spacecraft load", False
         )),
+        ("resource_atmospheric_heat_rate_w_m2", Quantity(
+            "spacecraft_resources", "atmospheric_heat_rate_w_m2", "W/m^2",
+            "Recorded trajectory atmospheric heat flux supplied to spacecraft resources", False
+        )),
+        ("resource_atmospheric_heat_w", Quantity(
+            "spacecraft_resources", "atmospheric_heat_w", "W",
+            "Recorded absorbed trajectory atmospheric heating power", False
+        )),
+        ("resource_atmospheric_heat_energy_j", Quantity(
+            "spacecraft_resources", "atmospheric_heat_energy_j", "J",
+            "Recorded cumulative absorbed trajectory atmospheric heating energy", False
+        )),
+        ("resource_atmospheric_heat_load_j_m2", Quantity(
+            "spacecraft_resources", "atmospheric_heat_load_j_m2", "J/m^2",
+            "Recorded cumulative trajectory atmospheric heat load per area", False
+        )),
+        # Thermal component ledgers are emitted by the resource artifact
+        # writer. They remain separate from the aggregate spacecraft_resources
+        # table so node and face provenance survives review slices and exact
+        # sample selection.
+        ("thermal_node_temperature_k", Quantity(
+            "spacecraft_thermal_nodes", "temperature_k", "K",
+            "Recorded thermal-node temperature", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_internal_heat_w", Quantity(
+            "spacecraft_thermal_nodes", "internal_heat_w", "W",
+            "Recorded thermal-node internal heat", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_absorbed_heat_w", Quantity(
+            "spacecraft_thermal_nodes", "absorbed_heat_w", "W",
+            "Recorded thermal-node absorbed heat", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_conducted_heat_w", Quantity(
+            "spacecraft_thermal_nodes", "conducted_heat_w", "W",
+            "Recorded thermal-node conductive heat", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_radiated_heat_w", Quantity(
+            "spacecraft_thermal_nodes", "radiated_heat_w", "W",
+            "Recorded thermal-node radiated heat", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_stored_heat_w", Quantity(
+            "spacecraft_thermal_nodes", "stored_heat_w", "W",
+            "Recorded thermal-node stored heat rate", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_applied_heat_w", Quantity(
+            "spacecraft_thermal_nodes", "applied_heat_w", "W",
+            "Recorded thermal-node applied heat", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_peak_temperature_k", Quantity(
+            "spacecraft_thermal_nodes", "peak_temperature_k", "K",
+            "Recorded thermal-node peak temperature", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_node_peak_time_s", Quantity(
+            "spacecraft_thermal_nodes", "peak_time_s", "s",
+            "Recorded thermal-node peak-temperature epoch", False, False, "node_id", "thermal_node",
+        )),
+        ("thermal_face_area_m2", Quantity(
+            "spacecraft_thermal_faces", "area_m2", "m^2",
+            "Recorded thermal-face area", False, False, "face_id", "thermal_face",
+        )),
+        ("thermal_face_applied_flux_w_m2", Quantity(
+            "spacecraft_thermal_faces", "applied_flux_w_m2", "W/m^2",
+            "Recorded thermal-face applied heat flux", False, False, "face_id", "thermal_face",
+        )),
+        ("thermal_face_applied_heat_w", Quantity(
+            "spacecraft_thermal_faces", "applied_heat_w", "W",
+            "Recorded thermal-face applied heat", False, False, "face_id", "thermal_face",
+        )),
+        ("thermal_face_applied_heat_energy_j", Quantity(
+            "spacecraft_thermal_faces", "applied_heat_energy_j", "J",
+            "Recorded thermal-face applied heat energy", False, False, "face_id", "thermal_face",
+        )),
+        ("thermal_face_atmospheric_heat_w", Quantity(
+            "spacecraft_thermal_faces", "atmospheric_heat_w", "W",
+            "Recorded thermal-face atmospheric heating power", False, False, "face_id", "thermal_face",
+        )),
+        ("thermal_face_atmospheric_heat_energy_j", Quantity(
+            "spacecraft_thermal_faces", "atmospheric_heat_energy_j", "J",
+            "Recorded cumulative thermal-face atmospheric heating energy", False, False, "face_id", "thermal_face",
+        )),
         *(
             (f"{axis}_inertial_km", Quantity(
                 "planetary_state", f"{axis}_inertial_km", "km",
@@ -95,7 +181,12 @@ _UNITS = {
     "1": ("dimensionless", 1),
     "K": ("temperature", 1),
     "W": ("power", 1),
-    "Wh": ("energy", 1),
+    "Wh": ("energy", 3600),
+    "J": ("energy", 1),
+    "m^2": ("area", 1),
+    "W/m^2": ("heat_flux", 1),
+    "J/m^2": ("energy_per_area", 1),
+    "s": ("time", 1),
     "km": ("length", 1000),
     "m": ("length", 1),
     "km/s": ("speed", 1000),
@@ -121,6 +212,7 @@ def operation_schema():
     reference = _object({
         "source": {**label, "description": "Attribution for a supplied value; e.g. user question or dataset identifier."},
         "value": number, "units": units, "quantity_id": quantity, "object_id": label,
+        "component_id": label,
         "frame": label, "frame_model": label, "epoch_jd_utc": number,
         "central_body": label, "origin_center_id": {"type": "integer", "minimum": -2147483648, "maximum": 2147483647},
         "inertial_axes": label,
@@ -139,7 +231,8 @@ def operation_schema():
     }
     options = []
     for name, (fields, required) in variants.items():
-        props = {"operation": {"const": name}, "object_id": label, "quantity_ids": quantities, **fields}
+        props = {"operation": {"const": name}, "object_id": label, "component_id": label,
+                 "quantity_ids": quantities, **fields}
         if name in {"extremum", "difference"}:
             props["quantity_ids"] = {**quantities, "maxItems": 1}
         required = ["operation", *required, *([] if name == "describe" else ["quantity_ids"])]
@@ -299,6 +392,8 @@ def _catalog(workspace, columns, ids, object_id):
         stored_units = metadata.get("stored_unit", metadata.get("unit"))
         table_columns = columns.get(q.table, set())
         required = {"time_s", "object_id", q.column}
+        if q.identity_column:
+            required.add(q.identity_column)
         if q.table == "object_state" or q.table == "object_orbital_elements":
             required.add("sample_index")
         available = required <= table_columns
@@ -324,6 +419,9 @@ def _catalog(workspace, columns, ids, object_id):
             "definition": q.definition, "units": q.units, "value_type": "finite_number",
             "table": q.table, "column": q.column, "frame_dependent": q.frame_dependent,
             "origin_dependent": q.origin_dependent,
+            "identity_column": q.identity_column,
+            "identity_kind": q.identity_kind,
+            "identity_required": bool(q.identity_column),
             "coordinate_kind": "planetary_native" if q.origin_dependent else "earth_or_frame_neutral",
             # ``recorded_unit`` remains the compatibility field and now means
             # the effective unit used for the read. Legacy OEL sidecars expose
@@ -347,12 +445,46 @@ def _selection(workspace, source, request, catalog, frame, object_id):
     table = quantities[0].table
     if any(q.table != table for q in quantities):
         raise _Unavailable("mixed_quantity_sources", "Select each source table separately at the same recorded sample.")
+    identity_columns = {q.identity_column for q in quantities if q.identity_column}
+    identity_kinds = {q.identity_kind for q in quantities if q.identity_kind}
+    if len(identity_columns) > 1 or len(identity_kinds) > 1:
+        raise _Unavailable("mixed_component_sources", "Select quantities from one component ledger at a time.")
+    identity_column = next(iter(identity_columns), None)
+    component_id = request.get("component_id")
+    if identity_column and not component_id:
+        raise _Unavailable(
+            "component_ambiguous",
+            f"Choose the recorded {next(iter(identity_kinds), 'component')} identity for this ledger.",
+            object_id=object_id,
+            identity_column=identity_column,
+        )
+    if component_id and not identity_column:
+        raise _Unavailable("component_not_applicable", "This quantity is not keyed by a component identity.")
     if any(c["availability"] != "column_present" for c in catalog.values()):
         raise _Unavailable("quantity_unavailable", "Inspect the registered quantity's recorded columns and metadata.",
                            availability={key: c["availability"] for key, c in catalog.items()})
     table_columns = {field["name"] for field in workspace.table_columns().get(table, [])}
     has_sample_index = "sample_index" in table_columns
+    if identity_column:
+        component_rows = _rows(
+            workspace,
+            f"SELECT DISTINCT {identity_column} AS component_id FROM {table} "
+            "WHERE object_id = ? ORDER BY component_id LIMIT 1024",
+            (object_id,),
+            limit=1024,
+        )
+        component_ids = [row["component_id"] for row in component_rows]
+        if component_id not in component_ids:
+            raise _Unavailable(
+                "component_not_recorded",
+                f"Choose a recorded {next(iter(identity_kinds), 'component')} identity.",
+                object_id=object_id,
+                component_id=component_id,
+                available_component_ids=component_ids,
+            )
     fields_list = ["object_id", "time_s", *(q.column for q in quantities)]
+    if identity_column:
+        fields_list.insert(1, f"{identity_column} AS component_id")
     if has_sample_index:
         fields_list.insert(1, "sample_index")
     if any(q.origin_dependent for q in quantities):
@@ -361,12 +493,16 @@ def _selection(workspace, source, request, catalog, frame, object_id):
         fields_list.extend(field for field in ("origin_center_id", "inertial_axes") if field in table_columns)
     fields = ", ".join(fields_list)
     base = f"SELECT {fields} FROM {table} WHERE object_id = ?"
+    base_parameters: list[Any] = [object_id]
+    if identity_column:
+        base += f" AND {identity_column} = ?"
+        base_parameters.append(component_id)
 
     ascending_order = "time_s ASC, sample_index ASC" if has_sample_index else "time_s ASC"
     descending_order = "time_s DESC, sample_index ASC" if has_sample_index else "time_s DESC"
 
     def sample(where, value, order=ascending_order):
-        rows = _rows(workspace, f"{base} AND {where} ORDER BY {order} LIMIT 2", (object_id, value))
+        rows = _rows(workspace, f"{base} AND {where} ORDER BY {order} LIMIT 2", (*base_parameters, value))
         if len(rows) == 2 and rows[0]["time_s"] == rows[1]["time_s"]:
             raise _Unavailable("ambiguous_sample", "Choose an explicit recorded sample index.",
                                time_s=rows[0]["time_s"], object_id=object_id)
@@ -378,11 +514,17 @@ def _selection(workspace, source, request, catalog, frame, object_id):
         return [r for r in (before, after if after != before else None) if r is not None]
 
     scope = {"kind": "saved_samples", "object_id": object_id}
+    if identity_column:
+        scope.update(component_id=component_id, identity_column=identity_column,
+                     identity_kind=next(iter(identity_kinds), None))
     if operation == "extremum":
         start, stop = request.get("start_s"), request.get("stop_s")
         if start is not None and stop is not None and start > stop:
             raise ValueError("start_s must be at or before stop_s")
         where, args = " WHERE object_id = ?", [object_id]
+        if identity_column:
+            where += f" AND {identity_column} = ?"
+            args.append(component_id)
         for value, condition in ((start, "time_s >= ?"), (stop, "time_s <= ?")):
             if value is not None:
                 where += " AND " + condition
@@ -409,7 +551,8 @@ def _selection(workspace, source, request, catalog, frame, object_id):
                     "Select an exact recorded time for this quantity; its source table has no sample index.",
                     table=table,
                 )
-            rows = _rows(workspace, f"{base} AND sample_index = ? LIMIT 2", (object_id, request["sample_index"]))
+            rows = _rows(workspace, f"{base} AND sample_index = ? LIMIT 2",
+                         (*base_parameters, request["sample_index"]))
             if len(rows) > 1:
                 raise _Unavailable("ambiguous_sample", "Inspect the duplicate recorded sample identity.")
             if not rows and operation == "exact":
@@ -483,6 +626,14 @@ def _difference(request, row, quantity, frame):
     quantity_id = str(request["quantity_ids"][0])
     if reference["quantity_id"] not in {quantity_id, quantity.column} or reference["object_id"] != row["object_id"]:
         raise _Unavailable("reference_quantity_mismatch", "Supply a reference for the same physical quantity and object.")
+    if quantity.identity_column:
+        if reference.get("component_id") != row.get("component_id"):
+            raise _Unavailable(
+                "reference_component_mismatch",
+                f"Supply a reference for the same recorded {quantity.identity_kind or 'component'}.",
+                saved_component_id=row.get("component_id"),
+                reference_component_id=reference.get("component_id"),
+            )
     if row["epoch_jd_utc"] is None:
         raise _Unavailable("epoch_metadata_missing", "Select a run with a recorded absolute UTC epoch.")
     if reference["epoch_jd_utc"] != row["epoch_jd_utc"]:
