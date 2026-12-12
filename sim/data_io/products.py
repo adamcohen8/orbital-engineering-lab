@@ -11,7 +11,7 @@ from sim.interchange.ccsds_odm import OdmCovariance, OdmHeader, OdmMetadata, Opm
 from .common import digest, read_text, source_receipt, strict_json
 from .contracts import DataIOError, Trajectory
 from .properties import physical_at_sample
-from .time import at, creation_time, format_time, parse_time, review_elapsed_si_seconds
+from .time import at, creation_time, format_time, parse_time
 
 
 def opm_from_trajectory(t: Trajectory, *, sample_index: int, maneuvers=()) -> OpmMessage:
@@ -275,44 +275,27 @@ def maneuver_plan_from_opm(message):
 
 
 def opm_from_review_maneuvers(completed_run, *, object_id, sample_index=0):
-    from sim.review import ReviewWorkspace
-
     from .review import read_review
 
     selection = read_review(completed_run, object_id=object_id)
-    with ReviewWorkspace.open(completed_run) as workspace:
-        before = workspace.evidence_identity()
-        if before["sha256"] != selection.receipt["source_review_store"]["sha256"]:
-            raise DataIOError("Review changed between state and maneuver selections.")
-        result = workspace.query(
-            "SELECT maneuver_id, time_s, frame, dv_x_eci_m_s, dv_y_eci_m_s, dv_z_eci_m_s FROM impulsive_maneuvers WHERE object_id = ? ORDER BY time_s, maneuver_id",
-            (object_id,),
-            max_rows=10000,
-        )
-        if result.truncated or not result.rows:
-            raise DataIOError("No complete bounded impulsive-maneuver selection.")
-        if workspace.evidence_identity()["sha256"] != before["sha256"]:
-            raise DataIOError("Review changed during maneuver selection.")
+    # Reuse the validated events and SI times from the same frozen selection.
+    events = selection.trajectory.metadata.get("trajectory_events", ())
+    if not 1 <= len(events) <= 10_000:
+        raise DataIOError("No complete bounded impulsive-maneuver selection.")
     maneuvers = []
-    event_times = review_elapsed_si_seconds(selection.trajectory.epoch, [row["time_s"] for row in result.rows])
-    for row, event_time in zip(result.rows, event_times, strict=True):
-        if row["frame"] not in {"ECI", "eci"}:
-            raise DataIOError("Impulsive review maneuver requires canonical ECI vectors.")
+    for event in events:
         maneuvers.append(
             {
-                "MAN_EPOCH_IGNITION": format_time(at(selection.trajectory.epoch, event_time)),
+                "MAN_EPOCH_IGNITION": format_time(at(selection.trajectory.epoch, event["time_s"])),
                 "MAN_DURATION": "0",
                 "MAN_DELTA_MASS": "0",
                 "MAN_REF_FRAME": "EME2000",
-                **{
-                    f"MAN_DV_{i}": str(float(row[key]) / 1000)
-                    for i, key in enumerate(("dv_x_eci_m_s", "dv_y_eci_m_s", "dv_z_eci_m_s"), 1)
-                },
+                **{f"MAN_DV_{i}": str(dv / 1000) for i, dv in enumerate(event["delta_v_eci_m_s"], 1)},
             }
         )
     return opm_from_trajectory(selection.trajectory, sample_index=sample_index, maneuvers=maneuvers), {
         **selection.receipt,
-        "maneuver_ids": [row["maneuver_id"] for row in result.rows],
+        "maneuver_ids": [event["event_id"] for event in events],
         "maneuver_interpretation": "historical ideal impulsive commands; zero mass change is the source ideal-impulse model, not measured propellant consumption",
     }
 

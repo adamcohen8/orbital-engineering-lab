@@ -225,6 +225,25 @@ mod tests {
     }
 
     #[test]
+    fn coupled_step_rejects_unrepresentable_time_increments_before_dispatch() {
+        let mut initial = [0.0; 14];
+        initial[..13].copy_from_slice(&state());
+        initial[13] = 200.0;
+        for duration in [0.01, 4.0] {
+            let result = super::coupled_integrate(
+                initial,
+                1.0e16,
+                duration,
+                0.01,
+                100.0,
+                |_, _, _| panic!("invalid step must not evaluate a derivative"),
+                |message| message,
+            );
+            assert!(result.unwrap_err().contains("cannot advance"));
+        }
+    }
+
+    #[test]
     fn positive_subnanosecond_substeps_are_clamped_and_accepted() {
         let context = context();
         let (actual, _) = context
@@ -433,6 +452,9 @@ fn coupled_integrate<E>(
     if !(start_time_s + dt_s).is_finite() {
         return Err(error("coupled end time must be finite"));
     }
+    if start_time_s + dt_s <= start_time_s {
+        return Err(error("coupled duration cannot advance the clock"));
+    }
     let mut q = attitude::normalize_quaternion(state[6..10].try_into().unwrap());
     let mut z = [0.0; 10];
     z[..6].copy_from_slice(&state[..6]);
@@ -443,6 +465,9 @@ fn coupled_integrate<E>(
     let mut counts = [0_i64; 6];
     while t < end - 1e-14 {
         let h = maximum_step_s.min(end - t);
+        if t + h <= t {
+            return Err(error("coupled substep cannot advance the clock"));
+        }
         let stage = |slope: [f64; 10], width: f64| std::array::from_fn(|i| z[i] + width * slope[i]);
         let stage_q = |previous: [f64; 4], rate: [f64; 3], width: f64| {
             let dq = coupled_quaternion_rate(previous, rate);

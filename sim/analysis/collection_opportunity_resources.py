@@ -163,7 +163,8 @@ def screen_collection_resources(
     storage_feasible = storage_after <= resources.storage_capacity_bytes + 1.0e-9
     later_windows = [item for item in resources.downlink_windows if item.start_s + 1.0e-12 >= collection_end_s]
     delivered = sum(item.delivered_data_bytes for item in later_windows)
-    downlink_feasible = (not resources.require_downlink_by_horizon) or delivered + 1.0e-9 >= generated_data_bytes
+    downlinked = delivered + 1.0e-9 >= generated_data_bytes
+    downlink_feasible = (not resources.require_downlink_by_horizon) or downlinked
     reason = "available" if storage_feasible and downlink_feasible else "storage_exceeded" if not storage_feasible else "downlink_insufficient"
     return {
         "enabled": True,
@@ -186,7 +187,7 @@ def screen_collection_resources(
             for item in later_windows
         ],
         "eligible_delivered_data_bytes": delivered,
-        "observation_data_downlinked_by_horizon": downlink_feasible,
+        "observation_data_downlinked_by_horizon": downlinked,
     }
 
 

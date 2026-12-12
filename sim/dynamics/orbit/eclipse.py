@@ -5,7 +5,7 @@ import math
 import numpy as np
 
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM, SUN_RADIUS_KM
-from sim.dynamics.orbit.epoch import AU_KM, resolve_sun_moon_positions
+from sim.dynamics.orbit.epoch import AU_KM, resolve_sun_position_eci_km
 
 _WGS84_FLATTENING = 1.0 / 298.257223563
 
@@ -65,20 +65,16 @@ def ellipsoid_limb_angle(r_fixed_km, sun_fixed_km, equatorial_radius_km, flatten
 
 
 def _resolve_sun_position_eci_km(env: dict, t_s: float) -> np.ndarray:
-    if "sun_pos_eci_km" in env:
+    if "sun_pos_eci_km" in env and "sun_ephemeris_time_s" not in env and "sun_ephemeris_eci_km" not in env:
         sun = np.asarray(env["sun_pos_eci_km"], dtype=float)
         if sun.shape != (3,) or not _is_finite_vector3(sun):
             raise ValueError("sun_pos_eci_km must contain exactly three finite values.")
         return sun.copy()
-    try:
-        sun, _ = resolve_sun_moon_positions(env, t_s)
-        if np.linalg.norm(sun) > 0.0:
-            position = np.asarray(sun, dtype=float).reshape(3)
-            if not _is_finite_vector3(position):
-                raise ValueError("sun_pos_eci_km must contain exactly three finite values.")
-            return position
-    except RuntimeError:
-        pass
+    # An unrelated Moon history must not restrict sunlight coverage. Surface
+    # provider errors instead of silently changing the direction of sunlight.
+    sun = resolve_sun_position_eci_km(env, t_s)
+    if np.linalg.norm(sun) > 0.0:
+        return sun
     sun_dir = np.asarray(env.get("sun_dir_eci", (1.0, 0.0, 0.0)), dtype=float)
     if sun_dir.shape != (3,) or not _is_finite_vector3(sun_dir):
         raise ValueError("sun_dir_eci must contain exactly three finite values.")

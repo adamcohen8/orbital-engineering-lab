@@ -92,7 +92,8 @@ class ApogeeTargetResult:
 
 def _validated_initial_state(spec: ApogeeTargetSpec) -> np.ndarray:
     state = np.array((*spec.position_eci_km, *spec.velocity_eci_km_s), dtype=float)
-    if state.shape != (6,) or not np.isfinite(state).all():
+    if (len(spec.position_eci_km) != 3 or len(spec.velocity_eci_km_s) != 3
+            or state.shape != (6,) or not np.isfinite(state).all()):
         raise ValueError("Initial ECI position and velocity must each have three finite values")
     scalars = (
         spec.target_apogee_radius_km,

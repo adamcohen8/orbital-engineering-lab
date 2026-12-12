@@ -161,6 +161,36 @@ def test_trajectory_only_matches_passive_two_body_truth_exactly(tmp_path: Path) 
     assert trajectory.payload["object_runtime_profiles"] == {"sat": "trajectory_only"}
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32])
+def test_passive_history_matches_numpy_state_equality(dtype) -> None:
+    from sim.execution.passive_history import PassiveHistoryCache, _PreparedHistory
+
+    cache = PassiveHistoryCache(SimpleNamespace())
+    # Exercise a strided row and a one-ULP change in each component.
+    states = np.zeros((2, 12), dtype=float)[:, ::2]
+    states[0] = [7000.0, -0.0, 0.0, 0.25, 7.5, -1.0]
+    entry = _PreparedHistory((), [(0.0, 1.0)], [0.0, 1.0], states)
+
+    def check(state):
+        cache.entries["sat"] = entry
+        truth = SimpleNamespace(position_eci_km=state[:3], velocity_eci_km_s=state[3:], t_s=0.0)
+        expected = np.array_equal(states[0], state)
+        match = cache._matching_entry("sat", (), truth, 0.0, 1.0)
+        assert (match is entry) == expected
+        assert ("sat" in cache.entries) == expected
+
+    initial = states[0].astype(dtype)
+    initial[1] = 0.0
+    check(initial)
+    for index in range(6):
+        changed = initial.copy()
+        changed[index] = np.nextafter(changed[index], dtype(np.inf))
+        check(changed)
+    for value in (np.inf, -np.inf, np.nan):
+        states[0, 2] = value
+        check(states[0].astype(dtype))
+
+
 @pytest.mark.parametrize("backend, expected_commands", [("python", 1), ("rust", 0)])
 def test_trajectory_only_reuses_zero_command_across_builtin_substeps(tmp_path: Path, backend: str, expected_commands: int) -> None:
     raw = _scenario(tmp_path / "substeps", trajectory_only=True)

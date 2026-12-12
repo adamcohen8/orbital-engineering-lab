@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left, insort
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
@@ -205,23 +206,33 @@ def _segment_minimum_range(
 
 
 def _segment_sphere_entry_fraction(start: np.ndarray, end: np.ndarray, radius_km: float) -> float | None:
-    if float(np.linalg.norm(start)) <= radius_km:
+    start_range = float(np.linalg.norm(start))
+    if start_range <= radius_km:
         return 0.0
     delta = end - start
     a = float(np.dot(delta, delta))
     if a <= 0.0:
         return None
-    b = 2.0 * float(np.dot(start, delta))
-    c = float(np.dot(start, start)) - radius_km * radius_km
-    discriminant = b * b - 4.0 * a * c
-    if discriminant < 0.0:
+    # Test the actual miss distance before solving for entry. The quadratic
+    # discriminant can cancel to zero on long, nearly tangent segments.
+    center = -float(np.dot(start, delta)) / a
+    if center <= 0.0 or (center > 1.0 and float(np.linalg.norm(end)) > radius_km):
         return None
-    sqrt_discriminant = float(np.sqrt(max(discriminant, 0.0)))
-    roots = sorted(((-b - sqrt_discriminant) / (2.0 * a), (-b + sqrt_discriminant) / (2.0 * a)))
-    for fraction in roots:
-        if 0.0 <= fraction <= 1.0:
-            return float(fraction)
-    return None
+    miss = float(np.linalg.norm(start + center * delta))
+    if miss > radius_km:
+        return None
+    half_width = float(np.sqrt((radius_km - miss) * (radius_km + miss) / a))
+    # Rationalize the smaller root to retain close-to-start crossings.
+    entry = (start_range - radius_km) * (start_range + radius_km) / (a * (center + half_width))
+    return min(entry, 1.0)
+
+
+def _contains_event_time(sorted_times: list[float], time_s: float) -> bool:
+    index = bisect_left(sorted_times, time_s)
+    return any(
+        np.isclose(time_s, candidate, rtol=0.0, atol=1.0e-12)
+        for candidate in sorted_times[max(0, index - 1):index + 1]
+    )
 
 
 def _records_dataframe(records: list[dict[str, Any]]) -> Any:
@@ -551,7 +562,7 @@ class SimulationResult:
         belief = self._snapshot_rows("belief_by_object", step_index)
         thrust = self._snapshot_rows("applied_thrust_by_object", step_index)
         torque = self._snapshot_rows("applied_torque_by_object", step_index)
-        from sim.spacecraft_resources.artifacts import resource_snapshot
+        from sim.spacecraft_resources.artifacts import resource_records_snapshot, resource_snapshot
 
         return SimulationSnapshot(
             step_index=int(step_index),
@@ -571,6 +582,10 @@ class SimulationResult:
                 )
             ),
             spacecraft_resources=resource_snapshot(self.payload.get("spacecraft_resources", {}), time_s),
+            spacecraft_resource_records=resource_records_snapshot(
+                {"objects": self.payload.get("spacecraft_resources", {}), **dict(self.payload.get("spacecraft_resource_records", {}) or {})},
+                time_s,
+            ),
             state_metadata={key: self.summary[key] for key in ("central_body", "origin_center_id", "inertial_axes") if key in self.summary},
         )
 
@@ -757,6 +772,10 @@ class SimulationResult:
                     violations.append(
                         {"time_s": float(times[idx]), "range_km": sample_range, "threshold_km": radius}
                     )
+        # Keep the two sorted time indexes separate. Ordinary chronological
+        # crossings append in order without moving future sampled violations.
+        sample_times = sorted(row["time_s"] for row in violations)
+        crossing_times: list[float] = []
         for idx in range(n - 1):
             start = np.asarray(rel[idx, :3], dtype=float)
             end = np.asarray(rel[idx + 1, :3], dtype=float)
@@ -766,8 +785,10 @@ class SimulationResult:
             if fraction is None or fraction <= 0.0:
                 continue
             crossing_time = float(times[idx] + fraction * (times[idx + 1] - times[idx]))
-            if any(np.isclose(crossing_time, row["time_s"], rtol=0.0, atol=1.0e-12) for row in violations):
+            if (_contains_event_time(sample_times, crossing_time)
+                    or _contains_event_time(crossing_times, crossing_time)):
                 continue
+            insort(crossing_times, crossing_time)
             violations.append({"time_s": crossing_time, "range_km": radius, "threshold_km": radius})
         return sorted(violations, key=lambda row: row["time_s"])
 

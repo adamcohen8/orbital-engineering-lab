@@ -10,7 +10,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.optimize import brentq
 
-from sim.dynamics.orbit.cr3bp import EARTH_MOON_CR3BP, CR3BPSystem
+from sim.dynamics.orbit.cr3bp import EARTH_MOON_CR3BP, CR3BPSystem, _collinear_equilibrium_f
 
 
 def _system(system: CR3BPSystem) -> None:
@@ -123,9 +123,11 @@ def cr3bp_libration_points(*, system: CR3BPSystem = EARTH_MOON_CR3BP) -> dict[st
     mu = system.mu
 
     def f(x: float) -> float:
-        return x - (1 - mu) * (x + mu) / abs(x + mu) ** 3 - mu * (x - 1 + mu) / abs(x - 1 + mu) ** 3
+        return _collinear_equilibrium_f(x, mu)
 
-    eps = min(mu, 1 - mu) * 1e-8
+    # For highly unequal masses the scaled offset can round back onto a
+    # singular primary near |x|=1. Keep both bracket endpoints distinct.
+    eps = max(float(np.finfo(float).eps), min(mu, 1 - mu) * 1e-8)
     roots = {
         "L1": brentq(f, -mu + eps, 1 - mu - eps),
         "L2": brentq(f, 1 - mu + eps, 3.0),

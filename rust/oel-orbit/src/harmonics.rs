@@ -66,9 +66,16 @@ impl HarmonicTerms {
             return [0.0; 3];
         }
         let distance = distance_squared.sqrt();
-        let latitude_gc = (z / distance).asin();
-        let sin_lat = latitude_gc.sin();
-        let cos_lat = latitude_gc.cos();
+        let xy_squared = x * x + y * y;
+        let xy = xy_squared.sqrt();
+        // Near the poles asin loses the transverse component, even
+        // though the angular derivative is divided by it below.
+        let (sin_lat, cos_lat) = if xy_squared < 1.0e-8 * distance_squared {
+            (z / distance, xy / distance)
+        } else {
+            let latitude_gc = (z / distance).asin();
+            (latitude_gc.sin(), latitude_gc.cos())
+        };
         // The degree-major recurrence needs only the preceding two rows.
         // Keep three bounded rows on the stack instead of allocating full
         // degree/order matrices at every force evaluation. Arithmetic and
@@ -76,7 +83,7 @@ impl HarmonicTerms {
         let mut p = [[0.0; MAX_DEGREE + 1]; 3];
         let mut dp = [[0.0; MAX_DEGREE + 1]; 3];
         p[0][0] = 1.0;
-        let longitude = y.atan2(x);
+        let longitude = if xy == 0.0 { 0.0 } else { y.atan2(x) };
         let mut cos_ml = [0.0; MAX_DEGREE + 1];
         let mut sin_ml = [0.0; MAX_DEGREE + 1];
         for order in 0..=self.m_max {
@@ -86,6 +93,7 @@ impl HarmonicTerms {
         let mut radial_derivative = 0.0;
         let mut latitude_derivative = 0.0;
         let mut longitude_derivative = 0.0;
+        let mut polar_y_derivative = 0.0;
         for degree in 0..=self.n_max {
             let row = degree % 3;
             let prior = (degree + 2) % 3;
@@ -140,16 +148,27 @@ impl HarmonicTerms {
             radial_derivative += radial_sum * radial_scale;
             latitude_derivative += latitude_sum * angular_scale;
             longitude_derivative += longitude_sum * angular_scale;
+            if xy == 0.0 && degree >= 1 && self.m_max >= 1 {
+                polar_y_derivative += dp[row][1] * self.s_nm[self.index(degree, 1)] * angular_scale;
+            }
         }
-        let xy_squared = (x * x + y * y).max(f64::EPSILON);
-        let xy = xy_squared.sqrt();
-        let common =
-            radial_derivative / distance - z * latitude_derivative / (distance_squared * xy);
-        let a_body = [
-            common * x - longitude_derivative * y / xy_squared,
-            common * y + longitude_derivative * x / xy_squared,
-            radial_derivative * z / distance + xy * latitude_derivative / distance_squared,
-        ];
+        let a_body = if xy == 0.0 {
+            // Only m=1 contributes to the transverse gradient at a pole.
+            // Evaluate the latitude derivative at meridians 0 and pi/2.
+            [
+                -sin_lat * latitude_derivative / distance,
+                -sin_lat * polar_y_derivative / distance,
+                sin_lat * radial_derivative,
+            ]
+        } else {
+            let common =
+                radial_derivative / distance - z * latitude_derivative / (distance_squared * xy);
+            [
+                common * x - longitude_derivative * y / xy_squared,
+                common * y + longitude_derivative * x / xy_squared,
+                radial_derivative * z / distance + xy * latitude_derivative / distance_squared,
+            ]
+        };
         let mut a = mat_t_vec(rotation, a_body);
         let r2_eci = position_eci_km[0] * position_eci_km[0]
             + position_eci_km[1] * position_eci_km[1]
@@ -179,4 +198,33 @@ fn mat_t_vec(m: [f64; 9], v: [f64; 3]) -> [f64; 3] {
         m[1] * v[0] + m[4] * v[1] + m[7] * v[2],
         m[2] * v[0] + m[5] * v[1] + m[8] * v[2],
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::HarmonicTerms;
+
+    #[test]
+    fn order_one_retains_both_horizontal_components_at_the_poles() {
+        let terms = HarmonicTerms {
+            n_max: 2,
+            m_max: 1,
+            c_nm: vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0e-6],
+            s_nm: vec![0.0, 0.0, 0.0, 0.0, 0.0, -2.0e-6],
+            diag: vec![0.0; 3],
+            subdiag: vec![0.0, 3.0_f64.sqrt(), 5.0_f64.sqrt()],
+            recur_a: vec![0.0; 6],
+            recur_b: vec![0.0; 6],
+            recur_c: vec![0.0; 6],
+        };
+        let rotation = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0];
+        for z in [-2.0, 2.0] {
+            for x in [0.0, 1.0e-10] {
+                let a = terms.acceleration_eci([x, 0.0, z], rotation, 1.0, 1.0);
+                let expected = z * 15.0_f64.sqrt() * 1.0e-6 / 32.0;
+                assert!((a[0] - expected).abs() < 1.0e-18);
+                assert!((a[1] + 2.0 * expected).abs() < 1.0e-18);
+            }
+        }
+    }
 }

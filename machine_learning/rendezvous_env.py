@@ -176,7 +176,8 @@ class RLRendezvousEnv:
         self.step_count = 0
         self._closest_range_km = self._range_km()
         self._prev_min_range_km = self._closest_range_km
-        self._prev_lookahead_closest_km = self._predict_closest_range_km_over_horizon()
+        if self.cfg.reward_mode == "lookahead_terminal_closest":
+            self._prev_lookahead_closest_km = self._predict_closest_range_km_over_horizon()
         self._done = False
         return self._observation()
 
@@ -243,16 +244,10 @@ class RLRendezvousEnv:
         snap = self.knowledge.snapshot().get("chief_rl")
         if snap is not None:
             self._target_est_eci = np.array(snap.state[:6], dtype=float)
-        elif np.all(self._target_est_eci == 0.0):
-            pos_sig = np.array(self.cfg.target_pos_sigma_km, dtype=float).reshape(-1)
-            vel_sig = np.array(self.cfg.target_vel_sigma_km_s, dtype=float).reshape(-1)
-            if pos_sig.size == 1:
-                pos_sig = np.full(3, float(pos_sig[0]))
-            if vel_sig.size == 1:
-                vel_sig = np.full(3, float(vel_sig[0]))
-            z_pos = self.chief.truth.position_eci_km + self.rng.normal(0.0, pos_sig, size=3)
-            z_vel = self.chief.truth.velocity_eci_km_s + self.rng.normal(0.0, vel_sig, size=3)
-            self._target_est_eci = np.hstack((z_pos, z_vel))
+        else:
+            # Match the Gym observation contract until the observer acquires
+            # a track. No estimate can be borrowed from another episode.
+            self._target_est_eci = np.zeros(6)
 
     def _observation(self) -> np.ndarray:
         own_est = np.array(self.chaser.belief.state[:6], dtype=float)
@@ -268,10 +263,14 @@ class RLRendezvousEnv:
         x_chief = np.hstack((self.chief.truth.position_eci_km, self.chief.truth.velocity_eci_km_s))
         closest = float(np.linalg.norm(x_chaser[:3] - x_chief[:3]))
         dt_lh = max(float(self.cfg.lookahead_dt_s), float(self.cfg.dt_s))
-        steps = max(1, int(np.ceil(float(self.cfg.lookahead_horizon_s) / dt_lh)))
-        for _ in range(steps):
-            x_chaser = propagate_two_body_rk4_kernel(x_chaser, dt_lh, EARTH_MU_KM3_S2)
-            x_chief = propagate_two_body_rk4_kernel(x_chief, dt_lh, EARTH_MU_KM3_S2)
+        horizon = float(self.cfg.lookahead_horizon_s)
+        steps = int(np.ceil(horizon / dt_lh))
+        for index in range(steps):
+            dt = min(dt_lh, horizon - index * dt_lh)
+            if dt <= 0:
+                break
+            x_chaser = propagate_two_body_rk4_kernel(x_chaser, dt, EARTH_MU_KM3_S2)
+            x_chief = propagate_two_body_rk4_kernel(x_chief, dt, EARTH_MU_KM3_S2)
             r = float(np.linalg.norm(x_chaser[:3] - x_chief[:3]))
             if r < closest:
                 closest = r

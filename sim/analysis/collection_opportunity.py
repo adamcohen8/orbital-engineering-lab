@@ -413,6 +413,8 @@ def assess_collection_opportunities(
             parsed.propagation,
         )
     else:
+        if orbit_history.frame_model not in (None, "simple_gmst"):
+            raise CollectionOpportunityError("This collection model requires a simple_gmst orbit history.")
         frame_epoch = _frame_context(parsed).jd_utc_start
         if (orbit_history.object_id != parsed.spacecraft.asset_id
                 or abs(orbit_history.initial_jd_utc - frame_epoch) > 1.0e-12
@@ -422,12 +424,25 @@ def assess_collection_opportunities(
         initial = np.hstack((orbit_history.position_eci_km[0], orbit_history.velocity_eci_km_s[0]))
         if not np.array_equal(initial, np.asarray(parsed.spacecraft.initial_state_eci_km_km_s)):
             raise CollectionOpportunityError("Collection initial state differs from retained orbit history.")
-        relevant = orbit_history.times_s <= parsed.duration_s
-        if orbit_history.times_s[relevant][-1] != parsed.duration_s:
+        end = int(np.searchsorted(orbit_history.times_s, parsed.duration_s, side="right"))
+        if orbit_history.times_s[end - 1] != parsed.duration_s:
             raise CollectionOpportunityError("Collection duration must be a retained orbit-history sample.")
+        if 2 * (end - 1) + 1 > MAX_COLLECTION_SAMPLES:
+            raise CollectionOpportunityError(
+                f"The retained cadence plus required interior discovery would exceed the "
+                f"{MAX_COLLECTION_SAMPLES} sample limit."
+            )
+        relevant = slice(0, end)
+        if orbit_history.max_gap_s is not None and np.any(np.diff(orbit_history.times_s[relevant]) > orbit_history.max_gap_s):
+            raise CollectionOpportunityError("Collection refinement would cross the declared max_gap_s.")
+        incoming_velocities = orbit_history.velocity_eci_km_s[relevant].copy()
+        for event in orbit_history.events:
+            if event.sample_index < incoming_velocities.shape[0]:
+                incoming_velocities[event.sample_index] = np.asarray(event.pre_state_eci[3:], dtype=float)
         history = StateHistory.from_arrays(
             orbit_history.times_s[relevant],
             np.hstack((orbit_history.position_eci_km[relevant], orbit_history.velocity_eci_km_s[relevant])),
+            incoming_velocities_eci_km_s=incoming_velocities,
         )
     frame_context = _frame_context(parsed)
     evaluator = _CollectionEvaluator(parsed, history, frame_context)
@@ -513,8 +528,11 @@ def assess_collection_opportunities(
         candidates.append(candidate)
         if candidate["accepted"]:
             pointing_state = _interpolate_prepared(history, evaluator._times, evaluator._states, midpoint)
-            target_eci = eci_to_ecef_rotation_context(midpoint, frame_context).T @ parsed.target.ecef_km
-            pointing = target_eci - pointing_state[:3]
+            # The task carries the commanded boresight for inter-task slews.
+            # A target inside a fixed camera's FOV can be off that axis.
+            pointing = -pointing_state[:3]
+            if parsed.sensor.pointing_mode == "target_track_gimbal":
+                pointing += eci_to_ecef_rotation_context(midpoint, frame_context).T @ parsed.target.ecef_km
             pointing /= float(np.linalg.norm(pointing))
             task = TaskOpportunity(
                 opportunity_id=candidate["opportunity_id"],

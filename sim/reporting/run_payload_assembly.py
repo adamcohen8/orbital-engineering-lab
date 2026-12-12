@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -9,9 +10,11 @@ import numpy as np
 
 from sim.acceleration.settings import acceleration_context_from_config
 from sim.dynamics.attitude.rigid_body import get_attitude_guardrail_stats
+from sim.dynamics.reentry import integrated_heat_load
 from sim.reporting.single_run_artifacts import SingleRunArtifactContext, write_single_run_artifacts
 from sim.reporting.single_run_payload import SingleRunPayloadContext, build_single_run_payload
 from sim.rocket.landing_gear import gear_evidence
+from sim.utils.quaternion import _sign_continuous_quaternion_history
 
 if TYPE_CHECKING:
     from sim.single_run import _SingleRunEngine
@@ -158,6 +161,10 @@ class SingleRunPayloadAssembler:
 
             def interpolate_last(hist: np.ndarray, *, unit_slice: slice | None = None) -> np.ndarray:
                 out = np.array(hist, copy=True)
+                if unit_slice is not None:
+                    # q and -q describe the same attitude. Interpolating
+                    # across the sign change can produce a zero quaternion.
+                    out[-2:, unit_slice] = _sign_continuous_quaternion_history(out[-2:, unit_slice])
                 out[-1] = out[-2] + fraction * (out[-1] - out[-2])
                 if unit_slice is not None:
                     unit_values = np.asarray(out[-1][unit_slice], dtype=float)
@@ -172,7 +179,10 @@ class SingleRunPayloadAssembler:
                 if target_reference_orbit_out is None
                 else interpolate_last(target_reference_orbit_out)
             )
-            belief_out = {key: interpolate_last(value) for key, value in belief_out.items()}
+            belief_out = {
+                key: interpolate_last(value, unit_slice=slice(6, 10) if value.shape[1] in (10, 13) else None)
+                for key, value in belief_out.items()
+            }
             desired_attitude_out = {
                 key: interpolate_last(value, unit_slice=slice(0, 4))
                 for key, value in desired_attitude_out.items()
@@ -188,18 +198,49 @@ class SingleRunPayloadAssembler:
                 }
                 for observer, by_target in knowledge_measurements_out.items()
             }
-            rocket_metrics_out = {key: interpolate_last(value) for key, value in rocket_metrics_out.items()}
+            for key, hist in rocket_metrics_out.items():
+                if key in {"stage_index", "guidance_phase_code"}:
+                    # The samples do not tell us when a code changed within
+                    # the interval. A numeric blend can invent another phase.
+                    values = np.array(hist, dtype=float, copy=True)
+                    if values[-2] != values[-1]:
+                        values[-1] = np.nan
+                    rocket_metrics_out[key] = values
+                else:
+                    rocket_metrics_out[key] = interpolate_last(hist)
             reentry_metrics_out = {
                 object_id: {key: interpolate_last(hist) for key, hist in metrics.items()}
                 for object_id, metrics in reentry_metrics_out.items()
             }
+            clipped_dt = float(t_out[-1] - t_out[-2])
+            for object_id, metrics in reentry_metrics_out.items():
+                active = metrics["active"]
+                altitude = metrics["altitude_km"][-1]
+                if np.isfinite(altitude):
+                    # Match the runtime's inclusive entry boundary. A
+                    # localized entry may round just above the threshold.
+                    at_entry = (
+                        getattr(engine, "termination_reason", None) == "reentry_entry"
+                        and getattr(engine, "termination_object_id", None) == object_id
+                    )
+                    active[-1] = float(at_entry or altitude <= engine.reentry_cfg.begin_altitude_km)
+                rate = metrics["heat_rate_w_m2"]
+                load = metrics["heat_load_j_m2"]
+                if active[-1] == 0.0:
+                    load[-1] = load[-2]
+                elif active[-2] == active[-1] == 1.0 and np.all(np.isfinite(rate[-2:])):
+                    # Keep the producer's first-active-sample convention.
+                    # Between active endpoints integrate the clipped rate,
+                    # since cumulative load is not linear in elapsed time.
+                    load[-1] = integrated_heat_load(load[-2], rate[-2], rate[-1], clipped_dt)
             for metrics in heating_metrics_out.values():
                 for key, hist in metrics.items():
                     metrics[key] = interpolate_last(hist)
                 # Integrate only to the clipped endpoint on the retained timeline.
                 rate = metrics["heat_rate_w_m2"]
                 load = metrics["heat_load_j_m2"]
-                load[-1] = load[-2] + (t_out[-1] - t_out[-2]) * 0.5 * (rate[-2] + rate[-1])
+                if np.all(np.isfinite(rate[-2:])):
+                    load[-1] = integrated_heat_load(load[-2], rate[-2], rate[-1], clipped_dt)
         contact = getattr(engine, "rocket_terminal_state", None)
         if contact is not None:
             aid = contact["object_id"]
@@ -372,10 +413,31 @@ class SingleRunPayloadAssembler:
             for aid, rows in getattr(engine, "resource_hist", {}).items()
         }
         if getattr(engine, "ground_segment", None) is not None:
-            from copy import deepcopy
             payload["ground_segment"] = deepcopy([r for r in engine.ground_segment.ground.history if r["time_s"] <= float(parts.t_s[-1]) + 1e-9])
         if resources:
             payload["spacecraft_resources"] = resources
+        resource_records = getattr(engine, "resource_records", None)
+        if resource_records:
+            cutoff = float(parts.t_s[-1])
+            bounded_records = {}
+            for key, value in dict(resource_records).items():
+                if isinstance(value, list):
+                    bounded_records[key] = [
+                        deepcopy(row) for row in value
+                        if not isinstance(row, dict) or float(row.get("time_s", cutoff)) <= cutoff + 1e-9
+                    ]
+                elif isinstance(value, dict):
+                    bounded_records[key] = {
+                        object_id: [
+                            deepcopy(row) for row in rows
+                            if not isinstance(row, dict) or float(row.get("time_s", cutoff)) <= cutoff + 1e-9
+                        ]
+                        for object_id, rows in value.items()
+                        if isinstance(rows, list)
+                    }
+                else:
+                    bounded_records[key] = deepcopy(value)
+            payload["spacecraft_resource_records"] = bounded_records
         payload["impulsive_maneuvers"] = list(engine.impulsive_maneuvers)
         payload["collision_events"] = list(engine.collision_events)
         if getattr(engine, "docking_stepper", None) is not None:

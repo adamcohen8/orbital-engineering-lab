@@ -57,9 +57,10 @@ def run_onp_refinement_materialization(
     with staged_sqlite_store(cfg.store_path, writer=writer) as store_path:
         store_cfg = replace(cfg, store_path=store_path)
         initialize_store(store_path, description=f"OEL Scale store for {cfg.name}")
+        selected_ids = resolve_selected_object_ids(store_cfg)
         packets = load_pending_onp_refinement_packets(
             store_path,
-            object_ids=resolve_selected_object_ids(cfg),
+            object_ids=selected_ids,
             limit=cfg.hpop_handoff_limit,
             materialization_signature=onp_materialization_signature(
                 refinement_step_s=cfg.refinement_step_s,
@@ -76,7 +77,7 @@ def run_onp_refinement_materialization(
         failed = [case for case in cases if case.validation_status != "ok"]
         manifest_cases = load_onp_refinement_cases(
             store_cfg.store_path,
-            object_ids=resolve_selected_object_ids(cfg),
+            object_ids=selected_ids,
         )
         manifest_path = _write_manifest(cfg, cases=manifest_cases, writer=binding)
     return {

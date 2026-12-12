@@ -23,6 +23,14 @@ fn dot3(left: &[f64; 3], right: &[f64; 3]) -> f64 {
     left[0] * right[0] + left[1] * right[1] + left[2] * right[2]
 }
 
+fn cross_norm(left: &[f64; 3], right: &[f64; 3]) -> f64 {
+    norm3(&[
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ])
+}
+
 fn row3(values: &[f64], index: usize) -> [f64; 3] {
     [
         values[3 * index],
@@ -270,18 +278,17 @@ pub fn rich_cell_reasons(
     if (min_sun.is_some() || max_sun.is_some()) && sun.is_none() {
         return Err("rich coverage illumination requires Sun position".into());
     }
-    let mut observer_normal = [
-        observer[0] / WGS84_A_KM.powi(2),
-        observer[1] / WGS84_A_KM.powi(2),
-        observer[2] / WGS84_B_KM.powi(2),
-    ];
-    let observer_normal_norm = norm3(&observer_normal);
-    if observer_normal_norm <= 0.0 {
+    if !range_tol.is_finite() || range_tol < 0.0 {
+        return Err("range tolerance must be finite and nonnegative".into());
+    }
+    if norm3(&observer) == 0.0 {
         return Err("invalid observer normal".into());
     }
-    for v in &mut observer_normal {
-        *v /= observer_normal_norm;
-    }
+    // The geodetic normal is defined at the observer's surface subpoint.
+    let [lat, lon, _] = crate::environment::ecef_to_geodetic_deg_km(observer)?;
+    let (sin_lat, cos_lat) = lat.to_radians().sin_cos();
+    let (sin_lon, cos_lon) = lon.to_radians().sin_cos();
+    let observer_normal = [cos_lat * cos_lon, cos_lat * sin_lon, sin_lat];
     let mut reasons = Vec::with_capacity(targets.len() / 3);
     for index in 0..targets.len() / 3 {
         let target = row3(targets, index);
@@ -317,14 +324,9 @@ pub fn rich_cell_reasons(
         let horizon = normal[0] * (observer[0] - target[0])
             + normal[1] * (observer[1] - target[1])
             + normal[2] * (observer[2] - target[2]);
-        let target_off_nadir = (-(dir[0] * observer_normal[0]
-            + dir[1] * observer_normal[1]
-            + dir[2] * observer_normal[2]))
-            .clamp(-1.0, 1.0)
-            .acos();
-        let incidence = (-(normal[0] * dir[0] + normal[1] * dir[1] + normal[2] * dir[2]))
-            .clamp(-1.0, 1.0)
-            .acos();
+        let target_off_nadir =
+            cross_norm(&dir, &observer_normal).atan2(-dot3(&dir, &observer_normal));
+        let incidence = cross_norm(&dir, &normal).atan2(-dot3(&dir, &normal));
         let illumination = if let Some(sun_pos) = sun {
             let sun_delta = [
                 sun_pos[0] - target[0],
@@ -335,11 +337,7 @@ pub fn rich_cell_reasons(
             if sun_range <= 0.0 || !sun_range.is_finite() {
                 return Err("invalid target-to-Sun range".into());
             }
-            let elevation =
-                ((normal[0] * sun_delta[0] + normal[1] * sun_delta[1] + normal[2] * sun_delta[2])
-                    / sun_range)
-                    .clamp(-1.0, 1.0)
-                    .asin();
+            let elevation = dot3(&normal, &sun_delta).atan2(cross_norm(&normal, &sun_delta));
             min_sun.is_none_or(|v| elevation >= v - angular_tol)
                 && max_sun.is_none_or(|v| elevation <= v + angular_tol)
         } else {
@@ -1743,7 +1741,11 @@ mod python {
             let converged = !provider_unavailable && right_time - left_time <= tolerance;
             transitions.push((
                 kind.to_string(),
-                0.5 * (left_time + right_time),
+                if provider_unavailable {
+                    original_right_time
+                } else {
+                    0.5 * (left_time + right_time)
+                },
                 left_time,
                 right_time,
                 if converged {

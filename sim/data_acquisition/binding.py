@@ -58,6 +58,17 @@ def _scenario_requirements(root, requirements):
             raise AcquisitionError("BINDING_CHANGED", "Scenario time interval exceeds the checked acquired-input interval.")
 
 
+def _verify_parents(source, lineage):
+    parents = source.get("parents", [])
+    if not isinstance(parents, list) or (source.get("selection") and not parents):
+        raise AcquisitionError("BINDING_CHANGED", "Missing or invalid source identity for a selected catalog.")
+    for parent in parents:
+        identity = parent.get("artifact_id") if isinstance(parent, dict) else None
+        original = lineage.get(identity) if isinstance(identity, str) else None
+        if not original or not original.get("sha256") or original["sha256"] != parent.get("sha256"):
+            raise AcquisitionError("BINDING_CHANGED", "A selected source identity differs from its original receipt.")
+
+
 def verify_bindings(config, *, path_policy=None):
     metadata = config.get("metadata", {})
     if not isinstance(metadata, dict) or "acquisition_inputs" not in metadata:
@@ -76,6 +87,8 @@ def verify_bindings(config, *, path_policy=None):
         if not isinstance(original, dict) or original.get("artifact_id") != identity:
             raise AcquisitionError("BINDING_CHANGED", "Source receipt identity changed.")
         decoded_lineage[identity] = original
+    for original in decoded_lineage.values():
+        _verify_parents(original, decoded_lineage)
     verified = []
     for entry in entries:
         if not isinstance(entry, dict) or set(entry) != {"field", "path", "sha256", "receipt", "value_sha256"}:
@@ -105,17 +118,21 @@ def verify_bindings(config, *, path_policy=None):
             if not isinstance(requirements, dict) or requirements.get("consumer") != FILE_FIELDS[field]:
                 raise AcquisitionError("INVALID_BINDING", "Materialize this input with the matching consumer requirements first.")
             _scenario_requirements(config, requirements)
-        source = receipt["source_receipt"]
+        source = receipt.get("source_receipt")
+        if (not isinstance(source, dict) or not source.get("artifact_id")
+                or source["artifact_id"] != receipt.get("artifact_id")
+                or not source.get("sha256") or source["sha256"] != receipt.get("source_sha256")):
+            raise AcquisitionError("BINDING_CHANGED", "The materialized input differs from its source identity.")
         if field not in FILE_FIELDS:
             from sim.dynamics.orbit.epoch import julian_date_to_datetime
 
+            if source.get("kind") != "catalog" or source["sha256"] != entry["sha256"]:
+                raise AcquisitionError("BINDING_CHANGED", "Selected catalog identity changed.")
             selection = source.get("selection", {})
             initial = julian_date_to_datetime(float(config["simulator"]["initial_jd_utc"]))
             if not selection.get("at") or abs((initial - epoch(selection["at"])).total_seconds()) > 0.0001:
                 raise AcquisitionError("BINDING_CHANGED", "Scenario initial epoch differs from the catalog record-selection epoch.")
-        for parent in source.get("parents", []):
-            if parent["artifact_id"] in decoded_lineage and decoded_lineage[parent["artifact_id"]]["sha256"] != parent["sha256"]:
-                raise AcquisitionError("BINDING_CHANGED", "A selected source identity differs from its original receipt.")
+        _verify_parents(source, decoded_lineage)
         verified.append({"field": field, "sha256": entry["sha256"], "source_sha256": receipt["source_sha256"],
                          "artifact_id": source["artifact_id"], "provider": source["provider"],
                          "terms": source.get("terms", {}), "source_receipt": source})

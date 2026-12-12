@@ -61,6 +61,21 @@ def test_deploy_and_stow_commands_report_achieved_state(tmp_path):
     assert model.step(locked, stow, 0.45).landing_legs["leg-0"].status == "stowed"
 
 
+def test_pad_hold_records_lock_at_travel_completion(tmp_path):
+    scenario = gear_scenario(tmp_path / "hold", locked=False)
+    gear = scenario["objects"]["article"]["specs"]["landing_gear"]
+    gear["commands"] = [
+        {"time_s": 0.1, "leg_id": "leg-0", "action": "deploy"},
+        {"time_s": 0.9, "leg_id": "leg-1", "action": "deploy"},
+    ]
+    model = _SingleRunEngine(scenario_config_from_dict(scenario)).rocket.rocket_sim
+    start = model.initial_state()
+    model.hold_on_launch_pad(start, t_s=0.3)
+    model.hold_on_launch_pad(start, t_s=2.0)
+    assert start.landing_legs["leg-0"].last_lock_time_s == pytest.approx(0.5)
+    assert start.landing_legs["leg-1"].last_lock_time_s == pytest.approx(1.3)
+
+
 def test_mission_execution_can_deploy_using_gear_feedback(tmp_path):
     scenario = gear_scenario(tmp_path / "mission", locked=False, surface_altitude=-50.0)
     engine = _SingleRunEngine(scenario_config_from_dict(scenario))

@@ -1062,6 +1062,66 @@ def test_side_by_side_install_activation_rollback_integrity_and_uninstall(
     assert verify_installation("0.26.0", paths=paths, full=True)["status"] == "modified"
 
 
+def test_signed_download_is_installable_by_local_manifest(
+    tmp_path: Path, signing_keys: tuple[object, dict[str, RSAPublicKey]],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    private, keys = signing_keys
+    paths = _paths(tmp_path, keys)
+    manifest, _ = _release(tmp_path, "0.26.0", private, include_wheel=True)
+    downloaded = download_release(manifest.as_uri(), paths=paths, public_keys=keys, allow_local_file=True)
+    _patch_minimal_runtime(monkeypatch)
+    argv = [
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "update", "install", downloaded["manifest"],
+    ]
+    for repeated in (False, True):
+        assert main(argv) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["installation"]["status"] == "official"
+        assert result["idempotent"] is repeated
+    wheel = next(Path(downloaded["wheelhouse"]).glob("*.whl"))
+    wheel.write_bytes(b"changed")
+    assert main(argv) == 2
+    assert "size mismatch" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_signed_bundle_inherits_profile_and_rejects_same_version_conflicts(
+    tmp_path: Path, signing_keys: tuple[object, dict[str, RSAPublicKey]],
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    private, keys = signing_keys
+    paths = _paths(tmp_path, keys)
+    _patch_minimal_runtime(monkeypatch)
+    argv = ["--data-root", str(paths.data_root), "--config-root", str(paths.config_root), "update", "install-bundle"]
+    for version in ("0.25.0", "0.26.0"):
+        manifest, _ = _release(tmp_path, version, private, include_wheel=True)
+        unsigned = json.loads(manifest.read_text(encoding="utf-8"))
+        unsigned.pop("signature")
+        unsigned["profiles"] = ["core", "game"]
+        wheels = list((manifest.parent / "wheelhouse").glob("*.whl"))
+        unsigned["supply_chain"]["installation_integrity"] = build_installation_integrity(
+            manifest.parent / f"source-{version}", interpreter="bin/python",
+            provider={"boundary": "external-interpreter", "trust": "operator-owned"},
+            profile_wheels={"core": wheels, "game": wheels},
+        )
+        atomic_write_json(manifest, sign_payload(unsigned, private))  # type: ignore[arg-type]
+        options = ["--profile", "game"] if version == "0.25.0" else []
+        assert main([*argv, str(manifest.parent), *options]) == 0
+        assert json.loads(capsys.readouterr().out)["installation"]["profile"] == "game"
+        atomic_write_json(paths.current_state, {"current": version})
+
+    assert main([*argv, str(manifest.parent), "--profile", "core"]) == 2
+    assert "already installed with profile 'game'" in json.loads(capsys.readouterr().out)["error"]["message"]
+    unsigned["published_at"] = "2026-08-16T00:00:00Z"
+    atomic_write_json(manifest, sign_payload(unsigned, private))  # type: ignore[arg-type]
+    assert main([*argv, str(manifest.parent)]) == 2
+    assert "different release manifest" in json.loads(capsys.readouterr().out)["error"]["message"]
+    existing = verify_installation(version, paths=paths, full=True)
+    assert existing["status"] == "official"
+    assert existing["profile"] == "game"
+
+
 def test_existing_install_reverification_rejects_source_tamper(
     tmp_path: Path,
     signing_keys: tuple[object, dict[str, RSAPublicKey]],

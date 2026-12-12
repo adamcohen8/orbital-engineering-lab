@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from copy import deepcopy
 from typing import Any
 
 import numpy as np
@@ -88,6 +89,7 @@ def _rocket_state_to_truth(s: RocketState) -> StateTruth:
         angular_rate_body_rad_s=np.array(s.angular_rate_body_rad_s, dtype=float),
         mass_kg=float(s.mass_kg),
         t_s=float(s.t_s),
+        resource_state=None if s.resource_state is None else deepcopy(s.resource_state),
     )
 
 

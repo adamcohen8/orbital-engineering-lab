@@ -488,25 +488,8 @@ def _validate_object_knowledge(knowledge: dict[str, Any], path: str) -> list[str
 
 
 def _validate_object_mass_properties(specs: dict[str, Any], path: str) -> list[str]:
-    raw = dict(specs or {})
-    errs: list[str] = []
-    if ("dry_mass_kg" in raw) or ("fuel_mass_kg" in raw):
-        dry = _parse_finite_float(raw.get("dry_mass_kg", 0.0), f"{path}.dry_mass_kg", errs)
-        fuel = _parse_finite_float(raw.get("fuel_mass_kg", 0.0), f"{path}.fuel_mass_kg", errs)
-        if dry is not None and fuel is not None:
-            if dry < 0.0:
-                errs.append(f"{path}.dry_mass_kg: must be >= 0.")
-            if fuel < 0.0:
-                errs.append(f"{path}.fuel_mass_kg: must be >= 0.")
-            if dry + fuel <= 0.0:
-                errs.append(f"{path}: dry_mass_kg + fuel_mass_kg must be > 0.")
-    elif "mass_kg" in raw:
-        mass = _parse_finite_float(raw.get("mass_kg"), f"{path}.mass_kg", errs)
-        if mass is not None and mass <= 0.0:
-            errs.append(f"{path}.mass_kg: must be > 0.")
-    result = validate_mass_properties(raw, path=f"{path}.mass_properties")
-    errs.extend(result.errors)
-    return errs
+    # The mass-properties validator also owns total and component mass checks.
+    return validate_mass_properties(dict(specs or {}), path=f"{path}.mass_properties").errors
 
 
 def _validate_initial_state(

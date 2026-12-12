@@ -24,7 +24,7 @@ from sim.estimation.ground_station_od import (
     normalize_ground_station_measurements,
     predict_ground_station_measurement,
 )
-from sim.estimation.partitioning import JULIAN_DATE_BOUNDARY_TOLERANCE_S
+from sim.estimation.partitioning import JULIAN_DATE_BOUNDARY_TOLERANCE_S, validate_selected_observations
 from sim.estimation.sequential_od import (
     SequentialODConfig,
     SequentialProcessNoise,
@@ -493,6 +493,11 @@ def _partition(rows: Sequence[Mapping[str, Any]], problem: ProTrackingOdProblem)
         raise ProTrackingOdError("The declared windows must contain at least three fit rows and one untouched holdout row.")
     if len(fit) + len(holdout) != len(rows):
         raise ProTrackingOdError("Every measurement must fall inside the declared fit and holdout windows.")
+    try:
+        validate_selected_observations(fit, fitting=True)
+        validate_selected_observations(holdout, fitting=False)
+    except ValueError as exc:
+        raise ProTrackingOdError(str(exc)) from exc
     return fit, holdout
 
 

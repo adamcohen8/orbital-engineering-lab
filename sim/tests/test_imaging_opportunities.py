@@ -108,6 +108,12 @@ def test_bounded_window_inside_retained_history_gap_is_not_interpolated() -> Non
     assert rows[0]["disposition"] == "incomplete_history"
     assert rows[0]["reason_code"] == "history_gap"
 
+    # A window between trusted samples has full support, even if the point is
+    # below the horizon for the entire observation.
+    miss, = evaluate_point(_history((0., 4., 6., 8.)), FrameContext(), EarthPoint(0., 180.), request)
+    assert miss["disposition"] == "no_observation"
+    assert miss["reason_code"] == "no_continuous_support"
+
     result = search_opportunities(
         history,
         FrameContext(),
@@ -164,6 +170,42 @@ def test_steered_spotlight_keeps_track_squint_separate_from_beam_angle() -> None
     )
     assert result.candidates
     assert result.provenance["search"].startswith("evaluator_predicate")
+
+
+def test_opportunity_budget_between_acquisitions_cannot_report_complete() -> None:
+    result = search_opportunities(
+        _history((0., 1., 2., 3., 4.)), FrameContext(), EarthPoint(0., 0.),
+        {
+            "payload": {
+                "mode": "framing", "wavelength_nm": 550.0, "aperture_m": 0.2,
+                "focal_length_m": 2.0, "detector_pitch_um": 5.0, "nominal_exposure_s": 1.0,
+                "fov": {"kind": "rectangular_hard_fov", "half_angle_rad": 0.2},
+            },
+            "acquisitions": [
+                {"acquisition_id": "first", "start_s": 0., "end_s": 1.},
+                {"acquisition_id": "later", "start_s": 2., "end_s": 3.},
+            ],
+        },
+        max_candidates=1,
+    )
+    assert len(result.candidates) == 1
+    assert result.status == "partial"
+    assert result.provenance["per_interval_limit_applied"] is False
+
+
+def test_sliding_windows_bound_range_before_materialization(monkeypatch) -> None:
+    from sim.imaging import opportunities
+    from sim.imaging.geometry import CollectionInterval
+
+    def bounded_range(count):
+        assert count <= 4, "constructed an unbounded sequence before applying the window limit"
+        return range(count)
+
+    monkeypatch.setattr(opportunities, "range", bounded_range, raising=False)
+    support = CollectionInterval(0., 10., 10., False, False, 11, 1e-3)
+    windows, partial = opportunities._candidate_windows(support, 1., 1e-6, 3)
+    assert [item[0] for item in windows] == [0., 1e-6, 2e-6]
+    assert partial
 
 
 def test_per_interval_window_cap_is_reported_partial_and_spacing_is_bounded() -> None:

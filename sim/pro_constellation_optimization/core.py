@@ -10,7 +10,6 @@ import json
 import math
 import os
 import random
-import shutil
 import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -554,7 +553,22 @@ def _evaluate_candidate(
     spec: Mapping[str, Any],
 ) -> dict[str, Any]:
     public_result = solve_constellation_design(_validated_public_problem(problem, spec))
-    candidate = public_result.evidence["candidate_results"][0]
+    return _candidate_record(
+        problem,
+        spec,
+        public_result.evidence["candidate_results"][0],
+        public_result.evidence["input_semantic_sha256"],
+        public_result.evidence["result_semantic_sha256"],
+    )
+
+
+def _candidate_record(
+    problem: ProConstellationOptimizationProblem,
+    spec: Mapping[str, Any],
+    candidate: Mapping[str, Any],
+    input_digest: str,
+    result_digest: str,
+) -> dict[str, Any]:
     total_cost = _candidate_total_cost(problem, spec)
     maximum_cost = problem.cost_model["maximum_total_cost"]
     within_cost = maximum_cost is None or total_cost <= float(maximum_cost) + 1.0e-12
@@ -574,8 +588,8 @@ def _evaluate_candidate(
         "cost_unit": problem.cost_model["cost_unit"],
         "public_score": float(candidate["score"]),
         "selection_utility": utility,
-        "public_input_semantic_sha256": public_result.evidence["input_semantic_sha256"],
-        "public_result_semantic_sha256": public_result.evidence["result_semantic_sha256"],
+        "public_input_semantic_sha256": input_digest,
+        "public_result_semantic_sha256": result_digest,
         "public_candidate_result": candidate,
     }
     record["evaluation_semantic_sha256"] = _semantic_sha256(record)
@@ -977,6 +991,10 @@ def _load_checkpoint(
     specs: Sequence[Mapping[str, Any]],
     generated_count: int,
 ) -> list[dict[str, Any]]:
+    if {path.name for path in work.iterdir()} != {"checkpoint.json", "normalized_problem.json"}:
+        raise ProConstellationOptimizationError("Optimization checkpoint file inventory is invalid.")
+    saved = _read_json_file(work / "normalized_problem.json", "checkpoint problem")
+    problem_digest = _semantic_sha256(problem.to_dict())
     checkpoint = _read_json_file(work / "checkpoint.json", "optimization checkpoint")
     expected_fields = {
         "schema_version",
@@ -990,7 +1008,8 @@ def _load_checkpoint(
         raise ProConstellationOptimizationError("Optimization checkpoint contract is invalid.")
     if (
         checkpoint.get("analysis_id") != problem.analysis_id
-        or checkpoint.get("problem_semantic_sha256") != _semantic_sha256(problem.to_dict())
+        or _semantic_sha256(saved) != problem_digest
+        or checkpoint.get("problem_semantic_sha256") != problem_digest
         or checkpoint.get("generated_candidate_count") != generated_count
         or checkpoint.get("selected_candidates") != list(specs)
     ):
@@ -1006,6 +1025,24 @@ def _load_checkpoint(
         without_digest.pop("evaluation_semantic_sha256", None)
         if retained_digest != _semantic_sha256(without_digest):
             raise ProConstellationOptimizationError("Optimization checkpoint evaluation digest is invalid.")
+        # The design ID excludes the cost model and public evaluation inputs.
+        # Rebuild the record against this search before it can affect ranking.
+        spec = specs[index]
+        candidate = evaluation.get("public_candidate_result")
+        if not isinstance(candidate, dict) or candidate.get("design_id") != spec["design_id"]:
+            raise ProConstellationOptimizationError("Optimization checkpoint evaluation candidate is invalid.")
+        try:
+            expected = _candidate_record(
+                problem,
+                spec,
+                candidate,
+                _semantic_sha256(_validated_public_problem(problem, spec).to_dict()),
+                _semantic_sha256([candidate]),
+            )
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ProConstellationOptimizationError("Optimization checkpoint evaluation is invalid.") from exc
+        if expected["evaluation_semantic_sha256"] != retained_digest:
+            raise ProConstellationOptimizationError("Optimization checkpoint evaluation differs from the problem.")
     return [dict(item) for item in completed]
 
 
@@ -1062,7 +1099,9 @@ def run_pro_constellation_optimization(
         }
     result = _build_result(problem, specs, completed, generated_count=generated_count)
     artifacts = write_evidence(result, destination)
-    shutil.rmtree(work)
+    (work / "checkpoint.json").unlink()
+    (work / "normalized_problem.json").unlink()
+    work.rmdir()
     return {
         "schema_version": EVIDENCE_SCHEMA,
         "analysis_id": problem.analysis_id,

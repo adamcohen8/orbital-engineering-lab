@@ -26,21 +26,24 @@ _DE440_LIGHT_ROW_CACHE_KEY = "_oel_de440_light_row_cache"
 
 @lru_cache(maxsize=16)
 def _resolve_absolute_path(path_text: str) -> Path:
-    return Path(path_text).resolve()
+    return Path(path_text)
 
 
 @lru_cache(maxsize=16)
 def _resolve_relative_path(path_text: str, cwd: str) -> Path:
-    return (Path(cwd) / path_text).resolve()
+    return Path(cwd) / path_text
 
 
 def _resolve_path(path_value: str | Path) -> Path:
     """Resolve a configured ephemeris resource against the current process path."""
 
     expanded = os.path.expanduser(os.fspath(path_value))
-    if os.path.isabs(expanded):
-        return _resolve_absolute_path(expanded)
-    return _resolve_relative_path(expanded, os.getcwd())
+    # Cache lexical paths only. File signatures and prepared stages must
+    # continue to follow a resource symlink when it is retargeted.
+    path = _resolve_absolute_path(expanded) if os.path.isabs(expanded) else _resolve_relative_path(expanded, os.getcwd())
+    if path.suffix.lower() not in {".npz", ".mat", ".txt"} and path.is_symlink():
+        return path.resolve()  # Preserve format discovery for extensionless links.
+    return path
 
 
 def _resource_signature(path_value: str | Path) -> tuple:
@@ -101,11 +104,18 @@ def _load_de440_coeff_matrix(path_str: str) -> np.ndarray:
 
 @lru_cache(maxsize=2)
 def _load_de440_light_cached(path_str: str, signature: tuple) -> dict[str, object]:
+    from sim.rust_environment_backend import _validate_de440_table
+
     path = _resolve_path(path_str)
     with np.load(path, allow_pickle=False) as data:
         fmt = str(np.asarray(data["format_version"]).item())
         if fmt != "oel_de440_light_v1":
             raise ValueError(f"Unsupported OEL DE440 light format '{fmt}': {path}")
+        # Older light tables have no center metadata. Never reinterpret an
+        # explicitly barycentric Moon as a Moon relative to Earth.
+        declared = "coordinate_contract" in data
+        if declared and data["coordinate_contract"].item() != "oel.de440.geocentric_moon.v1":
+            raise ValueError(f"Unsupported DE440 light coordinate contract: {path}")
         bodies = tuple(str(v) for v in np.asarray(data["bodies"]).tolist())
         out: dict[str, object] = {
             "path": str(path),
@@ -120,14 +130,13 @@ def _load_de440_light_cached(path_str: str, signature: tuple) -> dict[str, objec
         body_records: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = {}
         for body in bodies:
             key = str(body)
-            coeff_count = int(np.asarray(data[f"{key}_coeffs"]).item())
-            segments = int(np.asarray(data[f"{key}_segments"]).item())
-            span_days = float(np.asarray(data[f"{key}_span_days"]).item())
-            out[f"{key}_coeffs"] = coeff_count
-            out[f"{key}_segments"] = segments
-            out[f"{key}_span_days"] = span_days
-            body_specs[key] = (coeff_count, segments, span_days)
-            if f"{key}_start_jd_tdb" in data and f"{key}_end_jd_tdb" in data:
+            center_key = f"{key}_reference_center_id"
+            if declared or center_key in data:
+                if center_key not in data or data[center_key].item() != (399 if key == "moon" else 0):
+                    raise ValueError(f"Invalid DE440 light reference center for {key}: {path}")
+            if (f"{key}_start_jd_tdb" in data) != (f"{key}_end_jd_tdb" in data):
+                raise ValueError(f"Incomplete DE440 light epoch bounds for {key}: {path}")
+            if f"{key}_start_jd_tdb" in data:
                 out[f"{key}_start_jd_tdb"] = np.asarray(data[f"{key}_start_jd_tdb"], dtype=float)
                 out[f"{key}_end_jd_tdb"] = np.asarray(data[f"{key}_end_jd_tdb"], dtype=float)
             out[f"{key}_x"] = np.asarray(data[f"{key}_x"], dtype=float)
@@ -140,6 +149,30 @@ def _load_de440_light_cached(path_str: str, signature: tuple) -> dict[str, objec
                 out[f"{key}_y"],  # type: ignore[arg-type]
                 out[f"{key}_z"],  # type: ignore[arg-type]
             )
+            starts, ends, *axes = body_records[key]
+            # The compiled evaluator indexes by row and segment without
+            # bounds checks. Validate both the count and the 2-D layout.
+            coeff_count, segments, span_days = _validate_de440_table(
+                starts,
+                ends,
+                axes,
+                coeff_count=data[f"{key}_coeffs"].item(),
+                segments=data[f"{key}_segments"].item(),
+                span_days=data[f"{key}_span_days"].item(),
+                label=f"DE440 light {key}",
+            )
+            if (
+                starts.ndim != 1
+                or starts.size == 0
+                or any(axis.shape != (starts.size, coeff_count * segments) for axis in axes)
+                or np.any(ends <= starts)
+                or not np.allclose(ends - starts, span_days, rtol=0.0, atol=1e-9)
+            ):
+                raise ValueError(f"Invalid DE440 light row layout or span for {key}: {path}")
+            out[f"{key}_coeffs"] = coeff_count
+            out[f"{key}_segments"] = segments
+            out[f"{key}_span_days"] = span_days
+            body_specs[key] = (coeff_count, segments, span_days)
         out["body_specs"] = body_specs
         out["body_records"] = body_records
         for value in out.values():
@@ -367,15 +400,18 @@ def mjd_tt_to_mjd_tdb(mjd_tt: float) -> float:
 
 
 def _de440_tai_minus_utc(jd_utc: float, eop_path: str | None, tai_utc_s: float | None) -> float:
+    if not math.isfinite(jd_utc):
+        raise FrameTimeError("UTC Julian date must be finite.")
     if tai_utc_s is not None:
-        return float(tai_utc_s)
+        offset = float(tai_utc_s)
+        if not math.isfinite(offset):
+            raise FrameTimeError("DE440 TAI–UTC offset must be finite.")
+        return offset
     if eop_path:
         _xp, _yp, _dut1, dat_s = _interp_eop(jd_utc - 2400000.5, eop_path)
         return float(dat_s)
 
     # The legacy DE440 forecast holds the latest published offset past table coverage.
-    if not math.isfinite(jd_utc):
-        raise FrameTimeError("UTC Julian date must be finite.")
     utc_seconds = (jd_utc - _JD_UNIX_EPOCH) * _DAY_S
     table = _leap_table()
     if utc_seconds >= (table.valid_through_exclusive - _UNIX_EPOCH).total_seconds():
@@ -565,11 +601,13 @@ def hpop_de440_sun_moon_positions_km(jd_utc: float, env: dict) -> tuple[np.ndarr
             earth = earthmoon[0] - moon[0] / (1.0 + _EMRAT)
             return -earth + sun_ssb[0], moon[0]
         if native_requested and not acceleration_enabled_from_mode():
-            earthmoon = _eval_light_body(light, jd_tdb, "earthmoon")
-            moon = _eval_light_body(light, jd_tdb, "moon")
-            sun_ssb = _eval_light_body(light, jd_tdb, "sun")
-            earth = earthmoon - moon / (1.0 + _EMRAT)
-            return -earth + sun_ssb, moon
+            # The reference light evaluator returns metres, while the native
+            # batch adapter above already converts its output to kilometres.
+            earthmoon_m = _eval_light_body(light, jd_tdb, "earthmoon")
+            moon_m = _eval_light_body(light, jd_tdb, "moon")
+            sun_ssb_m = _eval_light_body(light, jd_tdb, "sun")
+            earth_m = earthmoon_m - (1.0 / (1.0 + _EMRAT)) * moon_m
+            return (sun_ssb_m - earth_m) / 1e3, moon_m / 1e3
     sun, moon, earthmoon_row, moon_row, sun_row = _compiled_de440_sun_moon_from_utc()(
         float(jd_utc),
         float(tai_utc_s),

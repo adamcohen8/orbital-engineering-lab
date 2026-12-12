@@ -8,6 +8,7 @@ from typing import Any
 import numpy as np
 
 from sim.aero import aero_spec_get, resolve_vehicle_aero_properties
+from sim.aero.tables import CoefficientTable
 from sim.config import SimulationScenarioConfig
 from sim.core.models import StateBelief
 from sim.digital_twin.mass_properties import resolve_inertia_kg_m2
@@ -32,6 +33,7 @@ from sim.rocket.navigation import _orbital_elements_basic as _navigation_orbital
 from sim.runtime.commands import _rocket_state_to_truth
 from sim.runtime.compat import _module_obj
 from sim.runtime.models import AgentRuntime
+from sim.spacecraft_resources import SpacecraftResources
 from sim.utils.geodesy import ecef_to_geodetic_deg_km
 
 
@@ -133,6 +135,10 @@ def _create_rocket_runtime(
     orbit_dyn = dict(cfg.simulator.dynamics.get("orbit", {}) or {})
     att_dyn = dict(cfg.simulator.dynamics.get("attitude", {}) or {})
     rocket_dyn = dict(cfg.simulator.dynamics.get("rocket", {}) or {})
+    numeric_backend = normalize_numeric_backend(
+        rocket_dyn.get("numeric_backend", "rust"),
+        field_name="simulator.dynamics.rocket.numeric_backend",
+    )
     object_aero = resolve_vehicle_aero_properties(
         r_specs,
         default_reference_area_m2=10.0,
@@ -142,6 +148,14 @@ def _create_rocket_runtime(
         default_reference_length_m=30.0,
     )
     aero_dyn = dict(rocket_dyn.get("aero", {}) or {})
+    coefficient_table_spec = aero_spec_get(r_specs, ("coefficient_table",), None)
+    coefficient_table = None
+    if coefficient_table_spec is not None:
+        coefficient_table = (
+            coefficient_table_spec
+            if isinstance(coefficient_table_spec, CoefficientTable)
+            else CoefficientTable.from_spec(coefficient_table_spec)
+        )
     rocket_area_ref_m2 = (
         float(rocket_dyn.get("area_ref_m2"))
         if rocket_dyn.get("area_ref_m2") is not None
@@ -151,15 +165,32 @@ def _create_rocket_runtime(
             else None
         )
     )
-    atmosphere_env = dict(cfg.simulator.environment.get("atmosphere_env", {}) or {})
+    # Import here because single_run imports this factory through runtime_support.
+    from sim.single_run import _apply_frame_context_to_environment
+
+    environment = dict(cfg.simulator.environment or {})
+    atmosphere_env = {**dict(environment.pop("atmosphere_env", {}) or {}), **environment}
+    # Keep the vehicle's explicit model authoritative for both the pressure
+    # sample and the orbit drag plugin. Otherwise inherit the ONP atmosphere.
+    atmosphere_model = (
+        rocket_dyn.get("atmosphere_model") or atmosphere_env.get("atmosphere_model")
+        or orbit_dyn.get("atmosphere_model") or "ussa1976"
+    )
+    atmosphere_env["atmosphere_model"] = atmosphere_model
+    for key in ("drag_frame_model", "drag_eop_path", "drag_earth_rotation_rad_s"):
+        if orbit_dyn.get(key) is not None:
+            atmosphere_env[key] = orbit_dyn[key]
+    if cfg.simulator.initial_jd_utc is not None:
+        atmosphere_env["jd_utc_start"] = cfg.simulator.initial_jd_utc
+    atmosphere_env = _apply_frame_context_to_environment(
+        atmosphere_env,
+        frame_context=frame_context_from_mapping(
+            dict(cfg.simulator.frames or {}), jd_utc_start=cfg.simulator.initial_jd_utc,
+        ),
+        orbit_cfg=orbit_dyn,
+    )
     earth_impact_policy = _earth_impact_policy_for_object(cfg.simulator.termination, object_id)
     touchdown = earth_impact_policy.get("touchdown")
-    if touchdown is not None:
-        atmosphere_env["frame_context"] = frame_context_from_mapping(
-            dict(cfg.simulator.frames or {}), jd_utc_start=cfg.simulator.initial_jd_utc,
-        )
-        if cfg.simulator.initial_jd_utc is not None:
-            atmosphere_env["jd_utc_start"] = cfg.simulator.initial_jd_utc
     aero_cfg = RocketAeroConfig(
         enabled=bool(rocket_dyn.get("aero_model_enabled", True)),
         reference_area_m2=float(aero_dyn.get("reference_area_m2", object_aero.reference_area_m2)),
@@ -178,16 +209,14 @@ def _create_rocket_runtime(
         cl_roll_per_rad=float(aero_dyn.get("cl_roll_per_rad", -0.01)),
         alpha_limit_deg=float(aero_dyn.get("alpha_limit_deg", 20.0)),
         beta_limit_deg=float(aero_dyn.get("beta_limit_deg", 20.0)),
+        coefficient_table=coefficient_table,
     )
     rocket_inertia_kg_m2 = resolve_inertia_kg_m2(
         r_specs,
         default=np.array([[8.0e5, 0.0, 0.0], [0.0, 8.0e5, 0.0], [0.0, 0.0, 2.0e4]], dtype=float),
     )
     sim_cfg = RocketSimConfig(
-        numeric_backend=normalize_numeric_backend(
-            rocket_dyn.get("numeric_backend", "rust"),
-            field_name="simulator.dynamics.rocket.numeric_backend",
-        ),
+        numeric_backend=numeric_backend,
         dt_s=float(cfg.simulator.dt_s),
         max_time_s=float(cfg.simulator.duration_s),
         target_altitude_km=float(rocket_dyn.get("target_altitude_km", 400.0)),
@@ -198,7 +227,7 @@ def _create_rocket_runtime(
         launch_lon_deg=float(r_init.get("launch_lon_deg", 0.0)),
         launch_alt_km=float(r_init.get("launch_alt_km", 0.0)),
         launch_azimuth_deg=float(r_init.get("launch_azimuth_deg", 90.0)),
-        atmosphere_model=str(rocket_dyn.get("atmosphere_model", "ussa1976")),
+        atmosphere_model=str(atmosphere_model),
         enable_drag=bool(orbit_dyn.get("drag", True)),
         enable_srp=bool(orbit_dyn.get("srp", False)),
         enable_j2=bool(orbit_dyn.get("j2", True)),
@@ -208,7 +237,9 @@ def _create_rocket_runtime(
         earth_impact_radius_km=float(earth_impact_policy.get("earth_radius_km", 6378.137)),
         touchdown=RocketTouchdownLimits(**touchdown) if touchdown is not None else None,
         area_ref_m2=rocket_area_ref_m2,
-        use_stagewise_aero_geometry=bool(rocket_dyn.get("use_stagewise_aero_geometry", True)),
+        use_stagewise_aero_geometry=bool(
+            rocket_dyn.get("use_stagewise_aero_geometry", coefficient_table is None)
+        ),
         cd=float(rocket_dyn.get("cd", 0.35)),
         cr=float(rocket_dyn.get("cr", 1.2)),
         aero=aero_cfg,
@@ -253,6 +284,11 @@ def _create_rocket_runtime(
         )
     rocket_sim = RocketAscentSimulator(sim_cfg=sim_cfg, vehicle_cfg=vehicle_cfg, guidance=guidance)
     rocket_state = rocket_sim.initial_state()
+    resources = SpacecraftResources.from_specs(
+        r_specs, ground_capable=True, dynamics=cfg.simulator.dynamics,
+    )
+    if resources is not None:
+        rocket_state.resource_state = resources.initial_state(rocket_state.t_s)
     truth = _rocket_state_to_truth(rocket_state)
     belief = StateBelief(
         state=np.hstack((truth.position_eci_km, truth.velocity_eci_km_s)),
@@ -281,6 +317,7 @@ def _create_rocket_runtime(
         mission_strategy=mission_strategy,
         mission_execution=mission_execution,
         rocket_sim=rocket_sim,
+        rocket_resources=resources,
         rocket_state=rocket_state,
         rocket_guidance=guidance,
         deploy_source=None,

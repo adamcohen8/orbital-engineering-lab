@@ -237,6 +237,8 @@ class CoupledSatelliteIntegrator:
             while current.t_s < boundary - 1.0e-14:
                 h = min(maximum, boundary - current.t_s)
                 start = current.t_s
+                if start + h <= start:
+                    raise ValueError("coupled substep is too small to advance time at the current epoch")
                 current = self._microstep(current, h, control)
                 records.append(CoupledStepRecord(start, current.t_s))
             if current.t_s != boundary and abs(current.t_s - boundary) <= 1.0e-13:

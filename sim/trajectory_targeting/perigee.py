@@ -89,7 +89,8 @@ class PerigeeTargetResult:
 def target_perigee(spec: PerigeeTargetSpec) -> PerigeeTargetResult:
     """Solve one retrograde impulse using OEL propagation to first perigee."""
     initial = np.array((*spec.position_eci_km, *spec.velocity_eci_km_s), dtype=float)
-    if initial.shape != (6,) or not np.isfinite(initial).all():
+    if (len(spec.position_eci_km) != 3 or len(spec.velocity_eci_km_s) != 3
+            or initial.shape != (6,) or not np.isfinite(initial).all()):
         raise ValueError("Initial ECI position and velocity must each have three finite values")
     scalars = (
         spec.target_perigee_radius_km,

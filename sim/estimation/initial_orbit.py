@@ -16,6 +16,7 @@ from sim.dynamics.orbit.lambert import solve_lambert_universal_variable
 from sim.dynamics.orbit.two_body import propagate_two_body_rk4
 from sim.estimation.batch_least_squares import solve_batch_least_squares
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
+from sim.estimation.partitioning import validate_selected_observations
 from sim.estimation.weighting import prepare_covariance_whitener, whiten_residual_block
 from sim.ingestion import ingest_state_vector
 from sim.numeric_backend import normalize_numeric_backend
@@ -372,11 +373,18 @@ def run_angles_only_iod(
     normalized = validate_optical_angle_packet(packet)
     rows = list(normalized["observations"])
     count = len(rows)
-    fit_count = int(fit_observation_count or max(3, count - max(1, count // 3)))
+    if fit_observation_count is None:
+        fit_count = max(3, count - max(1, count // 3))
+    elif isinstance(fit_observation_count, bool) or not isinstance(fit_observation_count, (int, np.integer)):
+        raise ValueError("fit_observation_count must be an integer.")
+    else:
+        fit_count = int(fit_observation_count)
     if fit_count < 3 or fit_count >= count:
         raise ValueError("Angles-only IOD requires at least three fit rows and one withheld row.")
     fit_rows = rows[:fit_count]
     holdout_rows = rows[fit_count:]
+    validate_selected_observations(fit_rows, fitting=True)
+    validate_selected_observations(holdout_rows, fitting=False)
     arc_s = float(fit_rows[-1]["time_s"] - fit_rows[0]["time_s"])
     los_span = _los_span_deg(fit_rows)
     output = Path(output_dir).expanduser().resolve()

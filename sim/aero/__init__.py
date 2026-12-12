@@ -11,10 +11,13 @@ from sim.aero.core import (
     sutton_graves_heat_rate_w_m2,
 )
 from sim.aero.rocket import RocketAeroConfig, RocketAeroLoads, RocketAeroState, compute_aero_loads, compute_aero_state
+from sim.aero.tables import AeroLoads, CoefficientTable, research_table
 
 __all__ = [
     "AeroLoadScalars",
+    "AeroLoads",
     "AeroState",
+    "CoefficientTable",
     "RocketAeroConfig",
     "RocketAeroLoads",
     "RocketAeroState",
@@ -27,5 +30,6 @@ __all__ = [
     "compute_aero_state",
     "dynamic_pressure_pa",
     "resolve_vehicle_aero_properties",
+    "research_table",
     "sutton_graves_heat_rate_w_m2",
 ]

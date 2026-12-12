@@ -9,6 +9,9 @@ WORKFLOWS_URI = "oel://agent/workflows/v1"
 
 
 _OPTIONAL_ROUTE_DEFINITIONS = (
+    ("engineering_confidence", "Inspect coupled spacecraft resources, requirements, convergence, and thermal evidence", (
+        "oel.inspect_study.v1", "oel.replay_study.v1", "oel.compare_studies.v1",
+        "oel.query_review.v1", "oel.plan_review_plot.v1", "oel.render_review_plot.v2")),
     ("study_evidence", "Inspect, replay, and compare completed study bundles", (
         "oel.inspect_study.v1", "oel.replay_study.v1", "oel.compare_studies.v1")),
     ("study_products", "Build and verify public study, schedule, power, and orbit-bound products", (

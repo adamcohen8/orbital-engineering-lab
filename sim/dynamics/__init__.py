@@ -6,6 +6,12 @@ from importlib import import_module
 from typing import Any
 
 _EXPORTS: dict[str, tuple[str, str]] = {
+    "CouplingConnection": ("sim.dynamics.coupling", "CouplingConnection"),
+    "CouplingCoordinator": ("sim.dynamics.coupling", "CouplingCoordinator"),
+    "CouplingGraph": ("sim.dynamics.coupling", "CouplingGraph"),
+    "CouplingGraphError": ("sim.dynamics.coupling", "CouplingGraphError"),
+    "CouplingModel": ("sim.dynamics.coupling", "CouplingModel"),
+    "CouplingPort": ("sim.dynamics.coupling", "CouplingPort"),
     "CoupledDerivative": ("sim.dynamics.coupled_satellite", "CoupledDerivative"),
     "CoupledIntegratorConfig": ("sim.dynamics.coupled_satellite", "CoupledIntegratorConfig"),
     "CoupledPropagationResult": ("sim.dynamics.coupled_satellite", "CoupledPropagationResult"),

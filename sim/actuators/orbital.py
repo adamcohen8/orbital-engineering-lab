@@ -176,6 +176,7 @@ class OrbitalActuator(Actuator):
                 attitude_quat_bn=attitude_quat_bn,
             )
 
+        hard_cap = effective_max_accel
         if lim.electric_propulsion is not None:
             accel_filtered, electric_diag = self._apply_electric_propulsion(
                 accel_filtered,
@@ -184,6 +185,9 @@ class OrbitalActuator(Actuator):
                 dt_s=dt_s,
             )
             mode_flags.update(electric_diag)
+            electric_max_thrust = float(electric_diag["electric_propulsion_max_thrust_n"])
+            electric_max_accel = 0.0 if current_mass_kg <= 0.0 else electric_max_thrust / current_mass_kg / 1e3
+            hard_cap = min(hard_cap, electric_max_accel)
             mass_isp_s = float(lim.electric_propulsion.isp_s)
 
         norm = np.linalg.norm(accel_filtered)
@@ -202,7 +206,13 @@ class OrbitalActuator(Actuator):
             alpha = min(1.0, dt_s / self.lag_tau_s)
             accel_filtered = self._last_accel + alpha * (accel_filtered - self._last_accel)
 
-        dv = float(np.linalg.norm(accel_filtered) * dt_s)
+        # Lag and throttle-rate memory can exceed a newly reduced thrust
+        # or power limit. Enforce it before the impulse and mass accounting.
+        filtered_norm = float(np.linalg.norm(accel_filtered))
+        if filtered_norm > hard_cap:
+            accel_filtered *= hard_cap / filtered_norm
+            filtered_norm = hard_cap
+        dv = filtered_norm * dt_s
         if 0.0 < dv < lim.min_impulse_bit_km_s:
             accel_filtered = np.zeros(3)
 
@@ -232,6 +242,9 @@ class OrbitalActuator(Actuator):
         thrust_n = max(current_mass_kg, 0.0) * accel_mag_m_s2
         mdot_kg_s = 0.0 if mass_isp_s <= 0.0 or thrust_n <= 0.0 else thrust_n / (mass_isp_s * g0_m_s2)
         mode_flags["delta_mass_kg"] = float(mdot_kg_s * dt_s)
+        if lim.electric_propulsion is not None:
+            mode_flags["electric_propulsion_thrust_n"] = float(thrust_n)
+            mode_flags["electric_propulsion_delta_mass_kg"] = mode_flags["delta_mass_kg"]
         mode_flags["effective_max_accel_km_s2"] = float(effective_max_accel)
         if lim.max_thrust_n is not None:
             mode_flags["max_thrust_n"] = float(max(lim.max_thrust_n, 0.0))
@@ -272,6 +285,9 @@ class OrbitalActuator(Actuator):
         if dt_s > 0.0 and tau_s > 0.0:
             alpha = float(np.clip(dt_s / tau_s, 0.0, 1.0))
             accel = self._last_electric_accel + alpha * (accel - self._last_electric_accel)
+            norm = float(np.linalg.norm(accel))
+            if norm > max_accel:
+                accel *= max_accel / norm
         self._last_electric_accel = accel.copy()
         g0_m_s2 = 9.80665
         thrust_n = max(current_mass_kg, 0.0) * float(np.linalg.norm(accel) * 1e3)
@@ -297,7 +313,8 @@ class OrbitalActuator(Actuator):
             if self._gimbal_direction_body is None:
                 self._gimbal_direction_body = neutral.copy()
             return np.zeros(3, dtype=float), self._gimbal_direction_body.copy(), {
-                "gimbal_angle_rad": 0.0,
+                "gimbal_direction_body": self._gimbal_direction_body.tolist(),
+                "gimbal_angle_rad": _angle_between(neutral, self._gimbal_direction_body),
                 "gimbal_rate_limited": False,
             }
         c_bn = quaternion_to_dcm_bn(np.array(attitude_quat_bn, dtype=float).reshape(4))
@@ -305,7 +322,7 @@ class OrbitalActuator(Actuator):
         desired_plume_body = -desired_force_body
         limited_target = _rotate_toward(neutral, desired_plume_body, float(max(gimbal.max_gimbal_angle_rad, 0.0)))
         current = neutral if self._gimbal_direction_body is None else _unit(self._gimbal_direction_body)
-        max_step = float(max(gimbal.max_gimbal_rate_rad_s, 0.0)) * max(dt_s, 0.0)
+        max_step = 0.0 if dt_s <= 0.0 else float(max(gimbal.max_gimbal_rate_rad_s, 0.0)) * dt_s
         if gimbal.response_time_constant_s > 0.0:
             max_step = min(max_step, float(max(dt_s, 0.0) / gimbal.response_time_constant_s))
         rate_limited = _angle_between(current, limited_target) > max_step + 1e-12
@@ -566,6 +583,14 @@ def _bounded_nonnegative_lstsq(a: np.ndarray, b: np.ndarray, upper: np.ndarray) 
         raise ValueError("RCS allocation inputs must be finite.")
     if np.any(upper < 0.0):
         raise ValueError("RCS allocation upper bounds must be nonnegative.")
+    # SciPy requires strictly ordered bounds. Zero-capacity channels are
+    # fixed at zero and must retain their positions in the telemetry.
+    if np.any(upper == 0.0):
+        active = upper > 0.0
+        forces = np.zeros_like(upper)
+        if np.any(active):
+            forces[active] = _bounded_nonnegative_lstsq(matrix[:, active], target, upper[active])
+        return forces
     result = lsq_linear(
         matrix,
         target,

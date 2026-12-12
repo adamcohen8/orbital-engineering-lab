@@ -338,6 +338,10 @@ heat_rate = k * sqrt(rho / nose_radius_m) * |v_rel|^3
 heat_load += 0.5 * (previous_heat_rate + heat_rate) * dt
 ```
 
+For coefficient tables, the applied aerodynamic force supplies the drag and
+lift diagnostics. The g-load uses the full force magnitude, including side
+force, divided by mass and standard gravity.
+
 These diagnostics use SI, including metres per second for `v_rel`. If no
 previous heat-rate sample is available, the current rate supplies both terms
 of the heat-load increment.

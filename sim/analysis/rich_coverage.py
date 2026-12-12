@@ -36,7 +36,7 @@ from sim.analysis.sensor_footprint_geometry import (
 )
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
 from sim.numeric_backend import normalize_numeric_backend
-from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM, ecef_to_geodetic_deg_km
+from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM, ecef_to_enu_rotation, ecef_to_geodetic_deg_km
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
 RICH_COVERAGE_CONTRACT_VERSION = "oel.rich-earth-coverage-analysis.v0.1"
@@ -271,18 +271,10 @@ def _prepare_ecef_evidence(
         latitude, longitude, _ = ecef_to_geodetic_deg_km(positions_ecef[sample_index])
         subpoint_latitude[sample_index] = latitude
         subpoint_longitude[sample_index] = (longitude + 180.0) % 360.0 - 180.0
-        outward = np.array(
-            [
-                positions_ecef[sample_index, 0] / (WGS84_A_KM**2),
-                positions_ecef[sample_index, 1] / (WGS84_A_KM**2),
-                positions_ecef[sample_index, 2] / (WGS84_B_KM**2),
-            ],
-            dtype=float,
-        )
-        outward /= np.linalg.norm(outward)
+        outward = ecef_to_enu_rotation(latitude, longitude)[2]
         boresight_ecef = sensor_from_ecef[sample_index].T @ sensor_boresight
-        boresight_off_nadir[sample_index] = np.arccos(
-            np.clip(float(np.dot(boresight_ecef, -outward)), -1.0, 1.0)
+        boresight_off_nadir[sample_index] = np.arctan2(
+            np.linalg.norm(np.cross(boresight_ecef, outward)), np.dot(boresight_ecef, -outward)
         )
     ellipsoid_level = (
         (positions_ecef[:, 0] / WGS84_A_KM) ** 2

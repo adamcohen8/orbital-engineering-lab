@@ -1026,12 +1026,19 @@ def _extract_metric_values(inspection: dict[str, Any], metric_names: tuple[str, 
         rows = [dict(row or {}) for row in list(query.get("rows", []) or [])]
         for row in rows:
             metric_name = str(row.get("metric_name", "") or "")
-            if metric_name in wanted and "value" in row:
+            # A primary-pair summary can coexist with a closer sample from
+            # another pair. Only the metric's declared query may supply it.
+            metric = get_semantic_metric(metric_name)
+            if metric_name in wanted and "value" in row and (metric is None or metric.saved_query == query_name):
                 values[metric_name] = row.get("value")
-            if query.get("name") == "rendezvous_closest_approach" and "closest_approach_km" in wanted:
-                values.setdefault("closest_approach_km", row.get("range_km"))
-            if query.get("name") == "rendezvous_closest_approach" and "closest_approach_time_s" in wanted:
-                values.setdefault("closest_approach_time_s", row.get("time_s"))
+            if query_name == "rendezvous_closest_approach":
+                for name, column in (
+                    ("closest_approach_km", "range_km"),
+                    ("closest_approach_time_s", "time_s"),
+                    ("range_rate_km_s", "range_rate_km_s"),
+                ):
+                    if name in wanted:
+                        values.setdefault(name, row.get(column))
         if query_name == "relative_final_state" and len(rows) == 1 and "final_range_rate_km_s" in wanted:
             values["final_range_rate_km_s"] = rows[0].get("range_rate_km_s")
         if query_name == "object_final_state" and len(rows) == 1:

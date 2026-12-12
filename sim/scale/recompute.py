@@ -15,19 +15,21 @@ from sim.scale.planner import (
     resolve_selected_object_ids,
 )
 from sim.scale.propagation import build_sgp4_products_for_windows
-from sim.scale.screening import build_pair_screening_results_for_product_pairs
+from sim.scale.screening import _apply_promotion_limit_to_windows, build_pair_screening_results_for_product_pairs
 from sim.scale.store import (
     PropagationProductSummary,
     complete_propagation_invalidations,
     count_current_conjunction_candidates,
     count_stale_hpop_handoff_packets,
     load_current_tle_states,
+    load_matching_current_propagation_products,
     pending_candidate_refinement_count,
     pending_hpop_handoff_count,
     summarize_store,
     write_propagation_products,
     write_screening_results,
 )
+from sim.scale.store_propagation import _superseded_propagation_product_ids
 from sim.security.output_writes import OutputWriter
 
 OPEN_INVALIDATION_STATUSES = ("open", "planned", "claimed")
@@ -452,6 +454,7 @@ def run_recompute_screening(
     windows, candidate_pool = build_pair_screening_results_for_product_pairs(read_cfg, product_pairs=product_pairs)
     candidate_pool.sort(key=lambda item: (item.miss_distance_km, item.relative_speed_km_s, item.candidate_id))
     candidates = candidate_pool[: cfg.promotion_limit] if cfg.promotion_limit else []
+    windows = _apply_promotion_limit_to_windows(windows, candidates=candidates)
     with staged_sqlite_store(logical_store_path, writer=writer) as store_path:
         write_summary = write_screening_results(
             store_path,
@@ -459,6 +462,10 @@ def run_recompute_screening(
             candidates=candidates,
             supersede_prior_candidates=True,
         )
+        # The private writer snapshot is removed as soon as this block exits.
+        selected_ids = resolve_selected_object_ids(replace(cfg, store_path=store_path))
+        current_count = count_current_conjunction_candidates(store_path, object_ids=selected_ids)
+        stale_count = count_stale_hpop_handoff_packets(store_path, object_ids=selected_ids)
     payload = {
         "schema_version": 1,
         "status": "completed",
@@ -482,12 +489,8 @@ def run_recompute_screening(
         "candidate_promotions_inserted": write_summary["candidates_inserted"],
         "candidates_superseded": write_summary["candidates_superseded"],
         "hpop_packets_marked_stale": write_summary["hpop_packets_marked_stale"],
-        "current_candidate_count": count_current_conjunction_candidates(
-            store_path, object_ids=resolve_selected_object_ids(cfg)
-        ),
-        "stale_hpop_packet_count": count_stale_hpop_handoff_packets(
-            store_path, object_ids=resolve_selected_object_ids(cfg)
-        ),
+        "current_candidate_count": current_count,
+        "stale_hpop_packet_count": stale_count,
         "distance_threshold_km": cfg.distance_threshold_km,
         "promotion_limit": cfg.promotion_limit,
         "non_claims": [
@@ -777,15 +780,19 @@ def _load_recompute_screening_product_pairs(cfg: Any) -> list[tuple[PropagationP
         return []
     current_by_object_window = _load_current_products_by_object_window(cfg)
     pairs: dict[tuple[str, str], tuple[PropagationProductSummary, PropagationProductSummary]] = {}
+    examined: set[tuple[str, str]] = set()
     for replacement in replacements:
-        superseded_product_id = str(replacement["supersedes_product_id"])
+        left = current_by_object_window.get((
+            replacement["object_id"], replacement["start_jd_utc"], replacement["end_jd_utc"], replacement["step_s"],
+        ))
+        if left is None or left.propagation_product_id != replacement["propagation_product_id"]:
+            continue
         old_windows = _load_screening_windows_for_source_product(
             cfg.store_path,
-            source_product_id=superseded_product_id,
+            source_product_id=left.propagation_product_id,
             start_jd_utc=float(replacement["start_jd_utc"]),
             end_jd_utc=float(replacement["end_jd_utc"]),
         )
-        left = _product_summary_from_row(replacement)
         for window in old_windows:
             other_object_id = (
                 str(window["chief_id"])
@@ -803,6 +810,11 @@ def _load_recompute_screening_product_pairs(cfg: Any) -> list[tuple[PropagationP
             if other is None:
                 continue
             key = tuple(sorted((left.propagation_product_id, other.propagation_product_id)))
+            # Multiple ancestors or simultaneous updates on both sides
+            # can identify the same current pair. Check its store row once.
+            if key in examined:
+                continue
+            examined.add(key)
             if _screening_window_exists_for_product_pair(
                 cfg.store_path,
                 product_ids=key,
@@ -856,33 +868,14 @@ def _load_current_products_by_object_window(
     object_ids = resolve_selected_object_ids(cfg)
     if not object_ids:
         return {}
-    params: list[Any] = [cfg.propagation_model, cfg.propagation_backend, cfg.output_frame, *object_ids]
-    with sqlite3.connect(cfg.store_path) as conn:
-        rows = conn.execute(
-            f"""
-            SELECT
-                pp.propagation_product_id, pp.object_id, pp.model, pp.backend,
-                pp.output_frame, pp.start_jd_utc, pp.end_jd_utc, pp.step_s,
-                pp.sample_count, pp.input_digest, pp.supersedes_product_id,
-                pp.ogp_regime, pp.runtime_backend, pp.metadata_json
-            FROM propagation_products pp
-            JOIN current_object_state cos ON cos.object_id = pp.object_id
-            WHERE pp.status = 'completed'
-              AND pp.source_od_solution_id = cos.od_solution_id
-              AND pp.model = ?
-              AND pp.backend = ?
-              AND pp.output_frame = ?
-              AND pp.object_id IN ({', '.join('?' for _ in object_ids)})
-            ORDER BY pp.object_id, pp.start_jd_utc, pp.end_jd_utc, pp.created_utc DESC
-            """,
-            params,
-        ).fetchall()
-    out: dict[tuple[str, float, float, float], PropagationProductSummary] = {}
-    for row in rows:
-        product = _product_summary_from_row(_product_row(row))
-        key = (product.object_id, product.start_jd_utc, product.end_jd_utc, product.step_s)
-        out.setdefault(key, product)
-    return out
+    products = load_matching_current_propagation_products(
+        cfg.store_path, object_ids=object_ids, windows=_expected_propagation_windows(cfg),
+        model=cfg.propagation_model, backend=cfg.propagation_backend, output_frame=cfg.output_frame,
+    )
+    return {
+        (item.object_id, item.start_jd_utc, item.end_jd_utc, item.step_s): item
+        for item in products
+    }
 
 
 def _load_screening_windows_for_source_product(
@@ -893,6 +886,7 @@ def _load_screening_windows_for_source_product(
     end_jd_utc: float,
 ) -> list[dict[str, Any]]:
     with sqlite3.connect(path) as conn:
+        superseded = _superseded_propagation_product_ids(conn, product_ids=(source_product_id,))
         rows = conn.execute(
             """
             SELECT screening_window_id, deputy_id, chief_id, window_start_jd_utc,
@@ -907,7 +901,7 @@ def _load_screening_windows_for_source_product(
     out: list[dict[str, Any]] = []
     for row in rows:
         source_product_ids = [str(item) for item in _loads(row[5], default=[])]
-        if source_product_id not in source_product_ids:
+        if superseded.isdisjoint(source_product_ids):
             continue
         out.append(
             {
@@ -966,24 +960,6 @@ def _product_row(row: Any) -> dict[str, Any]:
         "runtime_backend": str(row[12] or "") if len(row) > 12 else "",
         "metadata": dict(json.loads(row[13] or "{}")) if len(row) > 13 else {},
     }
-
-
-def _product_summary_from_row(row: dict[str, Any]) -> PropagationProductSummary:
-    return PropagationProductSummary(
-        propagation_product_id=str(row["propagation_product_id"]),
-        object_id=str(row["object_id"]),
-        model=str(row["model"]),
-        backend=str(row["backend"]),
-        output_frame=str(row["output_frame"]),
-        start_jd_utc=float(row["start_jd_utc"]),
-        end_jd_utc=float(row["end_jd_utc"]),
-        step_s=float(row["step_s"]),
-        sample_count=int(row["sample_count"]),
-        input_digest=str(row["input_digest"]),
-        ogp_regime=str(row.get("ogp_regime", "")),
-        runtime_backend=str(row.get("runtime_backend", "")),
-        metadata=dict(row.get("metadata", {}) or {}),
-    )
 
 
 def _load_affected_screening_windows(

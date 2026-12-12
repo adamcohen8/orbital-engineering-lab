@@ -53,7 +53,7 @@ class JointStateSensor(SensorModel):
         pos = truth.position_eci_km + self.rng.normal(0.0, self.pos_sigma_km, size=3)
         vel = truth.velocity_eci_km_s + self.rng.normal(0.0, self.vel_sigma_km_s, size=3)
 
-        q = truth.attitude_quat_bn.copy()
+        q = np.array(truth.attitude_quat_bn, dtype=float, copy=True)
         q[1:] += self.rng.normal(0.0, self.quat_sigma, size=3)
         q = normalize_quaternion(q)
 

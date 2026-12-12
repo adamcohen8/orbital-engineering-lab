@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 from dataclasses import dataclass, replace
 from functools import cached_property
 from typing import Any
@@ -14,6 +15,7 @@ import numpy as np
 from sim.pro_communications.contracts import LinkBudgetProfile, ResourceLimits
 from sim.pro_communications.link_budget import (
     ProLinkBudgetResult,
+    _boolean_values,
     _prepare_pro_link_inputs,
     _PreparedProLinkInputs,
     evaluate_pro_link_budget,
@@ -76,7 +78,7 @@ class LinkGeometryEvidence:
         if np.any(np.asarray(self.range_km) <= 0.0):
             raise ValueError("range_km must be positive.")
         if self.earth_clear is not None:
-            clear = np.array(self.earth_clear, dtype=bool, copy=True)
+            clear = _boolean_values(self.earth_clear, "earth_clear")
             if clear.shape != times.shape:
                 raise ValueError("earth_clear must match times_s.")
             clear = _immutable_array_copy(clear)
@@ -211,6 +213,8 @@ def _evaluate_case(
         resource_limits=limits,
         _prepared_inputs=prepared_inputs,
     )
+    if link.summary["minimum_margin_db"] is None or link.summary["maximum_margin_db"] is None:
+        raise ValueError(f"Campaign case {case_id!r} has no finite RF margin within model applicability.")
     return ProCampaignCaseResult(
         case_id=case_id,
         parameter_values=dict(sorted(values.items())),
@@ -290,9 +294,9 @@ def run_trade_campaign(
     parameters = [dimension.parameter for dimension in dimensions]
     if len(set(parameters)) != len(parameters):
         raise ValueError("Trade campaign parameters must be unique.")
-    cases_raw = list(itertools.product(*(dimension.values for dimension in dimensions)))
     limits = resource_limits or ResourceLimits()
-    limits.enforce(campaign_cases=len(cases_raw))
+    limits.enforce(campaign_cases=math.prod(len(dimension.values) for dimension in dimensions))
+    cases_raw = itertools.product(*(dimension.values for dimension in dimensions))
     prepared_inputs = _prepare_pro_link_inputs(
         times_s=geometry.times_s,
         range_km=geometry.range_km,

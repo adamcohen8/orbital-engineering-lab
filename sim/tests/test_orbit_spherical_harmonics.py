@@ -669,6 +669,22 @@ class TestOrbitSphericalHarmonics(unittest.TestCase):
         self.assertEqual(len(terms), 2)
         self.assertTrue(all(t.normalized for t in terms))
 
+    def test_ggm03_truncation_preserves_unsorted_rows_duplicates_and_signed_zero(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            path = Path(tmpdir) / "gravity.txt"
+            path.write_text(
+                "header\n9 0 0.1 0.2\n 3 1 0.25 -0.0 1 2 extra\n"
+                "2 1 bad -0.25\n2 2 0.5 0.5\n2 0 0.5 0.0\n3 1 -0.5 0.25\n",
+                encoding="utf-8",
+            )
+            terms = spherical_harmonics.load_hpop_ggm03_terms(path, 3, 1, normalized=False)
+            self.assertEqual(terms, [
+                SphericalHarmonicTerm(3, 1, 0.25, -0.0),
+                SphericalHarmonicTerm(2, 0, 0.5, 0.0),
+                SphericalHarmonicTerm(3, 1, -0.5, 0.25),
+            ])
+            self.assertTrue(np.signbit(terms[0].s_nm))
+
     def test_configure_env_loads_hpop_terms_and_radius_from_explicit_path(self):
         with tempfile.TemporaryDirectory() as td:
             coeff_path = Path(td) / "GGM03C.txt"

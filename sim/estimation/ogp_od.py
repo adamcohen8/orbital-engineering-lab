@@ -20,6 +20,7 @@ from sim.dynamics.orbit.ogp import (
     ogp_propagator_name_for_elements,
     ogp_regime_for_elements,
 )
+from sim.dynamics.orbit.sdp4 import sdp4_initialize
 from sim.dynamics.orbit.sgp4 import sgp4_orbital_period_min
 from sim.dynamics.orbit.tle import TLEElements, parse_tle_lines
 from sim.estimation.batch_least_squares import BatchLeastSquaresResult, solve_batch_least_squares
@@ -92,7 +93,7 @@ def fit_ogp_mean_elements_to_observations(
     propagator_name = ogp_propagator_name_for_elements(template_elements)
     selected_parameterization = _select_parameterization(template_elements, requested=parameterization)
     fit_span_days = float(fit_times[-1] - fit_times[0])
-    period_min = _MINUTES_PER_DAY / float(template_elements.mean_motion_rev_per_day)
+    period_min = sgp4_orbital_period_min(template_elements)
 
     optional_decisions = _optional_parameter_preflight(
         regime=regime,
@@ -229,13 +230,16 @@ def fit_ogp_mean_elements_to_observations(
         expected_regime=regime,
         estimated_elements=estimated,
     )
+    deep_space = _deep_space_diagnostics(
+        regime=regime, template=template_elements, estimated=estimated, solve=solve,
+    )
     report: dict[str, Any] = {
         "schema_version": OGP_OD_SCHEMA_VERSION,
         "kind": "oel.ogp_mean_element_od_result",
         "method": "ogp_mean_elements_least_squares",
         "ogp_regime": regime,
         "propagator_name": propagator_name,
-        "regime_classification": _regime_classification(template_elements),
+        "regime_classification": deep_space["classification"],
         "reference_frame": "TEME",
         "frame_contract": {
             "observation_frame": "TEME",
@@ -298,12 +302,7 @@ def fit_ogp_mean_elements_to_observations(
             "diagnostics": solve.diagnostics,
             "decision_records": list(solve.decision_records),
         },
-        "deep_space_diagnostics": _deep_space_diagnostics(
-            regime=regime,
-            template=template_elements,
-            estimated=estimated,
-            solve=solve,
-        ),
+        "deep_space_diagnostics": deep_space,
         "residual_records": residual_records,
         "residual_audit": build_residual_audit(
             residual_records,
@@ -504,7 +503,6 @@ def _parameter_set(
 ) -> ParameterSet:
     regime = ogp_regime_for_elements(template)
     mean_motion = float(template.mean_motion_rev_per_day)
-    threshold_motion = _mean_motion_at_regime_boundary(template)
     motion_lower = max(0.05, 0.5 * mean_motion)
     motion_upper = min(18.0, 1.5 * mean_motion)
     threshold_motion = _mean_motion_at_regime_boundary(template)
@@ -596,6 +594,7 @@ def _elements_from_parameters(
 ) -> TLEElements:
     values = parameters.mapping(np.asarray(vector, dtype=float))
     if parameterization == "equinoctial_nonsingular":
+        node_sign = -1.0 if float(template.inclination_deg) > 90.0 else 1.0
         ex = values["eccentricity_x"]
         ey = values["eccentricity_y"]
         hx = values["inclination_x"]
@@ -604,7 +603,7 @@ def _elements_from_parameters(
         if eccentricity >= 0.999:
             raise ValueError("Nonsingular OGP parameterization produced eccentricity >= 0.999.")
         longitude_periapsis = math.degrees(math.atan2(ey, ex)) if eccentricity > 1.0e-14 else (
-            float(template.raan_deg) + float(template.argp_deg)
+            node_sign * float(template.raan_deg) + float(template.argp_deg)
         )
         half_inclination_coordinate = math.hypot(hx, hy)
         if float(template.inclination_deg) > 90.0:
@@ -617,10 +616,10 @@ def _elements_from_parameters(
             else float(template.raan_deg)
         )
         mean_longitude = (
-            float(template.raan_deg) + float(template.argp_deg) + float(template.mean_anomaly_deg)
+            node_sign * float(template.raan_deg) + float(template.argp_deg) + float(template.mean_anomaly_deg)
         )
         mean_longitude += float(values.get("mean_longitude_delta_deg", 0.0))
-        argp = longitude_periapsis - raan
+        argp = longitude_periapsis - node_sign * raan
         mean_anomaly = mean_longitude - longitude_periapsis
     else:
         inclination = values["inclination_deg"]
@@ -631,6 +630,9 @@ def _elements_from_parameters(
     epoch = float(template.epoch_jd_utc) + float(values.get("epoch_offset_s", 0.0)) / _SECONDS_PER_DAY
     return replace(
         template,
+        line1="",
+        line2="",
+        epoch_text="" if epoch != template.epoch_jd_utc else template.epoch_text,
         epoch_jd_utc=epoch,
         inclination_deg=float(inclination),
         raan_deg=float(raan % 360.0),
@@ -643,7 +645,11 @@ def _elements_from_parameters(
 
 
 def _nonsingular_vector(elements: TLEElements) -> tuple[float, float, float, float, float]:
-    longitude_periapsis = math.radians(float(elements.raan_deg) + float(elements.argp_deg))
+    # At the retrograde equator, a common rotation of RAAN and argument
+    # of perigee preserves the orbit. Use omega - Omega in that chart.
+    node_sign = -1.0 if float(elements.inclination_deg) > 90.0 else 1.0
+    longitude_periapsis_deg = node_sign * float(elements.raan_deg) + float(elements.argp_deg)
+    longitude_periapsis = math.radians(longitude_periapsis_deg)
     eccentricity = float(elements.eccentricity)
     inclination_rad = math.radians(float(elements.inclination_deg))
     half_tangent = math.tan(0.5 * inclination_rad)
@@ -655,7 +661,7 @@ def _nonsingular_vector(elements: TLEElements) -> tuple[float, float, float, flo
         eccentricity * math.sin(longitude_periapsis),
         half_tangent * math.cos(raan),
         half_tangent * math.sin(raan),
-        float(elements.raan_deg) + float(elements.argp_deg) + float(elements.mean_anomaly_deg),
+        longitude_periapsis_deg + float(elements.mean_anomaly_deg),
     )
 
 
@@ -762,7 +768,7 @@ def _normalize_observations(
     if covariance_blocks is None:
         covariance = np.broadcast_to(covariance_from_sigmas(sigmas), (epochs.size, 6, 6)).copy()
     else:
-        covariance = np.asarray(covariance_blocks, dtype=float)
+        covariance = np.array(covariance_blocks, dtype=float, copy=True)
         if covariance.shape == (6, 6):
             covariance = np.broadcast_to(covariance, (epochs.size, 6, 6)).copy()
         if covariance.shape != (epochs.size, 6, 6):
@@ -1053,13 +1059,13 @@ def _deep_space_diagnostics(
     estimated: TLEElements,
     solve: BatchLeastSquaresResult,
 ) -> dict[str, Any]:
+    classification = _regime_classification(template)
     return {
         "applicable": regime == "sdp4",
-        "classification": _regime_classification(template),
-        "template_period_min": _MINUTES_PER_DAY / float(template.mean_motion_rev_per_day),
-        "estimated_period_min": _MINUTES_PER_DAY / float(estimated.mean_motion_rev_per_day),
-        "resonance_sensitive": _regime_classification(template)
-        in {"synchronous_resonance", "half_day_resonance"},
+        "classification": classification,
+        "template_period_min": sgp4_orbital_period_min(template),
+        "estimated_period_min": sgp4_orbital_period_min(estimated),
+        "resonance_sensitive": classification in {"synchronous_resonance", "half_day_resonance"},
         "solver_nfev": int(solve.nfev),
         "data_condition_number": solve.diagnostics["observability"]["data_condition_number"],
         "failure_classification": solve.diagnostics["failure_classification"],
@@ -1075,13 +1081,13 @@ def _regime_classification(elements: TLEElements) -> str:
         if float(elements.bstar) != 0.0:
             return "near_earth_drag_sensitive"
         return "near_earth_general"
-    mean_motion = float(elements.mean_motion_rev_per_day)
-    eccentricity = float(elements.eccentricity)
-    if abs(mean_motion - 1.0) < 0.15:
+    # Use the kernel's resonance selection, which considers corrected motion.
+    resonance = sdp4_initialize(elements).record.irez
+    if resonance == 1:
         return "synchronous_resonance"
-    if abs(mean_motion - 2.0) < 0.2 and eccentricity > 0.4:
+    if resonance == 2:
         return "half_day_resonance"
-    if eccentricity > 0.4:
+    if float(elements.eccentricity) > 0.4:
         return "high_eccentricity_deep_space"
     return "deep_space_nonresonant"
 

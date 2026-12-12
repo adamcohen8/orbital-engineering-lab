@@ -95,6 +95,25 @@ class TestOrbitIntegrators(unittest.TestCase):
         self.assertEqual(info.attempted_steps, info.accepted_steps + info.rejected_steps)
         self.assertIsNotNone(info.suggested_next_step_s)
 
+    def test_adaptive_pair_preserves_order_optional_fields_and_counts(self):
+        from sim.dynamics.orbit.integrators import AdaptiveStepInfo, combine_adaptive_step_info
+
+        first = AdaptiveStepInfo("rkf78", 2, 1, 3, -0.0, 2.0, 1.0, 4.0, 0.4)
+        last = AdaptiveStepInfo("rkf78", 5, 2, 7, 0.0, 1.0, 0.5, None, 0.3)
+        empty = AdaptiveStepInfo("rkf78", max_error_ratio=10.0)
+        combined = combine_adaptive_step_info("dopri5", [first, empty, last])
+        self.assertEqual(combined, AdaptiveStepInfo("dopri5", 7, 3, 10, -0.0, 2.0, 0.5, None, 0.4))
+        self.assertTrue(np.signbit(combined.min_step_s))
+
+        missing = AdaptiveStepInfo("rkf78", 1, 0, 1, None, None, None, 2.0, 0.7)
+        self.assertEqual(
+            combine_adaptive_step_info("rkf78", [missing, last]),
+            AdaptiveStepInfo("rkf78", 6, 2, 8, 0.0, 1.0, 0.5, None, 0.7),
+        )
+        nan_first = AdaptiveStepInfo("rkf78", 1, 0, 1, 0.1, 1.0, max_error_ratio=float("nan"))
+        self.assertTrue(np.isnan(combine_adaptive_step_info("rkf78", [nan_first, last]).max_error_ratio))
+        self.assertEqual(combine_adaptive_step_info("rkf78", [last, nan_first]).max_error_ratio, 0.3)
+
     def test_adaptive_integrator_rejects_nonfinite_duration(self):
         with self.assertRaisesRegex(ValueError, "dt_s must be finite"):
             integrate_adaptive(

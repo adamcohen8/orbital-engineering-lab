@@ -206,7 +206,6 @@ def run_config_campaign(
                         "continuing without live progress: %s",
                         exc,
                     )
-                    manager = None
                     progress_queue = None
             for task in tasks:
                 task["progress_emit_every"] = int(campaign.execution.get("parallel_progress_emit_every_steps", 20) or 20)
@@ -275,35 +274,23 @@ def run_config_campaign(
                                     batch_progress_callback = None
                 if parallel_error is not None:
                     raise parallel_error
+        except TimeoutError:
+            # An expired campaign deadline is not a process startup failure.
+            raise
         except (OSError, PermissionError, NotImplementedError, EOFError, BrokenProcessPool) as exc:
             logger.warning("Parallel config campaign unavailable, falling back to serial execution: %s", exc)
             parallel_fallback_reason = format_parallel_fallback_reason(exc)
             mode = "serial"
         finally:
-            if progress_queue is not None:
-                while True:
-                    try:
-                        evt = progress_queue.get_nowait()
-                    except queue_mod.Empty:
-                        break
-                    except Exception:
-                        break
-                    if batch_progress_callback is not None:
-                        try:
-                            batch_progress_callback(dict(evt or {}))
-                        except Exception as exc:
-                            _raise_if_cancellation(exc)
-                            logger.warning(
-                                "Disabling config campaign progress callback after runtime error: %s", exc
-                            )
-                            batch_progress_callback = None
-            if manager is not None:
-                try:
-                    manager.shutdown()
-                except Exception:
-                    pass
-            restore_env_vars(thread_env_prev)
-            restore_hierarchical_worker_env(hierarchy_env_prev)
+            try:
+                _unused_step_callback, batch_progress_callback = _drain_parallel_progress_events(
+                    progress_queue,
+                    step_callback=None,
+                    batch_progress_callback=batch_progress_callback,
+                    callback_label="config campaign",
+                )
+            finally:
+                _shutdown_campaign_transport(manager, thread_env_prev, hierarchy_env_prev)
     if mode != "parallel" or len(tasks) <= 1:
         mode = "serial"
         completed_indices = {int(item.get("index", -1)) for item in results}

@@ -49,6 +49,28 @@ def test_pad_rotation_geodetic_normal_and_air():
     np.testing.assert_allclose(relative, np.zeros(3), atol=1e-10)
 
 
+def test_program_boundaries_do_not_create_roundoff_steps(tmp_path):
+    p = altered(tmp_path, cutoff_s=1.25, dt_s=0.1, program=[[0, 90, 1], [1, 90, 0.5], [1.25, 85, 1]])
+    samples = p.run()["samples"]
+    assert len(samples) == 13
+    assert samples[9]["elapsed_s"] == samples[10]["step_start_s"] == 1.0
+    assert samples[9]["throttle"] == 1 and samples[10]["throttle"] == 0.5
+    assert samples[-1]["elapsed_s"] == 1.25
+
+
+def test_program_rejects_boolean_commands(tmp_path):
+    with pytest.raises(ValueError, match="program"):
+        altered(tmp_path, cutoff_s=1.0, program=[[0, 90, True], [1, 90, 0]])
+
+
+def test_vacuum_handoff_excludes_the_atmosphere_table_endpoint():
+    p = MarsAscentProblem(ASCENT)
+    ceiling = p.flight.atmosphere.heights[-1]
+    for height in (ceiling, ceiling + 5e-10, ceiling + 1e-6):
+        sample = p.flight.atmosphere.sample([p.flight.a + height, 0, 0])
+        assert p.cutoff_above_atmosphere({"altitude_km": height}) == (not sample.within_domain)
+
+
 def test_single_stage_exhaustion_is_off_grid_and_weak_launch_fails(tmp_path):
     vehicle = dict(
         payload_mass_kg=100,
@@ -154,6 +176,13 @@ def test_orbit_design_replays_and_reports_infeasible(tmp_path):
     path.write_text(json.dumps(design))
     assert not fit_insertion(path, tmp_path / "infeasible.json")["converged"]
     assert not (tmp_path / "infeasible.json").exists()
+
+
+def test_climate_import_rejects_truncated_header(tmp_path):
+    thermal = tmp_path / "thermal.txt"
+    thermal.write_text("### MCD_v6.2 synthetic test\n")
+    with pytest.raises(ValueError, match="MCD"):
+        import_column(thermal, tmp_path / "wind.txt")
 
 
 def test_climate_import_wind_sound_speed_and_site_identity(tmp_path):

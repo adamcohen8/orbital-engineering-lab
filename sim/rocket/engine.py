@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from math import ulp
 
 import numpy as np
 
+from sim.aero.core import AeroState
 from sim.dynamics.attitude.rigid_body import propagate_attitude_exponential_map
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
@@ -194,6 +196,8 @@ class RocketAscentSimulator:
     guidance: RocketGuidanceLaw
 
     def __post_init__(self) -> None:
+        if self.sim_cfg.aero.coefficient_table is not None and self.sim_cfg.use_stagewise_aero_geometry:
+            raise ValueError("coefficient_table requires use_stagewise_aero_geometry=False")
         self.gear_model = None
         if self.vehicle_cfg.landing_gear is not None:
             if self.sim_cfg.touchdown is None or self.sim_cfg.touchdown.contact_height_m != 0.0:
@@ -238,6 +242,11 @@ class RocketAscentSimulator:
 
     def _resolve_aero_config_for_stage(self, stage_i: int) -> RocketAeroConfig:
         cfg = self.sim_cfg.aero
+        # A table owns its reference area, lengths and moment reference.  Do
+        # not rescale those dimensions with the stage geometry used by the
+        # legacy parametric rocket model.
+        if cfg.coefficient_table is not None:
+            return cfg
         if not cfg.enabled:
             return cfg
         idx = int(_clip_scalar(stage_i, 0, len(self._stage_ref_length_m) - 1))
@@ -298,9 +307,13 @@ class RocketAscentSimulator:
         return state
 
     def run(self, state0: RocketState | None = None) -> RocketSimResult:
+        from sim.resource_limits import _planned_step_count
+
         state = self.initial_state() if state0 is None else state0.copy()
         dt = self.sim_cfg.dt_s
-        steps = int(np.ceil(self.sim_cfg.max_time_s / dt))
+        steps = _planned_step_count(self.sim_cfg.max_time_s, dt)
+        start_time = state.t_s
+        frame_context = frame_context_from_environment(self.sim_cfg.atmosphere_env)
 
         t = np.zeros(steps + 1)
         r = np.zeros((steps + 1, 3))
@@ -331,7 +344,7 @@ class RocketAscentSimulator:
         terminated_early = False
         termination_reason = None
         termination_time = None
-        insertion_hold_counter = 0.0
+        hold_start_s = None
         hold_needed = self.sim_cfg.insertion_hold_time_s
 
         def _record_sample(idx: int, sample_state: RocketState) -> None:
@@ -345,11 +358,7 @@ class RocketAscentSimulator:
             lat_now, lon_now, alt_now = _geodetic_state_from_eci(
                 sample_state.position_eci_km,
                 sample_state.t_s,
-                jd_utc_start=self.sim_cfg.atmosphere_env.get("jd_utc_start"),
-                frame_context=(
-                    frame_context_from_environment(self.sim_cfg.atmosphere_env)
-                    if self.sim_cfg.touchdown is not None else None
-                ),
+                frame_context=frame_context,
             )
             alt[idx] = float(
                 alt_now
@@ -364,17 +373,23 @@ class RocketAscentSimulator:
             sma[idx] = a_km
             ecc[idx] = e_k
 
-        for k in range(steps + 1):
-            _record_sample(k, state)
-            if k == steps:
-                break
-
+        _record_sample(0, state)
+        for k in range(steps):
             cmd = self.guidance.command(state, self.sim_cfg, self.vehicle_cfg)
             throttle = _clamp(float(cmd.throttle), 0.0, 1.0)
-            interval = dt if self.gear_model is None else min(dt, self.sim_cfg.max_time_s - k * dt)
+            # Use the run-relative grid for both the final partial interval
+            # and insertion dwell. Adding decimal steps to an absolute epoch
+            # can otherwise shift insertion by an entire guidance period.
+            elapsed = self.sim_cfg.max_time_s if k == steps - 1 else (k + 1) * dt
+            interval = elapsed - k * dt if k == steps - 1 else dt
+            endpoint = start_time + elapsed
+            if endpoint <= state.t_s or not np.isfinite(endpoint):
+                raise ValueError("Rocket interval must advance the clock to a finite endpoint.")
             trial = self.step(state, cmd, dt_s=interval)
             touchdown = self.resolve_touchdown(state, trial, cmd)
             state = trial if touchdown is None else touchdown.state
+            if touchdown is None:
+                state.t_s = endpoint
             _record_sample(k + 1, state)
             sample_idx = k + 1
             thr_cmd[sample_idx] = throttle
@@ -403,12 +418,7 @@ class RocketAscentSimulator:
                     self.sim_cfg.use_wgs84_geodesy and impact_radius_km == EARTH_RADIUS_KM
                 )
                 if touchdown is None and use_wgs84_surface:
-                    _, _, alt_check = _geodetic_state_from_eci(
-                        state.position_eci_km,
-                        state.t_s,
-                        jd_utc_start=self.sim_cfg.atmosphere_env.get("jd_utc_start"),
-                    )
-                    impact = bool(alt_check <= 0.0)
+                    impact = bool(alt[sample_idx] <= 0.0)
                 if impact:
                     terminated_early = True
                     termination_reason = "earth_impact" if touchdown is None else touchdown.termination_reason
@@ -448,20 +458,13 @@ class RocketAscentSimulator:
                     )
 
             # insertion criterion: altitude near target and low eccentricity while coasting.
-            _, _, alt_ins = _geodetic_state_from_eci(
-                state.position_eci_km,
-                state.t_s,
-                jd_utc_start=self.sim_cfg.atmosphere_env.get("jd_utc_start"),
-            )
-            alt_compare = float(
-                alt_ins if self.sim_cfg.use_wgs84_geodesy else _norm3(state.position_eci_km) - EARTH_RADIUS_KM
-            )
+            alt_compare = alt[sample_idx]
             near_alt = abs(alt_compare - self.sim_cfg.target_altitude_km) <= self.sim_cfg.target_altitude_tolerance_km
-            _, e_now = _orbital_elements_basic(state.position_eci_km, state.velocity_eci_km_s, EARTH_MU_KM3_S2)
-            low_e = e_now <= self.sim_cfg.target_eccentricity_max
+            low_e = ecc[sample_idx] <= self.sim_cfg.target_eccentricity_max
             if near_alt and low_e and state.active_stage_index >= len(self._stage_dry):
-                insertion_hold_counter += dt
-                if insertion_hold_counter >= hold_needed:
+                if hold_start_s is None:
+                    hold_start_s = k * dt
+                if elapsed - hold_start_s >= hold_needed - ulp(elapsed):
                     inserted = True
                     insertion_time = state.t_s
                     # truncate arrays
@@ -499,7 +502,7 @@ class RocketAscentSimulator:
                         landing_gear=gear_evidence(state) if self.gear_model else None,
                     )
             else:
-                insertion_hold_counter = 0.0
+                hold_start_s = None
 
         return RocketSimResult(
             time_s=t,
@@ -537,10 +540,16 @@ class RocketAscentSimulator:
     def step(self, state: RocketState, command: GuidanceCommand, dt_s: float | None = None) -> RocketState:
         """Public single-step API for external scenario orchestrators."""
         h = float(self.sim_cfg.dt_s if dt_s is None else dt_s)
+        if not np.isfinite(h) or h <= 0.0:
+            if self.gear_model is not None:
+                raise ValueError("Rocket landing step duration must be finite and positive.")
+            raise ValueError("Rocket step duration must be finite and positive.")
+        if not np.isfinite(state.t_s + h) or state.t_s + h <= state.t_s:
+            raise ValueError("Rocket interval must advance the clock to a finite endpoint.")
+        if not np.isfinite(float(command.throttle)):
+            raise ValueError("Rocket throttle must be finite.")
         throttle = _clamp(float(command.throttle), 0.0, 1.0)
         if self.gear_model is not None:
-            if not np.isfinite(h) or h <= 0.0:
-                raise ValueError("Rocket landing step duration must be finite and positive.")
             return advance_landing(self, state, command, throttle, h)
         if command.landing_gear_commands:
             raise ValueError("Landing gear commands require configured landing gear.")
@@ -685,14 +694,25 @@ class RocketAscentSimulator:
                 t_s=s.t_s, sim_cfg=self.sim_cfg, state=s,
             )
         v_rel_eci_m_s, wind_eci_m_s = air_velocity
-        v_rel_body_m_s = c_bn @ v_rel_eci_m_s
-        if (self.sim_cfg.enable_drag or self.sim_cfg.aero.enabled) and not atmos.get("vacuum", False):
-            speed_m_s = float(_norm3(v_rel_eci_m_s))
-            last_q_dyn = 0.5 * float(atmos["density_kg_m3"]) * speed_m_s * speed_m_s
-            sound_speed_m_s = float(max(float(atmos.get("sound_speed_m_s", 0.0)), 1e-9))
-            last_mach = speed_m_s / sound_speed_m_s
+        in_atmosphere = not atmos.get("vacuum", False)
+        if in_atmosphere and (self.sim_cfg.enable_drag or self.sim_cfg.aero.enabled):
             last_wind_body_m_s = c_bn @ wind_eci_m_s
-        if self.sim_cfg.aero.enabled and not atmos.get("vacuum", False):
+        table = self.sim_cfg.aero.coefficient_table
+        if in_atmosphere and table is not None:
+            # Use the same wind and atmosphere sample as rocket navigation.
+            flow = AeroState.from_air_velocity(float(atmos["density_kg_m3"]), v_rel_eci_m_s)
+            table_loads = table.evaluate_flow(s, flow, float(atmos["sound_speed_m_s"]))
+            accel_aero_eci_km_s2 = table_loads.force_eci_n / max(mass_for_forces_kg, 1e-9) / 1e3
+            torque_aero_body_nm = table_loads.torque_body_nm
+            last_q_dyn = table_loads.pressure_pa
+            last_mach = table_loads.mach
+            last_alpha_deg = table_loads.alpha_deg
+            last_beta_deg = table_loads.beta_deg
+            last_cd = float(table_loads.coefficients[1])
+            last_aero_force_n = float(_norm3(table_loads.force_eci_n))
+            last_aero_moment_nm = float(_norm3(torque_aero_body_nm))
+        elif in_atmosphere and self.sim_cfg.aero.enabled:
+            v_rel_body_m_s = c_bn @ v_rel_eci_m_s
             aero_state = compute_aero_state(
                 rho_kg_m3=float(atmos["density_kg_m3"]),
                 pressure_pa=ambient_pressure_pa,
@@ -715,12 +735,16 @@ class RocketAscentSimulator:
             torque_aero_body_nm = loads.moment_body_nm
             last_q_dyn = float(loads.state.dynamic_pressure_pa)
             last_mach = float(loads.state.mach)
-            last_wind_body_m_s = c_bn @ wind_eci_m_s
             last_alpha_deg = float(np.rad2deg(loads.state.alpha_rad))
             last_beta_deg = float(np.rad2deg(loads.state.beta_rad))
             last_cd = float(loads.drag_coefficient)
             last_aero_force_n = float(_norm3(loads.force_body_n))
             last_aero_moment_nm = float(_norm3(loads.moment_body_nm))
+        elif in_atmosphere and self.sim_cfg.enable_drag:
+            speed_m_s = float(_norm3(v_rel_eci_m_s))
+            last_q_dyn = 0.5 * float(atmos["density_kg_m3"]) * speed_m_s * speed_m_s
+            sound_speed_m_s = float(max(float(atmos.get("sound_speed_m_s", 0.0)), 1e-9))
+            last_mach = speed_m_s / sound_speed_m_s
 
         x_orbit = np.empty(6, dtype=float)
         x_orbit[:3] = s.position_eci_km

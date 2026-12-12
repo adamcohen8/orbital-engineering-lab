@@ -161,6 +161,29 @@ def test_directed_link_artifact_tamper_fails_receipt_check(
         build_mission_scheduling_problem_from_sources(_plan(root), base_dir=root)
 
 
+@pytest.mark.parametrize("mutation", ["problem", "duration", "bytes", "target"])
+def test_collection_bound_to_normalized_problem_and_duration(
+    generated_chain: Path, tmp_path: Path, mutation: str
+) -> None:
+    root = _copy_chain(generated_chain, tmp_path / "chain")
+    path = root / "generated_sources/sat-a_collection.json"
+    evidence = json.loads(path.read_text(encoding="utf-8"))
+    candidate = evidence["opportunity_candidates"][0]
+    task = evidence["task_opportunities"][0]
+    if mutation == "problem":
+        evidence["normalized_problem"]["target"]["latitude_deg"] += 1.0
+    elif mutation == "duration":
+        candidate["collection_duration_s"] = task["objective_value"] = 1.0
+    elif mutation == "bytes":
+        candidate["generated_data_bytes"] = task["storage_delta_bytes"] = 1.0
+    else:
+        task["target_id"] = "OTHER"
+    path.write_text(json.dumps(evidence), encoding="utf-8")
+
+    with pytest.raises(MissionSchedulingError, match="Collection"):
+        build_mission_scheduling_problem_from_sources(_plan(root), base_dir=root)
+
+
 def test_directed_link_semantic_identity_is_recomputed_from_retained_evidence(
     generated_chain: Path, tmp_path: Path
 ) -> None:

@@ -747,7 +747,7 @@ def _relative_transition_cache(
         elif unique_times.size and float(unique_times[0]) < 0.0:
             observed_method = "direct"
             fallback_reason = "negative_epoch_requires_direct_evaluation"
-        elif not _chief_matches_validated_sequential_envelope(chief_initial_state_eci_km_s):
+        elif not _chief_matches_validated_sequential_envelope(chief_initial_state_eci_km_s, mu_km3_s2=mu_km3_s2):
             observed_method = "direct"
             fallback_reason = "outside_validated_sequential_chief_envelope"
         elif not _epochs_match_validated_sequential_envelope(unique_times, integration_substep_s):
@@ -866,6 +866,8 @@ def _epochs_match_validated_sequential_envelope(
 
 def _chief_matches_validated_sequential_envelope(
     chief_initial_state_eci_km_s: np.ndarray | None,
+    *,
+    mu_km3_s2: float = EARTH_MU_KM3_S2,
 ) -> bool:
     if chief_initial_state_eci_km_s is None:
         return False
@@ -873,7 +875,7 @@ def _chief_matches_validated_sequential_envelope(
         elements = rv_to_coe_eci(
             np.asarray(chief_initial_state_eci_km_s, dtype=float).reshape(6)[:3],
             np.asarray(chief_initial_state_eci_km_s, dtype=float).reshape(6)[3:],
-            mu_km3_s2=EARTH_MU_KM3_S2,
+            mu_km3_s2=float(mu_km3_s2),
         )
     except (TypeError, ValueError, FloatingPointError):
         return False

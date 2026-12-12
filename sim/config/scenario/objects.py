@@ -219,7 +219,7 @@ def _parse_agent_section(
     if resolved_kind != "rocket" and d.get("guidance") is not None:
         raise ValueError(
             f"Section '{role}.guidance' is no longer supported. "
-            "Use mission_objectives for mission logic and orbit_control/attitude_control for controllers."
+            "Move goals into flight_software.mission_load and select a flight_software stack."
         )
     base_guidance = d.get("base_guidance")
     legacy_guidance = d.get("guidance")
@@ -233,6 +233,8 @@ def _parse_agent_section(
         legacy_fields = tuple(
             field
             for field in (
+                "base_guidance",
+                "guidance_modifiers",
                 "orbit_control",
                 "attitude_control",
                 "mission_strategy",
@@ -279,8 +281,10 @@ def _parse_agent_section(
         )
         if not any(mapping.get(key) not in (None, "") for mapping, keys in sources for key in keys):
             raise ValueError(f"{role}.specs.thermal.area_mode=geometry requires a geometry profile")
-    if (thermal.get("enabled") or power.get("enabled")) and (
-        resolved_kind != "satellite" or propagation_method == "general"
+    if resolved_kind == "rocket" and thermal.get("enabled") and "network" not in thermal:
+        raise ValueError(f"{role}: rocket thermal resources require a thermal network")
+    if resolved_kind == "satellite" and propagation_method == "general" and (
+        thermal.get("enabled") or power.get("enabled")
     ):
         raise ValueError(f"{role}: spacecraft resources require an ONP satellite")
     enabled = _parse_bool(d.get("enabled", resolved_default_enabled), f"{role}.enabled")
@@ -428,6 +432,26 @@ def _parse_initial_state_section(value: Any, role: str) -> dict[str, Any]:
         missing = sorted(required - set(state))
         if missing:
             raise ValueError(f"{path} launch state is missing: {', '.join(missing)}.")
+        for key in ("launch_lat_deg", "launch_lon_deg", "launch_alt_km", "launch_azimuth_deg"):
+            if key in state:
+                coordinate = _parse_float(state[key], f"{path}.{key}")
+                if key == "launch_lat_deg" and not -90.0 <= coordinate <= 90.0:
+                    raise ValueError(f"{path}.{key} must be between -90 and 90.")
+    else:
+        for key in ("launch_lon_deg", "launch_alt_km", "launch_azimuth_deg"):
+            if key in state:
+                raise ValueError(f"{path}.{key} is only valid with launch_lat_deg.")
+    if form == "cr3bp_rotating":
+        rotating_path = f"{path}.cr3bp_rotating"
+        rotating = state[form]
+        _reject_unknown_fields(rotating, rotating_path, {"state", "state_km_s"})
+        if len(rotating) != 1:
+            raise ValueError(f"{rotating_path} requires exactly one of state_km_s or state.")
+        key, vector = next(iter(rotating.items()))
+        if not isinstance(vector, (list, tuple)) or len(vector) != 6:
+            raise ValueError(f"{rotating_path}.{key} must be a length-6 finite numeric list.")
+        for index, component in enumerate(vector):
+            _parse_float(component, f"{rotating_path}.{key}[{index}]")
     if form == "default_circular_earth" and not _parse_bool(
         state.get("default_circular_earth"), f"{path}.default_circular_earth"
     ):

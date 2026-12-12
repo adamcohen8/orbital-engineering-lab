@@ -122,6 +122,11 @@ class AttitudeActuator(Actuator):
     _wheel_native_prepared: bytes | None = field(default=None, init=False, repr=False)
 
     def apply(self, command: Command, limits: dict, dt_s: float) -> Command:
+        applied, _ = self._apply_with_allocation(command, dt_s)
+        return applied
+
+    def _apply_with_allocation(self, command: Command, dt_s: float) -> tuple[Command, np.ndarray | None]:
+        """Return the output and the primary devices' share of requested torque."""
         dt_s = float(dt_s)
         if not np.isfinite(dt_s):
             raise ValueError("dt_s must be finite")
@@ -189,11 +194,12 @@ class AttitudeActuator(Actuator):
 
         torque = (allocated_torque if has_primary_device else requested_torque) + auxiliary_torque
 
-        return Command(
+        applied = Command(
             thrust_eci_km_s2=np.array(command.thrust_eci_km_s2, dtype=float),
             torque_body_nm=torque,
             mode_flags=mode_flags,
         )
+        return applied, allocated_torque if has_primary_device else None
 
     @staticmethod
     def _as_vector(value: np.ndarray | float | None, n: int, default: float = 0.0) -> np.ndarray:
@@ -302,6 +308,8 @@ class AttitudeActuator(Actuator):
             tau_cmd = np.array(wheel_torque_mode_flag, dtype=float).reshape(-1)
             if tau_cmd.size != n_wheels:
                 tau_cmd = -self._wheel_allocator_pinv @ np.array(torque_body_cmd_nm, dtype=float).reshape(3)
+            elif not np.all(np.isfinite(tau_cmd)):
+                raise ValueError("wheel_torque_cmd_nm must contain finite values.")
         else:
             tau_cmd = -self._wheel_allocator_pinv @ np.array(torque_body_cmd_nm, dtype=float).reshape(3)
         tau_cmd = np.clip(tau_cmd, -max_torque_nm, max_torque_nm)
@@ -339,20 +347,14 @@ class AttitudeActuator(Actuator):
             tau_fric = viscous_nms * omega + coulomb_nm * np.sign(omega)
             tau_net = tau_motor_eff - tau_fric
 
-            # Prevent driving further into momentum saturation.
+            # Block outward torque only at an existing limit. An unsaturated
+            # wheel can still accept part of the impulse before reaching it.
             h_now = j_kg_m2 * omega
-            sat_hi = (h_now >= (max_momentum_nms - 1e-12)) & (tau_net > 0.0)
-            sat_lo = (h_now <= (-max_momentum_nms + 1e-12)) & (tau_net < 0.0)
-            sat_h = sat_hi | sat_lo
-            tau_net[sat_h] = 0.0
-            tau_motor_eff[sat_h] = tau_fric[sat_h]
-
-            omega_prop = omega + dt_s * (tau_net / j_kg_m2)
-            sat_speed_hi = (omega_prop >= max_speed_rad_s) & (tau_net > 0.0)
-            sat_speed_lo = (omega_prop <= -max_speed_rad_s) & (tau_net < 0.0)
-            sat_speed = sat_speed_hi | sat_speed_lo
-            tau_net[sat_speed] = 0.0
-            tau_motor_eff[sat_speed] = tau_fric[sat_speed]
+            sat_hi = ((h_now >= max_momentum_nms) | (omega >= max_speed_rad_s)) & (tau_net > 0.0)
+            sat_lo = ((h_now <= -max_momentum_nms) | (omega <= -max_speed_rad_s)) & (tau_net < 0.0)
+            saturated = sat_hi | sat_lo
+            tau_net[saturated] = 0.0
+            tau_motor_eff[saturated] = tau_fric[saturated]
             omega_next = omega + dt_s * (tau_net / j_kg_m2)
             omega_next = np.clip(omega_next, -max_speed_rad_s, max_speed_rad_s)
             h_next = np.clip(j_kg_m2 * omega_next, -max_momentum_nms, max_momentum_nms)
@@ -436,15 +438,17 @@ class AttitudeActuator(Actuator):
         momentum = self._as_vector(cmg.momentum_nms, 3, default=0.0)
         rate_limit = self._as_vector(cmg.gimbal_rate_limit_rad_s, 3, default=np.inf)
         gimbal_torque_cap = np.zeros(3, dtype=float)
-        finite_rate = np.isfinite(rate_limit)
-        gimbal_torque_cap[finite_rate] = np.abs(momentum[finite_rate] * rate_limit[finite_rate])
-        gimbal_torque_cap[~finite_rate & (np.abs(momentum) > 0.0)] = np.inf
+        # A locked axis or stationary rotor has zero authority, even when
+        # the other parameter uses the unlimited (+inf) setting.
+        active = (momentum != 0.0) & (rate_limit != 0.0)
+        gimbal_torque_cap[active] = np.abs(momentum[active] * rate_limit[active])
         cap = np.minimum(np.abs(max_torque), gimbal_torque_cap)
         target = np.clip(np.array(torque_body_cmd_nm, dtype=float).reshape(3), -cap, cap)
         tau_s = float(max(cmg.torque_time_constant_s, 0.0))
         if dt_s > 0.0 and tau_s > 0.0:
             alpha = float(np.clip(dt_s / tau_s, 0.0, 1.0))
             target = self.cmg_torque_nm + alpha * (target - self.cmg_torque_nm)
+            target = np.clip(target, -cap, cap)
         self.cmg_torque_nm = target.copy()
         return target, {
             "cmg_torque_body_nm": target.tolist(),
@@ -461,8 +465,9 @@ class AttitudeActuator(Actuator):
             else np.array(h_body_nms, dtype=float).reshape(3)
         )
         h_norm = float(np.linalg.norm(h_body))
-        max_h = np.array(self.reaction_wheels.max_momentum_nms, dtype=float).reshape(-1)
-        threshold = float(np.clip(desat.momentum_fraction_threshold, 0.0, 1.0)) * float(np.linalg.norm(max_h))
+        max_h = self._as_vector(self.reaction_wheels.max_momentum_nms, self.wheel_momentum_wheels_nms.size)
+        fraction = float(np.clip(desat.momentum_fraction_threshold, 0.0, 1.0))
+        threshold = fraction * float(np.linalg.norm(max_h)) if fraction > 0.0 else 0.0
         if h_norm <= threshold or h_norm <= 0.0:
             return np.zeros(3, dtype=float), {
                 "wheel_desaturation_active": False,

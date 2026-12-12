@@ -321,6 +321,18 @@ using supplied PV. Callers must supply `max_gap_s`; extrapolation and bridging
 declared discontinuities fail. Exact samples are preserved. Interpolation does
 not claim accuracy between samples without independent evidence.
 
+The neutral `sim.trajectory` owner supplies the same Hermite kernel and the
+event record used by analysis and review-derived products. An impulsive event
+retains both pre-event and post-event ECI PV; the saved sample is post-event,
+and an event-aware history selects the incoming state with `side="left"` and
+the saved state with `side="right"`. Delta-v is recorded in m/s while PV
+velocity is km/s, and the owner validates that conversion before accepting the
+event. Continuous histories keep the established
+`oel.spacecraft_power_history.v1` payload shape. A data-IO sampler remains
+strict about declared discontinuities and explicit `max_gap_s`: it refuses a
+query that would manufacture an unrecorded arc rather than silently bridging
+it.
+
 `sim.dynamics.ephemeris_replay.PrescribedTrajectoryDynamics` implements the
 standard `DynamicsModel.step` interface for explicit Python engine composition.
 It requires Earth/EME2000, a declared simulation epoch, matching initial state

@@ -76,6 +76,97 @@ _LEGACY_PLANETARY_THRUST_SQL = _PLANETARY_THRUST_ENVIRONMENT + (
     "JOIN environment e USING (origin_center_id, inertial_axes) ORDER BY t.object_id, t.sample_index"
 )
 
+_ATMOSPHERIC_RESOURCE_FIELDS = (
+    "atmospheric_heat_rate_w_m2",
+    "atmospheric_heat_w",
+    "atmospheric_heat_energy_j",
+    "atmospheric_heat_load_j_m2",
+)
+
+_THERMAL_FACE_FIELDS = (
+    "area_m2",
+    "applied_flux_w_m2",
+    "applied_heat_w",
+    "applied_heat_energy_j",
+    "atmospheric_heat_w",
+    "atmospheric_heat_energy_j",
+)
+
+
+def _resource_atmospheric_query_sql(name: str, columns: set[str]) -> str:
+    """Build an additive atmospheric-resource query for old review tables.
+
+    OEL 1.x review stores may retain ``spacecraft_resources`` without the
+    trajectory-heating columns.  Selecting NULL for an absent optional field
+    lets the named query remain discoverable without pretending that a value
+    was recorded.
+    """
+
+    if name == "spacecraft_atmospheric_heating_timeline":
+        fields = ["object_id", "time_s"]
+        fields.extend(
+            field if field in columns else f"NULL AS {field}"
+            for field in _ATMOSPHERIC_RESOURCE_FIELDS
+        )
+        return (
+            "SELECT " + ", ".join(fields)
+            + " FROM spacecraft_resources ORDER BY object_id, time_s"
+        )
+    aggregates = [
+        "object_id",
+        "COUNT(*) AS samples",
+        "MIN(time_s) AS first_time_s",
+        "MAX(time_s) AS last_time_s",
+    ]
+    for field, alias, fn in (
+        ("atmospheric_heat_rate_w_m2", "maximum_atmospheric_heat_rate_w_m2", "MAX"),
+        ("atmospheric_heat_w", "maximum_atmospheric_heat_w", "MAX"),
+        ("atmospheric_heat_energy_j", "final_atmospheric_heat_energy_j", "MAX"),
+        ("atmospheric_heat_load_j_m2", "final_atmospheric_heat_load_j_m2", "MAX"),
+    ):
+        aggregates.append(
+            f"{fn}({field}) AS {alias}" if field in columns else f"NULL AS {alias}"
+        )
+    return (
+        "SELECT " + ", ".join(aggregates)
+        + " FROM spacecraft_resources GROUP BY object_id ORDER BY object_id"
+    )
+
+
+def _thermal_face_query_sql(name: str, columns: set[str]) -> str:
+    """Keep named face queries readable against pre-coupling stores."""
+
+    if name == "spacecraft_thermal_face_timeline":
+        fields = ["object_id", "time_s", "face_id"]
+        fields.extend(
+            field if field in columns else f"NULL AS {field}"
+            for field in _THERMAL_FACE_FIELDS
+        )
+        return (
+            "SELECT " + ", ".join(fields)
+            + " FROM spacecraft_thermal_faces ORDER BY object_id, face_id, time_s"
+        )
+    fields = [
+        "object_id", "face_id", "COUNT(*) AS samples",
+        "MIN(time_s) AS first_time_s", "MAX(time_s) AS last_time_s",
+    ]
+    for field, alias, fn in (
+        ("area_m2", "minimum_area_m2", "MIN"),
+        ("area_m2", "maximum_area_m2", "MAX"),
+        ("applied_flux_w_m2", "maximum_applied_flux_w_m2", "MAX"),
+        ("applied_heat_w", "maximum_applied_heat_w", "MAX"),
+        ("applied_heat_energy_j", "maximum_applied_heat_energy_j", "MAX"),
+        ("atmospheric_heat_w", "maximum_atmospheric_heat_w", "MAX"),
+        ("atmospheric_heat_energy_j", "maximum_atmospheric_heat_energy_j", "MAX"),
+    ):
+        fields.append(
+            f"{fn}({field}) AS {alias}" if field in columns else f"NULL AS {alias}"
+        )
+    return (
+        "SELECT " + ", ".join(fields)
+        + " FROM spacecraft_thermal_faces GROUP BY object_id, face_id ORDER BY object_id, face_id"
+    )
+
 
 @dataclass(frozen=True)
 class SavedReviewQuery:
@@ -100,6 +191,27 @@ class SavedReviewQuery:
 
     def for_workspace(self, workspace: ReviewWorkspace) -> SavedReviewQuery:
         """Include the recorded frame on named state queries when available."""
+        if self.name in {
+            "spacecraft_atmospheric_heating_extrema",
+            "spacecraft_atmospheric_heating_timeline",
+        } and "spacecraft_resources" in workspace.tables():
+            available = {
+                str(item["name"])
+                for item in workspace.table_columns().get("spacecraft_resources", [])
+            }
+            return replace(
+                self,
+                sql=_resource_atmospheric_query_sql(self.name, available),
+            )
+        if self.name in {
+            "spacecraft_thermal_face_extrema",
+            "spacecraft_thermal_face_timeline",
+        } and "spacecraft_thermal_faces" in workspace.tables():
+            available = {
+                str(item["name"])
+                for item in workspace.table_columns().get("spacecraft_thermal_faces", [])
+            }
+            return replace(self, sql=_thermal_face_query_sql(self.name, available))
         if self.name in {"passive_final_state", "object_final_state", "object_state_first_last"}:
             if "planetary_state" in workspace.tables():
                 return replace(
@@ -911,6 +1023,87 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
         allow_empty=True,
         max_vm_steps=750_000,
     ),
+    "spacecraft_resource_event_timeline": SavedReviewQuery(
+        name="spacecraft_resource_event_timeline",
+        description="Sparse resource-control, limit, activity, and thermal event records by object and time.",
+        sql=(
+            "SELECT object_id, time_s, event_id, kind, phase, status, reason, component_id, "
+            "activity_id, load_id, value, units, detail_json FROM resource_events "
+            "ORDER BY object_id, time_s, record_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_resource_load_timeline": SavedReviewQuery(
+        name="spacecraft_resource_load_timeline",
+        description="Requested, enabled, served, unmet, and heat-producing resource loads by activity.",
+        sql=(
+            "SELECT object_id, time_s, interval_start_s, activity_id, load_id, component_id, kind, requested_w, enabled_w, "
+            "served_w, unmet_w, withheld_w, heat_w, priority, requested_energy_j, enabled_energy_j, "
+            "served_energy_j, unmet_energy_j, withheld_energy_j, status, reason, detail_json FROM resource_loads "
+            "ORDER BY object_id, time_s, record_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_resource_limit_timeline": SavedReviewQuery(
+        name="spacecraft_resource_limit_timeline",
+        description="Resource operating limits, values, margins, and dispositions by component.",
+        sql=(
+            "SELECT object_id, time_s, limit_id, component_id, metric, value, lower, upper, margin, units, "
+            "status, reason, detail_json FROM resource_limits ORDER BY object_id, time_s, record_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_resource_activity_timeline": SavedReviewQuery(
+        name="spacecraft_resource_activity_timeline",
+        description="Planned versus realized spacecraft activity windows and resource disposition.",
+        sql=(
+            "SELECT object_id, time_s, activity_id, kind, status, reason, planned_start_s, planned_end_s, "
+            "actual_start_s, actual_end_s, requested_energy_j, served_energy_j, data_bytes, detail_json "
+            "FROM resource_activities ORDER BY object_id, time_s, record_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_resource_link_flow_timeline": SavedReviewQuery(
+        name="spacecraft_resource_link_flow_timeline",
+        description="Signed thermal-network link transfers and interval-integrated conductive energy.",
+        sql=(
+            "SELECT object_id, time_s, interval_start_s, source_node_id, target_node_id, link_id, direction, heat_w, "
+            "heat_energy_j, conductive_heat_w, units, detail_json FROM resource_link_flows "
+            "ORDER BY object_id, time_s, record_index"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_atmospheric_heating_extrema": SavedReviewQuery(
+        name="spacecraft_atmospheric_heating_extrema",
+        description=(
+            "Per-object sampled trajectory atmospheric heat-flux, absorbed-power, and cumulative-load extrema."
+        ),
+        sql=(
+            "SELECT object_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, MAX(time_s) AS last_time_s, "
+            "MAX(atmospheric_heat_rate_w_m2) AS maximum_atmospheric_heat_rate_w_m2, "
+            "MAX(atmospheric_heat_w) AS maximum_atmospheric_heat_w, "
+            "MAX(atmospheric_heat_energy_j) AS final_atmospheric_heat_energy_j, "
+            "MAX(atmospheric_heat_load_j_m2) AS final_atmospheric_heat_load_j_m2 "
+            "FROM spacecraft_resources GROUP BY object_id ORDER BY object_id"
+        ),
+        allow_empty=True,
+    ),
+    "spacecraft_atmospheric_heating_timeline": SavedReviewQuery(
+        name="spacecraft_atmospheric_heating_timeline",
+        description="Recorded trajectory atmospheric heat flux, absorbed power, energy, and load by object and epoch.",
+        sql=(
+            "SELECT object_id, time_s, atmospheric_heat_rate_w_m2, atmospheric_heat_w, "
+            "atmospheric_heat_energy_j, atmospheric_heat_load_j_m2 "
+            "FROM spacecraft_resources ORDER BY object_id, time_s"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
     "spacecraft_thermal_node_extrema": SavedReviewQuery(
         name="spacecraft_thermal_node_extrema",
         description="Per-node sampled temperature extrema and maximum radiated heat in watts.",
@@ -921,6 +1114,46 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
             "FROM spacecraft_thermal_nodes GROUP BY object_id, node_id ORDER BY object_id, node_id"
         ),
         allow_empty=True,
+    ),
+    "spacecraft_thermal_node_timeline": SavedReviewQuery(
+        name="spacecraft_thermal_node_timeline",
+        description=(
+            "Recorded thermal-node heat ledger by object, node identity, and saved epoch. "
+            "Optional stored/applied/peak fields are available through direct schema discovery."
+        ),
+        sql=(
+            "SELECT object_id, time_s, node_id, temperature_k, internal_heat_w, absorbed_heat_w, "
+            "conducted_heat_w, radiated_heat_w FROM spacecraft_thermal_nodes "
+            "ORDER BY object_id, node_id, time_s"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
+    ),
+    "spacecraft_thermal_face_extrema": SavedReviewQuery(
+        name="spacecraft_thermal_face_extrema",
+        description="Per-face applied heat-flux and accumulated heat extrema by object and face identity.",
+        sql=(
+            "SELECT object_id, face_id, COUNT(*) AS samples, MIN(time_s) AS first_time_s, "
+            "MAX(time_s) AS last_time_s, MIN(area_m2) AS minimum_area_m2, "
+            "MAX(area_m2) AS maximum_area_m2, MAX(applied_flux_w_m2) AS maximum_applied_flux_w_m2, "
+            "MAX(applied_heat_w) AS maximum_applied_heat_w, "
+            "MAX(applied_heat_energy_j) AS maximum_applied_heat_energy_j, "
+            "MAX(atmospheric_heat_w) AS maximum_atmospheric_heat_w, "
+            "MAX(atmospheric_heat_energy_j) AS maximum_atmospheric_heat_energy_j "
+            "FROM spacecraft_thermal_faces GROUP BY object_id, face_id ORDER BY object_id, face_id"
+        ),
+        allow_empty=True,
+    ),
+    "spacecraft_thermal_face_timeline": SavedReviewQuery(
+        name="spacecraft_thermal_face_timeline",
+        description="Recorded thermal-face area, applied flux, heat, and energy by object and face identity.",
+        sql=(
+            "SELECT object_id, time_s, face_id, area_m2, applied_flux_w_m2, applied_heat_w, "
+            "applied_heat_energy_j, atmospheric_heat_w, atmospheric_heat_energy_j "
+            "FROM spacecraft_thermal_faces ORDER BY object_id, face_id, time_s"
+        ),
+        allow_empty=True,
+        max_vm_steps=750_000,
     ),
     "ground_segment_contact_summary": SavedReviewQuery(
         name="ground_segment_contact_summary",

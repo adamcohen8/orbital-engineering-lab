@@ -96,6 +96,42 @@ def _compat_run_single_config(*args, **kwargs):
     return _ORIGINAL_RUN_SINGLE_CONFIG(*args, **kwargs)
 
 
+def _shutdown_campaign_transport(
+    manager: Any,
+    thread_env_prev: dict[str, str | None],
+    hierarchy_env_prev: dict[str, str | None],
+) -> None:
+    """Release process resources even when the last progress callback cancels."""
+    try:
+        if manager is not None:
+            try:
+                manager.shutdown()
+            except Exception:
+                pass
+    finally:
+        restore_env_vars(thread_env_prev)
+        restore_hierarchical_worker_env(hierarchy_env_prev)
+
+
+def _campaign_checkpoint_result(raw: dict[str, Any], iteration: int) -> dict[str, Any] | None:
+    """Accept complete current checkpoints and legacy unversioned results."""
+    if "checkpoint_version" in raw:
+        if type(raw["checkpoint_version"]) is not int or raw["checkpoint_version"] != 1:
+            return None
+        if "iteration" not in raw or "result" not in raw:
+            return None
+    if "iteration" in raw and (type(raw["iteration"]) is not int or raw["iteration"] != iteration):
+        return None
+    result = raw.get("result", raw)
+    if not isinstance(result, dict) or result.get("status", "completed") != "completed":
+        return None
+    if type(result.get("iteration")) is not int or result["iteration"] != iteration:
+        return None
+    if "checkpoint_version" in raw and not isinstance(result.get("summary"), dict):
+        return None
+    return dict(result)
+
+
 def _json_safe(value: Any) -> Any:
     if isinstance(value, dict):
         return {str(k): _json_safe(v) for k, v in value.items()}

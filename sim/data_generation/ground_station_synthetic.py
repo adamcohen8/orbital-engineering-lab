@@ -44,7 +44,7 @@ def truth_arc_tracking_network_from_ogp(
         jd_utc_start=float(truth.epoch_jd_utc),
         source="ground_station_synthetic",
     )
-    for idx, t_s in enumerate(np.arange(0.0, duration + 0.5 * spacing, spacing)):
+    for idx, t_s in enumerate(_station_times(duration, spacing)):
         jd = float(truth.epoch_jd_utc) + float(t_s) / DAY_S
         state = ogp_propagate_teme(truth, float(t_s) / 60.0)
         if state.error:
@@ -104,7 +104,7 @@ def truth_arc_tracking_network_from_eci_history(
     angle_sigma = _finite_float(angle_sigma_deg, name="angle_sigma_deg", minimum=0.0)
 
     truth = np.array(truth_history, dtype=float)
-    if truth.ndim != 2 or truth.shape[1] < 6:
+    if truth.ndim != 2 or not truth.shape[0] or truth.shape[1] < 6:
         raise ValueError("truth_history must be a two-dimensional array with at least six columns.")
     if not np.all(np.isfinite(truth)):
         raise ValueError("truth_history must contain only finite values.")
@@ -115,8 +115,10 @@ def truth_arc_tracking_network_from_eci_history(
         jd_utc_start=epoch,
         source="ground_station_synthetic",
     )
-    for idx, t_s in enumerate(np.arange(0.0, duration + 1.0e-12, spacing)):
-        sample_index = min(max(int(round(float(t_s) / step)), 0), truth.shape[0] - 1)
+    for idx, t_s in enumerate(_station_times(duration, spacing)):
+        sample_index = int(round(float(t_s) / step))
+        if sample_index >= truth.shape[0]:
+            raise ValueError("truth_history does not cover the requested station sampling times.")
         sample_time_s = float(sample_index) * step
         state = truth[sample_index, :6]
         lat_deg, lon_deg, _ = ecef_to_geodetic_deg_km(
@@ -136,6 +138,13 @@ def truth_arc_tracking_network_from_eci_history(
             )
         )
     return stations
+
+
+def _station_times(duration: float, spacing: float):
+    # Include an endpoint rounded by one floating-point step, never a
+    # nearest-cadence extension beyond a partial final interval.
+    count = math.floor(math.nextafter(duration / spacing, math.inf)) + 1
+    return (min(i * spacing, duration) for i in range(count))
 
 
 def ground_station_measurement_site(
@@ -298,6 +307,12 @@ def tle_element_comparison_payload(
     return {"elements": rows}
 
 
+def _tle_anomaly_field(mean_anomaly_deg: float) -> str:
+    anomaly = _finite_float(mean_anomaly_deg, name="mean_anomaly_deg") % 360.0
+    field = f"{anomaly:8.4f}"
+    return "  0.0000" if field == "360.0000" else field
+
+
 def tle_line2_with_mean_fields(
     line2: str,
     *,
@@ -306,8 +321,11 @@ def tle_line2_with_mean_fields(
 ) -> str:
     """Edit TLE line 2 mean fields and recompute its checksum."""
 
-    anomaly_field = f"{float(mean_anomaly_deg) % 360.0:8.4f}"
-    motion_field = f"{float(mean_motion_rev_per_day):11.8f}"
+    anomaly_field = _tle_anomaly_field(mean_anomaly_deg)
+    motion = _finite_float(mean_motion_rev_per_day, name="mean_motion_rev_per_day", positive=True)
+    motion_field = f"{motion:11.8f}"
+    if len(motion_field) != 11 or float(motion_field) == 0:
+        raise ValueError("mean_motion_rev_per_day cannot be represented in the TLE field.")
     updated = f"{line2[:43]}{anomaly_field}{line2[51:52]}{motion_field}{line2[63:]}"
     return with_tle_checksum(updated)
 

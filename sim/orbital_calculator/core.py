@@ -666,20 +666,24 @@ def rv_to_robust_elements(
     energy = 0.5 * speed * speed - mu / radius
     p = h_norm * h_norm / mu
 
-    semi_major_axis = None if abs(energy) <= ENERGY_PARABOLIC_TOL else -mu / (2.0 * energy)
-    if eccentricity < ECCENTRICITY_SINGULAR_TOL:
-        orbit_type = "circular"
-    elif abs(eccentricity - 1.0) <= 1.0e-6 or semi_major_axis is None:
+    # Eccentricity can round to one even when specific energy clearly
+    # distinguishes a bound orbit from an escape trajectory.
+    energy_tolerance = ENERGY_PARABOLIC_TOL * min(1.0, mu / radius)
+    semi_major_axis = None if abs(energy) <= energy_tolerance else -mu / (2.0 * energy)
+    if semi_major_axis is None:
         orbit_type = "parabolic"
-    elif eccentricity < 1.0:
-        orbit_type = "elliptical"
-    else:
+    elif energy > 0.0:
         orbit_type = "hyperbolic"
+    elif eccentricity < ECCENTRICITY_SINGULAR_TOL:
+        orbit_type = "circular"
+    else:
+        orbit_type = "elliptical"
 
     perigee_radius = p / (1.0 + eccentricity)
-    apogee_radius = p / (1.0 - eccentricity) if eccentricity < 1.0 else None
+    apogee_radius = None
     period_s = None
-    if semi_major_axis is not None and semi_major_axis > 0.0 and eccentricity < 1.0:
+    if semi_major_axis is not None and semi_major_axis > 0.0:
+        apogee_radius = 2.0 * semi_major_axis - perigee_radius
         period_s = 2.0 * pi * sqrt((semi_major_axis**3) / mu)
 
     inclination = degrees(float(np.arctan2(n_norm, h_vec[2])))
@@ -721,9 +725,9 @@ def rv_to_robust_elements(
 
     v_infinity = None
     turning_angle = None
-    if eccentricity > 1.0 and energy > 0.0:
+    if orbit_type == "hyperbolic":
         v_infinity = sqrt(2.0 * energy)
-        turning_angle = degrees(2.0 * float(np.arcsin(1.0 / eccentricity)))
+        turning_angle = degrees(2.0 * asin(1.0 / max(1.0, eccentricity)))
 
     notes: list[str] = []
     if is_circular:
@@ -1100,7 +1104,7 @@ def hohmann_rendezvous_wait_time(
         mu_km3_s2=mu_km3_s2,
         body_radius_km=body_radius_km,
     )
-    current_phase = _wrap_signed_degrees(current_phase_angle_deg)
+    current_phase = _wrap_signed_degrees(_finite(current_phase_angle_deg, "current_phase_angle_deg"))
     if abs(phase.relative_phase_rate_deg_s) <= 1.0e-15:
         wait_time = None
     elif phase.relative_phase_rate_deg_s > 0.0:
@@ -1281,6 +1285,8 @@ def sun_synchronous_inclination_from_altitude(
     p = a * (1.0 - e * e)
     target_rad_s = radians(target_precession) / 86400.0
     denominator = 1.5 * j2_value * n * (body_radius / p) ** 2
+    if denominator == 0.0:
+        raise ValueError("A nonzero J2 precession coefficient is required to determine an inclination.")
     cos_i = -target_rad_s / denominator
     if cos_i < -1.0 or cos_i > 1.0:
         raise ValueError("No first-order circular sun-synchronous inclination exists for this altitude.")
@@ -1384,8 +1390,8 @@ def hcw_intrack_drift_estimate(
     natural = hcw_natural_motion_from_altitude(altitude_km, mu_km3_s2=mu_km3_s2, body_radius_km=body_radius_km)
     duration = _nonnegative(duration_orbits, "duration_orbits") * natural.natural_motion_period_s
     nt = natural.mean_motion_rad_s * duration
-    radial_offset_km = float(radial_offset_m) / 1000.0
-    intrack_velocity_bias_km_s = float(intrack_velocity_bias_m_s) / 1000.0
+    radial_offset_km = _finite(radial_offset_m, "radial_offset_m") / 1000.0
+    intrack_velocity_bias_km_s = _finite(intrack_velocity_bias_m_s, "intrack_velocity_bias_m_s") / 1000.0
     radial_offset_drift_km = -6.0 * radial_offset_km * (nt - sin(nt))
     intrack_velocity_drift_km = ((4.0 * intrack_velocity_bias_km_s / natural.mean_motion_rad_s) * sin(nt)) - (
         3.0 * intrack_velocity_bias_km_s * duration
@@ -1412,7 +1418,7 @@ def circular_eclipse_estimate(
     body_radius_km: float = EARTH_RADIUS_KM,
 ) -> EclipseEstimateResult:
     circular = circular_orbit_from_altitude(altitude_km, mu_km3_s2=mu_km3_s2, body_radius_km=body_radius_km)
-    beta_abs = abs(float(beta_angle_deg))
+    beta_abs = abs(_finite(beta_angle_deg, "beta_angle_deg"))
     if beta_abs > 90.0:
         raise ValueError("beta_angle_deg magnitude must be no greater than 90.")
     beta_critical = degrees(asin(min(1.0, float(body_radius_km) / circular.radius_km)))
@@ -1666,8 +1672,12 @@ def mission_recovery_from_intrack_impulse(
     perigee_altitude = perigee_radius - float(body_radius_km)
     apogee_altitude = apogee_radius - float(body_radius_km)
     if perigee_altitude < 0.0:
-        notes.append("Disturbed orbit intersects the central body before a full phasing orbit.")
-    if found_orbits is None:
+        found_orbits = found_error = None
+        notes.append(
+            "Disturbed orbit intersects the central body before a full phasing orbit. "
+            "The phase search and burn cost describe ideal geometry only."
+        )
+    elif found_orbits is None:
         notes.append("No discrete same-apsis slot recovery found within the requested tolerance and search window.")
     elif found_orbits == 1:
         notes.append("First same-apsis recovery opportunity is inside the requested slot tolerance.")
@@ -1867,22 +1877,22 @@ def circular_orbit_drag_decay_rate(
     )
 
 
-def _drag_lifetime_for_density_scale(
+def _drag_lifetimes_for_density_scales(
     *,
     initial_altitude_km: float,
     deorbit_altitude_km: float,
     ballistic_coefficient_kg_m2: float,
-    density_scale: float,
+    density_scales: tuple[float, float, float],
     integration_step_km: float,
     mu_km3_s2: float,
     body_radius_km: float,
-) -> float:
-    scale = _positive(density_scale, "density_scale")
-    step = _positive(integration_step_km, "integration_step_km")
+) -> tuple[float, float, float]:
     altitude = float(initial_altitude_km)
-    total_s = 0.0
+    totals = [0.0, 0.0, 0.0]
     while altitude > deorbit_altitude_km:
-        next_altitude = max(float(deorbit_altitude_km), altitude - step)
+        next_altitude = max(deorbit_altitude_km, altitude - integration_step_km)
+        if next_altitude == altitude:
+            raise ValueError("integration_step_km is too small to advance at the requested altitude.")
         mid_altitude = 0.5 * (altitude + next_altitude)
         local = circular_orbit_drag_decay_rate(
             mid_altitude,
@@ -1890,12 +1900,14 @@ def _drag_lifetime_for_density_scale(
             mu_km3_s2=mu_km3_s2,
             body_radius_km=body_radius_km,
         )
-        local_decay_m_s = abs(local.decay_rate_m_s) * scale
-        if local_decay_m_s <= 0.0:
-            return float("inf")
-        total_s += ((altitude - next_altitude) * 1000.0) / local_decay_m_s
+        # The altitude grid is common to all cases. Evaluate the atmosphere
+        # once while preserving each case's original summation order.
+        width_m = (altitude - next_altitude) * 1000.0
+        for index, scale in enumerate(density_scales):
+            local_decay_m_s = abs(local.decay_rate_m_s) * scale
+            totals[index] += width_m / local_decay_m_s if local_decay_m_s > 0.0 else float("inf")
         altitude = next_altitude
-    return total_s
+    return totals[0], totals[1], totals[2]
 
 
 def drag_lifetime_range_estimate(
@@ -1933,6 +1945,9 @@ def drag_lifetime_range_estimate(
     low_scale = _positive(low_drag_density_scale, "low_drag_density_scale")
     nominal_scale = _positive(nominal_density_scale, "nominal_density_scale")
     high_scale = _positive(high_drag_density_scale, "high_drag_density_scale")
+    low, nominal, high = _drag_lifetimes_for_density_scales(
+        density_scales=(low_scale, nominal_scale, high_scale), **common
+    )
     return DragLifetimeRangeResult(
         initial_altitude_km=initial_altitude,
         deorbit_altitude_km=deorbit_altitude,
@@ -1940,9 +1955,9 @@ def drag_lifetime_range_estimate(
         low_drag_density_scale=low_scale,
         nominal_density_scale=nominal_scale,
         high_drag_density_scale=high_scale,
-        low_drag_lifetime_s=_drag_lifetime_for_density_scale(density_scale=low_scale, **common),
-        nominal_lifetime_s=_drag_lifetime_for_density_scale(density_scale=nominal_scale, **common),
-        high_drag_lifetime_s=_drag_lifetime_for_density_scale(density_scale=high_scale, **common),
+        low_drag_lifetime_s=low,
+        nominal_lifetime_s=nominal,
+        high_drag_lifetime_s=high,
         integration_step_km=step,
         warning=atmospheric_lifetime_warning(initial_altitude),
     )

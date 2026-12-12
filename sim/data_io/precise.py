@@ -284,7 +284,7 @@ def read_sentinel_eof(path, *, frame: str, object_id: str) -> Trajectory:
             if child.tag in fields or list(child):
                 raise DataIOError("Duplicate or nonscalar EOF field.")
             fields[child.tag] = (child.text or "").strip()
-            declared_unit = child.get("unit", child.get("units"))
+            declared_unit = child.get("units")
             expected = "m/s" if child.tag in {"VX", "VY", "VZ"} else "m" if child.tag in {"X", "Y", "Z"} else None
             if expected is not None and declared_unit not in {None, expected}:
                 raise DataIOError(f"EOF {child.tag} requires {expected} units.")

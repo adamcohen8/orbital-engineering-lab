@@ -9,6 +9,7 @@ from sim.core.interfaces import Estimator
 from sim.core.models import Measurement, StateBelief
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.propagator import OrbitPropagator
+from sim.estimation.covariance import validate_covariance
 from sim.numeric_backend import normalize_numeric_backend
 
 rust_estimation_backend = None
@@ -70,8 +71,10 @@ class OrbitUKFEstimator(Estimator):
             raise ValueError("belief covariance must be a finite square matrix matching the state.")
         if not np.allclose(covariance, covariance.T, rtol=1.0e-10, atol=1.0e-14):
             raise ValueError("belief covariance must be symmetric.")
-        if np.min(np.linalg.eigvalsh(covariance)) < -1.0e-14:
-            raise ValueError("belief covariance must be positive semidefinite.")
+        try:
+            validate_covariance(covariance, state.size, name="belief covariance")
+        except ValueError as exc:
+            raise ValueError("belief covariance must be positive semidefinite.") from exc
         if self.process_noise_diag.size != state.size or self.meas_noise_diag.size != state.size:
             raise ValueError("UKF noise vectors must match the belief-state dimension.")
         meas_t_s = output_t_s
@@ -79,9 +82,9 @@ class OrbitUKFEstimator(Estimator):
             meas_t_s = float(measurement.t_s)
             if not np.isfinite(meas_t_s) or meas_t_s < belief_t_s or meas_t_s > output_t_s:
                 raise ValueError("measurement epoch must lie within the belief-to-output interval.")
-        x_pred, p_pred, sigma_pred, wm, wc = self._predict(
-            belief.state,
-            belief.covariance,
+        x_pred, p_pred, _, _, _ = self._predict(
+            state,
+            covariance,
             from_t_s=float(belief.last_update_t_s),
             to_t_s=meas_t_s,
         )
@@ -139,6 +142,10 @@ class OrbitUKFEstimator(Estimator):
 
         sigma = self._sigma_points(state, covariance, lam)
         dt_s = max(float(to_t_s) - float(from_t_s), 0.0)
+        if dt_s == 0.0:
+            # No flow or process noise. Recombining rounded sigma points
+            # here would change uncertainty on each same-epoch observation.
+            return state.copy(), covariance.copy(), sigma, wm, wc
         sigma_pred = None
         if self.numeric_backend == "rust":
             from sim.rust_relative_backend import try_orbit_trial_batch
@@ -159,38 +166,70 @@ class OrbitUKFEstimator(Estimator):
                 ]
             )
 
-        x_pred = np.sum(wm[:, None] * sigma_pred, axis=0)
+        # Center first. At the default alpha the mean weights are large
+        # and signed, so summing absolute orbital positions loses precision.
+        center = sigma_pred[0]
+        offsets = sigma_pred - center
         q_scale = dt_s / self.dt_s if self.dt_s > 0.0 else 1.0
         process_covariance = np.diag(self.process_noise_diag) * max(q_scale, 0.0)
         if self.numeric_backend == "rust":
-            x_pred, p_pred = _load_rust_estimation_backend().ukf_recombine(
-                sigma_pred,
+            mean_offset, p_pred = _load_rust_estimation_backend().ukf_recombine(
+                offsets,
                 wm,
                 wc,
                 process_covariance,
             )
         else:
+            mean_offset = np.sum(wm[:, None] * offsets, axis=0)
             p_pred = process_covariance
             for i in range(2 * n + 1):
-                dx = sigma_pred[i] - x_pred
+                dx = offsets[i] - mean_offset
                 p_pred += wc[i] * np.outer(dx, dx)
             p_pred = 0.5 * (p_pred + p_pred.T)
-        return x_pred, p_pred, sigma_pred, wm, wc
+        return center + mean_offset, p_pred, sigma_pred, wm, wc
 
     def _sigma_points(self, x: np.ndarray, p: np.ndarray, lam: float) -> np.ndarray:
         n = x.size
+        # Resolve singular directions in normalized coordinates. Unpivoted
+        # Cholesky can fail on a valid rank-deficient covariance, and adding
+        # fixed jitter to the scaled matrix injects noise amplified by 1/(n+λ).
+        scales = np.sqrt(np.diag(p))
+        normalizer = np.where(scales > 0.0, scales, 1.0)
+        normalized = p / np.outer(normalizer, normalizer)
+        # Exact zero-variance rows can remain in the ordinary Cartesian
+        # basis. Only correlated null directions need principal axes.
+        fixed = scales == 0.0
+        normalized[fixed, fixed] = 1.0
+        values, axes = np.linalg.eigh(normalized)
+        tolerance = n * np.finfo(float).eps * values[-1]
+        singular = values[0] <= tolerance
+        if singular:
+            origin = np.zeros(n)
+            covariance = np.diag(np.where(values > tolerance, values, 0.0))
+        else:
+            origin, covariance = x, p
         if self.numeric_backend == "rust":
             points, _wm, _wc = _load_rust_estimation_backend().ukf_sigma_points(
-                x,
-                p,
+                origin,
+                covariance,
                 alpha=self.alpha,
                 beta=self.beta,
                 kappa=self.kappa,
             )
-            return points
-        c = np.linalg.cholesky((n + lam) * p + 1e-12 * np.eye(n))
-        points = [x]
-        for i in range(n):
-            points.append(x + c[:, i])
-            points.append(x - c[:, i])
-        return np.array(points)
+        else:
+            scaled = (n + lam) * covariance
+            if singular:
+                root = np.sqrt(scaled)
+            elif np.any(fixed):
+                root = np.zeros_like(scaled)
+                active = np.ix_(~fixed, ~fixed)
+                root[active] = np.linalg.cholesky(scaled[active])
+            else:
+                root = np.linalg.cholesky(scaled)
+            points = np.empty((2 * n + 1, n))
+            points[0] = origin
+            points[1::2] = origin + root.T
+            points[2::2] = origin - root.T
+        if singular:
+            return x + (points @ axes.T) * scales
+        return points

@@ -390,14 +390,23 @@ def main(argv: list[str] | None = None) -> int:
                     paths=paths,
                     public_keys=keys_from_path(args.public_keys, paths=paths),
                 )
-            elif command == "install":
+            elif command in {"install", "install-bundle"}:
                 if args.profile is None:
                     current = read_state(paths.current_state, default={}).get("current")
                     record = paths.version_root(str(current)) / "installation-record.json"
                     args.profile = load_json_object(record).get("profile", "core") if current and record.is_file() else "core"
                 unsigned = bool(args.developer_unsigned)
                 release_keys = None if unsigned else keys_from_path(args.public_keys, paths=paths)
-                if args.manifest == "latest":
+                if command == "install-bundle":
+                    payload = install_bundle(
+                        args.bundle,
+                        paths=paths,
+                        public_keys=release_keys,
+                        require_signature=not unsigned,
+                        profile=args.profile,
+                        create_runtime=not args.no_runtime,
+                    )
+                elif args.manifest == "latest":
                     if unsigned:
                         raise ValueError("`oel update install latest` requires signed release metadata.")
                     payload = install_latest_release(
@@ -410,24 +419,16 @@ def main(argv: list[str] | None = None) -> int:
                         create_runtime=not args.no_runtime,
                     )
                 else:
+                    manifest = Path(args.manifest).expanduser().resolve()
                     payload = install_release(
-                        Path(args.manifest),
+                        manifest,
                         paths=paths,
                         public_keys=release_keys,
                         require_signature=not unsigned,
+                        offline_wheelhouse=None if unsigned else manifest.parent / "wheelhouse",
                         profile=args.profile,
                         create_runtime=not args.no_runtime,
                     )
-            elif command == "install-bundle":
-                unsigned = bool(args.developer_unsigned)
-                payload = install_bundle(
-                    args.bundle,
-                    paths=paths,
-                    public_keys=None if unsigned else keys_from_path(args.public_keys, paths=paths),
-                    require_signature=not unsigned,
-                    profile=args.profile,
-                    create_runtime=not args.no_runtime,
-                )
             elif command == "activate":
                 payload = activate(args.version, paths=paths)
             elif command == "rollback":

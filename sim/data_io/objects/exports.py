@@ -112,12 +112,14 @@ def export_object(
         if not object_id:
             raise DataIOError("Power-history export requires an explicit object ID.")
         from sim.analysis.history_adapters import history_from_review_store
-        from sim.analysis.spacecraft_power import power_history_to_dict
         from sim.review import ReviewWorkspace
+        from sim.trajectory import LEGACY_POWER_HISTORY_SCHEMA, trajectory_history_to_mapping
 
         with ReviewWorkspace.open(source) as workspace:
             identity = workspace.evidence_identity()
-        history = power_history_to_dict(history_from_review_store(source, object_id=object_id))
+        history = trajectory_history_to_mapping(
+            history_from_review_store(source, object_id=object_id), schema_version=LEGACY_POWER_HISTORY_SCHEMA,
+        )
         with ReviewWorkspace.open(source) as workspace:
             if workspace.evidence_identity()["sha256"] != identity["sha256"]:
                 raise DataIOError("Power source changed during export.")

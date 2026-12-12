@@ -13,7 +13,7 @@ from typing import Any, Iterator, Mapping
 
 import numpy as np
 
-from sim.analysis.collection_opportunity import COLLECTION_OPPORTUNITY_EVIDENCE_SCHEMA
+from sim.analysis.collection_opportunity import COLLECTION_OPPORTUNITY_EVIDENCE_SCHEMA, CollectionOpportunityProblem
 from sim.analysis.directed_link import (
     DIRECTED_LINK_CONTRACT_VERSION,
     recompute_directed_link_semantic_sha256,
@@ -26,10 +26,12 @@ from sim.analysis.mission_scheduling import (
     MissionSchedulingError,
     MissionSchedulingProblem,
     MissionSchedulingResult,
+    _parse_json_bytes,
     solve_mission_schedule,
     verify_mission_scheduling_artifacts,
     write_mission_scheduling_artifacts,
 )
+from sim.frame_time import TimeScale, epoch_julian_date, parse_epoch
 
 MISSION_SCHEDULING_SOURCE_PLAN_SCHEMA = "oel.mission_scheduling_source_plan.v1"
 MISSION_SCHEDULING_SOURCE_EVIDENCE_SCHEMA = "oel.mission_scheduling_source_evidence.v1"
@@ -105,8 +107,8 @@ def _valid_digest(value: Any, field: str) -> str:
 def _read_json_object(path: Path, label: str) -> tuple[dict[str, Any], bytes]:
     try:
         content = path.read_bytes()
-        value = json.loads(content.decode("utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        value = _parse_json_bytes(content, label)
+    except OSError as exc:
         raise MissionSchedulingError(f"Could not read {label} {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise MissionSchedulingError(f"{label} must be a JSON object.")
@@ -414,12 +416,27 @@ def _verify_collection_source(
             evidence.get("orbit_history_semantic_sha256") != plan.orbit_history_semantic_sha256):
         raise MissionSchedulingError(f"Collection source {source.source_id!r} lacks the required orbit binding.")
     problem_hash = _valid_digest(evidence.get("problem_sha256"), "collection problem_sha256")
+    normalized = evidence.get("normalized_problem")
+    try:
+        if not isinstance(normalized, dict) or _canonical_digest(normalized) != problem_hash:
+            raise MissionSchedulingError("Collection problem SHA-256 does not match retained evidence.")
+        problem = CollectionOpportunityProblem.from_mapping(normalized)
+    except MissionSchedulingError:
+        raise
+    except (ValueError, OverflowError) as exc:
+        raise MissionSchedulingError(f"Collection normalized problem is invalid: {exc}") from exc
+    if problem.spacecraft.asset_id != source.asset_id:
+        raise MissionSchedulingError("Collection spacecraft differs from the source-plan asset.")
+    if problem.resources.enabled:
+        raise MissionSchedulingError(f"Collection source {source.source_id!r} must disable its independent resource screen.")
+    _require_epoch(epoch_julian_date(parse_epoch(problem.epoch_utc, TimeScale.UTC), TimeScale.UTC),
+                   plan.epoch_jd_utc, source.source_id)
     frame = evidence.get("frame_time_provenance")
     if not isinstance(frame, dict):
         raise MissionSchedulingError(f"Collection source {source.source_id!r} lacks frame/time provenance.")
     _require_epoch(frame.get("jd_utc_start"), plan.epoch_jd_utc, source.source_id)
     samples = evidence.get("sample_ledger")
-    if not isinstance(samples, list) or not samples:
+    if not isinstance(samples, list) or not samples or any(not isinstance(item, dict) for item in samples):
         raise MissionSchedulingError(f"Collection source {source.source_id!r} lacks a sample ledger.")
     sample_times = [_finite(item.get("time_s"), "collection sample time_s") for item in samples]
     if any(second <= first for first, second in zip(sample_times, sample_times[1:])):
@@ -475,6 +492,18 @@ def _verify_collection_source(
         )
         if any(abs(_finite(left, label) - _finite(right, label)) > _EPS for left, right, label in comparisons):
             raise MissionSchedulingError(f"Collection task {identifier!r} differs from its accepted candidate ledger.")
+        # Matching ledger entries alone cannot establish duration, volume or
+        # target identity. Check both records against the producer's inputs.
+        duration = float(task["end_s"]) - float(task["start_s"])
+        expected_bytes = duration * problem.sensor.data_generation_rate_bps / 8.0
+        if (
+            task.get("target_id") != problem.target.target_id
+            or float(task["start_s"]) < 0.0
+            or float(task["end_s"]) > problem.duration_s
+            or abs(float(task["objective_value"]) - duration) > _EPS
+            or not math.isclose(float(task["storage_delta_bytes"]), expected_bytes, rel_tol=1e-12, abs_tol=_EPS)
+        ):
+            raise MissionSchedulingError(f"Collection task {identifier!r} conflicts with its problem or timing.")
         opportunities.append(
             MissionOpportunity(
                 opportunity_id=f"{source.source_id}:{identifier}",

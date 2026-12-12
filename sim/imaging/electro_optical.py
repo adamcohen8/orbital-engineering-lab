@@ -34,6 +34,7 @@ _RESOLUTION_CRITERIA = frozenset(
 # by the explicit optics+detector+motion criterion; the legacy first-order
 # diffraction term retains its 1.22 Airy-diameter convention.
 _DIFFRACTION_FWHM_FACTOR = 1.028
+_SIGMA_TO_FWHM = 2.0 * math.sqrt(2.0 * math.log(2.0))
 _EO_FOV_FIELDS = frozenset(
     {
         "kind",
@@ -248,7 +249,7 @@ def _optics_detector_motion_fwhm(
     optical_fwhm = _positive(optical_fwhm_m, "optical_fwhm_m")
     detector_width = _positive(detector_ifov_m, "detector_ifov_m")
     motion_width = _nonnegative(motion_width_m, "motion_width_m")
-    sigma = optical_fwhm / (2.0 * math.sqrt(2.0 * math.log(2.0)))
+    sigma = optical_fwhm / _SIGMA_TO_FWHM
     positive_components = [optical_fwhm, detector_width]
     if motion_width > 1.0e-12:
         positive_components.append(motion_width)
@@ -1088,10 +1089,12 @@ def _limiting_name(
         values = {
             "optics_fwhm": diffraction,
             "motion": smear,
-            "jitter": jitter,
+            "jitter": _SIGMA_TO_FWHM * jitter,
         }
         if detector_ifov is not None:
             values["detector_ifov"] = detector_ifov
+    elif criterion == "measured_response" and measured is not None:
+        values = {"measured_response": measured, "jitter": jitter}
     else:
         values = {"diffraction": diffraction, "sampling": sampling, "smear": smear, "jitter": jitter}
         if measured is not None:
@@ -1149,12 +1152,10 @@ def evaluate_eo_resolution(
         else _positive(projection_along_track, "projection_along_track")
     )
     if exposure_s is None:
-        # Pushbroom line integration is a payload property when no explicit
-        # timing object supplies the selected line's exposure.  Falling back
-        # only to nominal_exposure_s silently reported zero motion smear for a
-        # valid pushbroom payload that declared line_exposure_s instead.
+        # Match pushbroom_timing: an omitted line exposure integrates for
+        # the full line period. The nominal exposure belongs to framing.
         exposure = (
-            payload.line_exposure_s
+            payload.line_exposure_s or payload.line_period_s
             if payload.mode == "pushbroom"
             else payload.nominal_exposure_s
         )
@@ -1218,13 +1219,15 @@ def evaluate_eo_resolution(
             raise ValueError("optics_detector_motion_fwhm requires directional detector IFOV angles.")
         cross_detector_ifov = payload.detector_ifov_cross_rad * slant_m * cross_projection
         along_detector_ifov = payload.detector_ifov_along_rad * slant_m * along_projection
+        # The optical surrogate is Gaussian. Convolve independent Gaussian
+        # pointing jitter in the same units before the two box responses.
         cross_resolution = _optics_detector_motion_fwhm(
-            optical_fwhm_m=cross_optics_fwhm,
+            optical_fwhm_m=math.hypot(cross_optics_fwhm, _SIGMA_TO_FWHM * cross_jitter),
             detector_ifov_m=cross_detector_ifov,
             motion_width_m=cross_smear,
         )
         along_resolution = _optics_detector_motion_fwhm(
-            optical_fwhm_m=along_optics_fwhm,
+            optical_fwhm_m=math.hypot(along_optics_fwhm, _SIGMA_TO_FWHM * along_jitter),
             detector_ifov_m=along_detector_ifov,
             motion_width_m=along_smear,
         )
@@ -1401,6 +1404,19 @@ def validate_eo_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _framing_scene_velocity(geometry: Any) -> tuple[float, float]:
+    """Project relative speed into the detector axes in metres per second."""
+    if (
+        getattr(geometry.pointing, "mode", None) in {"target_track", "spotlight_center"}
+        and geometry.sensor_off_axis_rad <= 1.0e-12
+    ):
+        # The tracked scene center stays on the same pixel throughout an
+        # ideal exposure, even while the spacecraft moves in ECEF.
+        return 0.0, 0.0
+    velocity = geometry.pointing.sensor_from_ecef @ geometry.pointing.earth_relative_velocity_ecef_km_s
+    return float(velocity[0]) * 1000.0, float(velocity[1]) * 1000.0
+
+
 def evaluate_eo_quality(
     *,
     history: Any,
@@ -1437,9 +1453,26 @@ def evaluate_eo_quality(
     if unknown:
         raise ValueError(f"EO limits contain unknown fields: {', '.join(unknown)}.")
     midpoint = 0.5 * (float(start_s) + float(end_s))
+    exposure = limits_raw.get("exposure_s")
     if parsed.mode == "pushbroom" and parsed.line_period_s is not None:
-        index = max(0, int(math.floor((midpoint - float(start_s)) / parsed.line_period_s)))
-        midpoint = min(float(end_s), float(start_s) + index * parsed.line_period_s + 0.5 * parsed.line_period_s)
+        period = parsed.line_period_s
+        integration = (
+            (parsed.line_exposure_s or period) if exposure is None else _positive(exposure, "exposure_s")
+        )
+        if integration > period:
+            raise ValueError("line_exposure_s must not exceed line_period_s.")
+        index = max(0, math.floor((midpoint - float(start_s)) / period))
+        if parsed.line_count is not None:
+            index = min(index, parsed.line_count - 1)
+        line_start = float(start_s) + index * period
+        if line_start + integration > float(end_s) + 1.e-12:
+            if index == 0:
+                return EOQualityResult(
+                    metrics=None, evaluation_time_s=midpoint, disposition="line_not_supported",
+                    reason="no complete pushbroom line lies inside the collection interval",
+                )
+            line_start -= period
+        midpoint = line_start + 0.5 * integration
     from sim.imaging.geometry import evaluate_point_geometry
 
     geometry = evaluate_point_geometry(history, frame_context, point, midpoint, pointing)
@@ -1457,10 +1490,9 @@ def evaluate_eo_quality(
             disposition=str(optics_reason),
             reason=optics_reason,
         )
-    velocity = np.asarray(geometry.pointing.earth_relative_velocity_ecef_km_s, dtype=float)
-    along_velocity = float(np.linalg.norm(velocity)) * 1000.0
-    cross_velocity = 0.0
-    if parsed.mode == "pushbroom":
+    if parsed.mode == "framing":
+        cross_velocity, along_velocity = _framing_scene_velocity(geometry)
+    else:
         if parsed.line_period_s is None:
             raise ValueError("pushbroom quality requires a declared line period.")
         span = min(parsed.line_period_s, float(end_s) - float(start_s))
@@ -1502,9 +1534,6 @@ def evaluate_eo_quality(
         cross_velocity = abs(float(displacement_m @ cross_axis)) / dt
         if along_velocity <= 0.0:
             raise ValueError("Pushbroom boresight motion produced zero projected along-track line spacing.")
-    exposure = limits_raw.get("exposure_s")
-    if exposure is None:
-        exposure = parsed.nominal_exposure_s
     try:
         result = evaluate_eo_resolution_at_target(
             observer_ecef_km=geometry.observer_ecef_km,

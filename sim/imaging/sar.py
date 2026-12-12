@@ -1019,7 +1019,7 @@ def _scene_metrics(
     return metrics["snr_db"], metrics["cnr_db"], metrics["scr_db"]
 
 
-def _disposition(mode: SARMode, geometry: SARPointGeometry) -> str | None:
+def _disposition(mode: SARMode, geometry: SARPointGeometry, aperture_angle: float) -> str | None:
     if not geometry.beam_supported:
         return "beam_unsupported"
     if not geometry.complete_aperture:
@@ -1040,7 +1040,7 @@ def _disposition(mode: SARMode, geometry: SARPointGeometry) -> str | None:
             return "look_side_exceeded"
     if geometry.aperture_duration_s + _ANGLE_EPS < mode.minimum_aperture_duration_s:
         return "aperture_duration_insufficient"
-    if geometry.aperture_angle_span_rad + _ANGLE_EPS < mode.minimum_aperture_angle_rad:
+    if aperture_angle + _ANGLE_EPS < mode.minimum_aperture_angle_rad:
         return "aperture_angle_insufficient"
     return None
 
@@ -1065,7 +1065,11 @@ def evaluate_sar_quality(
     geometry can be queried when radiometric inputs are unavailable.
     """
 
-    failure = _disposition(mode, geometry)
+    beamwidth = mode.nominal_stripmap_beamwidth_rad if mode.mode == "stripmap" else None
+    aperture_angle = geometry.aperture_angle_span_rad
+    if beamwidth is not None:
+        aperture_angle = min(aperture_angle, beamwidth)
+    failure = _disposition(mode, geometry, aperture_angle)
     duration = geometry.aperture_duration_s
     common = {
         "mode": mode.mode,
@@ -1142,10 +1146,6 @@ def evaluate_sar_quality(
 
     slant_resolution = mode.slant_range_resolution_m
     ground_resolution = slant_resolution / math.sin(geometry.incidence_angle_rad)
-    beamwidth = mode.nominal_stripmap_beamwidth_rad if mode.mode == "stripmap" else None
-    aperture_angle = geometry.aperture_angle_span_rad
-    if beamwidth is not None:
-        aperture_angle = min(aperture_angle, beamwidth)
     if aperture_angle <= 0.0:
         raise ValueError("Effective aperture angle must be positive for SAR resolution.")
     azimuth_resolution = mode.azimuth_resolution_m(aperture_angle)
@@ -1245,7 +1245,7 @@ def evaluate_sar_quality(
                     incidence_rad=geometry.incidence_angle_rad,
                     off_nadir_rad=geometry.off_nadir_rad,
                     squint_rad=geometry.squint_rad,
-                    aperture_angle_span_rad=geometry.aperture_angle_span_rad,
+                    aperture_angle_span_rad=aperture_angle,
                     slant_range_m=geometry.slant_range_m,
                 )
             elif isinstance(sensitivity, PhysicsNESZ):
@@ -1266,6 +1266,12 @@ def evaluate_sar_quality(
                         "response-cell area is unavailable for the custom/unknown SAR response; "
                         "supply geometry.resolution_cell_area_m2 or a calibrated scene area."
                     )
+                integration_times = None
+                if geometry.integration_sample_policy == "uniform_trapezoid":
+                    integration_times = geometry.aperture_sample_times_s
+                    if integration_times is None and geometry.slant_range_history_m is not None:
+                        # Only the relative time weights enter this normalized mean.
+                        integration_times = tuple(range(len(geometry.slant_range_history_m)))
                 nesz_db = nesz_db_from_physics(
                     sensitivity,
                     aperture_angle_span_rad=aperture_angle,
@@ -1279,7 +1285,7 @@ def evaluate_sar_quality(
                     ),
                     slant_range_history_m=geometry.slant_range_history_m,
                     two_way_gain_history_linear=geometry.two_way_gain_history_linear,
-                    integration_sample_times_s=geometry.aperture_sample_times_s,
+                    integration_sample_times_s=integration_times,
                 )
             else:
                 nesz_db = _finite(float(sensitivity), "nesz_db")
@@ -1353,7 +1359,9 @@ def evaluate_sar_quality(
                 snr_db=snr_db,
                 cnr_db=cnr_db,
                 scr_db=scr_db,
-                resolution_disposition="available",
+                resolution_disposition=(
+                    "ground_response_unavailable" if physical_ground and coarser_resolution is None else "available"
+                ),
                 radiometry_disposition="threshold_failed",
                 reason="one or more radiometric thresholds failed",
                 **common,

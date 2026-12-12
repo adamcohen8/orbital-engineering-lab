@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "provenance": "public-safe synthetic presentation fixture",
+  "mesh_id": "oel_thermal_prism_v1",
+  "coordinate_frame": "illustrative_body_frame_m",
+  "description": "Explicit face-to-node layout for the thermal surface review plot; vertices are illustrative and do not add surface-temperature physics.",
+  "faces": [
+    {
+      "face_id": "front",
+      "node_id": "housing",
+      "vertices_m": [[-1.5, -0.6], [-0.5, -0.6], [-0.5, 0.6], [-1.5, 0.6]]
+    },
+    {
+      "face_id": "center",
+      "node_id": "spacer",
+      "vertices_m": [[-0.45, -0.6], [0.45, -0.6], [0.45, 0.6], [-0.45, 0.6]]
+    },
+    {
+      "face_id": "rear",
+      "node_id": "mount",
+      "vertices_m": [[0.55, -0.6], [1.55, -0.6], [1.55, 0.6], [0.55, 0.6]]
+    },
+    {
+      "face_id": "heater",
+      "node_id": "housing",
+      "vertices_m": [[-0.32, -0.32], [0.32, -0.32], [0.32, 0.32], [-0.32, 0.32]]
+    }
+  ]
+}

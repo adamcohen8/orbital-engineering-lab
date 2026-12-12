@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +21,17 @@ class ObservationPartition:
     fit_duration_s: float
     holdout_duration_s: float
     summary: dict[str, Any]
+
+
+def validate_selected_observations(rows: Iterable[Mapping[str, Any]], *, fitting: bool) -> None:
+    """Time and station windows may withhold more rows, never promote reserved ones."""
+    for row in rows:
+        declared = str(row.get("partition") or "unassigned").strip().lower()
+        if declared in {"fit", "unassigned"} or (not fitting and declared == "holdout"):
+            continue
+        identifier = row.get("observation_id", row.get("measurement_id", "unknown"))
+        selected = "fit" if fitting else "holdout"
+        raise ValueError(f"observation {identifier!r} partition {declared!r} conflicts with the selected {selected} rows.")
 
 
 def partition_time_arc(
@@ -44,6 +56,8 @@ def partition_time_arc(
     holdout_duration = (
         float(holdout_duration_s) if holdout_duration_s is not None else max(0.0, float(times[-1]) - fit_duration)
     )
+    if not np.isfinite(fit_duration) or not np.isfinite(holdout_duration) or not np.isfinite(fit_duration + holdout_duration):
+        raise ValueError("fit and holdout durations and their sum must be finite.")
     if fit_duration <= 0.0:
         raise ValueError("fit_duration_s must be positive.")
     if holdout_duration < 0.0:

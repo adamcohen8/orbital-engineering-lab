@@ -435,6 +435,8 @@ def _validate_offline_request_fields(request):
             raise ValueError(f"Invalid points[{index}]: {exc}") from exc
     _validate_sampling(request.get("sampling"))
     _validate_segments(request.get("segments"), request["acquisitions"])
+    for acquisition in request["acquisitions"]:
+        _validate_segments(acquisition.get("segments"), [acquisition])
     grid_config, grid_estimate = _grid_config(request.get("grid"), estimate=False)
     if grid_config is not None:
         limits = normalize_resource_limits(request.get("limits"))

@@ -12,6 +12,9 @@ import numpy as np
 from sim.analysis.history_adapters import AnalysisHistory, history_from_review_rows
 from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping
 from sim.review.workspace import ReviewWorkspace
+from sim.trajectory import REVIEW_IMPULSE_COLUMNS, TrajectoryEvent
+
+MAX_EVENTS = 100_000
 
 
 @dataclass(frozen=True)
@@ -65,10 +68,18 @@ def load_source(run_dir: str | Path, object_id: str) -> ImagingSource:
                     raise ValueError("Source trajectory has missing epochs.")
                 times[start:stop] = [tuple(row.values()) for row in epochs]
                 states[start:stop] = [tuple(row.values()) for row in batch]
+            event_rows = []
+            if "impulsive_maneuvers" in workspace.tables():
+                event_rows = _rows(
+                    workspace,
+                    f"SELECT {', '.join(REVIEW_IMPULSE_COLUMNS)} FROM impulsive_maneuvers WHERE object_id = ? ORDER BY sample_index, maneuver_id",
+                    (object_id,), limit=MAX_EVENTS,
+                )
+            events = tuple(TrajectoryEvent.from_review_row(row) for row in event_rows)
             source_digest = workspace.source_db_record()["sha256"]
             history = history_from_review_rows(
                 object_id=object_id, state_frame=frame_rows[0]["state_frame"], time_rows=times,
-                rows=states, config=config, state_provider_id=f"review:{source_digest}:{object_id}",
+                rows=states, config=config, state_provider_id=f"review:{source_digest}:{object_id}", events=events,
             )
         workspace.assert_source_unchanged()
     frames = frame_context_from_mapping(

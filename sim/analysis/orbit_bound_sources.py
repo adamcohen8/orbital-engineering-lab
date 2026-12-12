@@ -121,6 +121,8 @@ def write_orbit_bound_link(
 
     if config.tx_terminal.asset_id != history.object_id or config.rx_terminal.parent_frame != "enu":
         raise OrbitBoundSourceError("Bound link must transmit from the orbit asset to a fixed-site station.")
+    if history.frame_model not in (None, "simple_gmst"):
+        raise OrbitBoundSourceError("This bound link model requires a simple_gmst orbit history.")
     indices = _indices(history, sample_indices)
     times = history.times_s[indices]
     frame = FrameContext(

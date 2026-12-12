@@ -250,7 +250,7 @@ def _format_epoch_uncached(
         _utc_text, utc_seconds, _offset, inside_leap = _utc_from_tai(epoch.tai_seconds)
         if inside_leap:
             raise FrameTimeError("UT1 formatting at a UTC leap-second instant is outside the v1 contract.")
-        text = _format_calendar_seconds(utc_seconds + dut1)
+        text = _format_calendar_seconds(utc_seconds, offset_s=dut1)
     return text + ("Z" if include_z and resolved_scale is TimeScale.UTC else "")
 
 
@@ -753,8 +753,15 @@ def _utc_from_tai(tai_seconds: float) -> tuple[str, float, int, bool]:
     return _format_calendar_seconds(utc_seconds), utc_seconds, offset, False
 
 
-def _format_calendar_seconds(seconds: float) -> str:
-    microseconds = int(round(float(seconds) * 1.0e6))
+def _calendar_microseconds(seconds: float, *, offset_s: float = 0.0) -> int:
+    # Adding DUT1 to a large Unix timestamp before converting to microseconds
+    # can turn e.g. 8751.3 us into a half-way case and round it to 8752 us.
+    fraction, whole = math.modf(seconds)
+    return int(whole) * 1_000_000 + round((fraction + offset_s) * 1.0e6)
+
+
+def _format_calendar_seconds(seconds: float, *, offset_s: float = 0.0) -> str:
+    microseconds = _calendar_microseconds(seconds, offset_s=offset_s)
     instant = _UNIX_EPOCH + timedelta(microseconds=microseconds)
     return _format_datetime(instant)
 

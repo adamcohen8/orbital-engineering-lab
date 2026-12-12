@@ -49,10 +49,18 @@ focused replay before it inherits a claim:
 - orbit-lifetime evidence combines analytic checks, deterministic authoritative
   replay, and fixed-state external component diagnostics, but has no independent
   end-to-end propagated-lifetime reference; and
-- study-lifecycle evidence validates content identity and citation binding.
+- study-lifecycle evidence validates content identity, citation binding and
+  declared comparisons against retained quantities. [Local study execution](study-execution.md)
+  can separately recompute domain summaries and compare their digests.
   Its `VC-0` through `VC-4` values are an authoring vocabulary, while every v1
   capability is capped at `VC-1`; acceptance within that ceiling is not an
   independent maturity assessment.
+
+For [coupled resource studies](engineering-confidence.md), conservation checks
+and synthetic fixtures test model implementation. A retained margin describes
+the selected model and interval. Numerical agreement under refinement applies
+only to the chosen metrics, levels and tolerances. Neither establishes vehicle
+temperature accuracy, hardware readiness or a guaranteed service lifetime.
 
 These rows are registered in the private validation matrix as non-release-
 blocking. The public source release carries rerunnable tests, synthetic

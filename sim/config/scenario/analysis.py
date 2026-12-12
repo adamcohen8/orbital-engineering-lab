@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 from typing import Any
 
 import numpy as np
@@ -909,7 +908,6 @@ def _parse_orbital_delivery_section(value: Any) -> dict[str, Any]:
     deployed_object_id = str(d.get("deployed_object_id", "") or "").strip()
     reference_object_id = str(d.get("reference_object_id", "") or "").strip()
     target = _as_dict(d.get("target"), "analysis.orbital_delivery.target")
-    _reject_unknown_fields(target, "analysis.orbital_delivery.target", {"frame", "state", "coes", "anomaly_policy"})
     if enabled and not deployed_object_id:
         raise ValueError("analysis.orbital_delivery.deployed_object_id is required when enabled.")
     if enabled and not target:
@@ -925,32 +923,58 @@ def _parse_orbital_delivery_section(value: Any) -> dict[str, Any]:
     frame = str(target.get("frame", "eci") or "eci").strip().lower()
     if frame not in {"eci", "coes", "relative_ric"}:
         raise ValueError("analysis.orbital_delivery.target.frame must be one of: eci, coes, relative_ric.")
-    if frame == "eci":
+    target = dict(target, frame=frame)
+    if frame in {"eci", "relative_ric"}:
+        _reject_unknown_fields(target, "analysis.orbital_delivery.target", {"frame", "state"})
         state = target.get("state")
-        if not isinstance(state, list) or len(state) != 6 or not all(math.isfinite(float(x)) for x in state):
-            raise ValueError("analysis.orbital_delivery.target.state must be a finite length-6 ECI state.")
-    elif frame == "coes":
+        if not isinstance(state, list) or len(state) != 6:
+            label = "ECI" if frame == "eci" else "RIC"
+            raise ValueError(f"analysis.orbital_delivery.target.state must be a finite length-6 {label} state.")
+        target["state"] = [_parse_float(x, "analysis.orbital_delivery.target.state") for x in state]
+        if frame == "eci":
+            from sim.dynamics.orbit.elements import rv_to_coe_eci
+
+            try:
+                rv_to_coe_eci(target["state"][:3], target["state"][3:])
+            except ValueError as exc:
+                raise ValueError(f"analysis.orbital_delivery.target.state: {exc}") from exc
+        elif not reference_object_id:
+            raise ValueError("analysis.orbital_delivery.reference_object_id is required for a relative_ric target.")
+        elif reference_object_id == deployed_object_id:
+            raise ValueError("analysis.orbital_delivery.reference_object_id must differ from deployed_object_id.")
+    else:
+        _reject_unknown_fields(target, "analysis.orbital_delivery.target", {"frame", "coes", "anomaly_policy"})
         coes = target.get("coes", {}) or {}
         required = {"a_km", "ecc", "inc_deg", "raan_deg", "argp_deg"}
         if not isinstance(coes, dict) or not required.issubset(coes):
             raise ValueError(
                 "analysis.orbital_delivery.target.coes must define a_km, ecc, inc_deg, raan_deg, and argp_deg."
             )
-        anomaly_policy = str(target.get("anomaly_policy", "configured") or "configured").strip().lower()
-        if anomaly_policy not in {"configured", "match_actual"}:
+        aliases = {"true_anomaly_deg", "ta_deg"}
+        _reject_unknown_fields(coes, "analysis.orbital_delivery.target.coes", required | aliases)
+        if aliases.issubset(coes):
+            raise ValueError("analysis.orbital_delivery.target.coes must specify only one true anomaly.")
+        policy = str(target.get("anomaly_policy", "configured") or "configured").strip().lower()
+        if policy not in {"configured", "match_actual"}:
             raise ValueError(
                 "analysis.orbital_delivery.target.anomaly_policy must be 'configured' or 'match_actual'."
             )
-        if anomaly_policy == "configured" and not any(key in coes for key in ("true_anomaly_deg", "ta_deg")):
+        if policy == "configured" and not aliases.intersection(coes):
             raise ValueError(
                 "analysis.orbital_delivery.target.coes requires true_anomaly_deg when anomaly_policy is configured."
             )
-    else:
-        state = target.get("state")
-        if not isinstance(state, list) or len(state) != 6 or not all(math.isfinite(float(x)) for x in state):
-            raise ValueError("analysis.orbital_delivery.target.state must be a finite length-6 RIC state.")
-        if not reference_object_id:
-            raise ValueError("analysis.orbital_delivery.reference_object_id is required for a relative_ric target.")
+        target["anomaly_policy"] = policy
+        target["coes"] = {
+            k: _parse_float(v, f"analysis.orbital_delivery.target.coes.{k}") for k, v in coes.items()
+        }
+        if not 0 <= target["coes"]["inc_deg"] <= 180:
+            raise ValueError("analysis.orbital_delivery.target.coes.inc_deg must be between 0 and 180.")
+        from sim.dynamics.orbit.elements import coes_mapping_to_rv_eci
+
+        try:
+            coes_mapping_to_rv_eci(target["coes"])
+        except ValueError as exc:
+            raise ValueError(f"analysis.orbital_delivery.target.coes: {exc}") from exc
     feasibility = _as_dict(d.get("feasibility"), "analysis.orbital_delivery.feasibility")
     allowed_feasibility = {
         "max_position_error_km",

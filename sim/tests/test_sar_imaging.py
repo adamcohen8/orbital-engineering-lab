@@ -82,6 +82,24 @@ def test_spotlight_uses_full_usable_coherent_angle_span() -> None:
     assert result.azimuth_resolution_m == pytest.approx(0.031 / (2.0 * math.radians(4.0)), rel=1e-12)
 
 
+def test_stripmap_minimum_aperture_uses_the_beam_limited_span() -> None:
+    # The trajectory spans two degrees, but only one lies within the beam.
+    result = evaluate_sar_quality(
+        mode=_stripmap(minimum_aperture_angle_rad=math.radians(1.5)), geometry=_geometry(),
+    )
+    assert result.disposition == "aperture_angle_insufficient"
+
+
+def test_missing_ground_response_survives_a_failed_radiometric_gate() -> None:
+    result = evaluate_sar_quality(
+        mode=_stripmap(ground_resolution_convention="directional_half_power"),
+        geometry=_geometry(), sensitivity=-10.0, scene=CalibratedSurface(-20.0), minimum_snr_db=0.0,
+    )
+    assert result.disposition == "quality_threshold_failed"
+    assert result.coarser_resolution_m is None
+    assert result.resolution_disposition == "ground_response_unavailable"
+
+
 @pytest.mark.parametrize(
     ("geometry", "expected"),
     [

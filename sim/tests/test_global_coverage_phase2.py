@@ -12,6 +12,7 @@ from sim.analysis.coverage_queries import (
     CoveragePointQuery,
     CoverageRegionMask,
     evaluate_coverage_queries,
+    validate_global_coverage_product,
     write_coverage_query_artifacts,
 )
 from sim.analysis.global_coverage import (
@@ -95,6 +96,26 @@ def _point_at_cell(result: GlobalCoverageResult, cell_index: int, point_id: str)
         longitude_deg=float(result.cell_longitude_deg[cell_index]),
         geodetic_latitude_deg=float(result.cell_geodetic_latitude_deg[cell_index]),
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_query_validation_accepts_fractional_cadence_dwell_roundoff_only(backend: str) -> None:
+    source = _synthetic_global_result()
+    times = 0.1 + 0.1 * np.arange(10)
+    mask = np.zeros((times.size, healpix_npix(5)), dtype=bool)
+    mask[1:7, 10] = True
+    metrics = summarize_sampled_coverage_mask(mask, times, numeric_backend=backend)
+    counts = np.count_nonzero(mask, axis=1)
+    result = replace(
+        source, times_s=times, cell_metrics=metrics, covered_cell_count=counts,
+        instantaneous_covered_fraction=counts / mask.shape[1],
+        summary=dict(source.summary, sample_count=times.size, horizon_start_s=times[0], horizon_end_s=times[-1]),
+    )
+    assert validate_global_coverage_product(result) == mask.shape[1]
+    assert metrics.dwell_s[10] == pytest.approx(0.6)
+    metrics.dwell_s[10] += 1.0e-10
+    with pytest.raises(ValueError, match="dwell_s"):
+        validate_global_coverage_product(result)
 
 
 def test_wgs84_cell_center_round_trip_and_periodic_longitude() -> None:

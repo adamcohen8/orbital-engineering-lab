@@ -225,7 +225,7 @@ def extract_iteration(output_dir: str | Path, policy: dict[str, Any]) -> dict[st
     if policy.get("mode", "stats") == "full":
         return retained
     mode = policy.get("mode", "stats")
-    with sqlite3.connect(path.as_uri() + "?mode=ro", uri=True) as connection:
+    with sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True) as connection:
         values: dict[str, Any] = {}
         for spec in policy.get(mode, []):
             rows = _selected_rows(connection, spec)
@@ -266,6 +266,16 @@ def compact_iteration_result(
     summary["artifacts"] = artifacts
     result["summary"] = summary
     return result
+
+
+def verify_retained_review(path: Path, result: dict[str, Any]) -> None:
+    """Bind a resumed full-review link to the store seen at extraction."""
+    if path.is_symlink() or not path.is_file():
+        raise FileNotFoundError(f"Retained full campaign review store missing: {path}")
+    if result.get("resumed_from_checkpoint"):
+        expected = dict(result.get("retained_evidence", {}) or {}).get("source_review_sha256")
+        if not expected or _sha256_file(path) != expected:
+            raise ValueError(f"Campaign review store changed after extraction: {path}")
 
 
 def retire_iteration_review(output_dir: str | Path, *, expected_sha256: str | None) -> None:

@@ -5,7 +5,7 @@ from .monte_carlo_checkpoints import *
 from .monte_carlo_review import *
 from .metrics import extract_study_metrics, normalize_study_metric_specs
 from .campaign_retention import (
-    policy_from_config, preflight_campaign_retention, retire_iteration_review, write_campaign_dataset,
+    policy_from_config, preflight_campaign_retention, retire_iteration_review, verify_retained_review, write_campaign_dataset,
 )
 
 def run_monte_carlo_campaign(
@@ -112,8 +112,8 @@ def run_monte_carlo_campaign(
                          or i in retention_policy.get("full_iterations", [])
                          or bool(retention_policy.get("full_on_failure", False) and not assessment["pass"]))
             review_path = run_dir / "review" / "run.sqlite"
-            if keep_full and not review_path.is_file():
-                raise FileNotFoundError(f"Retained full campaign review store missing: {review_path}")
+            if keep_full:
+                verify_retained_review(review_path, cres)
             if not keep_full:
                 retire_iteration_review(
                     run_dir, expected_sha256=dict(cres.get("retained_evidence", {}) or {}).get("source_review_sha256")
@@ -158,11 +158,14 @@ def run_monte_carlo_campaign(
             "gate_metrics": dict(assessment.get("gate_metrics", {}) or {}),
             "delta_v_remaining_m_s_by_object": {},
         }
-        dv_rem = dict(run_detail["delta_v_remaining_m_s_by_object"])
-        for oid, dv_budget in dv_budget_m_s_by_object.items():
-            dv_used = safe_float(dict(run_detail["total_dv_m_s_by_object"]).get(oid), default=0.0)
-            dv_rem[oid] = float(max(float(dv_budget) - max(float(dv_used), 0.0), 0.0))
-        run_detail["delta_v_remaining_m_s_by_object"] = dv_rem
+        # Fuel, dry mass and specific impulse can vary between trials.
+        for oid, section in p["config_dict"].get("objects", {}).items():
+            if not section.get("enabled") or section.get("kind") == "rocket":
+                continue
+            dv_budget = satellite_initial_delta_v_budget_m_s(section)
+            if np.isfinite(dv_budget):
+                dv_used = safe_float(run_detail["total_dv_m_s_by_object"].get(oid), default=0.0)
+                run_detail["delta_v_remaining_m_s_by_object"][oid] = max(dv_budget - max(dv_used, 0.0), 0.0)
         for reason in run_detail["fail_reasons"]:
             failure_mode_counts[str(reason)] = int(failure_mode_counts.get(str(reason), 0) + 1)
         run_details.append(run_detail)
@@ -233,6 +236,7 @@ def run_monte_carlo_campaign(
         study_brief=study_brief,
         config_path=config_path,
         baseline_summary_json=str(mc_out_cfg.get("baseline_summary_json", "")).strip(),
+        path_policy=path_policy,
     )
     relative_range_artifacts = relative_range_writer.finalize()
     if relative_range_artifacts:

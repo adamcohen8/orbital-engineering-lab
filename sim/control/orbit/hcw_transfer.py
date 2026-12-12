@@ -92,7 +92,10 @@ def solve_linear_position_rendezvous(
     x_post_target = x0.copy()
     x_post_target[3:] -= dv_target
     phi_rr, phi_rv, _, _ = relative_state_transition_blocks(dynamics, transfer_time_s)
-    if abs(float(np.linalg.det(phi_rv))) <= singularity_tol:
+    # The determinant carries three powers of time. At half an HCW
+    # period, large in-plane terms can hide a roundoff-sized sin(pi)
+    # in the cross-track channel. Check numerical rank as well.
+    if abs(float(np.linalg.det(phi_rv))) <= singularity_tol or np.linalg.matrix_rank(phi_rv) < 3:
         raise ValueError(
             "Transfer time is near a linear-relative-dynamics singularity; choose a time with invertible Phi_rv."
         )

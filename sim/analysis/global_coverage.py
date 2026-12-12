@@ -833,6 +833,12 @@ def evaluate_global_coverage(
                 reasons = tuple("available" if value else "not_covered" for value in mask[:, int(local_index)])
 
                 def scalar_evaluator(time_s: float, *, selected_cell: int = cell_index) -> tuple[bool, str]:
+                    nonlocal refinement_evaluation_count
+                    # A failed attempt still consumes the budget, even though
+                    # fallback restores the transition's original bracket.
+                    refinement_evaluation_count += 1
+                    if refinement_evaluation_count > config.max_transition_refinement_evaluations:
+                        raise ValueError("Coverage transition refinement exceeds the configured evaluation limit.")
                     available_at_time, reason_at_time = evaluator_at_time(
                         float(time_s), np.asarray([selected_cell], dtype=np.int64)
                     )
@@ -851,7 +857,10 @@ def evaluate_global_coverage(
                     max_iterations=config.transition_max_iterations,
                     numeric_backend=config.numeric_backend,
                 )
-                refinement_evaluation_count += sum(value.iterations for value in transitions)
+                # Providers are allowed to fail and fall back to sampled
+                # evidence. Enforce resource exhaustion outside that boundary.
+                if refinement_evaluation_count > config.max_transition_refinement_evaluations:
+                    raise ValueError("Coverage transition refinement exceeds the configured evaluation limit.")
                 refined_transitions.extend(
                     CoverageTransitionEvidence(cell_index=cell_index, **asdict(value))
                     for value in transitions

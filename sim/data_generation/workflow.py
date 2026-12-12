@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import yaml
 
+from sim.data_generation.ground_station_synthetic import _tle_anomaly_field
 from sim.dynamics.orbit.tle import parse_tle_lines, with_tle_checksum
 from sim.scale.ingest import parse_tle_file
 from sim.scale.store import TLEIngestRecord, ingest_tle_records, load_current_tle_states, summarize_store
@@ -284,12 +285,12 @@ def _load_config(config_path: str | Path) -> dict[str, Any]:
             name="scale_catalog.propagation.start_jd_utc",
         ),
         "expected_candidate_tolerance_s": _finite_config_float(
-            scoring.get("expected_candidate_tolerance_s", 1.0e-6) or 1.0e-6,
+            scoring.get("expected_candidate_tolerance_s", 1.0e-6),
             name="synthetic_data.scoring.expected_candidate_tolerance_s",
             minimum=0.0,
         ),
         "expected_miss_distance_tolerance_km": _finite_config_float(
-            scoring.get("expected_miss_distance_tolerance_km", 1.0e-9) or 1.0e-9,
+            scoring.get("expected_miss_distance_tolerance_km", 1.0e-9),
             name="synthetic_data.scoring.expected_miss_distance_tolerance_km",
             minimum=0.0,
         ),
@@ -331,7 +332,7 @@ def _phased_tle(
     base = parse_tle_lines(line1, line2)
     updated_line1 = with_tle_checksum(f"{line1[:2]}{number}{line1[7:]}")
     mean_anomaly = (base.mean_anomaly_deg + float(phase_offset_deg)) % 360.0
-    updated_line2 = f"{line2[:2]}{number}{line2[7:43]}{mean_anomaly:8.4f}{line2[51:]}"
+    updated_line2 = f"{line2[:2]}{number}{line2[7:43]}{_tle_anomaly_field(mean_anomaly)}{line2[51:]}"
     return updated_line1, with_tle_checksum(updated_line2)
 
 

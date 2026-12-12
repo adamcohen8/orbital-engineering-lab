@@ -342,8 +342,20 @@ def estimate_history_memory_from_config(
         specs = dict(getattr(section, "specs", {}) or {})
         if any(dict(specs.get(name, {}) or {}).get("enabled", False) for name in ("thermal", "power")):
             retained_python_bytes_per_sample += 4096  # resource row dict, values, cumulative ledgers
+            atmospheric_heating = dict(dict(specs.get("thermal", {}) or {}).get("atmospheric_heating", {}) or {})
+            if atmospheric_heating.get("enabled", False):
+                # Coupling retains four aggregate heat quantities and, when a
+                # network face is selected, two face-scoped ledgers in each
+                # resource row. Keep the preflight conservative and bounded.
+                retained_python_bytes_per_sample += 768
             network = specs.get("thermal", {}).get("network", {})
-            retained_python_bytes_per_sample += 512 * len(network.get("nodes", ()))
+            node_count = len(network.get("nodes", ()))
+            scheduled_faces = sum("applied_flux_schedule" in face for face in network.get("surfaces", ()))
+            retained_python_bytes_per_sample += 512 * node_count
+            if network.get("materials") or scheduled_faces or atmospheric_heating.get("enabled"):
+                # Per-sample node peaks, timestamps, storage and applied power,
+                # Each scheduled face retains area, flux, power and cumulative energy.
+                retained_python_bytes_per_sample += 512 * node_count + 672 * scheduled_faces
         knowledge = dict(getattr(section, "knowledge", {}) or {})
         targets = list(knowledge.get("targets", []) or [])
         knowledge_pairs += len(targets)
@@ -897,14 +909,16 @@ def _metric_gate_entries(gates: Any) -> list[dict[str, Any]]:
 
 
 def _monte_carlo_retains_full_payloads(cfg: Any) -> bool:
+    from sim.execution.metrics import _metric_paths_need_payload, normalize_study_metric_specs
+
     monte_carlo_outputs = dict(getattr(getattr(cfg, "outputs", None), "monte_carlo", {}) or {})
-    for gate in _metric_gate_entries(monte_carlo_outputs.get("gates", {}) or {}):
-        metric_path = str(gate.get("metric", "") or gate.get("path", "") or "").strip()
-        if metric_path.startswith("payload."):
-            return True
-        if metric_path in {"derived.final_altitude_km_min", "derived.final_altitude_km_max"}:
-            return True
-    return False
+    metrics = getattr(getattr(cfg, "analysis", None), "metrics", ())
+    paths = [spec["path"] for spec in normalize_study_metric_specs(metrics)]
+    paths.extend(
+        str(gate.get("metric", "") or gate.get("path", "") or "").strip()
+        for gate in _metric_gate_entries(monte_carlo_outputs.get("gates", {}) or {})
+    )
+    return _metric_paths_need_payload(paths)
 
 
 def _retained_payload_run_count(cfg: Any, *, study_type: str, runs: int) -> int:

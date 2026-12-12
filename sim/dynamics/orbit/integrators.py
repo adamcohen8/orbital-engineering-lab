@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +37,28 @@ def combine_adaptive_step_info(method: str, items: list[AdaptiveStepInfo]) -> Ad
     nonempty = [item for item in items if item.attempted_steps > 0]
     if not nonempty:
         return AdaptiveStepInfo(method=method)
+    # The propagator normally folds a single new interval into its previous
+    # totals. Keep the same conversion order and first-on-tie min/max rules
+    # without allocating reduction lists and generators for every substep.
+    if len(nonempty) == 2:
+        first, last = nonempty
+        if (
+            first.min_step_s is not None and last.min_step_s is not None
+            and first.max_step_s is not None and last.max_step_s is not None
+        ):
+            minimum = min(float(first.min_step_s), float(last.min_step_s))
+            maximum = max(float(first.max_step_s), float(last.max_step_s))
+            return AdaptiveStepInfo(
+                method=method,
+                accepted_steps=int(first.accepted_steps) + int(last.accepted_steps),
+                rejected_steps=int(first.rejected_steps) + int(last.rejected_steps),
+                attempted_steps=int(first.attempted_steps) + int(last.attempted_steps),
+                min_step_s=minimum,
+                max_step_s=maximum,
+                final_step_s=last.final_step_s,
+                suggested_next_step_s=last.suggested_next_step_s,
+                max_error_ratio=max(float(first.max_error_ratio), float(last.max_error_ratio)),
+            )
     min_steps = [float(item.min_step_s) for item in nonempty if item.min_step_s is not None]
     max_steps = [float(item.max_step_s) for item in nonempty if item.max_step_s is not None]
     return AdaptiveStepInfo(
@@ -571,9 +594,25 @@ def integrate_adaptive(
     final_step_s: float | None = None
     max_error_ratio = 0.0
 
+    def bounded_derivative(time: float, state: np.ndarray) -> np.ndarray:
+        # Accumulating epochs can round the last stage beyond a strict
+        # provider boundary. Keep the integrated width intact.
+        return deriv_fn(min(time, t_end), state)
+
+    rounding_scale = sys.float_info.epsilon * dt_s
     while remain > 0.0 and steps < max_substep_count:
         h = min(h, remain)
-        x_next, err = step_fn(deriv_fn, t, xk, h)
+        tail = remain - h
+        trial_end = t + h
+        # Budget one rounding error per subtraction. Only fold in a tail
+        # that cannot advance the clock within the requested interval.
+        if (
+            0.0 < tail <= rounding_scale * (accepted_steps + 1)
+            and trial_end > t
+            and (trial_end >= t_end or trial_end + tail == trial_end)
+        ):
+            h = remain
+        x_next, err = step_fn(bounded_derivative if t + h > t_end else deriv_fn, t, xk, h)
         if not np.all(np.isfinite(x_next)) or not np.all(np.isfinite(err)):
             raise ValueError(f"Adaptive integrator produced a non-finite state or error at t={t:.9f}s.")
         attempted_steps += 1

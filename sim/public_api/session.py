@@ -150,6 +150,7 @@ class SimulationSession:
             applied_thrust=dict(snap["applied_thrust"]),
             applied_torque=dict(snap["applied_torque"]),
             spacecraft_resources=dict(snap.get("spacecraft_resources", {})),
+            spacecraft_resource_records=dict(snap.get("spacecraft_resource_records", {})),
             ground_segment=snap.get("ground_segment", {}),
             state_metadata=dict(snap.get("state_metadata", {})),
         )
@@ -209,6 +210,7 @@ class SimulationSession:
             applied_thrust=dict(snap["applied_thrust"]),
             applied_torque=dict(snap["applied_torque"]),
             spacecraft_resources=dict(snap.get("spacecraft_resources", {})),
+            spacecraft_resource_records=dict(snap.get("spacecraft_resource_records", {})),
             ground_segment=snap.get("ground_segment", {}),
             state_metadata=dict(snap.get("state_metadata", {})),
         )

@@ -341,7 +341,6 @@ def run_monte_carlo_runs(
                     "Parallel Monte Carlo cancellation transport is unavailable; falling back to serial execution: %s",
                     exc,
                 )
-                manager = None
                 progress_queue = None
                 cancel_event = None
                 raise
@@ -434,6 +433,9 @@ def run_monte_carlo_runs(
                     raise
                 else:
                     executor.shutdown(wait=True, cancel_futures=False)
+        except TimeoutError:
+            # An expired campaign deadline is not a process startup failure.
+            raise
         except (
             OSError,
             PermissionError,
@@ -446,19 +448,15 @@ def run_monte_carlo_runs(
             parallel_fallback_reason = format_parallel_fallback_reason(exc)
             logger.warning("Parallel Monte Carlo unavailable, falling back to serial execution: %s", exc)
         finally:
-            step_callback, batch_progress_callback = _drain_parallel_progress_events(
-                progress_queue,
-                step_callback=step_callback,
-                batch_progress_callback=batch_progress_callback,
-                callback_label="Monte Carlo",
-            )
-            if manager is not None:
-                try:
-                    manager.shutdown()
-                except Exception:
-                    pass
-            restore_env_vars(thread_env_prev)
-            restore_hierarchical_worker_env(hierarchy_env_prev)
+            try:
+                step_callback, batch_progress_callback = _drain_parallel_progress_events(
+                    progress_queue,
+                    step_callback=step_callback,
+                    batch_progress_callback=batch_progress_callback,
+                    callback_label="Monte Carlo",
+                )
+            finally:
+                _shutdown_campaign_transport(manager, thread_env_prev, hierarchy_env_prev)
 
     if not parallel_active:
         serial_result = run_serial_monte_carlo_runs(

@@ -33,9 +33,9 @@ from sim.estimation.ground_station_od import (
     _write_residual_plot,
     predict_ground_station_measurement,
 )
-from sim.estimation.ogp_od import _parameter_set
+from sim.estimation.ogp_od import _mean_motion_at_regime_boundary, _parameter_set
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
-from sim.estimation.partitioning import partition_time_arc
+from sim.estimation.partitioning import partition_time_arc, validate_selected_observations
 from sim.estimation.residual_audit import build_residual_audit
 from sim.estimation.weighting import (
     covariance_from_sigmas,
@@ -99,7 +99,7 @@ def fit_sgp4_mean_elements_to_observations(
         raise ValueError("SGP4 OD sigma values must be finite and positive.")
     covariance_array: np.ndarray | None = None
     if covariance_blocks is not None:
-        covariance_array = np.asarray(covariance_blocks, dtype=float)
+        covariance_array = np.array(covariance_blocks, dtype=float, copy=True)
         if covariance_array.shape == (6, 6):
             covariance_array = np.broadcast_to(covariance_array, (times_jd.size, 6, 6)).copy()
         if covariance_array.shape != (times_jd.size, 6, 6):
@@ -138,7 +138,7 @@ def fit_sgp4_mean_elements_to_observations(
     fit_mask = _make_fit_mask(times_jd, fit_until_jd_utc)
     fit_times_min = times_min[fit_mask]
     seed_vector = _element_vector(template_elements)
-    parameters = _sgp4_mean_element_parameters(seed_vector)
+    parameters = _sgp4_mean_element_parameters(seed_vector, mean_motion_bounds=_near_earth_bounds(template_elements))
 
     def residual(vector: np.ndarray) -> np.ndarray:
         elements = _elements_from_vector(template_elements, vector)
@@ -469,8 +469,6 @@ def _fit_mean_elements_to_ground_station_measurements(
     rows = _normalize_measurements(measurements)
     if len(rows) < 2:
         raise ValueError("SGP4 ground-station sensor OD requires at least two measurement rows.")
-    output_root = Path(output_dir).expanduser().resolve()
-    output_root.mkdir(parents=True, exist_ok=True)
     times_s = np.array([float(row["time_s"]) for row in rows], dtype=float)
     partition = partition_time_arc(
         times_s,
@@ -482,7 +480,13 @@ def _fit_mean_elements_to_ground_station_measurements(
     holdout_duration = partition.holdout_duration_s
     fit_mask = partition.fit_mask
     holdout_mask = partition.holdout_mask
+    fit_rows = [row for idx, row in enumerate(rows) if bool(fit_mask[idx])]
+    holdout_rows = [row for idx, row in enumerate(rows) if bool(holdout_mask[idx])]
+    validate_selected_observations(fit_rows, fitting=True)
+    validate_selected_observations(holdout_rows, fitting=False)
 
+    output_root = Path(output_dir).expanduser().resolve()
+    output_root.mkdir(parents=True, exist_ok=True)
     seed_vector = _element_vector(template_elements)
     if ogp_dispatch:
         # Resolve the regime-specific mean-motion bounds before constructing
@@ -497,9 +501,7 @@ def _fit_mean_elements_to_ground_station_measurements(
         )
         parameters = ParameterSet([*parameters.parameters[:5], motion])
     else:
-        parameters = _sgp4_mean_element_parameters(seed_vector)
-    fit_rows = [row for idx, row in enumerate(rows) if bool(fit_mask[idx])]
-    holdout_rows = [row for idx, row in enumerate(rows) if bool(holdout_mask[idx])]
+        parameters = _sgp4_mean_element_parameters(seed_vector, mean_motion_bounds=_near_earth_bounds(template_elements))
     fit_covariance_factors = tuple(
         prepare_covariance_whitener(
             _measurement_covariance(row),
@@ -666,6 +668,12 @@ def _fit_mean_elements_to_ground_station_measurements(
     return report
 
 
+def _near_earth_bounds(template: TLEElements) -> tuple[float, float]:
+    # The near/deep switch uses the corrected period, not raw TLE motion.
+    threshold = np.nextafter(_mean_motion_at_regime_boundary(template), np.inf)
+    return min(float(template.mean_motion_rev_per_day), float(threshold)), 18.0
+
+
 def _sgp4_mean_element_parameters(
     seed_vector: np.ndarray,
     *,
@@ -696,6 +704,8 @@ def _elements_from_vector(template: TLEElements, vector: np.ndarray) -> TLEEleme
     x = np.array(vector, dtype=float).reshape(6)
     return replace(
         template,
+        line1="",
+        line2="",
         inclination_deg=float(x[0]),
         raan_deg=float(x[1] % 360.0),
         eccentricity=float(np.clip(x[2], 1.0e-7, 0.999)),

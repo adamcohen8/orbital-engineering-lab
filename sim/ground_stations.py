@@ -242,6 +242,7 @@ def evaluate_ground_station_access(
             station_summary[str(object_id)] = {
                 "samples": int(tt.size),
                 "access_samples": int(np.count_nonzero(access)),
+                "access_window_count": int(access[0]) + int(np.count_nonzero(access[1:] & ~access[:-1])),
                 "no_access_samples": int(tt.size - np.count_nonzero(access)),
                 "access_fraction": float(np.mean(access)) if access.size else 0.0,
                 "access_duration_s": access_duration_s,
@@ -422,6 +423,11 @@ def evaluate_ground_station_measurements(
                         "truth_range_rate_km_s": float(geometry["range_rate_km_s"]),
                     }
                 )
+                if frame_ctx.eop_rotation_available:
+                    # A UTC sample alone cannot reproduce the selected EOP
+                    # reduction. Store the applied rotation, without relying
+                    # on a local resource path surviving packet interchange.
+                    rows[-1]["ecef_from_eci"] = rotation.tolist()
                 last_emit_t = t
             if stream_state is not None:
                 stream_state[stream_key] = (last_emit_t, rng)
@@ -434,6 +440,24 @@ def evaluate_ground_station_measurements(
             }
         output[station.id] = station_payload
     return output
+
+
+def _validated_ecef_from_eci(value: Any) -> np.ndarray:
+    """Validate a saved proper rotation before using its transpose as inverse."""
+    message = "ecef_from_eci must be a finite, proper orthonormal 3x3 rotation."
+    try:
+        rotation = np.asarray(value, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if (
+        rotation.shape != (3, 3)
+        or not np.all(np.isfinite(rotation))
+        or np.any(np.abs(rotation) > 1.0 + 1e-12)
+        or not np.allclose(rotation.T @ rotation, np.eye(3), rtol=0.0, atol=1e-12)
+        or np.linalg.det(rotation) <= 0.0
+    ):
+        raise ValueError(message)
+    return rotation
 
 
 def ground_station_measurements_to_observation_packet(
@@ -495,7 +519,10 @@ def ground_station_measurements_to_observation_packet(
         rng = float(row["range_km"])
         enu = rng * np.array([np.cos(el) * np.sin(az), np.cos(el) * np.cos(az), np.sin(el)], dtype=float)
         target_ecef = station_ecef + enu_to_ecef @ enu
-        target_eci = transform_position(target_ecef, "ecef", "eci", t_s=t, context=row_frame_ctx)
+        if frame_context is None and "ecef_from_eci" in row:
+            target_eci = _validated_ecef_from_eci(row["ecef_from_eci"]).T @ target_ecef
+        else:
+            target_eci = transform_position(target_ecef, "ecef", "eci", t_s=t, context=row_frame_ctx)
         sigma = _position_sigma_from_measurement(row)
         obs: dict[str, Any] = {
             "time_s": t,

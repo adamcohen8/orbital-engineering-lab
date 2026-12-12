@@ -276,6 +276,8 @@ def _normalize_ephemeris_samples(
         if normalized_time is None and normalized_jd is None:
             raise ValueError(f"{context} sample {idx} must include time_s or jd_utc.")
         if normalized_time is not None:
+            if not math.isfinite(normalized_time):
+                raise ValueError(f"{context} sample {idx} time_s must be finite after conversion to seconds.")
             if previous_time is not None and normalized_time <= previous_time:
                 raise ValueError(f"{context} time_s values must be strictly increasing.")
             previous_time = normalized_time
@@ -370,7 +372,9 @@ def _clean_id(value: str, field_name: str) -> str:
 
 
 def _scaled_vector(value: Iterable[Any], *, length: int, scale: float, field_name: str) -> list[float]:
-    out = [float(item) / float(scale) for item in value]
+    if isinstance(value, (str, bytes, Mapping)):
+        raise ValueError(f"{field_name} must contain exactly {length} numeric values.")
+    out = [_finite_float(item, field_name) / float(scale) for item in value]
     if len(out) != int(length):
         raise ValueError(f"{field_name} must contain exactly {length} numeric values.")
     if any(not math.isfinite(item) for item in out):
@@ -379,7 +383,12 @@ def _scaled_vector(value: Iterable[Any], *, length: int, scale: float, field_nam
 
 
 def _finite_float(value: Any, field_name: str) -> float:
-    parsed = float(value)
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be a finite number.")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(f"{field_name} must be a finite number.") from exc
     if not math.isfinite(parsed):
         raise ValueError(f"{field_name} must be finite.")
     return parsed
@@ -442,7 +451,7 @@ def _normalize_coes(coes: Mapping[str, Any]) -> dict[str, float]:
     for key in required:
         if key not in coes:
             raise ValueError(f"coes.{key} is required.")
-        out[key] = float(coes[key])
+        out[key] = _finite_float(coes[key], f"coes.{key}")
     if out["a_km"] <= 0.0:
         raise ValueError("coes.a_km must be positive.")
     if not (0.0 <= out["ecc"] < 1.0):
@@ -643,8 +652,9 @@ def _merge_object_entries(base: Mapping[str, Any], update: Mapping[str, Any], *,
         if key == "provenance":
             provenance = dict(out.get("provenance", {}) or {})
             incoming_provenance = dict(value or {})
-            sources = [provenance.get("source_type"), incoming_provenance.get("source_type")]
-            labels = [provenance.get("source_label"), incoming_provenance.get("source_label")]
+            inputs = (provenance, incoming_provenance)
+            sources = [s for entry in inputs for s in entry.get("source_types", [entry.get("source_type")])]
+            labels = [s for entry in inputs for s in entry.get("source_labels", [entry.get("source_label")])]
             out["provenance"] = {
                 "source_type": "merged_object",
                 "source_types": [str(item) for item in sources if item],

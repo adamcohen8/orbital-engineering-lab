@@ -82,7 +82,16 @@ exported history and its downstream uses.
   verifier validates the label vocabulary, enforces each cited capability's
   maximum (currently `VC-1` for every v1 capability), and checks citation
   binding; it does not determine that the evidence merits the selected level
-  within that ceiling.
+  within that ceiling. Claims may optionally carry a freeform `status` (an
+  author label that never self-certifies a claim), an
+  explicit `verification_scope`, and machine-verifiable `assertions`. An
+  assertion's evidence step must also be cited by its claim. Retained-evidence
+  assertions are evaluated against the bound JSON value; replay, independent
+  validation, and human-review scopes are retained as declarations and report
+  `unsupported` until their owning workflow supplies that check. Assertion
+  outcomes (`passed`, `failed`, `missing`, `unsupported`, or `error`) are
+  separate from the bundle's content-integrity status. Inspection exposes the
+  per-claim and per-assertion outcomes alongside aggregate status counts.
 - `oel.study_receipt.v1` binds the byte and semantic identity of the five
   preceding root records and publishes the bundle semantic digest and
   lifecycle limitations.

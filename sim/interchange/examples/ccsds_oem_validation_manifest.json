@@ -28,7 +28,7 @@
     {
       "path": "../ccsds_oem.py",
       "role": "current authoritative OEM implementation for local replay",
-      "sha256": "c072248d812047050cce2faeabacb83e91b40e185f74f77a335cdd452c903233"
+      "sha256": "211d5a6b082a4d4d20782fab0eba780cb0399279b152b184dc63116a17e38858"
     },
     {
       "path": "../../ccsds.py",
@@ -38,7 +38,7 @@
   ],
   "capability": "CCSDS OEM 3.0 KVN bounded interchange",
   "claim": "Local replay exercises the current bounded OEM KVN implementation. The historical pinned Orekit 13.1.7 cross-read covers the metadata, sampled state, and covariance fields enumerated in its report.",
-  "generated_utc": "2026-11-25T05:26:13Z",
+  "generated_utc": "2026-12-12T14:51:51Z",
   "historical_external_cross_read": {
     "generated_utc": "2026-08-29T17:34:47Z",
     "oel_implementation_sha256": "fc1319d5ddfc91cc0aa468538be63e1b6fd9fcaffaee352bd47e421911b46ca9"

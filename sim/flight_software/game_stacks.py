@@ -30,6 +30,7 @@ from .contracts import (
     ActuatorCommand,
     AerodynamicEffectorPositionCommand,
     ClockTag,
+    DataValidity,
     DiagnosticTelemetry,
     FlightSoftwareInputBatch,
     FlightSoftwareOutput,
@@ -44,6 +45,7 @@ from .contracts import (
     TimeValidity,
     ValidityInterval,
 )
+from .navigation_reporting import navigation_telemetry
 from .reference_stacks import ReferenceStackBase
 from .schemas import from_primitive, to_primitive
 
@@ -253,6 +255,10 @@ class GamePilotReferenceFlightSoftwareStack(ReferenceStackBase):
                 *(TelemetryField(f"axis.{name}", value) for name, value in sorted(self._axes.items())),
             )
             telemetry = (DiagnosticTelemetry(f"{self.stack_id}.status", batch.invocation_time, fields),)
+        if mode is GamePilotMode.DIRECT_ECI:
+            # The training adapter consumes this exact estimate through the
+            # runtime's onboard-state interface, including its sample epoch.
+            telemetry += navigation_telemetry(solution, self.config.inertial_frame)
         return FlightSoftwareOutput(batch.satellite_id, batch.invocation_id, tuple(commands), telemetry)
 
     def _ingest_inputs(self, batch: FlightSoftwareInputBatch) -> None:
@@ -260,6 +266,12 @@ class GamePilotReferenceFlightSoftwareStack(ReferenceStackBase):
             if event.packet_id in self._seen_inputs:
                 continue
             if event.kind not in (InputKind.PILOT_INPUT, InputKind.GROUND_COMMAND):
+                continue
+            if (
+                event.quality.validity is DataValidity.INVALID
+                or event.source_time.validity is TimeValidity.INVALID
+                or event.delivery_time.validity is TimeValidity.INVALID
+            ):
                 continue
             if (
                 event.kind is InputKind.GROUND_COMMAND
@@ -331,11 +343,12 @@ class GamePilotReferenceFlightSoftwareStack(ReferenceStackBase):
                 float(values[name]) for name in ("delta_v_r_m_s", "delta_v_i_m_s", "delta_v_c_m_s")
             )
             duration_s = float(values.get("impulse_duration_s", self.config.operator_impulse_duration_s))
-            self._pending_impulse_duration_s = (
-                duration_s
-                if isfinite(duration_s) and duration_s > 0.0
-                else self.config.operator_impulse_duration_s
-            )
+            if not isfinite(duration_s) or duration_s <= 0.0:
+                duration_s = self.config.operator_impulse_duration_s
+            # Both allocators must spread delta-v over the actual command
+            # lifetime, even when a typed request is shorter than one tick.
+            ticks = max(1, int(round(duration_s * 1.0e9 / now.tick_period_ns)))
+            self._pending_impulse_duration_s = ticks * now.tick_period_ns * 1.0e-9
 
     def _requested_force(self, solution: OrbitNavigationSolution) -> tuple[np.ndarray, int] | None:
         if not solution.own_state_valid:

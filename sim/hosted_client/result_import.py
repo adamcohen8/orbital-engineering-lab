@@ -6,14 +6,20 @@ import hashlib
 import json
 import tempfile
 import unicodedata
+from copy import deepcopy
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable, Mapping
 
+from sim.data_io.common import strict_json
 from sim.platform_compat import canonicalize_platform_compatibility_root as _canonicalize_platform_compatibility_root
 from sim.study_planning import canonical_sha256
 
 RESULT_TRANSFER_SCHEMA = "oel.hosted_result_transfer.v1"
 RESULT_IMPORT_RECEIPT_SCHEMA = "oel.hosted_result_import_receipt.v1"
+
+
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
 
 
 def import_result_transfer(
@@ -35,29 +41,18 @@ def import_result_transfer(
         return _verify_existing_import(document, expected_transfer_sha256, target)
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    artifacts = document.get("artifacts")
-    if not isinstance(artifacts, list) or not artifacts:
-        raise ValueError("Hosted OEL result transfer declares no artifacts.")
-
+    artifacts = document["artifacts"]
     imported: list[dict[str, Any]] = []
-    seen_artifact_ids: set[str] = set()
     with tempfile.TemporaryDirectory(prefix=f".{target.name}.", dir=target.parent) as temporary:
         temporary_root = Path(temporary) / "payload"
         temporary_root.mkdir()
         for index, artifact in enumerate(artifacts):
-            if not isinstance(artifact, Mapping):
-                raise ValueError("Hosted OEL result transfer contains an invalid artifact.")
-            artifact_id = str(artifact.get("artifact_id", ""))
-            if not artifact_id or artifact_id in seen_artifact_ids:
-                raise ValueError("Hosted OEL result artifact ids must be non-empty and unique.")
-            seen_artifact_ids.add(artifact_id)
-            artifact_root = temporary_root / f"{index:03d}-{_safe_component(str(artifact.get('kind', 'artifact')))}"
+            artifact_id = artifact["artifact_id"]
+            artifact_root = temporary_root / f"{index:03d}-{_safe_component(artifact['kind'])}"
             artifact_root.mkdir()
-            files = artifact.get("files")
-            if not isinstance(files, list) or not files:
-                raise ValueError("Hosted OEL result artifact declares no files.")
             imported_files: list[dict[str, Any]] = []
-            for relative_path, row in _validated_file_rows(files):
+            for row in artifact["files"]:
+                relative_path = row["relative_path"]
                 payload = read_file(artifact_id, relative_path)
                 if not isinstance(payload, bytes):
                     raise TypeError("Hosted result transport must return file bytes.")
@@ -75,31 +70,20 @@ def import_result_transfer(
                         "content_sha256": observed,
                     }
                 )
-            declared_artifact_sha256 = artifact.get("content_sha256")
-            verified_artifact_sha256 = _verified_aggregate_identity(
-                artifact_root,
-                declared_artifact_sha256,
-            )
             imported.append(
                 {
                     "artifact_id": artifact_id,
-                    "kind": str(artifact.get("kind", "")),
+                    "kind": artifact["kind"],
                     "local_directory": artifact_root.relative_to(temporary_root).as_posix(),
-                    # Keep the transfer's verified identity in the receipt.
-                    # Directory artifacts use their canonical inventory digest;
-                    # a one-file artifact may retain the legacy raw-file digest.
-                    "content_sha256": verified_artifact_sha256,
                     "files": imported_files,
                 }
             )
 
-        # Verify the materialized bytes, not only each transport response.
-        for artifact in imported:
-            for row in artifact["files"]:
-                output = temporary_root / artifact["local_directory"] / row["relative_path"]
-                payload = output.read_bytes()
-                if len(payload) != row["bytes"] or hashlib.sha256(payload).hexdigest() != row["content_sha256"]:
-                    raise ValueError("Materialized Hosted result did not match its receipt.")
+        # Re-read the complete inventory once after the last transport call.
+        for declared, artifact in zip(artifacts, imported):
+            artifact["content_sha256"] = _verified_aggregate_identity(
+                temporary_root / artifact["local_directory"], artifact["files"], declared.get("content_sha256")
+            )
 
         receipt = {
             "schema": RESULT_IMPORT_RECEIPT_SCHEMA,
@@ -146,7 +130,9 @@ def verify_result_import(
 def _validated_transfer(
     transfer: Mapping[str, Any],
 ) -> tuple[dict[str, Any], str]:
-    document = dict(transfer)
+    # A transport callback may retain references to the caller's manifest.
+    # Bind a detached inventory before the first download or cache lookup.
+    document = deepcopy(dict(transfer))
     if document.get("schema") != RESULT_TRANSFER_SCHEMA:
         raise ValueError("Unsupported Hosted OEL result-transfer schema.")
     expected_transfer_sha256 = canonical_sha256(
@@ -154,9 +140,29 @@ def _validated_transfer(
     )
     if document.get("transfer_sha256") != expected_transfer_sha256:
         raise ValueError("Hosted OEL result transfer failed digest verification.")
+    for key in ("job_id", "tenant_id"):
+        if not isinstance(document.get(key), str) or not document[key].strip():
+            raise ValueError(f"Hosted OEL result transfer contains an invalid {key}.")
+    for key in ("capsule_sha256", "worker_image_sha256", "artifact_bundle_sha256"):
+        if not _is_digest(document.get(key)):
+            raise ValueError(f"Hosted OEL result transfer contains an invalid {key}.")
     artifacts = document.get("artifacts")
     if not isinstance(artifacts, list) or not artifacts:
         raise ValueError("Hosted OEL result transfer declares no artifacts.")
+    seen_artifact_ids: set[str] = set()
+    for artifact in artifacts:
+        if not isinstance(artifact, Mapping):
+            raise ValueError("Hosted OEL result transfer contains an invalid artifact.")
+        artifact_id = artifact.get("artifact_id")
+        if not isinstance(artifact_id, str) or not artifact_id or artifact_id in seen_artifact_ids:
+            raise ValueError("Hosted OEL result artifact ids must be non-empty and unique.")
+        seen_artifact_ids.add(artifact_id)
+        if not isinstance(artifact.get("kind"), str) or not artifact["kind"]:
+            raise ValueError("Hosted OEL result artifact requires a kind.")
+        files = artifact.get("files")
+        if not isinstance(files, list) or not files:
+            raise ValueError("Hosted OEL result artifact declares no files.")
+        _validated_file_rows(files)
     return document, expected_transfer_sha256
 
 
@@ -178,7 +184,7 @@ def _verify_existing_import(
     if receipt_path.is_symlink() or not receipt_path.is_file():
         raise ValueError("Existing result-import destination has no verified receipt.")
     try:
-        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        receipt = strict_json(receipt_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         raise ValueError("Existing result-import receipt is unreadable.") from exc
     if not isinstance(receipt, Mapping):
@@ -234,18 +240,11 @@ def _verify_existing_import(
         if artifact_root.is_symlink() or not artifact_root.is_dir():
             raise ValueError("Existing result-import artifact directory is not a regular directory.")
 
-        declared_rows = _validated_file_rows(list(declared.get("files", [])))
         imported_rows = imported.get("files")
         if not isinstance(imported_rows, list):
             raise ValueError("Existing result-import receipt has an invalid file inventory.")
-        imported_by_path = {
-            str(row.get("relative_path")): row
-            for row in imported_rows
-            if isinstance(row, Mapping) and row.get("relative_path")
-        }
-        if len(imported_by_path) != len(imported_rows):
-            raise ValueError("Existing result-import receipt contains duplicate file paths.")
-        declared_by_path = {relative: row for relative, row in declared_rows}
+        imported_by_path = dict(_validated_file_rows(imported_rows))
+        declared_by_path = {row["relative_path"]: row for row in declared["files"]}
         if set(declared_by_path) != set(imported_by_path):
             raise ValueError("Existing result-import receipt file inventory changed.")
         for relative, declared_row in declared_by_path.items():
@@ -255,20 +254,8 @@ def _verify_existing_import(
                 or imported_row.get("content_sha256") != declared_row.get("content_sha256")
             ):
                 raise ValueError("Existing result-import receipt changed a file declaration.")
-            output = artifact_root / PurePosixPath(relative)
-            _verify_materialized_file(output, imported_row)
-
-        actual_rows = _file_rows(artifact_root)
-        if {
-            row["relative_path"]: row for row in actual_rows
-        } != {
-            str(row.get("relative_path")): row for row in imported_rows
-        }:
-            raise ValueError("Existing result-import artifact contains unexpected files.")
-        declared_artifact_sha256 = declared.get("content_sha256")
         verified_artifact_sha256 = _verified_aggregate_identity(
-            artifact_root,
-            declared_artifact_sha256,
+            artifact_root, imported_rows, declared.get("content_sha256")
         )
         if (
             imported.get("content_sha256") is not None
@@ -278,28 +265,29 @@ def _verify_existing_import(
     return receipt
 
 
-def _verify_materialized_file(path: Path, row: Mapping[str, Any]) -> None:
-    _reject_symlink_components(path)
-    if path.is_symlink() or not path.is_file():
-        raise ValueError("Materialized Hosted result is not a regular file.")
-    payload = path.read_bytes()
-    if len(payload) != row.get("bytes") or hashlib.sha256(payload).hexdigest() != row.get("content_sha256"):
-        raise ValueError("Materialized Hosted result did not match its receipt.")
-
-
-def _file_rows(path: Path) -> list[dict[str, Any]]:
+def _file_rows(path: Path, expected: Mapping[str, dict[str, Any]]) -> list[dict[str, Any]]:
     _reject_symlink_components(path)
     rows: list[dict[str, Any]] = []
     for item in sorted(path.rglob("*")):
         if item.is_symlink():
             raise ValueError("Materialized Hosted result contains a symbolic link.")
         if item.is_file():
-            payload = item.read_bytes()
+            relative = item.relative_to(path).as_posix()
+            if relative not in expected:
+                raise ValueError("Materialized Hosted result artifact contains missing or unexpected files.")
+            if item.stat().st_size != expected[relative]["bytes"]:
+                raise ValueError("Materialized Hosted result did not match its receipt.")
+            digest = hashlib.sha256()
+            size = 0
+            with item.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    digest.update(chunk)
+                    size += len(chunk)
             rows.append(
                 {
-                    "relative_path": item.relative_to(path).as_posix(),
-                    "bytes": len(payload),
-                    "content_sha256": hashlib.sha256(payload).hexdigest(),
+                    "relative_path": relative,
+                    "bytes": size,
+                    "content_sha256": digest.hexdigest(),
                 }
             )
         elif not item.is_dir():
@@ -307,24 +295,9 @@ def _file_rows(path: Path) -> list[dict[str, Any]]:
     return rows
 
 
-def _sha256_path(path: Path) -> str:
-    if path.is_symlink():
-        raise ValueError("Materialized Hosted result contains a symbolic link.")
-    if path.is_file():
-        payload = path.read_bytes()
-        return hashlib.sha256(payload).hexdigest()
-    if path.is_dir():
-        return canonical_sha256(
-            [
-                (row["relative_path"], row["content_sha256"])
-                for row in _file_rows(path)
-            ]
-        )
-    raise ValueError("Materialized Hosted result artifact does not exist.")
-
-
 def _verified_aggregate_identity(
     path: Path,
+    expected_rows: list[dict[str, Any]],
     declared_sha256: Any,
 ) -> str:
     """Verify an artifact aggregate while retaining its producer identity.
@@ -338,13 +311,18 @@ def _verified_aggregate_identity(
     canonical inventory digest.
     """
 
-    canonical_sha256_value = _sha256_path(path)
+    expected = {row["relative_path"]: row for row in expected_rows}
+    rows = _file_rows(path, expected)
+    if len(rows) != len(expected):
+        raise ValueError("Materialized Hosted result artifact contains missing or unexpected files.")
+    if any(row != expected[row["relative_path"]] for row in rows):
+        raise ValueError("Materialized Hosted result did not match its receipt.")
+    canonical_sha256_value = canonical_sha256([(row["relative_path"], row["content_sha256"]) for row in rows])
     if declared_sha256 is None:
         return canonical_sha256_value
     if declared_sha256 == canonical_sha256_value:
         return str(declared_sha256)
 
-    rows = _file_rows(path)
     if len(rows) == 1 and declared_sha256 == rows[0]["content_sha256"]:
         return str(declared_sha256)
     raise ValueError("Hosted result artifact failed aggregate content verification.")
@@ -363,13 +341,7 @@ def _validated_file_rows(files: list[Any]) -> list[tuple[str, Mapping[str, Any]]
         raw_bytes = row.get("bytes")
         if type(raw_bytes) is not int or raw_bytes < 0:
             raise ValueError("Hosted OEL result transfer contains an invalid file size.")
-        digest = row.get("content_sha256")
-        if (
-            not isinstance(digest, str)
-            or len(digest) != 64
-            or digest != digest.lower()
-            or any(character not in "0123456789abcdef" for character in digest)
-        ):
+        if not _is_digest(row.get("content_sha256")):
             raise ValueError("Hosted OEL result transfer contains an invalid file digest.")
         relative = _safe_relative_path(raw_relative)
         parts = PurePosixPath(relative).parts
@@ -389,6 +361,7 @@ def _safe_relative_path(value: str) -> str:
     path = PurePosixPath(value)
     if (
         not value
+        or not path.parts
         or path.is_absolute()
         or path.as_posix() != value
         or PureWindowsPath(value).drive

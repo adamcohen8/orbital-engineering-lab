@@ -96,6 +96,9 @@ def from_gp_fields(fields: dict, *, provider_profile="celestrak-gp") -> CatalogR
     cat = str(value.get("NORAD_CAT_ID", ""))
     if cat and (not cat.isdigit() or not 1 <= int(cat) <= 999_999_999):
         raise DataIOError("NORAD_CAT_ID must be a positive integer of at most nine digits.")
+    for key in ("ELEMENT_SET_NO", "REV_AT_EPOCH"):
+        if key in value and not _gp_float(value[key], key).is_integer():
+            raise DataIOError(f"{key} must be an integer.")
     epoch = parse_time(str(value["EPOCH"]), "UTC")
     mapping = {dest: value[key] for key, dest in FIELDS.items() if key in value}
     mapping.update(
@@ -204,7 +207,7 @@ def parse_catalog(raw: str, *, format: str, provider_profile="celestrak-gp") -> 
             index += 2
         if not result or len(result) > MAX_OBJECTS:
             raise DataIOError("Empty or oversized TLE catalog.")
-        return result
+        return _unique_catalog(result)
     else:
         raise DataIOError(f"Not a catalog format: {format}.")
     if (
@@ -214,6 +217,10 @@ def parse_catalog(raw: str, *, format: str, provider_profile="celestrak-gp") -> 
     ):
         raise DataIOError("Expected a bounded catalog of mappings.")
     records = [from_gp_fields(value, provider_profile=provider_profile) for value in values]
+    return _unique_catalog(records)
+
+
+def _unique_catalog(records: list[CatalogRecord]) -> list[CatalogRecord]:
     identities = [(r.object_id, r.elements.epoch_jd_utc) for r in records]
     if len(set(identities)) != len(identities):
         raise DataIOError("Duplicate object/epoch catalog records.")
@@ -261,6 +268,10 @@ def encode_tle(record: CatalogRecord) -> str:
     sat.intldesg = designator
     sat.elnum, sat.revnum = e.element_number, e.revolution_number
     line1, line2 = export_tle(sat)
+    # The formatter strips the first zero even if rounding carried the
+    # magnitude to one. That can change the value without a width overflow.
+    if line1[33:35] not in {" .", "-."}:
+        raise DataIOError("MEAN_MOTION_DOT cannot be represented in the TLE field.")
     if len(line1) != 69 or len(line2) != 69:
         raise DataIOError("TLE field width overflow.")
     days_in_year = 366 if isleap(dt.year) else 365

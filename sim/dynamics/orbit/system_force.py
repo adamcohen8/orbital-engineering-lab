@@ -46,6 +46,9 @@ def propagate_pair_rk4(
         raise ValueError("joint RK4 requires two states with matching mass and gravity keys")
     if not np.isfinite(substep_s) or substep_s <= 0:
         raise ValueError("joint RK4 substep must be positive and finite")
+    current, stop = float(t_s), float(t_next)
+    if not all(np.isfinite(value) for value in (current, stop, initial_jd_utc)):
+        raise ValueError("joint RK4 interval and initial epoch must be finite")
     if numeric_backend not in {"python", "rust"}:
         raise ValueError("joint RK4 numeric backend must be python or rust")
     current_states = {oid: np.asarray(states[oid], dtype=float).reshape(6).copy() for oid in ids}
@@ -74,9 +77,10 @@ def propagate_pair_rk4(
                 accelerations[oid] += vector
         return {oid: np.hstack((stage_states[oid][3:], accelerations[oid])) for oid in ids}
 
-    current = float(t_s)
-    while current < float(t_next) - 1.0e-12:
-        h = min(float(substep_s), float(t_next) - current)
+    while current < stop - 1.0e-12:
+        h = min(float(substep_s), stop - current)
+        if current + h <= current:
+            raise ValueError("joint RK4 substep is too small to advance the elapsed time")
         if numeric_backend == "rust":
             from sim.rust_orbit_backend import rk4_pair_callback_eci
 

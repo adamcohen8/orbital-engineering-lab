@@ -251,6 +251,102 @@ def _evidence(capability: str, *, marker: str = "baseline") -> dict:
             "source_product_sha256s": [],
             "claim_limits": ["Synthetic structural test evidence only."],
         }
+    if capability == "scheduled_resources":
+        return {
+            **common,
+            "analysis_id": "scheduled_resources_v1",
+            "asset_id": "satellite",
+            "problem_semantic_sha256": digest,
+            "result_semantic_sha256": digest,
+            "history_semantic_sha256": digest,
+            "resource_problem_sha256": digest,
+            "sample_count": 1,
+            "event_count": 1,
+            "activity_count": 1,
+            "completed_activity_count": 1,
+            "interrupted_activity_count": 0,
+            "missed_activity_count": 0,
+            "activities": [{
+                "activity_id": "obs-1", "opportunity_id": "obs-1", "asset_id": "satellite",
+                "kind": "observation", "start_s": 0.0, "end_s": 1.0,
+                "delivery_deadline_s": None, "data_planned_bytes": 0.0,
+                "data_realized_bytes": 0.0, "disposition": "completed",
+                "requested_energy_wh": 1.0, "served_energy_wh": 1.0,
+                "unmet_energy_wh": 0.0,
+            }],
+            "resource_summary": {
+                "requested_energy_wh": 1.0, "served_energy_wh": 1.0,
+                "unmet_energy_wh": 0.0, "minimum_soc_fraction": 0.5,
+                "peak_temperature_k": 300.0, "storage_peak_bytes": None,
+                "initial_storage_bytes": 0.0,
+                "initial_storage_delivered_bytes": 0.0,
+                "data_produced_bytes": 0.0,
+                "data_delivered_bytes": 0.0,
+                "data_undelivered_bytes": 0.0,
+                "delivery_deadline_miss_count": 0,
+            },
+            "source_product_sha256s": [digest],
+            "claim_limits": ["Synthetic structural test evidence only."],
+        }
+    summary = {
+        "feasible": True,
+        "status": "completed",
+        "plane_change_deg": 10.0,
+        "plane_error_deg": 0.001,
+        "fuel_kg": 20.0,
+        "remaining_kg": 4.0,
+        "delta_v_m_s": 200.0,
+        "recovery_dv_m_s": 100.0,
+        "coast_min_km": 499.9,
+        "coast_max_km": 500.1,
+        "peri_km": 95.0,
+        "peak_flux_w_m2": 1.0e5,
+        "peak_temp_k": 1000.0,
+        "duration_s": 1000.0,
+    }
+    if capability == "aero_pass":
+        return {
+            **common,
+            "analysis_id": "bounded_atmospheric_pass_v1",
+            "input_semantic_sha256": digest,
+            "problem_sha256": digest,
+            "execution_sha256": digest,
+            "result_semantic_sha256": digest,
+            "summary": summary,
+            "sample_count": 1,
+            "samples_digest": digest,
+            "samples": [{
+                "time_s": 0.0, "dt_s": 1.0, "altitude_km": 500.0, "mass_kg": 211.0,
+                "inclination_deg": 0.0, "eccentricity": 0.0, "pressure_pa": 0.0,
+                "alpha_deg": 0.0, "beta_deg": 0.0, "bank_deg": 0.0, "load_g": 0.0,
+                "heat_rate_w_m2": 0.0, "delta_v_m_s": 0.0, "mach": 0.0,
+            }],
+            "resources": {"nominal_steps": 1},
+            "claim_limits": ["Synthetic structural test evidence only."],
+        }
+    if capability == "aero_comparison":
+        return {
+            **common,
+            "analysis_id": "bounded_atmospheric_comparison_v1",
+            "input_semantic_sha256": digest,
+            "problem_sha256": digest,
+            "execution_sha256": digest,
+            "result_semantic_sha256": digest,
+            "case_results": [{"case_id": "case-a", "summary": summary}],
+            "comparison": {
+                "case_count": 1,
+                "feasible_case_count": 1,
+                "baseline_case_id": "case-a",
+                "baseline_feasible": True,
+                "best_case_id": "case-a",
+                "best_fuel_kg": 20.0,
+                "fuel_savings_kg": 0.0,
+                "fuel_savings_percent": 0.0,
+            },
+            "resources": {"case_count": 1},
+            "source_product_sha256s": [],
+            "claim_limits": ["Synthetic structural test evidence only."],
+        }
     raise AssertionError(f"Unhandled test capability: {capability}")
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from typing import Callable
 
@@ -100,6 +101,7 @@ class AuthorizedLinkRuntimeMonitor:
         if not isinstance(config, RuntimeLinkMonitorConfig):
             raise ValueError("config must be a validated RuntimeLinkMonitorConfig.")
         self.config = config
+        self._time_tolerance_s = min(1.0e-12, config.task_period_s / 4.0)
         self._next_evaluation_time_s = config.start_time_s
         self._sequence = 0
         self._pending: list[RuntimeLinkEvent] = []
@@ -116,19 +118,21 @@ class AuthorizedLinkRuntimeMonitor:
         current = float(time_s)
         if not np.isfinite(current):
             raise ValueError("time_s must be finite.")
-        tolerance = 1.0e-12
+        tolerance = self._time_tolerance_s
         if current + tolerance < self._next_evaluation_time_s:
             return None
         if abs(current - self._next_evaluation_time_s) > tolerance:
             raise ValueError(
                 "Runtime link monitor must be evaluated at its exact declared task boundary."
             )
+        delivery_time = current + self.config.task_period_s
+        if not np.isfinite(delivery_time) or delivery_time <= current:
+            raise ValueError("Runtime link task period must advance finite simulation time.")
         evaluation = evaluator(current)
         if not isinstance(evaluation, RuntimeLinkEvaluation):
             raise ValueError("evaluator must return RuntimeLinkEvaluation.")
         if evaluation.link_config_semantic_sha256 != self.config.link_config_semantic_sha256:
             raise ValueError("Runtime link evidence is not bound to the monitor's link configuration.")
-        delivery_time = current + self.config.task_period_s
         event = RuntimeLinkEvent(
             monitor_id=self.config.monitor_id,
             link_id=self.config.link_id,
@@ -154,10 +158,11 @@ class AuthorizedLinkRuntimeMonitor:
         current = float(time_s)
         if not np.isfinite(current):
             raise ValueError("time_s must be finite.")
-        due = tuple(
-            event for event in self._pending if event.eligible_delivery_time_s <= current + 1.0e-12
+        count = bisect_right(
+            self._pending, current + self._time_tolerance_s, key=lambda event: event.eligible_delivery_time_s
         )
-        self._pending = [event for event in self._pending if event not in due]
+        due = tuple(self._pending[:count])
+        del self._pending[:count]
         return due
 
 

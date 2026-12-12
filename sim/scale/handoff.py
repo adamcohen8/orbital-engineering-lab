@@ -48,9 +48,10 @@ def _run_handoff(
 
     with staged_sqlite_store(cfg.store_path, writer=writer) as store_path:
         store_cfg = replace(cfg, store_path=store_path)
+        selected_ids = resolve_selected_object_ids(store_cfg)
         cases = load_pending_onp_handoff_cases(
             store_path,
-            object_ids=resolve_selected_object_ids(cfg),
+            object_ids=selected_ids,
             limit=cfg.onp_handoff_limit,
         )
         packets = _build_handoff_packets(cfg, cases=cases, legacy_hpop_names=legacy_hpop_names)
@@ -59,7 +60,7 @@ def _run_handoff(
         write_summary = write_onp_handoff_packets(store_cfg.store_path, packets=packets)
         manifest_packets = load_onp_handoff_packets(
             store_cfg.store_path,
-            object_ids=resolve_selected_object_ids(cfg),
+            object_ids=selected_ids,
         )
         manifest_path = _write_manifest(
             cfg,

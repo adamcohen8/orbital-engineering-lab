@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from sim.analysis.observer_target_geometry import _validate_wgs84_surface_targets
-from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM
+from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM, ecef_to_enu_rotation, ecef_to_geodetic_deg_km
 
 SUPPORTED_HARD_FOV_KINDS = frozenset(
     {
@@ -174,6 +174,8 @@ def evaluate_rich_surface_targets_ecef(
     rotation = np.asarray(dcm_sensor_from_ecef, dtype=float)
     if not np.all(np.isfinite(observer)):
         raise ValueError("observer_ecef_km must contain three finite values.")
+    if not np.any(observer):
+        raise ValueError("observer_ecef_km must define a geodetic normal.")
     if targets.ndim != 2 or targets.shape[1] != 3 or not np.all(np.isfinite(targets)):
         raise ValueError("target_ecef_km must be finite with shape (targets, 3).")
     if normals.shape != targets.shape or not np.all(np.isfinite(normals)):
@@ -195,6 +197,9 @@ def evaluate_rich_surface_targets_ecef(
     tolerance = float(angular_tolerance_rad)
     if not np.isfinite(tolerance) or tolerance < 0.0:
         raise ValueError("angular_tolerance_rad must be finite and non-negative.")
+    range_tolerance = float(range_tolerance_km)
+    if not np.isfinite(range_tolerance) or range_tolerance < 0.0:
+        raise ValueError("range_tolerance_km must be finite and non-negative.")
 
     direction_ecef, ranges = _unit_rows(targets - observer, "observer-to-target vectors")
     direction_sensor = direction_ecef @ rotation.T
@@ -213,25 +218,21 @@ def evaluate_rich_surface_targets_ecef(
         )
 
     horizon_clearance = np.einsum("ij,ij->i", normals, observer - targets)
-    visible = horizon_clearance > float(range_tolerance_km)
+    visible = horizon_clearance > range_tolerance
     if max_range_km is None:
         inside_range = np.ones(ranges.shape, dtype=bool)
     else:
-        inside_range = ranges <= float(max_range_km) + float(range_tolerance_km)
+        inside_range = ranges <= float(max_range_km) + range_tolerance
 
-    observer_normal = np.array(
-        [
-            observer[0] / (WGS84_A_KM**2),
-            observer[1] / (WGS84_A_KM**2),
-            observer[2] / (WGS84_B_KM**2),
-        ],
-        dtype=float,
+    # WGS84 geodetic nadir follows the normal at the surface subpoint.
+    latitude, longitude, _ = ecef_to_geodetic_deg_km(observer)
+    nadir_ecef = -ecef_to_enu_rotation(latitude, longitude)[2]
+    target_off_nadir = np.arctan2(
+        np.linalg.norm(np.cross(direction_ecef, nadir_ecef), axis=1), direction_ecef @ nadir_ecef
     )
-    observer_normal /= np.linalg.norm(observer_normal)
-    nadir_ecef = -observer_normal
-    target_off_nadir = np.arccos(np.clip(direction_ecef @ nadir_ecef, -1.0, 1.0))
-    incidence = np.arccos(
-        np.clip(np.einsum("ij,ij->i", normals, -direction_ecef), -1.0, 1.0)
+    incidence = np.arctan2(
+        np.linalg.norm(np.cross(normals, direction_ecef), axis=1),
+        np.einsum("ij,ij->i", normals, -direction_ecef),
     )
     if constraints.maximum_target_off_nadir_rad is None:
         inside_off_nadir = np.ones(ranges.shape, dtype=bool)
@@ -251,8 +252,9 @@ def evaluate_rich_surface_targets_ecef(
         if not np.all(np.isfinite(sun)):
             raise ValueError("sun_ecef_km must contain three finite values.")
         sun_direction, _ = _unit_rows(sun[None, :] - targets, "target-to-Sun vectors")
-        sun_elevation = np.arcsin(
-            np.clip(np.einsum("ij,ij->i", normals, sun_direction), -1.0, 1.0)
+        sun_elevation = np.arctan2(
+            np.einsum("ij,ij->i", normals, sun_direction),
+            np.linalg.norm(np.cross(normals, sun_direction), axis=1),
         )
         if constraints.minimum_sun_elevation_rad is not None:
             inside_illumination &= (

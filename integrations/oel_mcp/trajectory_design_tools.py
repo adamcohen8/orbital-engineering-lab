@@ -147,34 +147,9 @@ CONTRACTS = (CONFIG_HELP, IMPULSIVE_TRANSFER) + tuple(
 
 
 def _resource_plan(problem, *, solve: bool) -> dict:
-    """Bound coast grids even when the corrector varies a segment duration."""
-    solver = problem.solver
-    variables = len(problem.variables)
-    iterations = solver.max_iterations if solve else 0
-    if len(problem.segments) > 32 or variables > 16 or len(problem.constraints) > 32 or iterations > 32:
-        raise ValueError("Problem exceeds the local trajectory-design dimensions.")
-    duration_bounds = {
-        v.segment: v.initial + (iterations * solver.correction_limit + v.perturbation if solve else 0)
-        for v in problem.variables
-        if v.field == "duration_s"
-    }
-    coast_steps = 0
-    for segment in problem.segments:
-        if segment["type"] != "coast":
-            continue
-        stop = segment.get("stop", {})
-        duration = duration_bounds.get(segment["name"], stop.get("max_duration_s", segment.get("duration_s")))
-        ratio = duration / problem.propagation.step_s
-        if not math.isfinite(ratio) or ratio > MAX_STEP_BUDGET:
-            raise ValueError("Coast exceeds the local propagation budget.")
-        coast_steps += math.ceil(ratio) + 1
-        if stop:
-            coast_steps += problem.propagation.event_max_iterations + 1
-    # Each correction may evaluate a central difference pair per variable, a
-    # line search, the trial itself, and a final independent repropagation.
-    line_trials = 1 + math.ceil(-math.log2(solver.minimum_line_search_scale))
-    evaluations = 2 + iterations * (1 + 2 * variables + line_trials) if solve else 1
-    return {"max_trajectory_evaluations": evaluations, "nominal_steps": evaluations * coast_steps}
+    from sim.analysis.trajectory_targeting import trajectory_resource_plan
+
+    return trajectory_resource_plan(problem, solve=solve, max_step_budget=MAX_STEP_BUDGET)
 
 
 def _impulsive_resource_plan(spec_class, spec) -> dict[str, int]:

@@ -10,6 +10,7 @@ import numpy as np
 from scipy.optimize import least_squares
 
 from sim.config.scenario.loader import scenario_config_from_dict
+from sim.config.scenario.planetary import _propellant_margin_kg
 from sim.config.scenario.primitives import _parse_float, _parse_int, _reject_unknown_fields
 from sim.dynamics.planetary.preparation import prepare_environment
 from sim.dynamics.planetary.resources import read_json, semantic_digest
@@ -61,7 +62,7 @@ def _ascent_source(path):
     result = ascent.run()
     if result["energy_target_met"] is False or result["reason"] == "below_launch_surface":
         raise ValueError("Cannot release a vehicle from a failed Mars ascent")
-    if result["altitude_km"] < ascent.flight.atmosphere.heights[-1]:
+    if not ascent.cutoff_above_atmosphere(result):
         raise ValueError("Encounter handoff requires cutoff above the ascent atmosphere table")
     keys = ("initial_tt_s", "elapsed_tai_s", "state_km_km_s", "mass_kg", "post_cutoff_engine",
             "ideal_remaining_vacuum_delta_v_m_s")
@@ -112,6 +113,10 @@ class PlanetaryEncounterProblem:
         if scenario.get("simulator", {}).get("central_body", "earth") == "earth":
             raise ValueError("Select a planetary mission origin, e.g. sun")
         cfg = self._config(scenario)
+        # Trials operate on parsed quantities, including numeric strings
+        # accepted by the scenario loader. Keep the original source digest.
+        if "propulsion" in cfg.simulator.planetary:
+            scenario["simulator"]["planetary"]["propulsion"] = deepcopy(cfg.simulator.planetary["propulsion"])
         if cfg.simulator.dynamics.attitude.get("enabled", False):
             raise ValueError("Encounter design uses translational vehicle states")
         self.duration = cfg.simulator.duration_s
@@ -255,20 +260,20 @@ class PlanetaryEncounterProblem:
             if oid in self.ascent_sources:
                 _check_ascent_burns(self.ascent_sources[oid], schedule)
             previous = releases[oid]["elapsed_s"]
-            available_mass = float(scenario["objects"][oid]["specs"]["mass_kg"]) - schedule["dry_mass_kg"]
             for burn in schedule["burns"]:
                 start, end = burn["start_s"], burn["end_s"]
                 violation = max(previous - start, end - self.duration, start - end)
                 if violation > 0 or start == end:
                     raise InfeasibleSchedule("Trial burn timing outside available interval", max(0.0, violation))
-                if "isp_s" in burn:
-                    available_mass -= (end - start) * math.hypot(*burn["thrust_j2000_n"]) / (9.80665 * burn["isp_s"])
                 previous = end
+            available_mass = _propellant_margin_kg(float(scenario["objects"][oid]["specs"]["mass_kg"]), schedule)
             if available_mass < 0:
                 raise InfeasibleSchedule("Trial burns exceed available propellant", -available_mass)
         cfg = self._config(scenario)
         env = prepare_environment(cfg)
         env.verify_resources()
+        impact = env.selections["impact"]
+        impact_radius = impact.get("radius_km", env.body.reference_radius_km)
         states, plans = {}, {}
         events = sorted(self.encounters, key=lambda e: e["elapsed_s"])
         for oid, release in releases.items():
@@ -280,8 +285,18 @@ class PlanetaryEncounterProblem:
                 raise ValueError("Burn starts before vehicle release")
             if "state_km_km_s" in release:
                 x = translate_state(plan, release["state_km_km_s"], release["center_id"], self.origin, t)
+                # The runtime checks the scenario initial state. An explicit
+                # release supersedes that state, possibly at the first event.
+                radius = np.linalg.norm(x[:3])
+                if radius <= 0.0:
+                    raise ValueError("Planetary release radius must be positive")
+                if impact["enabled"] and radius <= impact_radius:
+                    raise ValueError("Encounter release is inside the selected impact surface")
             else:
                 x = np.r_[runtime.truth.position_eci_km, runtime.truth.velocity_eci_km_s]
+            # A release can be an encounter at the same epoch. Validate
+            # the force domain even if no integration stages will run.
+            plan.stage(t, x)
             for end in sorted({e["elapsed_s"] for e in events if oid in (e["vehicle"], e.get("partner"))}):
                 while t < end:
                     stop = min(end, t + cfg.simulator.dt_s)
@@ -289,11 +304,10 @@ class PlanetaryEncounterProblem:
                         raise ValueError("Time step too small at mission epoch")
                     x = prop.propagate(x, stop - t, t)
                     t = stop
-                    impact = env.selections["impact"]
-                    if impact["enabled"] and np.linalg.norm(x[:3]) <= impact.get(
-                        "radius_km", env.body.reference_radius_km
-                    ):
+                    if impact["enabled"] and np.linalg.norm(x[:3]) <= impact_radius:
                         raise ValueError("Encounter trajectory reached primary impact surface")
+                    # A weighted RK endpoint need not be an integration stage.
+                    plan.stage(t, x)
                 states[oid, end] = x.copy()
         residuals, rows = [], []
         for event in events:

@@ -356,6 +356,21 @@ def test_exact_exposure_cannot_slide_away_from_a_history_boundary() -> None:
     assert not result.candidates
 
 
+def test_ideal_target_track_keeps_the_tracked_point_on_the_same_pixel() -> None:
+    history = _history(moving=True)
+    request = {**_common("framing"), "opportunity_epoch_s": 0.0}
+    row, = evaluate_point(history, FrameContext(), EarthPoint(3, 0), request)
+    assert row["disposition"] == "qualifying"
+    assert row["quality"]["along_track_smear_m"] == 0.0
+    assert row["quality"]["cross_track_smear_m"] == 0.0
+    # An explicit scene motion remains authoritative.
+    request["acquisitions"] = [
+        {"acquisition_id": "a", "start_s": -1.0, "end_s": 1.0, "ground_velocity_along_m_s": 10.0}
+    ]
+    row, = evaluate_point(history, FrameContext(), EarthPoint(3, 0), request)
+    assert row["quality"]["along_track_smear_m"] == pytest.approx(2.0)
+
+
 def test_independent_target_exact_epoch_can_be_between_discovery_samples() -> None:
     history = _history(np.arange(-2.0, 3.0, 1.0))
     request = _common("framing")

@@ -111,7 +111,7 @@ class AttitudeRICRLEnv:
         axis = self.rng.normal(0.0, 1.0, size=3)
         axis /= max(np.linalg.norm(axis), 1e-12)
         ang = self.rng.uniform(0.0, np.deg2rad(self.cfg.init_error_max_deg))
-        dq = quaternion_delta_from_body_rate(axis, 2.0 * ang)  # helper expects omega*dt -> set product directly
+        dq = quaternion_delta_from_body_rate(axis, ang)  # Unit rate for the sampled angle in radians.
         q_br0 = normalize_quaternion(quaternion_multiply(dq, self.target_q_br))
 
         r = self.sat.truth.position_eci_km

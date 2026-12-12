@@ -45,8 +45,10 @@ from sim.dynamics.orbit.environment import (
 )
 from sim.dynamics.orbit.epoch import (
     AU_KM,
+    _validated_position_vector,
     resolve_body_position_eci_km,
     resolve_sun_moon_positions,
+    resolve_sun_position_eci_km,
     resolve_time_dependent_env,
 )
 from sim.dynamics.orbit.frames import (
@@ -398,6 +400,8 @@ def lift_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> 
 
 def srp_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> np.ndarray:
     sun_position = env.get("sun_pos_eci_km")
+    if "sun_ephemeris_time_s" in env or "sun_ephemeris_eci_km" in env:
+        sun_position = resolve_sun_position_eci_km(env, t_s)
     ellipsoid_shadow = str(env.get("srp_shadow_model", "")).lower() == "conical_ellipsoid"
     if env.get("_rust_numeric_backend") == "rust" and sun_position is not None and not ellipsoid_shadow:
         shadow_name = str(env.get("srp_shadow_model", "conical")).lower()
@@ -455,9 +459,7 @@ def _compiled_srp_acceleration():
 
 
 def third_body_moon_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> np.ndarray:
-    moon = env.get("moon_pos_eci_km")
-    if moon is None:
-        _, moon = resolve_sun_moon_positions(env, t_s)
+    moon = resolve_body_position_eci_km("moon", env, t_s)
     if env.get("_rust_numeric_backend") == "rust":
         from sim.rust_environment_backend import try_third_body_acceleration
 
@@ -468,9 +470,7 @@ def third_body_moon_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitC
 
 
 def third_body_sun_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> np.ndarray:
-    sun = env.get("sun_pos_eci_km")
-    if sun is None:
-        sun, _ = resolve_sun_moon_positions(env, t_s)
+    sun = resolve_sun_position_eci_km(env, t_s)
     if env.get("_rust_numeric_backend") == "rust":
         from sim.rust_environment_backend import try_third_body_acceleration
 
@@ -513,6 +513,7 @@ class OrbitPropagator:
     _rkf78_h_next: float | None = field(default=None, init=False, repr=False)
     _rkf78_last_t_s: float | None = field(default=None, init=False, repr=False)
     _acceleration_enabled_cache: bool | None = field(default=None, init=False, repr=False)
+    _python_dispatch_key: tuple | None = field(default=None, init=False, repr=False)
     _zonal_rk4_fast_path_checked: bool = field(default=False, init=False, repr=False)
     _zonal_rk4_fast_path_flags_cache: tuple[bool, bool, bool] | None = field(default=None, init=False, repr=False)
     _builtin_rk4_fast_path_checked: bool = field(default=False, init=False, repr=False)
@@ -596,6 +597,7 @@ class OrbitPropagator:
         """
 
         state = dict(self.__dict__)
+        state.pop("_python_dispatch_key", None)
         state.pop("_rust_force_context_cache", None)
         state.pop("_rust_environment_context_cache", None)
         state.pop("_rust_mechanical_context_cache", None)
@@ -606,6 +608,7 @@ class OrbitPropagator:
 
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
+        self._python_dispatch_key = None
         self._rust_force_context_cache = None
         self._rust_environment_context_cache = None
         self._rust_mechanical_context_cache = None
@@ -799,6 +802,20 @@ class OrbitPropagator:
         env: dict,
         ctx: OrbitContext,
     ) -> np.ndarray:
+        return self._propagate(x_eci, dt_s, t_s, command_accel_eci_km_s2, env, ctx)
+
+    def _propagate(
+        self,
+        x_eci: np.ndarray,
+        dt_s: float,
+        t_s: float,
+        command_accel_eci_km_s2: np.ndarray,
+        env: dict,
+        ctx: OrbitContext,
+        *,
+        stage_acceleration: Callable[[float, np.ndarray], np.ndarray] | None = None,
+    ) -> np.ndarray:
+        """Share integrators and step accounting with stage-dependent ECI forces."""
         try:
             x_eci = np.asarray(x_eci, dtype=float).reshape(6)
             command_accel_eci_km_s2 = np.asarray(command_accel_eci_km_s2, dtype=float).reshape(3)
@@ -842,17 +859,22 @@ class OrbitPropagator:
                 self.adaptive_step_info = combine_adaptive_step_info(step_info.method, [*previous, step_info])
             return x_next
 
+        integrator = str(self.integrator).strip().lower()
+        if integrator == "rk4":
+            self.last_adaptive_step_info = None
         if backend == "rust":
             if str(self.model or "two_body").strip().lower() != "two_body":
                 raise ValueError("Rust orbit backend supports only two-body ONP")
             codes = ((j2_plugin, 2), (j3_plugin, 3), (j4_plugin, 4))
-            zonal_only = all(any(plugin is known for known, _ in codes) for plugin in self.plugins)
+            zonal_only = stage_acceleration is None and all(
+                any(plugin is known for known, _ in codes) for plugin in self.plugins
+            )
             force_codes = (
                 [next(code for known, code in codes if plugin is known) for plugin in self.plugins]
                 if zonal_only else []
             )
             from sim.dynamics.orbit.rust_force_plan import native_force_plan_codes
-            native_plan = native_force_plan_codes(self, env) is not None
+            native_plan = stage_acceleration is None and native_force_plan_codes(self, env) is not None
             if native_plan and any(plugin is spherical_harmonics_plugin for plugin in self.plugins):
                 from sim.rust_orbit_backend import native_harmonic_degree_limit
 
@@ -865,9 +887,9 @@ class OrbitPropagator:
                     and harmonic_terms.n_max <= native_harmonic_degree_limit()
                     and harmonic_terms.m_max <= native_harmonic_degree_limit()
                 )
-            integrator = str(self.integrator).strip().lower()
-
             def acceleration_callback(stage_t, stage_x):
+                if stage_acceleration is not None:
+                    return stage_acceleration(float(stage_t), np.asarray(stage_x, dtype=float)).tolist()
                 return self.acceleration_at(
                     t_s=float(stage_t), x_eci=np.asarray(stage_x, dtype=float),
                     command_accel_eci_km_s2=command_accel_eci_km_s2,
@@ -966,9 +988,22 @@ class OrbitPropagator:
             raise ValueError("Rust orbit backend supports only RK4, RKF78, and DOPRI5")
         self.last_numeric_path = "python"
 
+        if str(self.model or "two_body").strip().lower() != "two_body":
+            raise ValueError(f"Unsupported orbit model {self.model!r}.")
+        if integrator not in {"rk4", "rkf78", "adaptive", "dopri5"}:
+            raise ValueError(f"Unsupported orbit integrator {self.integrator!r}.")
+        # The Python API exposes a mutable plugin list and integrator. Never
+        # reuse a previous RK4 dispatch decision for different equations.
+        dispatch_key = (integrator, tuple(map(id, self.plugins)), self.acceleration_mode)
+        if self._python_dispatch_key != dispatch_key:
+            self._python_dispatch_key = dispatch_key
+            self._acceleration_enabled_cache = None
+            self._zonal_rk4_fast_path_checked = False
+            self._zonal_rk4_fast_path_flags_cache = None
+            self._builtin_rk4_fast_path_checked = False
         fast_flags = self._zonal_rk4_fast_path_flags()
         acceleration_enabled = self._acceleration_enabled()
-        if acceleration_enabled and fast_flags is not None:
+        if stage_acceleration is None and acceleration_enabled and fast_flags is not None:
             include_j2, include_j3, include_j4 = fast_flags
             return _load_rk4_zonal_step_state()(
                 np.asarray(x_eci, dtype=float).reshape(6),
@@ -979,7 +1014,7 @@ class OrbitPropagator:
                 include_j3,
                 include_j4,
             )
-        compiled_result = self._try_propagate_compiled_builtin_rk4(
+        compiled_result = None if stage_acceleration is not None else self._try_propagate_compiled_builtin_rk4(
             x_eci=x_eci,
             dt_s=dt_s,
             t_s=t_s,
@@ -989,7 +1024,7 @@ class OrbitPropagator:
         )
         if compiled_result is not None:
             return compiled_result
-        staged_result = self._try_propagate_staged_compiled(
+        staged_result = None if stage_acceleration is not None else self._try_propagate_staged_compiled(
             x_eci=x_eci,
             dt_s=dt_s,
             t_s=t_s,
@@ -999,7 +1034,7 @@ class OrbitPropagator:
         )
         if staged_result is not None:
             return staged_result
-        if self._builtin_rk4_fast_path_enabled():
+        if stage_acceleration is None and self._builtin_rk4_fast_path_enabled():
             return self._propagate_builtin_rk4(
                 x_eci=x_eci,
                 dt_s=dt_s,
@@ -1014,6 +1049,9 @@ class OrbitPropagator:
         def deriv(t_local: float, x_local: np.ndarray) -> np.ndarray:
             dx = np.empty(6, dtype=float)
             dx[:3] = x_local[3:]
+            if stage_acceleration is not None:
+                dx[3:] = stage_acceleration(t_local, x_local)
+                return dx
             a = accel_two_body(x_local[:3], ctx.mu_km3_s2) + command_accel_eci_km_s2
             for plugin in self.plugins:
                 if accelerate_spherical_harmonics and plugin is spherical_harmonics_plugin:
@@ -1023,8 +1061,8 @@ class OrbitPropagator:
             dx[3:] = a
             return dx
 
-        if self.integrator in ("rkf78", "dopri5", "adaptive"):
-            adaptive_method = "rkf78" if self.integrator in ("rkf78", "adaptive") else "dopri5"
+        if integrator in ("rkf78", "dopri5", "adaptive"):
+            adaptive_method = "rkf78" if integrator in ("rkf78", "adaptive") else "dopri5"
             if self._rkf78_last_t_s is None or float(t_s) < float(self._rkf78_last_t_s) - 1e-12:
                 self._rkf78_h_next = None
             x_next, step_info = integrate_adaptive(
@@ -1062,6 +1100,8 @@ class OrbitPropagator:
         supported = (j2_plugin, j3_plugin, j4_plugin)
         if any(not any(plugin is known for known in supported) for plugin in self.plugins):
             return None
+        if len(set(self.plugins)) != len(self.plugins):
+            return None  # Boolean flags cannot encode repeated forces.
         self._zonal_rk4_fast_path_flags_cache = (
             j2_plugin in self.plugins,
             j3_plugin in self.plugins,
@@ -1430,6 +1470,7 @@ class OrbitPropagator:
                 [plugin_code[plugin] for plugin in self.plugins], dtype=np.int64
             )
             self._compiled_force_plugins_cache = plugin_tuple
+            self._staged_force_plan_cache_key = None
 
         if compiled_harmonics is None:
             c_nm = s_nm = _DUMMY_MATRIX
@@ -1580,14 +1621,16 @@ class OrbitPropagator:
             if needs_sun or needs_moon:
                 sun = stage_env.get("sun_pos_eci_km")
                 moon = stage_env.get("moon_pos_eci_km")
-                if (needs_sun and sun is None) or (needs_moon and moon is None):
-                    resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, stage_time)
-                    sun = resolved_sun if sun is None else sun
-                    moon = resolved_moon if moon is None else moon
+                if (
+                    needs_sun and (sun is None or "sun_ephemeris_time_s" in stage_env or "sun_ephemeris_eci_km" in stage_env)
+                ) or (
+                    needs_moon and (moon is None or "moon_ephemeris_time_s" in stage_env or "moon_ephemeris_eci_km" in stage_env)
+                ):
+                    sun, moon = resolve_sun_moon_positions(stage_env, stage_time)
                 if needs_sun:
-                    self._compiled_sun_positions[stage_index] = np.asarray(sun, dtype=float).reshape(3)
+                    self._compiled_sun_positions[stage_index] = _validated_position_vector(sun, "sun_pos_eci_km")
                 if needs_moon:
-                    self._compiled_moon_positions[stage_index] = np.asarray(moon, dtype=float).reshape(3)
+                    self._compiled_moon_positions[stage_index] = _validated_position_vector(moon, "moon_pos_eci_km")
 
             if stage_index == 2 and endpoint_key is not None:
                 if needs_harmonics:
@@ -1741,6 +1784,7 @@ class OrbitPropagator:
                 dtype=np.int64,
             )
             self._staged_force_plan_cache_key = staged_cache_key
+            self._compiled_force_plugins_cache = None
         force_codes = self._compiled_force_codes_cache
         assert force_codes is not None
         compiled_force_count = int(np.count_nonzero(force_codes))
@@ -1918,8 +1962,8 @@ class OrbitPropagator:
             resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, t_s)
             sun = resolved_sun if sun is None else sun
             moon = resolved_moon if moon is None else moon
-        sun_position = np.zeros(3, dtype=float) if sun is None else np.asarray(sun, dtype=float).reshape(3)
-        moon_position = np.zeros(3, dtype=float) if moon is None else np.asarray(moon, dtype=float).reshape(3)
+        sun_position = _validated_position_vector(sun, "sun_pos_eci_km") if needs_sun else np.zeros(3)
+        moon_position = _validated_position_vector(moon, "moon_pos_eci_km") if needs_moon else np.zeros(3)
 
         planet_count = 0
         if FORCE_THIRD_BODY_PLANETS in force_codes:

@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import logging
 import os
+from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
-from copy import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from threading import RLock
 from time import perf_counter
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 
 from sim.acceleration.settings import acceleration_context_from_config, acceleration_settings_from_config
-from sim.aero import AeroState, resolve_vehicle_aero_properties
+from sim.aero import resolve_vehicle_aero_properties
 from sim.config import (
     SimulationScenarioConfig,
     configured_objects,
@@ -53,6 +53,7 @@ from sim.execution.object_workers import (
 from sim.execution.runtime_profile import _RuntimeProfiler
 from sim.execution.single_run_history import SingleRunHistoryStore
 from sim.execution.system_forces import SystemForceStepper
+from sim.execution.timeline import SimulationTimeline, TimelineInputError
 from sim.numeric_backend import normalize_numeric_backend
 from sim.reporting.run_payload_assembly import SingleRunPayloadAssembler, _SingleRunPayloadParts
 from sim.resource_limits import (
@@ -63,12 +64,7 @@ from sim.resource_limits import (
     enforce_history_memory_budget,
     estimate_history_memory_from_config,
 )
-from sim.rocket.navigation import (
-    atmosphere_relative_velocity_rocket_eci_m_s,
-    build_rocket_nav_state,
-    rocket_atmosphere_at,
-    rocket_atmosphere_environment,
-)
+from sim.rocket.navigation import build_rocket_nav_state, rocket_heating_flow
 from sim.runtime_support import (
     AgentRuntime,
     _apply_relative_cislunar_init_from_reference,
@@ -106,6 +102,23 @@ OBJECT_WORKER_BUDGET_ENV = "OEL_OBJECT_WORKER_BUDGET"
 CAMPAIGN_WORKER_COUNT_ENV = "OEL_CAMPAIGN_WORKER_COUNT"
 TOTAL_PROCESS_BUDGET_ENV = "OEL_TOTAL_PROCESS_BUDGET"
 
+# Sparse records are separated from scalar resource rows at the runtime
+# boundary.  Keeping the old rows flat preserves legacy readers while the
+# record ledger retains every accepted resource subinterval.
+_RESOURCE_RECORD_FIELDS = (
+    "resource_events",
+    "resource_loads",
+    "resource_limits",
+    "resource_activities",
+    "resource_link_flows",
+)
+_RESOURCE_RECORD_KEYS = frozenset(
+    {
+        "time_s", "event_id", "activity_id", "component_id", "limit_id",
+        "load_id", "source_node_id", "target_node_id", "link_id",
+    }
+)
+
 
 class _StepInputError(ValueError):
     """An invalid step argument rejected before advancing runtime state."""
@@ -113,6 +126,39 @@ class _StepInputError(ValueError):
 
 class _StepHistoryBudgetError(SimulationMemoryBudgetError):
     """A history growth request rejected before advancing runtime state."""
+
+
+@dataclass(frozen=True)
+class _ObjectWorkerInitialization:
+    """Bounded owner-to-worker state for one persistent object executor.
+
+    A worker executes one object step at a time.  It must receive the object
+    runtime and the immutable model context needed by that step, but it must
+    never receive the owner's timeline-sized arrays or output/history stores.
+    Keeping this record explicit makes additions to the simulation owner
+    visible at the worker boundary instead of relying on ``copy(self)`` and a
+    growing list of fields that happen to be cleared afterwards.
+    """
+
+    object_id: str
+    agent: AgentRuntime
+    cfg: SimulationScenarioConfig
+    base_environment: dict[str, Any]
+    attitude_enabled: bool
+    sim_substep_s: float
+    orbit_command_period_s: float
+    orbit_controller_budget_ms: float
+    attitude_controller_budget_ms: float
+    controller_deadline_policy: str
+    dt: float
+    zero3: np.ndarray
+    eye6: np.ndarray
+    general_propagation: dict[str, Any]
+    forecast_dynamics_by_object: dict[str, Any]
+    runtime_profiler_enabled: bool
+    attitude_guardrail_policy: str
+    last_orbital_command_eval_t_s: float | None
+    latched_orbital_thrust_cmd: np.ndarray
 
 
 def _effective_propagation_method(cfg: SimulationScenarioConfig, agent_cfg: Any) -> str:
@@ -237,6 +283,7 @@ class _SingleRunEngine:
         # the same completion tolerance used by ``done`` so roundoff at an
         # exact boundary does not invent an extra sample.
         duration_s = float(cfg.simulator.duration_s)
+        self.timeline = SimulationTimeline(duration_s=duration_s, dt_s=self.dt)
         planned_steps = _planned_step_count(duration_s, self.dt)
         self.planned_samples = planned_steps + 1
         self.sample_offset = 0
@@ -376,6 +423,9 @@ class _SingleRunEngine:
                     dict(initial_state.get("tle", {}) or {}), **provider_kwargs
                 )
             self.general_propagation[aid] = provider
+            # Onboard samples between output ticks must use the configured
+            # OGP ephemeris, including in mixed OGP and ONP runs.
+            self._forecast_dynamics_by_object[aid] = provider
             agent.truth = provider.canonical_state_at(0.0)
             if agent.belief is not None and agent.belief.state.size >= 6:
                 agent.belief.state[:6] = np.hstack((agent.truth.position_eci_km, agent.truth.velocity_eci_km_s))
@@ -587,7 +637,13 @@ class _SingleRunEngine:
         self.burn_samples_by_object = {aid: 0 for aid in self.agents.keys()}
         self.max_accel_km_s2_by_object = {aid: 0.0 for aid in self.agents.keys()}
         self.current_index = 0
+        from sim.spacecraft_resources.artifacts import ResourceRecordIndex
+
+        self._resource_record_index = ResourceRecordIndex()
         self.resource_hist = {}
+        # Sparse resource-control/activity records are kept separately from
+        # scalar resource samples so output cadence cannot erase events.
+        self.resource_records: dict[str, list[dict[str, Any]]] = {}
 
         for aid, agent in self.agents.items():
             if not agent.active:
@@ -595,7 +651,7 @@ class _SingleRunEngine:
             truth = agent.truth if agent.kind == "satellite" else _rocket_state_to_truth(agent.rocket_state)
             _write_state_truth(self.truth_hist[aid][0, :], truth)
             if truth.resource_state is not None:
-                self.resource_hist[aid] = [{**truth.resource_state, "time_s": float(truth.t_s)}]
+                self._append_resource_history(aid, truth.resource_state, time_s=float(truth.t_s))
             if agent.belief is not None:
                 self._ensure_belief_hist_width(aid, agent.belief.state.size)
                 self.belief_hist[aid][0, : agent.belief.state.size] = agent.belief.state
@@ -753,22 +809,21 @@ class _SingleRunEngine:
         altitude = altitude_km_from_eci(truth.position_eci_km, truth.t_s, env=env)
         entry_active = entry is not None and altitude <= self.reentry_cfg.begin_altitude_km
         flow = None
+        table = None
         if entry_active or heating is not None:
             sim_cfg = None if agent.rocket_sim is None else agent.rocket_sim.sim_cfg
-            if sim_cfg is not None and sim_cfg.aero.enabled:
-                _, atmos = rocket_atmosphere_at(truth.position_eci_km, truth.t_s, sim_cfg)
-                velocity = atmosphere_relative_velocity_rocket_eci_m_s(
-                    position_eci_km=truth.position_eci_km, velocity_eci_km_s=truth.velocity_eci_km_s,
-                    t_s=truth.t_s, sim_cfg=sim_cfg, state=agent.rocket_state,
+            if sim_cfg is not None:
+                table = sim_cfg.aero.coefficient_table
+                flow = rocket_heating_flow(
+                    truth.position_eci_km, truth.velocity_eci_km_s, truth.t_s, self.reentry_cfg,
+                    sim_cfg=sim_cfg, state=agent.rocket_state,
                 )
-                flow = AeroState.from_air_velocity(atmos["density_kg_m3"], velocity)
+            elif entry_active and (table := getattr(agent.dynamics, "coefficient_table", None)) is not None:
+                flow = table.resolve_flow(truth, env)
             else:
-                # A rocket using the orbital drag plugin follows the rotating
-                # atmosphere (without rocket wind) and its density override.
-                flow_env = rocket_atmosphere_environment(sim_cfg) if sim_cfg is not None else env
                 flow = atmospheric_flow_for_state(
-                    truth.position_eci_km, truth.velocity_eci_km_s, truth.t_s, self.reentry_cfg, flow_env,
-                    model=flow_env.get("atmosphere_model"),
+                    truth.position_eci_km, truth.velocity_eci_km_s, truth.t_s, self.reentry_cfg, env,
+                    model=env.get("atmosphere_model"),
                 )
 
         if entry is not None:
@@ -777,6 +832,7 @@ class _SingleRunEngine:
             altitude_km=altitude, entry_active=entry_active, flow=flow, cfg=self.reentry_cfg,
             props=self._reentry_properties_for_agent(aid, agent, truth), dt_s=dt_s, index=sample_index,
             entry=entry, heating=heating,
+            table_loads=table.evaluate_flow(truth, flow, flow.sound_speed_m_s) if entry_active and table is not None else None,
         )
 
     def _estimate_history_memory(self, *, samples: int | None = None) -> HistoryMemoryEstimate:
@@ -855,6 +911,99 @@ class _SingleRunEngine:
 
     def _ensure_sample_capacity(self, sample_index: int) -> None:
         self.history_store.ensure_sample_capacity(sample_index)
+
+    def _append_resource_history(
+        self,
+        object_id: str,
+        resource_state: Mapping[str, Any],
+        *,
+        time_s: float | None = None,
+    ) -> None:
+        """Append one scalar resource row and detach sparse owner records.
+
+        ``SpacecraftResources`` returns the endpoint state plus records from
+        every accepted subinterval in the same mapping.  The truth state must
+        retain that mapping for continuation, but the history store and old
+        CSV readers need a flat scalar row.  This boundary therefore copies
+        the row, moves record collections into a cadence-independent ledger,
+        and leaves the live truth state untouched.
+        """
+
+        row = dict(resource_state)
+        row_time = float(row.get("time_s", time_s if time_s is not None else 0.0))
+        row["time_s"] = row_time
+        index = getattr(self, "_resource_record_index", None)
+        linked_record_batch = False
+        for field in _RESOURCE_RECORD_FIELDS:
+            payload = row.pop(field, None)
+            if payload is None:
+                continue
+            if isinstance(payload, Mapping):
+                if _RESOURCE_RECORD_KEYS.intersection(payload):
+                    items = (dict(payload),)
+                else:
+                    items = tuple(dict(item) for item in payload.values() if isinstance(item, Mapping))
+            elif isinstance(payload, Sequence) and not isinstance(payload, (str, bytes, bytearray)):
+                items = tuple(dict(item) for item in payload if isinstance(item, Mapping))
+            else:
+                items = ()
+            if not items:
+                continue
+            if field == "resource_link_flows":
+                linked_record_batch = True
+            ledger = self.resource_records.setdefault(field, [])
+            # Loads, activities and link flows are append-only batches. Only
+            # the two deduplicated record types need to read previous rows.
+            seen_events = {
+                (str(item.get("object_id", "")), str(item.get("event_id")))
+                for item in ledger
+                if item.get("event_id") is not None
+            } if field == "resource_events" else set()
+            seen_limits = {
+                (
+                    str(item.get("object_id", "")), item.get("time_s"),
+                    item.get("limit_id"), item.get("metric"),
+                )
+                for item in ledger
+                if item.get("limit_id") is not None
+            } if field == "resource_limits" else set()
+            for item in items:
+                if not item.get("object_id"):
+                    item["object_id"] = str(object_id)
+                item.setdefault("time_s", row_time)
+                # Do not let the cumulative controller ledger reintroduce
+                # events from before a compacted dynamic history window.
+                if getattr(self, "sample_offset", 0) and float(item["time_s"]) < float(self.t_s[0]) - 1.0e-9:
+                    continue
+                # Control events are cumulative in the live state.  Keep one
+                # copy even when several output rows follow the same trip.
+                event_id = item.get("event_id")
+                event_key = (str(item.get("object_id", "")), str(event_id))
+                if field == "resource_events" and event_id is not None and event_key in seen_events:
+                    continue
+                if field == "resource_limits":
+                    limit_key = (
+                        str(item.get("object_id", "")), item.get("time_s"),
+                        item.get("limit_id"), item.get("metric"),
+                    )
+                    if item.get("limit_id") is not None and limit_key in seen_limits:
+                        continue
+                if index is not None:
+                    index.observe_record(field, ledger, item)
+                ledger.append(item)
+                if field == "resource_events" and event_id is not None:
+                    seen_events.add(event_key)
+                if field == "resource_limits" and item.get("limit_id") is not None:
+                    seen_limits.add(limit_key)
+        if linked_record_batch:
+            # Link metadata is represented by the sparse ledger, not by the
+            # legacy scalar resource row.
+            for key in tuple(row):
+                if key.startswith(("thermal_link.", "resource_link.")):
+                    row.pop(key, None)
+        if index is not None:
+            index.observe_scalars(str(object_id), row)
+        self.resource_hist.setdefault(str(object_id), []).append(row)
 
     def _advance_ground_segment(self, index: int) -> None:
         if self.ground_segment is not None:
@@ -943,6 +1092,9 @@ class _SingleRunEngine:
                "origin_center_id": self.planetary_environment.body.center_id, "inertial_axes": "J2000",
                "environment_sha256": self.planetary_environment.digest}} if self.planetary_environment is not None else {}),
             "spacecraft_resources": resource_snapshot(self.resource_hist, time_s),
+            "spacecraft_resource_records": self._resource_record_index.snapshot(
+                self.resource_hist, self.resource_records, time_s
+            ),
             "ground_segment": self.ground_segment.ground.snapshot(time_s) if self.ground_segment else {},
         }
 
@@ -1302,54 +1454,126 @@ class _SingleRunEngine:
         if consistency:
             self.worker_knowledge_consistency_by_observer = consistency
 
-    def _process_worker_engine_snapshot(self, item: ObjectStepInput) -> _SingleRunEngine:
-        aid = item.object_id
-        worker = copy(self)
-        # The owner lock protects live state but is process-local and must not
-        # cross the worker transport boundary.  Worker stepping is isolated to
-        # its copied object state and uses the no-op context above.
+    def _worker_initialization(self, item: ObjectStepInput) -> _ObjectWorkerInitialization:
+        """Capture only bounded model state required by one object worker.
+
+        The simulation owner retains the timeline, event streams, history
+        arrays, review writers, and lifecycle callbacks.  Worker initialization
+        is consequently independent of the requested duration and retained
+        sample count.
+        """
+
+        aid = str(item.object_id)
+        return _ObjectWorkerInitialization(
+            object_id=aid,
+            agent=item.agent,
+            cfg=self.cfg,
+            base_environment=dict(self.base_environment),
+            attitude_enabled=bool(self.attitude_enabled),
+            sim_substep_s=float(self.sim_substep_s),
+            orbit_command_period_s=float(self.orbit_command_period_s),
+            orbit_controller_budget_ms=float(self.orbit_controller_budget_ms),
+            attitude_controller_budget_ms=float(self.attitude_controller_budget_ms),
+            controller_deadline_policy=str(self.controller_deadline_policy),
+            dt=float(self.dt),
+            zero3=np.array(self.zero3, dtype=float),
+            eye6=np.array(self.eye6, dtype=float),
+            general_propagation={
+                oid: provider for oid, provider in self.general_propagation.items() if oid == aid
+            },
+            forecast_dynamics_by_object={
+                object_id: runtime.dynamics
+                for object_id, runtime in self.agents.items()
+                if runtime.active and runtime.kind == "satellite" and runtime.dynamics is not None
+            },
+            runtime_profiler_enabled=bool(getattr(self.runtime_profiler, "enabled", True)),
+            attitude_guardrail_policy=str(getattr(self.attitude_guardrail_stats, "policy", "sanitize")),
+            last_orbital_command_eval_t_s=self._last_orbital_command_eval_t_s.get(aid),
+            latched_orbital_thrust_cmd=np.array(
+                self._latched_orbital_thrust_cmd_by_object.get(aid, self.zero3), dtype=float,
+            ),
+        )
+
+    @staticmethod
+    def _build_object_worker_engine(initialization: _ObjectWorkerInitialization) -> _SingleRunEngine:
+        """Build an isolated object-step engine from an explicit state record.
+
+        ``_SingleRunEngine.__init__`` owns the full simulation lifecycle and
+        allocates duration-sized history.  Calling it for each persistent
+        worker would do unnecessary work and would blur ownership.  This
+        constructor instead initializes the small, documented object-step
+        surface directly, with no owner timeline or artifact state attached.
+        """
+
+        aid = initialization.object_id
+        worker = object.__new__(_SingleRunEngine)
         worker._owner_state_lock = None
+        worker.cfg = initialization.cfg
         worker.active_step_callback = None
-        worker._forecast_dynamics_by_object = {
-            object_id: runtime.dynamics
-            for object_id, runtime in self.agents.items()
-            if runtime.active and runtime.kind == "satellite" and runtime.dynamics is not None
-        }
-        worker.agents = {aid: item.agent}
-        worker.rocket = worker.agents.get(aid) if item.agent.kind == "rocket" else None
+        worker.history_mode = "dynamic"
+        worker._object_worker_compact_buffers = True
+        worker.dt = initialization.dt
+        worker.orbit_controller_budget_ms = initialization.orbit_controller_budget_ms
+        worker.attitude_controller_budget_ms = initialization.attitude_controller_budget_ms
+        worker.controller_deadline_policy = initialization.controller_deadline_policy
+        worker.base_environment = dict(initialization.base_environment)
+        worker.attitude_enabled = initialization.attitude_enabled
+        worker.sim_substep_s = initialization.sim_substep_s
+        worker.orbit_command_period_s = initialization.orbit_command_period_s
+        worker.zero3 = np.array(initialization.zero3, dtype=float)
+        worker.eye6 = np.array(initialization.eye6, dtype=float)
+        worker.attitude_guardrail_stats = new_attitude_guardrail_stats(
+            policy=initialization.attitude_guardrail_policy,
+        )
+        worker.planetary_environment = None
+        worker._time_dependent_env_cache = {}
+        worker._forecast_truth_cache = {}
+        worker._forecast_dynamics_by_object = dict(initialization.forecast_dynamics_by_object)
+        worker.agents = {aid: initialization.agent}
+        worker.rocket = worker.agents.get(aid) if initialization.agent.kind == "rocket" else None
         worker.chaser = worker.agents.get(aid) if aid == "chaser" else None
         worker.target = worker.agents.get(aid) if aid == "target" else None
-        worker.general_propagation = {
-            oid: provider for oid, provider in self.general_propagation.items() if oid == aid
-        }
+        worker.general_propagation = dict(initialization.general_propagation)
+        worker.decision_contexts = _DecisionContextBuilder(
+            base_environment=worker.base_environment,
+            attitude_enabled=worker.attitude_enabled,
+            orbit_command_period_s=worker.orbit_command_period_s,
+        )
+        worker.runtime_profiler = _RuntimeProfiler(
+            object_ids=[aid], enabled=initialization.runtime_profiler_enabled,
+        )
         worker.controller_debug_hist = {aid: []}
         worker.command_decision_hist = {aid: []}
         worker.bridge_hist = {aid: []}
-        worker.runtime_profiler = _RuntimeProfiler(
-            object_ids=[aid],
-            enabled=bool(getattr(self.runtime_profiler, "enabled", True)),
-        )
         worker.object_step_executor = SerialObjectStepExecutor(worker)
         worker.rocket_stepper = _RocketStepper(worker)
         worker.satellite_stepper = _SatelliteStepper(worker)
-        worker.termination_monitor = _TerminationMonitor(worker)
-        worker.history_store = SingleRunHistoryStore(worker)
-        worker.knowledge_sync = None
-        worker._object_worker_compact_buffers = True
+        worker._object_worker_evidence_offsets = {}
+        worker.desired_attitude_hist = {aid: np.full((1, 4), np.nan)}
+        worker._last_orbital_command_eval_t_s = {
+            aid: initialization.last_orbital_command_eval_t_s,
+        }
+        worker._latched_orbital_thrust_cmd_by_object = {
+            aid: np.array(initialization.latched_orbital_thrust_cmd, dtype=float),
+        }
+        # The object-step worker never owns owner-side history.  Empty
+        # containers are retained only for helpers that expose compatibility
+        # attributes while executing a step.
         worker.truth_hist = {}
         worker.belief_hist = {}
         worker.thrust_hist = {}
         worker.torque_hist = {}
-        worker.desired_attitude_hist = {aid: np.full((1, 4), np.nan)}
         worker.knowledge_hist = {}
         worker.knowledge_measurement_hist = {}
-        worker._last_orbital_command_eval_t_s = {
-            aid: self._last_orbital_command_eval_t_s.get(aid)
-        }
-        worker._latched_orbital_thrust_cmd_by_object = {
-            aid: np.array(self._latched_orbital_thrust_cmd_by_object.get(aid, self.zero3), dtype=float)
-        }
+        worker.knowledge_sync = None
+        worker.collision_stepper = None
+        worker.system_force_stepper = None
         return worker
+
+    def _process_worker_engine_snapshot(self, item: ObjectStepInput) -> _SingleRunEngine:
+        """Return a worker engine built from explicit bounded initialization."""
+
+        return self._build_object_worker_engine(self._worker_initialization(item))
 
     @staticmethod
     def _validate_object_step_results(
@@ -1455,35 +1679,20 @@ class _SingleRunEngine:
 
         k = int(self.current_index)
         t = float(self.t_s[k])
-        step_dt = self.dt if dt_s is None else float(dt_s)
-        if self.ground_segment is not None and step_dt != self.dt:
-            raise _StepInputError("ground_segment requires the configured fixed simulator.dt_s")
-        if not np.isfinite(step_dt) or step_dt <= 0.0:
-            raise _StepInputError("step dt_s must be positive.")
-        remaining_s = max(float(self.cfg.simulator.duration_s) - t, 0.0)
-        step_dt = min(step_dt, remaining_s)
-        if step_dt <= 0.0:
-            return self.snapshot(include_flight_software=False)
-        # A regular run owns a nominal ``dt`` grid.  Advancing that grid by
-        # repeated ``t + dt`` additions can accumulate a few ulps of drift;
-        # when an attitude/orbit owner then splits the interval, the drift is
-        # exposed as a spurious sub-ulp final segment.  Use the exact planned
-        # grid endpoint when the current sample is still on that grid.  A
-        # caller-supplied interval (including deployment boundaries) breaks
-        # the grid and deliberately keeps the cumulative-clock path below.
-        t_next = float(t + step_dt)
-        if dt_s is None:
-            global_step = int(self.sample_offset + k)
-            nominal_t = float(global_step * self.dt)
-            nominal_next = min(
-                float(self.cfg.simulator.duration_s),
-                float((global_step + 1) * self.dt),
+        try:
+            planned = self.timeline.plan_step(
+                sample_index=k,
+                start_s=t,
+                requested_dt_s=dt_s,
+                sample_offset=self.sample_offset,
+                fixed_cadence=self.ground_segment is not None,
             )
-            if t == nominal_t and nominal_next > t:
-                t_next = nominal_next
-                step_dt = t_next - t
-        if not t_next > t:
-            raise _StepInputError("step dt_s is too small to advance simulation time at the current epoch.")
+        except TimelineInputError as exc:
+            raise _StepInputError(str(exc)) from exc
+        if planned is None:
+            return self.snapshot(include_flight_software=False)
+        step_dt = planned.dt_s
+        t_next = planned.end_s
 
         step_wall_t0 = perf_counter()
         compact_t0 = perf_counter()
@@ -1493,24 +1702,18 @@ class _SingleRunEngine:
         # bounded window.  The validated t/t_next interval remains the same;
         # only the destination row must follow the retained current index.
         k = int(self.current_index)
-        boundary_eps = max(1.0e-9, 1.0e-9 * max(abs(t), abs(t_next), 1.0))
-        if self.rocket is not None:
-            deployment_times = [
-                float(agent.deploy_time_s)
-                for agent in self.agents.values()
-                if (
-                    agent.kind == "satellite"
-                    and not agent.active
-                    and agent.deploy_source == "rocket_deployment"
-                    and agent.deploy_time_s is not None
-                    and t + boundary_eps < float(agent.deploy_time_s) < t_next - boundary_eps
-                )
-            ]
-            if deployment_times:
-                # Make a time-gated deployment an actual sample boundary. The
-                # payload is copied from the rocket at deployment and is only
-                # propagated during the interval that follows it.
-                return self.step(dt_s=min(deployment_times) - t)
+        boundary_eps = planned.boundary_epsilon_s
+        split_dt_s = self.timeline.deployment_split_dt(
+            start_s=t,
+            end_s=t_next,
+            agents=self.agents.values(),
+            rocket_present=self.rocket is not None,
+        )
+        if split_dt_s is not None:
+            # Make a time-gated deployment an actual sample boundary. The
+            # payload is copied from the rocket at deployment and is only
+            # propagated during the interval that follows it.
+            return self.step(dt_s=split_dt_s)
         capacity_t0 = perf_counter()
         try:
             self._ensure_sample_capacity(k + 1)
@@ -1529,7 +1732,7 @@ class _SingleRunEngine:
                         if agent.active and agent.truth is not None:
                             _write_state_truth(self.truth_hist[agent.object_id][k, :], agent.truth)
                             if agent.truth.resource_state is not None:
-                                self.resource_hist.setdefault(agent.object_id, []).append(dict(agent.truth.resource_state))
+                                self._append_resource_history(agent.object_id, agent.truth.resource_state)
                             if agent.belief is not None:
                                 self._ensure_belief_hist_width(agent.object_id, agent.belief.state.size)
                                 self.belief_hist[agent.object_id][k, : agent.belief.state.size] = agent.belief.state
@@ -1635,19 +1838,6 @@ class _SingleRunEngine:
                     if agent.active and agent.truth is not None:
                         world_truth_live[aid] = agent.truth
 
-        if self.rocket is not None:
-            for aid, agent in self.agents.items():
-                if (
-                    agent.kind == "satellite"
-                    and not agent.active
-                    and agent.deploy_source == "rocket_deployment"
-                    and agent.deploy_time_s is not None
-                    and float(agent.deploy_time_s) <= t_next + boundary_eps
-                ):
-                    _deploy_from_rocket(agent, self.rocket, t_next)
-                    if agent.active and agent.truth is not None:
-                        world_truth_live[aid] = agent.truth
-
         termination_update_t0 = perf_counter()
         self.termination_monitor.update_rocket_insertion(t_s=t_next, dt_s=step_dt)
         if self.rocket is not None and self.rocket_inserted:
@@ -1684,7 +1874,7 @@ class _SingleRunEngine:
             truth = agent.truth if agent.kind == "satellite" else _rocket_state_to_truth(agent.rocket_state)
             _write_state_truth(self.truth_hist[aid][k + 1, :], truth)
             if truth.resource_state is not None:
-                self.resource_hist.setdefault(aid, []).append(dict(truth.resource_state))
+                self._append_resource_history(aid, truth.resource_state)
             if agent.belief is not None:
                 self._ensure_belief_hist_width(aid, agent.belief.state.size)
                 self.belief_hist[aid][k + 1, : agent.belief.state.size] = agent.belief.state

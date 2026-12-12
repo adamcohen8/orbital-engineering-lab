@@ -112,7 +112,8 @@ class AttitudeRICPPOLightningModule(LightningModule):
         adv = torch.from_numpy(roll["adv"]).float().to(self.device)
         ret = torch.from_numpy(roll["ret"]).float().to(self.device)
 
-        adv = (adv - adv.mean()) / (adv.std() + 1e-8)
+        if adv.numel() > 1:
+            adv = (adv - adv.mean()) / (adv.std() + 1e-8)
         n = obs.shape[0]
         mb = min(self.cfg.minibatch_size, n)
         last_loss = torch.tensor(0.0, device=self.device)
@@ -181,7 +182,7 @@ class AttitudeRICPPOLightningModule(LightningModule):
                 ep_dones.append(bool(done))
                 ep_vals.append(float(v.item()))
                 ep_err.append(float(info["attitude_error_deg"]))
-                if info.get("success", False):
+                if done and info.get("success", False):
                     succ += 1
                 obs = obs_next
 

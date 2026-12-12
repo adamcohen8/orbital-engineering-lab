@@ -20,7 +20,8 @@ from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
 from sim.installation.resources import ResourceNotFoundError, quickstart_config_path
-from sim.project_version import inspect_project_version
+from sim.numeric_capabilities import discover_native_capabilities
+from sim.project_version import distribution_version_matches, inspect_project_version
 
 SUPPORTED_PYTHON_MIN = (3, 10)
 SUPPORTED_PYTHON_MAX_EXCLUSIVE = (3, 15)
@@ -54,6 +55,7 @@ DOCTOR_CONTRACT_LABELS = (
     "Development/test",
     "Trainer",
     "Acceleration",
+    "Native backend",
     "OGP validation",
     "Machine learning",
     "Quickstart config",
@@ -102,7 +104,7 @@ def _pillow_spec(version: tuple[int, int]) -> DependencySpec:
 
 CORE_SPECS = (
     DependencySpec("oel-rust-game", "0.5.1", "0.6"),
-    DependencySpec("oel-rust-orbit", "0.18.5", "0.19"),
+    DependencySpec("oel-rust-orbit", "0.18.6", "0.19"),
     DependencySpec("numpy", "2.1", "2.5"),
     DependencySpec("jsonschema", "4.26", "5"),
     DependencySpec("matplotlib", "3.8", "3.12"),
@@ -129,6 +131,10 @@ ML_SPECS = (
     DependencySpec("torch", "2.13", "2.14"),
     (DependencySpec("filelock", "3.20.3", "4") if sys.version_info[:2] < (3, 11)
      else DependencySpec("filelock", "4.3.3", "5")),
+)
+FULL_ADDITIONAL_SPECS = (
+    DependencySpec("keyring", "25", "26"),
+    DependencySpec("mcp", "2.0.0", "3"),
 )
 
 
@@ -174,25 +180,10 @@ def _version_key(value: str) -> tuple[int, ...]:
     return tuple(int(item) for item in match.group(1).split("."))
 
 
-def _compare_version(left: str, right: str) -> int:
-    left_key = _version_key(left)
-    right_key = _version_key(right)
-    width = max(len(left_key), len(right_key), 1)
-    left_key += (0,) * (width - len(left_key))
-    right_key += (0,) * (width - len(right_key))
-    return (left_key > right_key) - (left_key < right_key)
-
-
 def dependency_is_compatible(version: str, spec: DependencySpec) -> bool:
-    if not _version_key(version):
-        return False
-    if spec.exact is not None and _compare_version(version, spec.exact) != 0:
-        return False
-    if spec.minimum is not None and _compare_version(version, spec.minimum) < 0:
-        return False
-    if spec.maximum_exclusive is not None and _compare_version(version, spec.maximum_exclusive) >= 0:
-        return False
-    return True
+    return distribution_version_matches(
+        version, minimum=spec.minimum, maximum_exclusive=spec.maximum_exclusive, exact=spec.exact
+    )
 
 
 def _installed_version(distribution: str) -> str | None:
@@ -478,6 +469,7 @@ def _profile_detail(
     accel_qualified: bool,
     validation_ok: bool,
     ml_ok: bool,
+    full_extras_ok: bool,
 ) -> str:
     if not core_ok:
         return "incomplete core installation"
@@ -493,7 +485,7 @@ def _profile_detail(
     if ml_ok:
         capabilities.append("ml")
     cross_platform_ok = dev_ok and game_ok and validation_ok and (accel_ok or not accel_qualified)
-    if cross_platform_ok and ml_ok and accel_ok:
+    if cross_platform_ok and ml_ok and accel_ok and full_extras_ok:
         profile = "full"
     elif cross_platform_ok:
         profile = "cross-platform"
@@ -587,7 +579,9 @@ def print_doctor_report(*, source_root: str | Path | None = None) -> bool:
     core_specs = _core_specs(version)
     dev_specs = _dev_specs(version)
     game_specs = _game_specs(version)
-    all_specs = tuple(dict.fromkeys(core_specs + dev_specs + game_specs + ACCEL_SPECS + VALIDATION_SPECS + ML_SPECS))
+    all_specs = tuple(dict.fromkeys(
+        core_specs + dev_specs + game_specs + ACCEL_SPECS + VALIDATION_SPECS + ML_SPECS + FULL_ADDITIONAL_SPECS
+    ))
     all_statuses = evaluate_dependencies(all_specs)
     status_by_name = {item.spec.distribution: item for item in all_statuses}
 
@@ -636,6 +630,7 @@ def print_doctor_report(*, source_root: str | Path | None = None) -> bool:
             accel_qualified=accel_qualified,
             validation_ok=validation_ok,
             ml_ok=ml_ok,
+            full_extras_ok=_all_compatible(selected(FULL_ADDITIONAL_SPECS)),
         ),
     )
 
@@ -672,6 +667,24 @@ def print_doctor_report(*, source_root: str | Path | None = None) -> bool:
             available_detail="Numba acceleration dependency is available.",
         )
     _print_row("Acceleration", _status_text(accel_ok, optional=True), accel_detail)
+    native_report = discover_native_capabilities()
+    native_capabilities = native_report.get("capabilities", {})
+    native_ready = [
+        capability_id
+        for capability_id, item in native_capabilities.items()
+        if isinstance(item, Mapping) and item.get("status") == "ready"
+    ]
+    native_status = native_report.get("status") == "available"
+    if native_status and native_ready:
+        native_detail = (
+            f"{native_report.get('installed_version') or 'unknown'}; "
+            f"{len(native_ready)} registered capability contract(s) ready."
+        )
+    elif native_report.get("import_error"):
+        native_detail = str(native_report["import_error"])
+    else:
+        native_detail = "No registered native capability contracts are ready; Python fallbacks remain available."
+    _print_row("Native backend", _status_text(native_status and bool(native_ready), optional=True), native_detail)
     validation_available, validation_detail = _capability_detail(
         validation_statuses,
         install_extra="validation",

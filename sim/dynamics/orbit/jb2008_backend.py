@@ -13,7 +13,8 @@ from sim.dynamics.orbit.epoch import (
     sun_position_eci_km_enhanced,
     sun_position_eci_km_simple,
 )
-from sim.dynamics.orbit.frames import eci_to_ecef_rotation_hpop_like
+from sim.dynamics.orbit.frames import ecef_to_eci_harmonic
+from sim.utils.file_version import file_version
 from sim.utils.geodesy import WGS84_E2, geodetic_to_ecef_km
 
 _XAMBAR_COEFFICIENTS = (28.15204, -8.5586e-2, 1.2840e-4, -1.0056e-5, -1.0210e-5, 1.5044e-6, 9.9826e-8)
@@ -55,7 +56,7 @@ def _default_jb2006_ap_path() -> Path:
 
 
 @lru_cache(maxsize=4)
-def _load_soldata(path: str) -> np.ndarray:
+def _load_soldata(path: str, version: tuple = ()) -> np.ndarray:
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
     if arr.ndim != 2 or arr.shape[1] != 11:
         raise ValueError(f"Unexpected SOLFSMY shape {arr.shape} from {path}")
@@ -63,7 +64,7 @@ def _load_soldata(path: str) -> np.ndarray:
 
 
 @lru_cache(maxsize=4)
-def _load_dtcdata(path: str) -> np.ndarray:
+def _load_dtcdata(path: str, version: tuple = ()) -> np.ndarray:
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
     if arr.ndim != 2 or arr.shape[1] != 26:
         raise ValueError(f"Unexpected DTCFILE shape {arr.shape} from {path}")
@@ -71,7 +72,7 @@ def _load_dtcdata(path: str) -> np.ndarray:
 
 
 @lru_cache(maxsize=4)
-def _load_apdata(path: str) -> np.ndarray:
+def _load_apdata(path: str, version: tuple = ()) -> np.ndarray:
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
     if arr.ndim != 2 or arr.shape[1] != 12:
         raise ValueError(f"Unexpected SOLRESAP shape {arr.shape} from {path}")
@@ -79,21 +80,21 @@ def _load_apdata(path: str) -> np.ndarray:
 
 
 @lru_cache(maxsize=4096)
-def _sol_day_index(path: str, julian_day: int) -> int:
-    indices = np.where(_load_soldata(path)[2, :] == julian_day)[0]
+def _sol_day_index(path: str, julian_day: int, version: tuple = ()) -> int:
+    indices = np.where(_load_soldata(path, version)[2, :] == julian_day)[0]
     return -1 if indices.size == 0 else int(indices[0])
 
 
 @lru_cache(maxsize=4096)
-def _dtc_day_index(path: str, year: int, day_of_year: int) -> int:
-    dtc = _load_dtcdata(path)
+def _dtc_day_index(path: str, year: int, day_of_year: int, version: tuple = ()) -> int:
+    dtc = _load_dtcdata(path, version)
     indices = np.where((dtc[0, :] == year) & (dtc[1, :] == day_of_year))[0]
     return -1 if indices.size == 0 else int(indices[0])
 
 
 @lru_cache(maxsize=4096)
-def _ap_day_index(path: str, year: int, day_of_year: int) -> int:
-    apdata = _load_apdata(path)
+def _ap_day_index(path: str, year: int, day_of_year: int, version: tuple = ()) -> int:
+    apdata = _load_apdata(path, version)
     indices = np.where((apdata[0, :] == year) & (apdata[1, :] == day_of_year))[0]
     return -1 if indices.size == 0 else int(indices[0])
 
@@ -103,7 +104,8 @@ def _resolve_table_path(raw: str | None, default: Path) -> str:
     p = default if raw in (None, "") else Path(str(raw)).expanduser()
     if not p.is_absolute():
         p = Path(__file__).resolve().parents[3] / p
-    return str(p.resolve())
+    # Let the versioned loader follow the current symlink target.
+    return str(p)
 
 
 def _day_of_year(dt_utc: datetime) -> float:
@@ -127,11 +129,24 @@ def _sun_position_from_env(jd_utc: float, env: dict) -> np.ndarray:
 
 def _position_eci_from_geodetic(lat_deg: float, lon_deg: float, alt_km: float, jd_utc: float, env: dict) -> np.ndarray:
     r_ecef_km = geodetic_to_ecef_km(lat_deg, lon_deg, alt_km)
-    eop_path = env.get("drag_eop_path") or env.get("spherical_harmonics_eop_path")
-    rot = eci_to_ecef_rotation_hpop_like(
-        0.0, jd_utc_start=float(jd_utc), eop_path=None if eop_path is None else str(eop_path)
+    # Invert the density coordinate transform, including manual EOP inputs.
+    # The drag and harmonic rotations need not match the density frame.
+    eop_path = env.get("density_eop_path", env.get("drag_eop_path"))
+    return ecef_to_eci_harmonic(
+        r_ecef_km,
+        0.0,
+        jd_utc_start=float(jd_utc),
+        frame_model=env.get("density_frame_model", env.get("drag_frame_model", "simple")),
+        eop_path=None if eop_path is None else str(eop_path),
+        dut1_s=env.get("dut1_s"),
+        xp_arcsec=env.get("xp_arcsec"),
+        yp_arcsec=env.get("yp_arcsec"),
+        dat_s=env.get("dat_s"),
+        tt_minus_utc_s=env.get("tt_minus_utc_s"),
+        ddpsi_rad=float(env.get("ddpsi_rad", 0.0) or 0.0),
+        ddeps_rad=float(env.get("ddeps_rad", 0.0) or 0.0),
+        eop_extrapolation=str(env.get("eop_extrapolation", "error") or "error"),
     )
-    return rot.T @ r_ecef_km
 
 
 def _xambar(z_km: float) -> float:
@@ -743,11 +758,13 @@ def jb2006_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
         env.get("jb2006_sol_path", env.get("jb2008_sol_path")), _default_jb2008_sol_path()
     )
     ap_path = _resolve_table_path(env.get("jb2006_ap_path"), _default_jb2006_ap_path())
-    sol = _load_soldata(sol_path)
-    apdata = _load_apdata(ap_path)
+    # The date indices must be bound to the same table versions as the data.
+    sol_version, ap_version = file_version(sol_path), file_version(ap_path)
+    sol = _load_soldata(sol_path, sol_version)
+    apdata = _load_apdata(ap_path, ap_version)
 
     jd_floor = math.floor(mjd_utc + 2400000.5)
-    i = _sol_day_index(sol_path, jd_floor)
+    i = _sol_day_index(sol_path, jd_floor, sol_version)
     if i < 0:
         raise RuntimeError(f"JB2006 SOL data missing day {jd_floor}")
     f10b = float(sol[4, i])
@@ -760,7 +777,7 @@ def jb2006_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
     ap_dt = dt_utc - timedelta(hours=6.7)
     ap_doy = _day_of_year(ap_dt)
     ap_doy_floor = math.floor(ap_doy)
-    i_ap = _ap_day_index(ap_path, ap_dt.year, ap_doy_floor)
+    i_ap = _ap_day_index(ap_path, ap_dt.year, ap_doy_floor, ap_version)
     if i_ap < 0:
         raise RuntimeError(f"JB2006 AP data missing day {ap_dt.year}-{ap_doy_floor}")
     ap_slot = max(0, min(int(math.floor(ap_dt.hour / 3.0)), 7))
@@ -901,11 +918,12 @@ def jb2008_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
 
     sol_path = _resolve_table_path(env.get("jb2008_sol_path"), _default_jb2008_sol_path())
     dtc_path = _resolve_table_path(env.get("jb2008_dtc_path"), _default_jb2008_dtc_path())
-    sol = _load_soldata(sol_path)
-    dtc = _load_dtcdata(dtc_path)
+    sol_version, dtc_version = file_version(sol_path), file_version(dtc_path)
+    sol = _load_soldata(sol_path, sol_version)
+    dtc = _load_dtcdata(dtc_path, dtc_version)
 
     jd_floor = math.floor(mjd_utc - 1.0 + 2400000.5)
-    i = _sol_day_index(sol_path, jd_floor)
+    i = _sol_day_index(sol_path, jd_floor, sol_version)
     if i < 0:
         raise RuntimeError(f"JB2008 SOL data missing day {jd_floor}")
     f10, f10b, s10, s10b = [float(v) for v in sol[3:7, i]]
@@ -914,12 +932,11 @@ def jb2008_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
 
     doy = _day_of_year(dt_utc)
     doy_floor = math.floor(doy)
-    i_dtc = _dtc_day_index(dtc_path, dt_utc.year, doy_floor)
+    i_dtc = _dtc_day_index(dtc_path, dt_utc.year, doy_floor, dtc_version)
     if i_dtc < 0:
         raise RuntimeError(f"JB2008 DTC data missing day {dt_utc.year}-{doy_floor}")
-    hour_slot = int(math.floor(dt_utc.hour)) + 3
-    hour_slot = max(2, min(hour_slot, dtc.shape[0] - 1))
-    dstdtc = float(dtc[hour_slot, i_dtc])
+    # After year and day of year the 24 columns are hours 00 through 23.
+    dstdtc = float(dtc[2 + dt_utc.hour, i_dtc])
 
     r_sat_eci_km = _position_eci_from_geodetic(float(lat_deg), float(lon_deg), float(alt_km), jd_utc, env)
     ra_sat = math.atan2(float(r_sat_eci_km[1]), float(r_sat_eci_km[0])) % (2.0 * math.pi)

@@ -10,6 +10,22 @@ from sim.core.models import Command, StateBelief
 from sim.numeric_backend import normalize_numeric_backend
 
 
+def _limit_body_torque(
+    axes: np.ndarray, wheel_torque: np.ndarray, maximum: float | None
+) -> tuple[np.ndarray, np.ndarray]:
+    """Scale an already feasible wheel allocation without changing its direction."""
+    torque = -(axes @ wheel_torque)
+    if maximum is not None:
+        limit = max(require_finite_scalar(maximum, "max_body_torque_nm", allow_positive_inf=True), 0.0)
+        norm = float(np.linalg.norm(torque))
+        if norm > limit:
+            # Reallocating through the pseudoinverse and clipping again can
+            # exceed the body limit for redundant wheels with unequal bounds.
+            wheel_torque = wheel_torque * (limit / norm)
+            torque = -(axes @ wheel_torque)
+    return torque, wheel_torque
+
+
 @dataclass
 class QuaternionPDController(Controller):
     desired_attitude_quat_bn: np.ndarray = field(default_factory=lambda: np.array([1.0, 0.0, 0.0, 0.0]))
@@ -178,21 +194,9 @@ class ReactionWheelPDController(Controller):
         torque_body_cmd = -(self._kp * q_err[1:4]) - (self._kd * w_err)
 
         wheel_torque_cmd = self._allocate_wheel_torque(torque_body_cmd, clip=True)
-        wheel_torque_cmd = np.clip(wheel_torque_cmd, -self._wheel_limits_nm, self._wheel_limits_nm)
-        torque = -(self._wheel_axes_3xn @ wheel_torque_cmd)
-
-        max_body_torque = (
-            None
-            if self.max_body_torque_nm is None
-            else require_finite_scalar(self.max_body_torque_nm, "max_body_torque_nm", allow_positive_inf=True)
+        torque, wheel_torque_cmd = _limit_body_torque(
+            self._wheel_axes_3xn, wheel_torque_cmd, self.max_body_torque_nm
         )
-        if max_body_torque is not None and max_body_torque > 0.0:
-            n = float(np.linalg.norm(torque))
-            if n > max_body_torque:
-                torque *= max_body_torque / n
-                wheel_torque_cmd = self._allocate_wheel_torque(torque, clip=True)
-                wheel_torque_cmd = np.clip(wheel_torque_cmd, -self._wheel_limits_nm, self._wheel_limits_nm)
-                torque = -(self._wheel_axes_3xn @ wheel_torque_cmd)
 
         angle_deg = float(np.degrees(2.0 * np.arccos(np.clip(float(q_err[0]), -1.0, 1.0))))
         mode_flags = {
@@ -292,20 +296,9 @@ class ReactionWheelPIDController(ReactionWheelPDController):
         self._last_t_s = float(t_s)
 
         wheel_torque_cmd = np.clip(wheel_torque_unsat, -self._wheel_limits_nm, self._wheel_limits_nm)
-        torque = -(self._wheel_axes_3xn @ wheel_torque_cmd)
-
-        max_body_torque = (
-            None
-            if self.max_body_torque_nm is None
-            else require_finite_scalar(self.max_body_torque_nm, "max_body_torque_nm", allow_positive_inf=True)
+        torque, wheel_torque_cmd = _limit_body_torque(
+            self._wheel_axes_3xn, wheel_torque_cmd, self.max_body_torque_nm
         )
-        if max_body_torque is not None and max_body_torque > 0.0:
-            n = float(np.linalg.norm(torque))
-            if n > max_body_torque:
-                torque *= max_body_torque / n
-                wheel_torque_cmd = self._allocate_wheel_torque(torque, clip=True)
-                wheel_torque_cmd = np.clip(wheel_torque_cmd, -self._wheel_limits_nm, self._wheel_limits_nm)
-                torque = -(self._wheel_axes_3xn @ wheel_torque_cmd)
 
         angle_deg = float(np.degrees(2.0 * np.arccos(np.clip(float(q_err[0]), -1.0, 1.0))))
         mode_flags = {
@@ -499,20 +492,9 @@ class SmallAngleLQRController(Controller):
             mode = "lqr_track"
 
         wheel_torque_cmd = np.clip(wheel_torque_cmd, -self._wheel_limits_nm, self._wheel_limits_nm)
-        torque = -(self._wheel_axes_3xn @ wheel_torque_cmd)
-
-        max_body_torque = (
-            None
-            if self.max_body_torque_nm is None
-            else require_finite_scalar(self.max_body_torque_nm, "max_body_torque_nm", allow_positive_inf=True)
+        torque, wheel_torque_cmd = _limit_body_torque(
+            self._wheel_axes_3xn, wheel_torque_cmd, self.max_body_torque_nm
         )
-        if max_body_torque is not None and max_body_torque > 0.0:
-            n = float(np.linalg.norm(torque))
-            if n > max_body_torque:
-                torque *= max_body_torque / n
-                wheel_torque_cmd = self._allocate_wheel_torque(torque, clip=True)
-                wheel_torque_cmd = np.clip(wheel_torque_cmd, -self._wheel_limits_nm, self._wheel_limits_nm)
-                torque = -(self._wheel_axes_3xn @ wheel_torque_cmd)
 
         mode_flags = {
             "mode": mode,
@@ -556,7 +538,7 @@ class SmallAngleLQRController(Controller):
             wheel_axes_body=wheel_axes_body,
             wheel_torque_limits_nm=wheel_torque_limits_nm,
             q_weights=np.array([90.0, 90.0, 90.0, 10.0, 10.0, 10.0]),
-            r_weights=np.array([1.0, 1.0, 1.0]),
+            r_weights=np.ones(np.size(wheel_torque_limits_nm)),
             design_dt_s=design_dt_s,
             capture_enabled=True,
             capture_angle_deg=30.0,

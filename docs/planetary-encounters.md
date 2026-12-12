@@ -38,6 +38,18 @@ Each decision variable identifies a vehicle, a field and finite bounds. For a re
 
 The solver uses bounded local least squares and the trajectory optimizer's scaled-coordinate finite differences. It seeks a feasible solution within the supplied tolerances and evaluation budget. It reports position and velocity norms separately and repropagates the selected decisions. An infeasible solve saves its residuals and exits with code 2. Replay requires the original problem and matching environment and compares freshly calculated states, mass, residuals, and decisions. Use a new output filename for each solve.
 
+### Sealed inputs and result identity
+
+The local MCP adapter may receive a problem whose scenario, ephemeris, frame,
+or ascent resources are outside the owner process. It first authorizes and
+copies those bytes into a private snapshot. The planetary engineering owner
+then evaluates only that snapshot. The owner retains the physical receipts it
+opened for resource verification, while a content-bound wrapper retains the
+logical problem and environment identities used in the returned solution and
+handoff packets. This keeps replay independent of temporary snapshot paths and
+avoids changing owner methods after construction. Ordinary Python and CLI
+callers continue to use the unwrapped path-based owner.
+
 ## Materialize both spacecraft in a local scenario
 
 ```sh

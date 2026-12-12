@@ -377,6 +377,11 @@ def _adapt_observable_records(
             },
         )
         component = component_map[keyword]
+        if record.get("partition"):
+            partition = str(record["partition"]).strip().lower()
+            if "partition" in group and group["partition"] != partition:
+                raise ValueError("tracking observable records at one station and epoch have conflicting partitions.")
+            group["partition"] = partition
         if component in group["components"]:
             epoch_label = (
                 f"TAI seconds {epoch_tai_seconds}"
@@ -425,6 +430,8 @@ def _base_row(
     }
     if _has_exact_epoch(item):
         row["time_tai_seconds"] = _epoch_tai_seconds(item)
+    if item.get("partition"):
+        row["partition"] = str(item["partition"]).strip().lower()
     _validate_epoch_consistency(
         item,
         epoch_jd_utc=float(row["time_jd_utc"]),

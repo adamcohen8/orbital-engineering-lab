@@ -65,20 +65,30 @@ def _local_initial_state(observations: Sequence[Mapping[str, Any]]) -> tuple[np.
     if len(observations) < 2:
         raise ValueError("at least two observations are required for an initial state guess.")
     first = dict(observations[0])
-    second = dict(observations[1])
     r0 = np.array(first["position_eci_km"], dtype=float).reshape(3)
     if "velocity_eci_km_s" in first:
         v0 = np.array(first["velocity_eci_km_s"], dtype=float).reshape(3)
         method = "first_observation_velocity"
     else:
+        # One position per distinct epoch is needed for a chord or a
+        # three-position estimate. The fit still uses every source row.
+        distinct = [first]
+        for row in observations:
+            if float(row["time_s"]) != float(distinct[-1]["time_s"]):
+                distinct.append(row)
+                if len(distinct) == 3:
+                    break
+        if len(distinct) < 2:
+            raise ValueError("position-only initial state guess requires distinct epochs.")
+        second = distinct[1]
         dt = float(second["time_s"]) - float(first["time_s"])
         if dt <= 0.0:
             raise ValueError("observation times must be strictly increasing.")
         r1 = np.array(second["position_eci_km"], dtype=float).reshape(3)
         v0 = None
         method = "first_observation_chord"
-        if len(observations) >= 3:
-            third = dict(observations[2])
+        if len(distinct) == 3:
+            third = distinct[2]
             dt2 = float(third["time_s"]) - float(second["time_s"])
             r2 = np.array(third["position_eci_km"], dtype=float).reshape(3)
             gibbs_v0 = _gibbs_velocity_at_first(r0, r1, r2)

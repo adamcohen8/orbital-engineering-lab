@@ -147,6 +147,10 @@ class SGP4EphemerisProvider:
         object.__setattr__(self, "frame_transform", transform)
         backend = normalize_numeric_backend(self.numeric_backend, error_message="OGP numeric_backend must be python or rust.")
         object.__setattr__(self, "numeric_backend", backend)
+        if backend == "python":
+            error = _ogp_element_error(self.elements)
+            if error:
+                raise ValueError(error)
         if backend == "rust":
             from sim.rust_ogp_backend import RustOGPContext
 
@@ -491,10 +495,28 @@ class SGP4EphemerisProvider:
         )
 
 
+def _ogp_element_error(elements: TLEElements) -> str | None:
+    """Check direct numeric inputs that bypass TLE and mapping validation."""
+    values = (
+        elements.epoch_jd_utc, elements.mean_motion_rev_per_day, elements.eccentricity,
+        elements.inclination_deg, elements.raan_deg, elements.argp_deg, elements.mean_anomaly_deg,
+        elements.bstar,
+    )
+    if not all(map(math.isfinite, values)):
+        return "OGP elements must be finite."
+    if elements.epoch_jd_utc <= 0.0:
+        return "OGP epoch must be positive."
+    if not 0.0 <= elements.inclination_deg <= 180.0:
+        return "OGP inclination must be in [0, 180] degrees."
+    return None
+
+
 def sgp4_orbital_period_min(elements: TLEElements) -> float:
     """Return the SGP4-corrected (un-Kozai) orbital period in minutes."""
 
     mean_motion = float(elements.mean_motion_rev_per_day)
+    if not math.isfinite(mean_motion) or not math.isfinite(float(elements.inclination_deg)):
+        return math.nan
     if mean_motion <= 0.0:
         return math.inf
     eccentricity = float(elements.eccentricity)
@@ -519,6 +541,9 @@ def sgp4_orbital_period_min(elements: TLEElements) -> float:
 
 
 def sgp4_unsupported_reason(elements: TLEElements) -> str | None:
+    error = _ogp_element_error(elements)
+    if error:
+        return error
     period_min = sgp4_orbital_period_min(elements)
     if period_min >= SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN:
         return (
@@ -827,6 +852,14 @@ def sgp4_propagate_teme_batch_numba(
         raise ValueError("Batched SGP4 propagation requires at least one element set.")
     time_grid = _coerce_sgp4_batch_times(tsince_min, object_count=object_count)
     numeric_elements = _sgp4_numeric_element_array(element_list)
+    # A zero mean motion short-circuits the compiled kernel before any
+    # arithmetic. Keep the row-specific diagnostic for the caller.
+    invalid_rows = {}
+    for index, element in enumerate(element_list):
+        error = _ogp_element_error(element)
+        if error:
+            invalid_rows[index] = error
+            numeric_elements[index] = 0.0
     sample_count = int(time_grid.shape[1])
     positions = np.zeros((object_count, sample_count, 3), dtype=np.float64)
     velocities = np.zeros((object_count, sample_count, 3), dtype=np.float64)
@@ -836,6 +869,8 @@ def sgp4_propagate_teme_batch_numba(
     for code, message in _SGP4_NUMBA_ERROR_MESSAGES.items():
         if code:
             errors[error_codes == code] = message
+    for index, error in invalid_rows.items():
+        errors[index, :] = error
     return SGP4BatchResult(
         backend="numba_cpu",
         tsince_min=time_grid,

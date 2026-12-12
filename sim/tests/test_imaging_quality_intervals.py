@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from sim.imaging.quality_intervals import reduce_quality_intervals
+from sim.imaging.quality_intervals import _within, reduce_quality_intervals
 
 
 def q(start, end, identifier):
@@ -13,6 +13,18 @@ def q(start, end, identifier):
 
 def u(start, end, reason):
     return {"start_s": start, "end_s": end, "reason": reason}
+
+
+def test_gap_lookup_uses_precomputed_starts_without_scanning() -> None:
+    class IndexedStarts(list):
+        def __iter__(self):
+            pytest.fail("gap lookup should bisect the existing starts index")
+
+    items = [u(2 * i, 2 * i + 1, "history_gap") for i in range(32)]
+    starts = IndexedStarts(item["start_s"] for item in items)
+    for left, right in ((0, 1), (1, 2), (3, 8), (6.5, 7.5), (62, 66), (64, 66)):
+        expected = [item for item in items if item["start_s"] < right and item["end_s"] > left]
+        assert _within(items, left, right, starts) == expected
 
 
 def test_merges_overlapping_qualifying_intervals_and_finds_bounding_gap() -> None:

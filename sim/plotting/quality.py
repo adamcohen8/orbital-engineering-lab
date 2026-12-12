@@ -13,7 +13,9 @@ import warnings
 from dataclasses import asdict, dataclass
 from typing import Any, Iterable, Literal
 
+import numpy as np
 from matplotlib.ticker import Formatter
+from matplotlib.transforms import Bbox
 
 PLOT_QUALITY_POLICY_VERSION = 1
 AxisName = Literal["x", "y"]
@@ -482,17 +484,21 @@ def _text_overlap_issues(
 ) -> list[PlotQualityIssue]:
     issues: list[PlotQualityIssue] = []
     padding = float(policy.collision_padding_px)
-    for index, left in enumerate(boxes):
-        for right in boxes[index + 1 :]:
+    # Renderer bounds stay fixed during this assessment. Read each edge once
+    # and visit pairs in display order so the reported issue order is stable.
+    bounds = [
+        (box, float(box.bbox.x0), float(box.bbox.y0), float(box.bbox.x1), float(box.bbox.y1))
+        for box in boxes
+    ]
+    for index, (left, x0, y0, x1, y1) in enumerate(bounds):
+        for right, rx0, ry0, rx1, ry1 in bounds[index + 1 :]:
             if _allowed_text_pair(left, right):
                 continue
-            width = min(float(left.bbox.x1), float(right.bbox.x1)) - max(
-                float(left.bbox.x0), float(right.bbox.x0)
-            )
-            height = min(float(left.bbox.y1), float(right.bbox.y1)) - max(
-                float(left.bbox.y0), float(right.bbox.y0)
-            )
-            if width <= padding or height <= padding:
+            width = min(x1, rx1) - max(x0, rx0)
+            if width <= padding:
+                continue
+            height = min(y1, ry1) - max(y0, ry0)
+            if height <= padding:
                 continue
             issues.append(
                 PlotQualityIssue(
@@ -588,6 +594,23 @@ def _legend_obstruction_issues(
     return issues
 
 
+def _count_legend_vertices(vertices: Any, bbox: Any) -> int:
+    # Plain Matplotlib boxes use closed intervals in either direction.
+    # Retain scalar semantics for masked data and custom containment rules.
+    if (
+        type(bbox) is Bbox
+        and type(vertices) is np.ndarray
+        and vertices.dtype == np.float64
+        and vertices.ndim == 2
+        and vertices.shape[1] == 2
+    ):
+        x0, x1 = sorted(bbox.intervalx)
+        y0, y1 = sorted(bbox.intervaly)
+        x, y = vertices.T
+        return int(np.count_nonzero((x0 <= x) & (x <= x1) & (y0 <= y) & (y <= y1)))
+    return sum(1 for x, y in vertices if bbox.contains(float(x), float(y)))
+
+
 def _data_vertices_inside_legend(ax: Any, legend_bbox: Any) -> int:
     covered = 0
     for line in ax.get_lines():
@@ -597,9 +620,7 @@ def _data_vertices_inside_legend(ax: Any, legend_bbox: Any) -> int:
             vertices = line.get_path().transformed(line.get_transform()).vertices
         except Exception:
             continue
-        for x_value, y_value in vertices:
-            if legend_bbox.contains(float(x_value), float(y_value)):
-                covered += 1
+        covered += _count_legend_vertices(vertices, legend_bbox)
     for collection in ax.collections:
         if not collection.get_visible():
             continue
@@ -607,9 +628,7 @@ def _data_vertices_inside_legend(ax: Any, legend_bbox: Any) -> int:
             offsets = collection.get_offset_transform().transform(collection.get_offsets())
         except Exception:
             continue
-        for x_value, y_value in offsets:
-            if legend_bbox.contains(float(x_value), float(y_value)):
-                covered += 1
+        covered += _count_legend_vertices(offsets, legend_bbox)
     return covered
 
 

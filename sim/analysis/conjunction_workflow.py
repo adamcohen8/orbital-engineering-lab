@@ -336,11 +336,14 @@ def propagate_history(
 
     state = np.asarray(initial_state, dtype=float).copy()
     time_s = 0.0
+    incoming_velocities = [state[3:].copy()]
     burn_applied = burn_time_s is None
     propagator = _propagator(settings)
     context = OrbitContext(mu_km3_s2=settings.mu_km3_s2, mass_kg=settings.mass_kg)
     burn_vector = np.asarray(delta_v_m_s if delta_v_m_s is not None else [0.0, 0.0, 0.0], dtype=float)
-    if burn_time_s is not None and abs(float(burn_time_s)) <= 1.0e-12:
+    if burn_time_s is not None and not 0.0 <= burn_time_s <= duration_s:
+        raise ConjunctionAssessmentError("burn_time_s must lie inside the propagation horizon.")
+    if burn_time_s == 0.0:
         if burn_frame == "ric":
             basis = _ric_basis(state)
         else:
@@ -349,7 +352,6 @@ def propagate_history(
         burn_applied = True
     times = [0.0]
     states = [state.copy()]
-    incoming_velocities = [state[3:].copy()]
     while time_s < duration_s:
         next_boundary = min(time_s + settings.step_s, duration_s)
         if not burn_applied and burn_time_s is not None and time_s < burn_time_s < next_boundary:
@@ -358,7 +360,7 @@ def propagate_history(
         state = propagator.propagate(state, step, time_s, _ZERO_ACCELERATION, {}, context)
         time_s = next_boundary
         incoming_velocity = state[3:].copy()
-        if not burn_applied and burn_time_s is not None and abs(time_s - burn_time_s) <= 1.0e-10:
+        if not burn_applied and time_s == burn_time_s:
             if burn_frame == "ric":
                 basis = _ric_basis(state)
             else:

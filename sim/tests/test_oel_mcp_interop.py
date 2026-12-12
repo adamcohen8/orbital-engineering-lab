@@ -85,7 +85,8 @@ def test_supported_public_resources_are_bounded_and_exclude_private_metadata() -
         "relative_position_ric_2d",
     }
     assert {recipe["recipe_id"] for recipe in animation_catalog["recipes"]} == {
-        "relative_position_ric_2d"
+        "relative_position_ric_2d",
+        "atmospheric_pass_3d",
     }
     assert animation_catalog["quality_policy"]["contact_sheet_required"] is True
     assert plot_catalog["routing"]["oel_review_evidence_plotter_is_authoritative"] is True

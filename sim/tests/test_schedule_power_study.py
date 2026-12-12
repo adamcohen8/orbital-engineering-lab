@@ -97,6 +97,9 @@ def test_build_inspect_and_replay_complete_two_domain_study(
     power = json.loads((output / "power" / "spacecraft_power_summary.json").read_text())
     plan = json.loads((output / "study" / "study_plan.json").read_text())
 
+    from sim.study import verify_study_bundle
+
+    assert verify_study_bundle(output / "study")["assertion_status_counts"]["passed"] == 2
     assert result["schedule_semantic_sha256"] == schedule["schedule_semantic_sha256"]
     assert result["schedule_semantic_sha256"] in power["source_product_sha256s"]
     assert {step["step_id"] for step in plan["steps"]} == {"schedule", "power"}

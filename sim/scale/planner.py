@@ -375,7 +375,8 @@ def load_scale_planner_config(config_path: str | Path, *, output_dir: Path | Non
         name="start_jd_utc",
     )
     step_s = _positive_float(propagation_cfg.get("step_s", 300.0), name="step_s")
-    promotion_limit = int(max(int(screening_cfg.get("promotion_limit", 50) or 50), 0))
+    promotion_limit_raw = screening_cfg.get("promotion_limit")
+    promotion_limit = 50 if promotion_limit_raw in (None, "") else max(int(promotion_limit_raw), 0)
     sensitivity_enabled = _truthy(sensitivity_cfg.get("enabled"), default=False)
     sensitivity_uncertainty = str(
         sensitivity_cfg.get("uncertainty_interpretation", "analyst_defined_sensitivity") or ""

@@ -282,11 +282,17 @@ class RunManifest:
     def from_dict(cls, value: dict[str, Any]) -> RunManifest:
         if value.get("schema_version") != RUN_MANIFEST_SCHEMA:
             raise MalformedRunStateError("Run manifest schema_version is unsupported.")
+        # Reject invalid record shapes before coercion can silently repair a
+        # corrupted value and reproduce the original content digest.
+        if type(value.get("sequence")) is not int or not all(
+            isinstance(value.get(key), dict) for key in ("identity", "execution", "artifacts", "review")
+        ):
+            raise MalformedRunStateError("Run manifest is missing or has invalid required fields.")
         try:
             manifest = cls(
                 identity=RunIdentity.from_dict(dict(value["identity"])),
                 state=RunState(str(value["state"])),
-                sequence=int(value["sequence"]),
+                sequence=value["sequence"],
                 phase=RunPhase(str(value["phase"])),
                 created_at=str(value["created_at"]),
                 updated_at=str(value["updated_at"]),
@@ -372,10 +378,14 @@ class RunEvent:
     def from_dict(cls, value: dict[str, Any]) -> RunEvent:
         if value.get("schema_version") != RUN_EVENT_SCHEMA:
             raise MalformedRunStateError("Run event schema_version is unsupported.")
+        if type(value.get("sequence")) is not int or value["sequence"] < 1:
+            raise MalformedRunStateError("Run event sequence must be a positive integer.")
+        if not isinstance(value.get("event"), str) or not value["event"]:
+            raise MalformedRunStateError("Run event requires an event name.")
         try:
             event = cls(
                 run_id=str(value["run_id"]),
-                sequence=int(value["sequence"]),
+                sequence=value["sequence"],
                 event=str(value["event"]),
                 state=RunState(str(value["state"])),
                 phase=RunPhase(str(value["phase"])),
@@ -430,22 +440,34 @@ class ExecutionOwner:
     def from_dict(cls, value: dict[str, Any]) -> ExecutionOwner:
         if value.get("schema_version") != EXECUTION_OWNER_SCHEMA:
             raise MalformedRunStateError("Execution-owner schema_version is unsupported.")
+        if value.keys() != cls.__dataclass_fields__.keys() | {"schema_version"}:
+            raise MalformedRunStateError("Execution-owner fields do not match the schema.")
+        text_fields = ("run_id", "owner_token", "host_sha256", "started_at", "updated_at", "status", "owner_sha256")
+        if not all(isinstance(value[key], str) for key in text_fields) or not value["owner_token"]:
+            raise MalformedRunStateError("Execution-owner state has invalid required fields.")
+        host = value["host_sha256"]
+        if len(host) != 64 or any(character not in "0123456789abcdef" for character in host):
+            raise MalformedRunStateError("Execution-owner host digest is invalid.")
+        if type(value.get("pid")) is not int:
+            raise MalformedRunStateError("Execution-owner pid or status is invalid.")
+        if not all(type(value.get(key)) in (int, float) for key in ("heartbeat_interval_s", "stale_after_s")):
+            raise MalformedRunStateError("Execution-owner heartbeat timing is invalid.")
         try:
             owner = cls(
-                run_id=str(value["run_id"]),
-                owner_token=str(value["owner_token"]),
-                pid=int(value["pid"]),
-                host_sha256=str(value["host_sha256"]),
-                status=str(value["status"]),
-                started_at=str(value["started_at"]),
-                updated_at=str(value["updated_at"]),
+                run_id=value["run_id"],
+                owner_token=value["owner_token"],
+                pid=value["pid"],
+                host_sha256=value["host_sha256"],
+                status=value["status"],
+                started_at=value["started_at"],
+                updated_at=value["updated_at"],
                 heartbeat_interval_s=float(value["heartbeat_interval_s"]),
                 stale_after_s=float(value["stale_after_s"]),
-                owner_sha256=str(value["owner_sha256"]),
+                owner_sha256=value["owner_sha256"],
             )
-        except (KeyError, TypeError, ValueError) as exc:
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
             raise MalformedRunStateError("Execution-owner state is missing required fields.") from exc
-        if isinstance(value.get("pid"), bool) or owner.pid < 1 or owner.status not in {"active", "exited"}:
+        if owner.pid < 1 or owner.status not in {"active", "exited"}:
             raise MalformedRunStateError("Execution-owner pid or status is invalid.")
         if (
             not math.isfinite(owner.heartbeat_interval_s)

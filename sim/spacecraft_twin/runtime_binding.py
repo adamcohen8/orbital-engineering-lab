@@ -85,7 +85,9 @@ def bind(template_object, compiled):
         if section.get("hardware_profile") not in {None, "hardware.passive.v1"}:
             raise ValueError("Passive stack requires passive hardware.")
         section["hardware_profile"] = "hardware.passive.v1"
-        inactive = [p["id"] for p in compiled["placements"]]
+        # Sensor activation follows the knowledge binding, independently
+        # of whether the flight software actuates any hardware.
+        inactive = [p["id"] for p in compiled["placements"] if p["kind"] != "tracking_sensor"]
     elif stack == "fsw.attitude_reference":
         if "wheel_axes_body" not in hardware:
             raise ValueError("Attitude twin binding currently requires reaction wheels.")

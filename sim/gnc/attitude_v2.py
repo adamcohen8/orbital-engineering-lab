@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from dataclasses import dataclass
 from enum import Enum
 from math import isfinite
@@ -199,12 +200,13 @@ class AttitudeNavigator:
             values.extend(
                 TelemetryField(f"omega_{axis}_rad_s", value, "rad/s") for axis, value in zip("xyz", self._rate)
             )
+        packets = tuple(self._provenance)
         estimate = StateEstimate(
             "attitude",
             generated_at,
             self.body_frame,
             tuple(values),
-            source_packets=tuple(self._provenance),
+            source_packets=packets,
             validity=attitude_validity,
         )
         own_values: list[TelemetryField] = []
@@ -222,7 +224,7 @@ class AttitudeNavigator:
                 generated_at,
                 self.inertial_frame,
                 tuple(own_values),
-                source_packets=tuple(self._provenance),
+                source_packets=packets,
                 validity=EstimateValidity.DEGRADED if self._degraded or self._faults else EstimateValidity.VALID,
             )
             if own_values
@@ -244,7 +246,7 @@ class AttitudeNavigator:
             health_state=tuple(
                 TelemetryField(f"fault.{component}", code) for component, code in sorted(self._faults.items())
             ),
-            provenance=tuple(self._provenance),
+            provenance=packets,
         )
         return AttitudeSolution(
             generated_at,
@@ -517,7 +519,12 @@ class AttitudeReferenceGenerator:
             return np.asarray(quaternions[0], dtype=float)
         if time_ns >= times[-1]:
             return np.asarray(quaternions[-1], dtype=float)
-        upper = int(np.searchsorted(np.asarray(times, dtype=np.int64), time_ns, side="right"))
+        # The validated tuple is strictly increasing. Preserve NumPy's conversion
+        # behavior for other containers and timestamps outside signed int64.
+        if type(times) is tuple and times[-1] < 2**63:
+            upper = bisect_right(times, time_ns)
+        else:
+            upper = int(np.searchsorted(np.asarray(times, dtype=np.int64), time_ns, side="right"))
         lower = upper - 1
         fraction = (time_ns - times[lower]) / (times[upper] - times[lower])
         first = np.asarray(quaternions[lower], dtype=float)

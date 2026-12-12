@@ -305,7 +305,7 @@ class OrbitEKFEstimator(Estimator):
             return self._i6.copy() if step_dt_s == 0.0 and np.all(np.isfinite(j)) else j
         j = np.zeros((6, 6))
         for i in range(6):
-            xp = x.copy()
+            xp = np.asarray(x, dtype=float).reshape(6).copy()
             xp[i] += eps
             yp = propagate_two_body_rk4(
                 x_eci=xp,

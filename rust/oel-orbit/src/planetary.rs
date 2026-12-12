@@ -551,6 +551,37 @@ pub struct Stage {
 // Half-open J2000 burn interval, vector in newtons or m/s², Isp zero for
 // prescribed acceleration. Mass has an exact solution on each constant-thrust arc.
 pub(crate) type Burn = (f64, f64, [f64; 3], f64);
+// Combine adjacent arcs of the same mass flow for accounting only. Keep
+// individual force directions and half-open integration boundaries intact.
+fn propellant_used(burns: &[Burn], t: f64) -> f64 {
+    let mut used = 0.0;
+    let mut correction = 0.0;
+    let mut index = 0;
+    while index < burns.len() && burns[index].0 < t {
+        let (start, mut stop, vector, isp) = burns[index];
+        index += 1;
+        if isp == 0.0 {
+            continue;
+        }
+        let rate = norm(vector) / (9.80665 * isp);
+        while index < burns.len() && stop < t {
+            let (next, end, force, impulse) = burns[index];
+            if next != stop || impulse == 0.0 || norm(force) / (9.80665 * impulse) != rate {
+                break;
+            }
+            stop = end;
+            index += 1;
+        }
+        // Sum propellant, not repeated deductions from the much larger
+        // wet mass. Compensate rounding for schedules with unequal flows.
+        let amount = (stop.min(t) - start) * rate;
+        let sum = used + amount;
+        correction += if used >= amount { (used - sum) + amount } else { (amount - sum) + used };
+        used = sum;
+    }
+    used + correction
+}
+
 pub struct Plan {
     burns: Vec<Burn>,
     s: [f64; 12],
@@ -645,23 +676,26 @@ impl Plan {
             return Err("invalid planetary dry mass".into());
         }
         let mut end = 0.;
-        let mut mass = self.s[2];
         for &(start, stop, vector, isp) in &burns {
             if !finite(&[start, stop, isp]) || !finite(&vector) || start < end || stop <= start
                 || stop > self.s[7] || isp < 0. || !norm(vector).is_finite() {
                 return Err("invalid planetary burn interval or magnitude".into());
             }
-            if isp > 0. { mass -= (stop-start) * norm(vector) / (9.80665 * isp); }
             end = stop;
         }
-        if mass < dry_mass { return Err("planetary burns exceed available propellant".into()); }
+        let used = propellant_used(&burns, end);
+        // Compare the rounded f64 mass returned by mass_at, with no added
+        // tolerance. Reconstructing an available mass by subtraction can
+        // reject exact final-mass equality (e.g. 100.0 - 0.1 == 99.9).
+        // A zero propellant budget never permits a positive consumption.
+        if !used.is_finite() || self.s[2] - used < dry_mass || (dry_mass == self.s[2] && used > 0.0) {
+            return Err("planetary burns exceed available propellant".into());
+        }
         self.burns = burns;
         Ok(())
     }
     pub(crate) fn mass_at(&self, t: f64) -> f64 {
-        self.burns.iter().filter(|b| b.3 > 0.).fold(self.s[2], |m, b| {
-            m - (t-b.0).clamp(0., b.1-b.0) * norm(b.2) / (9.80665*b.3)
-        })
+        self.s[2] - propellant_used(&self.burns, t)
     }
     pub(crate) fn center_state(&self, target: i64, t: f64) -> Result<[f64; 6], String> {
         if !t.is_finite() || t < 0. || t > self.s[7] { return Err("epoch outside plan".into()); }
@@ -877,6 +911,39 @@ mod tests {
         assert!((stage.components[2][1] + 0.5 * 1e-8 * 2.2 / 100. * 3000. * 3.).abs() < 1e-20);
         assert_eq!(stage.diagnostics[2], 3000.);
     }
+    #[test]
+    fn partitioning_a_burn_preserves_dry_mass_and_direction_changes() {
+        let mut p = plan(false);
+        let mut burns: Vec<Burn> = (0..5).map(|i| {
+            let t = 2.0 * f64::from(i);
+            (t, t + 2.0, [196.133, 0.0, 0.0], 200.0)
+        }).collect();
+        burns[1].2 = [0.0, 196.133, 0.0];
+        p.configure_burns(burns.clone(), 99.0).unwrap();
+        assert_eq!(p.mass_at(5.0), 99.5);
+        assert_eq!(p.mass_at(10.0), 99.0);
+        let state = [3996., 0., 0., 0., 3., 0.];
+        assert!(p.stage(2.0, state).unwrap().components.last().unwrap()[1] > 0.0);
+        burns[4].1 += 1e-8;
+        assert!(p.configure_burns(burns, 99.0).is_err());
+    }
+
+    #[test]
+    fn rounded_dry_mass_equality_cannot_authorize_a_burn_without_fuel() {
+        let mut p = plan(false);
+        let burns = vec![(0.0, 1.0, [196.133, 0.0, 0.0], 200.0)];
+        let dry = 99.9_f64;
+        p.configure_burns(burns.clone(), dry).unwrap();
+        assert_eq!(p.mass_at(1.0), dry);
+        for ulps in [1, 2] {
+            let above = f64::from_bits(dry.to_bits() + ulps);
+            assert!(p.configure_burns(burns.clone(), above).is_err());
+        }
+        // The mass change is too small to affect the rounded wet mass.
+        let tiny = vec![(0.0, 1.0, [1e-12, 0.0, 0.0], 200.0)];
+        assert!(p.configure_burns(tiny, 100.0).is_err());
+    }
+
     #[test]
     fn burn_boundary_uses_the_command_from_inside_each_interval() {
         let mut p = plan(false);

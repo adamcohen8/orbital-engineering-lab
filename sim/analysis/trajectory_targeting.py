@@ -144,6 +144,16 @@ def _reject_boolean_fields(raw: Mapping[str, Any], field: str) -> None:
         _reject_boolean_values(value, f"{field}.{key}")
 
 
+def _iteration_count(value: Any, field: str) -> int:
+    try:
+        count = int(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise TrajectoryTargetingError(f"{field} must be an integer.") from exc
+    if not isinstance(value, str) and value != count:
+        raise TrajectoryTargetingError(f"{field} must be an integer.")
+    return count
+
+
 @dataclass(frozen=True)
 class PropagationSettings:
     step_s: float = 10.0
@@ -173,7 +183,7 @@ class PropagationSettings:
             mass_kg=float(raw.get("mass_kg", 100.0)),
             event_time_tolerance_s=float(raw.get("event_time_tolerance_s", 1.0e-6)),
             event_value_tolerance=float(raw.get("event_value_tolerance", 1.0e-10)),
-            event_max_iterations=int(raw.get("event_max_iterations", 80)),
+            event_max_iterations=_iteration_count(raw.get("event_max_iterations", 80), "event_max_iterations"),
         )
         settings.validate()
         return settings
@@ -188,6 +198,8 @@ class PropagationSettings:
             raise TrajectoryTargetingError(
                 f"Unsupported public targeting force_model entries: {unsupported}; supported: {sorted(_FORCE_PLUGINS)}."
             )
+        if len(set(self.force_model)) != len(self.force_model):
+            raise TrajectoryTargetingError("propagation.force_model entries must be unique.")
         if (
             not math.isfinite(self.mu_km3_s2)
             or not math.isfinite(self.central_body_radius_km)
@@ -322,7 +334,7 @@ class SolverSettings:
         )
         _reject_boolean_fields(raw, "solver")
         settings = cls(
-            max_iterations=int(raw.get("max_iterations", 12)),
+            max_iterations=_iteration_count(raw.get("max_iterations", 12), "solver.max_iterations"),
             rank_rcond=float(raw.get("rank_rcond", 1.0e-10)),
             minimum_line_search_scale=float(raw.get("minimum_line_search_scale", 1.0 / 128.0)),
             correction_limit=float(raw.get("correction_limit", 1000.0)),
@@ -1128,6 +1140,18 @@ def finite_difference_jacobian(
     propagation_steps = 0
     effective_perturbations: list[float] = []
     native_trials: list[list[dict[str, Any]]] = []
+
+    def difference(plus: np.ndarray, minus: np.ndarray) -> np.ndarray:
+        delta = plus - minus
+        # Wrapped residuals can straddle -180/+180 even for neighboring
+        # trials. Differentiate on their local continuous angular branch.
+        for i, constraint in enumerate(parsed.constraints):
+            if constraint.quantity in _ANGULAR_QUANTITIES:
+                degrees = delta[i] * constraint.tolerance
+                if abs(degrees) > 180.0:
+                    delta[i] = _signed_residual(constraint.quantity, degrees, 0.0) / constraint.tolerance
+        return delta
+
     for column, variable in enumerate(parsed.variables):
         perturbation = float(variable.perturbation)
         if variable.field == "duration_s":
@@ -1171,7 +1195,7 @@ def finite_difference_jacobian(
         minus_residuals = np.asarray(
             evaluate_terminal_constraints(parsed, minus_execution)["normalized_residuals"], dtype=float
         )
-        jacobian[:, column] = (plus_residuals - minus_residuals) / (2.0 * perturbation)
+        jacobian[:, column] = difference(plus_residuals, minus_residuals) / (2.0 * perturbation)
     if batch_fixed:
         from sim.rust_targeting_backend import fixed_duration_rollouts
 
@@ -1189,7 +1213,7 @@ def finite_difference_jacobian(
                 residuals.append(np.asarray(
                     evaluate_terminal_constraints(parsed, execution)["normalized_residuals"], dtype=float,
                 ))
-            jacobian[:, column] = (residuals[0] - residuals[1]) / (2.0 * perturbation)
+            jacobian[:, column] = difference(residuals[0], residuals[1]) / (2.0 * perturbation)
     return jacobian, {
         "trajectory_evaluations": evaluations,
         "propagation_steps": propagation_steps,
@@ -1264,6 +1288,39 @@ def _failure_result(
             "A converged deterministic result is engineering evidence, not operational maneuver authorization or flight qualification.",
         ],
     }
+
+
+def trajectory_resource_plan(
+    problem: TrajectoryTargetingProblem, *, solve: bool, max_step_budget: int,
+) -> dict[str, int]:
+    """Bound coast grids even when the corrector varies a segment duration."""
+    solver = problem.solver
+    variables = len(problem.variables)
+    iterations = solver.max_iterations if solve else 0
+    if len(problem.segments) > 32 or variables > 16 or len(problem.constraints) > 32 or iterations > 32:
+        raise ValueError("Problem exceeds the local trajectory-design dimensions.")
+    duration_bounds = {
+        v.segment: v.initial + (iterations * solver.correction_limit + v.perturbation if solve else 0)
+        for v in problem.variables
+        if v.field == "duration_s"
+    }
+    coast_steps = 0
+    for segment in problem.segments:
+        if segment["type"] != "coast":
+            continue
+        stop = segment.get("stop", {})
+        duration = duration_bounds.get(segment["name"], stop.get("max_duration_s", segment.get("duration_s")))
+        ratio = duration / problem.propagation.step_s
+        if not math.isfinite(ratio) or ratio > max_step_budget:
+            raise ValueError("Coast exceeds the local propagation budget.")
+        coast_steps += math.ceil(ratio) + 1
+        if stop:
+            coast_steps += problem.propagation.event_max_iterations + 1
+    # Each correction may evaluate a central difference pair per variable, a
+    # line search, the trial itself, and a final independent repropagation.
+    line_trials = 1 + math.ceil(-math.log2(solver.minimum_line_search_scale))
+    evaluations = 2 + iterations * (1 + 2 * variables + line_trials) if solve else 1
+    return {"max_trajectory_evaluations": evaluations, "nominal_steps": evaluations * coast_steps}
 
 
 def solve_trajectory_target(

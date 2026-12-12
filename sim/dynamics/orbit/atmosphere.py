@@ -363,12 +363,19 @@ def _datetime_from_env_t_s(env: dict, t_s: float) -> datetime:
     jd_utc_start = env.get("jd_utc_start")
     if jd_utc_start is not None:
         return julian_date_to_datetime(float(jd_utc_start) + float(t_s) / 86400.0)
-    base_epoch = env.get("atmo_epoch_utc", datetime(2020, 1, 1, tzinfo=timezone.utc))
-    if isinstance(base_epoch, datetime):
-        if base_epoch.tzinfo is None:
-            base_epoch = base_epoch.replace(tzinfo=timezone.utc)
-        return base_epoch + timedelta(seconds=float(t_s))
-    return datetime(2020, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=float(t_s))
+    base_epoch = env.get("atmo_epoch_utc")
+    if base_epoch is None:
+        base_epoch = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    elif isinstance(base_epoch, str):
+        try:
+            base_epoch = datetime.fromisoformat(base_epoch.strip().replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("atmo_epoch_utc must be an ISO 8601 timestamp.") from exc
+    elif not isinstance(base_epoch, datetime):
+        raise ValueError("atmo_epoch_utc must be a datetime or ISO 8601 timestamp.")
+    if base_epoch.tzinfo is None:
+        base_epoch = base_epoch.replace(tzinfo=timezone.utc)
+    return base_epoch.astimezone(timezone.utc) + timedelta(seconds=float(t_s))
 
 
 @lru_cache(maxsize=32768)
@@ -531,6 +538,14 @@ def _temperature_from_altitude_k_approx(alt_km: float) -> float:
     return 186.87
 
 
+def _callback_density(value: float) -> float:
+    # max(0, NaN) silently turns a failed density estimate into vacuum.
+    density = float(value)
+    if not math.isfinite(density):
+        raise ValueError("Atmosphere callback must return a finite density in kg/m^3.")
+    return max(0.0, density)
+
+
 def density_nrlmsise00(r_eci_km: np.ndarray, t_s: float, env: dict | None = None) -> float:
     """
     Local NRLMSISE-00 density model copied from the MATLAB HPOP implementation.
@@ -548,7 +563,7 @@ def density_nrlmsise00(r_eci_km: np.ndarray, t_s: float, env: dict | None = None
     custom_fn = env_source.get("nrlmsise00_density_callable", None)
     if callable(custom_fn):
         env_local = dict(env_source)
-        return float(max(0.0, custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env_local)))
+        return _callback_density(custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env_local))
     lst_hr = env_source.get("nrlmsise00_lst_hr")
     if lst_hr is None:
         lst_hr = _nrlmsise00_local_solar_time_hr(lon_deg, dt_utc, t_s, env_source)
@@ -576,7 +591,7 @@ def density_msis86(r_eci_km: np.ndarray, t_s: float, env: dict | None = None) ->
 
     custom_fn = env.get("msis86_density_callable", None)
     if callable(custom_fn):
-        return float(max(0.0, custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env)))
+        return _callback_density(custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env))
     if bool(env.get("msis86_hpop_angle_compat", True)):
         if env.get("msis86_lst_hr") is None:
             env["msis86_lst_hr"] = _local_solar_time_hr(lon_deg, dt_utc, env)
@@ -599,7 +614,7 @@ def density_jb2008(r_eci_km: np.ndarray, t_s: float, env: dict | None = None) ->
 
     custom_fn = env.get("jb2008_density_callable", None)
     if callable(custom_fn):
-        return float(max(0.0, custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env)))
+        return _callback_density(custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env))
     return float(max(0.0, _jb_backends()[1](alt_km, lat_deg, lon_deg, dt_utc, env)))
 
 
@@ -611,7 +626,7 @@ def density_jb2006(r_eci_km: np.ndarray, t_s: float, env: dict | None = None) ->
 
     custom_fn = env.get("jb2006_density_callable", None)
     if callable(custom_fn):
-        return float(max(0.0, custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env)))
+        return _callback_density(custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env))
     return float(max(0.0, _jb_backends()[0](alt_km, lat_deg, lon_deg, dt_utc, env)))
 
 
@@ -623,7 +638,7 @@ def density_jacchia70(r_eci_km: np.ndarray, t_s: float, env: dict | None = None)
 
     custom_fn = env.get("jacchia70_density_callable", None)
     if callable(custom_fn):
-        return float(max(0.0, custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env)))
+        return _callback_density(custom_fn(alt_km, lat_deg, lon_deg, dt_utc, env))
     return float(max(0.0, _jacchia70_backend()(alt_km, lat_deg, lon_deg, dt_utc, env)))
 
 
@@ -668,7 +683,7 @@ def atmosphere_state_from_model(
     if callable(cb):
         out = cb(alt_km, lat_deg, lon_deg, dt_utc, env_local)
         if isinstance(out, dict):
-            rho = float(out.get("density_kg_m3", out.get("rho_kg_m3", 0.0)))
+            rho = _callback_density(out.get("density_kg_m3", out.get("rho_kg_m3", 0.0)))
             t_k = float(out.get("temperature_k", _temperature_from_altitude_k_approx(alt_km)))
             p_pa = float(out.get("pressure_pa", max(rho, 0.0) * r_air * max(t_k, 1.0)))
             a_m_s = float(out.get("sound_speed_m_s", np.sqrt(max(gamma * r_air * max(t_k, 1.0), 1e-9))))
@@ -678,7 +693,7 @@ def atmosphere_state_from_model(
                 "pressure_pa": max(p_pa, 0.0),
                 "sound_speed_m_s": max(a_m_s, 1e-3),
             }
-        rho = float(out)
+        rho = _callback_density(out)
         t_k = _temperature_from_altitude_k_approx(alt_km)
         p_pa = max(rho, 0.0) * r_air * t_k
         a_m_s = float(np.sqrt(max(gamma * r_air * t_k, 1e-9)))

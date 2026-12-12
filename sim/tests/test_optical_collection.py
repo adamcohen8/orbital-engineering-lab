@@ -11,6 +11,7 @@ import pytest
 
 from sim.analysis.collection_opportunity import CollectionOpportunityProblem, assess_collection_opportunities
 from sim.analysis.collection_opportunity_resources import CollectionResources, screen_collection_resources
+from sim.analysis.history_adapters import AnalysisHistory
 from sim.analysis.optical_collection import (
     GroundTarget,
     OpticalPayload,
@@ -77,6 +78,39 @@ def test_nadir_fixed_uses_fov_without_inventing_gimbal_motion() -> None:
     assert interior["sensor_vertical_angle_deg"] != 0.0
     assert interior["available"] is True
     assert evidence["summary"]["accepted_opportunity_count"] == 1
+    # A fixed imager points at nadir even when its target is off boresight.
+    midpoint = evidence["opportunity_candidates"][0]["midpoint_sample"]
+    assert abs(midpoint["sensor_vertical_angle_deg"]) > 1.0
+    pointing = evidence["task_opportunities"][0]["pointing_unit_eci"]
+    # This short prograde equatorial pass starts at +X with velocity along +Y.
+    assert pointing[0] < 0.0 and pointing[1] < 0.0
+    assert math.atan2(-pointing[1], -pointing[0]) == pytest.approx(
+        midpoint["time_s"] * 7.612608 / 6878.137, abs=1e-7
+    )
+
+
+@pytest.mark.parametrize("mode", ["invalid", "target_track_gimbal"])
+def test_pointing_rejects_undefined_tracking(mode: str) -> None:
+    state = [6878.137, 0.0, 0.0, 0.0, 7.612608, 0.0]
+    target = state[:3] if mode == "target_track_gimbal" else [6378.137, 0.0, 0.0]
+    with pytest.raises(ValueError):
+        sensor_frame_and_gimbal_vector(state, target, pointing_mode=mode)
+
+
+def test_retained_history_must_fit_collection_discovery_budget(monkeypatch) -> None:
+    problem = _problem()
+    problem.update(numeric_backend="python", duration_s=20.0, resources={"enabled": False})
+    state = problem["spacecraft"]["initial_state_eci_km_km_s"]
+    history = AnalysisHistory(
+        object_id=problem["spacecraft"]["asset_id"], product_kind="retained", state_provider_id="test",
+        frame="eci", initial_jd_utc=2451545.0, times_s=np.linspace(0, 20, 4),
+        position_eci_km=np.tile(state[:3], (4, 1)), velocity_eci_km_s=np.tile(state[3:], (4, 1)),
+    )
+    # Five samples suffice for two configured intervals, but three retained
+    # intervals require at least seven to keep one interior point in each.
+    monkeypatch.setattr("sim.analysis.collection_opportunity.MAX_COLLECTION_SAMPLES", 5)
+    with pytest.raises(ValueError, match="interior discovery"):
+        assess_collection_opportunities(problem, orbit_history=history)
 
 
 def test_asymmetric_pushbroom_uses_cross_track_x_and_along_track_y() -> None:
@@ -182,6 +216,14 @@ def test_resource_screen_rejects_duplicate_and_overlapping_downlink_capacity() -
     base["downlink_windows"][1]["end_s"] = 35.0
     with pytest.raises(ValueError, match="must not overlap"):
         CollectionResources.from_mapping(base)
+
+
+def test_optional_downlink_does_not_claim_delivery_without_capacity() -> None:
+    resources = CollectionResources.from_mapping({"enabled": True, "storage_capacity_bytes": 100.0})
+    screen = screen_collection_resources(resources, collection_end_s=10.0, generated_data_bytes=50.0)
+    assert screen["resource_feasible"] is True
+    assert screen["eligible_delivered_data_bytes"] == 0.0
+    assert screen["observation_data_downlinked_by_horizon"] is False
 
 
 def test_equatorial_collection_builds_refined_resource_screened_opportunity() -> None:

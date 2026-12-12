@@ -5,9 +5,11 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from functools import partial
 from numbers import Integral, Real
 from pathlib import Path
+from types import CodeType, FunctionType, MethodType
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -16,8 +18,10 @@ from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.estimation.batch_least_squares import solve_batch_least_squares
+from sim.estimation.covariance import validate_covariance
 from sim.estimation.maneuver_detection import chi_square_threshold
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
+from sim.estimation.partitioning import validate_selected_observations
 from sim.observations import ObservationPacket, observation_packet_from_dict
 from sim.security.output_writes import mkdir_output, staged_output_file, write_output_text
 from sim.utils.io import write_json
@@ -136,6 +140,7 @@ class SequentialODConfig:
             value = getattr(self, name)
             if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
                 raise ValueError(f"{name} must be a positive integer.")
+            object.__setattr__(self, name, int(value))
         if self.maneuver_confirmation_count <= 0 or self.maneuver_window <= 0:
             raise ValueError("maneuver confirmation count and window must be positive.")
         if self.maneuver_confirmation_count > self.maneuver_window:
@@ -200,6 +205,7 @@ def run_sequential_orbit_od(
     rows = packet_obj.observations
     if len(rows) < 3:
         raise ValueError("sequential OD requires at least three ordered observations.")
+    validate_selected_observations(rows, fitting=True)
     times = np.asarray([float(row["time_s"]) for row in rows], dtype=float)
     if not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
         raise ValueError("sequential OD observations must have finite and strictly increasing epochs.")
@@ -225,7 +231,6 @@ def run_sequential_orbit_od(
         x0 = _state6(initial_state_eci_km_s, "initial_state_eci_km_s")
         p0 = _covariance6(initial_covariance, "initial_covariance")
     else:
-        from sim.estimation.covariance import validate_covariance
         x0 = np.asarray(initial_state_eci_km_s, dtype=float).reshape(-1)
         if x0.size != len(dynamics_model.state_names) or x0.size < 6 or not np.all(np.isfinite(x0)):
             raise ValueError("augmented initial state must match the dynamics state contract")
@@ -234,39 +239,72 @@ def run_sequential_orbit_od(
             raise ValueError("augmented dynamics requires EKF, no Cartesian reset, and no legacy batch comparison")
     n = x0.size
     truth = None if truth_states_eci_km_s is None else np.asarray(truth_states_eci_km_s, dtype=float)
-    if truth is not None and truth.shape != (len(rows), n):
-        raise ValueError("truth_states_eci_km_s must match observation count and state dimension.")
+    if truth is not None and (truth.shape != (len(rows), n) or not np.all(np.isfinite(truth))):
+        raise ValueError("truth_states_eci_km_s must be finite and match observation count and state dimension.")
 
     identity = {"sequential_measurement_model_id": model_id}
     if dynamics_model is not None:
         identity["dynamics_model"] = dynamics_model.identity()
         identity["initial_state"] = x0.tolist()
         identity["initial_covariance"] = p0.tolist()
-    def digest_at(count):
+    packet_data = packet_obj.to_dict()
+    normalized_packet = packet_data.get("kind") == "oel.observation_packet"
+
+    def digest_at(count, *, legacy=False):
         active_identity = dict(identity)
         if dynamics_model is not None:
             model_identity = dict(dynamics_model.identity())
             model_identity["events"] = [e for e in model_identity.get("events", [])
                                        if e["time_s"] <= float(rows[count - 1]["time_s"])]
             active_identity["dynamics_model"] = model_identity
-        return _observation_packet_digest({**packet_obj.to_dict(), "observations": rows[:count], **active_identity})
+        prefix_data = {**packet_data, "observations": rows[:count], **active_identity}
+        if normalized_packet and not legacy:
+            # These descriptions include the new suffix. Hash every actual
+            # observation in the processed prefix.
+            for key in ("summary", "warnings", "measurement_type"):
+                prefix_data.pop(key, None)
+        return _observation_packet_digest(prefix_data)
 
-    packet_digest = digest_at(len(rows)) if allow_append else _observation_packet_digest({**packet_obj.to_dict(), **identity})
+    packet_digest = digest_at(len(rows)) if allow_append else _observation_packet_digest({**packet_data, **identity})
     checkpoint = Path(checkpoint_path).expanduser() if checkpoint_path is not None else None
+    dynamics_digest = None
+    if checkpoint is not None and dynamics_model is None:
+        dynamics_digest = _checkpoint_dynamics_digest(prop, context, env)
     state = _empty_runtime(x0, p0)
     start_index = 0
     if resume:
         if checkpoint is None or not checkpoint.exists():
             raise ValueError("resume requires an existing checkpoint_path.")
-        if allow_append:
-            old = json.loads(checkpoint.read_text())
-            prefix = int(old["next_index"])
-            if prefix > len(rows):
-                raise ValueError("appended packet cannot truncate processed observations")
-            old_digest = digest_at(prefix)
-            state, start_index = _load_checkpoint(checkpoint, packet_digest=old_digest, config=cfg)
-        else:
-            state, start_index = _load_checkpoint(checkpoint, packet_digest=packet_digest, config=cfg)
+        old = json.loads(checkpoint.read_text(encoding="utf-8"))
+        prefix = old.get("next_index")
+        if type(prefix) is not int or not 1 <= prefix <= len(rows):
+            raise ValueError("checkpoint next_index must identify an existing processed observation prefix.")
+        expected = digest_at(prefix) if allow_append else packet_digest
+        if allow_append and normalized_packet and old.get("packet_digest_sha256") != expected:
+            # Older append checkpoints included the full packet summary.
+            # Only allow that exact earlier digest against the same inputs.
+            expected = digest_at(prefix, legacy=True)
+        state, start_index = _load_checkpoint(checkpoint, packet_digest=expected, config=cfg, payload=old)
+        records = state["records"]
+        if len(records) != prefix or any(
+            row["sample_index"] != i or row["time_s"] != times[i] for i, row in enumerate(records)
+        ):
+            raise ValueError("checkpoint records do not match the processed observation prefix.")
+        # Version 2 checkpoints already record these values, including older
+        # Cartesian files whose packet digest covered observations alone.
+        if (not np.array_equal(records[0]["predicted_state"], x0)
+                or not np.array_equal(records[0]["predicted_covariance"], p0)):
+            raise ValueError("checkpoint initial state or covariance does not match.")
+        if any(not np.array_equal(row["truth_state"], None if truth is None else truth[i])
+               for i, row in enumerate(records)):
+            raise ValueError("checkpoint truth history does not match.")
+        if (not np.array_equal(records[-1]["filtered_state"], state["x"])
+                or not np.array_equal(records[-1]["filtered_covariance"], state["p"])):
+            raise ValueError("checkpoint filter state does not match the last processed observation.")
+        if dynamics_model is None and prop.plugins and "dynamics_sha256" not in old:
+            raise ValueError("checkpoint orbit dynamics cannot verify the supplied force plugins.")
+        if "dynamics_sha256" in old and old["dynamics_sha256"] != dynamics_digest:
+            raise ValueError("checkpoint orbit dynamics do not match.")
 
     for index in range(start_index, len(rows)):
         row = rows[index]
@@ -415,6 +453,7 @@ def run_sequential_orbit_od(
                 config=cfg,
                 next_index=index + 1,
                 state=state,
+                dynamics_digest=dynamics_digest,
             )
 
     smoothed_states, smoothed_covariances = _rts_smooth(
@@ -713,6 +752,7 @@ def _measurement(row: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray, np.nda
         r = np.asarray(covariance, dtype=float)
     if r.shape != (z.size, z.size):
         raise ValueError("observation covariance shape does not match its measurement dimension.")
+    validate_covariance(r, z.size, name="observation covariance")
     return z, h, _project_covariance(r, 1.0e-24)
 
 
@@ -738,6 +778,7 @@ def _validate_measurement_evaluation(
         raise ValueError("sequential measurement covariance shape does not match its measurement dimension.")
     if any(np.any(~np.isfinite(item)) for item in (observed, predicted, innovation, jacobian, covariance)):
         raise ValueError("sequential measurement evaluation must contain only finite values.")
+    validate_covariance(covariance, dimension, name="sequential measurement covariance")
     return {
         "observed": observed,
         "predicted": predicted,
@@ -756,7 +797,8 @@ def _maneuver_decision(
     warning = bool(nis >= chi_square_threshold(dof, config.maneuver_warning_probability))
     detection_threshold = chi_square_threshold(dof, config.maneuver_confirmation_probability)
     confirmation_score = float(nis / detection_threshold) if detection_threshold > 0.0 else float("inf")
-    recent = [*history[-(config.maneuver_window - 1) :], confirmation_score]
+    start = max(0, len(history) + 1 - config.maneuver_window)
+    recent = [*history[start:], confirmation_score]
     detections = sum(value >= 1.0 for value in recent)
     return {
         "warning": warning,
@@ -1235,6 +1277,80 @@ def _write_artifacts(output: Path, report: Mapping[str, Any], records: Sequence[
     }
 
 
+def _checkpoint_code_identity(code: CodeType) -> dict[str, Any]:
+    # Hash code by value. Serialized code objects can change with runtime
+    # reference counts, and identical source can be installed at other paths.
+    def constant(value):
+        if isinstance(value, CodeType):
+            return _checkpoint_code_identity(value)
+        if isinstance(value, tuple):
+            return [constant(item) for item in value]
+        if isinstance(value, frozenset):
+            return {"frozenset": sorted((constant(item) for item in value), key=repr)}
+        return repr(value)
+
+    return {
+        "bytecode": code.co_code.hex(),
+        "exceptions": getattr(code, "co_exceptiontable", b"").hex(),
+        "constants": constant(code.co_consts),
+        "names": [code.co_names, code.co_varnames, code.co_freevars, code.co_cellvars],
+        "arguments": [code.co_argcount, code.co_posonlyargcount, code.co_kwonlyargcount, code.co_flags],
+    }
+
+
+def _checkpoint_plugin_identity(plugin: Callable) -> dict[str, Any]:
+    """Bind Python force implementations and the settings bound to each callable."""
+    if isinstance(plugin, partial):
+        return {"partial": _checkpoint_plugin_identity(plugin.func), "args": plugin.args, "kwargs": plugin.keywords}
+    if isinstance(plugin, FunctionType):
+        # Functions built by one factory share code and qualified name. Capture
+        # their bound values too. Hash code locally, never load checkpoint code.
+        return {
+            "function": [plugin.__module__, plugin.__qualname__],
+            "code": _checkpoint_code_identity(plugin.__code__),
+            "defaults": plugin.__defaults__,
+            "kwdefaults": plugin.__kwdefaults__,
+            "closure": [cell.cell_contents for cell in plugin.__closure__ or ()],
+        }
+    if isinstance(plugin, MethodType):
+        owner, method = plugin.__self__, plugin.__func__
+    else:
+        owner, method = plugin, type(plugin).__call__
+    if not isinstance(method, FunctionType):
+        raise ValueError("checkpoint orbit plugin requires a Python implementation with serializable settings.")
+    if is_dataclass(owner) and not isinstance(owner, type):
+        settings = {f.name: getattr(owner, f.name) for f in fields(owner)}
+    elif hasattr(owner, "__dict__") and not any(hasattr(cls, "__slots__") for cls in type(owner).__mro__):
+        settings = vars(owner)
+    else:
+        raise ValueError("checkpoint orbit plugin settings cannot be verified.")
+    return {
+        "owner": [type(owner).__module__, type(owner).__qualname__],
+        "method": _checkpoint_plugin_identity(method),
+        "settings": settings,
+    }
+
+
+def _checkpoint_dynamics_digest(prop: OrbitPropagator, context: OrbitContext, environment: dict[str, Any]) -> str:
+    # Omit mutable integrator scratch/caches. Bind the declared constructor
+    # settings, ordered force owners, physical context and environment.
+    settings = {f.name: getattr(prop, f.name) for f in fields(prop) if f.init and f.name != "plugins"}
+    settings["plugins"] = [_checkpoint_plugin_identity(plugin) for plugin in prop.plugins]
+
+    def encode(value):
+        if isinstance(value, (np.ndarray, np.generic)):
+            return value.tolist()
+        if isinstance(value, Path):
+            return str(value)
+        if hasattr(value, "__dataclass_fields__"):
+            return asdict(value)
+        raise ValueError("checkpoint orbit inputs must be serializable.")
+
+    data = {"propagator": settings, "context": asdict(context), "environment": environment}
+    encoded = json.dumps(data, default=encode, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def _write_checkpoint(
     path: Path,
     *,
@@ -1242,6 +1358,7 @@ def _write_checkpoint(
     config: SequentialODConfig,
     next_index: int,
     state: Mapping[str, Any],
+    dynamics_digest: str | None = None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1258,13 +1375,16 @@ def _write_checkpoint(
             "maneuver_nis": list(state["maneuver_nis"]),
         },
     }
+    if dynamics_digest is not None:
+        payload["dynamics_sha256"] = dynamics_digest
     write_json(str(path), payload)
 
 
 def _load_checkpoint(
-    path: Path, *, packet_digest: str, config: SequentialODConfig
+    path: Path, *, packet_digest: str, config: SequentialODConfig, payload: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int]:
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload is None:
+        payload = json.loads(path.read_text(encoding="utf-8"))
     if int(payload.get("checkpoint_version", 0)) != SEQUENTIAL_OD_CHECKPOINT_VERSION:
         raise ValueError("unsupported sequential OD checkpoint version.")
     if str(payload.get("packet_digest_sha256", "")) != packet_digest:
@@ -1305,7 +1425,7 @@ def _covariance6(value: Sequence[Sequence[float]] | np.ndarray, name: str) -> np
         raise ValueError(f"{name} must be symmetric.")
     if np.min(np.linalg.eigvalsh(covariance)) < -1.0e-14:
         raise ValueError(f"{name} must be positive semidefinite.")
-    return covariance
+    return validate_covariance(covariance, 6, name=name)
 
 
 def _project_covariance(covariance: np.ndarray, floor: float) -> np.ndarray:

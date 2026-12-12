@@ -24,11 +24,17 @@ class AeroState:
     relative_speed_m_s: float
     dynamic_pressure_pa: float
     relative_velocity_eci_km_s: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    sound_speed_m_s: float | None = None
 
     @classmethod
-    def from_air_velocity(cls, density_kg_m3: float, velocity_eci_m_s: np.ndarray) -> AeroState:
+    def from_air_velocity(
+        cls, density_kg_m3: float, velocity_eci_m_s: np.ndarray, sound_speed_m_s: float | None = None,
+    ) -> AeroState:
         speed = float(np.linalg.norm(velocity_eci_m_s))
-        return cls(density_kg_m3, speed, dynamic_pressure_pa(density_kg_m3, speed), velocity_eci_m_s / 1000.0)
+        return cls(
+            density_kg_m3, speed, dynamic_pressure_pa(density_kg_m3, speed),
+            velocity_eci_m_s / 1000.0, sound_speed_m_s,
+        )
 
 
 @dataclass(frozen=True)

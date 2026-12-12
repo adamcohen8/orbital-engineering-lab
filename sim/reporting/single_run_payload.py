@@ -459,22 +459,14 @@ def build_single_run_payload(context: SingleRunPayloadContext) -> dict[str, Any]
             "max_aero_moment_nm": _max_finite("aero_moment_nm"),
         }
         summary["rocket_metrics_summary"] = rocket_summary
-    trajectory_only = all(
-        str(getattr(object_cfg, "runtime_profile", "") or "") == "trajectory_only"
-        for object_cfg in context.cfg.objects.values()
-    )
-    if trajectory_only:
-        orbital_delivery = {}
-    else:
+    if context.cfg.analysis.orbital_delivery.get("enabled"):
         from sim.analysis.orbital_delivery import build_orbital_delivery_summary
 
-        orbital_delivery = build_orbital_delivery_summary(
+        summary["orbital_delivery"] = build_orbital_delivery_summary(
             cfg=context.cfg,
             t_s=context.t_s,
             truth_hist=context.truth_hist,
         )
-    if orbital_delivery:
-        summary["orbital_delivery"] = orbital_delivery
     return {
         "summary": summary,
         "time_s": context.t_s.tolist(),

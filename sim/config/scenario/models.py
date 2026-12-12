@@ -57,6 +57,11 @@ __all__ = [
 
 
 def _plain_config_data(value: Any) -> Any:
+    # deepcopy returns these immutable scalars unchanged. Subclasses may
+    # carry mutable state or provide their own copy protocol.
+    cls = type(value)
+    if value is None or cls is str or cls is float or cls is int or cls is bool:
+        return value
     if isinstance(value, AlgorithmPointer) and value.builtin:
         return {
             "kind": str(value.kind),

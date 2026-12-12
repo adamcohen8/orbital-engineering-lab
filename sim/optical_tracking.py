@@ -166,6 +166,7 @@ def _try_adapt_explicit_optical_rows(
     except Exception:
         return None
     measurement_ids = []
+    partitions = []
     times_list = []
     jd_values = []
     ra_list = []
@@ -205,6 +206,7 @@ def _try_adapt_explicit_optical_rows(
             # its established error ordering and messages remain authoritative.
             return None
         measurement_ids.append(measurement_id)
+        partitions.append(partition)
         times_list.append(time_s)
         jd_values.append(jd_utc)
         ra_list.append(ra_value)
@@ -257,7 +259,7 @@ def _try_adapt_explicit_optical_rows(
                 "observer_eci_km": observers[index].tolist(),
                 "observer_metadata": {"source": "explicit_observer_eci_km", "frame": "ECI"},
                 "angular_covariance_deg2": [[variance, 0.0], [0.0, variance]],
-                "partition": "unassigned",
+                "partition": partitions[index],
                 "bias_metadata": {},
                 "quality_flags": {},
             }

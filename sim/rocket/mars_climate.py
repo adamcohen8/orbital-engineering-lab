@@ -27,6 +27,8 @@ def _columns(path, expected):
     tables, signatures = {}, []
     for block in blocks[1:]:
         lines = block.splitlines()
+        if len(lines) < 2:
+            raise ValueError("Incomplete MCD 6.2 column header")
         coordinates = re.fullmatch(
             r"### JD ([-+\d.eE]+)\. Latitude ([-+\d.eE]+)N\. Longitude ([-+\d.eE]+)E\.", lines[1]
         )

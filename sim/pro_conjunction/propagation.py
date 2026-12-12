@@ -80,11 +80,11 @@ class UncertainHistory:
             raise ValueError("covariance history side must be 'left' or 'right'")
         ts = np.asarray(self.history.times_s)
         i = max(0, int(np.searchsorted(ts, time_s, side="right")) - 1)
-        if time_s < ts[0] or time_s > ts[-1]:
+        if not np.isfinite(time_s) or time_s < ts[0] or time_s > ts[-1]:
             raise ValueError("covariance extrapolation is forbidden")
         state = np.array(self.history.states_eci_km_km_s[i])
         cov = np.array(self.covariances[i])
-        if abs(time_s - ts[i]) < 1e-10:
+        if time_s == ts[i]:
             if side == "left":
                 state[3:] = self.history.incoming_velocities_eci_km_s[i]
                 cov = np.array(self.incoming_covariances[i])
@@ -104,7 +104,9 @@ def propagate(problem, obj, *, burn=None, covariance=True, state=None):
         if not np.all(np.isfinite(x)) or np.linalg.norm(x[:3]) <= EARTH_RADIUS_KM:
             raise ValueError("nonfinite or Earth-intersecting history outside conjunction model envelope")
         pre, pre_p = x.copy(), p.copy()
-        if burn is not None and abs(t - burn["time_s"]) < 1e-9:
+        # The step planner inserts the exact burn epoch. A tolerance here
+        # can fire twice when a scheduled sample falls just before the burn.
+        if burn is not None and t == burn_time_s:
             if covariance:
                 x, p, j = impulse_covariance(x, p, burn)
                 jac = j.tolist()

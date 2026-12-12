@@ -25,6 +25,7 @@ from sim.dynamics.orbit.gravity_assets import (
 from sim.dynamics.orbit.gravity_assets import (
     GravityModelDownload as GravityModelDownload,
 )
+from sim.utils.file_version import file_version
 
 _NORMALIZED_SPHERICAL_HARMONIC_ACCEL_ECI_KERNEL = None
 _SPHERICAL_HARMONIC_KERNEL_LOCK = RLock()
@@ -52,8 +53,8 @@ class SphericalHarmonicTerm:
     Single (n, m) spherical harmonic term.
 
     Notes:
-    - Uses unnormalized associated Legendre polynomials P_n^m.
-    - Coefficients C_nm and S_nm are interpreted in the same (unnormalized) convention.
+    - Uses geodetic associated Legendre polynomials without the Condon–Shortley phase.
+    - C_nm and S_nm are unnormalized by default or fully normalized when requested.
     """
 
     n: int
@@ -156,12 +157,15 @@ def _double_factorial(k: int) -> float:
     return out
 
 
-def _associated_legendre_unnormalized(n: int, m: int, x: float) -> float:
+def _associated_legendre_unnormalized(n: int, m: int, x: float, *, cos_phi: float | None = None) -> float:
     if m < 0 or m > n:
         return 0.0
     x = float(np.clip(x, -1.0, 1.0))
-    # P_m^m
-    p_mm = ((-1.0) ** m) * _double_factorial(2 * m - 1) * (max(0.0, 1.0 - x * x) ** (0.5 * m))
+    # Use the same positive sectoral convention as the normalized recurrence.
+    # At a pole, recover the cosine from the position when available.
+    if cos_phi is None:
+        cos_phi = math.sqrt(max(0.0, 1.0 - x * x))
+    p_mm = _double_factorial(2 * m - 1) * cos_phi**m
     if n == m:
         return p_mm
     # P_{m+1}^m
@@ -183,6 +187,8 @@ def _term_potential_ecef_km2_s2(
     mu_km3_s2: float,
     re_km: float,
     term: SphericalHarmonicTerm,
+    *,
+    normalized_pnm: np.ndarray | None = None,
 ) -> float:
     x, y, z = np.array(r_ecef_km, dtype=float)
     r = float(np.linalg.norm(r_ecef_km))
@@ -190,9 +196,15 @@ def _term_potential_ecef_km2_s2(
         return 0.0
     sin_phi = z / r
     lon = float(np.arctan2(y, x))
-    p_nm = _associated_legendre_unnormalized(term.n, term.m, sin_phi)
     if term.normalized:
-        p_nm *= _fully_normalized_legendre_scale(term.n, term.m)
+        if normalized_pnm is None:
+            transverse = math.hypot(x, y)
+            normalized_pnm, _ = _legendre_normalized_hpop(
+                term.n, term.m, math.atan2(z, transverse), sin_cos=(sin_phi, transverse / r)
+            )
+        p_nm = normalized_pnm[term.n, term.m]
+    else:
+        p_nm = _associated_legendre_unnormalized(term.n, term.m, sin_phi, cos_phi=math.hypot(x, y) / r)
     amp = term.c_nm * np.cos(term.m * lon) + term.s_nm * np.sin(term.m * lon)
     return float(mu_km3_s2 / r * (re_km / r) ** term.n * p_nm * amp)
 
@@ -202,6 +214,8 @@ def _legendre_normalized_hpop(
     m_max: int,
     lat_gc_rad: float,
     compiled: CompiledSphericalHarmonics | None = None,
+    *,
+    sin_cos: tuple[float, float] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     # Compiled coefficient/recurrence data are immutable and shareable.  The
     # Legendre work arrays are evaluation-local so concurrent evaluations of a
@@ -209,8 +223,11 @@ def _legendre_normalized_hpop(
     pnm = np.zeros((n_max + 1, m_max + 1), dtype=float)
     dpnm = np.zeros((n_max + 1, m_max + 1), dtype=float)
 
-    sin_f = float(np.sin(lat_gc_rad))
-    cos_f = float(np.cos(lat_gc_rad))
+    if sin_cos is None:
+        sin_f = float(np.sin(lat_gc_rad))
+        cos_f = float(np.cos(lat_gc_rad))
+    else:
+        sin_f, cos_f = sin_cos
     pnm[0, 0] = 1.0
     dpnm[0, 0] = 0.0
     if n_max >= 1 and m_max >= 1:
@@ -347,13 +364,20 @@ def _analytic_harmonic_accel_hpop_eci_km_s2(
     d = float(np.linalg.norm(r_bf))
     if d <= 0.0:
         return np.zeros(3, dtype=float)
-    lat_gc = math.asin(float(r_bf[2]) / d)
-    lon = math.atan2(float(r_bf[1]), float(r_bf[0]))
+    r2xy = float(r_bf[0] * r_bf[0] + r_bf[1] * r_bf[1])
+    sqrt_r2xy = math.sqrt(r2xy)
+    # Near a pole asin loses the small cosine used in the longitude
+    # derivative. Preserve the original arithmetic away from that limit.
+    sin_lat = float(r_bf[2]) / d
+    polar = r2xy < 1.0e-8 * d * d
+    lat_gc = math.atan2(float(r_bf[2]), sqrt_r2xy) if polar else math.asin(sin_lat)
+    lon = 0.0 if r2xy == 0.0 else math.atan2(float(r_bf[1]), float(r_bf[0]))
     pnm, dpnm = _legendre_normalized_hpop(
         n_max=n_max,
         m_max=m_max,
         lat_gc_rad=lat_gc,
         compiled=compiled_terms,
+        sin_cos=(sin_lat, sqrt_r2xy / d) if polar else None,
     )
     cos_mlon = tuple(math.cos(m * lon) for m in range(m_max + 1))
     sin_mlon = tuple(math.sin(m * lon) for m in range(m_max + 1))
@@ -361,6 +385,7 @@ def _analytic_harmonic_accel_hpop_eci_km_s2(
     dUdr = 0.0
     dUdlatgc = 0.0
     dUdlon = 0.0
+    polar_y_derivative = 0.0
     for n in range(0, n_max + 1):
         b1 = (-mu_km3_s2 / (d * d)) * (re_km / d) ** n * (n + 1.0)
         b2 = (mu_km3_s2 / d) * (re_km / d) ** n
@@ -382,15 +407,20 @@ def _analytic_harmonic_accel_hpop_eci_km_s2(
         dUdr += q1 * b1
         dUdlatgc += q2 * b2
         dUdlon += q3 * b3
+        if r2xy == 0.0 and n >= 1 and m_max >= 1:
+            polar_y_derivative += dpnm_n[1] * s_nm_n[1] * b2
 
-    r2xy = float(r_bf[0] * r_bf[0] + r_bf[1] * r_bf[1])
-    if r2xy <= 0.0:
-        r2xy = np.finfo(float).eps
-    sqrt_r2xy = math.sqrt(r2xy)
-    common = (1.0 / d) * dUdr - (float(r_bf[2]) / (d * d * sqrt_r2xy)) * dUdlatgc
-    ax = common * float(r_bf[0]) - (1.0 / r2xy) * dUdlon * float(r_bf[1])
-    ay = common * float(r_bf[1]) + (1.0 / r2xy) * dUdlon * float(r_bf[0])
-    az = (1.0 / d) * dUdr * float(r_bf[2]) + (sqrt_r2xy / (d * d)) * dUdlatgc
+    if r2xy == 0.0:
+        # Only m=1 contributes to the transverse gradient at a pole.
+        # Take latitude derivatives at meridians 0 and pi/2.
+        ax = -sin_lat * dUdlatgc / d
+        ay = -sin_lat * polar_y_derivative / d
+        az = sin_lat * dUdr
+    else:
+        common = (1.0 / d) * dUdr - (float(r_bf[2]) / (d * d * sqrt_r2xy)) * dUdlatgc
+        ax = common * float(r_bf[0]) - (1.0 / r2xy) * dUdlon * float(r_bf[1])
+        ay = common * float(r_bf[1]) + (1.0 / r2xy) * dUdlon * float(r_bf[0])
+        az = (1.0 / d) * dUdr * float(r_bf[2]) + (sqrt_r2xy / (d * d)) * dUdlatgc
     a_bf = np.array([ax, ay, az], dtype=float)
     a_eci_full = e_mat.T @ a_bf
     return a_eci_full - _two_body_accel_km_s2(r_eci, mu_km3_s2)
@@ -534,13 +564,31 @@ def accel_spherical_harmonics_terms(
         eop_extrapolation=eop_extrapolation,
     )
 
-    if fd_step_km <= 0.0:
+    if not math.isfinite(fd_step_km) or fd_step_km <= 0.0:
         raise ValueError("fd_step_km must be positive.")
 
+    has_normalized = any(term.normalized for term in terms)
+
     def _u_at(pos_ecef_km: np.ndarray) -> float:
+        # In mixed fields, normalizing after evaluating P_m^m would already
+        # have overflowed at order 151. Share the normalized recurrence across
+        # terms at each displaced point, retaining the finite-difference path.
+        normalized_pnm = None
+        if has_normalized:
+            radius = float(np.linalg.norm(pos_ecef_km))
+            if radius <= 0.0:
+                return 0.0
+            x, y, z = pos_ecef_km
+            transverse = math.hypot(x, y)
+            normalized_pnm, _ = _legendre_normalized_hpop(
+                compiled_terms.n_max, compiled_terms.m_max, math.atan2(z, transverse),
+                compiled_terms, sin_cos=(z / radius, transverse / radius),
+            )
         u = 0.0
         for term in terms:
-            u += _term_potential_ecef_km2_s2(pos_ecef_km, mu_km3_s2, re_km, term)
+            u += _term_potential_ecef_km2_s2(
+                pos_ecef_km, mu_km3_s2, re_km, term, normalized_pnm=normalized_pnm
+            )
         return float(u)
 
     h = float(fd_step_km)
@@ -891,20 +939,22 @@ def load_hpop_ggm03_terms(
     out: list[SphericalHarmonicTerm] = []
     with path.open("r", encoding="utf-8", errors="ignore") as f:
         for line in f:
-            s = line.strip()
-            if not s:
-                continue
-            parts = s.split()
+            # Real models contain many more degrees than most simulations
+            # request. Keep scanning unsorted files, but parse coefficients
+            # only for retained rows. The remaining columns are uncertainties.
+            parts = line.split(maxsplit=4)
             if len(parts) < 4:
                 continue
             try:
                 n = int(parts[0])
+                if n < 2 or n > n_max:
+                    continue
                 m = int(parts[1])
+                if m < 0 or m > min(n, m_max):
+                    continue
                 c_nm = float(parts[2])
                 s_nm = float(parts[3])
             except ValueError:
-                continue
-            if n < 2 or n > n_max or m < 0 or m > min(n, m_max):
                 continue
             out.append(
                 SphericalHarmonicTerm(
@@ -985,6 +1035,7 @@ def _cached_real_terms(
     max_degree: int,
     max_order: int | None,
     allow_download: bool,
+    version: tuple | None = None,
 ) -> tuple[SphericalHarmonicTerm, ...]:
     if coeff_path:
         path = Path(coeff_path).expanduser().resolve()
@@ -1032,10 +1083,16 @@ def load_real_earth_gravity_terms(
 
     Returns real (not synthetic) coefficients suitable for spherical harmonics propagation.
     """
+    path = None if coeff_path is None else str(Path(coeff_path).expanduser().resolve())
+    try:
+        version = None if path is None else file_version(path)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(f"Gravity coefficient file not found: {path}") from exc
     return list(
         _cached_real_terms(
             model=str(model).upper(),
-            coeff_path=None if coeff_path is None else str(Path(coeff_path).expanduser().resolve()),
+            coeff_path=path,
+            version=version,
             max_degree=int(max_degree),
             max_order=None if max_order is None else int(max_order),
             allow_download=_gravity_model_download_allowed(bool(allow_download)),

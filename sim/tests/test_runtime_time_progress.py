@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -90,6 +91,28 @@ def test_positive_subnanosecond_duration_executes_a_step(tmp_path: Path) -> None
 
     np.testing.assert_array_equal(result.time_s, np.array([0.0, duration_s]))
     assert result.num_steps == 2
+    assert session.done is True
+
+
+def test_owner_preserves_cadence_and_shortens_nonintegral_final_step(tmp_path: Path) -> None:
+    config = _config(tmp_path, duration_s=2.0, dt_s=1.0)
+    # Public config validation currently requires an integral duration/dt
+    # ratio.  Exercise the owner clock directly with a validated config whose
+    # duration is shortened after construction, as can occur at a lifecycle
+    # stop boundary.
+    config = replace(
+        config,
+        scenario=replace(
+            config.scenario,
+            simulator=replace(config.scenario.simulator, duration_s=2.5),
+        ),
+    )
+    session = SimulationSession.from_config(config)
+
+    result = session.run()
+
+    np.testing.assert_array_equal(result.time_s, np.array([0.0, 1.0, 2.0, 2.5]))
+    assert result.num_steps == 4
     assert session.done is True
 
 

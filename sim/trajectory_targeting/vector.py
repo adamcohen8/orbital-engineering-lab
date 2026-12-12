@@ -143,7 +143,8 @@ def solve_vector_target(
                 )
         singular = np.linalg.svd(jac, compute_uv=False)
         rank = int(np.linalg.matrix_rank(jac, tol=1.0e-9 * max(float(singular[0]), 1.0)))
-        condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else float("inf")
+        # Preserve the rank failure in strict JSON even for a zero singular value.
+        condition = float(singular[0] / singular[-1]) if singular[-1] > 0 else None
         row["jacobian_scaled"] = jac.tolist()
         row["jacobian_rank"] = rank
         row["jacobian_condition"] = condition

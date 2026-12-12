@@ -738,9 +738,7 @@ def _conversion_epoch(
     if scale is TimeScale.UT1:
         if eop_series is None:
             raise CcsdsOemError("UT1 OEM conversion requires an epoch-covering EOP source.")
-        provisional = parse_epoch(text, scale, dut1_s=0.0)
-        provisional_eop = eop_series.sample(provisional)
-        epoch = parse_epoch(text, scale, dut1_s=provisional_eop.dut1_s)
+        epoch = eop_series.resolve_ut1(text)
     else:
         epoch = parse_epoch(text, scale)
     earth_orientation = None if eop_series is None else eop_series.sample(epoch)

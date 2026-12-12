@@ -24,12 +24,16 @@ from .evaluator import (
     _geometry_predicate,
     _number,
     _pointing,
+    _pointing_constraint,
     _pointing_mode,
     _sampling_config,
     _sar_fov,
     _sar_mode,
     _sun_bounds,
     _trusted_subsegments,
+)
+from .evaluator import (
+    _history_gap_in_window as _has_untrusted_gap,
 )
 from .geometry import (
     CollectionInterval,
@@ -195,22 +199,6 @@ def _history_gap(history: AnalysisHistory, requested: Any) -> float:
     return float(np.min(differences)) * (1.0 + 1.0e-10)
 
 
-def _has_untrusted_gap(history: AnalysisHistory, start_s: float, end_s: float, maximum_gap_s: float) -> bool:
-    """Return whether a searched span contains an interpolation gap."""
-    times = np.asarray(history.times_s, dtype=float)
-    if times.size < 2:
-        return True
-    left = times[:-1]
-    right = times[1:]
-    return bool(
-        np.any(
-            (right - left > float(maximum_gap_s) + _EPS)
-            & (right > float(start_s) + _EPS)
-            & (left < float(end_s) - _EPS)
-        )
-    )
-
-
 def _time_bounds(history: AnalysisHistory, request: Mapping[str, Any], bounds: Sequence[float] | None) -> tuple[float, float]:
     if bounds is None:
         from .resources import _opportunity_window
@@ -256,6 +244,7 @@ def _predicate(
     maximum_sample_gap_s: float | None,
 ):
     """Build the evaluator's own geometry predicate for one acquisition."""
+    maximum_slew = _pointing_constraint(acquisition, request, "maximum_slew_rate_rad_s")
     if mode in {"stripmap", "spotlight"}:
         sar_payload = acquisition.get("payload", payload)
         sar = _sar_mode(sar_payload)
@@ -279,11 +268,6 @@ def _predicate(
         if sar.antenna_azimuth_length_m is not None and sar.nominal_stripmap_beamwidth_rad is not None:
             beam_angle = 0.5 * sar.nominal_stripmap_beamwidth_rad
             maximum_beam_angle = beam_angle if maximum_beam_angle is None else min(maximum_beam_angle, beam_angle)
-        maximum_slew = acquisition.get("maximum_slew_rate_rad_s")
-        if maximum_slew is None and isinstance(acquisition.get("constraints"), Mapping):
-            maximum_slew = acquisition["constraints"].get("maximum_slew_rate_rad_s")
-        if maximum_slew is None:
-            maximum_slew = request.get("maximum_slew_rate_rad_s")
         sar_fov = _sar_fov(
             sar_payload, request, acquisition,
             require=mode == "spotlight" and request.get("view_kind", "simulated_acquisitions") == "simulated_acquisitions",
@@ -301,11 +285,6 @@ def _predicate(
             fov=sar_fov,
         )
     fov = _eo_fov(acquisition.get("payload", payload), request, acquisition)
-    maximum_slew = acquisition.get("maximum_slew_rate_rad_s")
-    if maximum_slew is None and isinstance(acquisition.get("constraints"), Mapping):
-        maximum_slew = acquisition["constraints"].get("maximum_slew_rate_rad_s")
-    if maximum_slew is None:
-        maximum_slew = request.get("maximum_slew_rate_rad_s")
     minimum_sun, maximum_sun = _sun_bounds(acquisition, request)
     return _geometry_predicate(
         0.0, 0.5 * math.pi, 0.5 * math.pi, "either", fov=fov,
@@ -328,7 +307,10 @@ def _candidate_windows(
     available = interval.duration_s - required
     if available < -_EPS:
         return tuple(), False
-    starts = [interval.start_s + index * cadence for index in range(int(math.floor(available / cadence)) + 1)]
+    # One extra start proves truncation. Never enumerate an entire dense
+    # cadence merely to discard everything beyond the requested limit.
+    steps = min(limit, max(0.0, available / cadence))
+    starts = [interval.start_s + index * cadence for index in range(math.floor(steps) + 1)]
     last_start = interval.end_s - required
     if not starts or last_start - starts[-1] > _EPS:
         starts.append(last_start)
@@ -680,6 +662,7 @@ def search_opportunities(
     all_candidates: list[OpportunityCandidate] = []
     rejected = 0
     search_truncated = False
+    interval_limit_applied = False
     evidence_partial = False
     searched_bounds: list[tuple[float, float]] = []
     cadence_values: list[float] = []
@@ -850,7 +833,7 @@ def search_opportunities(
                             windows, interval_truncated = _candidate_windows(
                                 interval, required, cadence, max_windows_per_interval
                             )
-                        search_truncated = search_truncated or interval_truncated
+                        interval_limit_applied = interval_limit_applied or interval_truncated
                         if not windows:
                             rejected += 1
                             continue
@@ -934,7 +917,7 @@ def search_opportunities(
                     interval_record["required_duration_s"] = required
                     interval_rows.append(interval_record)
                     windows, interval_truncated = _candidate_windows(interval, required, cadence, max_windows_per_interval)
-                    search_truncated = search_truncated or interval_truncated
+                    interval_limit_applied = interval_limit_applied or interval_truncated
                     if not windows:
                         rejected += 1
                         continue
@@ -953,11 +936,13 @@ def search_opportunities(
                             reason_code=None, source_interval_index=interval_index,
                             acquisition_id=acquisition_id,
                         ))
-                    if len(all_candidates) >= max_candidates:
+                    if search_truncated:
                         break
-            if len(all_candidates) >= max_candidates:
+                if search_truncated:
+                    break
+            if search_truncated:
                 break
-        if len(all_candidates) >= max_candidates:
+        if search_truncated:
             break
     if not searched_bounds:
         if not independent_target or global_bounds is None:
@@ -981,7 +966,7 @@ def search_opportunities(
         minimum=0.0,
     )
     required = min(required_values) if required_values else _required_duration(payload, request, mode)
-    partial = search_truncated or evidence_partial
+    partial = search_truncated or interval_limit_applied or evidence_partial
     status = "partial" if partial else "complete" if all_candidates else "no_opportunity"
     return OpportunitySearchResult(
         status=status, point={"latitude_deg": earth_point.latitude_deg, "longitude_deg": earth_point.longitude_deg, "altitude_km": earth_point.altitude_km, "point_id": earth_point.point_id},
@@ -1008,7 +993,7 @@ def search_opportunities(
             "maximum_sample_gap_method": (
                 gap_methods[0] if len(set(gap_methods)) == 1 else sorted(set(gap_methods))
             ),
-            "per_interval_limit_applied": bool(search_truncated),
+            "per_interval_limit_applied": interval_limit_applied,
             "partial_due_to_history_gap": bool(evidence_partial),
             "target_discovery": (
                 None if _target_discovery_index is None else _target_discovery_index.to_dict(compact=True)

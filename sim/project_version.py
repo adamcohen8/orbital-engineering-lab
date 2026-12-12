@@ -1,10 +1,49 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
 
 OEL_DISTRIBUTION_NAME = "orbital-engineering-lab"
+
+
+def distribution_version_matches(
+    version: str | None,
+    *,
+    minimum: str | None = None,
+    maximum_exclusive: str | None = None,
+    exact: str | None = None,
+) -> bool:
+    """Check package bounds even when the bootstrap interpreter lacks packaging."""
+    if not version:
+        return False
+    versions = (version, minimum, maximum_exclusive, exact)
+    try:
+        if all(value is None or re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", value) for value in versions):
+            def release(value: str) -> list[int]:
+                # Numeric releases compare with implicit trailing zeros.
+                parts = list(map(int, value.split(".")))
+                while parts and parts[-1] == 0:
+                    parts.pop()
+                return parts
+
+            actual = release(version)
+            return (
+                (minimum is None or actual >= release(minimum))
+                and (maximum_exclusive is None or actual < release(maximum_exclusive))
+                and (exact is None or actual == release(exact))
+            )
+
+        # For tagged versions, never infer release numbers from suffix digits.
+        from packaging.specifiers import SpecifierSet
+        from packaging.version import Version
+
+        bounds = [("==", exact), (">=", minimum), ("<", maximum_exclusive)]
+        specifiers = SpecifierSet(",".join(op + bound for op, bound in bounds if bound is not None))
+        return specifiers.contains(Version(version), prereleases=True)
+    except (ImportError, ValueError):
+        return False
 
 
 @dataclass(frozen=True)

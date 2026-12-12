@@ -319,6 +319,30 @@ def test_rendezvous_summary_scales_ric_projection_axes_independently() -> None:
     assert x_span > 5.0 * y_span
 
 
+@pytest.mark.parametrize("axes", [(1, 0), (2, 0), (1, 2)])
+@pytest.mark.parametrize("radius", [None, -1.0, np.nan, np.inf, 0.25, 11.0])
+def test_ric_limits_match_point_windows_exactly(axes, radius) -> None:
+    from sim.utils.plot_windows import windows_from_points
+
+    rows = np.array([
+        [1.25, -0.0, -8.0], [1e8, 1e8, np.nan], [np.inf, 3e8, 4e8],
+        [-5e8, -np.inf, 9e8], [-0.0, 0.125, 2.0],
+    ])
+    for ric in (rows[::-1], rows[1:4], rows[:0], rows[:, :2], rows.astype(np.float32)):
+        points = [row for row in ric if len(row) >= 3 and np.isfinite(row[:3]).all()]
+        min_span = 1.0
+        if radius is not None and np.isfinite(radius) and radius > 0:
+            for sign in (-1.0, 1.0):
+                for axis in axes:
+                    point = np.zeros(3)
+                    point[axis] = sign * radius
+                    points.append(point)
+            min_span = max(min_span, 2.0 * radius)
+        expected = windows_from_points(points, axis_indices=axes, min_span=min_span)
+        actual = single_run_plotting._ric_projection_axis_limits(ric, axis_indices=axes, keepout_radius_km=radius)
+        assert np.asarray(actual).tobytes() == np.asarray(expected).tobytes()
+
+
 def test_curvilinear_rendezvous_summary_combines_range_speed_and_delta_v() -> None:
     payload = _payload()
 

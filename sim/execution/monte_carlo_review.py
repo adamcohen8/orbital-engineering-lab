@@ -63,6 +63,7 @@ def _monte_carlo_review_metric_rows(runs: list[dict[str, Any]]) -> list[dict[str
         summary = dict(run.get("summary", {}) or {})
         assessment = dict(run.get("assessment", {}) or {})
         metrics = dict(summary.get("metrics", {}) or {})
+        metrics.update(run.get("metrics") or {})
         aliases = {
             "closest_approach_km": "closest_approach_km",
             "duration_s": "duration_s",

@@ -8,8 +8,9 @@ import pytest
 from sim.analysis.history_adapters import AnalysisHistory
 from sim.dynamics.orbit.frames import FrameContext
 from sim.imaging.api import _derive, query_imaging
+from sim.imaging.electro_optical import evaluate_eo_quality
 from sim.imaging.evaluator import evaluate_point
-from sim.imaging.geometry import EarthPoint
+from sim.imaging.geometry import EarthPoint, ImagingPointing, evaluate_point_geometry
 from sim.imaging.source import ImagingSource
 
 
@@ -149,3 +150,35 @@ def test_derived_pushbroom_product_queries_line_times_and_explicit_last_line(tmp
     assert explicit[0]["quality"]["line_index"] == 4
     assert explicit[0]["start_s"] == 1.9
     assert explicit[0]["end_s"] == pytest.approx(1.95)
+
+
+def test_line_geometry_and_spacing_follow_actual_acquisition_timing() -> None:
+    history = _history()
+    point = EarthPoint(0.0, 0.0)
+    request = _request()
+    request["acquisitions"][0].update(line_period_s=0.08, ground_velocity_along_m_s=100.0)
+    rows = evaluate_point(history, FrameContext(), point, request)
+    assert len(rows) == 5
+    for row in rows:
+        quality = row["quality"]
+        geometry = evaluate_point_geometry(history, FrameContext(), point, quality["quality_time_s"], ImagingPointing.nadir())
+        assert quality["along_track_gsd_m"] == pytest.approx(8.0)
+        assert quality["range_km"] == pytest.approx(geometry.range_km, abs=1e-10)
+        assert quality["sensor_vertical_rad"] == pytest.approx(geometry.sensor_vertical_rad)
+
+
+def test_pushbroom_rejects_only_lines_before_settling() -> None:
+    request = _request()
+    request["acquisitions"][0]["constraints"] = {"settling_time_s": 0.2}
+    rows = evaluate_point(_history(), FrameContext(), EarthPoint(0.0, 0.0), request)
+    assert [row["disposition"] for row in rows] == ["settling_not_complete"] * 2 + ["qualifying"] * 3
+    assert all(row["aperture_pass"] == row["metadata"]["aperture_pass"] for row in rows)
+
+
+def test_direct_quality_uses_exposure_midpoint_of_middle_line() -> None:
+    request = _request()
+    quality = evaluate_eo_quality(
+        history=_history(), frame_context=FrameContext(), point=EarthPoint(0., 0.),
+        pointing=ImagingPointing.nadir(), start_s=1.5, end_s=2., payload=request["payload"],
+    )
+    assert quality.evaluation_time_s == pytest.approx(1.725)

@@ -896,15 +896,16 @@ mod python {
                 let friction = viscous[i] * omega[i] + coulomb[i] * sign;
                 let mut net = motor[i] - friction;
                 let old_momentum = inertia[i] * omega[i];
-                if (old_momentum >= maximum_momentum[i] - 1e-12 && net > 0.0)
-                    || (old_momentum <= -maximum_momentum[i] + 1e-12 && net < 0.0)
+                if (old_momentum >= maximum_momentum[i] && net > 0.0)
+                    || (old_momentum <= -maximum_momentum[i] && net < 0.0)
                 {
                     net = 0.0;
                     motor[i] = friction;
                 }
-                let proposed = omega[i] + dt_s * (net / inertia[i]);
-                if (proposed >= maximum_speed[i] && net > 0.0)
-                    || (proposed <= -maximum_speed[i] && net < 0.0)
+                // An unsaturated wheel can still accept part of the impulse.
+                // Clip its next speed below and realize the momentum change.
+                if (omega[i] >= maximum_speed[i] && net > 0.0)
+                    || (omega[i] <= -maximum_speed[i] && net < 0.0)
                 {
                     net = 0.0;
                     motor[i] = friction;

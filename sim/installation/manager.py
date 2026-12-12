@@ -938,11 +938,18 @@ def install_release(
             # check would turn an edited installation into a false success.
             existing = verify_installation(version, paths=locations, full=True)
             if existing["status"] == "official":
+                record_path = final_root / "installation-record.json"
+                record = load_json_object(record_path)
+                if record.get("release_manifest_sha256") != release_manifest_digest(manifest):
+                    raise ContractError(f"OEL {version} is already installed from a different release manifest.")
+                if existing.get("profile") != profile:
+                    raise ContractError(
+                        f"OEL {version} is already installed with profile {existing.get('profile')!r}, "
+                        f"but profile {profile!r} was requested. The existing installation was left unchanged."
+                    )
                 state = read_state(locations.installations_state, default=empty_installation_state())
                 installations = dict(state.get("installations", {}) or {})
                 if version not in installations:
-                    record_path = final_root / "installation-record.json"
-                    record = load_json_object(record_path)
                     installations[version] = {
                         "path": str(final_root),
                         "record": str(record_path),

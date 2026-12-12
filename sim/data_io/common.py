@@ -95,8 +95,19 @@ def xml_root(raw: str) -> ET.Element:
         if depth > 20 or count > 2_000_000:
             raise DataIOError("XML structural limit exceeded.")
         node.tag = node.tag.split("}")[-1]
-        if node.attrib and any(key.split("}")[-1] not in _ALLOWED_XML_ATTRIBUTES for key in node.attrib):
-            raise DataIOError(f"Unsupported XML attributes on {node.tag}.")
+        if node.attrib:
+            for key in node.attrib:
+                local = key.split("}")[-1]
+                if local not in _ALLOWED_XML_ATTRIBUTES:
+                    raise DataIOError(f"Unsupported XML attributes on {node.tag}.")
+                if local in {"unit", "units"} and (key != local or not node.attrib[key].strip()):
+                    raise DataIOError(f"Unsupported XML unit declaration on {node.tag}.")
+            # Sentinel EOF uses unit and CCSDS uses units. Never permit an
+            # accepted unit spelling to disappear before profile validation.
+            if "unit" in node.attrib:
+                if "units" in node.attrib:
+                    raise DataIOError(f"Duplicate XML unit declarations on {node.tag}.")
+                node.set("units", node.attrib.pop("unit"))
         stack.extend((child, depth + 1) for child in node)
     return root
 

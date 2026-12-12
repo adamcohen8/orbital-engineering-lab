@@ -302,11 +302,13 @@ def _sampled_ephemeris_position(body: str, env: dict, t_s: float) -> np.ndarray 
     t_s = _validated_elapsed_seconds(t_s)
     time_key = f"{body}_ephemeris_time_s"
     state_key = f"{body}_ephemeris_eci_km"
-    if time_key not in env or state_key not in env:
+    if time_key not in env and state_key not in env:
         return None
-    tt = np.asarray(env[time_key], dtype=float).reshape(-1)
+    if time_key not in env or state_key not in env:
+        raise ValueError(f"{body} ephemeris history requires both {time_key} and {state_key}.")
+    tt = np.asarray(env[time_key], dtype=float)
     rr = np.asarray(env[state_key], dtype=float)
-    if tt.size < 1 or rr.ndim != 2 or rr.shape != (tt.size, 3):
+    if tt.ndim != 1 or tt.size < 1 or rr.ndim != 2 or rr.shape != (tt.size, 3):
         raise ValueError(
             f"{body} ephemeris history must have matching (N,) times and (N, 3) states."
         )
@@ -459,6 +461,10 @@ def resolve_body_position_eci_km(body_name: str, env: dict, t_s: float) -> np.nd
     name = str(body_name).strip().lower()
     key = f"{name}_pos_eci_km"
     if key in env:
+        if name in ("sun", "moon"):
+            sampled = _sampled_ephemeris_position(name, env, t_s)
+            if sampled is not None:
+                return sampled
         return _validated_position_vector(env[key], key)
 
     if name in ("sun", "moon"):
@@ -495,6 +501,27 @@ def resolve_body_position_eci_km(body_name: str, env: dict, t_s: float) -> np.nd
     )
 
 
+def active_epoch_eop_paths(env: dict) -> tuple[str, ...]:
+    """Select the EOP resources used by the configured frame and ephemeris models."""
+    from sim.dynamics.orbit.frames import (
+        FRAME_MODEL_IAU76_80_EOP,
+        normalize_frame_model,
+    )
+
+    active_paths = []
+    for prefix in ("", "spherical_harmonics_", "drag_", "density_"):
+        model = env.get(prefix + "frame_model", env.get("drag_frame_model", "simple"))
+        if normalize_frame_model(model) == FRAME_MODEL_IAU76_80_EOP:
+            path = env.get(prefix + "eop_path", env.get("drag_eop_path") if prefix == "density_" else env.get("eop_path"))
+            if path not in (None, ""):
+                active_paths.append(str(path))
+    if str(env.get("ephemeris_mode", "")).lower() in {"de440_hpop", "hpop_de440", "de440"}:
+        path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
+        if path:
+            active_paths.append(str(path))
+    return tuple(dict.fromkeys(active_paths))
+
+
 def resolved_jd_utc(env: dict, t_s: float) -> float | None:
     if "jd_utc" in env:
         try:
@@ -512,24 +539,9 @@ def resolved_jd_utc(env: dict, t_s: float) -> float | None:
             raise ValueError("jd_utc_start must be finite.") from exc
         if not np.isfinite(jd_utc_start):
             raise ValueError("jd_utc_start must be finite.")
-        from sim.dynamics.orbit.frames import (
-            FRAME_MODEL_IAU76_80_EOP,
-            _validate_eop_elapsed_interval,
-            normalize_frame_model,
-        )
+        from sim.dynamics.orbit.frames import _validate_eop_elapsed_interval
 
-        active_paths = []
-        for prefix in ("", "spherical_harmonics_", "drag_", "density_"):
-            model = env.get(prefix + "frame_model", env.get("drag_frame_model", "simple"))
-            if normalize_frame_model(model) == FRAME_MODEL_IAU76_80_EOP:
-                path = env.get(prefix + "eop_path", env.get("drag_eop_path") if prefix == "density_" else env.get("eop_path"))
-                if path not in (None, ""):
-                    active_paths.append(str(path))
-        if str(env.get("ephemeris_mode", "")).lower() in {"de440_hpop", "hpop_de440", "de440"}:
-            path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
-            if path:
-                active_paths.append(str(path))
-        for path in set(active_paths):
+        for path in active_epoch_eop_paths(env):
             _validate_eop_elapsed_interval(jd_utc_start, elapsed_s, path)
         return jd_utc_start + elapsed_s / 86400.0
     return None
@@ -546,6 +558,15 @@ def resolve_time_dependent_env(
     out["sim_t_s"] = t_s
     jd = resolved_jd_utc(env=out, t_s=t_s)
     if jd is None:
+        # Sampled histories are in elapsed seconds and need no absolute epoch.
+        for body in ("sun", "moon"):
+            if f"{body}_ephemeris_time_s" in out or f"{body}_ephemeris_eci_km" in out:
+                sampled = _sampled_ephemeris_position(body, out, t_s)
+                out[f"{body}_pos_eci_km"] = sampled
+                if body == "sun" and "sun_dir_eci" not in out:
+                    norm = float(np.linalg.norm(sampled))
+                    if norm > 0.0:
+                        out["sun_dir_eci"] = sampled / norm
         return out
     out["jd_utc"] = float(jd)
 
@@ -568,6 +589,8 @@ def resolve_time_dependent_env(
         and "ephemeris_callable" not in out
         and "sun_ephemeris_time_s" not in out
         and "moon_ephemeris_time_s" not in out
+        and "sun_ephemeris_eci_km" not in out
+        and "moon_ephemeris_eci_km" not in out
         and "sun_pos_eci_km" not in out
         and "moon_pos_eci_km" not in out
         and "sun_dir_eci" not in out
@@ -606,18 +629,21 @@ def resolve_time_dependent_env(
         "analytic_enhanced",
         "enhanced",
         "simple",
+        "",
         "spice",
         "spiceypy",
         "de440_hpop",
         "hpop_de440",
         "de440",
+        "external",
+        "callable",
     ):
         sun, moon = resolve_sun_moon_positions(out, t_s)
         computed_additions: dict[str, np.ndarray] = {}
-        if "sun_pos_eci_km" not in out:
+        if "sun_pos_eci_km" not in out or "sun_ephemeris_time_s" in out:
             out["sun_pos_eci_km"] = sun
             computed_additions["sun_pos_eci_km"] = sun
-        if "moon_pos_eci_km" not in out:
+        if "moon_pos_eci_km" not in out or "moon_ephemeris_time_s" in out:
             out["moon_pos_eci_km"] = moon
             computed_additions["moon_pos_eci_km"] = moon
         s_norm = float(np.linalg.norm(sun))
@@ -634,13 +660,4 @@ def resolve_time_dependent_env(
                 cached_value.setflags(write=False)
                 cached_additions[name] = cached_value
             cache[cache_key] = cached_additions
-    elif mode in ("external", "callable"):
-        sun, moon = resolve_sun_moon_positions(out, t_s)
-        if "sun_pos_eci_km" not in out:
-            out["sun_pos_eci_km"] = sun
-        if "moon_pos_eci_km" not in out:
-            out["moon_pos_eci_km"] = moon
-        s_norm = float(np.linalg.norm(sun))
-        if s_norm > 0.0 and "sun_dir_eci" not in out:
-            out["sun_dir_eci"] = sun / s_norm
     return out

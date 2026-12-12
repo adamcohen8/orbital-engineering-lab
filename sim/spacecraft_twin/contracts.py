@@ -161,8 +161,8 @@ def rotation(value):
     if (
         r.shape != (3, 3)
         or not np.all(np.isfinite(r))
-        or not np.allclose(r.T @ r, np.eye(3), atol=1e-9)
-        or not np.isclose(np.linalg.det(r), 1, atol=1e-9)
+        or not np.allclose(r.T @ r, np.eye(3), atol=1e-9, rtol=0.0)
+        or not np.isclose(np.linalg.det(r), 1, atol=1e-9, rtol=0.0)
     ):
         raise ValueError("Rotation must be a proper orthonormal 3x3 matrix (local to parent).")
     return r

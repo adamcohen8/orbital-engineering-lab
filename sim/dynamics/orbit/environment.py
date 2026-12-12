@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-# Match the MATLAB HPOP package's central-body GM for cleaner cross-validation.
-EARTH_MU_KM3_S2 = 398600.4415
-EARTH_RADIUS_KM = 6378.137
-EARTH_J2 = 1.08262668e-3
+from sim.earth_reference import EARTH_J2 as EARTH_J2
+from sim.earth_reference import EARTH_MU_KM3_S2 as EARTH_MU_KM3_S2
+from sim.earth_reference import EARTH_RADIUS_KM as EARTH_RADIUS_KM
+
 EARTH_J3 = -2.53215306e-6
 EARTH_J4 = -1.61098761e-6
 EARTH_ROT_RATE_RAD_S = 7.2921159e-5

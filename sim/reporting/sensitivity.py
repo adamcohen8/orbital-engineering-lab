@@ -137,6 +137,16 @@ def _finite_xy(x_values: list[Any], y_values: list[Any]) -> tuple[np.ndarray, np
     return np.array(x, dtype=float), np.array(y, dtype=float)
 
 
+def _lhs_column(run_details: list[dict[str, Any]], section: str, name: str) -> np.ndarray:
+    values = []
+    for detail in run_details:
+        row = detail.get(section, {}) or {}
+        value = (row if type(row) is dict else dict(row)).get(name)
+        # Booleans are numeric. Keep nonnumeric entries aligned as missing.
+        values.append(float(value) if isinstance(value, (int, float, np.integer, np.floating)) else float("nan"))
+    return np.array(values, dtype=float)
+
+
 def build_lhs_parameter_summaries(
     *,
     cfg: SimulationScenarioConfig,
@@ -147,32 +157,24 @@ def build_lhs_parameter_summaries(
         return [], []
     summaries: list[dict[str, Any]] = []
     rankings: list[dict[str, Any]] = []
-    for param in cfg.analysis.sensitivity.parameters:
+    # Keep at most 32 MiB of extra float64 columns across parameter passes.
+    # Larger studies still compute every metric in its original order.
+    metric_columns: dict[str, np.ndarray] = {}
+    parameters = cfg.analysis.sensitivity.parameters
+    cache_limit = (32 * 1024**2) // (8 * len(run_details)) if len(parameters) > 1 else 0
+    for param in parameters:
         parameter_path = str(param.parameter_path)
-        x_vals: list[float] = []
-        for detail in run_details:
-            value = dict(detail.get("sampled_parameters", {}) or {}).get(parameter_path)
-            if isinstance(value, bool):
-                x_vals.append(1.0 if value else 0.0)
-            elif isinstance(value, (int, float, np.integer, np.floating)):
-                x_vals.append(float(value))
-            else:
-                x_vals.append(float("nan"))
-        x = np.array(x_vals, dtype=float)
+        x = _lhs_column(run_details, "sampled_parameters", parameter_path)
         finite_x = np.isfinite(x)
         metric_correlations: dict[str, dict[str, float]] = {}
         max_abs_corr = 0.0
         for metric_path in metric_paths:
-            y_vals: list[float] = []
-            for detail in run_details:
-                value = dict(detail.get("metrics", {}) or {}).get(metric_path)
-                if isinstance(value, bool):
-                    y_vals.append(1.0 if value else 0.0)
-                elif isinstance(value, (int, float, np.integer, np.floating)):
-                    y_vals.append(float(value))
-                else:
-                    y_vals.append(float("nan"))
-            corr = pearson_correlation(x, np.array(y_vals, dtype=float))
+            column = metric_columns.get(metric_path)
+            if column is None:
+                column = _lhs_column(run_details, "metrics", metric_path)
+                if len(metric_columns) < cache_limit:
+                    metric_columns[metric_path] = column
+            corr = pearson_correlation(x, column)
             abs_corr = abs(corr) if np.isfinite(corr) else float("nan")
             if np.isfinite(abs_corr):
                 max_abs_corr = max(max_abs_corr, abs_corr)

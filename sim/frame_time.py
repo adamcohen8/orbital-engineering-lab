@@ -42,6 +42,8 @@ from sim.dynamics.orbit.frame_time import (
     transform_covariance,
 )
 
+_EOP_FORMATS = ("auto", "finals2000a", "c04_csv", "celestrak-csv")
+
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -58,7 +60,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     eop_parser = commands.add_parser("inspect-eop", help="Inspect and freshness-audit an IERS EOP source.")
     eop_parser.add_argument("path", type=Path)
-    eop_parser.add_argument("--source-format", choices=("auto", "finals2000a", "c04_csv"), default="auto")
+    eop_parser.add_argument("--source-format", choices=_EOP_FORMATS, default="auto")
     eop_parser.add_argument("--as-of", help="UTC timestamp for freshness evaluation; defaults to now.")
     eop_parser.add_argument("--max-observed-age-days", type=float, default=45.0)
     eop_parser.add_argument("--json", action="store_true")
@@ -80,7 +82,7 @@ def _add_frame_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--source-frame", required=True)
     parser.add_argument("--target-frame", required=True)
     parser.add_argument("--eop", type=Path)
-    parser.add_argument("--eop-format", choices=("auto", "finals2000a", "c04_csv"), default="auto")
+    parser.add_argument("--eop-format", choices=_EOP_FORMATS, default="auto")
     parser.add_argument("--json", action="store_true")
 
 
@@ -135,7 +137,7 @@ def main(argv: list[str] | None = None) -> int:
                 "execution_occurred": False,
             }
         if args.json:
-            print(json.dumps(payload, indent=2, sort_keys=True))
+            print(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False))
         else:
             _print_summary(payload)
         return 0 if payload.get("status") not in {"fail"} else 2
@@ -150,9 +152,7 @@ def _cli_context(args: argparse.Namespace) -> tuple[FrameTransformContext, dict[
     if time_scale is TimeScale.UT1 and series is None:
         raise FrameTimeError("UT1 input requires --eop so DUT1 is epoch-matched.")
     if time_scale is TimeScale.UT1:
-        provisional = parse_epoch(args.epoch, time_scale, dut1_s=0.0)
-        provisional_eop = series.sample(provisional)
-        epoch = parse_epoch(args.epoch, time_scale, dut1_s=provisional_eop.dut1_s)
+        epoch = series.resolve_ut1(args.epoch)
     else:
         epoch = parse_epoch(args.epoch, time_scale)
     eop = None if series is None else series.sample(epoch)

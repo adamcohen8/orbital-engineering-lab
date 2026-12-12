@@ -99,7 +99,8 @@ def resolve_satellite_isp_s(specs: dict[str, Any]) -> float:
 
 
 def satellite_initial_delta_v_budget_m_s(agent_cfg: Any) -> float:
-    specs = dict(getattr(agent_cfg, "specs", {}) or {})
+    raw_specs = agent_cfg.get("specs") if isinstance(agent_cfg, dict) else getattr(agent_cfg, "specs", {})
+    specs = dict(raw_specs or {})
     dry_mass_kg = safe_float(specs.get("dry_mass_kg"))
     fuel_mass_kg = safe_float(specs.get("fuel_mass_kg"))
     if not (np.isfinite(dry_mass_kg) and np.isfinite(fuel_mass_kg)):
@@ -300,12 +301,23 @@ def build_parameter_sensitivity_rankings(run_details: list[dict[str, Any]]) -> l
     return rankings
 
 
-def load_json_file(path: Path) -> dict[str, Any] | None:
+def load_json_file(
+    path: Path, *, path_policy: Any | None = None, purpose: str = "outputs.monte_carlo.baseline_summary_json",
+) -> dict[str, Any] | None:
     if not path.exists():
         return None
+    if getattr(path_policy, "require_secure_reads", False):
+        # Consume the authorized bytes. A pathname approved during config
+        # parsing need not still name the same file when the campaign ends.
+        _, content = path_policy.read_input_bytes(path, purpose=purpose)
+    else:
+        try:
+            content = path.read_bytes()
+        except OSError:
+            return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, TypeError):
+        raw = json.loads(content.decode("utf-8"))
+    except (ValueError, TypeError):
         return None
     return raw if isinstance(raw, dict) else None
 

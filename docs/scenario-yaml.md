@@ -1242,10 +1242,11 @@ divide by the speed of light. Source-matched validation cases should specify
 one of these fields explicitly instead of relying on the general default.
 
 Vehicle aerodynamics use a shared object-level vocabulary under `specs.aero`.
-Keep physical vehicle properties there; use `simulator.dynamics.orbit.drag` to
-turn aerodynamic forces on or off, `simulator.dynamics.reentry` for diagnostics
-and termination limits, and `simulator.dynamics.rocket.aero` only for detailed
-rocket coefficient refinements. The same area, drag, lift, nose-radius,
+Satellites use `simulator.dynamics.orbit.drag` and rockets use
+`simulator.dynamics.rocket.aero_model_enabled` to enable aerodynamic forces.
+Both accept a [coefficient table](models/entry-aero.md). Reserve
+`simulator.dynamics.rocket.aero` for legacy rocket coefficient refinements.
+Use `simulator.dynamics.reentry` for diagnostics and termination limits. The same area, drag, lift, nose-radius,
 reference-length, and center-of-pressure terms are used by satellite
 re-entry/aero-assist diagnostics and rocket ascent aero. Older flat satellite
 aliases such as `specs.cd`, `specs.drag_area_m2`, `specs.cl`, and
@@ -1420,6 +1421,71 @@ identify any coefficients. Configure lightweight zonals with
 The private validation tree may contain HPOP reference data, but those files are
 not bundled with the public core.
 
+## Rocket Orbital-Delivery Accuracy
+
+Use `analysis.orbital_delivery` for a deterministic Earth-orbit insertion
+check. The [public example](../examples/configs/public_orbital_delivery.yaml)
+scores a payload released from the public launch simulation. Run these
+commands from the repository root.
+
+```bash
+python run_simulation.py --config examples/configs/public_orbital_delivery.yaml --validate-only
+python run_simulation.py --config examples/configs/public_orbital_delivery.yaml
+```
+
+Read `orbital_delivery` in
+`outputs/public_orbital_delivery/master_run_summary.json`. The demonstration
+uses illustrative limits. The payload meets the position tolerance and
+exceeds the velocity tolerance. These are simulated errors for this scenario.
+
+```yaml
+analysis:
+  orbital_delivery:
+    enabled: true
+    deployed_object_id: payload
+    target:
+      frame: coes
+      anomaly_policy: match_actual
+      coes: {a_km: 6728.137, ecc: 0.0, inc_deg: 28.5, raan_deg: 190.0, argp_deg: 0.0}
+    feasibility:
+      max_position_error_km: 50.0
+      max_velocity_error_m_s: 100.0
+```
+
+The scorer uses the first finite six-component truth sample, including any
+separation velocity. An initially active satellite is scored at initialization.
+Leave the separate top-level `analysis.enabled` campaign switch off for a
+single run. The public scorer supports three target formats.
+
+- `eci` takes `target.state` as three positions in km followed by three
+  velocities in km/s in Earth-centered inertial coordinates.
+- `relative_ric` takes the same units in rotating radial, in-track and
+  cross-track coordinates. Set `reference_object_id` beside
+  `deployed_object_id` to a different enabled object. OEL evaluates the
+  reference at the delivery sample and uses the position and velocity
+  convention for the frame rate.
+- `coes` takes classical elements for an elliptical orbit. The default
+  `configured` policy requires `true_anomaly_deg` or its alias `ta_deg`.
+  `match_actual` uses the achieved true anomaly for an eccentric target.
+  If the payload orbit is circular, that anomaly is undefined and the
+  eccentric target goes unscored. Use `configured` to specify a phase.
+  For a circular target, the projected payload direction sets phase.
+
+`deployed` records whether a finite payload state exists. When `scored` is
+false, check `failure_reasons` for missing reference data, an undefined
+phase, or a state outside the supported elliptical orbit model. A scored
+result includes ECI and target-relative RIC residuals, orbital element
+differences and `feasibility_checks`. Each requested upper limit is inclusive.
+With no limits, a successful score alone gives `feasible: true`.
+
+Additional limits are `max_abs_a_error_km`, `max_abs_ecc_error`,
+`max_abs_inc_error_deg`, `max_abs_raan_error_deg` and
+`max_correction_dv_m_s`. An equatorial orbit has no unique ascending node,
+so a requested RAAN check fails with a null measurement. Undefined angular
+differences are null. The scorer treats eccentricity up to 1e-10 as
+circular, matching the orbital element conversion. The correction
+estimate is the instantaneous inertial velocity difference in m/s. It
+does not account for correcting position or planning a rendezvous.
 
 ## Mission Recovery Analysis
 
@@ -1667,7 +1733,7 @@ Use `configs/automation_smoke.yaml` for the smallest headless example and
 
 ## Spacecraft thermal and power resources
 
-ONP satellites may independently enable `specs.thermal` and `specs.power`.
+Earth-centered ONP satellites and rockets may independently enable `specs.thermal` and `specs.power`. [Rocket thermal models](models/spacecraft-resources.md#earth-rockets) require `specs.thermal.network` for retained vehicle components. Both object types support material-defined nodes and prescribed heater flux. See the [material and heater inputs](models/spacecraft-resources.md#non-ablating-material-nodes-and-prescribed-surface-heating).
 See [Spacecraft resources](models/spacecraft-resources.md) for the single-node
 heat balance, opt-in conductive thermal network, scheduled electrical loads, bounded battery,
 and evidence fields. The [example](../configs/spacecraft_resources_demo.yaml)

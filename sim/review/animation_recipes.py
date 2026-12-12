@@ -62,6 +62,65 @@ REVIEW_ANIMATION_RECIPES: dict[str, ReviewAnimationRecipe] = {
             "animate radial in-track cross-track motion",
         ),
     ),
+    "atmospheric_pass_3d": ReviewAnimationRecipe(
+        recipe_id="atmospheric_pass_3d",
+        title="Atmospheric pass and orbital recovery",
+        description=(
+            "Animate one object's ECI trajectory, attitude-derived vehicle direction, "
+            "burn activity, orbital plane rotation, eccentricity, and recorded atmospheric heating."
+        ),
+        sql=(
+            "WITH heating AS ("
+            " SELECT sample_index, object_id, "
+            " MAX(CASE WHEN metric_name = 'density_kg_m3' THEN value END) AS density_kg_m3,"
+            " MAX(CASE WHEN metric_name = 'relative_speed_m_s' THEN value END) AS relative_speed_m_s,"
+            " MAX(CASE WHEN metric_name = 'dynamic_pressure_pa' THEN value END) AS dynamic_pressure_pa,"
+            " MAX(CASE WHEN metric_name = 'heat_rate_w_m2' THEN value END) AS heat_rate_w_m2,"
+            " MAX(CASE WHEN metric_name = 'heat_load_j_m2' THEN value END) AS heat_load_j_m2"
+            " FROM aerodynamic_heating GROUP BY sample_index, object_id),"
+            " burns AS ("
+            " SELECT sample_index, object_id, MAX(CASE WHEN accel_norm_km_s2 IS NOT NULL THEN burn_active END) AS burn_active,"
+            " MAX(accel_norm_km_s2) AS thrust_accel_km_s2"
+            " FROM thrust GROUP BY sample_index, object_id)"
+            " SELECT s.sample_index, s.time_s, s.object_id,"
+            " s.pos_x_eci_km, s.pos_y_eci_km, s.pos_z_eci_km,"
+            " s.vel_x_eci_km_s, s.vel_y_eci_km_s, s.vel_z_eci_km_s,"
+            " s.quat_w, s.quat_x, s.quat_y, s.quat_z, s.mass_kg,"
+            " h.density_kg_m3, h.relative_speed_m_s, h.dynamic_pressure_pa,"
+            " h.heat_rate_w_m2, h.heat_load_j_m2,"
+            " b.burn_active, b.thrust_accel_km_s2"
+            " FROM object_state AS s"
+            " LEFT JOIN heating AS h ON h.sample_index = s.sample_index AND h.object_id = s.object_id"
+            " LEFT JOIN burns AS b ON b.sample_index = s.sample_index AND b.object_id = s.object_id"
+            " WHERE s.object_id IS NOT NULL ORDER BY s.object_id, s.time_s, s.sample_index"
+        ),
+        renderer_id="atmospheric_pass_2d",
+        supported_tables=("object_state", "aerodynamic_heating", "thrust"),
+        required_columns=(
+            "sample_index",
+            "time_s",
+            "object_id",
+            "pos_x_eci_km",
+            "pos_y_eci_km",
+            "pos_z_eci_km",
+            "vel_x_eci_km_s",
+            "vel_y_eci_km_s",
+            "vel_z_eci_km_s",
+            "quat_w",
+            "quat_x",
+            "quat_y",
+            "quat_z",
+            "mass_kg",
+            "heat_rate_w_m2",
+            "burn_active",
+        ),
+        artifact_id="animation_atmospheric_pass_3d",
+        natural_language_triggers=(
+            "animate an atmospheric pass",
+            "make an aero steering movie",
+            "animate atmospheric plane change and recovery",
+        ),
+    ),
 }
 
 

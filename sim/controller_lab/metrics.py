@@ -55,10 +55,10 @@ def _finite_values(values: Any) -> np.ndarray:
 def _normalize_quaternion(q: np.ndarray) -> np.ndarray:
     arr = np.array(q, dtype=float).reshape(-1)
     if arr.size != 4:
-        return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+        return np.full(4, np.nan)
     nrm = float(np.linalg.norm(arr))
-    if nrm <= 0.0:
-        return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
+    if not np.isfinite(nrm) or nrm <= 0.0:
+        return np.full(4, np.nan)
     return arr / nrm
 
 
@@ -96,22 +96,79 @@ def _relative_speed_series(payload: dict[str, Any], object_id: str, reference_ob
     return np.linalg.norm(dv, axis=1)
 
 
-def _relative_ric_rect_series(payload: dict[str, Any], object_id: str, reference_object_id: str) -> np.ndarray:
+def _relative_ric_inputs(
+    payload: dict[str, Any], object_id: str, reference_object_id: str
+) -> tuple[np.ndarray, np.ndarray]:
     truth_map = dict(payload.get("truth_by_object", {}) or {})
-    truth = np.array(truth_map.get(object_id, []), dtype=float)
-    ref = np.array(truth_map.get(reference_object_id, []), dtype=float)
-    if truth.ndim != 2 or ref.ndim != 2 or truth.shape[0] == 0 or ref.shape[0] == 0:
-        return np.empty((0, 6), dtype=float)
-    n = int(min(truth.shape[0], ref.shape[0]))
-    if truth.shape[1] < 6 or ref.shape[1] < 6 or n <= 0:
-        return np.empty((0, 6), dtype=float)
+    truth = np.asarray(truth_map.get(object_id, []), dtype=float)
+    ref = np.asarray(truth_map.get(reference_object_id, []), dtype=float)
+    if truth.ndim != 2 or ref.ndim != 2 or truth.shape[1] < 6 or ref.shape[1] < 6:
+        return np.empty((0, 6)), np.empty((0, 6))
+    n = min(len(truth), len(ref))
+    return truth[:n, :6], ref[:n, :6]
+
+
+def _final_relative_ric(payload: dict[str, Any], object_id: str, reference_object_id: str) -> np.ndarray | None:
+    # Terminal metrics use the last fully finite row, including when a run
+    # ends with invalid samples or the two histories have different lengths.
+    truth, ref = _relative_ric_inputs(payload, object_id, reference_object_id)
+    for i in range(len(truth) - 1, -1, -1):
+        try:
+            row = eci_relative_to_ric_rect(truth[i], ref[i])
+        except (TypeError, ValueError, FloatingPointError):
+            continue
+        if np.all(np.isfinite(row)):
+            return row
+    return None
+
+
+def _relative_ric_rect_series(payload: dict[str, Any], object_id: str, reference_object_id: str) -> np.ndarray:
+    truth, ref = _relative_ric_inputs(payload, object_id, reference_object_id)
+    n = len(truth)
     out = np.full((n, 6), np.nan, dtype=float)
     for i in range(n):
         try:
-            out[i] = eci_relative_to_ric_rect(truth[i, :6], ref[i, :6])
+            out[i] = eci_relative_to_ric_rect(truth[i], ref[i])
         except (TypeError, ValueError, FloatingPointError):
             continue
     return out
+
+
+def _nominal_release_times(
+    payload: dict[str, Any], evidence: dict[str, Any], period_s: float, fallback_end_s: float
+) -> np.ndarray:
+    # Terminal invocations are recorded at the last retained simulation sample.
+    samples = _finite_values(payload.get("time_s"))
+    end_ns = round((float(samples[-1]) if samples.size else fallback_end_s) * 1e9)
+    period_ns = round(period_s * 1e9)
+    if period_ns <= 0:
+        return np.empty(0)
+    offset = _onboard_offset_ns(evidence)
+    # A resumed clock has already processed the release at its checkpoint.
+    first_ns = period_ns - offset % period_ns if offset else 0
+    return np.arange(first_ns, end_ns + 1, period_ns, dtype=np.int64) / 1e9
+
+
+def _nominal_release_errors(times: np.ndarray, expected: np.ndarray) -> list[float]:
+    """Return distances to the nearest actual invocation for each nominal release."""
+    if not times.size:
+        return []
+    if not np.all(np.isfinite(times)):
+        return [float(np.min(np.abs(times - release))) for release in expected]
+    if np.any(times[1:] < times[:-1]):
+        times = np.sort(times)
+    # The nearest release is either side of the insertion point, clamped
+    # to the first or last invocation outside the observed interval.
+    errors: list[float] = []
+    # Bound temporaries independently of the number of nominal releases.
+    block_size = 16384
+    for start in range(0, expected.size, block_size):
+        releases = expected[start : start + block_size]
+        indices = np.searchsorted(times, releases)
+        before = times[np.maximum(indices - 1, 0)]
+        after = times[np.minimum(indices, times.size - 1)]
+        errors.extend(np.minimum(np.abs(before - releases), np.abs(after - releases)).tolist())
+    return errors
 
 
 def _time_s(payload: dict[str, Any]) -> np.ndarray:
@@ -138,7 +195,9 @@ def _sampled_integral_norm_s(series: np.ndarray, time_s: np.ndarray) -> float:
         return float("nan")
     n = min(values.shape[0], t.size)
     dt = np.diff(t[:n])
-    norms = np.linalg.norm(values[: n - 1], axis=1)
+    # The runtime stores the applied torque for (t[k], t[k+1]] at
+    # index k+1. The initial row has no completed actuation interval.
+    norms = np.linalg.norm(values[1:n], axis=1)
     valid = np.isfinite(dt) & (dt > 0.0) & np.isfinite(norms)
     if not np.any(valid):
         return float("nan")
@@ -184,21 +243,51 @@ def _numeric_diagnostic_series(payload: dict[str, Any], object_id: str, field: s
     return _finite_values([_safe_float(value) for value in _diagnostic_series(payload, object_id, field)])
 
 
+def _sustained_intervals(time_s: np.ndarray, condition: np.ndarray):
+    """Yield contiguous qualifying spans on the simulator nanosecond clock."""
+    start_ns = previous_ns = None
+    for sample, valid in zip(time_s, condition):
+        now_ns = round(float(sample) * 1e9) if np.isfinite(sample) else None
+        if start_ns is not None and (not valid or now_ns is None or now_ns <= previous_ns):
+            yield start_ns, previous_ns
+            start_ns = None
+        if valid and now_ns is not None and start_ns is None:
+            start_ns = now_ns
+        previous_ns = now_ns
+    if start_ns is not None:
+        yield start_ns, previous_ns
+
+
 def _first_sustained_time_s(time_s: np.ndarray, condition: np.ndarray, hold_s: float) -> float:
-    t = np.asarray(time_s, dtype=float).reshape(-1)
-    ok = np.asarray(condition, dtype=bool).reshape(-1)
-    n = min(t.size, ok.size)
-    if n == 0:
+    if not time_s.size or not condition.size or not np.isfinite(hold_s):
         return float("nan")
-    for index in range(n):
-        if not ok[index] or not np.isfinite(t[index]):
-            continue
-        if hold_s <= 0.0:
-            return float(t[index])
-        end = int(np.searchsorted(t[:n], float(t[index]) + hold_s, side="left"))
-        if end < n and bool(np.all(ok[index : end + 1])):
-            return float(t[index])
+    for start_ns, end_ns in _sustained_intervals(time_s, condition):
+        if (end_ns - start_ns) / 1e9 >= hold_s:
+            return start_ns / 1e9
     return float("inf")
+
+
+def _onboard_offset_ns(evidence: dict[str, Any]) -> int:
+    # A restored checkpoint keeps its onboard clock, but run timestamps restart at zero.
+    for snapshot in evidence.get("snapshots", []) or []:
+        if "checkpoint_time_ns" in snapshot and "run_time_ns" in snapshot:
+            return int(snapshot["checkpoint_time_ns"]) - int(snapshot["run_time_ns"])
+    return 0
+
+
+def _realizable_command_keys(
+    evidence: dict[str, Any], commands: list[dict[str, Any]]
+) -> set[tuple[str, str, int]]:
+    last_end = max((int(row["interval_end_ns"]) for row in evidence.get("realizations", []) or []
+                    if row.get("interval_end_ns") is not None), default=-1)
+    last_invocation = max((int(row["invocation_time_ns"]) for row in evidence.get("invocations", []) or []
+                           if row.get("invocation_time_ns") is not None), default=-1)
+    latest_onboard_ns = max(last_end, last_invocation) + _onboard_offset_ns(evidence)
+    return {
+        _packet_key(command.get("command_id"))
+        for command in commands
+        if _clock_ns(dict(command.get("validity", {}) or {}).get("not_before")) < latest_onboard_ns
+    }
 
 
 def _command_realization_statistics(payload: dict[str, Any], object_id: str) -> dict[str, float]:
@@ -222,16 +311,7 @@ def _command_realization_statistics(payload: dict[str, Any], object_id: str) -> 
         for item in realizations
         if dict(item or {}).get("source_command_id")
     }
-    invocations = [dict(item or {}) for item in list(evidence.get("invocations", []) or [])]
-    latest_evidence_ns = max(
-        max((int(item.get("interval_end_ns", -1) or -1) for item in realizations), default=-1),
-        max((int(item.get("invocation_time_ns", -1) or -1) for item in invocations), default=-1),
-    )
-    realizable_keys = {
-        _packet_key(command.get("command_id"))
-        for command in commands
-        if _clock_ns(dict(command.get("validity", {}) or {}).get("not_before")) < latest_evidence_ns
-    }
+    realizable_keys = _realizable_command_keys(evidence, commands)
     return {
         "accepted_fraction": len(command_keys & accepted) / len(command_keys) if command_keys else 1.0,
         "realized_fraction": (
@@ -278,42 +358,38 @@ def _fsw_audit_completeness_fraction(payload: dict[str, Any], object_id: str) ->
     return complete / len(ids)
 
 
-def _thrust_duty_cycle(payload: dict[str, Any], object_id: str) -> float:
-    realizations = [dict(item or {}) for item in list(_fsw_evidence(payload, object_id).get("realizations", []) or [])]
-    active_ns = 0
-    total_ns = 0
-    for row in realizations:
+def _thrust_activity_runs_ns(payload: dict[str, Any], object_id: str) -> list[tuple[bool, int]]:
+    # Each physical interval has one realization per actuator. Count elapsed
+    # vehicle time once, regardless of the number of concurrent devices.
+    intervals: dict[tuple[int, int], bool] = {}
+    for row in _fsw_evidence(payload, object_id).get("realizations", []) or []:
         start = int(row.get("interval_start_ns", 0) or 0)
         end = int(row.get("interval_end_ns", start) or start)
-        duration = max(0, end - start)
-        total_ns += duration
+        if end <= start:
+            continue
         force = np.asarray(row.get("realized_force_n", (0.0, 0.0, 0.0)), dtype=float)
-        if force.shape == (3,) and np.all(np.isfinite(force)) and float(np.linalg.norm(force)) > 0.0:
-            active_ns += duration
+        active = force.shape == (3,) and np.all(np.isfinite(force)) and np.any(force != 0.0)
+        intervals[start, end] = intervals.get((start, end), False) or bool(active)
+    runs: list[tuple[bool, int]] = []
+    previous_end = None
+    for (start, end), active in sorted(intervals.items()):
+        if start == previous_end and runs[-1][0] == active:
+            runs[-1] = (active, runs[-1][1] + (end - start))
+        else:
+            runs.append((active, end - start))
+        previous_end = end
+    return runs
+
+
+def _thrust_duty_cycle(payload: dict[str, Any], object_id: str) -> float:
+    runs = _thrust_activity_runs_ns(payload, object_id)
+    total_ns = sum(duration for _, duration in runs)
+    active_ns = sum(duration for active, duration in runs if active)
     return active_ns / total_ns if total_ns > 0 else 0.0
 
 
 def _thrust_activity_runs_s(payload: dict[str, Any], object_id: str) -> list[tuple[bool, float]]:
-    rows = sorted(
-        (dict(item or {}) for item in list(_fsw_evidence(payload, object_id).get("realizations", []) or [])),
-        key=lambda row: (int(row.get("interval_start_ns", 0) or 0), int(row.get("interval_end_ns", 0) or 0)),
-    )
-    runs: list[tuple[bool, float]] = []
-    for row in rows:
-        start = int(row.get("interval_start_ns", 0) or 0)
-        end = int(row.get("interval_end_ns", start) or start)
-        duration_s = max(0, end - start) * 1.0e-9
-        if duration_s <= 0.0:
-            continue
-        force = np.asarray(row.get("realized_force_n", (0.0, 0.0, 0.0)), dtype=float)
-        active = bool(
-            force.shape == (3,) and np.all(np.isfinite(force)) and float(np.linalg.norm(force)) > 0.0
-        )
-        if runs and runs[-1][0] == active:
-            runs[-1] = (active, runs[-1][1] + duration_s)
-        else:
-            runs.append((active, duration_s))
-    return runs
+    return [(active, duration / 1e9) for active, duration in _thrust_activity_runs_ns(payload, object_id)]
 
 
 def _actuator_realization_statistics(payload: dict[str, Any], object_id: str) -> dict[str, float]:
@@ -364,8 +440,9 @@ def _quat_error_deg_series(truth_hist: np.ndarray, desired_q: np.ndarray) -> np.
     out = np.full(q_hist.shape[0], np.nan)
     for i in range(q_hist.shape[0]):
         q_cur = _normalize_quaternion(q_hist[i])
-        dot = float(np.clip(np.dot(q_des, q_cur), -1.0, 1.0))
-        out[i] = float(np.degrees(2.0 * np.arccos(abs(dot))))
+        aligned = -q_cur if np.dot(q_des, q_cur) < 0.0 else q_cur
+        chord = np.linalg.norm(q_des - aligned)
+        out[i] = float(np.degrees(4.0 * np.arcsin(np.clip(0.5 * chord, 0.0, 1.0))))
     return out
 
 
@@ -397,40 +474,12 @@ def _attitude_settle_masks(
 
 def _attitude_settle_time_s(payload: dict[str, Any], metric: ControllerBenchMetric) -> float:
     t_s, ok = _attitude_settle_masks(payload, metric)
-    if t_s.size == 0:
-        return float("nan")
-    hold_s = max(0.0, float(metric.settle_hold_s or 0.0))
-    for i in range(t_s.size):
-        if not bool(ok[i]):
-            continue
-        if hold_s <= 0.0:
-            return float(t_s[i])
-        end_idx = int(np.searchsorted(t_s, float(t_s[i]) + hold_s, side="left"))
-        if end_idx >= t_s.size:
-            continue
-        if bool(np.all(ok[i : end_idx + 1])):
-            return float(t_s[i])
-    return float("inf")
+    return _first_sustained_time_s(t_s, ok, max(0.0, float(metric.settle_hold_s or 0.0)))
 
 
 def _settled_hold_duration_s(payload: dict[str, Any], metric: ControllerBenchMetric) -> float:
     t_s, ok = _attitude_settle_masks(payload, metric)
-    n = min(t_s.size, ok.size)
-    if n < 2:
-        return 0.0
-    dt = np.diff(t_s[:n])
-    best = 0.0
-    current = 0.0
-    for idx, step_s in enumerate(dt):
-        if not np.isfinite(step_s) or step_s <= 0.0:
-            current = 0.0
-            continue
-        if bool(ok[idx]) and bool(ok[idx + 1]):
-            current += float(step_s)
-            best = max(best, current)
-        else:
-            current = 0.0
-    return float(best)
+    return max((end - start for start, end in _sustained_intervals(t_s, ok)), default=0) / 1e9
 
 
 def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> Any:
@@ -575,8 +624,7 @@ def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> A
         errors += sum(
             1
             for item in list(evidence.get("input_events", []) or [])
-            if _deep_get(dict(item or {}), "delivery_time.ticks", 0)
-            < _deep_get(dict(item or {}), "source_time.ticks", 0)
+            if _clock_ns(item.get("delivery_time")) < _clock_ns(item.get("source_time"))
         )
         errors += sum(
             1
@@ -594,22 +642,7 @@ def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> A
             if _command_disposition(dict(item or {}).get("disposition")) in {"accepted", "duplicate"}
         }
         realizations = [dict(item or {}) for item in list(evidence.get("realizations", []) or [])]
-        latest_realization_end_ns = max(
-            (int(item.get("interval_end_ns", -1) or -1) for item in realizations),
-            default=-1,
-        )
-        latest_evidence_ns = max(
-            latest_realization_end_ns,
-            max(
-                (int(dict(item or {}).get("invocation_time_ns", -1) or -1) for item in invocations),
-                default=-1,
-            ),
-        )
-        realizable_keys = {
-            _packet_key(item.get("command_id"))
-            for item in commands
-            if _clock_ns(dict(item.get("validity", {}) or {}).get("not_before")) < latest_evidence_ns
-        }
+        realizable_keys = _realizable_command_keys(evidence, commands)
         realized_keys = {
             _packet_key(item.get("source_command_id")) for item in realizations if item.get("source_command_id")
         }
@@ -647,20 +680,20 @@ def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> A
     if kind in {"thrust_transition_count", "minimum_thrust_dwell_s"}:
         runs = _thrust_activity_runs_s(payload, object_id)
         if kind == "thrust_transition_count":
-            return max(len(runs) - 1, 0)
+            return sum(left[0] != right[0] for left, right in zip(runs, runs[1:]))
         return min((duration_s for _active, duration_s in runs), default=float("nan"))
 
     if kind == "max_task_cadence_jitter_s":
-        rows = [dict(item or {}) for item in list(_fsw_evidence(payload, object_id).get("invocations", []) or [])]
+        evidence = _fsw_evidence(payload, object_id)
+        rows = evidence.get("invocations", []) or []
         times = np.asarray([_safe_float(item.get("invocation_time_ns")) * 1.0e-9 for item in rows], dtype=float)
-        times = times[np.isfinite(times)]
         configured = _safe_float(dict(payload.get("controller_bench_context", {}) or {}).get("task_period_s"))
-        if times.size < 2 or not np.isfinite(configured) or configured <= 0.0:
+        if not times.size:
             return 0.0
-        duration = float(np.max(times))
-        expected = np.arange(int(np.floor(duration / configured + 1.0e-10)) + 1, dtype=float) * configured
-        errors = [float(np.min(np.abs(times - release))) for release in expected]
-        return max(errors, default=0.0)
+        if not np.all(np.isfinite(times)) or not np.isfinite(configured) or configured <= 0.0:
+            return float("nan")
+        expected = _nominal_release_times(payload, evidence, configured, float(np.max(times)))
+        return max(_nominal_release_errors(times, expected), default=0.0)
 
     if kind in {"executive_preemption_seen", "executive_recovery_seen", "executive_primary_resume_seen"}:
         fields = _diagnostic_fields(payload, object_id)
@@ -747,14 +780,17 @@ def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> A
         if truth.ndim != 2 or truth.shape[1] < 10 or truth.shape[0] == 0 or metric.desired_quat_bn is None:
             return float("nan")
         err = _quat_error_deg_series(truth, np.array(metric.desired_quat_bn, dtype=float))
-        finite = err[np.isfinite(err)]
-        if finite.size == 0:
-            return float("nan")
         if kind == "final_attitude_error_deg":
-            return float(finite[-1])
+            return float(err[-1])
+        # A not-yet-deployed object has an entirely empty leading history.
+        # Once active, invalid quaternions must not disappear from the score.
+        active = np.flatnonzero(~np.all(np.isnan(truth), axis=1))
+        if not active.size:
+            return float("nan")
+        err = err[active[0] :]
         if kind == "rms_attitude_error_deg":
-            return float(np.sqrt(np.mean(finite**2)))
-        return float(np.max(finite))
+            return float(np.sqrt(np.mean(err**2)))
+        return float(np.max(err))
 
     if kind in {
         "final_relative_distance_km",
@@ -797,12 +833,11 @@ def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> A
     if kind in {"final_relative_position_error_m", "final_relative_velocity_error_m_s"}:
         if metric.target_relative_state_ric_m is None:
             return float("nan")
-        ric = _relative_ric_rect_series(payload, object_id, ref_id)
-        finite_rows = ric[np.all(np.isfinite(ric), axis=1)] if ric.size else np.empty((0, 6))
-        if finite_rows.size == 0:
+        final = _final_relative_ric(payload, object_id, ref_id)
+        if final is None:
             return float("nan")
         target = np.asarray(metric.target_relative_state_ric_m, dtype=float)
-        error = finite_rows[-1] - target / 1.0e3
+        error = final - target / 1.0e3
         portion = error[:3] if kind == "final_relative_position_error_m" else error[3:]
         return float(np.linalg.norm(portion) * 1.0e3)
 
@@ -845,13 +880,9 @@ def evaluate_metric(metric: ControllerBenchMetric, payload: dict[str, Any]) -> A
         "final_relative_intrack_rate_km_s",
         "final_relative_crosstrack_rate_km_s",
     }:
-        ric = _relative_ric_rect_series(payload, object_id, ref_id)
-        if ric.size == 0:
+        final = _final_relative_ric(payload, object_id, ref_id)
+        if final is None:
             return float("nan")
-        finite_rows = ric[np.all(np.isfinite(ric), axis=1)]
-        if finite_rows.size == 0:
-            return float("nan")
-        final = finite_rows[-1]
         idx_by_kind = {
             "final_relative_radial_error_km": 0,
             "final_relative_intrack_error_km": 1,

@@ -57,11 +57,15 @@ def fit_review_catalog(
         positions_teme_km=trajectory.states[:, :3],
         velocities_teme_km_s=trajectory.states[:, 3:],
         template_elements=template.elements,
-        fit_until_jd_utc=epoch_julian_date(at(trajectory.epoch, fit_until_si_s), "UTC"),
+        # Rounding an arbitrary boundary to a Julian date can place it on the
+        # first holdout epoch. Bind the solver to the last selected sample.
+        fit_until_jd_utc=float(times[fit][-1]),
         estimate_bstar=estimate_bstar,
         max_nfev=int(max_nfev),
         propagation_backend="scalar_reference",
     )
+    if report["holdout_sample_count"] != np.count_nonzero(~fit):
+        raise DataIOError("OGP fitting changed the requested holdout partition.")
     fitted = ogp_mean_elements_from_mapping(report["estimated_elements"])
     record = from_elements(
         fitted,

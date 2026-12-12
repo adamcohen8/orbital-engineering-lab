@@ -21,6 +21,7 @@ class SimulationSnapshot:
     ground_segment: dict = field(default_factory=dict)
 
     state_metadata: dict = field(default_factory=dict)
+    spacecraft_resource_records: dict[str, list[dict]] = field(default_factory=dict)
 
     @property
     def object_ids(self) -> tuple[str, ...]:

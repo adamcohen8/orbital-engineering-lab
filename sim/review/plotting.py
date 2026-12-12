@@ -121,6 +121,16 @@ class EvidencePlotter:
         if "planetary_environment" in self.workspace.tables() and "planetary_state" not in recipe.required_tables:
             raise ValueError(f"Recipe {recipe_id!r} cannot consume planetary evidence; select a planetary recipe or explicit neutral SQL")
         self._require_tables(recipe.required_tables, recipe_id=recipe.recipe_id)
+        recipe = _finite_recipe_for_workspace(
+            self.workspace,
+            _adapt_thermal_recipe(self.workspace, recipe),
+            max_rows=max(int(kwargs.get("max_rows", 5000)), 1),
+        )
+        extra = dict(kwargs.pop("extra", {}) or {})
+        for option in ("surface_mesh_path", "surface_mesh"):
+            value = kwargs.pop(option, None)
+            if value is not None:
+                extra[option] = value
         return self.plot(
             sql=recipe.sql,
             x=recipe.x_column,
@@ -134,7 +144,7 @@ class EvidencePlotter:
             renderer_id=kwargs.pop("renderer_id", recipe.renderer_id),
             extra={
                 **{"recipe_id": recipe.recipe_id, "recipe_version": recipe.recipe_version},
-                **dict(kwargs.pop("extra", {}) or {}),
+                **extra,
             },
             **kwargs,
         )
@@ -242,6 +252,169 @@ class EvidencePlotter:
                 f"Recipe '{recipe_id}' requires missing review table(s): {', '.join(missing)}. "
                 f"Available tables: {', '.join(sorted(available)) or '(none)'}."
             )
+
+
+def _adapt_thermal_recipe(workspace: ReviewWorkspace, recipe: ReviewPlotRecipe) -> ReviewPlotRecipe:
+    """Adapt optional thermal columns while preserving evidence semantics.
+
+    Thermal tables are additive across OEL 1.x.  Older stores can therefore
+    lack battery or cumulative face fields.  A reduced recipe omits an absent
+    series and records the table-compatible query in the plot metadata instead
+    of substituting a fabricated zero.
+    """
+
+    rid = recipe.recipe_id
+    if not rid.startswith("spacecraft_thermal_"):
+        return recipe
+    table = {
+        str(item["name"])
+        for item in workspace.table_columns().get(recipe.required_tables[0], [])
+    } if recipe.required_tables else set()
+    if rid == "spacecraft_thermal_energy_balance":
+        fields = (
+            "solar_heat_w", "internal_heat_w", "radiated_heat_w", "stored_heat_w",
+            "atmospheric_heat_w", "electrical_heat_w", "thermal_balance_residual_w",
+            "power_balance_residual_w",
+        )
+        available = [name for name in fields if name in table]
+        if not available:
+            return recipe
+        selected = ["object_id", "time_s"]
+        selected.extend(available)
+        return replace(
+            recipe,
+            sql="SELECT " + ", ".join(selected) + " FROM spacecraft_resources ORDER BY object_id, time_s",
+            y_columns=tuple(available),
+        )
+    if rid == "spacecraft_thermal_network" and "resource_link_flows" in set(workspace.tables()):
+        return replace(
+            recipe,
+            sql=(
+                "SELECT object_id, node_id, temperature_k, conducted_heat_w, "
+                "'node' AS row_kind, NULL AS source_node_id, NULL AS target_node_id, NULL AS link_id "
+                "FROM (SELECT object_id, node_id, AVG(temperature_k) AS temperature_k, "
+                "AVG(conducted_heat_w) AS conducted_heat_w FROM spacecraft_thermal_nodes "
+                "GROUP BY object_id, node_id) "
+                "UNION ALL "
+                "SELECT object_id, NULL AS node_id, NULL AS temperature_k, "
+                "AVG(COALESCE(conductive_heat_w, heat_w)) AS conducted_heat_w, "
+                "'link' AS row_kind, source_node_id, target_node_id, link_id "
+                "FROM resource_link_flows WHERE source_node_id IS NOT NULL AND target_node_id IS NOT NULL "
+                "GROUP BY object_id, source_node_id, target_node_id, link_id "
+                "ORDER BY object_id, row_kind, node_id, source_node_id, target_node_id"
+            ),
+        )
+    if rid == "spacecraft_thermal_temperature_activity":
+        tables = set(workspace.tables())
+        record_blocks = []
+        if "resource_events" in tables:
+            record_blocks.append(
+                "SELECT object_id, time_s, NULL AS node_id, NULL AS temperature_k, 'event' AS row_kind, "
+                "event_id, kind AS event_kind, status AS event_status, component_id AS event_component_id, "
+                "value AS event_value, NULL AS limit_id, NULL AS limit_component_id, NULL AS limit_metric, "
+                "NULL AS limit_lower, NULL AS limit_upper, NULL AS limit_status, NULL AS activity_id, "
+                "NULL AS activity_kind, NULL AS activity_status, NULL AS planned_start_s, NULL AS planned_end_s, "
+                "NULL AS actual_start_s, NULL AS actual_end_s FROM resource_events "
+                "WHERE units = 'K' OR (units IS NULL AND kind IN ('thermal_limit', 'thermal_restart', 'thermal_excursion'))"
+            )
+        if "resource_limits" in tables:
+            record_blocks.append(
+                "SELECT object_id, time_s, NULL AS node_id, NULL AS temperature_k, 'limit' AS row_kind, "
+                "NULL AS event_id, NULL AS event_kind, NULL AS event_status, NULL AS event_component_id, "
+                "NULL AS event_value, limit_id, component_id AS limit_component_id, metric AS limit_metric, "
+                "lower AS limit_lower, upper AS limit_upper, status AS limit_status, NULL AS activity_id, "
+                "NULL AS activity_kind, NULL AS activity_status, NULL AS planned_start_s, NULL AS planned_end_s, "
+                "NULL AS actual_start_s, NULL AS actual_end_s FROM resource_limits "
+                "WHERE units = 'K' OR (units IS NULL AND metric IN ('temperature', 'temperature_k'))"
+            )
+        if "resource_activities" in tables:
+            record_blocks.append(
+                "SELECT object_id, time_s, NULL AS node_id, NULL AS temperature_k, 'activity' AS row_kind, "
+                "NULL AS event_id, NULL AS event_kind, NULL AS event_status, NULL AS event_component_id, "
+                "NULL AS event_value, NULL AS limit_id, NULL AS limit_component_id, NULL AS limit_metric, "
+                "NULL AS limit_lower, NULL AS limit_upper, NULL AS limit_status, activity_id, kind AS activity_kind, "
+                "status AS activity_status, planned_start_s, planned_end_s, actual_start_s, actual_end_s "
+                "FROM resource_activities"
+            )
+        if record_blocks:
+            node_block = (
+                "SELECT object_id, time_s, node_id, temperature_k, 'node' AS row_kind, "
+                "NULL AS event_id, NULL AS event_kind, NULL AS event_status, NULL AS event_component_id, "
+                "NULL AS event_value, NULL AS limit_id, NULL AS limit_component_id, NULL AS limit_metric, "
+                "NULL AS limit_lower, NULL AS limit_upper, NULL AS limit_status, NULL AS activity_id, "
+                "NULL AS activity_kind, NULL AS activity_status, NULL AS planned_start_s, NULL AS planned_end_s, "
+                "NULL AS actual_start_s, NULL AS actual_end_s FROM spacecraft_thermal_nodes"
+            )
+            return replace(
+                recipe,
+                sql=(node_block + " UNION ALL " + " UNION ALL ".join(record_blocks)
+                     + " ORDER BY object_id, time_s, row_kind, node_id"),
+            )
+    if rid == "spacecraft_thermal_comparison":
+        fields = ("temperature_k", "battery_soc", "load_served_w", "unmet_load_w")
+        available = [name for name in fields if name in table]
+        if not available:
+            return recipe
+        return replace(
+            recipe,
+            sql=(
+                "SELECT object_id, time_s, " + ", ".join(available)
+                + " FROM spacecraft_resources ORDER BY object_id, time_s"
+            ),
+            y_columns=tuple(available),
+        )
+    if rid == "spacecraft_thermal_surface_loading":
+        optional = (
+            "applied_heat_w", "applied_heat_energy_j", "atmospheric_heat_w",
+            "atmospheric_heat_energy_j",
+        )
+        available = [name for name in optional if name in table]
+        selected = ["object_id", "time_s", "face_id", "area_m2", "applied_flux_w_m2", *available]
+        return replace(
+            recipe,
+            sql="SELECT " + ", ".join(selected) + " FROM spacecraft_thermal_faces ORDER BY object_id, face_id, time_s",
+        )
+    if rid == "spacecraft_thermal_heat_flow" and "resource_link_flows" in set(workspace.tables()):
+        return replace(
+            recipe,
+            sql=(
+                "SELECT object_id, time_s, SUM(absorbed_heat_w) AS absorbed_heat_w, "
+                "SUM(internal_heat_w) AS internal_heat_w, SUM(conducted_heat_w) AS conducted_heat_w, "
+                "SUM(radiated_heat_w) AS radiated_heat_w, NULL AS heat_energy_j "
+                "FROM spacecraft_thermal_nodes GROUP BY object_id, time_s "
+                "UNION ALL "
+                "SELECT object_id, time_s, NULL AS absorbed_heat_w, NULL AS internal_heat_w, "
+                "NULL AS conducted_heat_w, NULL AS radiated_heat_w, "
+                "SUM(heat_energy_j) AS heat_energy_j FROM resource_link_flows "
+                "WHERE heat_energy_j IS NOT NULL GROUP BY object_id, time_s "
+                "ORDER BY object_id, time_s"
+            ),
+        )
+    return recipe
+
+
+def _finite_recipe_for_workspace(
+    workspace: ReviewWorkspace,
+    recipe: ReviewPlotRecipe,
+    *,
+    max_rows: int,
+) -> ReviewPlotRecipe:
+    """Drop optional recipe series that contain no finite recorded values."""
+
+    if len(recipe.y_columns) == 1 and not recipe.recipe_id.startswith("spacecraft_thermal_"):
+        return recipe
+    probe = workspace.query(recipe.sql, max_rows=max(int(max_rows), 1))
+    usable = tuple(
+        column for column in recipe.y_columns
+        if any(_finite_float(row.get(column)) is not None for row in probe.rows)
+    )
+    if usable == tuple(recipe.y_columns):
+        return recipe
+    if not usable:
+        raise ValueError(
+            f"Recipe '{recipe.recipe_id}' has no finite values in its recorded thermal series."
+        )
+    return replace(recipe, y_columns=usable)
 
 
 def numeric_columns(result: ReviewQueryResult) -> list[str]:
@@ -406,6 +579,20 @@ def _save_review_plot_from_result(
             fig = _draw_ric_rectangular_2d(plt, result, spec)
         elif spec.renderer_id == "directed_link_margin":
             fig = _draw_directed_link_margin(plt, result, spec)
+        elif spec.renderer_id == "thermal_comparison":
+            from sim.review.resource_comparison import draw_resource_comparison
+
+            fig = draw_resource_comparison(plt, result, spec)
+        elif spec.renderer_id == "thermal_network":
+            fig = _draw_thermal_network(plt, result, spec)
+        elif spec.renderer_id == "thermal_heat_flow":
+            fig = _draw_thermal_heat_flow(plt, result, spec)
+        elif spec.renderer_id == "thermal_surface":
+            fig = _draw_thermal_surface(plt, result, spec)
+        elif spec.renderer_id == "thermal_energy_balance":
+            fig = _draw_thermal_energy_balance(plt, result, spec)
+        elif spec.renderer_id == "thermal_temperature_activity":
+            fig = _draw_thermal_temperature_activity(plt, result, spec)
         elif spec.renderer_id == "generic":
             fig, ax = plt.subplots(figsize=(9.5, 5.25))
             _draw_plot(ax, result, spec)
@@ -812,6 +999,36 @@ def _draw_directed_link_margin(plt: Any, result: ReviewQueryResult, spec: Review
     return fig
 
 
+def _draw_thermal_network(plt: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> Any:
+    from sim.review.thermal_plots import draw_thermal_network
+
+    return draw_thermal_network(plt, result, spec)
+
+
+def _draw_thermal_heat_flow(plt: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> Any:
+    from sim.review.thermal_plots import draw_thermal_heat_flow
+
+    return draw_thermal_heat_flow(plt, result, spec)
+
+
+def _draw_thermal_surface(plt: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> Any:
+    from sim.review.thermal_plots import draw_thermal_surface
+
+    return draw_thermal_surface(plt, result, spec)
+
+
+def _draw_thermal_energy_balance(plt: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> Any:
+    from sim.review.thermal_plots import draw_thermal_energy_balance
+
+    return draw_thermal_energy_balance(plt, result, spec)
+
+
+def _draw_thermal_temperature_activity(plt: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> Any:
+    from sim.review.thermal_plots import draw_thermal_temperature_activity
+
+    return draw_thermal_temperature_activity(plt, result, spec)
+
+
 def _draw_plot(ax: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> None:
     plot_type = _normalize_plot_type(spec.plot_type)
     rows = result.rows
@@ -988,6 +1205,14 @@ def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None
         raise ValueError("dpi must be a positive integer.")
     plot_type = _normalize_plot_type(spec.plot_type)
     columns = set(result.columns)
+    if spec.renderer_id in {
+        "thermal_network", "thermal_surface", "thermal_temperature_activity",
+        "thermal_heat_flow", "thermal_energy_balance",
+    }:
+        if "object_id" in columns and len({row.get("object_id") for row in result.rows}) > 1:
+            raise ValueError("Select one object in the thermal query or review slice, or use the comparison recipe.")
+        if result.truncated and spec.renderer_id in {"thermal_surface", "thermal_network"}:
+            raise ValueError("Thermal diagram data is truncated. Increase max_rows or select a smaller review slice.")
     if spec.x_column not in columns:
         if plot_type != "histogram" or spec.x_column:
             raise ValueError(
@@ -1097,6 +1322,55 @@ def _validate_plot_spec(spec: ReviewPlotSpec, result: ReviewQueryResult) -> None
                 "Directed-link margin numeric columns must contain numeric values: "
                 + ", ".join(nonnumeric)
             )
+    elif spec.renderer_id == "thermal_network":
+        required = {"node_id", "temperature_k"}
+        missing = sorted(required - columns)
+        if missing:
+            raise ValueError(
+                "The thermal-network renderer requires query columns: "
+                + ", ".join(missing)
+            )
+        if "temperature_k" not in numeric:
+            raise ValueError("Thermal-network temperatures must contain numeric values.")
+    elif spec.renderer_id == "thermal_heat_flow":
+        if "time_s" not in columns:
+            raise ValueError("The thermal-heat renderer requires a time_s column.")
+        if not any(column in numeric for column in spec.y_columns):
+            raise ValueError("The thermal-heat renderer requires a finite numeric rate or energy term.")
+    elif spec.renderer_id == "thermal_surface":
+        required = {"face_id", "area_m2", "applied_flux_w_m2"}
+        missing = sorted(required - columns)
+        if missing:
+            raise ValueError(
+                "The thermal-surface renderer requires query columns: "
+                + ", ".join(missing)
+            )
+        nonnumeric = sorted({"area_m2", "applied_flux_w_m2"} - numeric)
+        if nonnumeric:
+            raise ValueError(
+                "Thermal-surface numeric columns must contain numeric values: "
+                + ", ".join(nonnumeric)
+            )
+    elif spec.renderer_id == "thermal_energy_balance":
+        if "time_s" not in columns:
+            raise ValueError("The thermal-energy renderer requires a time_s column.")
+        if not any(column in numeric for column in spec.y_columns):
+            raise ValueError("The thermal-energy renderer requires a finite numeric power term.")
+    elif spec.renderer_id == "thermal_temperature_activity":
+        required = {"time_s", "node_id", "temperature_k"}
+        missing = sorted(required - columns)
+        if missing:
+            raise ValueError(
+                "The thermal-temperature renderer requires query columns: "
+                + ", ".join(missing)
+            )
+        if "temperature_k" not in numeric:
+            raise ValueError("Thermal-temperature values must contain numeric values.")
+    elif spec.renderer_id == "thermal_comparison":
+        from sim.review.resource_comparison import FIELDS
+
+        if not {"object_id", "time_s"} <= columns or not set(spec.y_columns) <= set(FIELDS):
+            raise ValueError("Comparison needs elapsed time and supported resource quantities.")
     elif spec.renderer_id != "generic":
         raise ValueError(f"Unsupported review plot renderer_id '{spec.renderer_id}'.")
     _normalize_style(spec.style_name)

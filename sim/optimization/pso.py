@@ -56,8 +56,14 @@ class ParticleSwarmOptimizer:
         x = lb + rng.random((self.cfg.particles, dim)) * span
         v = rng.uniform(-0.2, 0.2, size=(self.cfg.particles, dim)) * span
 
+        def evaluate(points: np.ndarray) -> np.ndarray:
+            costs = np.asarray([objective(xi) for xi in points], dtype=float)
+            if costs.shape != (len(points),) or np.isnan(costs).any():
+                raise ValueError("PSO objective must return a scalar cost without NaN.")
+            return costs
+
         pbest_x = x.copy()
-        pbest_f = np.array([objective(xi) for xi in x], dtype=float)
+        pbest_f = evaluate(x)
         g_idx = int(np.argmin(pbest_f))
         gbest_x = pbest_x[g_idx].copy()
         gbest_f = float(pbest_f[g_idx])
@@ -82,14 +88,6 @@ class ParticleSwarmOptimizer:
                     cognitive=self.cfg.cognitive,
                     social=self.cfg.social,
                 )
-                f = np.array([objective(xi) for xi in x], dtype=float)
-                improved = f < pbest_f
-                if np.any(improved):
-                    pbest_x[improved, :] = x[improved, :]
-                    pbest_f[improved] = f[improved]
-                    g_idx = int(np.argmin(pbest_f))
-                    gbest_x = pbest_x[g_idx].copy()
-                    gbest_f = float(pbest_f[g_idx])
             else:
                 v = (
                     self.cfg.inertia * v
@@ -99,14 +97,14 @@ class ParticleSwarmOptimizer:
                 x = x + v
                 x = np.clip(x, lb, ub)
 
-                f = np.array([objective(xi) for xi in x], dtype=float)
-                improved = f < pbest_f
-                if np.any(improved):
-                    pbest_x[improved, :] = x[improved, :]
-                    pbest_f[improved] = f[improved]
-                    g_idx = int(np.argmin(pbest_f))
-                    gbest_x = pbest_x[g_idx].copy()
-                    gbest_f = float(pbest_f[g_idx])
+            f = evaluate(x)
+            improved = f < pbest_f
+            if np.any(improved):
+                pbest_x[improved, :] = x[improved, :]
+                pbest_f[improved] = f[improved]
+                g_idx = int(np.argmin(pbest_f))
+                gbest_x = pbest_x[g_idx].copy()
+                gbest_f = float(pbest_f[g_idx])
             history.append(gbest_f)
 
         metadata = {

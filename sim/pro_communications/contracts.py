@@ -369,7 +369,7 @@ class WaveformProfile:
         object.__setattr__(self, "adaptive_modes", modes)
 
     def selected_rate_bps(self, eb_n0_db: float | np.ndarray) -> np.ndarray:
-        """Return the deterministic supported information rate at each Eb/N0 value."""
+        """Select a rate from Eb/N0 referenced to the profile's primary information rate."""
 
         values = np.asarray(eb_n0_db, dtype=float)
         if np.any(np.isinf(values)):
@@ -377,8 +377,11 @@ class WaveformProfile:
         if self.rate_policy == "fixed":
             return np.where(values >= self.required_eb_n0_db - 1.0e-10, self.data_rate_bps, 0.0)
         selected = np.zeros(values.shape, dtype=float)
+        # Each mode sees the same C/N0, but its own energy per information bit.
+        primary_rate_db = 10.0 * np.log10(self.data_rate_bps)
         for mode in self.adaptive_modes:
-            selected = np.where(values >= mode.required_eb_n0_db - 1.0e-10, mode.data_rate_bps, selected)
+            mode_eb_n0 = values + (primary_rate_db - 10.0 * np.log10(mode.data_rate_bps))
+            selected = np.where(mode_eb_n0 >= mode.required_eb_n0_db - 1.0e-10, mode.data_rate_bps, selected)
         return selected
 
 

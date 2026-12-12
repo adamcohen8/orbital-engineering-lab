@@ -309,6 +309,8 @@ def run_impulsive_transfer(
         burn1 = engine.apply_impulse("vehicle", result["burn1_delta_v_eci_m_s"], maneuver_id="departure")
         event_time = float(result["first_apogee_time_s"])
         while float(engine.t_s[engine.current_index]) < event_time - 1e-9:
+            if engine.done:
+                raise RuntimeError("Transfer replay ended before the planned circularization burn")
             now = float(engine.t_s[engine.current_index])
             engine.step(dt_s=min(spec.coast_step_s, event_time - now))
         burn2 = engine.apply_impulse("vehicle", result["burn2_delta_v_eci_m_s"], maneuver_id="circularization")

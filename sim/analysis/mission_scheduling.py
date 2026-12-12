@@ -11,11 +11,13 @@ import os
 import tempfile
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
 import numpy as np
 
+from sim.numeric_capabilities import NumericCapabilityError, preflight_numeric_backend
 from sim.utils.io import SafeReadError, read_regular_file_nofollow
 
 MISSION_SCHEDULING_PROBLEM_SCHEMA = "oel.mission_scheduling_problem.v1"
@@ -78,7 +80,7 @@ def _bounded_iterable(value: Any, field: str) -> tuple[Any, ...]:
     if isinstance(value, (str, bytes, Mapping)):
         raise MissionSchedulingError(f"{field} must be an iterable of values.")
     try:
-        result = tuple(value)
+        result = tuple(islice(value, MAX_PUBLIC_MISSION_OPPORTUNITIES + 1))
     except TypeError as exc:
         raise MissionSchedulingError(f"{field} must be an iterable of values.") from exc
     if len(result) > MAX_PUBLIC_MISSION_OPPORTUNITIES:
@@ -389,6 +391,8 @@ class MissionSchedulingProblem:
             raise MissionSchedulingError("The scheduling horizon duration must be finite.")
         if self.horizon_end_s <= self.horizon_start_s:
             raise MissionSchedulingError("The scheduling horizon end must be after its start.")
+        object.__setattr__(self, "assets", _bounded_iterable(self.assets, "assets"))
+        object.__setattr__(self, "opportunities", _bounded_iterable(self.opportunities, "opportunities"))
         if not self.assets:
             raise MissionSchedulingError("At least one asset constraint is required.")
         if not self.opportunities:
@@ -526,7 +530,8 @@ def _transition_required_s(
         return constraint.settling_time_s
     first = np.asarray(previous.pointing_unit_eci, dtype=float)
     second = np.asarray(following.pointing_unit_eci, dtype=float)
-    angle = float(np.arccos(np.clip(np.dot(first, second), -1.0, 1.0)))
+    # atan2 retains tiny rotations and cancels permitted unit-length error.
+    angle = math.atan2(float(np.linalg.norm(np.cross(first, second))), float(np.dot(first, second)))
     return angle / constraint.maximum_slew_rate_rad_s + constraint.settling_time_s
 
 
@@ -685,14 +690,29 @@ def _evaluate_selection(
 
 def solve_mission_schedule(
     problem: MissionSchedulingProblem | Mapping[str, Any], *, numeric_backend: str = "rust",
+    native_fallback: str = "error",
 ) -> MissionSchedulingResult:
-    """Exactly maximize a bounded multi-asset opportunity set."""
+    """Exactly maximize a bounded multi-asset opportunity set.
+
+    The native solver is preflighted before candidate enumeration.  A Python
+    fallback is available only when the caller explicitly selects
+    ``native_fallback='python'`` or requests ``numeric_backend='python'``.
+    """
 
     parsed = problem if isinstance(problem, MissionSchedulingProblem) else MissionSchedulingProblem.from_mapping(problem)
     candidates = tuple(sorted(parsed.opportunities, key=lambda item: item.opportunity_id))
     backend = str(numeric_backend).strip().lower()
-    if backend not in {"python", "rust"}:
-        raise MissionSchedulingError("numeric_backend must be python or rust.")
+    if backend not in {"python", "rust", "auto"}:
+        raise MissionSchedulingError("numeric_backend must be python, rust, or auto.")
+    try:
+        if backend in {"rust", "auto"}:
+            backend = preflight_numeric_backend(
+                backend,
+                capability="mission_scheduling.exact_search",
+                fallback=native_fallback,
+            )["selected_backend"]
+    except NumericCapabilityError as exc:
+        raise MissionSchedulingError(str(exc)) from exc
     best_ids: tuple[str, ...] | None = None
     best_evaluation: _Evaluation | None = None
     evaluated = 0

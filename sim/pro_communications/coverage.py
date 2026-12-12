@@ -20,7 +20,7 @@ from sim.analysis.healpix import HEALPIX_GRID_ID, cached_healpix_wgs84_centers, 
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
 from sim.numeric_backend import normalize_numeric_backend
 from sim.pro_communications.contracts import LinkBudgetProfile, ResourceLimits
-from sim.pro_communications.link_budget import evaluate_pro_rf_closure
+from sim.pro_communications.link_budget import _receiver_thresholds, evaluate_pro_rf_closure
 from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
@@ -36,6 +36,7 @@ PRO_COVERAGE_REASON_NAMES = (
     "atmospheric_model_outside_applicability",
     "negative_margin",
     "no_supported_waveform_mode",
+    "receiver_not_acquired_or_tracking_lost",
 )
 
 
@@ -241,6 +242,7 @@ def evaluate_pro_communications_coverage(
         latitude_chunks.append(np.rad2deg(centers.geodetic_latitude_rad))
         longitude_chunks.append(np.rad2deg(centers.longitude_rad))
         mask = np.zeros((times.size, cells.size), dtype=bool)
+        locked = np.zeros(cells.size, dtype=bool)
         best_margin = np.full(cells.size, -np.inf)
         worst_margin = np.full(cells.size, np.inf)
         for sample_index in range(times.size):
@@ -287,6 +289,12 @@ def evaluate_pro_communications_coverage(
                 dtype=np.int64,
                 count=cells.size,
             )
+            if config.link_profile.waveform.acquisition_required_eb_n0_db is not None:
+                # Each cell represents an independent link across the sample history.
+                acquisition, tracking = _receiver_thresholds(config.link_profile, rf)
+                locked = np.where(locked, tracking, acquisition)
+                codes[rf.available & ~locked] = reason_lookup["receiver_not_acquired_or_tracking_lost"]
+                mask[sample_index] &= locked
             reason_count[sample_index] += np.bincount(codes, minlength=len(PRO_COVERAGE_REASON_NAMES))
             finite_margin = rf.margin_db[np.isfinite(rf.margin_db)]
             if finite_margin.size:
@@ -331,10 +339,15 @@ def evaluate_pro_communications_coverage(
     )
     for name, values, dtype in (
         ("times_s", times, "<f8"),
+        ("positions_eci_km", positions, "<f8"),
+        ("attitudes_quat_bn", attitudes if attitudes is not None else (), "<f8"),
         ("covered_cell_count", covered_count, "<i8"),
         ("reason_count", reason_count, "<i8"),
+        ("sample_margin_min_db", np.round(sample_margin_min, 10), "<f8"),
+        ("sample_margin_max_db", np.round(sample_margin_max, 10), "<f8"),
         ("cell_best_margin_db", np.round(best_margin, 10), "<f8"),
         ("cell_worst_margin_db", np.round(worst_margin, 10), "<f8"),
+        ("interval_cell_index", metrics.intervals.cell_index, "<i8"),
         ("interval_offset", metrics.intervals.interval_offset, "<i8"),
         ("interval_start", metrics.intervals.start_sample_index, "<i8"),
         ("interval_end", metrics.intervals.end_sample_index_exclusive, "<i8"),
@@ -368,6 +381,7 @@ def evaluate_pro_communications_coverage(
                 config.link_profile,
                 range_km=np.asarray([1000.0]),
                 elevation_rad=np.asarray([np.pi / 2.0]),
+                numeric_backend=config.numeric_backend,
             ).atmospheric_evidence.model_editions
         ),
         "claims": [

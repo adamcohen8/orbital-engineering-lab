@@ -10,6 +10,7 @@ from integrations.oel_mcp.recovery import RECOVERY_SCHEMA
 
 TOOL_CONTRACT_VERSION = 1
 MAX_ROWS = 1000
+MAX_REVIEW_PLOT_ROWS = 100_000
 MAX_VM_STEPS = 2_000_000
 MAX_MANIFEST_BYTES = 5_000_000
 MAX_REVIEW_STORE_BYTES = 1_000_000_000
@@ -284,11 +285,11 @@ def _tool_limits(tool_id: str) -> dict[str, Any]:
     elif tool_id == "oel.plot_evidence.v1":
         limits.update({"one_plot_per_call": True, "operator_approval_required": True})
     elif tool_id == "oel.plan_review_plot.v1":
-        limits.update({"max_rows": 5000, "read_only_query": True, "render_authorized": False})
+        limits.update({"max_rows": MAX_REVIEW_PLOT_ROWS, "read_only_query": True, "render_authorized": False})
     elif tool_id == "oel.render_review_plot.v2":
         limits.update(
             {
-                "max_rows": 5000,
+                "max_rows": MAX_REVIEW_PLOT_ROWS,
                 "one_plot_per_call": True,
                 "operator_approval_required": True,
                 "content_bound_plan": True,
@@ -297,9 +298,9 @@ def _tool_limits(tool_id: str) -> dict[str, Any]:
     elif tool_id == "oel.plan_review_animation.v1":
         limits.update(
             {
-                "max_rows": 5000,
-                "max_frames": 600,
-                "max_duration_s": 30,
+                "max_rows": 100000,
+                "max_frames": 1800,
+                "max_duration_s": 60,
                 "read_only_query": True,
                 "render_authorized": False,
             }
@@ -307,10 +308,10 @@ def _tool_limits(tool_id: str) -> dict[str, Any]:
     elif tool_id == "oel.render_review_animation.v1":
         limits.update(
             {
-                "max_rows": 5000,
-                "max_frames": 600,
-                "max_duration_s": 30,
-                "max_file_bytes": 100_000_000,
+                "max_rows": 100000,
+                "max_frames": 1800,
+                "max_duration_s": 60,
+                "max_file_bytes": 250_000_000,
                 "one_animation_per_call": True,
                 "operator_approval_required": True,
                 "content_bound_plan": True,

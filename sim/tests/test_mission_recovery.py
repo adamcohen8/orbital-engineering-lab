@@ -14,6 +14,103 @@ def scenario_config_from_dict(data: dict):
     return SimulationConfig.from_dict(data).to_scenario_config()
 
 
+@pytest.mark.parametrize("inc_deg, raan_deg, anomaly_deg", [(0, 0, 0), (67, 42, 127), (180, 0, 220)])
+def test_local_velocity_match_uses_burn_position_after_apsis_rotation(inc_deg, raan_deg, anomaly_deg):
+    from sim.dynamics.orbit.elements import coe_to_rv_eci
+
+    r, v = coe_to_rv_eci(
+        a_km=7000, ecc=0, inc_deg=inc_deg, raan_deg=raan_deg, argp_deg=0, true_anomaly_deg=anomaly_deg,
+    )
+    along = v / np.linalg.norm(v)
+    cfg = scenario_config_from_dict({
+        "target": {"enabled": True},
+        "analysis": {"mission_recovery": {
+            "enabled": True, "object_id": "target", "goal": "orbit_shape",
+            "planner": {"enabled": True, "candidate_count": 2, "max_recovery_delta_v_m_s": 4.0},
+        }},
+    })
+    summary = build_mission_recovery_summary(
+        cfg=cfg, t_s=np.array([0.0, 1.0]),
+        truth_hist={"target": np.array([np.r_[r, v], np.r_[r, v - 0.005 * along]])},
+    )
+    estimate = summary["recovery_estimate"]
+    assert estimate["local_orbit_shape_delta_v_m_s"] == pytest.approx(5.0)
+    assert estimate["local_orbit_shape_position_error_km"] < 1e-8
+    candidate = next(c for c in summary["planner"]["candidates"] if c["source"] == "immediate_local_velocity_match")
+    np.testing.assert_allclose(candidate["burn_sequence"][0]["delta_v_eci_m_s"], 5 * along, atol=1e-8)
+    assert not candidate["feasible"]
+    assert not candidate["verified"]
+
+
+def test_slot_phase_tolerance_checks_position_at_assessment_epoch():
+    cfg = scenario_config_from_dict({
+        "target": {"enabled": True},
+        "analysis": {"mission_recovery": {
+            "enabled": True, "object_id": "target", "goal": "orbit_slot",
+            "target_orbit": {"coes": {"true_anomaly_deg": 90}},
+            "element_tolerances": {"slot_phase_deg": 1.0},
+        }},
+    })
+    state = [7000, 0, 0, 0, np.sqrt(EARTH_MU_KM3_S2 / 7000), 0]
+    summary = build_mission_recovery_summary(cfg=cfg, t_s=np.array([0.0]), truth_hist={"target": np.array([state])})
+    assert summary["within_element_tolerances"] is True
+    assert summary["within_target_element_tolerances"] is False
+    assert summary["target_element_errors"]["slot_phase_deg"] == pytest.approx(-90)
+
+
+def test_configured_transfer_failing_simulated_tolerance_is_not_recommended():
+    cfg = scenario_config_from_dict({
+        "target": {"enabled": True},
+        "analysis": {"mission_recovery": {
+            "enabled": True, "object_id": "target", "goal": "orbit_shape",
+            "target_orbit": {"coes": {"a_km": 7100, "true_anomaly_deg": 45}},
+            "element_tolerances": {"a_km": 1e-10},
+            "planner": {
+                "enabled": True, "sources": ["orbit_transfer"], "max_recovery_time_s": 600,
+                "orbit_transfer": {
+                    "departure_samples": 1, "time_of_flight_samples": 1,
+                    "target_anomaly_samples": 1, "min_time_of_flight_s": 600,
+                },
+            },
+        }},
+    })
+    state = [7000, 0, 0, 0, np.sqrt(EARTH_MU_KM3_S2 / 7000), 0]
+    summary = build_mission_recovery_summary(cfg=cfg, t_s=np.array([0.0]), truth_hist={"target": np.array([state])})
+    planner = summary["planner"]
+    (candidate,) = planner["candidates"]
+    assert candidate["feasible"] and not candidate["within_tolerances"] and not candidate["verified"]
+    assert all(value is None for value in planner["recommended"].values())
+
+
+def test_unavailable_initial_state_does_not_abort_recovery_analysis():
+    cfg = scenario_config_from_dict({
+        "target": {"enabled": True},
+        "analysis": {"mission_recovery": {"enabled": True, "object_id": "target"}},
+    })
+    summary = build_mission_recovery_summary(
+        cfg=cfg, t_s=np.array([0, 10]),
+        truth_hist={"target": np.array([np.full(6, np.nan), [7000, 0, 0, 0, 7.5, 0]])},
+    )
+    assert not summary["recovery_estimate"]["available"]
+    assert "initial" in summary["recovery_estimate"]["notes"][0]
+
+
+@pytest.mark.parametrize("goal", ["orbit_shape", "orbit_slot"])
+def test_unbound_local_velocity_match_does_not_abort_planner(goal):
+    cfg = scenario_config_from_dict({
+        "target": {"enabled": True},
+        "analysis": {"mission_recovery": {
+            "enabled": True, "object_id": "target", "goal": goal,
+            "planner": {"enabled": True, "candidate_count": 2, "max_recovery_time_s": 60},
+        }},
+    })
+    history = np.array([[r, 0, 0, 0, np.sqrt(EARTH_MU_KM3_S2 / r), 0] for r in (7000, 15000)])
+    summary = build_mission_recovery_summary(cfg=cfg, t_s=np.array([0, 10]), truth_hist={"target": history})
+    planner = summary["planner"]
+    assert not planner["candidates"]
+    assert planner["candidate_rejections"]["total"] == (2 if goal == "orbit_shape" else 0)
+
+
 def test_mission_recovery_infers_retrograde_intrack_impulse_from_simulated_state() -> None:
     radius_km = EARTH_RADIUS_KM + 400.0
     circular_speed = float(np.sqrt(EARTH_MU_KM3_S2 / radius_km))

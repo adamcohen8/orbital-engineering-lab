@@ -5,6 +5,7 @@ from sim.execution.parameter_paths import validate_parameter_path_claims, valida
 
 import math
 import operator
+from dataclasses import replace
 from functools import lru_cache
 from statistics import NormalDist
 
@@ -163,11 +164,10 @@ def _candidate_config(
     return config, sampled, labels
 
 
-def _finalize_prepared_run(
-    *, config: dict[str, Any], sampled: dict[str, Any], labels: dict[str, str],
-    iteration: int, seed: int, outdir: Path, attempts: int,
-    comparison: dict[str, Any] | None = None,
-) -> dict[str, Any]:
+def _configure_candidate(
+    config: dict[str, Any], sampled: dict[str, Any], *, iteration: int, seed: int, outdir: Path,
+) -> None:
+    """Apply run-owned values before checking constraints on a sampled candidate."""
     from .campaign_retention import configure_iteration
 
     if "metadata.seed" not in sampled:
@@ -176,6 +176,13 @@ def _finalize_prepared_run(
         config.setdefault("outputs", {})["mode"] = "save"
     config.setdefault("outputs", {})["output_dir"] = str(outdir / f"mc_run_{iteration:04d}")
     configure_iteration(config)
+
+
+def _finalize_prepared_run(
+    *, config: dict[str, Any], sampled: dict[str, Any], labels: dict[str, str],
+    iteration: int, attempts: int,
+    comparison: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     return {
         "iteration": iteration,
         "sampled_parameters": sampled,
@@ -184,7 +191,7 @@ def _finalize_prepared_run(
         "sampling_attempts": attempts,
         "config_dict": config,
         "config_hash": _config_fingerprint(config),
-        "seed": int(config.get("metadata", {}).get("seed", seed)),
+        "seed": int(config["metadata"]["seed"]),
     }
 
 
@@ -194,7 +201,6 @@ def prepare_monte_carlo_runs(
     rng = np.random.default_rng(int(cfg.monte_carlo.base_seed))
     variations = list(cfg.monte_carlo.variations)
     bundles = list(cfg.monte_carlo.bundles)
-    constraints = list(cfg.monte_carlo.constraints)
     claims: list[tuple[str, str, bool]] = []
     for index, variation in enumerate(variations):
         claims.append((f"variation[{index}]", variation.parameter_path, False))
@@ -205,10 +211,15 @@ def prepare_monte_carlo_runs(
         for path in group.parameter_paths:
             claims.append((f"correlated_normal[{group.name}]", path, False))
     validate_parameter_path_claims(root, claims)
-    for constraint in constraints:
-        validate_parameter_path_exists(root, constraint.left_path)
-        if constraint.right_path is not None:
-            validate_parameter_path_exists(root, constraint.right_path)
+    constraints = [
+        replace(
+            constraint,
+            left_path=validate_parameter_path_exists(root, constraint.left_path)[0],
+            right_path=(validate_parameter_path_exists(root, constraint.right_path)[0]
+                        if constraint.right_path is not None else None),
+        )
+        for constraint in cfg.monte_carlo.constraints
+    ]
     correlated = []
     for group in cfg.monte_carlo.correlated_normals:
         eigenvalues, eigenvectors = np.linalg.eigh(np.asarray(group.correlation, dtype=float))
@@ -222,6 +233,7 @@ def prepare_monte_carlo_runs(
         compared_bundle = next(bundle for bundle in bundles if bundle.name == comparison.bundle)
         remaining_bundles = [bundle for bundle in bundles if bundle.name != compared_bundle.name]
         for replicate in range(comparison.runs_per_option):
+            seed = int(cfg.monte_carlo.base_seed) + replicate
             for _attempt in range(1, max_attempts + 1):
                 shared_config, shared_sampled, shared_labels = _candidate_config(
                     root, variations, remaining_bundles, correlated, rng,
@@ -235,17 +247,18 @@ def prepare_monte_carlo_runs(
                     for path, value in option.values.items():
                         set_parameter_path_value(config, path, deepcopy(value), allow_input_file=True)
                         sampled[path] = value
+                    iteration = replicate * len(compared_bundle.options) + len(candidates)
+                    _configure_candidate(config, sampled, iteration=iteration, seed=seed, outdir=outdir)
                     candidates.append((config, sampled, labels))
                 if all(_constraints_hold(config, constraints) for config, _, _ in candidates):
                     break
             else:
                 raise ValueError(f"Monte Carlo paired replicate {replicate} found no valid shared draw in {max_attempts} attempts.")
-            seed = int(cfg.monte_carlo.base_seed) + replicate
             for option_index, (config, sampled, labels) in enumerate(candidates):
                 iteration = replicate * len(candidates) + option_index
                 prepared.append(_finalize_prepared_run(
                     config=config, sampled=sampled, labels=labels, iteration=iteration,
-                    seed=seed, outdir=outdir, attempts=_attempt,
+                    attempts=_attempt,
                     comparison={"bundle": compared_bundle.name, "option": compared_bundle.options[option_index].label,
                                 "replicate": replicate, "paired": True},
                 ))
@@ -260,6 +273,9 @@ def prepare_monte_carlo_runs(
         )
         for _attempt in range(1, max_attempts + 1):
             config, sampled, labels = _candidate_config(root, variations, bundles, correlated, rng, fixed_bundle=fixed)
+            _configure_candidate(
+                config, sampled, iteration=iteration, seed=int(cfg.monte_carlo.base_seed) + iteration, outdir=outdir,
+            )
             if _constraints_hold(config, constraints):
                 break
         else:
@@ -270,7 +286,6 @@ def prepare_monte_carlo_runs(
                                "replicate": replicate, "paired": False}
         prepared.append(_finalize_prepared_run(
             config=config, sampled=sampled, labels=labels, iteration=iteration,
-            seed=int(cfg.monte_carlo.base_seed) + iteration, outdir=outdir,
             attempts=_attempt, comparison=comparison_info,
         ))
     return prepared

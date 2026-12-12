@@ -6,11 +6,13 @@ import sqlite3
 from pathlib import Path
 
 import jsonschema
+import pytest
 import yaml
 
 from sim.execution import run_simulation_config_file
 from sim.handoff import compare_handoff
 from sim.interchange.cli import main as handoff_main
+from sim.interchange.comparison import HandoffComparisonError
 from sim.interchange.materialization import materialize_onp
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,6 +80,31 @@ def test_handoff_comparison_fails_on_semantic_drift(tmp_path: Path) -> None:
     assert {"manifest.scenario_digest", "state.position_eci_km"}.issubset(
         set(packet["summary"]["failed_check_ids"])
     )
+
+
+def test_comparison_cannot_replace_its_own_inputs(tmp_path: Path) -> None:
+    materialized = _materialize(tmp_path)
+    scenario_path = Path(materialized["scenario_path"])
+    before = scenario_path.read_bytes()
+    with pytest.raises(HandoffComparisonError, match="distinct"):
+        compare_handoff(PRODUCT, scenario_path, output_path=scenario_path)
+    assert scenario_path.read_bytes() == before
+
+
+@pytest.mark.parametrize("mutation", [
+    "UPDATE object_state SET time_s = 0.5 WHERE sample_index = 0",
+    "UPDATE object_state SET sample_index = 7 WHERE sample_index = 0",
+    "INSERT INTO object_state SELECT * FROM object_state WHERE sample_index = 0",
+    "UPDATE object_state_frame SET state_frame = 'TEME'",
+])
+def test_execution_comparison_requires_unique_initial_eci_sample(tmp_path: Path, mutation: str) -> None:
+    materialized = _materialize(tmp_path)
+    run_simulation_config_file(materialized["scenario_path"])
+    with sqlite3.connect(tmp_path / "run/review/run.sqlite") as db:
+        db.execute(mutation)
+    packet = compare_handoff(PRODUCT, materialized["scenario_path"], run_output_dir=tmp_path / "run")
+    assert packet["status"] == "failed"
+    assert "execution.initial_absolute_state" in packet["summary"]["failed_check_ids"]
 
 
 def test_execution_comparison_rejects_review_store_from_another_config(tmp_path: Path) -> None:

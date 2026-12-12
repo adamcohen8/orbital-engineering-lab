@@ -42,6 +42,8 @@ def write_propagation_products(
             samples_inserted += _insert_propagation_samples(conn, product=product)
             if product.status == "completed":
                 objects_completed.add(product.object_id)
+        # A single completed chunk cannot clear a failed sibling window.
+        objects_completed.difference_update(product.object_id for product in products if product.status != "completed")
         invalidations_completed = (
             _complete_propagation_invalidations(conn, object_ids=objects_completed, now=now)
             if complete_invalidations
@@ -229,24 +231,21 @@ def load_matching_current_propagation_products(
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
-            SELECT
-                pp.propagation_product_id,
-                pp.object_id,
-                pp.model,
-                pp.backend,
-                pp.output_frame,
-                pp.start_jd_utc,
-                pp.end_jd_utc,
-                pp.step_s,
-                pp.sample_count,
-                pp.input_digest,
-                pp.ogp_regime,
-                pp.runtime_backend,
-                pp.metadata_json
-            FROM propagation_products pp
-            JOIN current_object_state cos ON cos.object_id = pp.object_id
-            {where}
-            ORDER BY pp.start_jd_utc, pp.end_jd_utc, pp.object_id, pp.propagation_product_id
+            WITH ranked AS (
+                SELECT pp.*, ROW_NUMBER() OVER (
+                    PARTITION BY pp.object_id, pp.start_jd_utc, pp.end_jd_utc, pp.step_s
+                    ORDER BY pp.created_utc DESC, pp.rowid DESC
+                ) AS recency
+                FROM propagation_products pp
+                JOIN current_object_state cos ON cos.object_id = pp.object_id
+                {where}
+            )
+            SELECT propagation_product_id, object_id, model, backend, output_frame,
+                   start_jd_utc, end_jd_utc, step_s, sample_count, input_digest,
+                   ogp_regime, runtime_backend, metadata_json
+            FROM ranked
+            WHERE recency = 1
+            ORDER BY start_jd_utc, end_jd_utc, object_id, propagation_product_id
             """,
             params,
         ).fetchall()
@@ -405,7 +404,9 @@ def _insert_propagation_product(
             product.status,
             product.error,
             now,
-            _latest_propagation_product_for_object(conn, product.object_id, product.start_jd_utc, product.end_jd_utc),
+            _latest_propagation_product_for_object(
+                conn, product.object_id, product.start_jd_utc, product.end_jd_utc, matching=product,
+            ),
         ),
     )
     return True
@@ -463,17 +464,55 @@ def _latest_propagation_product_for_object(
     object_id: str,
     start_jd_utc: float,
     end_jd_utc: float,
+    *,
+    matching: PropagationProductRecord | None = None,
 ) -> str | None:
+    params: list[Any] = [object_id, float(start_jd_utc), float(end_jd_utc)]
+    contract = ""
+    if matching is not None:
+        contract = "AND model = ? AND backend = ? AND output_frame = ? AND step_s = ? AND status = 'completed'"
+        params.extend((matching.model, matching.backend, matching.output_frame, matching.step_s))
     row = conn.execute(
-        """
+        f"""
         SELECT propagation_product_id
         FROM propagation_products
         WHERE object_id = ?
           AND start_jd_utc = ?
           AND end_jd_utc = ?
-        ORDER BY created_utc DESC
+          {contract}
+        ORDER BY created_utc DESC, rowid DESC
         LIMIT 1
         """,
-        (object_id, float(start_jd_utc), float(end_jd_utc)),
+        params,
     ).fetchone()
     return str(row[0]) if row and row[0] else None
+
+
+def _superseded_propagation_product_ids(
+    conn: sqlite3.Connection, *, product_ids: tuple[str, ...],
+) -> set[str]:
+    """Trace matching history, including intermediate products never screened."""
+    if not product_ids:
+        return set()
+    # UNION also terminates on a malformed cycle. Older databases could link
+    # unlike frames or grids, so verify the contract on each edge.
+    rows = conn.execute(
+        f"""
+        WITH RECURSIVE history(id) AS (
+            SELECT propagation_product_id FROM propagation_products
+            WHERE propagation_product_id IN ({', '.join('?' for _ in product_ids)})
+            UNION
+            SELECT prior.propagation_product_id
+            FROM history h
+            JOIN propagation_products current ON current.propagation_product_id = h.id
+            JOIN propagation_products prior ON prior.propagation_product_id = current.supersedes_product_id
+            WHERE prior.object_id = current.object_id AND prior.status = 'completed'
+              AND prior.model = current.model AND prior.backend = current.backend
+              AND prior.output_frame = current.output_frame AND prior.step_s = current.step_s
+              AND prior.start_jd_utc = current.start_jd_utc AND prior.end_jd_utc = current.end_jd_utc
+        )
+        SELECT id FROM history
+        """,
+        product_ids,
+    )
+    return {str(row[0]) for row in rows}.difference(product_ids)

@@ -60,9 +60,14 @@ def validate_mass_properties(
 
     mp = dict(raw_mp)
 
+    if "inertia_kg_m2" in mp and mp["inertia_kg_m2"] is None:
+        errors.append(f"{path}.inertia_kg_m2: must be a finite 3x3 numeric matrix.")
     inertia = _array3x3_or_error(mp.get("inertia_kg_m2"), f"{path}.inertia_kg_m2", errors)
     if inertia is not None:
-        sym_tol = float(mp.get("symmetry_tolerance", 1e-9) or 1e-9)
+        sym_tol = _finite_float(mp.get("symmetry_tolerance", 1e-9))
+        if sym_tol is None or sym_tol < 0.0:
+            errors.append(f"{path}.symmetry_tolerance: must be finite and nonnegative.")
+            sym_tol = 1e-9
         with np.errstate(over="ignore"):
             symmetric = np.allclose(inertia, inertia.T, rtol=1e-9, atol=sym_tol)
         if not symmetric:
@@ -79,7 +84,9 @@ def validate_mass_properties(
             elif not _satisfies_triangle_inequality(eigvals):
                 errors.append(f"{path}.inertia_kg_m2: principal moments must satisfy inertia triangle inequalities.")
 
-    _vector3_or_error(mp.get("center_of_mass_body_m"), f"{path}.center_of_mass_body_m", errors, required=False)
+    _vector3_or_error(
+        mp.get("center_of_mass_body_m"), f"{path}.center_of_mass_body_m", errors, required="center_of_mass_body_m" in mp,
+    )
     _finite_float_or_error(mp.get("mass_kg"), f"{path}.mass_kg", errors, required=False, min_value=0.0)
 
     inertia_reference = str(mp.get("inertia_reference_point", "unknown") or "unknown").strip().lower()
@@ -283,19 +290,27 @@ def normalized_mass_property_snippet(
 
     mp: dict[str, Any] = {}
     if mass is not None:
-        mp["mass_kg"] = float(mass)
+        parsed_mass = _finite_float(mass)
+        if parsed_mass is None:
+            raise ValueError("mass_kg must be a finite number.")
+        mp["mass_kg"] = parsed_mass
     if com is not None:
         mp["center_of_mass_body_m"] = _vector3(com).tolist()
     if inertia is not None:
         mp["inertia_kg_m2"] = np.array(inertia, dtype=float).reshape(3, 3).tolist()
-    mp["inertia_reference_point"] = str(existing_mp.get("inertia_reference_point", inertia_reference_point))
-    mp["frame"] = str(existing_mp.get("frame", frame))
-    mp["source"] = str(existing_mp.get("source", source))
-    mp["confidence"] = str(existing_mp.get("confidence", confidence))
+    # A flat CAD export may declare a different reference point or frame.
+    # Defaults must never relabel that tensor as body-frame COM inertia.
+    for name, fallback in (
+        ("inertia_reference_point", inertia_reference_point),
+        ("frame", frame),
+        ("source", source),
+        ("confidence", confidence),
+    ):
+        mp[name] = str(existing_mp.get(name, data.get(name, fallback)))
 
     snippet: dict[str, Any] = {}
     if mass is not None:
-        snippet["mass_kg"] = float(mass)
+        snippet["mass_kg"] = mp["mass_kg"]
     snippet["mass_properties"] = mp
     return snippet
 
@@ -370,7 +385,7 @@ def _array3x3_or_error(value: Any, path: str, errors: list[str]) -> np.ndarray |
         return None
     try:
         arr = np.array(value, dtype=float)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         errors.append(f"{path}: must be a finite 3x3 numeric matrix.")
         return None
     if arr.shape != (3, 3):
@@ -389,7 +404,7 @@ def _vector3_or_error(value: Any, path: str, errors: list[str], *, required: boo
         return None
     try:
         vec = _vector3(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         errors.append(f"{path}: must be a length-3 finite numeric vector.")
         return None
     if not np.all(np.isfinite(vec)):

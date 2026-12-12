@@ -32,6 +32,9 @@ Its focused collaborators are:
 - `sim.execution.system_forces`: opt-in serial adapter for synchronized pair stepping;
   `sim.dynamics.orbit.system_force` owns the shared-stage RK4 derivative
 - `sim.execution.single_run_history`: history growth, retention, and compaction
+- `sim.execution.timeline`: owner-side clock policy, shortened final intervals,
+  and deterministic deployment-boundary planning; it does not advance physics
+  or own history and event records
 - `sim.execution.passive_history`: bounded native RK4 two-body/J2 histories for
   eligible attitude-disabled passive objects; ordinary sample, event, knowledge,
   and termination processing still consumes each row in order. Explicit local
@@ -66,6 +69,36 @@ ordered result application, knowledge synchronization, events, termination,
 and output writing remain owned by `_SingleRunEngine`. The runtime rechecks
 component declarations before threaded submission. Native numerical sections
 may release the GIL; Python callbacks retain ordinary interpreter execution.
+
+### Object-worker initialization boundary
+
+Complete object workers are initialized from the private
+`_ObjectWorkerInitialization` record in `sim.single_run`. The record contains
+one object runtime, immutable model configuration, bounded environment and
+controller settings, deterministic forecast dynamics, and the per-object
+command cursors needed to continue a persistent stepper. It deliberately does
+not contain the owner timeline, retained state arrays, review writers,
+history-memory estimates, callbacks, event streams, or output assembly state.
+
+`_SingleRunEngine._build_object_worker_engine` creates the isolated worker
+surface directly from that record. This keeps worker initialization bounded by
+object/model state rather than requested duration or retained sample count.
+The owner remains authoritative for simulation time, event ordering, state
+commit, knowledge synchronization, termination, and evidence assembly.
+
+`sim.execution.timeline.SimulationTimeline` is the narrow clock owner used by
+`_SingleRunEngine._advance_step_owned`. It validates caller-supplied intervals,
+preserves the exact nominal cadence grid, clamps a non-integral final interval,
+and asks for a recursive owner-side split when a time-gated rocket deployment
+falls inside a planned sample. Event activation and event-history writes still
+occur in the owner after the resulting interval is committed; workers never
+decide or record timeline boundaries.
+
+Adding a new object-step dependency requires adding it to the explicit record
+and the worker constructor. It must not be made available by copying the full
+owner engine and clearing fields afterward. The process and thread executors
+share this constructor, so their model state and serialization boundary remain
+behaviorally aligned.
 
 Thread execution shares one address space. It cannot contain a native crash or
 forcibly terminate a running thread. Cancellation and shutdown must wait for

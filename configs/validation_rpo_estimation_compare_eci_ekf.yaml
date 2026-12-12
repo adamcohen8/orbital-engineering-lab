@@ -79,13 +79,8 @@ objects:
           - 2.12729484051
     kind: satellite
     flight_software:
-      stack: fsw.rpo_reference
-      hardware_profile: hardware.ideal_wrench.v1
-      params:
-        max_acceleration_m_s2: 0.02
-        reference_object_id: target
-        translation_mode: ric_hold
-        goal_type: rpo.ric_hold
+      stack: fsw.passive
+      hardware_profile: hardware.passive.v1
   target:
     enabled: true
     role: target
@@ -113,11 +108,8 @@ objects:
       - 0.0
     kind: satellite
     flight_software:
-      stack: fsw.orbit_reference
-      hardware_profile: hardware.ideal_wrench.v1
-      params:
-        max_acceleration_m_s2: 0.02
-        translation_mode: stationkeeping
+      stack: fsw.passive
+      hardware_profile: hardware.passive.v1
 simulator:
   duration_s: 1800.0
   dt_s: 2.0

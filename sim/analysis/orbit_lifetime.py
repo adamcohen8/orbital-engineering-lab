@@ -95,7 +95,7 @@ def _finite(value: Any, field: str) -> float:
         raise OrbitLifetimeError(f"{field} must be a finite number.")
     try:
         result = float(value)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise OrbitLifetimeError(f"{field} must be a finite number.") from exc
     if not math.isfinite(result):
         raise OrbitLifetimeError(f"{field} must be a finite number.")
@@ -379,6 +379,26 @@ class LifetimeThresholds:
         )
 
 
+def _lifetime_schedule(duration_s: float, integration_step_s: float, output_step_s: float) -> tuple[int, int]:
+    """Use one integer schedule for preflight and propagation, including a partial final step."""
+    ratio = output_step_s / integration_step_s
+    if not math.isfinite(ratio) or abs(ratio - round(ratio)) > 1.0e-12:
+        raise OrbitLifetimeError("output_step_s must be an integer multiple of integration_step_s.")
+    stride = round(ratio)
+    count = duration_s / integration_step_s
+    if not math.isfinite(count) or count > MAX_LIFETIME_INTEGRATION_STEPS + math.ulp(count):
+        raise OrbitLifetimeError(
+            f"The lifetime run may not exceed {MAX_LIFETIME_INTEGRATION_STEPS} integration steps."
+        )
+    # Decimal cadences can divide to one ulp above an integer (e.g. 2.1 / 0.3).
+    steps = max(1, round(count) if abs(count - round(count)) <= math.ulp(count) else math.ceil(count))
+    if (steps + stride - 1) // stride + 1 > MAX_LIFETIME_OUTPUT_SAMPLES:
+        raise OrbitLifetimeError(
+            f"The lifetime run may not exceed {MAX_LIFETIME_OUTPUT_SAMPLES} output samples."
+        )
+    return steps, stride
+
+
 @dataclass(frozen=True)
 class OrbitLifetimeProblem:
     analysis_id: str
@@ -508,19 +528,7 @@ class OrbitLifetimeProblem:
             raise OrbitLifetimeError("integration_step_s must lie in (0, 120].")
         if self.output_step_s < self.integration_step_s:
             raise OrbitLifetimeError("output_step_s must be at least integration_step_s.")
-        ratio = self.output_step_s / self.integration_step_s
-        if abs(ratio - round(ratio)) > 1.0e-12:
-            raise OrbitLifetimeError("output_step_s must be an integer multiple of integration_step_s.")
-        integration_count = int(math.ceil(self.duration_s / self.integration_step_s))
-        output_count = int(math.ceil(self.duration_s / self.output_step_s)) + 1
-        if integration_count > MAX_LIFETIME_INTEGRATION_STEPS:
-            raise OrbitLifetimeError(
-                f"The lifetime run may not exceed {MAX_LIFETIME_INTEGRATION_STEPS} integration steps."
-            )
-        if output_count > MAX_LIFETIME_OUTPUT_SAMPLES:
-            raise OrbitLifetimeError(
-                f"The lifetime run may not exceed {MAX_LIFETIME_OUTPUT_SAMPLES} output samples."
-            )
+        _lifetime_schedule(self.duration_s, self.integration_step_s, self.output_step_s)
         if not 0.0 < self.transition_time_tolerance_s < self.integration_step_s:
             raise OrbitLifetimeError(
                 "transition_time_tolerance_s must be positive and smaller than integration_step_s."
@@ -1171,17 +1179,19 @@ def assess_orbit_lifetime(
             reached.add(kind)
 
     time_s = 0.0
-    next_output_s = min(parsed.output_step_s, parsed.duration_s)
-    integration_steps = 0
+    step_count, output_stride = _lifetime_schedule(
+        parsed.duration_s, parsed.integration_step_s, parsed.output_step_s
+    )
     integrated_drag_work = 0.0
     stop_reason = "horizon_complete"
     domain_floor = float(parsed.atmosphere.altitude_domain()["minimum_altitude_km"])
     terminal_kind = "earth_surface" if domain_floor <= 0.0 else "atmosphere_domain_limit"
-    while time_s < parsed.duration_s - 1.0e-12:
-        dt_s = min(parsed.integration_step_s, parsed.duration_s - time_s)
+    left_drag = _drag_acceleration_checked(parsed, time_s, state, env, context)
+    for integration_steps in range(1, step_count + 1):
         left_state = state
         left_time = time_s
-        left_drag = _drag_acceleration_checked(parsed, left_time, left_state, env, context)
+        right_time = parsed.duration_s if integration_steps == step_count else integration_steps * parsed.integration_step_s
+        dt_s = right_time - left_time
         right_state = _propagate_checked(
             parsed,
             propagator,
@@ -1191,12 +1201,10 @@ def assess_orbit_lifetime(
             env,
             context,
         )
-        right_time = left_time + dt_s
         right_drag = _drag_acceleration_checked(parsed, right_time, right_state, env, context)
         step_drag_work = 0.5 * dt_s * (
             float(np.dot(left_state[3:], left_drag)) + float(np.dot(right_state[3:], right_drag))
         )
-        integration_steps += 1
         step_events: list[LifetimeEvent] = []
         for kind, threshold in parsed.thresholds.items():
             if kind not in reached:
@@ -1217,36 +1225,24 @@ def assess_orbit_lifetime(
                     reached.add(kind)
         events.extend(step_events)
         reentry = next((item for item in step_events if item.threshold_kind == "reentry"), None)
-        if reentry is not None and parsed.stop_at_reentry:
-            state = reentry.state()
-            time_s = reentry.time_s
-            event_drag = _drag_acceleration_checked(parsed, time_s, state, env, context)
-            integrated_drag_work += 0.5 * (time_s - left_time) * (
-                float(np.dot(left_state[3:], left_drag)) + float(np.dot(state[3:], event_drag))
+        terminal = reentry if parsed.stop_at_reentry else None
+        if terminal is None:
+            terminal = _find_downward_crossing(
+                parsed,
+                left_state,
+                left_time,
+                right_state,
+                right_time,
+                terminal_kind,
+                domain_floor,
+                prefer_above=True,
+                propagator=propagator,
+                env=env,
+                context=context,
             )
-            stop_reason = "reentry_threshold_reached"
-            samples.append(
-                _sample(
-                    parsed, state, time_s, len(samples), initial_a_km,
-                    env=env, context=context, drag=event_drag,
-                )
-            )
-            break
-        terminal = _find_downward_crossing(
-            parsed,
-            left_state,
-            left_time,
-            right_state,
-            right_time,
-            terminal_kind,
-            domain_floor,
-            prefer_above=True,
-            propagator=propagator,
-            env=env,
-            context=context,
-        )
+            if terminal is not None:
+                events.append(terminal)
         if terminal is not None:
-            events.append(terminal)
             state = terminal.state()
             time_s = terminal.time_s
             event_drag = _drag_acceleration_checked(parsed, time_s, state, env, context)
@@ -1254,35 +1250,29 @@ def assess_orbit_lifetime(
                 float(np.dot(left_state[3:], left_drag)) + float(np.dot(state[3:], event_drag))
             )
             stop_reason = (
-                "earth_surface_reached" if terminal_kind == "earth_surface" else "atmosphere_domain_limit_reached"
+                "reentry_threshold_reached" if terminal is reentry else f"{terminal_kind}_reached"
             )
-            samples.append(
-                _sample(
-                    parsed, state, time_s, len(samples), initial_a_km,
-                    env=env, context=context, drag=event_drag,
+            # The nearest side of the refined bracket can coincide with a
+            # retained left endpoint, particularly for coarse time tolerances.
+            if time_s != samples[-1].time_s:
+                samples.append(
+                    _sample(
+                        parsed, state, time_s, len(samples), initial_a_km,
+                        env=env, context=context, drag=event_drag,
+                    )
                 )
-            )
             break
         integrated_drag_work += step_drag_work
         state = right_state
         time_s = right_time
-        if time_s >= next_output_s - 1.0e-9 or time_s >= parsed.duration_s - 1.0e-9:
+        left_drag = right_drag
+        if integration_steps % output_stride == 0 or integration_steps == step_count:
             samples.append(
                 _sample(
                     parsed, state, time_s, len(samples), initial_a_km,
                     env=env, context=context, drag=right_drag,
                 )
             )
-            while next_output_s <= time_s + 1.0e-9:
-                next_output_s += parsed.output_step_s
-
-    if abs(samples[-1].time_s - time_s) > 1.0e-9:
-        samples.append(
-            _sample(
-                parsed, state, time_s, len(samples), initial_a_km,
-                env=env, context=context,
-            )
-        )
     ordered_events = tuple(
         replace(item, event_index=index)
         for index, item in enumerate(

@@ -130,7 +130,7 @@ def format_single_run_summary(summary: dict[str, Any]) -> str:
     review_status = str(summary.get("review_store_status", "") or "").strip()
     if review_status:
         lines.append(f"Evidence   : {review_status}")
-    if "rocket" in objects and "rocket_insertion_achieved" in summary:
+    if ("rocket" in objects or "rocket_metrics_summary" in summary) and "rocket_insertion_achieved" in summary:
         ins_ok = bool(summary.get("rocket_insertion_achieved", False))
         ins_t = summary.get("rocket_insertion_time_s")
         lines.append(f"Insertion  : achieved at t={ins_t}" if ins_ok else "Insertion  : not achieved")
@@ -479,9 +479,14 @@ def write_single_run_artifacts(
     if payload.get("spacecraft_resources"):
         from sim.spacecraft_resources.artifacts import write_resource_artifacts
 
+        resource_payload = payload["spacecraft_resources"]
+        resource_records = payload.get("spacecraft_resource_records")
+        if resource_records:
+            resource_payload = {"objects": resource_payload, **dict(resource_records)}
+
         artifacts.update(
             _invoke_path_writer(
-                lambda *, output_dir, **_: write_resource_artifacts(output_dir, payload["spacecraft_resources"]),
+                lambda *, output_dir, **_: write_resource_artifacts(output_dir, resource_payload),
                 output_dir=output_dir,
             )
         )

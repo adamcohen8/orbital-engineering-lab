@@ -6,6 +6,8 @@ from typing import Any
 import numpy as np
 from scipy.linalg import solve_triangular
 
+from sim.estimation.covariance import validate_covariance
+
 
 def validate_covariance_block(
     covariance: Sequence[Sequence[float]] | np.ndarray,
@@ -20,15 +22,17 @@ def validate_covariance_block(
         raise ValueError(f"{field_name} must have shape {expected}.")
     if not np.all(np.isfinite(cov)):
         raise ValueError(f"{field_name} must be finite.")
-    if not np.allclose(cov, cov.T, rtol=1.0e-10, atol=1.0e-14):
+    exactly_symmetric = np.array_equal(cov, cov.T)
+    if not exactly_symmetric and not np.allclose(cov, cov.T, rtol=1.0e-10, atol=1.0e-14):
         raise ValueError(f"{field_name} must be symmetric.")
-    eigenvalues = np.linalg.eigvalsh(0.5 * (cov + cov.T))
-    minimum = float(np.min(eigenvalues))
-    if require_positive_definite and minimum <= 0.0:
+    # A native-unit absolute tolerance can hide an entire correlation or a
+    # negative variance in a small angular or velocity block.
+    if not require_positive_definite or not exactly_symmetric:
+        validate_covariance(cov, int(dimension), name=field_name)
+    symmetric = 0.5 * (cov + cov.T)
+    if require_positive_definite and float(np.min(np.linalg.eigvalsh(symmetric))) <= 0.0:
         raise ValueError(f"{field_name} must be positive definite for whitening.")
-    if not require_positive_definite and minimum < -1.0e-14:
-        raise ValueError(f"{field_name} must be positive semidefinite.")
-    return 0.5 * (cov + cov.T)
+    return symmetric
 
 
 def whiten_residual_block(

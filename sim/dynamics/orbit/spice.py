@@ -5,9 +5,10 @@ from pathlib import Path
 
 import numpy as np
 
-from sim.dynamics.orbit.epoch import julian_date_to_datetime
+from sim.dynamics.orbit.epoch import _validated_position_vector, julian_date_to_datetime
+from sim.utils.file_version import file_version
 
-_LOADED_KERNELS: set[str] = set()
+_LOADED_KERNELS: set[tuple[int, str, tuple]] = set()
 
 
 def _provider_call(call, *args):
@@ -32,20 +33,45 @@ _DEFAULT_TARGETS = {
 
 
 def _normalize_vec3(v: object) -> np.ndarray:
-    arr = np.array(v, dtype=float).reshape(3)
-    return arr
+    return _validated_position_vector(v, "SPICE position")
 
 
 def _load_kernels_if_needed(kernels: list[str], sp) -> None:
-    global _LOADED_KERNELS
-    for k in kernels:
-        p = str(Path(k).expanduser().resolve())
-        if p in _LOADED_KERNELS:
-            continue
-        if not Path(p).exists():
-            raise RuntimeError(f"SPICE kernel file not found: {p}")
-        _provider_call(sp.furnsh, p)
-        _LOADED_KERNELS.add(p)
+    # SPICE prioritizes more recently loaded kernels. A process-wide union
+    # of every prior scenario's paths can answer a later request from the
+    # wrong file, even when the caller returned to its original input set.
+    paths = dict.fromkeys(str(Path(k).expanduser().resolve()) for k in kernels)
+    requested = []
+    for index, path in enumerate(paths):
+        try:
+            requested.append((index, path, file_version(path)))
+        except OSError as exc:
+            raise RuntimeError(f"SPICE kernel file not found: {path}") from exc
+    if _LOADED_KERNELS and hasattr(sp, "ktotal") and _provider_call(sp.ktotal, "ALL") == 0:
+        _LOADED_KERNELS.clear()
+    if _LOADED_KERNELS == set(requested):
+        return
+    # Only unload kernels furnished by this owner, never clear the global
+    # pool. Track each successful operation so a failed load is recoverable.
+    for entry in sorted(_LOADED_KERNELS, reverse=True):
+        _provider_call(sp.unload, entry[1])
+        _LOADED_KERNELS.remove(entry)
+    for entry in requested:
+        _provider_call(sp.furnsh, entry[1])
+        _LOADED_KERNELS.add(entry)
+
+
+def _body_target(name: str, env: dict) -> str:
+    key = str(name).strip().lower()
+    if key in {"sun", "moon"} and f"spice_{key}_target" in env:
+        return str(env[f"spice_{key}_target"])
+    if "spice_body_target_map" in env:
+        targets = {str(k).strip().lower(): str(v) for k, v in env["spice_body_target_map"].items()}
+        if key in targets:
+            return targets[key]
+    if key not in _DEFAULT_TARGETS:
+        raise RuntimeError(f"Unsupported SPICE body name '{name}'.")
+    return _DEFAULT_TARGETS[key]
 
 
 def spice_sun_moon_positions_eci_km(jd_utc: float, env: dict) -> tuple[np.ndarray, np.ndarray]:
@@ -87,8 +113,8 @@ def spice_sun_moon_positions_eci_km(jd_utc: float, env: dict) -> tuple[np.ndarra
     frame = str(env.get("spice_frame", "J2000"))
     abcorr = str(env.get("spice_abcorr", "NONE"))
     observer = str(env.get("spice_observer", "EARTH"))
-    sun_target = str(env.get("spice_sun_target", "SUN"))
-    moon_target = str(env.get("spice_moon_target", "MOON"))
+    sun_target = _body_target("sun", env)
+    moon_target = _body_target("moon", env)
 
     dt_utc = julian_date_to_datetime(float(jd_utc)).astimezone(timezone.utc)
     et = float(_provider_call(sp.str2et, dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")))
@@ -124,20 +150,7 @@ def spice_body_position_eci_km(body_name: str, jd_utc: float, env: dict) -> np.n
     frame = str(env.get("spice_frame", "J2000"))
     abcorr = str(env.get("spice_abcorr", "NONE"))
     observer = str(env.get("spice_observer", "EARTH"))
-    if "spice_body_target_map" not in env:
-        target_map = _DEFAULT_TARGETS
-    else:
-        custom_targets = env["spice_body_target_map"]
-        # Preserve the historical .items() failure for explicitly malformed
-        # values while avoiding a copy for the common literal empty mapping.
-        if type(custom_targets) is dict and not custom_targets:
-            target_map = _DEFAULT_TARGETS
-        else:
-            target_map = dict(_DEFAULT_TARGETS)
-            target_map.update({str(k).strip().lower(): str(v) for k, v in custom_targets.items()})
-    target = target_map.get(name)
-    if target is None:
-        raise RuntimeError(f"Unsupported SPICE body name '{body_name}'.")
+    target = _body_target(body_name, env)
 
     dt_utc = julian_date_to_datetime(float(jd_utc)).astimezone(timezone.utc)
     et = float(_provider_call(sp.str2et, dt_utc.strftime("%Y-%m-%dT%H:%M:%S.%f")))

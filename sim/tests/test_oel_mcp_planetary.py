@@ -12,11 +12,15 @@ from integrations.oel_mcp.planetary_tools import (
     PLANETARY_TOOL_CONTRACTS,
     PLANETARY_TOOL_IDS,
     _load_ascent_problem,
+    _load_problem,
     call_planetary_tool,
 )
 from integrations.oel_mcp.policy import MCPPathPolicy
 from integrations.oel_mcp.public_handlers import PublicOELMCPHandlers
 from sim.dynamics.planetary.resources import semantic_digest
+from sim.pro_trajectory_optimization.binding import BoundMarsAscent, BoundPlanetaryEncounter
+from sim.pro_trajectory_optimization.planetary import PlanetaryEncounterProblem
+from sim.rocket.mars_ascent import MarsAscentProblem
 from sim.rocket.mars_climate import THERMO, WINDS
 
 
@@ -340,6 +344,28 @@ def test_ascent_owner_verification_stays_inside_sealed_snapshot(tmp_path: Path) 
     result = problem.run()
     assert result["input_sha256"] == input_digest
     assert result["schema"] == "oel.mars_ascent_result.v1"
+
+
+def test_sealed_owner_bindings_preserve_owner_methods_and_two_input_identities(tmp_path: Path) -> None:
+    """MCP identity binding is an engineering wrapper, not live-owner mutation."""
+
+    root = Path.cwd()
+    handler = _Handler(root, tmp_path)
+    source = root / "examples/workflows/planetary_encounters/mars_ascent.json"
+    _source, _document, _digest, ascent, _steps, _rows = _load_ascent_problem(handler, source)
+    assert isinstance(ascent, BoundMarsAscent)
+    assert isinstance(ascent._owner, MarsAscentProblem)
+    assert ascent.receipt.path == str(source.resolve())
+    assert Path(ascent._owner.receipt.path) != source.resolve()
+    assert ascent._owner.verify_inputs.__func__ is MarsAscentProblem.verify_inputs
+
+    encounter_source = root / "examples/workflows/planetary_encounters/mars_ascent_coast.json"
+    _source, _document, _digest, encounter = _load_problem(handler, encounter_source)
+    assert isinstance(encounter, BoundPlanetaryEncounter)
+    assert isinstance(encounter._owner, PlanetaryEncounterProblem)
+    assert encounter._owner.evaluate.__func__ is PlanetaryEncounterProblem.evaluate
+    assert encounter.source_digest == semantic_digest(json.loads(encounter_source.read_text()))
+    assert encounter.environment_sha256 == encounter.evaluate([])["environment_sha256"]
 
 
 def test_mars_climate_import_is_bounded_and_content_bound(tmp_path: Path) -> None:

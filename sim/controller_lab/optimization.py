@@ -345,17 +345,19 @@ def _criterion_normalized_cost(value: Any, criterion: ControllerBenchPassCriteri
         "reason": reason,
         "margin": margin,
     }
+    if criterion.op in {"==", "!="}:
+        if reason not in {"passed", "equality_violation"}:
+            return 1000000.0, detail
+        return (0.0 if ok else 1000.0), detail
     if value_f is None or threshold_f is None or not math.isfinite(value_f) or not math.isfinite(threshold_f):
         return 1000000.0, detail
     scale = max(abs(float(threshold_f)), 1.0)
     if criterion.op in {"<=", "<"}:
         normalized = max(0.0, float(value_f) / scale)
         violation = max(0.0, float(value_f) - float(threshold_f)) / scale
-    elif criterion.op in {">=", ">"}:
+    else:
         normalized = max(0.0, (float(threshold_f) - float(value_f)) / scale)
         violation = max(0.0, float(threshold_f) - float(value_f)) / scale
-    else:
-        return (0.0 if ok else 1000.0), detail
     cost = normalized
     if not ok:
         cost += 1000.0 + 100.0 * violation

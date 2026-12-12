@@ -4,9 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
+from sim.analysis.study_execution import (
+    execute_study,
+    preflight_study_execution,
+    read_execution_document,
+    recompute_study_execution,
+    study_execution_catalog,
+    verify_study_execution,
+)
 from sim.analysis.study_lifecycle import (
     CAPABILITY_CONTRACTS,
     MAX_STUDY_EVIDENCE_BYTES,
@@ -30,6 +39,7 @@ from sim.analysis.study_lifecycle import (
     replay_study_bundle,
     verify_study_bundle,
 )
+from sim.data_io.common import strict_json
 from sim.utils.io import SafeReadError, read_regular_file_nofollow
 
 __all__ = [
@@ -51,6 +61,11 @@ __all__ = [
     "StudyRequest",
     "build_study_bundle",
     "compare_study_bundles",
+    "execute_study",
+    "preflight_study_execution",
+    "study_execution_catalog",
+    "recompute_study_execution",
+    "verify_study_execution",
     "inspect_study_bundle",
     "replay_study_bundle",
     "verify_study_bundle",
@@ -59,14 +74,14 @@ __all__ = [
 
 def _read_json_object(path: Path, field: str) -> dict[str, Any]:
     try:
-        value = json.loads(
+        value = strict_json(
             read_regular_file_nofollow(
                 path,
                 min_bytes=1,
                 max_bytes=MAX_STUDY_EVIDENCE_BYTES,
-            )
+            ).decode("utf-8-sig")
         )
-    except (OSError, SafeReadError, json.JSONDecodeError) as exc:
+    except (OSError, SafeReadError, ValueError) as exc:
         raise StudyLifecycleError(f"Could not read {field} from {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise StudyLifecycleError(f"{field} must contain a JSON object.")
@@ -94,6 +109,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Build, inspect, replay, and compare content-bound OEL study bundles.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("convergence", help="Run or inspect a numerical refinement study.")
     request = commands.add_parser("validate-request", help="Validate and normalize one study request.")
     request.add_argument("request", type=Path)
     plan = commands.add_parser("validate-plan", help="Validate and bind one study plan to its request.")
@@ -111,6 +127,15 @@ def build_parser() -> argparse.ArgumentParser:
     build.add_argument("--output-dir", type=Path, required=True)
     inspect = commands.add_parser("inspect", help="Verify and summarize one study bundle.")
     inspect.add_argument("bundle", type=Path)
+    compare_resources = commands.add_parser("compare-resources", help="Index independently saved resource histories.")
+    compare_resources.add_argument("--evidence", action="append", required=True, metavar="LABEL=RUN")
+    compare_resources.add_argument("--output-dir", type=Path, required=True)
+    resources = commands.add_parser("resource-review", help="Index a verified schedule assessment for review.")
+    resources.add_argument("source", type=Path)
+    resources.add_argument("--output-dir", type=Path, required=True)
+    margins = commands.add_parser("margins", help="Verify a study bundle and show its requirement checks.")
+    margins.add_argument("bundle", type=Path)
+    margins.add_argument("--format", choices=("json", "markdown"), default="json")
     replay = commands.add_parser("replay", help="Rebuild and verify the study identity graph.")
     replay.add_argument("bundle", type=Path)
     compare = commands.add_parser("compare", help="Compare two verified study bundles.")
@@ -184,13 +209,45 @@ def build_parser() -> argparse.ArgumentParser:
     bound_link.add_argument("--first-sample-index", type=int, required=True)
     bound_link.add_argument("--last-sample-index", type=int, required=True)
     bound_link.add_argument("--output-dir", type=Path, required=True)
+    commands.add_parser("execution-catalog", help="List local study products, bindings and outcomes.")
+    check = commands.add_parser("check-execution", help="Validate local inputs without running domain solvers.")
+    check.add_argument("document", type=Path)
+    run = commands.add_parser("execute", help="Run the reviewed local domain problems in dependency order.")
+    run.add_argument("document", type=Path)
+    run.add_argument("--expected-sha256", required=True)
+    run.add_argument("--output-dir", type=Path, required=True)
+    verify = commands.add_parser("verify-execution", help="Verify a retained execution without running solvers.")
+    verify.add_argument("directory", type=Path)
+    repeat = commands.add_parser("recompute", help="Execute retained inputs again and compare domain evidence.")
+    repeat.add_argument("directory", type=Path)
+    repeat.add_argument("--expected-sha256", required=True)
+    repeat.add_argument("--output-dir", type=Path, required=True)
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["convergence"]:
+        from sim.convergence import main as convergence_main
+
+        return convergence_main(arguments[1:])
+    args = build_parser().parse_args(arguments)
     try:
-        if args.command == "validate-request":
+        if args.command == "execution-catalog":
+            payload = study_execution_catalog()
+        elif args.command == "check-execution":
+            payload = preflight_study_execution(read_execution_document(args.document))
+        elif args.command == "verify-execution":
+            payload = verify_study_execution(args.directory)
+        elif args.command == "recompute":
+            payload = recompute_study_execution(
+                args.directory, args.output_dir, expected_sha256=args.expected_sha256,
+            )
+        elif args.command == "execute":
+            payload = execute_study(
+                read_execution_document(args.document), args.output_dir, expected_sha256=args.expected_sha256,
+            )
+        elif args.command == "validate-request":
             request = StudyRequest.from_mapping(_read_json_object(args.request, "study request"))
             payload: Any = {
                 "status": "valid",
@@ -218,6 +275,21 @@ def main(argv: list[str] | None = None) -> int:
             payload = inspect_study_bundle(artifacts.output_dir)
         elif args.command == "inspect":
             payload = inspect_study_bundle(args.bundle)
+        elif args.command == "compare-resources":
+            from sim.review.resource_comparison import materialize_resource_comparison
+
+            payload = materialize_resource_comparison(_evidence_bindings(args.evidence), args.output_dir)
+        elif args.command == "resource-review":
+            from sim.review.scheduled_resources import materialize_resource_review
+
+            payload = materialize_resource_review(args.source, args.output_dir)
+        elif args.command == "margins":
+            from sim.study_requirements import inspect_requirements, requirements_markdown
+
+            payload = inspect_requirements(args.bundle)
+            if args.format == "markdown":
+                print(requirements_markdown(payload))
+                return 0
         elif args.command == "replay":
             payload = replay_study_bundle(args.bundle)
         elif args.command == "build-schedule-power":

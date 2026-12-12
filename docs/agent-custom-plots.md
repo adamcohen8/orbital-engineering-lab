@@ -151,10 +151,21 @@ For motion rather than a static figure, read
 `oel://review/animation-recipes/v1`, call `oel.plan_review_animation.v1`, and
 render the unchanged content-bound plan with
 `oel.render_review_animation.v1`. Version 1 supports the
-`relative_position_ric_2d` recipe and produces an MP4 or GIF, a structured
-quality receipt, and a deterministic contact sheet. Inspect both visual
-artifacts before handoff; see the
+`relative_position_ric_2d` and `atmospheric_pass_3d` recipes. The atmospheric
+pass produces a bounded orbital-plane movie with attitude-derived vehicle
+orientation, lift and drag arrows, engine plume state, altitude, plane change,
+eccentricity, atmospheric heat rate, and optional recorded temperature. It can
+read standard review tables or a typed JSON evidence document supplied through
+`extra.evidence_path`. Both recipes produce an MP4 or GIF, a structured quality
+receipt, and a deterministic contact sheet. Inspect both visual artifacts
+before handoff; see the
 [OEL Animation Quality Contract](animation-quality-contract.md).
+
+For a portable atmospheric-pass product without a review SQLite store, use the
+typed Python helpers `sim.review.plan_portable_atmospheric_pass` and
+`sim.review.render_portable_atmospheric_pass`. The plan ID binds the exact JSON
+digest, recipe, specification, and frame plan. The renderer fails closed when
+the JSON or specification changes.
 
 The render result includes the artifact, query and review-store provenance,
 automated QA checks, and `visual_qa_status: pending_agent_review`. PNG and SVG
@@ -219,6 +230,52 @@ plotter.heatmap(
 
 For table inspection without plotting, use `.venv/bin/python -m sim.review`.
 
+## Thermal evidence recipes
+
+Resource-enabled review stores expose six additive recipes for thermal and
+electrical inspection. They consume retained review evidence and never rerun
+the resource solver.
+
+| Recipe | Evidence view |
+| --- | --- |
+| `spacecraft_thermal_temperature_activity` | Bulk-node temperature history, with retained control events, operating limits and activity spans overlaid when present |
+| `spacecraft_thermal_heat_flow` | Aggregate absorbed, internal, conducted and radiated heat rates in W, with retained interval-integrated link energy shown separately in J when present |
+| `spacecraft_thermal_network` | Node-state diagram with signed arrows and heat-flow labels from the additive `resource_link_flows` table when present |
+| `spacecraft_thermal_energy_balance` | Thermal terms plus electrical inputs and residuals in separate panels |
+| `spacecraft_thermal_surface_loading` | Recorded face area, applied flux and heat. With `examples/thermal/synthetic_surface_mesh.json`, it maps explicit face polygons to nodes; it does not infer a continuous surface-temperature field |
+| `spacecraft_thermal_comparison` | Temperature, battery state, served load and unmet load by retained object |
+
+For example:
+
+```python
+plotter.recipe(
+    "spacecraft_thermal_energy_balance",
+    output="review/figures/thermal_energy_balance.png",
+)
+
+plotter.recipe(
+    "spacecraft_thermal_surface_loading",
+    surface_mesh_path="examples/thermal/synthetic_surface_mesh.json",
+    output="review/figures/thermal_surface_loading.png",
+)
+```
+
+Thermal tables are additive across OEL 1.x. If an older store lacks optional
+battery, atmospheric, residual or face-ledger columns, the recipe produces a
+reduced view using only finite recorded series. It never substitutes zero for
+an unavailable measurement. A recipe fails with an evidence diagnostic when
+its required table or primary quantity is absent. Bulk node temperature is a
+model state and should not be described as a resolved surface temperature.
+
+The network renderer uses a layout derived only from recorded node IDs and
+link endpoints; its layout coordinates are not spacecraft geometry. Arrow
+direction follows the sign of the retained conductive flow relative to the
+declared source-to-target link, while color and width encode that signed flow.
+The surface
+renderer uses geometry only when a caller supplies an explicit face-to-node mesh
+fixture or geometry-bearing query. The checked-in mesh is a public-safe
+synthetic presentation fixture, not a thermal model input.
+
 ## CR3BP research figures and movies
 
 For Earth–Moon CR3BP evidence, use the frame-aware local
@@ -240,3 +297,24 @@ coast boundary, not a conserved barrier during thrust. Check sample cadence,
 coast stability, contour motion during the burn, per-frame C/time provenance,
 and both encoded movie and contact sheet. The default fixed-C mode remains
 appropriate for an unforced reference contour.
+
+
+### Comparing separate runs
+
+Use a distinct label for each model, schedule or resolution. This command
+reads one object per source and aligns the recorded elapsed times without
+interpolation. It rejects disjoint time ranges and truncated histories.
+
+```bash
+oel study compare-resources --evidence monitor=outputs/monitor --evidence protected=outputs/protected --output-dir outputs/comparison
+python -m sim.review outputs/comparison --query "SELECT label, source_sha256, minimum_margin_k FROM resource_sources"
+```
+
+Use the `spacecraft_thermal_comparison` recipe on `outputs/comparison`.
+The four panels separate temperature, battery fraction, served power and
+unmet power when those quantities are present. A missing temperature limit
+leaves the recorded margin empty. The source table binds each label to the
+original review database and object. Supply `expected_digests` to
+`sim.review.resource_comparison.materialize_resource_comparison` to require an
+exact source match on rebuild. Equal elapsed time does not establish equal
+orbital epoch, vehicle or environmental inputs.

@@ -12,6 +12,7 @@ from typing import Any
 
 import numpy as np
 
+from sim.acceleration.settings import acceleration_context_from_config
 from sim.config import SimulationScenarioConfig
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.numeric_backend import normalize_numeric_backend
@@ -46,26 +47,35 @@ def run_covariance_analysis(
     sensitivity in this first version.
     """
 
-    engine = _SingleRunEngine(cfg, step_callback=step_callback)
-    while not engine.done:
-        engine.step()
+    with acceleration_context_from_config(cfg):
+        engine = _SingleRunEngine(cfg, step_callback=step_callback)
+        try:
+            while not engine.done:
+                engine.step()
+        finally:
+            try:
+                engine._shutdown_flight_software()
+            finally:
+                engine.object_step_executor.shutdown()
 
-    parts = engine._build_payload_parts()
-    payload = engine._payload_from_parts(parts)
-    result = compute_covariance_analysis(
-        cfg=cfg,
-        engine=engine,
-        parts=parts,
-        numeric_backend=numeric_backend,
-    )
-    payload["summary"]["covariance_analysis"] = result.summary
-    payload["summary"]["covariance_outputs"] = result.artifacts
-    payload["extra_artifacts"] = {"covariance": result.artifacts}
+        parts = engine._build_payload_parts()
+        payload = engine._payload_from_parts(parts)
+        result = compute_covariance_analysis(
+            cfg=cfg,
+            engine=engine,
+            parts=parts,
+            numeric_backend=numeric_backend,
+        )
+        payload["summary"]["covariance_analysis"] = result.summary
+        payload["summary"]["covariance_outputs"] = result.artifacts
+        payload["extra_artifacts"] = {"covariance": result.artifacts}
 
-    artifacts = engine._write_artifacts(payload, parts)
-    _write_covariance_summary_patch(engine.outdir, payload["summary"])
-    if bool(cfg.analysis.covariance.write_review_tables):
-        review_db = engine.outdir / "review" / "run.sqlite"
+        artifacts = engine._write_artifacts(payload, parts)
+    # The writer persists the augmented summary itself. Only extend a store
+    # successfully published for this run, never a prior file at the same path.
+    review_path = payload["summary"].get("review_sqlite_path")
+    if bool(cfg.analysis.covariance.write_review_tables) and review_path:
+        review_db = Path(review_path)
         _write_covariance_review_tables(review_db, result)
         from sim.reporting.review_store import refresh_review_schema
 
@@ -123,6 +133,7 @@ def compute_covariance_analysis(
             engine=engine,
             object_id=object_id,
             truth_hist=hist,
+            sample_times_s=t_s,
             thrust_hist=thrust,
             initial_covariance=_initial_covariance_matrix(object_cfg),
             numeric_backend=backend,
@@ -231,29 +242,33 @@ def _propagate_object_covariance(
     truth_hist: np.ndarray,
     thrust_hist: np.ndarray,
     initial_covariance: np.ndarray,
+    sample_times_s: np.ndarray | None = None,
     numeric_backend: str = "rust",
 ) -> np.ndarray:
+    if (
+        truth_hist.ndim != 2 or truth_hist.shape[0] == 0 or truth_hist.shape[1] < 6
+        or not np.all(np.isfinite(truth_hist[:, :6]))
+    ):
+        raise ValueError(f"Covariance for {object_id} requires finite nominal position and velocity at every sample.")
     n = int(truth_hist.shape[0])
     cov_hist = np.full((n, 6, 6), np.nan)
     cov_hist[0] = _sym_psd(initial_covariance)
     if n <= 1:
         return cov_hist
+    # The retained endpoint can precede the final integration boundary when
+    # termination is interpolated inside a step. The STM and Q share that clock.
+    times = engine.t_s if sample_times_s is None else sample_times_s
     fd_cfg = cfg.analysis.covariance.finite_difference
     q_cfg = cfg.analysis.covariance.process_noise
     agent = engine.agents[object_id]
     dynamics = agent.dynamics
     backend = normalize_numeric_backend(numeric_backend, error_message="covariance numeric_backend must be 'python' or 'rust'.")
-    transition_history: list[np.ndarray] = []
     process_noise_history: list[np.ndarray] = []
     finite_difference_samples: list[np.ndarray] = []
     finite_difference_steps: list[np.ndarray] = []
-    failed = False
     for i in range(n - 1):
         x_nom = np.asarray(truth_hist[i, :6], dtype=float).reshape(6)
-        if not np.all(np.isfinite(x_nom)):
-            failed = True
-            break
-        dt_s = float(engine.t_s[i + 1] - engine.t_s[i])
+        dt_s = float(times[i + 1] - times[i])
         # Applied commands are sampled at the interval end: row i+1 records
         # the command used to propagate truth from i to i+1.
         u = (
@@ -269,7 +284,7 @@ def _propagate_object_covariance(
                 x_nom=x_nom,
                 command_accel_eci_km_s2=u,
                 env=engine.base_environment,
-                t_s=float(engine.t_s[i]),
+                t_s=float(times[i]),
                 dt_s=dt_s,
                 position_step_km=float(fd_cfg.position_step_km),
                 velocity_step_km_s=float(fd_cfg.velocity_step_km_s),
@@ -283,7 +298,7 @@ def _propagate_object_covariance(
                 x_nom=x_nom,
                 command_accel_eci_km_s2=u,
                 env=engine.base_environment,
-                t_s=float(engine.t_s[i]),
+                t_s=float(times[i]),
                 dt_s=dt_s,
                 position_step_km=float(fd_cfg.position_step_km),
                 velocity_step_km_s=float(fd_cfg.velocity_step_km_s),
@@ -294,17 +309,15 @@ def _propagate_object_covariance(
             process_noise_history.append(q)
         else:
             cov_hist[i + 1] = _sym_psd(phi @ cov_hist[i] @ phi.T + q)
-    if backend == "rust" and not failed and finite_difference_samples:
+    if backend == "rust" and finite_difference_samples:
         from sim.rust_relative_backend import (
             finite_difference_stm_batch,
             propagate_covariance_history,
         )
 
-        transition_history = list(
-            finite_difference_stm_batch(
-                np.asarray(finite_difference_samples, dtype=float),
-                np.asarray(finite_difference_steps, dtype=float),
-            )
+        transition_history = finite_difference_stm_batch(
+            np.asarray(finite_difference_samples, dtype=float),
+            np.asarray(finite_difference_steps, dtype=float),
         )
         propagated = propagate_covariance_history(
             cov_hist[0],
@@ -673,22 +686,27 @@ def _conjunction_screening_row(
     rel_pos = np.asarray(ca["relative_position_eci_km"], dtype=float).reshape(3)
     rel_vel = np.asarray(ca["relative_velocity_eci_km_s"], dtype=float).reshape(3)
     basis = _encounter_plane_basis(rel_pos=rel_pos, rel_vel=rel_vel)
-    e = np.vstack((basis[0], basis[1]))
-    mean_plane = e @ rel_pos
-    cov_plane = _regularized_2d_covariance(e @ p_rel_eci @ e.T)
-    pc = _small_object_collision_probability(
-        mean_plane,
-        cov_plane,
-        float(hard_body_radius_km),
-        numeric_backend=numeric_backend,
-    )
-    eig = np.linalg.eigvalsh(cov_plane)
-    mahalanobis_plane = _mahalanobis(mean_plane, cov_plane)
+    label = "small-hard-body encounter-plane screening"
+    if basis is None:
+        label += " unavailable (zero or negligible relative speed)"
+        pc = mahalanobis_plane = mean_plane = cov_plane = eig = None
+    else:
+        e = np.vstack((basis[0], basis[1]))
+        mean_plane = e @ rel_pos
+        cov_plane = _regularized_2d_covariance(e @ p_rel_eci @ e.T)
+        pc = _small_object_collision_probability(
+            mean_plane,
+            cov_plane,
+            float(hard_body_radius_km),
+            numeric_backend=numeric_backend,
+        )
+        eig = np.linalg.eigvalsh(cov_plane)
+        mahalanobis_plane = _mahalanobis(mean_plane, cov_plane)
     return {
         "deputy_id": deputy_id,
         "chief_id": chief_id,
         "method": method,
-        "screening_label": "small-hard-body encounter-plane screening",
+        "screening_label": label,
         "time_of_closest_approach_s": float(ca["time_s"]),
         "sample_index": i0,
         "interval_fraction": alpha,
@@ -699,13 +717,13 @@ def _conjunction_screening_row(
         "pc_screening": pc,
         "pc_log10": math.log10(pc) if pc is not None and pc > 0.0 else None,
         "mahalanobis_distance_plane": mahalanobis_plane,
-        "plane_miss_x_km": float(mean_plane[0]),
-        "plane_miss_y_km": float(mean_plane[1]),
-        "plane_sigma_major_km": _sqrt_nonnegative(float(np.max(eig))),
-        "plane_sigma_minor_km": _sqrt_nonnegative(float(np.min(eig))),
-        "plane_cov_xx_km2": float(cov_plane[0, 0]),
-        "plane_cov_xy_km2": float(cov_plane[0, 1]),
-        "plane_cov_yy_km2": float(cov_plane[1, 1]),
+        "plane_miss_x_km": None if mean_plane is None else float(mean_plane[0]),
+        "plane_miss_y_km": None if mean_plane is None else float(mean_plane[1]),
+        "plane_sigma_major_km": None if eig is None else _sqrt_nonnegative(float(np.max(eig))),
+        "plane_sigma_minor_km": None if eig is None else _sqrt_nonnegative(float(np.min(eig))),
+        "plane_cov_xx_km2": None if cov_plane is None else float(cov_plane[0, 0]),
+        "plane_cov_xy_km2": None if cov_plane is None else float(cov_plane[0, 1]),
+        "plane_cov_yy_km2": None if cov_plane is None else float(cov_plane[1, 1]),
         "range_to_hard_body_radius": float(ca["miss_distance_km"]) / float(hard_body_radius_km),
     }
 
@@ -750,13 +768,13 @@ def _closest_approach(
     return best
 
 
-def _encounter_plane_basis(*, rel_pos: np.ndarray, rel_vel: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+def _encounter_plane_basis(*, rel_pos: np.ndarray, rel_vel: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     speed = float(np.linalg.norm(rel_vel))
-    if speed > 1e-12:
-        normal = rel_vel / speed
-    else:
-        pos_norm = float(np.linalg.norm(rel_pos))
-        normal = rel_pos / pos_norm if pos_norm > 1e-12 else np.array([0.0, 0.0, 1.0], dtype=float)
+    if speed <= 1e-12:
+        # Using the separation as a substitute normal projects every miss
+        # vector to zero and gives a spurious maximum-density encounter.
+        return None
+    normal = rel_vel / speed
     e1 = rel_pos - float(rel_pos @ normal) * normal
     e1_norm = float(np.linalg.norm(e1))
     if e1_norm <= 1e-12:
@@ -805,18 +823,17 @@ def _small_object_collision_probability(
 
 
 def _relative_state_jacobian(deputy_state: np.ndarray, chief_state: np.ndarray) -> np.ndarray:
+    from sim.rust_relative_backend import eci_relative_to_ric_batch
+
     steps = np.array([1e-3] * 3 + [1e-6] * 3 + [1e-3] * 3 + [1e-6] * 3, dtype=float)
     base = np.hstack((deputy_state, chief_state))
-    jac = np.zeros((6, 12), dtype=float)
-    for j, h in enumerate(steps):
-        dx = np.zeros(12, dtype=float)
-        dx[j] = float(h)
-        plus = base + dx
-        minus = base - dx
-        y_plus = eci_relative_to_ric_rect(plus[:6], plus[6:])
-        y_minus = eci_relative_to_ric_rect(minus[:6], minus[6:])
-        jac[:, j] = (y_plus - y_minus) / (2.0 * float(h))
-    return jac
+    offsets = np.diag(steps)
+    # Keep the original plus/minus order and the same fixed-plane frame kernel.
+    trials = np.empty((24, 12), dtype=float)
+    trials[::2] = base + offsets
+    trials[1::2] = base - offsets
+    samples = eci_relative_to_ric_batch(trials[:, :6], trials[:, 6:])
+    return np.ascontiguousarray(((samples[::2] - samples[1::2]) / (2.0 * steps[:, None])).T)
 
 
 def _write_covariance_artifacts(
@@ -1067,9 +1084,21 @@ def _plot_conjunction_screening(
     axes[0].legend(loc="best")
 
     labels = [f"{row.get('deputy_id', '')}:{row.get('chief_id', '')}" for row in conjunction_rows]
-    pcs = [max(float(row.get("pc_screening") or 0.0), 1e-300) for row in conjunction_rows]
-    axes[1].bar(labels, pcs, color=role_color("warning", style_name=style_name), alpha=0.85)
-    axes[1].set_yscale("log")
+    pcs = [row.get("pc_screening") for row in conjunction_rows]
+    available = [i for i, pc in enumerate(pcs) if pc is not None]
+    if available:
+        axes[1].bar(
+            available, [max(float(pcs[i]), 1e-300) for i in available],
+            color=role_color("warning", style_name=style_name), alpha=0.85,
+        )
+        axes[1].set_yscale("log")
+    else:
+        axes[1].set_yticks([])
+    axes[1].set_xticks(range(len(labels)), labels)
+    axes[1].set_xlim(-0.5, len(labels) - 0.5)
+    for i, pc in enumerate(pcs):
+        if pc is None:
+            axes[1].text(i, 0.5, "N/A", ha="center", transform=axes[1].get_xaxis_transform())
     axes[1].set_ylabel("Screening Pc")
     axes[1].set_xlabel("Pair")
     axes[1].set_title("Small-Hard-Body Encounter-Plane Estimate")
@@ -1167,25 +1196,17 @@ def _covariance_report(summary: dict[str, Any]) -> str:
         lines.append("")
         for pair_id, row in screens.items():
             pc = row.get("pc_screening")
+            pc_text = f"{float(pc):.6g}" if pc is not None else "unavailable (zero or negligible relative speed)"
             lines.append(
                 f"- `{pair_id}`: tca={float(row.get('time_of_closest_approach_s', 0.0)):.6g} s, "
                 f"miss={float(row.get('miss_distance_km', 0.0)):.6g} km, "
                 f"hard_body_radius={float(row.get('hard_body_radius_m', 0.0)):.6g} m, "
-                f"pc_screening={float(pc or 0.0):.6g}"
+                f"pc_screening={pc_text}"
             )
     lines.extend(["", "## Assumptions", ""])
     for key, value in dict(summary.get("assumptions", {}) or {}).items():
         lines.append(f"- `{key}`: `{value}`")
     return "\n".join(lines) + "\n"
-
-
-def _write_covariance_summary_patch(outdir: Path, summary: dict[str, Any]) -> None:
-    summary_path = outdir / "master_run_summary.json"
-    if summary_path.exists():
-        current = json.loads(summary_path.read_text(encoding="utf-8"))
-        current["covariance_analysis"] = summary.get("covariance_analysis")
-        current["covariance_outputs"] = summary.get("covariance_outputs")
-        summary_path.write_text(json.dumps(current, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
 def _write_covariance_review_tables(db_path: Path, result: CovarianceAnalysisResult) -> None:

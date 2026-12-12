@@ -278,6 +278,8 @@ def test_deployed_spacecraft_records_initial_thermal_state(tmp_path, deploy_time
     doc["simulator"].update(duration_s=2, dt_s=1)
     doc["simulator"]["dynamics"]["orbit"]["orbit_substep_s"] = 1
     doc["outputs"]["output_dir"] = str(tmp_path)
+    surface = doc["objects"]["spacecraft"]["specs"]["thermal"]["network"]["surfaces"][0]
+    surface.update(id="panel", applied_flux_schedule=[{"time_s": 0, "flux_w_m2": 0}])
     doc["objects"]["spacecraft"]["initial_state"] = {
         "source": "rocket_deployment",
         "deploy_time_s": deploy_time_s,
@@ -292,6 +294,7 @@ def test_deployed_spacecraft_records_initial_thermal_state(tmp_path, deploy_time
     initial = result.snapshot(deploy_time_s).spacecraft_resources["spacecraft"]
     assert initial["time_s"] == deploy_time_s
     assert initial["thermal_node.payload.temperature_k"] == 320
+    assert initial["thermal_node.payload.peak_time_s"] == deploy_time_s
     assert initial["battery_soc"] == 1
     rows = result.review().query(
         "SELECT time_s, temperature_k, internal_heat_w FROM spacecraft_thermal_nodes "

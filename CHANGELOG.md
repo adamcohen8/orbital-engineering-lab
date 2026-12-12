@@ -8,6 +8,48 @@ release, and migration-sensitive behavior is called out explicitly.
 
 ## Unreleased
 
+## 1.4.0 - 2026-12-12
+
+- [Score payload insertion](docs/scenario-yaml.md#rocket-orbital-delivery-accuracy)
+  in a public single run using an inertial, orbital-element or relative target.
+  Circular phase matching now ignores the arbitrary periapsis origin.
+- Use shared aerodynamic tables, batteries and thermally controlled loads on
+  Earth rockets. The [launch example](docs/models/entry-aero.md#earth-rockets)
+  checks aerodynamic loads, atmospheric heat and instrument shutdown together.
+- Model named loads, protective shutdown, throttling, restart and heater demand
+  with [thermal controls](docs/models/resource-controls.md).
+- [Assess a fixed schedule](docs/scheduled-resources.md) against battery and
+  thermal limits. Track actual service, data production and delivery.
+- Inspect signed [engineering margins](docs/engineering-margins.md) with
+  `oel study margins`. Missing calculations remain unevaluated. Atmospheric
+  comparison v2 reports null savings when a matched comparison is unavailable.
+- Compare decisions across [numerical refinement levels](docs/numerical-convergence.md).
+- Reuse [vehicle definitions](docs/models/vehicle-definitions.md) across cases.
+- Inspect resource events, loads and heat flows in saved review evidence and
+  [thermal plots](docs/agent-custom-plots.md). Try the
+  [three synthetic studies](examples/coupled_engineering/README.md).
+
+- Preserve pre- and post-maneuver states across trajectory consumers and
+  prevent interpolation across velocity jumps.
+- Track heat and stored energy in fixed-mass material nodes and faces.
+  Couple atmospheric heating to a declared thermal receiver and query the
+  [thermal evidence](docs/models/spacecraft-resources.md) by component.
+- [Check, execute, verify and recompute local studies](docs/study-execution.md).
+  Retain negative and inconclusive outcomes and evaluate typed assertions
+  separately from bundle integrity.
+- Centralize simulation time boundaries and worker initialization, expose
+  native capability checks, and load analysis modules on demand. Planetary
+  adapters now use engine-owned input and result identities.
+- Correct near-collinear Lambert transfers, close-approach interpolation,
+  polar gravity evaluation and integration at ephemeris endpoints. Rebuild
+  the optional orbit extension at version 0.18.6 for the native fixes.
+- Correct eclipse energy, heater shutdown and shared thermal receiver
+  accounting. Marginal schedules can now show an energy shortfall. Live
+  resource snapshots use indexed lookups for ordered records.
+- Keep held-out observations out of orbit fits and preserve maneuver
+  boundaries when comparing propagated states. Require explicit trust for
+  imported JSON and YAML scenarios in numerical convergence runs.
+
 ## 1.3.0 - 2026-12-08
 
 - Update the Python 3.11–3.14 ML and full profiles to filelock 4.3.3 to address dependency security advisories.

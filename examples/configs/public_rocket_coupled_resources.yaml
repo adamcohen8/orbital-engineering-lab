@@ -1,0 +1,105 @@
+# Synthetic regression case for a retained instrument during a short Earth ascent.
+scenario_name: public_rocket_coupled_resources
+scenario_description: Does a battery-powered instrument stay on while its housing heats?
+metadata:
+  owner: public
+  public_surface: public-rocket
+  support_level: experimental
+objects:
+  launcher:
+    kind: rocket
+    role: rocket
+    enabled: true
+    specs:
+      preset_stack: BASIC_TWO_STAGE_STACK
+      payload_mass_kg: 150.0
+      numeric_backend: python
+      aero:
+        nose_radius_m: 0.5
+        coefficient_table:
+          version: 1
+          source: Synthetic drag-only interpolation fixture for a short launch simulation
+          uncertainty: Illustrative numbers with no hardware accuracy claim
+          area_m2: 2.0
+          span_m: 2.0
+          chord_m: 1.0
+          reference_body_m: [0, 0, 0]
+          axes:
+            alpha_deg: [-180, 180]
+            beta_deg: [-90, 90]
+            mach: [0, 2]
+            log10_kn: [-12, 1]
+          # Rows use lift, drag, side, roll, pitch and yaw order.
+          coefficients:
+            - - - - &low [0, 0.4, 0, 0, 0, 0]
+                  - *low
+                - - &high [0, 0.6, 0, 0, 0, 0]
+                  - *high
+              - - [*low, *low]
+                - [*high, *high]
+            - - - [*low, *low]
+                - [*high, *high]
+              - - [*low, *low]
+                - [*high, *high]
+      thermal:
+        enabled: true
+        max_step_s: 0.25
+        atmospheric_heating: {enabled: true, face_id: outer}
+        network:
+          nodes:
+            - {id: skin, heat_capacity_j_k: 1000, initial_temperature_k: 300}
+            - {id: instrument, heat_capacity_j_k: 10, initial_temperature_k: 300}
+          links: []
+          surfaces:
+            - id: outer
+              node: skin
+              area_m2: 1
+              normal_body: [1, 0, 0]
+              solar_absorptivity: 0
+              infrared_emissivity: 0
+          load_node: instrument
+      power:
+        enabled: true
+        # The stowed panel provides no electricity during this example.
+        panels: [{area_m2: 1, normal_body: [0, 1, 0], efficiency: 0}]
+        battery_capacity_wh: 1
+        initial_soc: 1
+        max_charge_w: 0
+        max_discharge_w: 20
+        discharge_efficiency: 1
+        baseline_load_w: 0
+        controlled_loads:
+          - id: camera
+            baseline_load_w: 10
+            heat_fraction: 1
+            heat_node_id: instrument
+            thermal_control:
+              node_id: instrument
+              maximum_temperature_k: 302
+              restart_temperature_k: 301
+              response: suspend
+              tick_s: 0.5
+    initial_state: {launch_lat_deg: 28.5, launch_lon_deg: -80.6, launch_alt_km: 0.1}
+simulator:
+  initial_jd_utc: 2461303.5
+  duration_s: 4
+  dt_s: 1
+  dynamics:
+    orbit: {model: two_body, drag: false, j2: false, srp: false}
+    rocket:
+      numeric_backend: python
+      attitude_mode: dynamic
+      atmosphere_model: ussa1976
+      aero_model_enabled: true
+      use_stagewise_aero_geometry: false
+    aerodynamic_heating: {enabled: true, object_ids: [launcher]}
+  environment:
+    sun_pos_eci_km: [149597870.7, 0, 0]
+    srp_shadow_model: none
+outputs:
+  mode: save
+  output_dir: outputs/public_rocket_coupled_resources
+  review: {enabled: true, detail: standard}
+  stats: {enabled: true, print_summary: false, save_json: true, save_full_log: false}
+  plots: {enabled: false}
+  animations: {enabled: false}

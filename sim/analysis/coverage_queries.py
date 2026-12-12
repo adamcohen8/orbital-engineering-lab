@@ -286,7 +286,7 @@ def validate_global_coverage_product(result: CoverageProduct) -> int:
         or offsets.size == 0
         or int(offsets[0]) != 0
         or int(offsets[-1]) != starts.size
-        or np.any(np.diff(offsets) <= 0)
+        or np.any(offsets[1:] <= offsets[:-1])
         or np.any(sparse_cells < 0)
         or np.any(sparse_cells >= npix)
         or (sparse_cells.size > 1 and np.any(sparse_cells[1:] <= sparse_cells[:-1]))
@@ -314,8 +314,6 @@ def validate_global_coverage_product(result: CoverageProduct) -> int:
     if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
         raise ValueError("Coverage queries require a lowercase source interval SHA-256 digest.")
 
-    delta_t = np.diff(times)
-    cumulative_dwell = np.concatenate(([0.0], np.cumsum(delta_t)))
     expected_dwell = np.zeros(npix, dtype=float)
     expected_acquisitions = np.zeros(npix, dtype=np.int64)
     expected_revisit = np.full(npix, np.nan)
@@ -330,9 +328,7 @@ def validate_global_coverage_product(result: CoverageProduct) -> int:
         cell_starts = starts[begin:end].astype(np.int64, copy=False)
         cell_ends = ends[begin:end].astype(np.int64, copy=False)
         dwell_ends = np.minimum(cell_ends, times.size - 1)
-        expected_dwell[cell] = float(
-            np.sum(cumulative_dwell[dwell_ends] - cumulative_dwell[cell_starts])
-        )
+        expected_dwell[cell] = float(np.sum(times[dwell_ends] - times[cell_starts]))
         expected_start_censored[cell] = bool(cell_starts[0] == 0)
         expected_end_censored[cell] = bool(cell_ends[-1] == times.size)
         expected_acquisitions[cell] = cell_starts.size - int(expected_start_censored[cell])
@@ -348,8 +344,11 @@ def validate_global_coverage_product(result: CoverageProduct) -> int:
             expected_revisit[cell] = float(
                 np.max(times[cell_starts[1:]] - times[cell_ends[:-1]])
             )
+    # Sample-by-sample sums and interval endpoint differences can round
+    # differently. Bound that error only for dwell, keeping zero dwell exact.
+    if not np.allclose(metrics.dwell_s, expected_dwell, rtol=times.size * np.finfo(float).eps, atol=0.0):
+        raise ValueError("Global per-cell field 'dwell_s' is inconsistent with sparse intervals.")
     expected_fields = {
-        "dwell_s": expected_dwell,
         "observed_acquisition_count": expected_acquisitions,
         "max_complete_revisit_gap_s": expected_revisit,
         "prefix_boundary_gap_s": expected_prefix,

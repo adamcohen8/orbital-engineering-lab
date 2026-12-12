@@ -41,6 +41,13 @@ def _float_list(value: Iterable[Any], *, length: int, field_name: str) -> list[f
     return out
 
 
+def _boolean_value(value: Any, field_name: str) -> bool:
+    # Keep the authoring module lightweight until a builder needs schema validation.
+    from sim.config.scenario.primitives import _parse_bool
+
+    return _parse_bool(value, field_name)
+
+
 def _merge_dict(base: Mapping[str, Any] | None, override: Mapping[str, Any] | None) -> dict[str, Any]:
     out = dict(base or {})
     for key, value in dict(override or {}).items():
@@ -55,9 +62,9 @@ def _pruned(value: Any) -> Any:
     if isinstance(value, Mapping):
         out: dict[Any, Any] = {}
         for key, item in value.items():
-            # Specs and plugin parameters are extension data. Their consumers
-            # can distinguish a present null or empty value from an absent key.
-            cleaned = deepcopy(item) if key in {"params", "specs"} else _pruned(item)
+            # A present null can clear a per-object reentry limit, and extension
+            # consumers distinguish it from an absent key.
+            cleaned = deepcopy(item) if key in {"params", "specs", "by_object"} else _pruned(item)
             if cleaned in (None, {}, []):
                 continue
             out[key] = cleaned
@@ -606,7 +613,7 @@ class ScenarioBuilder:
 
     def review(self, *, enabled: bool = True, detail: str = "standard") -> ScenarioBuilder:
         self._root.setdefault("outputs", {})["review"] = {
-            "enabled": bool(enabled),
+            "enabled": _boolean_value(enabled, "outputs.review.enabled"),
             "detail": str(detail),
         }
         return self
@@ -639,7 +646,7 @@ class ScenarioBuilder:
             spec_values["mass_kg"] = _float_value(mass_kg, field_name="objects[].specs.mass_kg")
         entry: dict[str, Any] = {
             "kind": "satellite",
-            "enabled": bool(enabled),
+            "enabled": _boolean_value(enabled, f"objects.{oid}.enabled"),
             "role": str(role or oid),
             "specs": spec_values,
             "initial_state": state,
@@ -719,7 +726,7 @@ class ScenarioBuilder:
                 min_elevation_deg,
                 field_name="ground_stations[].min_elevation_deg",
             ),
-            "enabled": bool(enabled),
+            "enabled": _boolean_value(enabled, f"ground_stations.{sid}.enabled"),
         }
         if max_range_km is not None:
             station["max_range_km"] = _float_value(
@@ -765,8 +772,8 @@ class ScenarioBuilder:
     def _output_toggle(value: bool | Mapping[str, Any], *, disabled_extra: Mapping[str, Any]) -> dict[str, Any]:
         if isinstance(value, Mapping):
             return dict(value)
-        out = {"enabled": bool(value)}
-        if not bool(value):
+        out = {"enabled": _boolean_value(value, "output toggle")}
+        if not value:
             out.update(dict(disabled_extra))
         return out
 
