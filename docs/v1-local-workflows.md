@@ -6,6 +6,7 @@ remain part of the import and CLI contracts.
 
 | Workflow | Entry point |
 | --- | --- |
+| [Engineering confidence](engineering-confidence.md) | `oel study assess SOURCE --output-dir REPORT`, then `oel study inspect --confidence REPORT` |
 | Single scenario, Monte Carlo, sensitivity, or covariance study | `oel-sim --config SCENARIO.yaml` |
 | Config queue | `oel-sim --campaign QUEUE.yaml` |
 | Bounded object and campaign workers | [Scenario execution controls](scenario-yaml.md#dynamics-and-timing) |

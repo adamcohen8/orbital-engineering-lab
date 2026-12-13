@@ -109,6 +109,7 @@ Start here when you already know the kind of work you want to run.
 | Check completed observations, delivered data and power interruptions | [Scheduled resources](scheduled-resources.md) |
 | Find the limiting requirement and signed margin | [Engineering margins](engineering-margins.md) |
 | Check whether refinement changes a decision | [Numerical convergence](numerical-convergence.md) |
+| Test joint requirements and replay the result | [Engineering confidence](engineering-confidence.md) |
 | Inspect coupled engineering evidence as an agent | [Evidence workflows](engineering-confidence.md) |
 | Reproduce synthetic compute, observation and atmospheric cases | [Coupled examples](../examples/coupled_engineering/README.md) |
 | Model delayed ground tracking, telemetry, and service outages | [Headless Ground Segment](models/ground-segment.md) |

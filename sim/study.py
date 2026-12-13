@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
@@ -109,6 +110,10 @@ def build_parser() -> argparse.ArgumentParser:
         description="Build, inspect, replay, and compare content-bound OEL study bundles.",
     )
     commands = parser.add_subparsers(dest="command", required=True)
+    if find_spec("sim.analysis.confidence_access") is not None:
+        commands.add_parser(
+            "assess", help="Build a retained confidence report. Use --confidence for related inspection commands."
+        )
     commands.add_parser("convergence", help="Run or inspect a numerical refinement study.")
     request = commands.add_parser("validate-request", help="Validate and normalize one study request.")
     request.add_argument("request", type=Path)
@@ -231,6 +236,13 @@ def main(argv: list[str] | None = None) -> int:
         from sim.convergence import main as convergence_main
 
         return convergence_main(arguments[1:])
+    if arguments[:1] == ["assess"] or "--confidence" in arguments:
+        if find_spec("sim.analysis.confidence_access") is None:
+            print(json.dumps({"status": "error", "message": "Confidence assessments unavailable in this installation."}))
+            return 2
+        from sim.analysis.confidence_access import main as confidence_main
+
+        return confidence_main(arguments)
     args = build_parser().parse_args(arguments)
     try:
         if args.command == "execution-catalog":

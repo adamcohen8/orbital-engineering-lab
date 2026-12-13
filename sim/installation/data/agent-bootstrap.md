@@ -33,6 +33,13 @@ and Controller Bench through the active workflow catalog. For CLI use, find
 the campaign, Scale, parallel execution and Controller Bench entry points in `docs/v1-local-workflows.md`. Keep the scenario's resource limits
 and worker policy explicit.
 
+For joint requirements and confidence bounds, use the local study CLI.
+Check a frozen plan with `oel study check-execution --confidence PLAN`.
+Inspect an existing report with `oel study inspect --confidence REPORT`.
+Report the denominator, unresolved cases, model limits and numerical checks.
+Keep discovery, holdouts and independent confirmation separate. See
+`docs/engineering-confidence.md` for the public examples.
+
 ## Construct and check the study
 
 For authorized external inputs, the experimental local `oel data` route can

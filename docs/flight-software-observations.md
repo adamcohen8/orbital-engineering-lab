@@ -96,3 +96,20 @@ infer that the stack was invoked at every history sample.
 Past runs retain their original semantics. Regenerate a run after changing
 sensor or navigation settings, and never combine old and new belief histories
 as though their meaning were identical.
+
+## Translation response during RIC hold
+
+For `fsw.rpo_reference` with `translation_mode: ric_hold` and
+`hardware_profile: hardware.ideal_wrench.v1`, set
+`flight_software.params.translation_response_time_constant_s` to model
+first-order force response. The value is finite and nonnegative. Zero is the
+default and preserves instantaneous response. A positive time constant in
+seconds applies to the translation device only. Each actuator interval moves
+its previous realized force toward the limited target by a fraction
+`1 - exp(-dt_s / time_constant_s)`.
+
+In a full review store, compare `requested_force_x_n` and
+`realized_force_x_n` and their Y and Z counterparts in
+`actuator_realization` for `actuator_id = 'translation'`. The interval times
+are in nanoseconds. This is an illustrative actuator model. A time constant
+needs independent characterization for application to specific hardware.

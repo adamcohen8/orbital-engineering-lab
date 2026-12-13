@@ -185,14 +185,18 @@ def test_2d_pc_resolves_concentrated_probability_mass_inside_hard_body() -> None
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
 @pytest.mark.parametrize("radius", [0.001, 1.0, 100.0])
-@pytest.mark.parametrize(("offset", "minor_variance"), [(0.0, 2.0e-12), (1.0e-4, 2.0e-15)])
-def test_2d_pc_recovers_narrow_probability_mass_at_grazing_incidence(backend, radius, offset, minor_variance) -> None:
+@pytest.mark.parametrize(
+    ("offset", "minor_variance", "distance"), [(0.0, 2.0e-12, 2.65), (0.0, 1.0e-14, 0.75), (1.0e-4, 2.0e-15, 2.65)]
+)
+def test_2d_pc_recovers_narrow_probability_mass_at_grazing_incidence(
+    backend, radius, offset, minor_variance, distance
+) -> None:
     scale = radius * radius
     diagonal = 0.5 * (1.0 + minor_variance) * scale
     cross = 0.5 * (1.0 - minor_variance) * scale
     covariance = np.array([[diagonal, cross], [cross, diagonal]])
     tangent = (1.0 - offset) * radius / math.sqrt(2.0)
-    along = 2.65 * radius / math.sqrt(2.0)
+    along = distance * radius / math.sqrt(2.0)
     mean = np.array([-tangent - along, tangent - along])
 
     # The chosen covariance is diagonal in the analytic 45-degree basis.
@@ -226,6 +230,20 @@ def test_2d_pc_rejects_exactly_singular_covariance(backend) -> None:
         collision_probability_2d([0.0, 0.0], [[1.0, 1.0], [1.0, 1.0]], 1.0, numeric_backend=backend)
 
 
+def test_2d_pc_rejects_ambiguous_narrow_axis() -> None:
+    with pytest.raises(ConjunctionProbabilityError, match="exactly symmetric"):
+        collision_probability_2d([0.0, 0.0], [[1.0, 1.0 - 2e-13], [1.0 - 3e-13, 1.0]], 1.0)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_2d_pc_preserves_normalized_covariance_rejection(backend) -> None:
+    # The raw matrix is one binary64 step above singular. Its normalized
+    # form fails admission before the high-correlation correction.
+    covariance = [[1.0, 7.0], [7.0, math.nextafter(49.0, math.inf)]]
+    with pytest.raises(ConjunctionProbabilityError, match="positive"):
+        collision_probability_2d([0.0, 0.0], covariance, 1.0, numeric_backend=backend)
+
+
 def test_2d_pc_fails_closed_when_adaptive_error_is_not_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "sim.analysis.conjunction_probability.quad",
@@ -246,6 +264,29 @@ def test_covariance_projection_rejects_non_psd_inputs() -> None:
     bad[0, 0] = -1.0
     with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
         project_combined_covariance(bad, np.eye(6), np.eye(3))
+
+
+@pytest.mark.parametrize("scale", [1.0e-6, 1.0, 1.0e4])
+@pytest.mark.parametrize("tilt", [0.0, 0.37])
+def test_projection_withholds_unresolved_minor_variance(scale, tilt) -> None:
+    c, s = math.cos(tilt), math.sin(tilt)
+    basis = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+    source = np.diag([1.0, 1.0e-14, 0.5, 1.0, 1.0, 1.0]) * scale
+    with pytest.raises(ConjunctionProbabilityError, match="projection precision"):
+        project_combined_covariance(source, np.zeros((6, 6)), basis)
+    source[1, 1] = 1.0e-6 * scale
+    plane = project_combined_covariance(source, np.zeros((6, 6)), basis)
+    assert plane["sigma_minor_km"] == pytest.approx(math.sqrt(source[1, 1]))
+
+
+def test_projection_checks_position_scale_even_for_isotropic_plane() -> None:
+    source = np.diag([1.0e-12, 1.0e-12, 1.0, 0, 0, 0])
+    with pytest.raises(ConjunctionProbabilityError, match="projection precision"):
+        project_combined_covariance(source, np.zeros((6, 6)), np.eye(3))
+    source[2, 2] = 1.0e-12
+    source[3, 3] = 1.0e8
+    plane = project_combined_covariance(source, np.zeros((6, 6)), np.eye(3))
+    assert plane["sigma_minor_km"] == pytest.approx(1.0e-6)
 
 
 def test_boundary_closest_approach_is_incomplete_and_withholds_pc() -> None:

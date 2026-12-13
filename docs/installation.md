@@ -14,7 +14,7 @@ No Python 3.10 managed bundle or clean-audit claim is provided. See
 
 ## Managed Installation
 
-The v1.4.0 managed bundle targets macOS arm64 with CPython 3.11.
+The v1.5.0 managed bundle targets macOS arm64 with CPython 3.11.
 The signed bootstrap selects that installed Python minor, downloads the
 versioned GitHub bundle, verifies its manifest and every dependency wheel,
 and installs without consulting a package index. Install CPython 3.11 first
@@ -308,6 +308,11 @@ Trainer `--backend python` retain reference execution.
 
 Build the native wheels first and use the matching constraints file and
 `--find-links dist/native` when installing or changing a source profile.
+The core install includes local engineering assessment and portable replay.
+To run the [worked confidence studies](engineering-confidence.md), use the
+matching public source tree for the scenarios and examples. Follow the same
+native wheel instructions as for other simulations.
+
 Choose the extras required by the workflow:
 
 | Command | Purpose |

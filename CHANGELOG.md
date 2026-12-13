@@ -8,6 +8,25 @@ release, and migration-sensitive behavior is called out explicitly.
 
 ## Unreleased
 
+## 1.5.0 - 2026-12-12
+
+- Assess joint requirements with [engineering confidence](docs/engineering-confidence.md).
+  The local CLI and Python interfaces support signed margins, paired comparisons,
+  independent confirmation, missing outcomes, numerical audits and portable replay.
+- Trace delivery and recovery through linked studies. Preserve the original
+  single-run orbital delivery and deterministic study interfaces.
+- Screen [design changes](examples/engineering_confidence/redesign.md),
+  locate decision reversals, estimate uncertainty contributions and visualize
+  retained results. The [mission example](examples/engineering_confidence/mission.md)
+  shows a decision reopened by step refinement.
+- Import, verify and restore [reference assets](docs/validation-assets.md)
+  by content digest for offline validation.
+- Improve accuracy for grazing encounters with highly correlated 2D
+  covariances. [Conjunction assessment](docs/conjunction-assessment.md#covariance-and-educational-pc)
+  now withholds collision probability when a projection cannot reliably
+  resolve the smaller variance. Highly correlated direct inputs must now
+  be exactly symmetric.
+
 ## 1.4.0 - 2026-12-12
 
 - [Score payload insertion](docs/scenario-yaml.md#rocket-orbital-delivery-accuracy)

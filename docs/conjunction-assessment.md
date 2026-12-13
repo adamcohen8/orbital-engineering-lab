@@ -105,6 +105,21 @@ position covariance blocks and projects the result onto the plane normal to
 relative velocity. It rejects non-finite, asymmetric, non-positive-semidefinite,
 or singular projected covariance.
 
+For a 6x6 projection, OEL also withholds Pc if the smaller plane eigenvalue
+is at most `1e-8` times the largest eigenvalue of the combined 3x3 position
+block. Projection can lose significant digits along that narrow axis, even
+when both retained variances are similar. This conservative numerical limit
+excludes some valid covariances. A refusal leaves Pc unknown.
+
+For a directly supplied 2x2 matrix, the existing definiteness and conditional
+variance checks still apply. When the conditional variance is at most
+`1e-5` of the marginal y variance, the input must be exactly symmetric.
+OEL then evaluates the conditional variance from the supplied floating-point
+values using exact rational arithmetic before rounding once. This preserves
+the narrow axis for grazing encounters. It cannot recover digits already lost
+in a prior rotation or projection. The integration error estimate covers
+quadrature only.
+
 The `foster_2d_gaussian_disk_conditional_adaptive` method integrates the
 bivariate Gaussian over the circular combined hard-body region after reducing
 it to one standardized marginal coordinate and a conditional-normal interval.

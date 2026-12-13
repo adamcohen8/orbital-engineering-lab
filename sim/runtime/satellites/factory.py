@@ -875,6 +875,7 @@ def _build_translation_runtime(
             actuator_frame,
             max_force_n=max_force,
             max_torque_n_m=0.0,
+            response_time_constant_s=float(params.get("translation_response_time_constant_s", 0.0)),
             specific_impulse_s=specific_impulse_s,
         )
         devices = [device]

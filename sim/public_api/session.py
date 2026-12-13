@@ -32,6 +32,21 @@ from sim.security.sealed_mode import SealedModePolicy, validate_sealed_mode
 from sim.single_run import _StepHistoryBudgetError, _StepInputError
 
 
+def _snapshot_from_engine(snap: dict[str, Any]) -> SimulationSnapshot:
+    return SimulationSnapshot(
+        step_index=int(snap["step_index"]),
+        time_s=float(snap["time_s"]),
+        truth=dict(snap["truth"]),
+        belief=dict(snap["belief"]),
+        applied_thrust=dict(snap["applied_thrust"]),
+        applied_torque=dict(snap["applied_torque"]),
+        spacecraft_resources=dict(snap.get("spacecraft_resources", {})),
+        spacecraft_resource_records=dict(snap.get("spacecraft_resource_records", {})),
+        ground_segment=snap.get("ground_segment", {}),
+        state_metadata=dict(snap.get("state_metadata", {})),
+    )
+
+
 class SimulationSession:
     def __init__(
         self,
@@ -141,19 +156,7 @@ class SimulationSession:
             return None
         self._ensure_engine()
         assert self._engine is not None
-        snap = self._engine.snapshot(0)
-        return SimulationSnapshot(
-            step_index=int(snap["step_index"]),
-            time_s=float(snap["time_s"]),
-            truth=dict(snap["truth"]),
-            belief=dict(snap["belief"]),
-            applied_thrust=dict(snap["applied_thrust"]),
-            applied_torque=dict(snap["applied_torque"]),
-            spacecraft_resources=dict(snap.get("spacecraft_resources", {})),
-            spacecraft_resource_records=dict(snap.get("spacecraft_resource_records", {})),
-            ground_segment=snap.get("ground_segment", {}),
-            state_metadata=dict(snap.get("state_metadata", {})),
-        )
+        return _snapshot_from_engine(self._engine.snapshot(0))
 
     def run(self, *, step_callback: Any | None = None) -> SimulationResult:
         if self._is_batch_analysis(self._active_config.scenario):
@@ -202,18 +205,7 @@ class SimulationSession:
         self._done = bool(self._engine.done)
         if self._done:
             self._shutdown_engine_workers()
-        return SimulationSnapshot(
-            step_index=int(snap["step_index"]),
-            time_s=float(snap["time_s"]),
-            truth=dict(snap["truth"]),
-            belief=dict(snap["belief"]),
-            applied_thrust=dict(snap["applied_thrust"]),
-            applied_torque=dict(snap["applied_torque"]),
-            spacecraft_resources=dict(snap.get("spacecraft_resources", {})),
-            spacecraft_resource_records=dict(snap.get("spacecraft_resource_records", {})),
-            ground_segment=snap.get("ground_segment", {}),
-            state_metadata=dict(snap.get("state_metadata", {})),
-        )
+        return _snapshot_from_engine(snap)
 
     def _check_failed_step(self) -> None:
         if self._failed_step:

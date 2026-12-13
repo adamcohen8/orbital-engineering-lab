@@ -565,6 +565,11 @@ def run_case(config):
                     load_g=float(load),
                     heat_rate_w_m2=float(flux),
                     temperatures_k=temperatures,
+                    node_temperatures_k={
+                        key[len("thermal_node.") : -len(".temperature_k")]: float(value)
+                        for key, value in (s.resource_state or {}).items()
+                        if key.startswith("thermal_node.") and key.endswith(".temperature_k")
+                    },
                     incident_load_j_m2=float((s.resource_state or {}).get("atmospheric_heat_load_j_m2", 0.0)),
                     absorbed_energy_j=float((s.resource_state or {}).get("atmospheric_heat_energy_j", 0.0)),
                     heat_energy_j={
@@ -652,7 +657,9 @@ def run_case(config):
                     np.dot(a["position_eci_km"], b["position_eci_km"]),
                 )
                 for a, b in zip(samples, samples[1:])
-                if a["phase"] == "verify"
+                # A transfer can report "verify" just before a hybrid plane turn.
+                # Credit only the final uninterrupted mission verification coast.
+                if g.phase == "verify" and a["time_s"] >= g.phase_start and a["phase"] == "verify"
             )
             / (2 * math.pi)
         ),
