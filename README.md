@@ -59,7 +59,7 @@ It does not assess image quality or reschedule missed activities.
 
 ## Install And Run
 
-The **v1.4.0 managed bundle targets macOS arm64 with CPython 3.11**.
+The **v1.5.0 managed bundle targets macOS arm64 with CPython 3.11**.
 On Windows, Linux or Intel Mac, use the
 [source installation](#source-installation-for-contributors).
 
@@ -119,6 +119,7 @@ evidence for these questions separate.
 
 | Question | Evidence to inspect |
 | --- | --- |
+| Does a spacecraft meet several limits together? | [Engineering confidence](docs/engineering-confidence.md) tracks failures and missing evidence, tests numerical stability and checks statistical claims. |
 | Can I reproduce the calculation? | [Study execution and recomputation](docs/study-execution.md) compares saved inputs and results with a fresh run. |
 | Did the design meet its limits? | [Engineering margins](docs/engineering-margins.md) show the measured value, threshold, units and status, including unavailable evidence. |
 | Does the answer change with a smaller time step? | [Numerical convergence](docs/numerical-convergence.md) compares the same study at multiple resolutions. |
@@ -282,7 +283,7 @@ dependencies, see [compatibility](docs/compatibility.md).
 <details>
 <summary>Windows installer reference for releases with a qualified Windows bundle</summary>
 
-The v1.4.0 managed bundle is for Apple silicon. Use the Windows source
+The v1.5.0 managed bundle is for Apple silicon. Use the Windows source
 instructions above for this release. For a release that ships a Windows
 bundle, inspect the PowerShell installer before running it.
 

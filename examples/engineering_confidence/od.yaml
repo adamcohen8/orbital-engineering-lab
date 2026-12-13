@@ -1,0 +1,19 @@
+schema_version: 1
+kind: oel.public_engineering_confidence_od_fixture
+metadata:
+  owner: public
+  public_surface: public-example
+  support_level: demonstration
+  provenance: synthetic_two_body_truth_with_seeded_observation_noise
+baseline:
+  duration_s: 600.0
+  fit_duration_s: 300.0
+  holdout_duration_s: 300.0
+  dt_s: 60.0
+  position_sigma_km: 0.002
+  velocity_sigma_km_s: 0.000002
+  rng_seed: 20240622
+  max_nfev: 20
+tolerances:
+  fit_rms_m: 2.0
+  holdout_rms_m: 10.0

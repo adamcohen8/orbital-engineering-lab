@@ -1312,6 +1312,7 @@ def ideal_wrench_device(
     max_force_n: float,
     max_torque_n_m: float,
     specific_impulse_s: float | None = None,
+    response_time_constant_s: float = 0.0,
 ) -> tuple[ActuatorDeviceDefinition, IdealWrenchHardware]:
     return (
         ActuatorDeviceDefinition(
@@ -1325,6 +1326,7 @@ def ideal_wrench_device(
             actuator_id,
             max_force_n=max_force_n,
             max_torque_n_m=max_torque_n_m,
+            response_time_constant_s=response_time_constant_s,
             specific_impulse_s=specific_impulse_s,
         ),
     )

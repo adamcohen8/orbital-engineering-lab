@@ -160,6 +160,8 @@ def _parse_flight_software_section(value: Any, role: str) -> FlightSoftwareSecti
 
         validate_stack_hardware(stack, hardware_profile)
         validate_stack_params(stack, params)
+        if "translation_response_time_constant_s" in params and hardware_profile != "hardware.ideal_wrench.v1":
+            raise ValueError(f"{path}.params.translation_response_time_constant_s requires hardware.ideal_wrench.v1.")
     return FlightSoftwareSection(
         profile=profile,
         stack=stack,

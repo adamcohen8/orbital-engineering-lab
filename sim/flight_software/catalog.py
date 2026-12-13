@@ -244,6 +244,7 @@ _TRANSLATION_PARAMS = _COMMON_PARAMS | {
     "wheel_inertia_kg_m2",
     "wheel_max_speed_rad_s",
     "rcs_pulse_window_s",
+    "translation_response_time_constant_s",
     "gimbal_limit_rad",
     "attitude_reference_mode",
     "attitude_quaternion_bn",
@@ -307,6 +308,12 @@ def validate_stack_params(stack_id: str, params: dict[str, object]) -> None:
         if stack_id in {"fsw.orbit_reference", "fsw.rpo_reference", "fsw.low_thrust_reference"}
         else None
     )
+    if "translation_response_time_constant_s" in params:
+        lag = params["translation_response_time_constant_s"]
+        if stack_id != "fsw.rpo_reference" or params.get("translation_mode") != "ric_hold":
+            raise ValueError("translation_response_time_constant_s requires fsw.rpo_reference with ric_hold.")
+        if type(lag) not in (float, int) or not isfinite(lag) or lag < 0:
+            raise ValueError("translation_response_time_constant_s must be finite and nonnegative.")
     if allowed is None:
         return
     unknown = sorted(set(params) - allowed - {"numeric_backend"})

@@ -1,4 +1,7 @@
 __all__ = [
+    "PLOT_KINDS",
+    "plot_confidence",
+    "render_confidence_plot",
     "plot_attitude_control_summary",
     "plot_control_effort",
     "plot_estimation_error",
@@ -34,6 +37,10 @@ __all__ = [
 
 def __getattr__(name: str):
     if name in __all__:
+        if name in {"PLOT_KINDS", "plot_confidence", "render_confidence_plot"}:
+            from sim.plotting import confidence
+
+            return getattr(confidence, name)
         if name in {
             "ANIMATION_QUALITY_POLICY_VERSION",
             "STRICT_AGENT_ANIMATION_QUALITY",

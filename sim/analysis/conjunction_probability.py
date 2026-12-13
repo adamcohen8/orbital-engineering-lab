@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from fractions import Fraction
 from typing import Any, Sequence
 
 import numpy as np
@@ -80,6 +81,12 @@ def project_combined_covariance(
     eigenvalues = np.linalg.eigvalsh(plane)
     if float(np.min(eigenvalues)) <= 0.0:
         raise ConjunctionProbabilityError("Encounter-plane covariance must be positive definite for 2D Pc.")
+    # Projection can lose the minor variance before quadrature begins, even
+    # when the two retained axes look equally well resolved. Compare against
+    # the full position block, excluding velocity components in different units.
+    position_scale = float(np.linalg.eigvalsh(combined_position)[-1])
+    if float(eigenvalues[0]) <= 1.0e-8 * position_scale:
+        raise ConjunctionProbabilityError("Minor variance is below the supported projection precision for 2D Pc.")
     return {
         "combined_position_covariance_eci_km2": combined_position.tolist(),
         "encounter_plane_covariance_km2": plane.tolist(),
@@ -108,7 +115,8 @@ def collision_probability_2d(
     if backend not in {"python", "rust"}:
         raise ConjunctionProbabilityError("numeric_backend must be python or rust.")
     mean = np.asarray(mean_plane_km, dtype=float)
-    covariance = validate_covariance(covariance_plane_km2, dimension=2)
+    supplied = np.asarray(covariance_plane_km2, dtype=float)
+    covariance = validate_covariance(supplied, dimension=2)
     radius = float(hard_body_radius_km)
     if mean.shape != (2,) or not np.all(np.isfinite(mean)):
         raise ConjunctionProbabilityError("Encounter-plane mean must be a finite two-vector.")
@@ -127,6 +135,20 @@ def collision_probability_2d(
     conditional_variance_y = variance_y - conditional_slope * conditional_slope
     if not math.isfinite(conditional_variance_y) or conditional_variance_y <= 0.0:
         raise ConjunctionProbabilityError("Conditional encounter-plane variance must be positive and finite.")
+    # Keep the original admission checks above. For highly correlated inputs,
+    # even a validation scale round trip can change the narrow axis. Evaluate
+    # the Schur complement of the supplied binary floats with a single rounding.
+    if conditional_variance_y <= 1.0e-5 * variance_y:
+        if supplied[0, 1] != supplied[1, 0]:
+            raise ConjunctionProbabilityError("Highly correlated encounter-plane covariance must be exactly symmetric.")
+        variance_x = float(supplied[0, 0])
+        variance_y = float(supplied[1, 1])
+        covariance_xy = float(supplied[0, 1])
+        sigma_x = math.sqrt(variance_x)
+        conditional_slope = covariance_xy / sigma_x
+        conditional_variance_y = float(Fraction(variance_y) - Fraction(covariance_xy) ** 2 / Fraction(variance_x))
+        if conditional_variance_y <= 0.0:
+            raise ConjunctionProbabilityError("Encounter-plane covariance must be positive definite.")
     conditional_sigma_y = math.sqrt(conditional_variance_y)
     standard_tail_limit = 12.0
     with np.errstate(over="ignore", invalid="ignore"):
