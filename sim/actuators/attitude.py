@@ -249,13 +249,12 @@ class AttitudeActuator(Actuator):
             return torque_body_cmd_nm, {}
         backend = normalize_numeric_backend(rw.numeric_backend, error_message="reaction-wheel numeric_backend must be python or rust")
 
-        n_wheels = int(np.array(rw.max_torque_nm, dtype=float).reshape(-1).size)
+        n_wheels = int(np.asarray(rw.max_torque_nm, dtype=float).size)
         if n_wheels <= 0:
             return np.zeros(3, dtype=float), {}
 
         signature = tuple(
-            None if value is None else (np.asarray(value, dtype=float).shape,
-                                       np.asarray(value, dtype=float).tobytes())
+            None if value is None else ((array := np.asarray(value, dtype=float)).shape, array.tobytes())
             for value in (rw.wheel_axes_body, rw.max_torque_nm, rw.max_momentum_nms,
                           rw.max_speed_rad_s, rw.viscous_friction_nms,
                           rw.coulomb_friction_nm, rw.wheel_inertia_kg_m2)
@@ -281,12 +280,22 @@ class AttitudeActuator(Actuator):
             j_kg_m2 = np.clip(j_kg_m2, 1e-9, np.inf)
             cached = (signature, g, max_torque_nm, max_momentum_nms, max_speed_rad_s,
                       viscous_nms, coulomb_nm, j_kg_m2)
+            # Geometry is covered by the value-based cache key above, including
+            # in-place changes to the configured axes.
+            axes_key = (g.shape, tuple(float(value) for value in g.reshape(-1)))
+            if axes_key != self._wheel_allocator_signature or self._wheel_allocator_pinv is None:
+                self._wheel_allocator_pinv = np.linalg.pinv(g)
+                self._wheel_allocator_signature = axes_key
             self._wheel_staging_cache = cached
             prepared_values = (g, max_torque_nm, max_momentum_nms, max_speed_rad_s,
                                viscous_nms, coulomb_nm, j_kg_m2)
+            # Only an omitted speed bound is allowed to use the native +inf sentinel.
+            finite_required = (g, max_torque_nm, max_momentum_nms, viscous_nms, coulomb_nm, j_kg_m2)
+            if rw.max_speed_rad_s is not None:
+                finite_required = prepared_values
             self._wheel_native_prepared = (
                 b"".join(np.asarray(value, dtype="<f8").tobytes() for value in prepared_values)
-                if all(np.all(np.isfinite(value)) for value in prepared_values)
+                if all(np.all(np.isfinite(value)) for value in finite_required)
                 else None
             )
         _, g, max_torque_nm, max_momentum_nms, max_speed_rad_s, viscous_nms, coulomb_nm, j_kg_m2 = cached
@@ -300,10 +309,6 @@ class AttitudeActuator(Actuator):
             self.wheel_momentum_wheels_nms = np.zeros(n_wheels, dtype=float)
 
         wheel_torque_mode_flag = mode_flags.get("wheel_torque_cmd_nm", None)
-        signature = (g.shape, tuple(float(value) for value in g.reshape(-1)))
-        if signature != self._wheel_allocator_signature or self._wheel_allocator_pinv is None:
-            self._wheel_allocator_signature = signature
-            self._wheel_allocator_pinv = np.linalg.pinv(g)
         if wheel_torque_mode_flag is not None:
             tau_cmd = np.array(wheel_torque_mode_flag, dtype=float).reshape(-1)
             if tau_cmd.size != n_wheels:
@@ -321,6 +326,7 @@ class AttitudeActuator(Actuator):
             native_result = reaction_wheel_step(
                 self._wheel_native_prepared, self.wheel_motor_torque_nm,
                 self.wheel_speed_rad_s, tau_cmd, dt_s, torque_tau_s,
+                allow_open_speed=rw.max_speed_rad_s is None,
             )
         if native_result is not None:
             tau_motor_eff = native_result[:n_wheels]

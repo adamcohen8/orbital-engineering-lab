@@ -79,13 +79,21 @@ def apply_itrf2020_station_positions(rows, station_catalog, content, *, apply_sr
     neighboring station, add an SRP eccentricity twice, or use a closed segment.
     Formal errors are retained as metadata, never used to rescale range noise.
     """
+    from sim.observation_contracts import tracking_record_digest
+
     product = parse_itrf2020_slr_ssc(content)
     digest = hashlib.sha256(content).hexdigest()
     result = copy.deepcopy(rows)
     for row in result:
+        if "record_sha256" in row and row["record_sha256"] != tracking_record_digest(row):
+            raise ValueError("Observation record digest mismatch before station update")
         station = station_catalog[row["station_id"]]
         pad, domes = str(station["cdp_pad_id"]), station["domes_id"]
-        epoch = float(row["time_jd_utc"])
+        # CRD's scalar Julian date and precise offset together identify the
+        # coordinate epoch. Applying plate motion at only the rounded date
+        # can select a wrong discontinuity or introduce a deterministic
+        # velocity error.
+        epoch = float(row["time_jd_utc"]) + float(row.get("epoch_offset_s", 0.0)) / 86400.0
         matches = [r for r in product.get(pad, []) if r["domes_id"] == domes and r["start_jd"] <= epoch < r["end_jd"]]
         if len(matches) != 1:
             raise ValueError(f"No unique current ITRF station solution for {row['station_id']}")
@@ -141,6 +149,8 @@ def apply_itrf2020_station_positions(rows, station_catalog, content, *, apply_sr
                     "source_sha256": station["station_identity_source_sha256"],
                     "disposition": "already_in_station_ecef_coordinate",
                 }
+        if "record_sha256" in row:
+            row["record_sha256"] = tracking_record_digest(row)
     return result
 
 

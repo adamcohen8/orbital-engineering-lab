@@ -20,6 +20,7 @@ from sim.analysis.conjunction_probability import (
     collision_probability_2d,
     project_combined_covariance,
     small_object_collision_probability,
+    validate_covariance,
 )
 from sim.analysis.conjunction_workflow import (
     ConjunctionAssessmentError,
@@ -264,6 +265,59 @@ def test_covariance_projection_rejects_non_psd_inputs() -> None:
     bad[0, 0] = -1.0
     with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
         project_combined_covariance(bad, np.eye(6), np.eye(3))
+
+
+@pytest.mark.parametrize("velocity_variance", [0.0, 1.0e-6, 1.0])
+@pytest.mark.parametrize("correlation", [1.0 + 2.0**-19, 2.0])
+def test_invalid_position_correlation_rejected_before_combination(velocity_variance, correlation) -> None:
+    k = 2.0**-42
+    first = np.diag([k, k, k, velocity_variance, 0.0, 0.0])
+    first[0, 1] = first[1, 0] = correlation * k
+    # The sum has a positive definite plane even though the first input is invalid.
+    second = np.diag([2 * k, 2 * k, 0.0, 0.0, 0.0, 0.0])
+    with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
+        ConjunctionObject.from_mapping({
+            "object_id": "A",
+            "initial_state_eci_km_km_s": [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+            "covariance_eci_km_at_tca": first.tolist(),
+            "hard_body_radius_m": 1.0,
+        })
+    with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
+        project_combined_covariance(second, first, np.eye(3))
+
+
+@pytest.mark.parametrize("correlation", [0.5, 1.0 - 2.0**-40, 1.0])
+def test_valid_position_block_is_independent_of_velocity_scale(correlation) -> None:
+    k = 2.0**-48
+    first = np.diag([k, k, k, 0.0, 0.0, 0.0])
+    first[0, 2] = first[2, 0] = correlation * k
+    second = np.diag([k, k, k, 0.0, 0.0, 0.0])
+    for variance in (0.0, 1.0, 2.0**32):
+        first[5, 5] = variance
+        result = project_combined_covariance(first, second, np.eye(3)[[2, 0, 1]])
+        expected = [[2 * k, correlation * k], [correlation * k, 2 * k]]
+        np.testing.assert_array_equal(result["encounter_plane_covariance_km2"], expected)
+
+
+def test_cartesian_covariance_preserves_small_valid_variances() -> None:
+    matrix = np.diag([1.0e-200] * 3 + [1.0e200] * 3)
+    np.testing.assert_array_equal(validate_covariance(matrix, dimension=6), matrix)
+
+
+def test_cartesian_covariance_checks_joint_modes_and_zero_variances() -> None:
+    # Pairwise bounds alone miss a negative eigenvalue in this small block.
+    matrix = np.diag([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    matrix[3:, 3:] = (1.75 * np.eye(3) - 0.75) * 1.0e-18
+    with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
+        validate_covariance(matrix, dimension=6)
+    matrix[3:, 3:] = 0.0
+    matrix[0, 4] = matrix[4, 0] = 1.0e-20
+    with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
+        validate_covariance(matrix, dimension=6)
+    matrix[4, 4] = 1.0e-40
+    matrix[4, 0] = 0.0
+    with pytest.raises(ConjunctionProbabilityError, match="symmetric"):
+        validate_covariance(matrix, dimension=6)
 
 
 @pytest.mark.parametrize("scale", [1.0e-6, 1.0, 1.0e4])

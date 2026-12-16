@@ -25,7 +25,7 @@ NRLMSISE-00 implementation retain their upstream licenses and provenance in
 
 `src/planetary.rs` is a separate Rust force plan for body-centered J2000 states.
 It prepares gravity and atmosphere rotations, normalized static harmonics
-through degree 20, bounded exponential/log-density tables, cubic Hermite
+through degree 80 in the Mars-qualified path, bounded exponential/log-density tables, cubic Hermite
 ephemerides, drag, SRP and differential external gravity. RK4/RKF78/DOPRI5
 stages stay in Rust; there is no Python mirror or stage callback. Earth
 `ForcePlan` codes/layouts/bindings are unchanged. Python owns configuration,

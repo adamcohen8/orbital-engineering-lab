@@ -31,6 +31,18 @@ def main(argv: list[str] | None = None) -> int:
         if name == "run-continuous":
             command.add_argument("--output-dir", type=Path, required=True)
             command.add_argument("--append", action="store_true")
+    revise = commands.add_parser("revise-continuous")
+    revise.add_argument("problem", type=Path)
+    revise.add_argument("--output-dir", type=Path, required=True)
+    revise.add_argument("--parent-sha256", required=True)
+    revise.add_argument("--reason", required=True)
+    inspect = commands.add_parser("issued-continuous")
+    inspect.add_argument("evidence_dir", type=Path)
+    inspect.add_argument("--index", type=int)
+    compare = commands.add_parser("events-continuous")
+    compare.add_argument("problem", type=Path)
+    compare.add_argument("--station-id", required=True)
+    compare.add_argument("--times-s", type=float, nargs="+", required=True)
     batch = commands.add_parser("batch-continuous")
     batch.add_argument("problem", type=Path)
     batch.add_argument("--output", type=Path, required=True)
@@ -45,11 +57,25 @@ def main(argv: list[str] | None = None) -> int:
             from sim.pro_tracking_od.continuous import replay_continuous_tracking_od, run_continuous_tracking_od
             from sim.pro_tracking_od.continuous import validate_problem as validate_continuous
 
-            if args.command == "replay-continuous":
+            if args.command == "issued-continuous":
+                from sim.pro_tracking_od.revisions import issued_solution
+
+                payload = issued_solution(args.evidence_dir, args.index)
+            elif args.command == "replay-continuous":
                 payload = replay_continuous_tracking_od(args.evidence_dir, args.output_dir)
             else:
                 problem = json.loads(args.problem.read_text())
-                if args.command == "batch-continuous":
+                if args.command == "revise-continuous":
+                    from sim.pro_tracking_od.continuous import revise_continuous_tracking_od
+
+                    payload = revise_continuous_tracking_od(
+                        problem, args.output_dir, parent_sha256=args.parent_sha256, reason=args.reason
+                    )
+                elif args.command == "events-continuous":
+                    from sim.estimation.orbit_od_maneuvers import compare_tracking_events
+
+                    payload = compare_tracking_events(problem, station_id=args.station_id, times_s=args.times_s)
+                elif args.command == "batch-continuous":
                     from sim.pro_tracking_od.batch import fit_tracking_batch
 
                     payload = fit_tracking_batch(problem, output_path=args.output)

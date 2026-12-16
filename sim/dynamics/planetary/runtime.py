@@ -57,7 +57,7 @@ def initial_truth(obj, environment):
 class PlanetaryDynamics:
     resource_model = None
 
-    def __init__(self, environment, obj, settings, attitude_settings=None):
+    def __init__(self, environment, obj, settings, attitude_settings=None, detailed_forces=None):
         self.environment = environment
         self.mu_km3_s2 = environment.gravity.mu_km3_s2
         specs = obj.specs
@@ -69,6 +69,7 @@ class PlanetaryDynamics:
             drag_area_m2=specs.get("drag_area_m2", 0.0),
             cr=specs.get("cr", 0.0),
             srp_area_m2=specs.get("srp_area_m2", 0.0),
+            detailed_forces=detailed_forces,
             numeric_backend=settings.get("numeric_backend", "rust"),
         )
         self.orbit_propagator = PlanetaryPropagator(plan, settings)
@@ -152,7 +153,7 @@ class PlanetaryDynamics:
         return result
 
 
-def create_runtime(object_id, obj, cfg, environment=None):
+def create_runtime(object_id, obj, cfg, environment=None, *, detailed_forces=None):
     from sim.runtime.models import AgentRuntime
 
     from .preparation import prepare_environment
@@ -176,7 +177,11 @@ def create_runtime(object_id, obj, cfg, environment=None):
         orbit_controller=None,
         attitude_controller=None,
         dynamics=PlanetaryDynamics(
-            environment, obj, dict(cfg.simulator.dynamics.get("orbit", {})), attitude_settings
+            environment,
+            obj,
+            dict(cfg.simulator.dynamics.get("orbit", {})),
+            attitude_settings,
+            detailed_forces=detailed_forces,
         ),
         knowledge_base=None,
         bridge=None,

@@ -1,0 +1,12 @@
+{
+  "model": "mro120d_static",
+  "coefficients": "jgmro_120d_sha.tab",
+  "label": "jgmro_120d_sha.lbl",
+  "frame_id": "MRO120D_MARS",
+  "coefficients_sha256": "00c3a2fada7bdfb8022962752b1226be1de21ea469f9e88af5d8dc47d23883bd",
+  "label_sha256": "e8df779f9170653f78c7dd967c3a1a1a9928c25b732d614b6238d114ca271426",
+  "source": "https://pds-geosciences.wustl.edu/mro/mro-m-rss-5-sdp-v1/mrors_1xxx/data/shadr/",
+  "doi": "10.17189/1519521",
+  "reference": "Konopliv et al. MRO120D, JGMRO_120D_SHA, MRO radio tracking derived gravity field",
+  "limits": "Static degree/order 2-120 field. MRO120D's Konopliv orientation is admitted explicitly; seasonal polar-cap J3 correction and tides are not applied. This is a force-model reference, not a mission acceptance claim."
+}

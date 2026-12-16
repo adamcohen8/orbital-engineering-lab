@@ -57,14 +57,24 @@ def _unpacked(value: bytes) -> np.ndarray:
 
 def reaction_wheel_step(
     prepared: bytes, motor_torque: np.ndarray, omega: np.ndarray,
-    command: np.ndarray, dt_s: float, torque_tau_s: float,
+    command: np.ndarray, dt_s: float, torque_tau_s: float, *, allow_open_speed: bool = False,
 ) -> np.ndarray | None:
     """Advance maintained motor/friction/saturation dynamics in one call."""
-    function = getattr(_extension(), "control_reaction_wheel_step_packed", None)
+    try:
+        native = _extension()
+    except RuntimeError:
+        if allow_open_speed:
+            return None  # This configuration previously used NumPy without a wheel.
+        raise
+    if allow_open_speed and not getattr(native, "CONTROL_WHEEL_OPTIONAL_SPEED", False):
+        return None
+    function = getattr(native, "control_reaction_wheel_step_packed", None)
     if function is None:
         return None
-    return _unpacked(function(prepared + _packed(motor_torque, omega, command),
-                              int(command.size), float(dt_s), float(torque_tau_s)))
+    data = prepared + _packed(motor_torque, omega, command)
+    if allow_open_speed:
+        return _unpacked(function(data, int(command.size), float(dt_s), float(torque_tau_s), True))
+    return _unpacked(function(data, int(command.size), float(dt_s), float(torque_tau_s)))
 
 
 def project_sequence(controls: np.ndarray, max_norm: float) -> np.ndarray:

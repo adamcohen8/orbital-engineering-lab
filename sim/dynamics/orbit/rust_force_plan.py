@@ -56,6 +56,7 @@ from sim.rust_environment_backend import (
     try_create_environment_context,
     try_create_force_context,
 )
+from sim.utils.file_version import stage_versions, version_sha256
 
 _FRAME_FIELDS = tuple(field.name for field in fields(FrameContext))
 _SCALAR_TYPES = (str, bool, int, float, datetime)
@@ -208,6 +209,59 @@ def _resource_signature(path) -> tuple:
     return (str(path), *version)
 
 
+def _stage_resource_paths(env, de440_path):
+    paths = {
+        os.path.expanduser(str(value))
+        for key, value in env.items()
+        if str(key).endswith("eop_path") and value not in (None, "")
+    }
+    if de440_path is not None:
+        paths.add(str(de440_path))
+    return sorted(paths)
+
+
+class HistoryResources:
+    """Guard one synchronous history. Never put this object in a cached plan."""
+
+    def __init__(self):
+        self.versions = None
+        self.files = {}
+        self.bound = False
+        self.weather = None
+        self.spice = None
+
+    def prepare(self, paths):
+        if os.name != "posix" or not all(map(os.path.isabs, paths)):
+            return
+        versions = tuple(map(_resource_signature, paths))
+        # Leave missing or unused files to the ordinary force-specific policy.
+        if all(version[1] is not None for version in versions):
+            self.versions = versions
+
+    def bind(self):
+        self.files.update((v[0], v[1:]) for v in self.versions)
+        self.bound = True
+        self.verify()
+
+    def stages(self):
+        # An ineligible nested call must not inherit an enclosing snapshot.
+        scope = stage_versions(self.files if self.bound else None)
+        return self.spice.stages(scope) if self.spice is not None else scope
+
+    def verify(self):
+        if self.weather is not None and self.weather.signature is not None:
+            path, *version = self.weather.signature
+            self.files[path] = tuple(version)
+        if self.spice is not None:
+            self.spice.verify()
+        digests = []
+        for path, version in self.files.items():
+            if _resource_signature(path)[1:] != version:
+                raise RuntimeError(f"ONP resource changed during native history: {path}")
+            digests.append((path, version_sha256(path, version)))
+        return tuple(sorted(digests))
+
+
 def _table_signature(values) -> tuple:
     array = np.asarray(values)
     # The harmonic and nutation tables repeatedly use these exact native
@@ -309,7 +363,19 @@ def _prepared_frame(propagator, env, model_key, path_key, native_context):
     return prepared
 
 
-def make_plan(propagator, state, t_s, env, ctx):
+def _two_body_stage(_time, _state):
+    # Compatibility callback for scalar steps and older wheels.
+    return [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] + [0.0] * 10
+
+
+def history_options(callback, context):
+    """Only bypass the original no-op. A wrapped stage must still run."""
+    if callback is _two_body_stage and getattr(context, "SUPPORTS_TWO_BODY_HISTORY", False):
+        return {"two_body": True}
+    return {}
+
+
+def make_plan(propagator, state, t_s, env, ctx, history=None):
     """Return immutable Rust plan inputs and an authoritative stage callback."""
 
     codes = native_force_plan_codes(propagator, env)
@@ -349,7 +415,9 @@ def make_plan(propagator, state, t_s, env, ctx):
         # These ordered zonal forces have no stage environment dependencies.
         # Rust still evaluates all four state derivatives at every RK4 step.
         force_context = _native_force_context(propagator, codes, scalars, shadow, dims, tables, ctx)
-        empty_stage = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] + [0.0] * 10
+        if not codes:
+            return codes, scalars, shadow, dims, tables, _two_body_stage, force_context
+        empty_stage = _two_body_stage(None, None)
         return codes, scalars, shadow, dims, tables, lambda _time, _state: empty_stage, force_context
     stage_env_cache = {}
     # Rust owns the repeated arithmetic only. Resource loading, EOP coverage,
@@ -357,6 +425,13 @@ def make_plan(propagator, state, t_s, env, ctx):
     # Python preparation closure.
     native_env = dict(env)
     native_env["_rust_numeric_backend"] = "rust"
+    if history is not None and 2 in codes and any(
+        key in env for key in ("nrlmsise00_sw_path", "msis_sw_path", "msis86_sw_path", "jacchia70_sw_path")
+    ):
+        from sim.dynamics.orbit.space_weather_data import _HistoryWeather
+
+        history.weather = _HistoryWeather()
+        native_env["_history_sw_table"] = history.weather
     ephemeris_mode = str(env.get("ephemeris_mode", "analytic_enhanced") or "analytic_enhanced").strip().lower()
     has_bodies = 3 in codes or 4 in codes or 5 in codes
     # Drag can need the Sun for local solar time even without radiation
@@ -377,6 +452,20 @@ def make_plan(propagator, state, t_s, env, ctx):
             env.get("density_frame_model", env.get("drag_frame_model", "simple")),
         )))
     )
+    de440_path = None
+    if need_de440:
+        raw_path = env.get("de440_coeff_path")
+        de440_path = default_de440_coeff_path() if raw_path is None else _resolve_path(str(raw_path))
+    # Bracket native coefficient and frame construction, including the base
+    # forces in a precision plan. Keep arbitrary Python providers live.
+    if history is not None and not any(callable(v) for v in env.values()):
+        if ephemeris_mode in {"spice", "spiceypy"} and env.get("spice_kernels") is not None:
+            from sim.dynamics.orbit.spice import KernelHistory
+
+            if KernelHistory.supports(env["spice_kernels"]):
+                history.spice = KernelHistory(history.files, env["spice_kernels"])
+                native_env["_kernel_history"] = history.spice
+        history.prepare(_stage_resource_paths(env, de440_path))
     native_environment_context = _configure_native_environment_context(
         propagator, env, need_de440=need_de440,
     ) if (has_bodies or need_native_frame or need_de440) else None
@@ -401,10 +490,6 @@ def make_plan(propagator, state, t_s, env, ctx):
         )
         native_env["_prepared_density_frame"] = density_frame
     prepared_frames = set(frame for frame in (harmonic_frame, drag_frame, density_frame) if frame is not None)
-    de440_path = None
-    if need_de440:
-        raw_path = env.get("de440_coeff_path")
-        de440_path = default_de440_coeff_path() if raw_path is None else _resolve_path(str(raw_path))
     de440_signature = _resource_signature(de440_path) if de440_path is not None else None
     eop_paths = tuple(sorted({str(env[key]) for key in (
         "spherical_harmonics_eop_path", "drag_eop_path", "density_eop_path", "de440_eop_path", "eop_path",
@@ -507,7 +592,7 @@ def make_plan(propagator, state, t_s, env, ctx):
     try:
         native_stage = try_native_stage_context(
             propagator, codes, scalars, env, native_env, native_environment_context,
-            harmonic_frame, drag_frame, density_frame, de440_path, stage_inputs,
+            harmonic_frame, drag_frame, density_frame, de440_path, stage_inputs, history,
         )
     except (TypeError, ValueError):
         # Unsupported snapshot metadata retains the reference adapter and its
@@ -516,8 +601,11 @@ def make_plan(propagator, state, t_s, env, ctx):
     if any(code > 8 for code in codes):
         from sim.dynamics.orbit.rust_precision_force_plan import wrap_stages
         return codes, scalars, shadow, dims, tables, wrap_stages(
-            native_stage if native_stage is not None else stage_inputs, propagator.plugins, env, ctx,
+            native_stage if native_stage is not None else stage_inputs, propagator.plugins,
+            native_env if history is not None and history.spice is not None else env, ctx,
+            history=history if history is not None and history.bound else None,
             immutable_resources=(tuple(eop_paths)+((str(de440_path),) if de440_path else ())
                                  if native_stage is not None and 2 not in codes
+                                 and (history is None or history.spice is None)
                                  and env.get("_precision_immutable_sampled",False) else None)), force_context
     return codes, scalars, shadow, dims, tables, native_stage if native_stage is not None else stage_inputs, force_context

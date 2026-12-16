@@ -78,6 +78,7 @@ class ReactionWheelPDController(Controller):
     _allocation: np.ndarray = field(init=False, repr=False)
     _wheel_axes_3xn: np.ndarray = field(init=False, repr=False)
     _wheel_limits_nm: np.ndarray = field(init=False, repr=False)
+    _wheel_limits_lower_nm: np.ndarray = field(init=False, repr=False)
     _kp: np.ndarray = field(init=False, repr=False)
     _kd: np.ndarray = field(init=False, repr=False)
 
@@ -142,12 +143,13 @@ class ReactionWheelPDController(Controller):
         self._allocation = np.linalg.pinv(G)
         self._wheel_axes_3xn = G
         self._wheel_limits_nm = lim
+        self._wheel_limits_lower_nm = -lim
         self._kp = kp
         self._kd = kd
 
     def _allocate_wheel_torque(self, torque_body_cmd: np.ndarray, *, clip: bool = False) -> np.ndarray:
         """Map body torque through the configured reference allocation matrix."""
-        target = -np.array(torque_body_cmd, dtype=float).reshape(3)
+        target = -np.asarray(torque_body_cmd, dtype=float).reshape(3)
         if self.numeric_backend == "rust":
             from sim.rust_control_backend import mat_vec_clip
 
@@ -155,14 +157,14 @@ class ReactionWheelPDController(Controller):
                 return mat_vec_clip(
                     self._allocation,
                     target,
-                    -self._wheel_limits_nm,
+                    self._wheel_limits_lower_nm,
                     self._wheel_limits_nm,
                 )
             from sim.rust_control_backend import mat_vec
 
             return mat_vec(self._allocation, target)
         wheel_torque = self._allocation @ target
-        return np.clip(wheel_torque, -self._wheel_limits_nm, self._wheel_limits_nm) if clip else wheel_torque
+        return np.clip(wheel_torque, self._wheel_limits_lower_nm, self._wheel_limits_nm) if clip else wheel_torque
 
     def set_target(
         self, desired_attitude_quat_bn: np.ndarray, desired_rate_body_rad_s: np.ndarray | None = None

@@ -11,7 +11,7 @@ from sim.dynamics.orbit.frames import (
     normalize_frame_model,
     precession_nutation_rotation_hpop_like,
 )
-from sim.utils.file_version import file_version
+from sim.utils.file_version import check_loaded_version, stage_file_version
 from sim.utils.geodesy import ecef_to_geodetic_deg_km
 
 _BACKEND_PATH = Path(__file__).resolve()
@@ -26,6 +26,7 @@ def _default_coeff_path() -> Path:
 @lru_cache(maxsize=4)
 def _load_coefficients(path: str, version: tuple = ()) -> dict[int, np.ndarray]:
     arr = np.loadtxt(path, delimiter=",", comments="#", skiprows=3)
+    check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 4:
         raise ValueError(f"Unexpected Harris-Priester coefficient shape {arr.shape} from {path}")
     if not np.all(np.isfinite(arr)):
@@ -119,7 +120,7 @@ def harris_priester_density(
     f107 = float(raw_f107)
     if not np.isfinite(f107) or f107 <= 0.0:
         raise ValueError("Harris-Priester F10.7 must be finite and positive.")
-    _, table = _selected_f107_table(coeff_path, f107, file_version(coeff_path))
+    _, table = _selected_f107_table(coeff_path, f107, stage_file_version(coeff_path))
     r_eval = r_sat
     rbpn = None
     frame_model = str(env_local.get("density_frame_model", env_local.get("drag_frame_model", ""))).strip().lower()

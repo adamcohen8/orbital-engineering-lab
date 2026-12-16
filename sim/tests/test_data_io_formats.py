@@ -631,11 +631,12 @@ def _rinex_header(value, label):
     return f"{value:<60}{label}"
 
 
-def test_rinex_observation_values_and_quality_indicators_roundtrip():
+@pytest.mark.parametrize("version", ["3.00", "3.05"])
+def test_rinex_observation_values_and_quality_indicators_roundtrip(version):
     raw = (
         "\n".join(
             [
-                _rinex_header("     3.05           O                   G", "RINEX VERSION / TYPE"),
+                _rinex_header(f"     {version}           O                   G", "RINEX VERSION / TYPE"),
                 _rinex_header("G    2 C1C L1C", "SYS / # / OBS TYPES"),
                 _rinex_header("", "END OF HEADER"),
                 "> 2024 01 01 00 00  0.0000000  0  1",
@@ -645,6 +646,16 @@ def test_rinex_observation_values_and_quality_indicators_roundtrip():
         + "\n"
     )
     value = parse_rinex(raw)
+    assert value.version == version
+    if version == "3.00":
+        for edited in (raw.replace("O                   G", "O                   M"),
+                       raw.replace("O                   G", "N                   G"),
+                       raw.replace("G    2", "E    2").replace("G01", "E01"),
+                       raw.replace(_rinex_header("", "END OF HEADER"),
+                                   _rinex_header(" " * 48 + "UTC", "TIME OF FIRST OBS")
+                                   + "\n" + _rinex_header("", "END OF HEADER"))):
+            with pytest.raises(DataIOError):
+                parse_rinex(edited)
     obs = value.records[0]["satellites"][0]["observations"]["C1C"]
     assert obs == {"value": 20000000, "lli": "1", "ssi": "5"}
     assert parse_rinex(encode_rinex(value).decode()).records == value.records

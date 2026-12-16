@@ -5,7 +5,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from sim.estimation.covariance import correlation_from_covariance, covariance_from_jacobian
+from sim.estimation.covariance import correlation_from_covariance, covariance_from_jacobian, singular_threshold
 from sim.estimation.parameters import ParameterSet
 from sim.estimation.weighting import (
     prepare_covariance_whitener,
@@ -60,11 +60,30 @@ def solve_batch_least_squares(
     prior_covariance_native: np.ndarray | None = None,
     prior_parameter_names: Sequence[str] | None = None,
     jacobian_step_native: Sequence[float] | np.ndarray | None = None,
+    jacobian_scheme: str = "forward",
     residual_batch_fn_native: Callable[[np.ndarray], np.ndarray] | None = None,
     covariance_scale_policy: str = "conservative",
+    rank_rtol: float = 0.0,
+    derivative_tolerance: float | None = None,
 ) -> BatchLeastSquaresResult:
-    """Solve a scaled nonlinear least-squares problem with auditable weighting."""
+    """Solve a scaled nonlinear least-squares problem with auditable weighting.
 
+    Specify jacobian_scheme="central" with explicit native steps to sample
+    both sides of each parameter. A bound that prevents one trial selects
+    the feasible one-sided difference. The default preserves forward steps.
+    An optional derivative_tolerance requires two symmetric stencils at
+    the final fit and rejects unstable data sensitivities before handoff.
+    """
+    if jacobian_scheme not in ("forward", "central"):
+        raise ValueError("jacobian_scheme must be forward or central")
+    central = jacobian_scheme == "central"
+    if central and jacobian_step_native is None:
+        raise ValueError("central differences require jacobian_step_native")
+
+    if derivative_tolerance is not None and (not central or not 0 < derivative_tolerance < 1):
+        raise ValueError("derivative_tolerance requires central differences and a value in (0,1)")
+    if not np.isfinite(rank_rtol) or not 0 <= rank_rtol < 1:
+        raise ValueError("Relative rank tolerance must be in [0, 1).")
     x0_native = parameters.initial_native()
     x0_scaled = parameters.to_scaled(x0_native)
     lower_scaled = parameters.lower_scaled()
@@ -175,6 +194,7 @@ def solve_batch_least_squares(
         robust_loss=loss_key,
         robust_f_scale=float(robust_f_scale),
         jacobian_step_scaled=jacobian_step_scaled,
+        central=central,
         residual_batch_fn=residual_batch_scaled if residual_batch_fn_native is not None else None,
     )
     raw_first = residual_scaled(np.asarray(result.x, dtype=float))
@@ -209,6 +229,7 @@ def solve_batch_least_squares(
             robust_loss=loss_key,
             robust_f_scale=float(robust_f_scale),
             jacobian_step_scaled=jacobian_step_scaled,
+            central=central,
             residual_batch_fn=clipped_batch if residual_batch_fn_native is not None else None,
         )
     x_scaled = np.asarray(result.x, dtype=float)
@@ -227,7 +248,7 @@ def solve_batch_least_squares(
         data_jac = jac_scaled[:data_count][active]
         data_residual = residual[:data_count][active]
         estimated_scale = covariance_scale_policy == "residual"
-        data_dimension = _svd_diagnostics(data_jac)[0] if estimated_scale else len(scale)
+        data_dimension = _svd_diagnostics(data_jac, rank_rtol)[0] if estimated_scale else len(scale)
         residual_dof = len(data_residual) - data_dimension
         insufficient_residual_dof = estimated_scale and residual_dof <= 0
         if not insufficient_residual_dof:
@@ -239,12 +260,12 @@ def solve_batch_least_squares(
                                        jac_scaled[data_count:]))
             try:
                 cov_native = covariance_from_jacobian(effective_jac, np.zeros(len(effective_jac)),
-                                                      scale_policy="absolute") * np.outer(scale, scale)
+                                                      scale_policy="absolute", rank_rtol=rank_rtol) * np.outer(scale, scale)
             except ValueError:
                 pass  # No finite covariance in an unobservable augmented direction.
             try:
                 data_cov_native = covariance_from_jacobian(data_jac, data_residual,
-                    scale_policy=covariance_scale_policy) * np.outer(scale, scale)
+                    scale_policy=covariance_scale_policy, rank_rtol=rank_rtol) * np.outer(scale, scale)
             except ValueError:
                 pass
     diagnostics = _batch_diagnostics(
@@ -263,7 +284,27 @@ def solve_batch_least_squares(
         robust_loss=loss_key,
         robust_f_scale=float(robust_f_scale),
         solver_success=bool(getattr(result, "success", False)),
+        rank_rtol=rank_rtol,
     )
+    if central:
+        diagnostics["jacobian_scheme"] = jacobian_scheme
+        diagnostics["jacobian_step_native"] = step_native.tolist()
+    if derivative_tolerance is not None:
+        from .derivative_checks import check_central_steps
+
+        if np.any(x_scaled - jacobian_step_scaled < lower_scaled) or np.any(
+            x_scaled + jacobian_step_scaled > upper_scaled
+        ):
+            raise ValueError("Cannot verify symmetric steps at a parameter bound")
+        check = check_central_steps(
+            lambda x: data_residual_scaled(x)[~rejected[:data_count]],
+            x_scaled,
+            jacobian_step_scaled,
+            tolerance=derivative_tolerance,
+        )
+        diagnostics["derivative_check"] = check.evidence()
+        if not check.stable:
+            raise ValueError(f"Unstable final data Jacobian: {check.evidence()}")
     unavailable_status = (
         "unavailable_insufficient_residual_dof"
         if insufficient_residual_dof and diagnostics["observability"]["augmented_rank"] == len(x_scaled)
@@ -329,6 +370,7 @@ def _run_least_squares(
     robust_loss: str,
     robust_f_scale: float,
     jacobian_step_scaled: np.ndarray | None = None,
+    central: bool = False,
     residual_batch_fn: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> Any:
     try:
@@ -348,6 +390,7 @@ def _run_least_squares(
             max_nfev=max_nfev,
             xtol=xtol,
             jacobian_step_scaled=jacobian_step_scaled,
+            central=central,
         )
     jacobian = "2-point"
     if jacobian_step_scaled is not None:
@@ -356,38 +399,10 @@ def _run_least_squares(
         def absolute_step_jacobian(x_scaled: np.ndarray) -> np.ndarray:
             x = np.asarray(x_scaled, dtype=float).reshape(-1)
             baseline = np.asarray(residual_fn(x), dtype=float).reshape(-1)
-            if residual_batch_fn is None:
-                columns = []
-                for index, step in enumerate(steps):
-                    direction = 1.0 if x[index] + step <= upper_scaled[index] else -1.0
-                    if direction < 0.0 and x[index] - step < lower_scaled[index]:
-                        raise ValueError("finite-difference step does not fit within parameter bounds")
-                    trial = x.copy()
-                    trial[index] += direction * step
-                    shifted = np.asarray(residual_fn(trial), dtype=float).reshape(-1)
-                    if shifted.shape != baseline.shape:
-                        raise ValueError("finite-difference residual dimension changed")
-                    columns.append((shifted - baseline) / (direction * step))
-                return np.column_stack(columns)
-            trials, widths = [], []
-            for index, step in enumerate(steps):
-                direction = 1.0 if x[index] + step <= upper_scaled[index] else -1.0
-                if direction < 0.0 and x[index] - step < lower_scaled[index]:
-                    raise ValueError("finite-difference step does not fit within parameter bounds")
-                trial = x.copy()
-                trial[index] += direction * step
-                trials.append(trial)
-                widths.append(direction * step)
-            shifted_rows = np.asarray(residual_batch_fn(np.asarray(trials)), dtype=float)
-            if len(shifted_rows) != len(trials):
-                raise ValueError("batched finite-difference residual count changed")
-            columns = []
-            for shifted, width in zip(shifted_rows, widths, strict=True):
-                shifted = np.asarray(shifted, dtype=float).reshape(-1)
-                if shifted.shape != baseline.shape:
-                    raise ValueError("finite-difference residual dimension changed")
-                columns.append((shifted - baseline) / width)
-            return np.column_stack(columns)
+            return _finite_difference_jacobian(
+                residual_fn, x, baseline, steps=steps, lower=lower_scaled,
+                upper=upper_scaled, central=central, batch_fn=residual_batch_fn,
+            )
 
         jacobian = absolute_step_jacobian
     return least_squares(
@@ -422,6 +437,7 @@ def _batch_diagnostics(
     robust_loss: str,
     robust_f_scale: float,
     solver_success: bool,
+    rank_rtol: float,
 ) -> dict[str, Any]:
     parameter_count = int(x_scaled.size)
     if jacobian is None:
@@ -430,8 +446,8 @@ def _batch_diagnostics(
     else:
         augmented_jacobian = np.asarray(jacobian, dtype=float)
         data_jacobian = augmented_jacobian[:data_count]
-    data_rank, data_singular_values, data_condition = _svd_diagnostics(data_jacobian)
-    augmented_rank, augmented_singular_values, augmented_condition = _svd_diagnostics(augmented_jacobian)
+    data_rank, data_singular_values, data_condition = _svd_diagnostics(data_jacobian, rank_rtol)
+    augmented_rank, augmented_singular_values, augmented_condition = _svd_diagnostics(augmented_jacobian, rank_rtol)
     bound_records = []
     for index, name in enumerate(parameters.names):
         tolerance = 1.0e-7 * max(1.0, abs(float(x_scaled[index])))
@@ -534,14 +550,14 @@ def _batch_diagnostics(
     }
 
 
-def _svd_diagnostics(matrix: np.ndarray) -> tuple[int, list[float], float | None]:
+def _svd_diagnostics(matrix: np.ndarray, rank_rtol: float = 0.0) -> tuple[int, list[float], float | None]:
     array = np.asarray(matrix, dtype=float)
     if array.ndim != 2 or array.size == 0 or not np.all(np.isfinite(array)):
         return 0, [], None
     singular_values = np.linalg.svd(array, compute_uv=False)
     if singular_values.size == 0:
         return 0, [], None
-    tolerance = max(array.shape) * np.finfo(float).eps * float(singular_values[0])
+    tolerance = singular_threshold(array.shape, float(singular_values[0]), rank_rtol=rank_rtol)
     rank = int(np.count_nonzero(singular_values > tolerance))
     smallest = float(singular_values[-1])
     condition = None if rank < array.shape[1] else float(singular_values[0] / smallest)
@@ -591,6 +607,7 @@ def _solve_gauss_newton_fallback(
     max_nfev: int,
     xtol: float,
     jacobian_step_scaled: np.ndarray | None = None,
+    central: bool = False,
 ) -> _FallbackResult:
     x = np.clip(np.asarray(x0_scaled, dtype=float), lower_scaled, upper_scaled)
     r = residual_fn(x)
@@ -605,10 +622,16 @@ def _solve_gauss_newton_fallback(
     for _ in range(max(max_nfev - 1, 0)):
         j = _finite_difference_jacobian(
             residual_fn, x, r, steps=jacobian_step_scaled,
-            lower=lower_scaled, upper=upper_scaled,
+            lower=lower_scaled, upper=upper_scaled, central=central,
         )
         last_j = j
-        nfev += x.size if jacobian_step_scaled is not None else 2 * x.size
+        if jacobian_step_scaled is None:
+            nfev += 2 * x.size
+        else:
+            nfev += x.size
+            if central:
+                nfev += int(np.sum((x + jacobian_step_scaled <= upper_scaled)
+                                   & (x - jacobian_step_scaled >= lower_scaled)))
         base_cost = float(np.dot(r, r))
         gradient = j.T @ r
         if float(np.linalg.norm(gradient, ord=np.inf)) <= xtol:
@@ -669,19 +692,42 @@ def _finite_difference_jacobian(
     steps: np.ndarray | None = None,
     lower: np.ndarray | None = None,
     upper: np.ndarray | None = None,
+    central: bool = False,
+    batch_fn: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> np.ndarray:
+    if steps is not None:
+        trials = []
+        pairs = []
+        for idx, step in enumerate(steps):
+            plus = upper is None or x[idx] + step <= upper[idx]
+            minus = lower is None or x[idx] - step >= lower[idx]
+            if not (plus or minus):
+                raise ValueError("finite-difference step does not fit within parameter bounds")
+            first = len(trials)
+            width = step if plus else -step
+            trial = x.copy()
+            trial[idx] += width
+            trials.append(trial)
+            if central and plus and minus:
+                trial = x.copy()
+                trial[idx] -= step
+                trials.append(trial)
+                pairs.append((first, first + 1, 2.0 * step))
+            else:
+                pairs.append((first, None, width))
+        if batch_fn is None:
+            rows = [np.asarray(residual_fn(t), dtype=float).reshape(-1) for t in trials]
+        else:
+            rows = np.asarray(batch_fn(np.asarray(trials)), dtype=float)
+            if len(rows) != len(trials):
+                raise ValueError("batched finite-difference residual count changed")
+        if any(row.shape != r0.shape for row in rows):
+            raise ValueError("finite-difference residual dimension changed")
+        return np.column_stack([
+            (rows[i] - (r0 if j is None else rows[j])) / width for i, j, width in pairs
+        ])
     j = np.zeros((r0.size, x.size), dtype=float)
     for idx in range(x.size):
-        if steps is not None:
-            step = float(steps[idx])
-            if upper is not None and x[idx] + step > upper[idx]:
-                step = -step
-            if lower is not None and x[idx] + step < lower[idx]:
-                raise ValueError("finite-difference step does not fit within parameter bounds")
-            xp = x.copy()
-            xp[idx] += step
-            j[:, idx] = (residual_fn(xp) - r0) / step
-            continue
         step = max(1.0e-6, abs(float(x[idx])) * 1.0e-6)
         xp = x.copy()
         xm = x.copy()

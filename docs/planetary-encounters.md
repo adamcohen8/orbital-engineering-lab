@@ -119,3 +119,8 @@ OEL can import two local Mars Climate Database v6.2 ASCII exports. Select the sa
 ```sh
 python -m sim.rocket.mars_climate thermodynamics.txt winds.txt --output "$run_dir/site_column.json"
 ```
+
+For portable encounter problems, prefix a planetary resource path with
+`@problem/` to resolve it relative to the encounter JSON, as in
+`independent_handoffs.json`. The usual input-root checks apply.
+Plain scenario paths retain their existing workspace rules.

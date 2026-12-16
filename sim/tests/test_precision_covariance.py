@@ -175,6 +175,72 @@ def test_slr_local_model_preserves_precise_epoch_and_maintained_owners(monkeypat
     np.testing.assert_array_equal(calls[0][0],state)
 
 
+def test_precision_slr_covariance_keeps_sub_jd_epochs_separate(monkeypatch):
+    from sim.pro_tracking_od import precision_slr as slr
+
+    epoch = 2460000.5
+    captured = {}
+
+    class Model:
+        earth_radiation = False
+        epoch_jd_utc = epoch
+        radiation_model = "cannonball"
+        mu_km3_s2 = 398600.4418
+        eop_path = "pinned-eop"
+
+    class Predictor:
+        def __init__(self, model, times):
+            self.model = model
+            self.times = np.asarray(times)
+            self.propagator = SimpleNamespace(propagate=lambda state, *_args: np.asarray(state, dtype=float))
+            self.environment = {}
+            captured["predictor_times"] = self.times.copy()
+
+        def predict(self, state, srp, *, ecom_coefficients_km_s2=None):
+            return np.tile(np.asarray(state, dtype=float), (len(self.times), 1))
+
+    def forecast(solution, *, model, times_s, process_noise_joint_covariance):
+        captured["forecast_times"] = np.asarray(times_s)
+        return {
+            "records": [
+                {"state_eci_km_km_s": [7000.0 + i, 0.0, 0.0, 0.0, 7.5, 0.0]}
+                for i in range(len(times_s))
+            ]
+        }
+
+    def project(forecast, *, measurement_jacobians, observation_covariance, epoch_indices):
+        captured["epoch_indices"] = np.asarray(epoch_indices)
+        return {"covariance": [[1.0]]}
+
+    monkeypatch.setattr(slr, "PrecisionOrbitPredictor", Predictor)
+    monkeypatch.setattr(slr, "forecast_precision_covariance", forecast)
+    monkeypatch.setattr(slr, "precision_slr_range_km", lambda row, state, **_kwargs: float(state[0]))
+    monkeypatch.setattr(slr, "project_precision_covariance", project)
+    rows = [
+        {
+            "time_jd_utc": epoch + 1.0,
+            "epoch_offset_s": offset,
+            "epoch_event": 2,
+            "station_metadata": {"ecef_km": [6378.137, 0.0, 0.0]},
+            "measurement_id": f"slr:{index}",
+            "observed_two_way_range_km": 7000.0,
+        }
+        for index, offset in enumerate((0.0, 2.0e-6))
+    ]
+    solution = {
+        "initial_state_eme2000_km_km_s": [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0],
+        "srp_cr_area_mass_m2_kg": 0.12,
+    }
+    result = slr.precision_slr_covariance(
+        solution, model=Model(), rows=rows, observation_covariance=np.eye(2)
+    )
+
+    np.testing.assert_allclose(captured["predictor_times"], [86400.0, 86400.000002], rtol=0.0, atol=1.0e-12)
+    np.testing.assert_allclose(captured["forecast_times"], [86400.0, 86400.000002], rtol=0.0, atol=1.0e-12)
+    np.testing.assert_array_equal(captured["epoch_indices"], [0, 1])
+    assert result["predicted_range_km"] == [7000.0, 7000.0]
+
+
 def test_precision_slr_covariance_forwards_fitted_earth_radiation(monkeypatch):
     from sim.pro_tracking_od import precision_slr as slr
 

@@ -2,18 +2,17 @@
 
 from __future__ import annotations
 
-import threading
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 
+from sim.dynamics.orbit.spice import _POOL_LOCK as _LOCK
+
 from .common import read_bytes, source_receipt, temporary_path
 from .contracts import AttitudeHistory, DataIOError, Trajectory
 from .time import at, format_time
-
-_LOCK = threading.RLock()
 
 
 @contextmanager

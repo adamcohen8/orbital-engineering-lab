@@ -39,8 +39,14 @@ def parse_rinex(raw: str) -> RinexDocument:
     if not lines or len(lines[0]) < 61 or lines[0][60:].strip() != "RINEX VERSION / TYPE":
         raise DataIOError("Missing fixed-column RINEX version/type header.")
     version, file_type = lines[0][:9].strip(), lines[0][20:21]
-    if version not in {"3.02", "3.03", "3.04", "3.05"} or file_type not in {"O", "N"}:
-        raise DataIOError("Supported RINEX profiles are 3.02..3.05 observation or navigation.")
+    gps_300 = version == "3.00" and file_type == "O" and lines[0][40:41] == "G"
+    gps_legacy = version in {"2.10", "2.11"} and file_type == "N" and lines[0][40:41] in (" ", "G")
+    if file_type not in {"O", "N"} or (
+        not gps_legacy and not gps_300 and version not in {"3.02", "3.03", "3.04", "3.05"}
+    ):
+        raise DataIOError(
+            "Supported RINEX profiles are 3.02..3.05 observation or navigation, 3.00 GPS observation, and 2.10/2.11 GPS navigation."
+        )
     end = next((i for i, line in enumerate(lines) if line[60:].strip() == "END OF HEADER"), None)
     if end is None or end > 10_000:
         raise DataIOError("Missing or oversized RINEX header.")
@@ -70,6 +76,8 @@ def parse_rinex(raw: str) -> RinexDocument:
                 "Non-GPS/mixed RINEX observation files require an explicit TIME OF FIRST OBS time system."
             )
         time_scale = "GPS"
+    if gps_300 and (set(types) != {"G"} or time_scale != "GPS"):
+        raise DataIOError("RINEX 3.00 requires GPS-only observations in GPS time.")
     records, i, previous_epoch = [], end + 1, None
     while i < len(lines):
         if not lines[i].strip():
@@ -158,21 +166,36 @@ def parse_rinex(raw: str) -> RinexDocument:
                 }
             )
         else:
-            if line[0:1] not in {"G", "E"} or len(line) < 23 or i + 7 >= len(lines):
+            start, indent = (22, 3) if gps_legacy else (23, 4)
+            if len(line) < start or i + 7 >= len(lines):
                 raise DataIOError("Navigation profile accepts complete eight-line GPS/Galileo ephemeris records.")
-            sat = line[:3]
-            parts = line[3:23].split()
-            if len(parts) != 6 or not sat[1:].isdigit():
+            if gps_legacy:
+                prn = line[:2].strip()
+                if not prn.isdigit() or not 1 <= int(prn) <= 32:
+                    raise DataIOError("Invalid GPS PRN in legacy navigation record.")
+                sat = f"G{int(prn):02d}"
+                parts = line[2:start].split()
+            else:
+                sat = line[:3]
+                parts = line[3:start].split()
+            if len(parts) != 6 or sat[0] not in "GE" or not sat[1:].isdigit():
                 raise DataIOError("Invalid RINEX navigation epoch/identifier.")
-            y, m, d, h, minute, seconds = map(int, parts)
+            y, m, d, h, minute = map(int, parts[:5])
+            if gps_legacy:
+                if not 0 <= y < 100:
+                    raise DataIOError("Invalid legacy navigation year")
+                y += 1900 if y >= 80 else 2000
+            seconds = int(float(parts[5]))
+            if seconds != float(parts[5]):
+                raise DataIOError("Navigation epoch must be an integral second")
             epoch_text = f"{y:04}-{m:02}-{d:02}T{h:02}:{minute:02}:{seconds:02}"
             parse_time(epoch_text, "GPS")
-            clock = [_number(line[23 + 19 * j : 42 + 19 * j]) for j in range(3)]
+            clock = [_number(line[start + 19 * j : start + 19 * (j + 1)]) for j in range(3)]
             orbit = []
             for row in lines[i + 1 : i + 8]:
-                if row[:4].strip():
+                if row[:indent].strip():
                     raise DataIOError("Malformed RINEX navigation continuation.")
-                orbit.extend(_number(row[4 + 19 * j : 23 + 19 * j]) for j in range(4))
+                orbit.extend(_number(row[indent + 19 * j : indent + 19 * (j + 1)]) for j in range(4))
             if any(value is None for value in clock):
                 raise DataIOError("Navigation clock coefficients must be present.")
             records.append({"satellite": sat, "epoch": epoch_text, "clock_coefficients": clock, "orbit_fields": orbit})
@@ -190,6 +213,37 @@ def parse_rinex(raw: str) -> RinexDocument:
 
 def read_rinex(path):
     return parse_rinex(read_text(path))
+
+
+def read_rinex_clocks(path, *, time_system):
+    """Satellite clock bias from GPS-aligned RINEX CLK AS records."""
+    origin = parse_time("1980-01-06T00:00:00", "GPS").tai_seconds
+    lines = read_text(path).splitlines()
+    if not lines or lines[0][20:21] != "C" or time_system != "GPS":
+        raise DataIOError("Expected a GPS time RINEX clock file")
+    result = {}
+    header = True
+    for line in lines:
+        if header:
+            if "TIME SYSTEM ID" in line and line.split()[0] != "GPS":
+                raise DataIOError("Incompatible clock time system")
+            if "END OF HEADER" in line:
+                header = False
+        elif line.startswith(("AS G", "AS E")):
+            _, sat, y, m, d, h, minute, second, n, value, *_ = line.split()
+            t = (
+                parse_time(f"{int(y):04}-{int(m):02}-{int(d):02}T{int(h):02}:{int(minute):02}:00", "GPS").tai_seconds
+                - origin
+                + float(second)
+            )
+            samples = result.setdefault(sat, [])
+            v = float(value.replace("D", "E"))
+            if int(n) < 1 or not 0 <= float(second) < 60 or not np.isfinite(v) or (samples and samples[-1][0] >= t):
+                raise DataIOError("Invalid or unordered satellite clock")
+            samples.append((t, v))
+    if not result:
+        raise DataIOError("Missing satellite clock records")
+    return result
 
 
 def encode_rinex(document: RinexDocument) -> bytes:
@@ -221,12 +275,17 @@ def encode_rinex(document: RinexDocument) -> bytes:
                     raise DataIOError("RINEX navigation field width overflow.")
                 return encoded
 
-            lines.append(
-                f"{record['satellite']} {y:4d} {m:02} {d:02} {int(h):02} {int(minute):02} {int(float(seconds)):02}"
-                + "".join(field(v) for v in record["clock_coefficients"])
-            )
+            if document.version in ("2.10", "2.11"):
+                prefix = f"{int(record['satellite'][1:]):2d} {y % 100:02d} {m:2d} {d:2d} {int(h):2d} {int(minute):2d}{float(seconds):5.1f}"
+                indent = "   "
+            else:
+                prefix = (
+                    f"{record['satellite']} {y:4d} {m:02} {d:02} {int(h):02} {int(minute):02} {int(float(seconds)):02}"
+                )
+                indent = "    "
+            lines.append(prefix + "".join(field(v) for v in record["clock_coefficients"]))
             for start in range(0, 28, 4):
-                lines.append("    " + "".join(field(v) for v in record["orbit_fields"][start : start + 4]))
+                lines.append(indent + "".join(field(v) for v in record["orbit_fields"][start : start + 4]))
         else:
             raise DataIOError("Unknown RINEX document type.")
     raw = "\n".join(lines) + "\n"

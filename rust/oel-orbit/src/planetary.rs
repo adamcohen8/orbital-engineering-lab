@@ -331,47 +331,113 @@ pub(crate) struct Harmonics {
     m: usize,
     c: Vec<f64>,
     s: Vec<f64>,
+    // Fully normalized coefficients are retained for the high-degree Moon
+    // path.  Converting C/S to the historical unnormalized solid-harmonic
+    // basis loses the high-order terms to factorial underflow at high degree.
+    normalized: bool,
 }
 impl Harmonics {
-    pub(crate) fn new(n: usize, m: usize, mut c: Vec<f64>, mut s: Vec<f64>) -> Result<Self, String> {
-        if n > 20
+    pub(crate) fn new(n: usize, m: usize, c: Vec<f64>, s: Vec<f64>) -> Result<Self, String> {
+        // Additional planetary fields retain their established 20x20
+        // contract. The body-centered Mars path opts into the larger table
+        // through `new_for_center` below.
+        Self::new_with_limit(n, m, c, s, 20, false)
+    }
+
+    pub(crate) fn new_for_center(
+        center: i64,
+        n: usize,
+        m: usize,
+        c: Vec<f64>,
+        s: Vec<f64>,
+    ) -> Result<Self, String> {
+        // Mars's MRO120D solution retains the historical unnormalized
+        // degree-120 path.  A custom Moon PDS SHA field may use the bounded
+        // degree-1200 path; above degree 120 it is evaluated directly in the
+        // fully normalized basis for numerical stability.
+        // Other primary bodies retain the 20x20 native envelope.
+        let limit = if center == 499 { 120 } else if center == 301 { 1200 } else { 20 };
+        let normalized = center == 301 && n > 120;
+        Self::new_with_limit(n, m, c, s, limit, normalized)
+    }
+
+    fn new_with_limit(
+        n: usize,
+        m: usize,
+        mut c: Vec<f64>,
+        mut s: Vec<f64>,
+        max_degree: usize,
+        normalized: bool,
+    ) -> Result<Self, String> {
+        if n > max_degree
             || m > n
             || c.len() != (n + 1) * (m + 1)
             || s.len() != c.len()
             || !finite(&c)
             || !finite(&s)
         {
-            return Err(
-                "planetary harmonics require finite normalized degree/order 0..20 arrays".into(),
-            );
+            return Err(format!(
+                "planetary harmonics require finite normalized degree/order 0..{max_degree} arrays"
+            ));
         }
-        for degree in 0..=n {
-            for order in 0..=degree.min(m) {
-                let mut ratio = 1.;
-                for k in (degree - order + 1)..=(degree + order) {
-                    ratio /= k as f64;
+        if !normalized {
+            for degree in 0..=n {
+                for order in 0..=degree.min(m) {
+                    // The squared normalization can underflow before its
+                    // square root is taken for high orders. Preserve the
+                    // original operation order through degree 80, then form
+                    // the root directly.
+                    let multiplier = if order == 0 { 1. } else { 2. };
+                    let factor = multiplier * (2 * degree + 1) as f64;
+                    let factors = (degree - order + 1)..=(degree + order);
+                    let normalization = if degree <= 80 {
+                        let mut ratio = 1.;
+                        for k in factors {
+                            ratio /= k as f64;
+                        }
+                        (factor * ratio).sqrt()
+                    } else {
+                        factors.fold(factor.sqrt(), |acc, k| acc / (k as f64).sqrt())
+                    };
+                    let i = degree * (m + 1) + order;
+                    c[i] *= normalization;
+                    s[i] *= normalization;
                 }
-                let normalization =
-                    ((if order == 0 { 1. } else { 2. }) * (2 * degree + 1) as f64 * ratio).sqrt();
-                let i = degree * (m + 1) + order;
-                c[i] *= normalization;
-                s[i] *= normalization;
             }
         }
-        Ok(Self { n, m, c, s })
+        Ok(Self { n, m, c, s, normalized })
     }
     pub(crate) fn acceleration(&self, r: [f64; 3], rotation: Matrix, mu: f64, radius: f64) -> [f64; 3] {
         if self.n < 2 {
             return [0.; 3];
         }
+        if self.normalized {
+            return self.acceleration_normalized(r, rotation, mu, radius);
+        }
         let q = mv(rotation, r).map(|v| v / radius);
         let q2 = q.iter().map(|v| v * v).sum::<f64>();
+        let qnorm = q2.sqrt();
+        // The recurrence stores homogeneous solid harmonics.  At large
+        // radii, q^n can overflow before the final q^(-n-2) factor restores
+        // the small far-field contribution.  Evaluate in the unit direction
+        // for that regime, preserving the same derivative identity while
+        // keeping all intermediate values bounded.
+        // The degree-120 recurrence can overflow from its polynomial factors
+        // even at modest exterior radii. Unit-direction scaling preserves the
+        // analytic derivative identity and keeps the MRO120D path finite.
+        let scaled = self.n > 80 || qnorm > 100.0;
+        let recurrence_q = if scaled { q.map(|v| v / qnorm) } else { q };
+        let recurrence_q2 = if scaled { 1.0 } else { q2 };
         let mut h = vec![[[0.; 2]; 4]; (self.n + 1) * (self.m + 1)];
         let stride = self.m + 1;
         h[0][0][0] = 1.;
         for n in 1..=self.n {
             if n <= self.m {
-                h[n * stride + n] = multiply_xy(h[(n - 1) * stride + n - 1], q, (2 * n - 1) as f64);
+                h[n * stride + n] = multiply_xy(
+                    h[(n - 1) * stride + n - 1],
+                    recurrence_q,
+                    (2 * n - 1) as f64,
+                );
             }
             let m = n - 1;
             if m <= self.m {
@@ -380,7 +446,7 @@ impl Harmonics {
                 let mut out = prior;
                 for i in 0..4 {
                     for j in 0..2 {
-                        out[i][j] *= scale * q[2];
+                        out[i][j] *= scale * recurrence_q[2];
                     }
                 }
                 for j in 0..2 {
@@ -399,13 +465,19 @@ impl Harmonics {
                     for i in 0..4 {
                         for j in 0..2 {
                             out[i][j] =
-                                (b * q[2] * prev[i][j] - c * q2 * older[i][j]) / denominator;
+                                (b * recurrence_q[2] * prev[i][j]
+                                    - c * recurrence_q2 * older[i][j])
+                                    / denominator;
                         }
                     }
                     for axis in 0..3 {
                         for j in 0..2 {
-                            out[axis + 1][j] += ((if axis == 2 { b * prev[0][j] } else { 0. })
-                                - c * 2. * q[axis] * older[0][j])
+                            out[axis + 1][j] += ((if axis == 2 {
+                                b * prev[0][j]
+                            } else {
+                                0.
+                            })
+                                - c * 2. * recurrence_q[axis] * older[0][j])
                                 / denominator;
                         }
                     }
@@ -415,18 +487,165 @@ impl Harmonics {
         }
         let mut gradient = [0.; 3];
         for n in 2..=self.n {
-            let radial = q2.powf(-(n as f64 + 0.5));
+            let radial = if scaled {
+                qnorm.powf(-(n as f64 + 2.0))
+            } else {
+                q2.powf(-(n as f64 + 0.5))
+            };
             for m in 0..=self.m.min(n) {
                 let i = n * stride + m;
                 let value = self.c[i] * h[i][0][0] + self.s[i] * h[i][0][1];
                 for axis in 0..3 {
                     let derivative = self.c[i] * h[i][axis + 1][0] + self.s[i] * h[i][axis + 1][1];
-                    gradient[axis] +=
-                        radial * (derivative - (2 * n + 1) as f64 / q2 * q[axis] * value);
+                    let radial_derivative = if scaled {
+                        derivative - (2 * n + 1) as f64 * recurrence_q[axis] * value
+                    } else {
+                        derivative - (2 * n + 1) as f64 / q2 * q[axis] * value
+                    };
+                    gradient[axis] += radial * radial_derivative;
                 }
             }
         }
         mtv(rotation, gradient).map(|v| v * mu / radius.powi(2))
+    }
+
+    // Evaluate fully normalized coefficients directly.  The legacy body
+    // path above uses homogeneous solid harmonics and an explicit
+    // normalization conversion; that conversion is well-conditioned through
+    // degree 120 but underflows at the high orders present in GRGM900C and
+    // GRGM1200A.  This recurrence mirrors the Python normalized HPOP kernel,
+    // keeping the Legendre values bounded and avoiding factorial products.
+    fn acceleration_normalized(
+        &self,
+        r_eci: [f64; 3],
+        rotation: Matrix,
+        mu: f64,
+        radius: f64,
+    ) -> [f64; 3] {
+        let r = mv(rotation, r_eci);
+        let [x, y, z] = r;
+        let distance_squared = x * x + y * y + z * z;
+        if distance_squared <= 0.0 {
+            return [0.; 3];
+        }
+        let distance = distance_squared.sqrt();
+        let xy_squared = x * x + y * y;
+        let xy = xy_squared.sqrt();
+        let (sin_lat, cos_lat) = if xy_squared < 1.0e-8 * distance_squared {
+            (z / distance, xy / distance)
+        } else {
+            let latitude = (z / distance).asin();
+            (latitude.sin(), latitude.cos())
+        };
+        let longitude = if xy == 0.0 { 0.0 } else { y.atan2(x) };
+        let mut cos_m = vec![0.0; self.m + 1];
+        let mut sin_m = vec![0.0; self.m + 1];
+        for order in 0..=self.m {
+            cos_m[order] = (order as f64 * longitude).cos();
+            sin_m[order] = (order as f64 * longitude).sin();
+        }
+
+        // Only the preceding two degree rows are needed.  This keeps each
+        // force evaluation at O(n*m) work with O(m) scratch storage.
+        let mut p = vec![vec![0.0; self.m + 1]; 3];
+        let mut dp = vec![vec![0.0; self.m + 1]; 3];
+        p[0][0] = 1.0;
+        let mut radial_derivative = 0.0;
+        let mut latitude_derivative = 0.0;
+        let mut longitude_derivative = 0.0;
+        let mut polar_y_derivative = 0.0;
+        let stride = self.m + 1;
+        for degree in 0..=self.n {
+            let row = degree % 3;
+            p[row].fill(0.0);
+            dp[row].fill(0.0);
+            if degree == 0 {
+                p[row][0] = 1.0;
+            }
+            if degree == 1 && self.m >= 1 {
+                let sqrt_three = 3.0_f64.sqrt();
+                p[row][1] = sqrt_three * cos_lat;
+                dp[row][1] = -sqrt_three * sin_lat;
+            } else if degree >= 2 && degree <= self.m {
+                let scale = ((2 * degree + 1) as f64 / (2 * degree) as f64).sqrt();
+                let previous = p[(degree + 2) % 3][degree - 1];
+                let previous_derivative = dp[(degree + 2) % 3][degree - 1];
+                p[row][degree] = scale * cos_lat * previous;
+                dp[row][degree] = scale
+                    * (cos_lat * previous_derivative - sin_lat * previous);
+            }
+            if degree >= 1 && degree - 1 <= self.m {
+                let order = degree - 1;
+                let scale = (2 * degree + 1) as f64;
+                let previous = p[(degree + 2) % 3][order];
+                let previous_derivative = dp[(degree + 2) % 3][order];
+                p[row][order] = scale.sqrt() * sin_lat * previous;
+                dp[row][order] = scale.sqrt()
+                    * (cos_lat * previous + sin_lat * previous_derivative);
+            }
+            if degree >= 2 {
+                let prior = (degree + 2) % 3;
+                let prior_two = (degree + 1) % 3;
+                for order in 0..=self.m.min(degree - 2) {
+                    let a = ((2 * degree + 1) as f64
+                        / ((degree - order) * (degree + order)) as f64)
+                        .sqrt();
+                    let b = (2 * degree - 1) as f64;
+                    let c = (((degree + order - 1) * (degree - order - 1)) as f64
+                        / (2 * degree - 3) as f64)
+                        .sqrt();
+                    let previous = p[prior][order];
+                    let previous_derivative = dp[prior][order];
+                    let older_derivative = dp[prior_two][order];
+                    p[row][order] = a * (b.sqrt() * sin_lat * previous - c * p[prior_two][order]);
+                    dp[row][order] = a
+                        * (b.sqrt() * sin_lat * previous_derivative
+                            + b.sqrt() * cos_lat * previous
+                            - c * older_derivative);
+                }
+            }
+            if degree < 2 {
+                continue;
+            }
+            let radius_power = (radius / distance).powi(degree as i32);
+            let radial_scale = (-mu / distance_squared) * radius_power * (degree as f64 + 1.0);
+            let angular_scale = (mu / distance) * radius_power;
+            let mut radial_sum = 0.0;
+            let mut latitude_sum = 0.0;
+            let mut longitude_sum = 0.0;
+            for order in 0..=self.m.min(degree) {
+                let i = degree * stride + order;
+                let amplitude = self.c[i] * cos_m[order] + self.s[i] * sin_m[order];
+                radial_sum += p[row][order] * amplitude;
+                latitude_sum += dp[row][order] * amplitude;
+                longitude_sum += order as f64
+                    * p[row][order]
+                    * (self.s[i] * cos_m[order] - self.c[i] * sin_m[order]);
+            }
+            radial_derivative += radial_sum * radial_scale;
+            latitude_derivative += latitude_sum * angular_scale;
+            longitude_derivative += longitude_sum * angular_scale;
+            if xy == 0.0 && self.m >= 1 {
+                let i = degree * stride + 1;
+                polar_y_derivative += dp[row][1] * self.s[i] * angular_scale;
+            }
+        }
+        let a_body = if xy == 0.0 {
+            [
+                -sin_lat * latitude_derivative / distance,
+                -sin_lat * polar_y_derivative / distance,
+                sin_lat * radial_derivative,
+            ]
+        } else {
+            let common = radial_derivative / distance
+                - z * latitude_derivative / (distance_squared * xy);
+            [
+                common * x - longitude_derivative * y / xy_squared,
+                common * y + longitude_derivative * x / xy_squared,
+                radial_derivative * z / distance + xy * latitude_derivative / distance_squared,
+            ]
+        };
+        mtv(rotation, a_body)
     }
 }
 
@@ -652,7 +871,13 @@ impl Plan {
             gravity: Rotation::new(gravity)?,
             air: Rotation::new(air)?,
             atmosphere: Atmosphere::new(atmosphere)?,
-            harmonics: Harmonics::new(dims.0, dims.1, coefficients.0, coefficients.1)?,
+            harmonics: Harmonics::new_for_center(
+                center,
+                dims.0,
+                dims.1,
+                coefficients.0,
+                coefficients.1,
+            )?,
             ephemeris: Ephemeris::new(ephemeris)?,
         };
         if result.s[9] == 1. && result.atmosphere.kind == 0 {
@@ -989,6 +1214,151 @@ mod tests {
         assert!(a[0].abs() > 1e-8);
         assert!(a[1].abs() > 1e-8);
     }
+
+    #[test]
+    fn degree_eighty_harmonic_gradient_is_finite() {
+        let n = 80;
+        let stride = n + 1;
+        let mut c = vec![0.; stride * stride];
+        let mut s = vec![0.; stride * stride];
+        c[n * stride + n] = 2.5e-8;
+        s[n * stride + n] = -1.7e-8;
+        let h = Harmonics::new_for_center(499, n, n, c, s).unwrap();
+        for r in [
+            [4000., 100., 200.],
+            [0., 0., 4000.],
+            [-4000., 1., 500.],
+            [1.0e8, 1.0e4, 2.0e4],
+        ] {
+            let a = h.acceleration(
+                r,
+                [1., 0., 0., 0., 1., 0., 0., 0., 1.],
+                42828.,
+                3397.,
+            );
+            assert!(finite(&a));
+        }
+        let too_large = vec![0.; 122 * 122];
+        assert!(Harmonics::new_for_center(499, 121, 121, too_large.clone(), too_large).is_err());
+        let degree_eighty = vec![0.; stride * stride];
+        assert!(Harmonics::new(n, n, degree_eighty.clone(), degree_eighty.clone()).is_err());
+        assert!(Harmonics::new_for_center(301, n, n, degree_eighty.clone(), degree_eighty).is_ok());
+        let too_large_moon = vec![0.; 1202 * 1202];
+        assert!(Harmonics::new_for_center(301, 1201, 1201, too_large_moon.clone(), too_large_moon).is_err());
+    }
+
+    #[test]
+    fn degree_120_sectorial_term_matches_equatorial_radial_derivative() {
+        let n = 120;
+        let size = (n + 1) * (n + 1);
+        let mut c = vec![0.; size];
+        c[size - 1] = 1e-8;
+        let h = Harmonics::new_for_center(499, n, n, c, vec![0.; size]).unwrap();
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        // At longitude and latitude zero P_nn^2 is twice (2n+1)
+        // times the product of odd/even integers through 2n.
+        let p2 = (1..=n).fold(2. * (2 * n + 1) as f64, |v, i| {
+            v * (2 * i - 1) as f64 / (2 * i) as f64
+        });
+        let expected = -(n as f64 + 1.) * p2.sqrt() * 1e-8;
+        let a = h.acceleration([1., 0., 0.], identity, 1., 1.);
+        assert!((a[0] / expected - 1.).abs() < 2e-13);
+        assert_eq!([a[1], a[2]], [0., 0.]);
+        for r in [5., 50., 100., 1e8] {
+            assert!(finite(&h.acceleration([r, 0., 0.], identity, 1., 1.)));
+        }
+    }
+
+    #[test]
+    fn moon_degree_120_420_and_1200_sectorial_terms_are_finite() {
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        for n in [120, 420, 1200] {
+            let size = (n + 1) * (n + 1);
+            let mut c = vec![0.; size];
+            c[size - 1] = 1e-8;
+            let h = Harmonics::new_for_center(301, n, n, c, vec![0.; size]).unwrap();
+            for r in [[1., 0., 0.], [5., 0., 0.], [50., 0., 0.], [1e8, 0., 0.]] {
+                assert!(finite(&h.acceleration(r, identity, 1., 1.)));
+            }
+        }
+    }
+
+    #[test]
+    fn moon_degree_1200_sectorial_term_is_stable_and_matches_radial_derivative() {
+        let n = 1200;
+        let size = (n + 1) * (n + 1);
+        let mut c = vec![0.; size];
+        c[size - 1] = 1e-8;
+        let h = Harmonics::new_for_center(301, n, n, c, vec![0.; size]).unwrap();
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        // Fully normalized P_nn at the equator.  Keeping this expression in
+        // the test makes the high-degree result independent of the legacy
+        // unnormalized solid-harmonic conversion.
+        let pnn = (2. * (2 * n + 1) as f64 * (1..=n).fold(1.0, |v, i| {
+            v * (2 * i - 1) as f64 / (2 * i) as f64
+        }))
+        .sqrt();
+        let expected = -(n as f64 + 1.) * pnn * 1e-8;
+        let a = h.acceleration([1., 0., 0.], identity, 1., 1.);
+        assert!((a[0] / expected - 1.).abs() < 2e-12);
+        assert_eq!([a[1], a[2]], [0., 0.]);
+        for r in [
+            [1., 0., 0.],
+            [1., 1., 0.],
+            [0., 0., 1.],
+            [5., 0., 0.],
+            [50., 0., 0.],
+            [1e8, 1e4, 2e4],
+        ] {
+            let a = h.acceleration(r, identity, 1., 1.);
+            assert!(finite(&a));
+        }
+    }
+
+    #[test]
+    fn moon_normalized_degree_121_zero_padding_is_continuous_at_120() {
+        // The legacy degree-120 evaluator converts normalized coefficients to
+        // its solid-harmonic basis.  The degree-121 Moon evaluator retains
+        // those same normalized coefficients and uses the stable recurrence.
+        // With an explicitly zero degree-121 row, both paths must agree,
+        // including the m=1 transverse gradient at exact poles.
+        let n120 = 120;
+        let n121 = 121;
+        let stride120 = n120 + 1;
+        let stride121 = n121 + 1;
+        let mut c120 = vec![0.; stride120 * stride120];
+        let mut s120 = vec![0.; stride120 * stride120];
+        for degree in 2..=n120 {
+            c120[degree * stride120] = 2.0e-9 / (degree as f64 + 1.0);
+            c120[degree * stride120 + 1] = -3.0e-9 / (degree as f64 + 2.0);
+            s120[degree * stride120 + 1] = 4.0e-9 / (degree as f64 + 3.0);
+            c120[degree * stride120 + degree] = 1.0e-10 / (degree as f64 + 1.0);
+        }
+        let mut c121 = vec![0.; stride121 * stride121];
+        let mut s121 = vec![0.; stride121 * stride121];
+        for degree in 0..=n120 {
+            for order in 0..=degree {
+                c121[degree * stride121 + order] = c120[degree * stride120 + order];
+                s121[degree * stride121 + order] = s120[degree * stride120 + order];
+            }
+        }
+        let old = Harmonics::new_for_center(301, n120, n120, c120, s120).unwrap();
+        let stable = Harmonics::new_for_center(301, n121, n121, c121, s121).unwrap();
+        let identity = [1., 0., 0., 0., 1., 0., 0., 0., 1.];
+        for r in [
+            [1800., 100., 50.],
+            [0., 0., 1800.],
+            [0., 0., -1800.],
+        ] {
+            let a_old = old.acceleration(r, identity, 4902.8, 1738.);
+            let a_stable = stable.acceleration(r, identity, 4902.8, 1738.);
+            for axis in 0..3 {
+                let scale = a_old[axis].abs().max(a_stable[axis].abs()).max(1e-30);
+                assert!((a_old[axis] - a_stable[axis]).abs() / scale < 2e-10);
+            }
+        }
+    }
+
     #[test]
     fn no_forces_are_silently_dropped() {
         assert!(plan(false)

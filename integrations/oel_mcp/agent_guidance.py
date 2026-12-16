@@ -159,7 +159,7 @@ def workflow_routes(tool_ids: Iterable[str]) -> dict:
              "inspect_execution", "reconcile_run", "run_events",
          ))),
         ("od_productization", "Emit bounded OD state products",
-         lambda tool: any(token in tool for token in (
+         lambda tool: tool != "oel.diagnose_od_covariance.v1" and any(token in tool for token in (
              "od_product", "state_product", "stateproduct", "covariance",
              "emit_sequential", "emit_relative", "materialize_sequential", "materialize_relative",
          ))),

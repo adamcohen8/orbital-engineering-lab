@@ -35,11 +35,11 @@ pub fn schwarzschild_acceleration(state: [f64; 6], mu_km3_s2: f64) -> Result<[f6
         return Err("Schwarzschild requires a finite state and positive finite mu".to_owned());
     }
     let position = [state[0], state[1], state[2]];
-    let velocity = [state[3], state[4], state[5]];
     let radius = norm(position);
     if radius <= 0.0 {
         return Err("Schwarzschild requires a positive geocentric radius".to_owned());
     }
+    let velocity = [state[3], state[4], state[5]];
     let v2 = dot(velocity, velocity);
     let rv = dot(position, velocity);
     let scale = mu_km3_s2 / (SPEED_OF_LIGHT_KM_S * SPEED_OF_LIGHT_KM_S * radius.powi(3));
@@ -117,6 +117,7 @@ fn harmonic_normalizations(degree: usize) -> Arc<[f64]> {
 }
 
 /// Body solid harmonics without gradient work; same recurrence and normalization.
+#[cfg(test)]
 pub(crate) fn solid_harmonics_values(position: [f64; 3], degree: usize) -> Vec<(f64, f64)> {
     let count = (degree + 1) * (degree + 1);
     let mut h = vec![Complex::default(); count];
@@ -147,6 +148,39 @@ pub(crate) fn solid_harmonics_values(position: [f64; 3], degree: usize) -> Vec<(
             (normalized.re, normalized.im)
         })
         .collect()
+}
+
+/// Evaluate the degree-four body harmonics without allocating temporary
+/// vectors.  Solid-Earth tides always use degree four, and this keeps the
+/// exact recurrence and normalization order of [`solid_harmonics_values`]
+/// while moving its two short-lived heap allocations to the stack.
+pub(crate) fn solid_harmonics_values_degree4(position: [f64; 3]) -> [(f64, f64); 25] {
+    const DEGREE: usize = 4;
+    let mut h = [Complex::default(); 25];
+    let index = |n: usize, m: usize| n * (DEGREE + 1) + m;
+    let [x, y, z] = position;
+    let r2 = dot(position, position);
+    h[0] = Complex::new(1.0, 0.0);
+    for m in 0..=DEGREE {
+        if m > 0 {
+            h[index(m, m)] = Complex::new(x, y)
+                .mul(h[index(m - 1, m - 1)])
+                .scale((2 * m - 1) as f64);
+        }
+        if m < DEGREE {
+            h[index(m + 1, m)] = h[index(m, m)].scale((2 * m + 1) as f64 * z);
+        }
+        for n in (m + 2)..=DEGREE {
+            let first = h[index(n - 1, m)].scale((2 * n - 1) as f64 * z);
+            let second = h[index(n - 2, m)].scale((n + m - 1) as f64 * r2);
+            h[index(n, m)] = first.sub(second).scale(1.0 / (n - m) as f64);
+        }
+    }
+    let normalizations = harmonic_normalizations(DEGREE);
+    std::array::from_fn(|index| {
+        let normalized = h[index].scale(normalizations[index]);
+        (normalized.re, normalized.im)
+    })
 }
 
 /// Evaluate normalized solid harmonics and their Cartesian gradients.
@@ -754,3 +788,16 @@ fn earth_radiation_integrate<const ALBEDO: bool, const INFRARED: bool, const UNI
 #[cfg(test)]
 #[path = "earth_radiation_reference_tests.rs"]
 mod earth_radiation_reference_tests;
+
+#[cfg(test)]
+mod solid_harmonic_tests {
+    use super::{solid_harmonics_values, solid_harmonics_values_degree4};
+
+    #[test]
+    fn degree_four_stack_kernel_is_bitwise_identical() {
+        for position in [[1.0, 0.0, 0.0], [0.31, -0.72, 0.58], [-0.8, 0.2, 0.53]] {
+            let dynamic = solid_harmonics_values(position, 4);
+            assert_eq!(dynamic.as_slice(), &solid_harmonics_values_degree4(position));
+        }
+    }
+}

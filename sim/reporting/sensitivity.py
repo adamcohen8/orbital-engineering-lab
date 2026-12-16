@@ -417,6 +417,10 @@ def build_sensitivity_report_payload(
         runs.append(
             {
                 "iteration": idx,
+                "case_id": prepared_run.get("case_id"),
+                "campaign_sha256": prepared_run.get("campaign_sha256"),
+                "study_sha256": prepared_run.get("study_sha256"),
+                "case_seed": prepared_run.get("case_seed"),
                 "status": status,
                 "error": str(completed_run.get("error", "") or ""),
                 "parameter_path": prepared_run.get("parameter_path"),
@@ -488,6 +492,11 @@ def build_sensitivity_report_payload(
         "sensitivity_method": sensitivity_method,
         "seed": int(cfg.analysis.sensitivity.seed),
     }
+    campaign_plan = dict(dict(cfg.to_dict().get("metadata", {}) or {}).get("campaign_preparation", {}) or {})
+    if campaign_plan.get("schema") == "oel.campaign.preparation.v1":
+        reproducibility["campaign_sha256"] = str(campaign_plan.get("campaign_sha256", ""))
+        reproducibility["study_sha256"] = str(campaign_plan.get("study_sha256", ""))
+        reproducibility["case_count"] = int(campaign_plan.get("case_count", len(runs)) or 0)
     agg = {
         "generated_utc": reproducibility["generated_utc"],
         "config_path": str(Path(config_path).resolve()),

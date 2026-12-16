@@ -80,6 +80,12 @@ _EXPORTS = {
     "discover_review_products": "sim.review.discovery",
     "ANALYSIS_PRODUCT_DISCOVERY_SCHEMA": "sim.review.analysis_products",
     "discover_analysis_product": "sim.review.analysis_products",
+    "OD_ENGINEER_REVIEW_SCHEMA": "sim.review.od_engineer",
+    "build_engineer_review": "sim.review.od_engineer",
+    "describe_engineer_review": "sim.review.od_engineer",
+    "render_engineer_review": "sim.review.od_engineer",
+    "review_solution": "sim.review.od_engineer",
+    "verify_engineer_review": "sim.review.od_engineer",
 }
 
 # Imaging is intentionally omitted from generated public exports. Discover
@@ -87,22 +93,24 @@ _EXPORTS = {
 # source install retains the typed capability without leaving public imports
 # that cannot resolve in the exported runtime.
 if importlib.util.find_spec("sim.imaging") is not None:
-    _EXPORTS.update({
-        "derive_imaging": "sim.review.imaging",
-        "query_imaging": "sim.review.imaging",
-        "query_imaging_map": "sim.review.imaging",
-        "plot_imaging_map": "sim.review.imaging",
-        "write_imaging_inspection": "sim.review.imaging",
-        "query_imaging_fleet": "sim.review.imaging",
-        "analyze_fleet_windows": "sim.review.imaging",
-        "analyze_fleet_variants": "sim.review.imaging",
-        "evaluate_imaging_point": "sim.review.imaging",
-        "validate_imaging_request": "sim.review.imaging",
-        "validate_imaging_map_request": "sim.review.imaging",
-        "derive_imaging_intervals": "sim.review.imaging",
-        "query_imaging_intervals": "sim.review.imaging",
-        "plot_imaging_intervals": "sim.review.imaging",
-    })
+    _EXPORTS.update(
+        {
+            "derive_imaging": "sim.review.imaging",
+            "query_imaging": "sim.review.imaging",
+            "query_imaging_map": "sim.review.imaging",
+            "plot_imaging_map": "sim.review.imaging",
+            "write_imaging_inspection": "sim.review.imaging",
+            "query_imaging_fleet": "sim.review.imaging",
+            "analyze_fleet_windows": "sim.review.imaging",
+            "analyze_fleet_variants": "sim.review.imaging",
+            "evaluate_imaging_point": "sim.review.imaging",
+            "validate_imaging_request": "sim.review.imaging",
+            "validate_imaging_map_request": "sim.review.imaging",
+            "derive_imaging_intervals": "sim.review.imaging",
+            "query_imaging_intervals": "sim.review.imaging",
+            "plot_imaging_intervals": "sim.review.imaging",
+        }
+    )
 
 __all__ = list(_EXPORTS)
 

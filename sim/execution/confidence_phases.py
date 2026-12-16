@@ -21,8 +21,11 @@ from sim.config import scenario_config_from_dict
 from sim.execution.confidence_campaign import file_digest
 from sim.execution.confidence_continuity import (
     compare_states,
+    consume_filtered_estimate_bundle,
+    make_filtered_estimate_bundle,
     make_state_bundle,
     negotiate_state,
+    validate_filtered_estimate_bundle,
     validate_state_bundle,
 )
 from sim.interchange.completed_runs import build_completed_run_state_product
@@ -37,6 +40,11 @@ build_continuity_state = make_state_bundle
 check_continuity_state = validate_state_bundle
 negotiate_continuity_state = negotiate_state
 compare_continuity_states = compare_states
+# Estimate products are exposed through the phase façade as well as their
+# focused owner so linked studies do not grow a second handoff contract.
+build_filtered_estimate = make_filtered_estimate_bundle
+check_filtered_estimate = validate_filtered_estimate_bundle
+consume_filtered_estimate = consume_filtered_estimate_bundle
 
 
 class PhaseError(RuntimeError):

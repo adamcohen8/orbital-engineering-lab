@@ -5,7 +5,8 @@
 //! Frequency tables 6.5a/b/c are transcribed from Orekit 13.1.7 (Apache-2.0);
 //! see NOTICE.txt for attribution.
 
-use crate::perturbations::{solid_harmonics_values, tidal_acceleration_fixed};
+use crate::precision_forces::solid_harmonics_values_degree4;
+use crate::perturbations::tidal_acceleration_fixed;
 
 const ARCSEC: f64 = std::f64::consts::PI / 648000.0;
 const LOVE: [(usize, usize, f64, f64, f64); 7] = [
@@ -183,7 +184,7 @@ pub fn coefficients(
     let mut s = [0.0; 25];
     for (label, body, gm) in [("Sun", sun_fixed, sun_mu), ("Moon", moon_fixed, moon_mu)] {
         let distance = body_distance(body, label, radius_km)?;
-        let h = solid_harmonics_values(body.map(|x| x / distance), 4);
+        let h = solid_harmonics_values_degree4(body.map(|x| x / distance));
         for (n, m, kr, ki, kp) in LOVE {
             // Python's scalar ** uses libm pow for integer powers, too.
             let scale = gm / mu * (radius_km / distance).powf((n + 1) as f64) / (2 * n + 1) as f64;

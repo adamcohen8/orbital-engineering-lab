@@ -510,6 +510,9 @@ class OrbitPropagator:
     acceleration_mode: str = "off"
     numeric_backend: str = "rust"
     last_numeric_path: str | None = field(default=None, init=False)
+    last_history_resource_sha256: tuple[tuple[str, str], ...] = field(
+        default=(), init=False, repr=False, compare=False
+    )
     _rkf78_h_next: float | None = field(default=None, init=False, repr=False)
     _rkf78_last_t_s: float | None = field(default=None, init=False, repr=False)
     _acceleration_enabled_cache: bool | None = field(default=None, init=False, repr=False)
@@ -684,9 +687,15 @@ class OrbitPropagator:
         Zero stride retains only the final state; positive stride includes the
         initial state, requested samples and the final state.
         """
+        self.last_history_resource_sha256 = ()
         if self.numeric_backend != "rust" or self.integrator != "rk4" or self.model != "two_body" or self.state_frame != "eci":
             return None
-        from sim.dynamics.orbit.rust_force_plan import make_plan, native_force_plan_codes
+        from sim.dynamics.orbit.rust_force_plan import (
+            HistoryResources,
+            history_options,
+            make_plan,
+            native_force_plan_codes,
+        )
         from sim.rust_orbit_backend import _command, _state, native_harmonic_degree_limit
 
         if native_force_plan_codes(self, env) is None:
@@ -697,12 +706,16 @@ class OrbitPropagator:
             harmonic = env.get("_compiled_spherical_harmonics_terms")
             if harmonic is None or not harmonic.all_normalized or harmonic.n_max > native_harmonic_degree_limit():
                 return None
-        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx)
+        history = HistoryResources()
+        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
         function = getattr(force_context, "fixed_history", None)
         if function is None:
             return None
-        raw = function(_state(x_eci), float(t_s), float(dt_s), steps, sample_stride,
-                       _command(command_accel_eci_km_s2), stage_callback)
+        with history.stages():
+            raw = function(_state(x_eci), float(t_s), float(dt_s), steps, sample_stride,
+                           _command(command_accel_eci_km_s2), stage_callback,
+                           **history_options(stage_callback, force_context))
+            self.last_history_resource_sha256 = history.verify()
         self.last_numeric_path = "rust_native_force_plan_history"
         return np.frombuffer(raw, dtype="<f8").copy().reshape(-1, 6)
 
@@ -717,9 +730,15 @@ class OrbitPropagator:
         start times preserve nested decimal simulation-clock semantics; without
         them this numerical API advances one cumulative local clock.
         """
+        self.last_history_resource_sha256 = ()
         if self.numeric_backend != "rust" or self.integrator != "rk4" or self.model != "two_body" or self.state_frame != "eci":
             return None
-        from sim.dynamics.orbit.rust_force_plan import make_plan, native_force_plan_codes
+        from sim.dynamics.orbit.rust_force_plan import (
+            HistoryResources,
+            history_options,
+            make_plan,
+            native_force_plan_codes,
+        )
         from sim.rust_orbit_backend import _command, _state, native_harmonic_degree_limit
 
         if native_force_plan_codes(self, env) is None:
@@ -730,7 +749,8 @@ class OrbitPropagator:
             harmonic = env.get("_compiled_spherical_harmonics_terms")
             if harmonic is None or not harmonic.all_normalized or harmonic.n_max > native_harmonic_degree_limit():
                 return None
-        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx)
+        history = HistoryResources()
+        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
         function = getattr(force_context, "sampled_history", None)
         if not callable(function):
             return None
@@ -745,16 +765,19 @@ class OrbitPropagator:
             times = np.asarray(step_times, dtype="<f8").reshape(-1)
         ends = [int(value) for value in sample_ends]
         from sim.dynamics.orbit.rust_precision_force_plan import immutable_sampled_stages
-        stage_callback = immutable_sampled_stages(self, stage_callback, np.asarray(x_eci,dtype=float), times, widths, ends)
-        density_callback = getattr(stage_callback, "_simple_drag_density_callback", None)
-        if (callable(density_callback) and not getattr(stage_callback, "native_preparation", False)
-                and callable(getattr(force_context, "supports_simple_drag_stages", None))):
-            raw = function(_state(x_eci), times.tobytes(), widths.tobytes(), ends,
-                           _command(command_accel_eci_km_s2), density_callback, True,
-                           getattr(stage_callback, "_simple_drag_jd_utc_start", None))
-        else:
-            raw = function(_state(x_eci), times.tobytes(), widths.tobytes(), ends,
-                           _command(command_accel_eci_km_s2), stage_callback)
+        with history.stages():
+            stage_callback = immutable_sampled_stages(self, stage_callback, np.asarray(x_eci,dtype=float), times, widths, ends)
+            density_callback = getattr(stage_callback, "_simple_drag_density_callback", None)
+            if (callable(density_callback) and not getattr(stage_callback, "native_preparation", False)
+                    and callable(getattr(force_context, "supports_simple_drag_stages", None))):
+                raw = function(_state(x_eci), times.tobytes(), widths.tobytes(), ends,
+                               _command(command_accel_eci_km_s2), density_callback, True,
+                               getattr(stage_callback, "_simple_drag_jd_utc_start", None))
+            else:
+                raw = function(_state(x_eci), times.tobytes(), widths.tobytes(), ends,
+                               _command(command_accel_eci_km_s2), stage_callback,
+                               **history_options(stage_callback, force_context))
+            self.last_history_resource_sha256 = history.verify()
         self.last_numeric_path = "rust_native_force_plan_sampled_history"
         return np.frombuffer(raw, dtype="<f8").copy().reshape(len(ends) + 1, 6)
 
@@ -767,15 +790,17 @@ class OrbitPropagator:
         Return states and per-interval diagnostics. The caller commits adaptive
         state only as its ordinary lifecycle consumes each interval.
         """
+        self.last_history_resource_sha256 = ()
         if (self.numeric_backend != "rust" or self.integrator not in {"rkf78", "adaptive", "dopri5"}
                 or self.model != "two_body" or self.state_frame != "eci"):
             return None
-        from sim.dynamics.orbit.rust_force_plan import immutable_builtin_plan_signature, make_plan
+        from sim.dynamics.orbit.rust_force_plan import HistoryResources, immutable_builtin_plan_signature, make_plan
         from sim.rust_orbit_backend import _command, _state
 
         if immutable_builtin_plan_signature(self, env, ctx) is None:
             return None
-        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx)
+        history = HistoryResources()
+        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
         function = getattr(force_context, "sampled_adaptive_history", None)
         if not callable(function):
             return None
@@ -785,11 +810,13 @@ class OrbitPropagator:
         widths = np.asarray(step_widths, dtype="<f8").reshape(-1)
         times = np.asarray(step_times, dtype="<f8").reshape(-1)
         ends = [int(value) for value in sample_ends]
-        raw, infos = function(
-            _state(x_eci), times.tobytes(), widths.tobytes(), ends,
-            _command(command_accel_eci_km_s2), float(self.adaptive_atol), float(self.adaptive_rtol),
-            h_init, "dopri5" if self.integrator == "dopri5" else "rkf78", stage_callback,
-        )
+        with history.stages():
+            raw, infos = function(
+                _state(x_eci), times.tobytes(), widths.tobytes(), ends,
+                _command(command_accel_eci_km_s2), float(self.adaptive_atol), float(self.adaptive_rtol),
+                h_init, "dopri5" if self.integrator == "dopri5" else "rkf78", stage_callback,
+            )
+            self.last_history_resource_sha256 = history.verify()
         return (np.frombuffer(raw, dtype="<f8").copy().reshape(len(ends) + 1, 6),
                 np.frombuffer(infos, dtype="<f8").copy().reshape(len(widths), 8))
 

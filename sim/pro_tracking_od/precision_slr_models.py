@@ -174,8 +174,11 @@ class PrecisionSlrObservationModel:
                     or not np.isfinite(value) or abs(value) > .01):
                 raise ValueError("Fixed residual station biases require four-character IDs and finite values within10m")
             self.fixed_station_range_biases_km[station] = float(value)
-        self.times, self.indices = np.unique([(r["time_jd_utc"]-model.epoch_jd_utc)*86400.
-                                             for r in rows], return_inverse=True)
+        self.times, self.indices = np.unique([
+            (float(r["time_jd_utc"])-model.epoch_jd_utc)*86400.
+            +float(r.get("epoch_offset_s", 0.0))
+            for r in rows
+        ], return_inverse=True)
         self.predictor = PrecisionOrbitPredictor(model, self.times)
         self.rows = apply_solid_earth_station_tides(rows, environment=self.predictor.environment,
             eop_path=model.eop_path, tide_system=station_tide_system)
@@ -191,26 +194,31 @@ class PrecisionSlrObservationModel:
             self.identity.update(fixed_residual_station_range_biases_km=dict(sorted(self.fixed_station_range_biases_km.items())),
                 station_bias_uncertainty="not_included_conditional_on_declared_constants")
 
-    def range_km(self, row, state):
+    def range_km(self, row, state, *, state_at_precise_epoch=False):
         model, predictor = self.model, self.predictor
-        time = (row["time_jd_utc"]-model.epoch_jd_utc)*86400.
+        epoch_offset = float(row.get("epoch_offset_s", 0.0))
+        time = (float(row["time_jd_utc"])-model.epoch_jd_utc)*86400.
+        if state_at_precise_epoch:
+            time += epoch_offset
         environment = {**predictor.environment, "jd_utc_start": row["time_jd_utc"]}
 
         def local(offset):
-            dt = float(offset)+row["epoch_offset_s"]
-            com = predictor.propagator.propagate(state, dt, time, np.zeros(3),
+            relative = float(offset)
+            propagation_dt = relative if state_at_precise_epoch else relative + epoch_offset
+            physical_dt = relative + epoch_offset
+            com = predictor.propagator.propagate(state, propagation_dt, time, np.zeros(3),
                 predictor.environment, self.context)
-            sun, _ = resolve_sun_moon_positions(environment, dt)
+            sun, _ = resolve_sun_moon_positions(environment, physical_dt)
             point = com.copy()
             point[:3] += nominal_yaw_reflector_offset_km(com, sun, self.reflector)
             return point
 
         def at_jd(jd):
-            return local((jd-row["time_jd_utc"])*86400.-row["epoch_offset_s"])
+            return local((float(jd)-float(row["time_jd_utc"]))*86400.-epoch_offset)
 
         geometry = predict_slr_two_way_time_of_flight_s(epoch_jd_utc=row["time_jd_utc"],
             epoch_event=row["epoch_event"], station_ecef_km=row["station_metadata"]["ecef_km"],
-            state_at_jd_utc=at_jd, state_at_offset_s=local, epoch_offset_s=row["epoch_offset_s"],
+            state_at_jd_utc=at_jd, state_at_offset_s=local, epoch_offset_s=epoch_offset,
             frame_model="hpop_like", eop_path=model.eop_path, earth_shapiro_mu_km3_s2=model.mu_km3_s2)
         media = two_way_optical_media_correction(row, geometry, at_jd, frame_model="hpop_like",
             eop_path=model.eop_path, state_at_offset_s=local)
@@ -220,7 +228,7 @@ class PrecisionSlrObservationModel:
     def predict(self, initial_state, coefficients, *, earth_radiation_cr_area_mass_m2_kg=None):
         states = self.predictor.predict(initial_state, 0., ecom_coefficients_km_s2=coefficients,
             earth_radiation_cr_area_mass_m2_kg=earth_radiation_cr_area_mass_m2_kg)
-        return np.array([self.range_km(row, states[index])
+        return np.array([self.range_km(row, states[index], state_at_precise_epoch=True)
                          for row, index in zip(self.rows, self.indices, strict=True)])
 
 
@@ -306,12 +314,13 @@ def corrected_slr_covariance(solution, *, model, rows, reflector, station_tide_s
     predicted = []
     for i, (row, index) in enumerate(zip(observation.rows, observation.indices, strict=True)):
         state = states[index]
-        predicted.append(observation.range_km(row, state))
+        predicted.append(observation.range_km(row, state, state_at_precise_epoch=True))
         for j, step in enumerate([1e-4]*3+[1e-7]*3):
             plus, minus = state.copy(), state.copy()
             plus[j] += step
             minus[j] -= step
-            h[i, 0, j] = (observation.range_km(row, plus)-observation.range_km(row, minus))/(2*step)
+            h[i, 0, j] = (observation.range_km(row, plus, state_at_precise_epoch=True)
+                          -observation.range_km(row, minus, state_at_precise_epoch=True))/(2*step)
     result = project_precision_covariance(forecast, measurement_jacobians=h,
         observation_covariance=observation_covariance, epoch_indices=observation.indices)
     result.update(measurement_model=observation.identity, predicted_range_km=predicted,

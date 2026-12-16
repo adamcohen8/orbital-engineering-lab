@@ -641,3 +641,136 @@ def _jsonable(value: Any) -> Any:
     return value
 
 __all__ = [name for name in globals() if not name.startswith("__")]
+
+
+def compare_tracking_events(problem, *, times_s, station_id, min_score_gap=6.0):
+    """Fit one extra event on an explicit grid. Never update a published solution."""
+    from copy import deepcopy
+    from scipy.linalg import block_diag
+    from sim.estimation.maneuver_detection import chi_square_threshold
+    from sim.pro_tracking_od.batch import batch_policy, fit_tracking_batch
+    from sim.pro_tracking_od.continuous import normalize_rows
+
+    policy = batch_policy(problem)
+    if "maneuver_control" not in problem or policy["robust_loss"] != "linear" or policy["use_initial_prior"]:
+        raise ValueError("Event comparison requires deterministic data-only maneuver mode")
+    stop = problem["fit_through_s"]
+    if (
+        not isinstance(times_s, (list, tuple))
+        or not 2 <= len(times_s) <= 24
+        or any(type(t) not in (int, float) or not 0 < t < stop for t in times_s)
+        or list(times_s) != sorted(set(times_s))
+        or not np.isfinite(min_score_gap)
+        or min_score_gap <= 0
+    ):
+        raise ValueError("Expected a bounded increasing grid inside the fit interval and a positive score margin")
+    base = deepcopy(problem)
+    rows, _ = normalize_rows(base["measurements"])
+    base["measurements"] = [r for r in rows if r["time_s"] <= stop]
+    base["epoch_covariances"] = {k: v for k, v in base.get("epoch_covariances", {}).items() if float(k) <= stop}
+    base["closed_through_s"] = stop
+    if not any(
+        r.get("station_id") == station_id and r["kind"] == "ground" and "range_km" in r["components"]
+        for r in base["measurements"]
+    ):
+        raise ValueError("Supply a reduced ground range station for both sensor controls")
+
+    def candidate(kind, t):
+        case = deepcopy(base)
+        if kind == "none":
+            return case
+        if kind == "impulse":
+            slots = ["trial_" + axis for axis in "xyz"]
+            commands = case["maneuver_control"]["commands"]
+            commands.append(dict(id="trial", time_s=t, delta_v_eci_km_s=[0.0] * 3, correction_slots=slots))
+            commands.sort(key=lambda c: c["time_s"])
+            added = [dict(name=name, kind="execution_error", unit="km/s", step=1e-6) for name in slots]
+        else:
+            added = [
+                dict(
+                    name="trial_step",
+                    kind=kind,
+                    station_id=station_id,
+                    active_from_s=t,
+                    unit="km" if kind == "range_bias" else "s",
+                    step=1e-5,
+                )
+            ]
+        case.setdefault("parameters", []).extend(added)
+        case["initial_state"].extend([0.0] * len(added))
+        sigma = 0.001 if kind == "impulse" else 0.01
+        case["initial_covariance"] = block_diag(case["initial_covariance"], np.eye(len(added)) * sigma**2).tolist()
+        return case
+
+    trials = []
+    solutions = []
+    grid = [("none", None)] + [(kind, t) for kind in ("impulse", "range_bias", "clock_offset") for t in times_s]
+    for kind, t in grid:
+        fit = fit_tracking_batch(candidate(kind, t))
+        obs = fit["observability"]
+        valid = (
+            fit["success"]
+            and fit["data_covariance"] is not None
+            and obs["data_full_rank"]
+            and all(p["identifiable"] for p in obs["parameters"])
+        )
+        residual = np.asarray(fit["residual"])
+        # Fixed, shared measurement covariance. The Gaussian constant cancels.
+        chi2 = float(residual @ residual)
+        k = obs["parameter_count"] + int(kind != "none")
+        score = chi2 + k * np.log(len(residual))
+        trials.append(
+            dict(
+                kind=kind,
+                time_s=t,
+                identifiable=bool(valid),
+                data_rank=obs["data_rank"],
+                chi_square=chi2,
+                score=float(score),
+                components=len(residual),
+            )
+        )
+        dof = len(residual) - k
+        trials[-1]["fit_consistent"] = bool(dof > 0 and chi2 <= chi_square_threshold(dof, 0.999))
+        # Keep only the marginal needed for the winning hypothesis.
+        if valid and kind != "none":
+            n = 3 if kind == "impulse" else 1
+            solutions.append(
+                dict(
+                    time_s=t,
+                    values=fit["values"][-n:],
+                    unit={"impulse": "km/s", "range_bias": "km", "clock_offset": "s"}[kind],
+                    conditional_covariance=np.array(fit["data_covariance"])[-n:, -n:].tolist(),
+                )
+            )
+        else:
+            solutions.append(None)
+    if len({r["components"] for r in trials}) != 1:
+        raise ValueError("Event hypotheses require the same observations")
+    order = sorted(range(len(trials)), key=lambda i: trials[i]["score"])
+    i = order[0]
+    best = trials[i]
+    gap = trials[order[1]]["score"] - best["score"]
+    verdict = "unresolved"
+    estimate = None
+    if all(r["identifiable"] for r in trials) and best["fit_consistent"] and gap >= min_score_gap:
+        verdict = best["kind"]
+        estimate = solutions[i]
+    return dict(
+        schema="oel.tracking_event_comparison.v1",
+        station_id=station_id,
+        fit_through_s=stop,
+        score="chi-square + parameter count times log(component count), including one event time",
+        score_gap=gap,
+        min_score_gap=min_score_gap,
+        decision=verdict,
+        estimate=estimate,
+        trials=trials,
+        inferred=True,
+        applied=False,
+    )
+
+
+# Keep wildcard imports and the orbit-determination façade in sync with the
+# function defined below the legacy export declaration above.
+__all__.append("compare_tracking_events")

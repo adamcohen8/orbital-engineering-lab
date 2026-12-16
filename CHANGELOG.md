@@ -6,7 +6,57 @@ This project follows semantic versioning. The notes below retain historical
 pre-1.0 behavior where relevant; v1.0.0 is the first stable public local
 release, and migration-sensitive behavior is called out explicitly.
 
-## Unreleased
+## 1.6.0 - 2026-12-15
+
+### Orbit determination and reproducible studies
+
+Fit an orbit from tracking data, predict later observations and review the
+uncertainty before issuing a product. Start with the
+[orbit determination guide](docs/tracking-qualification.md) or run the
+[six demonstration studies](docs/tracking-release-studies.md).
+
+#### Tracking and estimation
+
+- Configure [Earth GNSS and satellite laser ranging](docs/tracking-operations.md)
+  with explicit force settings, observation weights and forecast horizons.
+  Inspect receiver calibration, station and pass effects and held-out errors.
+- Combine measurements and clock or state parameters in a
+  [joint estimate](docs/tracking-joint-estimator.md). Compare alternative
+  [optical solutions](docs/tracking-optical-recovery.md) on later directions.
+- Fit [Mars-centered](docs/tracking-mars-od.md) and
+  [Sun-centered](docs/tracking-heliocentric.md) trajectories. Estimate a
+  [cislunar spacecraft pair](docs/tracking-cislunar.md), compare circular
+  and ephemeris dynamics, and check [state and covariance continuity](docs/tracking-estimate-handoff.md)
+  when changing origins.
+
+#### Forecasts and operations
+
+- [Review covariance](docs/tracking-covariance-review.md) alongside growth,
+  observable parameter directions and forecast errors. Calibrate
+  [process noise](docs/tracking-process-noise.md) on earlier arcs and
+  [score independent forecasts](docs/tracking-forecast-verification.md).
+- Track quality decisions, stale and rejected updates and late-data revisions
+  in the [continuous OD ledger](docs/od-operations.md). Retain the last
+  accepted product when an update fails.
+- Export [executable YAML receipts](docs/executable-receipts.md) with their
+  declared input files. Run the YAML on a compatible installation to build
+  a new review store and compare the scientific evidence. Checkpoint
+  agreement alone leaves full store equivalence unverified.
+
+#### Numerical propagation and deep-space tracking
+
+- Configure [planetary ONP](docs/planetary-onp.md) with Mars MRO120D through
+  degree and order 120 or a supplied lunar field through 1200 with a matching
+  frame. Model [articulated surface forces](docs/planetary-force-models.md).
+  Rebuild the native extensions from the matching source for these changes.
+- Inspect [ODF records and frequency ramps](docs/tracking-mro.md),
+  [TNF records](docs/tracking-tnf.md) and [small-force events](docs/tracking-small-forces.md).
+  Model [coherent Doppler and light time](docs/tracking-deep-space.md) and
+  forecast [correlated tracking errors](docs/deep-space-covariance.md).
+- **Qualification limit.** Deep-space flight prediction and covariance
+  remain experimental. Successful fits, synthetic checks and exact replays
+  do not establish operational accuracy or calibrated state uncertainty.
+  See the [limits on flight claims](docs/tracking-qualification.md#deep-space-flight-limits).
 
 ## 1.5.0 - 2026-12-12
 

@@ -432,3 +432,20 @@ def _positive_float(value: Any, field_name: str) -> float:
     if parsed <= 0.0:
         raise ValueError(f"{field_name} must be positive.")
     return parsed
+
+
+def tracking_elevation_policy(policy):
+    """Normalize a fixed observed-elevation law for reduced ground data."""
+    names = {"azimuth_deg", "elevation_deg", "range_km", "range_rate_km_s"}
+    if not isinstance(policy, dict) or set(policy) != {"minimum_sine", "exponent", "components"}:
+        raise ValueError("Expected explicit elevation floor, exponent and components")
+    if (
+        not isinstance(policy["components"], list)
+        or not policy["components"]
+        or set(policy["components"]) - names
+        or any(type(policy[k]) not in (int, float) or not np.isfinite(policy[k]) for k in ("minimum_sine", "exponent"))
+        or not 0 < policy["minimum_sine"] <= 1
+        or policy["exponent"] <= 0
+    ):
+        raise ValueError("Invalid elevation weighting")
+    return dict(elevation_weighting=dict(policy, enabled=True))

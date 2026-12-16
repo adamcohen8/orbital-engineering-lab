@@ -172,3 +172,23 @@ def test_installation_guide_and_python_api_builder_are_public_owned() -> None:
         assert (ROOT / "docs" / "installation.md").is_file()
     assert "python agents/examples/build_public_agent_python_api_minimal_propagation.py" in task_card
     assert (ROOT / "agents" / "examples" / "build_public_agent_python_api_minimal_propagation.py").is_file()
+
+
+def test_installed_tracking_guides_include_their_local_references() -> None:
+    """Follow the relative guide links an engineer sees after wheel installation."""
+    import re
+
+    try:
+        import tomllib
+    except ModuleNotFoundError:
+        import tomli as tomllib
+
+    data_files = tomllib.loads(_read("pyproject.toml"))["tool"]["setuptools"]["data-files"]
+    guides = set(data_files["share/oel/docs"])
+    assert {"docs/tracking-od.md", "docs/tracking-qualification.md", "docs/tracking-operations.md"} <= guides
+    for guide in sorted(guides):
+        if not Path(guide).name.startswith(("tracking-", "deep-space-", "od-operations", "executable-receipts")):
+            continue
+        for target in re.findall(r"\]\(([^/#\s)]+\.md)(?:#[^)]*)?\)", _read(guide)):
+            assert f"docs/{target}" in guides, (guide, target)
+            assert (ROOT / "docs" / target).is_file(), (guide, target)

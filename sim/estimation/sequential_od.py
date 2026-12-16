@@ -18,7 +18,7 @@ from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.estimation.batch_least_squares import solve_batch_least_squares
-from sim.estimation.covariance import validate_covariance
+from sim.estimation.covariance import correlation_from_covariance, validate_covariance
 from sim.estimation.maneuver_detection import chi_square_threshold
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
 from sim.estimation.partitioning import validate_selected_observations
@@ -192,6 +192,7 @@ def run_sequential_orbit_od(
     measurement_model_id: str = "eci_cartesian_position_velocity_v1",
     dynamics_model: Any | None = None,
     allow_append: bool = False,
+    _verified_prefix: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Run replayable EKF/UKF orbit OD and a fixed-interval RTS smoother.
 
@@ -272,10 +273,27 @@ def run_sequential_orbit_od(
         dynamics_digest = _checkpoint_dynamics_digest(prop, context, env)
     state = _empty_runtime(x0, p0)
     start_index = 0
+    schedule = getattr(dynamics_model, "schedule", None)
+    if _verified_prefix is not None:
+        if resume or checkpoint is None or not allow_append or schedule is None:
+            raise ValueError("Incompatible tracking revision restart")
+        count = len(_verified_prefix["records"])
+        _write_checkpoint(
+            checkpoint,
+            packet_digest=digest_at(count),
+            config=cfg,
+            next_index=count,
+            state=_verified_prefix,
+            schedule=schedule,
+        )
+        resume = True
     if resume:
         if checkpoint is None or not checkpoint.exists():
             raise ValueError("resume requires an existing checkpoint_path.")
         old = json.loads(checkpoint.read_text(encoding="utf-8"))
+        if schedule is not None:
+            if old.pop("checkpoint_sha256", None) != _digest(old) or old.get("command_queue") != schedule.control:
+                raise ValueError("Maneuver checkpoint content or schedule mismatch")
         prefix = old.get("next_index")
         if type(prefix) is not int or not 1 <= prefix <= len(rows):
             raise ValueError("checkpoint next_index must identify an existing processed observation prefix.")
@@ -454,12 +472,26 @@ def run_sequential_orbit_od(
                 next_index=index + 1,
                 state=state,
                 dynamics_digest=dynamics_digest,
+                **({"schedule": schedule} if schedule is not None else {}),
             )
 
+    lag = None if schedule is None else schedule.lag
     smoothed_states, smoothed_covariances = _rts_smooth(
-        state["records"], cfg.covariance_eigenvalue_floor,
-        stabilize=None if dynamics_model is None else dynamics_model.stabilize)
-    for index, record in enumerate(state["records"]):
+        state["records"],
+        cfg.covariance_eigenvalue_floor,
+        lag=lag,
+        stabilize=None if dynamics_model is None else dynamics_model.stabilize,
+    )
+    segment_end = len(rows) - 1
+    for index in reversed(range(len(rows))):
+        record = state["records"][index]
+        if index < len(rows) - 1 and state["records"][index + 1]["smoothing_boundary"]:
+            segment_end = index
+        if schedule is not None:
+            record["smoothed_through_s"] = state["records"][
+                segment_end if lag is None else min(index + lag, segment_end)
+            ]["time_s"]
+            record["update_mask"] = dynamics_model.update_mask(record["time_s"]).tolist()
         record["smoothed_state"] = smoothed_states[index].tolist()
         record["smoothed_covariance"] = smoothed_covariances[index].tolist()
         truth_row = record["truth_state"]
@@ -484,6 +516,20 @@ def run_sequential_orbit_od(
         report["state_contract"]["units"] = list(dynamics_model.state_units)
         report["dynamics"]["augmented_model"] = dynamics_model.identity()
         report["claim_posture"]["note"] = "Augmented workflow requires its own frozen qualification campaign."
+    if schedule is not None:
+        if lag is not None:
+            report["smoother"] = "bounded_lag_RTS"
+        # The augmented predictor bypasses the standalone Cartesian Q policy.
+        model = report["dynamics"]["augmented_model"]
+        report["process_noise"] = {
+            "model": model["noise_model"],
+            "spectral_density": model["acceleration_spectral_density"],
+            "impulse_disturbances": [
+                c["id"] for c in schedule.control["commands"] if "disturbance_covariance_km2_s2" in c
+            ],
+        }
+        report["maneuver_control"] = schedule.receipt(state["records"])
+        report["maneuver_recovery"]["policy"] = "anomaly flags only, no automatic event insertion"
     if compare_batch:
         report["batch_filter_smoother_comparison"] = _batch_filter_smoother_comparison(
             rows=rows,
@@ -585,6 +631,31 @@ def _predict_ukf(
     environment: dict[str, Any],
     config: SequentialODConfig,
 ) -> tuple[np.ndarray, np.ndarray, dict[str, np.ndarray]]:
+    def advance(sigma_array):
+        propagated = _trial_batch(sigma_array, dt_s, propagator, context, config)
+        if propagated is None:
+            propagated = np.asarray(
+                [
+                    _propagate(
+                        item,
+                        t_s,
+                        dt_s,
+                        propagator,
+                        context,
+                        environment,
+                        config.integration_substep_s,
+                    )
+                    for item in sigma_array
+                ],
+                dtype=float,
+            )
+        return propagated
+
+    return _sigma_prediction(state, covariance, dt_s, config, advance)
+
+
+def _sigma_prediction(state, covariance, dt_s, config, advance):
+    """Shared six-state unscented prediction and lag covariance."""
     n = 6
     lam = config.ukf_alpha**2 * (n + config.ukf_kappa) - n
     scale = n + lam
@@ -593,23 +664,7 @@ def _predict_ukf(
     for axis in range(n):
         sigma.extend((state + root[:, axis], state - root[:, axis]))
     sigma_array = np.asarray(sigma, dtype=float)
-    propagated = _trial_batch(sigma_array, dt_s, propagator, context, config)
-    if propagated is None:
-        propagated = np.asarray(
-            [
-                _propagate(
-                    item,
-                    t_s,
-                    dt_s,
-                    propagator,
-                    context,
-                    environment,
-                    config.integration_substep_s,
-                )
-                for item in sigma_array
-            ],
-            dtype=float,
-        )
+    propagated = advance(sigma_array)
     wm = np.full(2 * n + 1, 1.0 / (2.0 * scale), dtype=float)
     wc = wm.copy()
     wm[0] = lam / scale
@@ -831,7 +886,18 @@ def _reinitialize_from_measurement(
     return state, covariance, delta_v
 
 
-def _rts_smooth(records: Sequence[Mapping[str, Any]], eigenvalue_floor: float, *, stabilize=None) -> tuple[np.ndarray, np.ndarray]:
+def _rts_smooth(
+    records: Sequence[Mapping[str, Any]], eigenvalue_floor: float, *, stabilize=None, lag=None
+) -> tuple[np.ndarray, np.ndarray]:
+    if lag is not None and lag < len(records) - 1:
+        # Each target sees at most lag subsequent updates. The same backward
+        # recursion and segment breaks apply to both smoothing modes.
+        xs, ps = [], []
+        for i in range(len(records)):
+            x, p = _rts_smooth(records[i:i + lag + 1], eigenvalue_floor, stabilize=stabilize)
+            xs.append(x[0].copy())
+            ps.append(p[0].copy())
+        return np.array(xs), np.array(ps)
     filtered = np.asarray([row["filtered_state"] for row in records], dtype=float)
     filtered_covariance = np.asarray([row["filtered_covariance"] for row in records], dtype=float)
     smoothed = filtered.copy()
@@ -1113,7 +1179,15 @@ def predict_sequential_state_covariance(
 
 
 def _covariance_checks(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Test PSD in dimensionless coordinates and retain the historical raw check.
+
+    A single absolute eigenvalue tolerance is unreliable across the km,
+    km/s and metre-valued receiver slots. Congruence by the inverse standard
+    deviations preserves inertia on the positive-variance subspace. Validate
+    zero-variance rows and negative diagonals before using that subspace.
+    """
     minimum_eigenvalue = float("inf")
+    minimum_normalized = None
     maximum_asymmetry = 0.0
     passed = True
     for record in records:
@@ -1122,11 +1196,27 @@ def _covariance_checks(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             maximum_asymmetry = max(maximum_asymmetry, float(np.max(np.abs(covariance - covariance.T))))
             eigenvalue = float(np.min(np.linalg.eigvalsh(0.5 * (covariance + covariance.T))))
             minimum_eigenvalue = min(minimum_eigenvalue, eigenvalue)
-            passed = passed and maximum_asymmetry <= 1.0e-10 and eigenvalue >= -1.0e-14
+            try:
+                validate_covariance(covariance, len(covariance), name=key)
+            except ValueError:
+                passed = False
+                continue
+            positive = np.diag(covariance) > 0
+            if np.any(positive):
+                normalized = correlation_from_covariance(covariance[np.ix_(positive, positive)])
+                smallest = float(np.linalg.eigvalsh(0.5 * (normalized + normalized.T))[0])
+                minimum_normalized = smallest if minimum_normalized is None else min(smallest, minimum_normalized)
+                # Require resolved nonnegative curvature when raw and scaled
+                # signs disagree. Never fix a failed covariance by clipping it.
+                if eigenvalue < -1e-14 and smallest < 0:
+                    passed = False
     return {
-        "all_symmetric_psd": bool(passed),
+        "all_symmetric_psd": bool(passed and maximum_asymmetry <= 1e-10),
         "maximum_asymmetry": maximum_asymmetry,
         "minimum_eigenvalue": minimum_eigenvalue,
+        "minimum_normalized_eigenvalue_valid_blocks": minimum_normalized,
+        "raw_absolute_check_passed": bool(maximum_asymmetry <= 1e-10 and minimum_eigenvalue >= -1e-14),
+        "psd_basis": "validated_positive_variance_correlation_subspace",
         "tolerances": {"symmetry_absolute": 1.0e-10, "minimum_eigenvalue": -1.0e-14},
     }
 
@@ -1156,7 +1246,9 @@ def _truth_metrics(
     }
 
 
-def _write_artifacts(output: Path, report: Mapping[str, Any], records: Sequence[Mapping[str, Any]]) -> dict[str, str]:
+def _write_artifacts(
+    output: Path, report: Mapping[str, Any], records: Sequence[Mapping[str, Any]], *, review_report_ref: str | None = None
+) -> dict[str, str]:
     mkdir_output(output)
     report_path = output / "sequential_od_report.json"
     residual_path = output / "sequential_od_samples.csv"
@@ -1222,7 +1314,7 @@ def _write_artifacts(output: Path, report: Mapping[str, Any], records: Sequence[
                     int(report["accepted_count"]),
                     int(report["rejected_count"]),
                     str(report["quality_gates"]["evidence_status"]),
-                    str(report_path),
+                    review_report_ref if review_report_ref is not None else str(report_path),
                 ),
             )
             connection.executemany(
@@ -1359,6 +1451,7 @@ def _write_checkpoint(
     next_index: int,
     state: Mapping[str, Any],
     dynamics_digest: str | None = None,
+    schedule=None,
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = {
@@ -1377,6 +1470,10 @@ def _write_checkpoint(
     }
     if dynamics_digest is not None:
         payload["dynamics_sha256"] = dynamics_digest
+    if schedule is not None:
+        payload["command_queue"] = schedule.control
+        payload["command_status"] = schedule.status(state["records"][-1]["time_s"])
+        payload["checkpoint_sha256"] = _digest(payload)
     write_json(str(path), payload)
 
 

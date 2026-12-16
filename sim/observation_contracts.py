@@ -21,6 +21,7 @@ OBSERVATION_SCHEMA_VERSION = 1
 _JD_TO_S = 86400.0
 _PARTITIONS = {"fit", "holdout", "excluded", "unassigned"}
 
+
 @dataclass(frozen=True)
 class ObservationPacket:
     """Normalized observation packet for preliminary orbit-determination tools."""
@@ -45,5 +46,15 @@ class ObservationPacket:
             json.dumps(self.to_dict(), indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
         )
         return target
+
+
+def tracking_record_digest(row: Mapping[str, Any]) -> str:
+    """Content identity of one normalized JSON observation, excluding its own seal."""
+    import hashlib
+
+    payload = {key: value for key, value in row.items() if key != "record_sha256"}
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
 
 __all__ = [name for name in globals() if not name.startswith("__")]

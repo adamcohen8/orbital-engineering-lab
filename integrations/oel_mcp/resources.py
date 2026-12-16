@@ -826,10 +826,10 @@ def _analysis_workflow_payload(active_tools: frozenset[str]) -> dict[str, Any]:
          "Inspect retained catalog, screening, or refresh artifacts; repeat the matching operation with identical inputs for recomputation",
          ["oel.inspect_scale_catalog.v1", "oel.plan_scale_recompute.v1", "oel.inspect_scale_recompute_plan.v1",
           "oel.validate_scale_refresh.v1", "oel.run_scale_refresh_to_onp.v1", "oel.inspect_scale_refresh.v1"]),
-        ("local_tracking_od", ["python -m sim.pro_tracking_od"],
+        ("local_tracking_od", ["python -m sim.pro_tracking_od", "python -m sim.review.od diagnose-covariance"],
          "OD fit, holdout, and typed report/state-product evidence",
          "workflow-specific replay of retained observations and the matching producer",
-         ["oel.inspect_od_json.v1", "oel.run_dynamics_od.v1", "oel.run_ground_sensor_od.v1", "oel.run_ogp_od.v1",
+         ["oel.inspect_od_json.v1", "oel.diagnose_od_covariance.v1", "oel.run_dynamics_od.v1", "oel.run_ground_sensor_od.v1", "oel.run_ogp_od.v1",
           "oel.run_sequential_od.v1", "oel.run_relative_od.v1"]),
         ("local_slr_od", ["python -m sim.pro_slr_od"],
          "bounded satellite-laser-ranging orbit-determination evidence",
@@ -922,6 +922,7 @@ def _analysis_workflow_payload(active_tools: frozenset[str]) -> dict[str, Any]:
         existing.extend(sorted(
             tool_id for tool_id in active_tools
             if any(token in tool_id.lower() for token in tokens)
+            and not (workflow_id == "od_productization" and tool_id == "oel.diagnose_od_covariance.v1")
             and not (
                 workflow_id == "collection_analysis"
                 and (tool_id == "oel.review_imaging.v1" or "imaging_constellation" in tool_id)

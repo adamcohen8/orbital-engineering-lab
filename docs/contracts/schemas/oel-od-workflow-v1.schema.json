@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "oel://contracts/oel-od-workflow-v1.schema.json",
+  "title": "OEL analyst-facing orbit determination workflow",
+  "description": "Declarative review and quality contract carried beside one typed OD method. It does not duplicate solver settings.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "version": { "const": "oel.od_workflow.v1" },
+    "objective": { "type": "string", "minLength": 1 },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "name": { "type": "string", "minLength": 1 },
+        "central_body": { "type": "string", "minLength": 1 },
+        "frame": { "type": "string", "minLength": 1 },
+        "epoch": { "type": "string", "minLength": 1 },
+        "state_units": { "type": "string", "minLength": 1 }
+      }
+    },
+    "tracking": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_ids": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+        "measurement_types": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+        "fit": { "$ref": "#/$defs/partition" },
+        "validation": { "$ref": "#/$defs/partition" },
+        "holdout": { "$ref": "#/$defs/partition" }
+      }
+    },
+    "dynamics": { "$ref": "#/$defs/metadata" },
+    "estimation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "method": { "type": "string", "minLength": 1 },
+        "estimated_parameters": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+        "initialization": { "$ref": "#/$defs/metadata" },
+        "process_noise": { "$ref": "#/$defs/metadata" },
+        "measurement_noise": { "$ref": "#/$defs/metadata" }
+      }
+    },
+    "forecast": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "horizons_s": { "type": "array", "items": { "type": "number", "exclusiveMinimum": 0 }, "minItems": 1 },
+        "cadence_s": { "type": "number", "exclusiveMinimum": 0 },
+        "reference_source": { "type": "string", "minLength": 1 },
+        "state_products": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "quality": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "minimum_fit_count": { "type": "integer", "minimum": 0 },
+        "minimum_holdout_count": { "type": "integer", "minimum": 0 },
+        "requirements": { "type": "array", "items": { "$ref": "#/$defs/requirement" }, "minItems": 1 }
+      }
+    },
+    "products": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "formats": { "type": "array", "items": { "type": "string" } },
+        "state": { "type": "string", "minLength": 1 },
+        "covariance": { "type": "string", "minLength": 1 },
+        "residuals": { "type": "string", "minLength": 1 },
+        "review": { "type": "string", "minLength": 1 }
+      }
+    },
+    "review": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "detail": { "enum": ["standard", "full"] },
+        "queries": { "type": "array", "items": { "type": "string" } }
+      }
+    }
+  },
+  "$defs": {
+    "metadata": { "type": "object", "additionalProperties": true },
+    "partition": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "source_ids": { "type": "array", "items": { "type": "string", "minLength": 1 }, "minItems": 1 },
+        "start": { "type": ["string", "number"] },
+        "end": { "type": ["string", "number"] },
+        "count": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "requirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "metric", "threshold", "unit", "comparison"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "metric": { "enum": ["fit_count", "holdout_count"] },
+        "threshold": { "type": "number" },
+        "unit": { "type": "string", "minLength": 1 },
+        "comparison": { "enum": ["greater_equal", "less_equal", "equal"] }
+      }
+    }
+  }
+}

@@ -221,3 +221,22 @@ def test_stage_callback_errors_are_preserved(integrator):
         raise LookupError("ephemeris unavailable")
     with pytest.raises(LookupError, match="ephemeris unavailable"):
         prop.propagate(X, 10., 0., np.zeros(3), {"ephemeris_callable": broken}, CTX)
+
+
+def test_ocean_history_refuses_stale_plugin_coefficients(tmp_path):
+    import os
+    from dataclasses import replace
+
+    if os.name != "posix":
+        pytest.skip("requires native POSIX resource snapshots")
+    plugin = models()[3]
+    path = tmp_path / "ocean.txt"
+    path.write_bytes(Path(plugin.coeff_path).read_bytes())
+    ocean = replace(plugin, coeff_path=str(path))
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[ocean])
+    args = (X, 10., 3, 0., np.zeros(3), dict(ENV), CTX)
+    prop.try_propagate_fixed_steps(*args, sample_stride=1)
+    assert dict(prop.last_history_resource_sha256)[str(path)] == ocean.coefficient_sha256
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(RuntimeError, match="Ocean tide coefficients changed"):
+        prop.try_propagate_fixed_steps(*args, sample_stride=1)

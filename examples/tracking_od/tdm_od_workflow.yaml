@@ -1,0 +1,56 @@
+schema_version: oel.od_study.v1
+scenario_name: tdm_od_workflow
+scenario_description: A portable tracking OD study with an analyst-facing execution plan.
+data_sources:
+  tracking:
+    format: ccsds_tdm_kvn
+    path: public_reduced_geometric_azel_range.tdm
+  definition:
+    format: oel_tdm_problem
+    path: public_tdm_fit_holdout_problem.json
+analysis:
+  enabled: true
+  study_type: orbit_determination
+  orbit_determination:
+    method: tdm_batch
+    tdm: tracking
+    problem: definition
+workflow:
+  version: oel.od_workflow.v1
+  objective: Fit the tracking arc and score the untouched holdout.
+  object:
+    id: target
+    frame: ECI
+    state_units: km,km/s
+  tracking:
+    source_ids: [tracking, definition]
+    measurement_types: [azimuth, elevation, range]
+    fit:
+      source_ids: [tracking, definition]
+    holdout:
+      source_ids: [tracking, definition]
+  estimation:
+    method: tdm_batch
+  quality:
+    minimum_fit_count: 8
+    minimum_holdout_count: 1
+    requirements:
+      - id: holdout_available
+        metric: holdout_count
+        threshold: 1
+        unit: observations
+        comparison: greater_equal
+  products:
+    formats: [resolved_study_yaml, review_sqlite]
+    state: issued_state
+    covariance: issued_covariance
+    residuals: fit_and_holdout
+    review: standard
+  review:
+    detail: standard
+    queries: [od_observations, od_solutions, od_covariance, od_forecasts]
+outputs:
+  output_dir: outputs/tdm_od_workflow
+  review:
+    enabled: true
+    detail: standard

@@ -483,6 +483,15 @@ class ScenarioArtifact:
         write_output_text(target, self.to_yaml_text())
         return target
 
+    def resolved_study(self, *, destination: str | Path | None = None) -> dict[str, Any]:
+        """Prepare a validated, executable study without running it."""
+        from sim.receipts.runtime import begin
+
+        scenario = self.to_scenario_config()
+        transaction = begin(scenario)
+        status = "completed" if transaction.check["status"] == "replay" else "prepared"
+        return transaction.document({}, status=status, destination=destination or transaction.base)
+
     def to_config(self) -> Any:
         return self.config
 

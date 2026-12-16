@@ -185,7 +185,7 @@ EXTERNAL_TEST_FILES = {
 EXTERNAL_TESTS = {
     (
         "test_attitude_actuator_basilisk_validation.py",
-        "test_basilisk_reaction_wheel_pd_rate_recovery_error_contracts_when_available",
+        "test_basilisk_reaction_wheel_pd_uses_same_interval_when_available",
     ),
     (
         "test_attitude_actuator_basilisk_validation.py",

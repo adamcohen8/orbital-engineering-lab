@@ -1,0 +1,31 @@
+{
+  "body_id": "mars",
+  "frame_id": "MRO120D_MARS",
+  "kind": "euler_series",
+  "inertial_axes": "J2000",
+  "axes": [2, 0, 2, 0, 2],
+  "angles": [
+    {"offset_deg": 133.386276647, "rate_deg_day": 350.891985307,
+     "terms": [
+       {"trig": "cos", "amplitude_deg": 0.0001336111111111111, "phase_deg": 191.5209993155373, "rate_deg_day": 0.5239972621492128},
+       {"trig": "sin", "amplitude_deg": -0.0000430555555555556, "phase_deg": 191.5209993155373, "rate_deg_day": 0.5239972621492128},
+       {"trig": "cos", "amplitude_deg": -0.0000286111111111111, "phase_deg": 383.0419986310746, "rate_deg_day": 1.0479945242984257},
+       {"trig": "sin", "amplitude_deg": -0.0000258333333333333, "phase_deg": 383.0419986310746, "rate_deg_day": 1.0479945242984257},
+       {"trig": "cos", "amplitude_deg": -0.0000097222222222222, "phase_deg": 574.5629979466119, "rate_deg_day": 1.5719917864476385},
+       {"trig": "sin", "amplitude_deg": -0.0000008333333333333, "phase_deg": 574.5629979466119, "rate_deg_day": 1.5719917864476385},
+       {"trig": "cos", "amplitude_deg": -0.0000027777777777778, "phase_deg": 766.0839972621492, "rate_deg_day": 2.0959890485968513},
+       {"trig": "sin", "amplitude_deg": -0.0000022222222222222, "phase_deg": 766.0839972621492, "rate_deg_day": 2.0959890485968513}
+     ]},
+    {"offset_deg": 25.1893822930, "rate_deg_day": -0.0000000010},
+    {"offset_deg": 81.9683988032, "rate_deg_day": -0.0000057863},
+    {"offset_deg": 24.67682669, "rate_deg_day": 0.0},
+    {"offset_deg": 3.37919183, "rate_deg_day": 0.0}
+  ],
+  "valid_tdb_seconds": [-883656000, 978307200],
+  "source": {
+    "url": "https://pds-geosciences.wustl.edu/mro/mro-m-rss-5-sdp-v1/mrors_1xxx/data/shadr/jgmro_120d_sha.lbl",
+    "reference": "MRO120D label orientation parameters, Konopliv et al. MRO120D gravity solution",
+    "coverage_note": "The source model's fixed Mars frame is represented as Rz(-N) Rx(-J) Rz(-PSI) Rx(-I) Rz(-PHI). Seasonal PHI terms use the label's 191.39 deg/year Mars-year rate and January 1999 phase convention.",
+    "seasonal_epoch": "1999-01-01T00:00:00Z"
+  }
+}

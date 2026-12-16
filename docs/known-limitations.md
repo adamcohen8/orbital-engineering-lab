@@ -163,14 +163,18 @@ baseline starts at Python 3.11 and requires release-specific audit evidence.
   `horizon_complete` is not a lifetime extrapolation. The workflow does not
   quantify uncertainty, establish disposal compliance, assess surviving-debris
   risk, maintain orbit custody, qualify software, or authorize operations.
-- Opt-in ground-station measurements are synthetic geometric rows. The public
-  tracking-OD slice also accepts one bounded CCSDS TDM 2.0 KVN dataset when the
-  analyst explicitly declares UTC AZEL and one-way unambiguous range to be
-  reduced geometric observables. It provides a single-object batch fit,
-  covariance, residuals, and explicit holdout prediction, but not raw
-  radiometric reduction, calibrated sensor processing, association, custody,
-  calibrated predicted orbit accuracy, or operational tracking authority.
-  See [Tracking OD](tracking-od.md) for the local precision and SLR workflows.
+- Opt-in ground-station measurements are synthetic geometric rows. The
+  [TDM example](tracking-od.md#ccsds-tdm) accepts one analyst-declared
+  reduced-geometric UTC AZEL and range dataset. Separate
+  [Earth precision studies](tracking-operations.md) and
+  [deep-space measurement adapters](tracking-deep-space.md) require their
+  own observations, calibration, endpoints and conventions.
+- [Tracking OD](tracking-qualification.md) estimates states under the
+  specified model and prior. Held-out range or Doppler agreement cannot
+  establish independent six-state accuracy. Deep-space flight prediction
+  and covariance remain experimental. Mission-specific qualification,
+  association, custody and authority to act on a forecast remain outside
+  these workflows.
 - Spherical-harmonic gravity can use inline terms, user-provided coefficient
   files, or the managed digest-pinned EGM96 source. HPOP/GGM03 reference data
   is not distributed with the public core; ICGEM and HPOP/GGM03 require an

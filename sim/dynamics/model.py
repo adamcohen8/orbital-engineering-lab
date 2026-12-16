@@ -692,8 +692,36 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         self.orbit_propagator.last_numeric_path = "rust_native_mechanical_history"
         return np.frombuffer(raw, dtype="<f8").copy().reshape(-1, 13)
 
+    def try_native_coupled_history(
+        self, state: StateTruth, command: Command, env: dict, widths_s: np.ndarray,
+    ) -> np.ndarray | None:
+        """Propagate constant-command coupled RK4 intervals in one native call.
+
+        This is deliberately narrower than the ordinary event-aware coupled
+        owner. It is valid only for a caller-owned history with no resources,
+        overrides, plugins, or actuator transitions. Every output interval is
+        still integrated by the same native stage-consistent coupled owner used
+        by :meth:`_try_native_coupled_step`.
+        """
+        if (self.resource_model is not None or command.mode_flags or self.coefficient_table is not None
+                or self.orbit_propagator.plugins or np.any(command.thrust_eci_km_s2)):
+            # A direct acceleration is not a fixed force in newtons.
+            return None
+        widths = np.asarray(widths_s, dtype="<f8").reshape(-1)
+        if not widths.size or widths.size > 1_000_000:
+            return None
+        if not np.isfinite(widths).all() or np.any(widths <= 0.0):
+            raise ValueError("coupled history widths must be finite and positive")
+        return self._native_coupled_interval(state, command, env, float(widths.max()), widths)
+
     def _try_native_coupled_step(self, state: StateTruth, command: Command, env: dict, dt_s: float) -> StateTruth | None:
         """Exact native owner for point-mass physical wrench and GG/magnetic torques."""
+        return self._native_coupled_interval(state, command, env, dt_s)
+
+    def _native_coupled_interval(
+        self, state: StateTruth, command: Command, env: dict, dt_s: float, widths: np.ndarray | None = None,
+    ) -> StateTruth | np.ndarray | None:
+        """Share eligibility, state preparation and integration limits between scalar and history calls."""
         prop = self.orbit_propagator
         if (type(self) is not OrbitalAttitudeDynamics or type(prop) is not OrbitPropagator
                 or self.attitude_numeric_backend != "rust" or prop.numeric_backend != "rust"
@@ -753,6 +781,29 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         if cached is None or cached[0] != key:
             cached = (key, constructor(float(self.mu_km3_s2), inertia.ravel().tolist(), False))
             prop._rust_mechanical_context_cache = cached
+        from sim.dynamics.attitude.rigid_body import _add_guardrail_counts
+
+        if widths is not None:
+            function = getattr(cached[1], "coupled_history", None)
+            # Each scalar call caps its substep at the interval width. A
+            # shorter final interval may need a different cap even for the
+            # same configured step, owing to roundoff in (t + dt) - t.
+            if (function is None or not np.isfinite(maximum) or maximum <= 0.0
+                    or widths.min() < maximum or dt_s / maximum > 1_000_000.0):
+                return None
+            with np.errstate(over="ignore", invalid="ignore"):
+                end = float(state.t_s) + float(widths.sum())
+            if not np.isfinite(end) or maximum < np.spacing(abs(end)):
+                return None
+            raw, counts = function(
+                vector.tolist(), float(state.t_s), widths.tobytes(), float(maximum),
+                force_eci.tolist(), force_body.tolist(), mass_flow, minimum_mass,
+                torque.tolist(), enabled.tolist(), dipole.tolist(), field.tolist(), "magnetic_field_eci_t" in env,
+            )
+            rows = np.frombuffer(raw, dtype="<f8").reshape(widths.size + 1, 14)
+            _add_guardrail_counts(counts)
+            prop.last_numeric_path = "rust_native_coupled_mechanical_history"
+            return rows.copy()
         if prop.plugins:
             function = getattr(cached[1], "coupled_force_step", None)
             if function is None or model is None:
@@ -771,8 +822,6 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                 mass_flow, minimum_mass, torque.tolist(), enabled.tolist(), dipole.tolist(), field.tolist(),
                 "magnetic_field_eci_t" in env,
             )
-        from sim.dynamics.attitude.rigid_body import _add_guardrail_counts
-
         _add_guardrail_counts(counts)
         result = np.asarray(values, dtype=float)
         prop.last_numeric_path = "rust_native_coupled_force_plan" if prop.plugins else "rust_native_coupled_mechanical"

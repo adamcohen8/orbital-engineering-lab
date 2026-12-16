@@ -30,6 +30,16 @@ The public repository supports these claims:
 - The public [offline validation suite](tracking-od.md#offline-release-validation)
   runs synthetic force and orbit determination checks against an installed
   runtime. Its claims are limited to the tested inputs and tolerances.
+- [Orbit determination](tracking-qualification.md) covers bounded fits,
+  held-out tracking forecasts and [synthetic demonstrations](tracking-release-studies.md).
+  Review fitted residuals, prediction errors and covariance consistency
+  separately. The [operations fault campaign](tracking-operations-fault-campaign.md)
+  checks update handling against configured policies.
+- [Executable receipts](executable-receipts.md#read-the-result) compare
+  regenerated evidence on compatible builds. An exact result describes the
+  normalized store. Neither a matching store nor a policy acceptance establishes
+  flight accuracy. Deep-space flight prediction and state covariance remain
+  experimental. See [flight limits](tracking-qualification.md#deep-space-flight-limits).
 - Experimental docking covers the documented synthetic contact and capture
   examples, an ideal welded-motion comparison, and one axial bench correlation.
   Rocket touchdown and landing gear cover demonstrated simulation outcomes

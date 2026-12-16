@@ -85,6 +85,16 @@ def try_configure_environment_de440_body(
         span_days=span_days,
         label="DE440 context body",
     )
+    packed = getattr(context, "set_de440_body_bytes", None)
+    if callable(packed):
+        def encode(array):
+            return array.astype("<f8", copy=False).tobytes()
+
+        packed(
+            int(body_index), encode(starts), encode(ends), coeff_count_value, segments_value, span_value,
+            *(encode(value) for value in arrays),
+        )
+        return True
     setter(
         int(body_index), starts.tolist(), ends.tolist(), coeff_count_value, segments_value, span_value,
         *(value.tolist() for value in arrays),

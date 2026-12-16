@@ -176,3 +176,16 @@ def test_kernel_sessions_reject_unrecorded_ambient_or_hidden_meta_kernels(tmp_pa
     with pytest.raises(DataIOError, match="meta-kernel"):
         with kernel_session([hidden]):
             pytest.fail("Meta-kernels are rejected regardless of filename suffix.")
+
+
+def test_od_signal_clock_is_bound_to_kernel_session(lsk):
+    from sim.estimation.od_geometry import spice_signal_clock
+
+    with spice_signal_clock([lsk]) as (clock, receipts):
+        assert len(receipts) == 1
+        for t in (0., 473000000.125, 800000000.75):
+            assert abs(sp.unitim(clock(t), "TDB", "TDT") - t) < 1e-6
+        with pytest.raises(ValueError):
+            clock(float("nan"))
+    with pytest.raises(ValueError, match="closed"):
+        clock(0.)

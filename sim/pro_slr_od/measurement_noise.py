@@ -49,7 +49,11 @@ class SlrSessionNoise:
         sem, keys, drift_times = [], [], []
         references = {}
         for row in rows:
-            rms, count = float(row["bin_rms_ps"]), float(row["raw_range_count"])
+            # CRD permits an absent bin RMS. The normalized adapter retains
+            # that as None; it contributes no estimated scatter, while the
+            # frozen white floor still supplies a nonzero diagonal variance.
+            raw_rms = row.get("bin_rms_ps")
+            rms, count = (0.0 if raw_rms is None else float(raw_rms)), float(row["raw_range_count"])
             identity = str(row["measurement_id"]).split(":")
             if (not np.all(np.isfinite([rms, count])) or rms < 0 or count < 1 or count != int(count)
                     or len(identity) != 3 or not str(row["source_sha256"])):

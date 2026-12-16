@@ -15,7 +15,8 @@ from sim.dynamics.orbit.frames import (
     eci_to_ecef_rotation_hpop_like,
     normalize_frame_model,
 )
-from sim.dynamics.orbit.space_weather_data import _load_swdata
+from sim.dynamics.orbit.space_weather_data import _load_swdata as _load_swdata
+from sim.dynamics.orbit.space_weather_data import _weather_table
 from sim.utils.geodesy import geodetic_to_ecef_km
 
 _BDATA = np.array([28.15204, -0.085586, 0.0001284, -0.000010056, -0.00001021, 0.0000015044, 0.000000099826])
@@ -78,8 +79,7 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
 
     sw_path = env.get("jacchia70_sw_path")
     if sw_path not in (None, "") and (f10_direct is None or f10b_direct is None or gi_direct is None):
-        resolved_sw_path = _resolve_table_path(str(sw_path))
-        sw, date_index = _load_swdata(resolved_sw_path)
+        sw, date_index = _weather_table(env, sw_path, _resolve_table_path)
         i = date_index.get((dt_utc.year, dt_utc.month, dt_utc.day), -1)
         if i < 0:
             raise RuntimeError(f"Jacchia-70 SW data missing day {dt_utc.year}-{dt_utc.month}-{dt_utc.day}")

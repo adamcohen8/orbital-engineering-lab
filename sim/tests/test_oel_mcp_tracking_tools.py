@@ -246,7 +246,11 @@ def test_nested_slr_crd_and_replay_entries_remain_authorized(tmp_path: Path) -> 
 
     evidence = tmp_path / "replay-evidence"
     evidence.mkdir()
-    (evidence / "linked.json").symlink_to(ROOT / "examples/tracking_od/synthetic_problem.json")
+    # Keep the target outside the authorized workspace but inside pytest's
+    # owned scratch, so the release runner can inventory the link safely.
+    outside_problem = tmp_path.parent / f"{tmp_path.name}-outside.json"
+    outside_problem.write_bytes((ROOT / "examples/tracking_od/synthetic_problem.json").read_bytes())
+    (evidence / "linked.json").symlink_to(outside_problem)
     rejected_replay = handler.call(
         "oel.replay_tracking_od.v1",
         {

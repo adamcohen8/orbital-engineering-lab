@@ -100,7 +100,10 @@ brackets an interior closest approach.
 ## Covariance And Educational Pc
 
 Each JSON problem supplies a symmetric 6x6 ECI Cartesian covariance in mixed
-km and km/s units, explicitly declared to apply at TCA. OEL sums the two
+km and km/s units, explicitly declared to apply at TCA. OEL checks each
+object separately, including a positive-semidefinite check after scaling
+each coordinate by its own standard deviation. A zero-variance coordinate
+must have zero covariance with every other coordinate. OEL sums the two
 position covariance blocks and projects the result onto the plane normal to
 relative velocity. It rejects non-finite, asymmetric, non-positive-semidefinite,
 or singular projected covariance.

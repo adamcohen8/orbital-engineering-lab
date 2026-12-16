@@ -13,6 +13,7 @@ from sim.dynamics.orbit.frames import eci_to_ecef_rotation_hpop_like
 from sim.pro_slr_od.media import two_way_optical_media_correction
 from sim.pro_slr_od.reflector import center_of_mass_prediction_offset
 from sim.rust_orbit_backend import _extension
+from sim.slr_tracking import slr_station_rotation
 from sim.utils.geodesy import ecef_to_enu_rotation, ecef_to_geodetic_deg_km
 
 
@@ -71,8 +72,10 @@ class SlrObservationContext:
             eop_path=self.eop_path if self.frame_model == 'hpop_like' else None).ravel().tolist()
 
     def _relative_frame(self, epoch_jd, offset_s):
-        return eci_to_ecef_rotation_hpop_like(float(offset_s) + self.epoch_offsets[float(epoch_jd)], jd_utc_start=float(epoch_jd),
-            eop_path=self.eop_path if self.frame_model == 'hpop_like' else None).ravel().tolist()
+        return slr_station_rotation(
+            float(offset_s) + self.epoch_offsets[float(epoch_jd)], float(epoch_jd),
+            frame_model=self.frame_model, eop_path=self.eop_path, relative_time=True,
+        ).ravel().tolist()
 
     def _biases(self, bias_maps):
         return [[float(biases.get(str(row['station_id']), 0.)) + center_of_mass_prediction_offset(row) for row in self.rows] for biases in bias_maps]

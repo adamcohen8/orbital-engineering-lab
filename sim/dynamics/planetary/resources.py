@@ -12,6 +12,14 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 DATA_ROOT = Path(__file__).with_name("data")
+MAX_RESOURCE_BYTES = 32 * 1024 * 1024
+MAX_PDS_SHA_BYTES = 128 * 1024 * 1024
+# A source file may contain more terms than the primary Moon evaluator
+# supports. Keep this admission bound aligned with the native constructor.
+# The normalized Moon path is bounded at degree 1200. This is a resource
+# admission limit and does not claim that every 1200-degree field has been
+# flight-qualified.
+MAX_MOON_PDS_SHA_DEGREE = 1200
 
 
 @dataclass(frozen=True)
@@ -22,22 +30,31 @@ class ResourceReceipt:
 
     @classmethod
     def read(
-        cls, path: str | Path, expected_sha256: str | None = None
+        cls,
+        path: str | Path,
+        expected_sha256: str | None = None,
+        *,
+        max_bytes: int = MAX_RESOURCE_BYTES,
     ) -> tuple[ResourceReceipt, bytes]:
         p = Path(path).resolve()
-        if p.stat().st_size > 32 * 1024 * 1024:
-            raise ValueError(f"Planetary declarative resource exceeds 32 MiB: {p}")
+        if isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0:
+            raise ValueError("Planetary resource max_bytes must be a positive integer")
+        if p.stat().st_size > max_bytes:
+            raise ValueError(f"Planetary declarative resource exceeds {max_bytes} bytes: {p}")
         with p.open("rb") as stream:
-            content = stream.read(32 * 1024 * 1024 + 1)
-        if len(content) > 32 * 1024 * 1024:
-            raise ValueError(f"Planetary declarative resource exceeds 32 MiB: {p}")
+            content = stream.read(max_bytes + 1)
+        if len(content) > max_bytes:
+            raise ValueError(f"Planetary declarative resource exceeds {max_bytes} bytes: {p}")
         digest = hashlib.sha256(content).hexdigest()
         if expected_sha256 is not None and digest != expected_sha256:
             raise ValueError(f"Planetary resource SHA256 mismatch: {p}")
         return cls(str(p), digest, len(content)), content
 
     def verify(self) -> None:
-        self.read(self.path, self.sha256)
+        # Reuse the size recorded at ingestion. This permits a deliberately
+        # admitted large PDS field to be reverified while still rejecting a
+        # replacement that grows beyond the originally accepted resource.
+        self.read(self.path, self.sha256, max_bytes=max(MAX_RESOURCE_BYTES, self.size_bytes))
 
 
 def read_json(path: str | Path, expected_sha256: str | None = None):

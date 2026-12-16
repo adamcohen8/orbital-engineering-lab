@@ -378,10 +378,10 @@ def test_custom_planetary_resource_is_consumed_from_authorized_snapshot(
     real_read = resources.ResourceReceipt.read
     custom_path = custom.resolve()
 
-    def guarded_read(cls, path, expected_sha256=None):
+    def guarded_read(cls, path, expected_sha256=None, *, max_bytes=resources.MAX_RESOURCE_BYTES):
         if Path(path).resolve() == custom_path:
             raise AssertionError("runtime reopened the original custom resource")
-        return real_read(path, expected_sha256)
+        return real_read(path, expected_sha256, max_bytes=max_bytes)
 
     monkeypatch.setattr(resources.ResourceReceipt, "read", classmethod(guarded_read))
     handler = _ScienceHarness(tmp_path)

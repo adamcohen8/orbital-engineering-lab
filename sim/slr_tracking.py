@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from sim.dynamics.orbit.epoch import datetime_to_julian_date
-from sim.dynamics.orbit.frames import eci_to_ecef_rotation_hpop_like
+from sim.dynamics.orbit.frames import eci_to_ecef_rotation_hpop_like, simple_gmst_offset_rotation
 from sim.utils.io import read_regular_file_nofollow
 
 C_LIGHT_KM_S = 299_792.458
@@ -317,6 +317,27 @@ def earth_shapiro_range_delay_km(emitter_km, receiver_km, *, earth_mu_km3_s2):
     return float(2.0 * mu / C_LIGHT_KM_S**2 * math.log1p(2.0 * distance / denominator))
 
 
+def slr_station_rotation(offset_s, epoch_jd_utc, *, frame_model, eop_path, clock_offset_s=0.0, relative_time=False):
+    """Use one station clock for the light path and its optical media delay."""
+    if relative_time and frame_model == "simple":
+        # Keep both light-time and clock offsets out of the full Julian
+        # date. Rounding the station event to a JD loses up to 20 us of
+        # Earth rotation, even when the orbit uses relative seconds.
+        from sim.dynamics.orbit.frames import eci_to_ecef_rotation
+
+        at_tag = eci_to_ecef_rotation(0.0, jd_utc_start=epoch_jd_utc)
+        return simple_gmst_offset_rotation(0.0, epoch_jd_utc, offset_s + clock_offset_s) @ at_tag
+    split = frame_model == "simple" and clock_offset_s != 0.0
+    rotation = eci_to_ecef_rotation_hpop_like(
+        offset_s if split else offset_s + clock_offset_s,
+        jd_utc_start=float(epoch_jd_utc),
+        eop_path=str(eop_path) if frame_model == "hpop_like" and eop_path else None,
+    )
+    if split:
+        rotation = simple_gmst_offset_rotation(offset_s, epoch_jd_utc, clock_offset_s) @ rotation
+    return rotation
+
+
 def predict_slr_two_way_time_of_flight_s(
     *,
     epoch_jd_utc: float,
@@ -328,6 +349,7 @@ def predict_slr_two_way_time_of_flight_s(
     aggregate_one_way_range_correction_km: float = 0.0,
     state_at_offset_s: Callable[[float], Sequence[float]] | None = None,
     epoch_offset_s: float = 0.0,
+    clock_offset_s: float = 0.0,
     earth_shapiro_mu_km3_s2: float = 0.0,
     max_iterations: int = 12,
     tolerance_s: float = 1.0e-13,
@@ -366,15 +388,19 @@ def predict_slr_two_way_time_of_flight_s(
     station_cache: dict[float, np.ndarray] = {}
     satellite_cache: dict[float, np.ndarray] = {}
 
+    if not np.isfinite(clock_offset_s) or (clock_offset_s != 0 and not relative_time):
+        raise ValueError("clock_offset_s requires a finite relative-time SLR contract")
+
     def station_eci(jd_utc: float) -> np.ndarray:
         key = float(jd_utc)
         cached = station_cache.get(key)
         if cached is not None:
             return cached
-        rot = eci_to_ecef_rotation_hpop_like(
+        rot = slr_station_rotation(
             key + epoch_offset_s if relative_time else (key - reference_jd) * 86400.0,
-            jd_utc_start=float(epoch_jd_utc) if relative_time else reference_jd,
-            eop_path=str(eop_path) if frame == "hpop_like" else None,
+            epoch_jd_utc if relative_time else reference_jd,
+            frame_model=frame, eop_path=eop_path,
+            clock_offset_s=clock_offset_s, relative_time=relative_time,
         )
         value = np.asarray([
             float(rot[0, i]) * float(station_ecef[0])
@@ -483,6 +509,8 @@ def predict_slr_two_way_time_of_flight_s(
         raise ValueError("SLR light-time iteration did not converge")
     offsets = {"transmit_offset_s": tx_jd, "bounce_offset_s": bounce_jd, "receive_offset_s": rx_jd,
                "epoch_offset_s": float(epoch_offset_s)} if relative_time else {}
+    if clock_offset_s:
+        offsets["clock_offset_s"] = float(clock_offset_s)
     shapiro = {}
     shapiro_tof_s = 0.0
     if shapiro_mu:
@@ -493,7 +521,7 @@ def predict_slr_two_way_time_of_flight_s(
                    "earth_shapiro_time_of_flight_s": shapiro_tof_s,
                    "earth_shapiro_one_way_equivalent_km": 0.5 * sum(delays)}
     if relative_time:
-        tx_jd, bounce_jd, rx_jd = [float(epoch_jd_utc) + (v + epoch_offset_s) / 86400.0 for v in (tx_jd, bounce_jd, rx_jd)]
+        tx_jd, bounce_jd, rx_jd = [float(epoch_jd_utc) + (v + epoch_offset_s + clock_offset_s) / 86400.0 for v in (tx_jd, bounce_jd, rx_jd)]
     geometric_tof_s = float(tau_out + tau_in) - shapiro_tof_s
     correction_km = float(aggregate_one_way_range_correction_km)
     predicted_tof_s = float(tau_out + tau_in) + 2.0 * correction_km / C_LIGHT_KM_S

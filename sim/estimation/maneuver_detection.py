@@ -291,3 +291,42 @@ def _normal_ppf(p: float) -> float:
     numerator = -(((((c[0] * q + c[1]) * q + c[2]) * q + c[3]) * q + c[4]) * q + c[5])
     denominator = (((d[0] * q + d[1]) * q + d[2]) * q + d[3]) * q + 1.0
     return float(numerator / denominator)
+
+
+def score_tracking_event(comparison, records, *, truth_time_s=None, truth_delta_v_km_s=None, recovery_epochs=3):
+    """Score a single synthetic event separately from screening or filtering."""
+    if (
+        type(recovery_epochs) is not int
+        or recovery_epochs < 1
+        or (truth_time_s is None) != (truth_delta_v_km_s is None)
+    ):
+        raise ValueError("Provide an event time and vector together and a positive recovery length")
+    detected = comparison["decision"] == "impulse"
+    actual = truth_time_s is not None
+    result = dict(
+        false_alarm=detected and not actual,
+        missed=actual and not detected,
+        timing_error_s=None,
+        vector_error_m_s=None,
+        recovery_s=None,
+        recovery_epochs=recovery_epochs,
+    )
+    if not actual:
+        return result
+    dv = np.asarray(truth_delta_v_km_s, float)
+    if dv.shape != (3,) or not np.isfinite(dv).all() or not 0 < truth_time_s <= comparison["fit_through_s"]:
+        raise ValueError("Expected one finite injected ECI event inside the fit")
+    if detected:
+        estimate = comparison["estimate"]
+        result.update(
+            timing_error_s=estimate["time_s"] - truth_time_s,
+            vector_error_m_s=(1000 * (np.asarray(estimate["values"]) - dv)).tolist(),
+        )
+    count = 0
+    for r in records:
+        if truth_time_s <= r["time_s"] <= comparison["fit_through_s"]:
+            count = count + 1 if r["measurement_accepted"] and not r["maneuver_warning"] else 0
+            if count == recovery_epochs:
+                result["recovery_s"] = r["time_s"] - truth_time_s
+                break
+    return result

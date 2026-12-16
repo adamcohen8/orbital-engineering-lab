@@ -31,7 +31,9 @@ def validate_selected_observations(rows: Iterable[Mapping[str, Any]], *, fitting
             continue
         identifier = row.get("observation_id", row.get("measurement_id", "unknown"))
         selected = "fit" if fitting else "holdout"
-        raise ValueError(f"observation {identifier!r} partition {declared!r} conflicts with the selected {selected} rows.")
+        raise ValueError(
+            f"observation {identifier!r} partition {declared!r} conflicts with the selected {selected} rows."
+        )
 
 
 def partition_time_arc(
@@ -56,7 +58,11 @@ def partition_time_arc(
     holdout_duration = (
         float(holdout_duration_s) if holdout_duration_s is not None else max(0.0, float(times[-1]) - fit_duration)
     )
-    if not np.isfinite(fit_duration) or not np.isfinite(holdout_duration) or not np.isfinite(fit_duration + holdout_duration):
+    if (
+        not np.isfinite(fit_duration)
+        or not np.isfinite(holdout_duration)
+        or not np.isfinite(fit_duration + holdout_duration)
+    ):
         raise ValueError("fit and holdout durations and their sum must be finite.")
     if fit_duration <= 0.0:
         raise ValueError("fit_duration_s must be positive.")
@@ -94,4 +100,73 @@ def partition_time_arc(
         fit_duration_s=fit_duration,
         holdout_duration_s=holdout_duration,
         summary=summary,
+    )
+
+
+def tracking_rules(rules):
+    """Compile an ordered first-match policy without looking at any residual."""
+    fields = {"station_id", "kind", "signal_id", "pass_id", "measurement_id", "quality", "start_s", "stop_s"}
+    result = {}
+    if not isinstance(rules, list):
+        raise ValueError("Expected ordered tracking rules")
+    for rule in rules:
+        if (
+            not isinstance(rule, dict)
+            or set(rule) - {"id", "match", "action", "reason", "weight"}
+            or not all(isinstance(rule.get(k), str) and rule[k].strip() for k in ("id", "reason", "action"))
+        ):
+            raise ValueError("Each tracking rule needs an id, action and reason")
+        action, match = rule["action"], rule.get("match")
+        if (
+            rule["id"] in result
+            or rule["id"] == "default"
+            or action not in {"keep", "downweight", "exclude", "predict_only", "reject"}
+        ):
+            raise ValueError("Invalid action or duplicate tracking rule")
+        if not isinstance(match, dict) or not match or set(match) - fields:
+            raise ValueError("Invalid tracking rule selector")
+        for k, v in match.items():
+            if k in ("start_s", "stop_s"):
+                if type(v) not in (int, float) or not np.isfinite(v) or v < 0:
+                    raise ValueError("Invalid tracking time")
+            elif not isinstance(v, str) or not v.strip():
+                raise ValueError("Expected a named tracking selector")
+        if match.get("start_s", 0) > match.get("stop_s", np.inf):
+            raise ValueError("Reversed tracking interval")
+        w = rule.get("weight", 1.0)
+        if (
+            ("weight" in rule) != (action == "downweight")
+            or type(w) not in (int, float)
+            or not 0 < w <= 1
+            or (action == "downweight" and w == 1)
+        ):
+            raise ValueError("Only downweight requires a weight strictly between zero and one")
+        result[rule["id"]] = rule
+    return list(result.values())
+
+
+def tracking_decision(row, rules, fit_stop):
+    t = row["time_s"]
+    tags = {k: row.get(k) for k in ("station_id", "pass_id", "kind", "quality", "measurement_id")}
+    tags["signal_id"] = row.get("signal_id", row.get("observable", row["kind"]))
+    if row["kind"] == "gnss" and "signal_id" not in row:
+        tags["signal_id"] = (
+            row["mode"] + "/" + ",".join(sorted({"+".join(m["code_ids"]) for m in row["receiver_epoch"]["signals"]}))
+        )
+    for rule in rules:
+        match = rule["match"]
+        if match.get("start_s", 0) <= t <= match.get("stop_s", np.inf) and all(
+            tags[k] == match[k] for k in tags.keys() & match.keys()
+        ):
+            break
+    else:
+        rule = dict(id="default", action="keep", reason="No matching rule")
+    return dict(
+        **tags,
+        time_s=t,
+        partition="fit" if t <= fit_stop else "holdout",
+        rule=rule["id"],
+        reason=rule["reason"],
+        prefit=rule["action"],
+        weight=rule.get("weight", 1.0),
     )

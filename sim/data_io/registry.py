@@ -102,11 +102,11 @@ def formats():
     add(
         ("rinex-observation", "rinex-navigation"),
         "rinex",
-        "RINEX 3.02..3.05",
+        "RINEX 3.02..3.05 with 3.00 GPS observations and 2.10/2.11 GPS navigation",
         limits=(
             "navigation: eight-line GPS/Galileo records",
             "native observation LLI/SSI/clock retained",
-            "no receiver OD or radiometric reduction",
+            "native exchange only, receiver estimation is separate",
         ),
     )
     add(

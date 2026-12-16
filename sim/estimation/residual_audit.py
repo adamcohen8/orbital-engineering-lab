@@ -126,3 +126,85 @@ def _decision_statistics(decisions: Sequence[Mapping[str, Any]]) -> dict[str, An
         "downweighted_count": downweighted,
         "reason_counts": dict(sorted(reason_counts.items())),
     }
+
+
+def tracking_audit(measurement, evidence, states, *, sequential, priors=None):
+    """Reconcile every distinct input. Side predictions never change a fit boundary."""
+    import copy
+    from bisect import bisect_right
+
+    ledger = copy.deepcopy(measurement.decisions)
+    times = sorted(states)
+    for side in measurement.side:
+        t = side["time_s"]
+        start = times[bisect_right(times, t) - 1]
+        x, p = states[start]
+        if sequential and t in priors:
+            x, p = priors[t]
+        elif sequential:
+            x, phi, q = measurement.dynamics.predict(x, start, t - start)
+            p = phi @ p @ phi.T + q
+        else:
+            x = measurement.dynamics.propagate_mean(x, start, t - start)
+        evidence.append((measurement.evaluate(side, x, with_jacobian=sequential), p, "predict_only"))
+    for value, p, action in evidence:
+        s = np.array(value["covariance"])
+        if p is not None:
+            h = np.array(value["jacobian"])
+            s += h @ p @ h.T
+        z = np.array(value["innovation"]) / np.sqrt(np.diag(s))
+        i = 0
+        for record in value["records"]:
+            d = ledger[record["measurement_id"]]
+            n = len(record["components"])
+            d.update(
+                decision=action,
+                residual=value["innovation"][i : i + n],
+                normalized=z[i : i + n].tolist(),
+                normalization="prior_innovation_sigma" if p is not None else "measurement_sigma",
+            )
+            i += n
+            if action == "rejected":
+                d.update(resulting_weight=[0.0] * n, gate_reason="joint innovation gate")
+            if record["kind"] == "radio":
+                d["elevation_deg"] = record["events"]["end"]["legs"]["downlink"].get("station_elevation_deg")
+            if "receive_elevation_deg" in record["events"]:
+                d["elevation_deg"] = record["events"]["receive_elevation_deg"]
+    for d in ledger.values():
+        el = d.get("elevation_deg")
+        d["elevation_bin"] = (
+            "unknown" if el is None else "below 15" if el < 15 else "15 to 45" if el < 45 else "45 and above"
+        )
+        if "decision" not in d:
+            if d["prefit"] not in ("reject", "exclude"):
+                raise ValueError("Missing tracking decision")
+            d["decision"] = d["prefit"]
+    result = dict(distinct_input_count=len(ledger), rows=list(ledger.values()))
+    for part in ("fit", "holdout"):
+        rows = [d for d in ledger.values() if d["partition"] == part]
+        summary = {}
+        for key in ("station_id", "signal_id", "pass_id", "elevation_bin"):
+            groups = {}
+            for d in rows:
+                groups.setdefault(str(d[key] or "unknown"), []).append(d)
+            summary[key] = {}
+            for name, group in groups.items():
+                rejected = sum(d["decision"] in ("reject", "rejected") for d in group)
+                normalized = [dict(normalized_residual=z) for d in group for z in d.get("normalized", [])]
+                summary[key][name] = dict(
+                    rows=len(group),
+                    rejected=rejected,
+                    rejection_fraction=rejected / len(group),
+                    measurement_ids=[d["measurement_id"] for d in group],
+                    statistics=_statistics(normalized),
+                )
+        summary["first_discrepancy"] = next(
+            (
+                d["measurement_id"]
+                for d in rows
+                if d["decision"] == "rejected" or any(abs(z) >= 3 for z in d.get("normalized", []))
+            ),
+            None,
+        )
+        result[part] = summary
+    return result

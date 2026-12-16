@@ -14,9 +14,12 @@ from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.dynamics.orbit.epoch import datetime_to_julian_date
 from sim.dynamics.orbit.nrlmsise00_coeff import PAVGM, PD, PDL, PDM, PMA, PS, PT, PTL, PTM
 from sim.dynamics.orbit.space_weather_data import (
-    _load_swdata,
+    _load_swdata as _load_swdata,
+)
+from sim.dynamics.orbit.space_weather_data import (
     _msis_ap_history,
     _validate_weather_value,
+    _weather_table,
 )
 
 
@@ -257,8 +260,7 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
     ap_a = env.get("nrlmsise00_ap_a")
     sw_path = env.get("nrlmsise00_sw_path", env.get("msis_sw_path"))
     if sw_path not in (None, "") and (f107a is None or f107 is None or ap is None or ap_a is None):
-        resolved_sw_path = _resolve_table_path(str(sw_path))
-        sw, date_index = _load_swdata(resolved_sw_path)
+        sw, date_index = _weather_table(env, sw_path, _resolve_table_path)
 
         def row_for_day(day):
             return date_index.get((day.year, day.month, day.day), -1)

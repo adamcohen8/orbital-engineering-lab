@@ -17,7 +17,7 @@ remain part of the import and CLI contracts.
 | Trajectory optimization | `python -m sim.pro_trajectory_optimization --help` |
 | Constellation design search | `python -m sim.pro_constellation_optimization --help` |
 | RF engineering | `sim.pro_communications` Python API |
-| Local OD and satellite laser ranging | [Tracking OD](tracking-od.md); `python -m sim.estimation --help` for evidence and state products |
+| Local OD and satellite laser ranging | [Choose a study](tracking-qualification.md), [review a forecast](tracking-review.md) and [issue an update](od-operations.md) |
 | Flight software authoring and FSWDK | `oel fswdk --help` |
 | Experimental cooperative docking | [Docking scenarios and review](models/docking.md) |
 | Experimental rocket touchdown and landing gear | [Synthetic drop and review](scenario-yaml.md#deployable-rocket-landing-gear) |

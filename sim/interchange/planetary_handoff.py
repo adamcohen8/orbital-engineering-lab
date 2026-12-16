@@ -177,3 +177,27 @@ def verify_consumer_initial_conditions(plan, packet, consumer, *, earth_axes=Non
         if key not in obj.initial_state or not np.array_equal(obj.initial_state[key], values):
             raise ValueError(f"Consumer {key} differs from translated handoff")
     return {"verified": True, "object_id": obj.object_id, "sha256": packet["sha256"]}
+
+
+# The physical packet above remains the legacy planetary handoff contract.
+# Re-export the estimator-side contract here so existing planetary consumers
+# can discover both halves from one stable interchange owner.  The focused
+# implementation lives in estimate_handoff.py to keep the physical adapter
+# readable and independently testable.
+from .estimate_handoff import (  # noqa: E402, F401
+    ContinuationDecision,
+    ContinuationRejected,
+    EstimateHandoff,
+    EstimateHandoffError,
+    OriginMap,
+    StateDistribution,
+    account_for_trigger_time_uncertainty,
+    assess_continuation,
+    compare_overlap,
+    continue_handoff,
+    map_estimate_handoff,
+    map_filter_memory,
+    map_transition,
+    record_boundary_event,
+    validate_event_order,
+)

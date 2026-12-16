@@ -212,6 +212,7 @@ def normalize_planetary(raw, body_id):
     if gravity["model"] not in {
         "point_mass",
         "gmm2b_static",
+        "mro120d_static",
         "gmm3_static",
         "pds_sha_static",
     }:
@@ -222,6 +223,8 @@ def normalize_planetary(raw, body_id):
         )
     if gravity["model"] == "gmm2b_static" and body_id != "mars":
         raise ValueError("gmm2b_static requires central_body=mars")
+    if gravity["model"] == "mro120d_static" and body_id != "mars":
+        raise ValueError("mro120d_static requires central_body=mars")
     unused_gravity = set(gravity) - {"model"}
     if gravity["model"] == "point_mass" and unused_gravity:
         raise ValueError("Point-mass gravity cannot select harmonic dataset options")
@@ -234,20 +237,38 @@ def normalize_planetary(raw, body_id):
         raise ValueError(
             "Bundled GMM-2B uses its pinned dataset and frame; use pds_sha_static for custom data"
         )
+    if gravity["model"] == "mro120d_static" and set(gravity) & {
+        "coeff_path",
+        "label_path",
+        "frame_id",
+        "sha256",
+    }:
+        raise ValueError(
+            "Bundled MRO120D uses its pinned dataset and frame; use pds_sha_static for custom data"
+        )
     if gravity["model"] == "gmm3_static" and body_id != "mars":
         raise ValueError("gmm3_static requires central_body=mars")
     if gravity["model"] != "point_mass":
+        default_degree = 120 if gravity["model"] == "mro120d_static" else 20
         for key in ("max_degree", "max_order"):
-            value = gravity.get(key, gravity.get("max_degree", 20))
+            value = gravity.get(key, gravity.get("max_degree", default_degree))
             if isinstance(value, bool) or not isinstance(value, int):
                 raise ValueError(f"{path}.gravity.{key} must be an integer")
             gravity[key] = value
+        # The bundled Mars GMM-2B resource contains a complete 80x80 field.
+        # Custom Moon PDS SHA resources may use the bounded native 1200x1200
+        # path. Other planetary bodies retain the established 20x20 envelope.
+        harmonic_limit = 80 if body_id == "mars" else 20
+        if gravity["model"] == "mro120d_static" or (
+            gravity["model"] == "pds_sha_static" and body_id == "moon"
+        ):
+            harmonic_limit = 1200 if gravity["model"] == "pds_sha_static" else 120
         if (
-            not 2 <= gravity["max_degree"] <= 20
+            not 2 <= gravity["max_degree"] <= harmonic_limit
             or not 0 <= gravity["max_order"] <= gravity["max_degree"]
         ):
             raise ValueError(
-                "Planetary harmonics currently qualify degree 2..20 and order <= degree"
+                f"Planetary harmonics currently qualify degree 2..{harmonic_limit} and order <= degree"
             )
         if gravity["model"] == "pds_sha_static":
             for key in ("coeff_path", "label_path", "frame_id"):
@@ -259,11 +280,17 @@ def normalize_planetary(raw, body_id):
             (
                 "iau1991"
                 if name == "gravity_frame" and gravity["model"] == "gmm2b_static"
+                else "mro120d"
+                if name == "gravity_frame" and gravity["model"] == "mro120d_static"
                 else "iau2000"
             ),
         )
-        if p[name]["model"] not in {"iau2000", "iau1991", "resource"}:
+        if p[name]["model"] not in {"iau2000", "iau1991", "mro120d", "resource"}:
             raise ValueError(f"{path}.{name}.model unsupported")
+        if p[name]["model"] == "mro120d" and (
+            body_id != "mars" or gravity["model"] != "mro120d_static"
+        ):
+            raise ValueError("mro120d rotation requires mro120d_static Mars gravity")
         if p[name]["model"] == "iau1991" and body_id != "mars":
             raise ValueError("The bundled IAU 1991 rotation is Mars-only")
         if p[name]["model"] == "resource" and not p[name].get("data_path"):

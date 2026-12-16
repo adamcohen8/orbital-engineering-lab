@@ -31,6 +31,8 @@ def test_public_workflow_routes_cover_registered_public_workflows() -> None:
     assert all(route["all_tools_registered_here"] for name, route in routes.items() if name != "study_plan")
     assert routes["study_plan"]["all_tools_registered_here"] is False
     assert "oel.inspect_od_json.v1" in routes["orbit_determination"]["tools"]
+    assert "oel.diagnose_od_covariance.v1" in routes["orbit_determination"]["tools"]
+    assert "oel.diagnose_od_covariance.v1" not in routes["od_productization"]["tools"]
     assert "oel.evaluate_rf_link_budget.v1" in routes["rf_engineering"]["tools"]
     assert "Create, screen, inspect, and refresh" in routes["scale"]["purpose"]
     assert routes["od_productization"]["purpose"] == "Emit bounded OD state products"

@@ -16,6 +16,7 @@ from typing import Union as Union
 
 import numpy as np  # noqa: F401 - historical public module attribute
 
+from sim import receipts as studies  # noqa: F401 - public study API
 from sim.config import SimulationScenarioConfig as SimulationScenarioConfig
 from sim.config import enabled_object_ids as enabled_object_ids
 from sim.config import load_simulation_yaml as load_simulation_yaml

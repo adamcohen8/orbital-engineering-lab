@@ -438,6 +438,70 @@ impl MechanicalContext {
             |message| message,
         )
     }
+
+    /// Propagate a sequence of coupled mechanical intervals in one native call.
+    ///
+    /// Each width is passed through the same stage-consistent RK4 owner as
+    /// [`coupled_step`].  This keeps the state and guardrail semantics of the
+    /// ordinary outer-step path while avoiding one Python/native transition per
+    /// output interval.
+    #[allow(clippy::too_many_arguments)]
+    pub fn coupled_history(
+        &self,
+        mut current: [f64; 14],
+        start_time_s: f64,
+        widths: &[f64],
+        maximum_step_s: f64,
+        force_eci: [f64; 3],
+        force_body: [f64; 3],
+        mass_flow: f64,
+        minimum_mass: f64,
+        command_torque: [f64; 3],
+        enabled: [i64; 4],
+        magnetic_dipole: [f64; 3],
+        magnetic_field: [f64; 3],
+        magnetic_field_provided: bool,
+    ) -> Result<(Vec<u8>, [i64; 6]), &'static str> {
+        if !start_time_s.is_finite() || !maximum_step_s.is_finite() || maximum_step_s <= 0.0 {
+            return Err("coupled history time and substep must be finite and positive");
+        }
+        let mut time_s = start_time_s;
+        let mut counts = [0_i64; 6];
+        let mut bytes = Vec::with_capacity((widths.len() + 1) * 14 * 8);
+        let mut record = |value: [f64; 14]| {
+            for item in value {
+                bytes.extend_from_slice(&item.to_le_bytes());
+            }
+        };
+        record(current);
+        for &width_s in widths {
+            let (next, stats) = self.coupled_step(
+                current,
+                time_s,
+                width_s,
+                maximum_step_s,
+                force_eci,
+                force_body,
+                mass_flow,
+                minimum_mass,
+                command_torque,
+                enabled,
+                magnetic_dipole,
+                magnetic_field,
+                magnetic_field_provided,
+            )?;
+            current = next;
+            for i in 0..6 {
+                counts[i] += stats[i];
+            }
+            record(current);
+            time_s += width_s;
+            if !time_s.is_finite() {
+                return Err("coupled history end time must be finite");
+            }
+        }
+        Ok((bytes, counts))
+    }
 }
 
 fn coupled_integrate<E>(
@@ -630,6 +694,62 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
                 })
                 .map_err(PyValueError::new_err)?;
             Ok((next.to_vec(), counts.to_vec()))
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn coupled_history<'py>(
+            &self,
+            py: Python<'py>,
+            state: Vec<f64>,
+            start_time_s: f64,
+            widths: &[u8],
+            maximum_step_s: f64,
+            force_eci: Vec<f64>,
+            force_body: Vec<f64>,
+            mass_flow: f64,
+            minimum_mass: f64,
+            command_torque: Vec<f64>,
+            enabled: Vec<i64>,
+            magnetic_dipole: Vec<f64>,
+            magnetic_field: Vec<f64>,
+            magnetic_field_provided: bool,
+        ) -> PyResult<(Bound<'py, PyBytes>, Vec<i64>)> {
+            if widths.len() % 8 != 0 || widths.len() / 8 > 1_000_000 {
+                return Err(PyValueError::new_err("invalid coupled history widths"));
+            }
+            let state = fixed(state)?;
+            let widths: Vec<f64> = widths
+                .chunks_exact(8)
+                .map(|chunk| f64::from_le_bytes(chunk.try_into().unwrap()))
+                .collect();
+            let force_eci = fixed(force_eci)?;
+            let force_body = fixed(force_body)?;
+            let command_torque = fixed(command_torque)?;
+            let enabled: [i64; 4] = enabled
+                .try_into()
+                .map_err(|_| PyValueError::new_err("expected 4 disturbance flags"))?;
+            let magnetic_dipole = fixed(magnetic_dipole)?;
+            let magnetic_field = fixed(magnetic_field)?;
+            let (bytes, counts) = py
+                .detach(|| {
+                    self.context.coupled_history(
+                        state,
+                        start_time_s,
+                        &widths,
+                        maximum_step_s,
+                        force_eci,
+                        force_body,
+                        mass_flow,
+                        minimum_mass,
+                        command_torque,
+                        enabled,
+                        magnetic_dipole,
+                        magnetic_field,
+                        magnetic_field_provided,
+                    )
+                })
+                .map_err(PyValueError::new_err)?;
+            Ok((PyBytes::new(py, &bytes), counts.to_vec()))
         }
 
         #[allow(clippy::too_many_arguments)]
