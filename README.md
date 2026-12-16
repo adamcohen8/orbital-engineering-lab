@@ -59,7 +59,9 @@ It does not assess image quality or reschedule missed activities.
 
 ## Install And Run
 
-The **v1.5.0 managed bundle targets macOS arm64 with CPython 3.11**.
+These managed installation steps target **macOS arm64 with CPython 3.11**.
+For [v1.6.0 orbit determination](docs/tracking-qualification.md), use the
+matching source or an installer that explicitly lists that version.
 On Windows, Linux or Intel Mac, use the
 [source installation](#source-installation-for-contributors).
 
@@ -99,7 +101,7 @@ trajectory to compare payloads or ground networks without propagating it again.
 
 | Engineering question | Start here |
 | --- | --- |
-| How closely does a fitted orbit predict observations withheld from the fit? | [Tracking and orbit determination](docs/tracking-od.md) |
+| How closely does a fitted orbit predict observations withheld from the fit? | [Orbit determination and forecast limits](docs/tracking-qualification.md) · [Run a tracking study](docs/tracking-operations.md) |
 | How does pointing error affect a rendezvous burn? | [Closed-loop rendezvous](docs/validation-ric-pd-10km.md) · [Flight software authoring](docs/fsw-authoring.md) |
 | Which coastal locations can a camera or radar resolve on this pass? | [Experimental electro-optical and synthetic aperture radar models](docs/imaging-coverage.md) · [Three-mode example](examples/imaging/README.md) |
 | Which constellation and ground stations meet a coverage goal? | [Constellation design](docs/constellation-design.md) · [Coverage, links and relays](docs/coverage-link-scenario-analysis.md) |
@@ -120,6 +122,8 @@ evidence for these questions separate.
 | Question | Evidence to inspect |
 | --- | --- |
 | Does a spacecraft meet several limits together? | [Engineering confidence](docs/engineering-confidence.md) tracks failures and missing evidence, tests numerical stability and checks statistical claims. |
+| Is the orbit uncertainty credible? | [Review covariance](docs/tracking-covariance-review.md) against independent forecasts. Deep-space flight prediction and covariance remain experimental. |
+| Can another engineer repeat my tracking study? | Send the [resolved YAML and declared inputs](docs/executable-receipts.md) to regenerate and compare the review evidence. |
 | Can I reproduce the calculation? | [Study execution and recomputation](docs/study-execution.md) compares saved inputs and results with a fresh run. |
 | Did the design meet its limits? | [Engineering margins](docs/engineering-margins.md) show the measured value, threshold, units and status, including unavailable evidence. |
 | Does the answer change with a smaller time step? | [Numerical convergence](docs/numerical-convergence.md) compares the same study at multiple resolutions. |
@@ -283,9 +287,9 @@ dependencies, see [compatibility](docs/compatibility.md).
 <details>
 <summary>Windows installer reference for releases with a qualified Windows bundle</summary>
 
-The v1.5.0 managed bundle is for Apple silicon. Use the Windows source
-instructions above for this release. For a release that ships a Windows
-bundle, inspect the PowerShell installer before running it.
+Use the Windows source instructions above unless the selected release
+includes a Windows bundle. For a release that ships a Windows bundle,
+inspect the PowerShell installer before running it.
 
 ```powershell
 Invoke-WebRequest https://github.com/adamcohen8/orbital-engineering-lab/releases/latest/download/install.ps1 -OutFile $env:TEMP\oel-install.ps1

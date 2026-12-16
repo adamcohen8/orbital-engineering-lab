@@ -199,6 +199,9 @@ impl NativeForcePlanContext {
         })
     }
 
+    #[classattr]
+    const SUPPORTS_TWO_BODY_HISTORY: bool = true;
+
     fn supports_simple_drag_stages(&self) -> bool {
         true
     }
@@ -402,6 +405,7 @@ impl NativeForcePlanContext {
     /// state, requested samples and the final state. Each RK4 stage uses its
     /// current state and time through native preparation or the callback.
     #[allow(clippy::too_many_arguments)]
+    #[pyo3(signature=(state, t_s, dt_s, steps, sample_stride, command, stage_callback, *, two_body=false))]
     fn fixed_history<'py>(
         &self,
         py: Python<'py>,
@@ -412,6 +416,7 @@ impl NativeForcePlanContext {
         sample_stride: usize,
         command: Vec<f64>,
         stage_callback: Py<PyAny>,
+        two_body: bool,
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
         if steps > 10_000_000
             || !dt_s.is_finite()
@@ -436,15 +441,14 @@ impl NativeForcePlanContext {
         if sample_stride > 0 {
             record(&current);
         }
+        let direct = two_body && self.plan.codes.is_empty();
         for index in 0..steps {
-            current = self.rk4_state(
-                py,
-                current,
-                t_s + index as f64 * dt_s,
-                dt_s,
-                command,
-                &stage_callback,
-            )?;
+            let time = t_s + index as f64 * dt_s;
+            current = if direct {
+                self.two_body_step(current, time, dt_s, command)?
+            } else {
+                self.rk4_state(py, current, time, dt_s, command, &stage_callback)?
+            };
             if sample_stride > 0 && (index + 1) % sample_stride == 0 {
                 record(&current);
             }
@@ -459,7 +463,7 @@ impl NativeForcePlanContext {
     /// Per-step epochs are supplied separately from widths so decimal nested
     /// simulation clocks retain the Python owner's addition/reset semantics.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(state, step_times, step_widths, sample_ends, command, stage_callback, simple_drag_mode=false, simple_drag_jd_utc_start=None))]
+    #[pyo3(signature=(state, step_times, step_widths, sample_ends, command, stage_callback, simple_drag_mode=false, simple_drag_jd_utc_start=None, *, two_body=false))]
     fn sampled_history<'py>(
         &self,
         py: Python<'py>,
@@ -471,6 +475,7 @@ impl NativeForcePlanContext {
         stage_callback: Py<PyAny>,
         simple_drag_mode: bool,
         simple_drag_jd_utc_start: Option<f64>,
+        two_body: bool,
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
         use pyo3::exceptions::PyValueError;
         if simple_drag_mode
@@ -539,8 +544,11 @@ impl NativeForcePlanContext {
             bytes.extend_from_slice(&value.to_le_bytes());
         }
         let mut sample = 0;
+        let direct = two_body && self.plan.codes.is_empty() && !simple_drag_mode;
         for (index, (&time, &width)) in times.iter().zip(&widths).enumerate() {
-            current = if simple_drag_mode {
+            current = if direct {
+                self.two_body_step(current, time, width, command)?
+            } else if simple_drag_mode {
                 self.rk4_density_state(
                     py,
                     current,
@@ -568,6 +576,28 @@ impl NativeForcePlanContext {
 impl NativeForcePlanContext {
     pub(crate) fn plan(&self) -> &ForcePlan {
         &self.plan
+    }
+
+    // Only the built-in empty plan opts in. The regular callback interface
+    // remains observable even for empty plans when called directly.
+    fn two_body_step(
+        &self, state: [f64; 6], time: f64, dt: f64, command: [f64; 3],
+    ) -> PyResult<[f64; 6]> {
+        let input = crate::State::from_array(state)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let params = crate::OrbitParameters {
+            mu_km3_s2: self.plan.scalars[0],
+            include_j2: false,
+            command_accel_eci_km_s2: command,
+        };
+        if let Ok(next) = crate::rk4_step(input, dt, params) {
+            return Ok(next.as_array());
+        }
+        // ForcePlan defines zero acceleration at a singular intermediate
+        // position. Replay exceptional steps with its exact error semantics.
+        self.rk4_state_with_stage(state, time, dt, command, |_, _| {
+            StageInputs::from_flat([0.0; 19]).map_err(pyo3::exceptions::PyValueError::new_err)
+        })
     }
 
     pub(crate) fn rk4_state(

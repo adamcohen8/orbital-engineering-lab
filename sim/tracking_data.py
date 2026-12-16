@@ -529,3 +529,76 @@ def _measurement_value(value: Any, *, component: str, context: str) -> float:
     if component == "range_km" and parsed < 0.0:
         raise ValueError(f"{context} range_km must be nonnegative.")
     return parsed
+
+
+def prepare_reduced_tdm_rows(
+    path,
+    *,
+    stations,
+    measurement_semantics,
+    angle_sigma_deg,
+    range_sigma_km,
+    inertial_frame,
+    expected_object_id=None,
+):
+    """Bind the bounded KVN profile to the continuous Earth tracking contract.
+
+    The analyst must name the state axes and attest to simultaneous reduced
+    geometry. Time differences use TAI. A leap instant cannot be expressed
+    by the existing scalar UTC JD station adapter and is rejected upstream.
+    """
+    from pathlib import Path
+
+    from sim.interchange.ccsds_tdm import read_tdm_kvn
+    from sim.observation_contracts import tracking_record_digest
+    from sim.utils.io import sha256_regular_file_nofollow
+
+    if inertial_frame not in ("EME2000", "GCRF"):
+        raise ValueError("Reduced TDM requires explicit Earth inertial axes")
+    path = Path(path).absolute()
+    message = read_tdm_kvn(path)
+    dataset = normalize_tdm_tracking_dataset(
+        message,
+        stations=stations,
+        measurement_semantics=measurement_semantics,
+        angle_sigma_deg=angle_sigma_deg,
+        range_sigma_km=range_sigma_km,
+        expected_object_id=expected_object_id,
+    )
+    digest, size = sha256_regular_file_nofollow(path, max_bytes=64 * 1024 * 1024)
+    if message.source_sha256 != digest:
+        raise ValueError("TDM input changed during normalization")
+    rows = []
+    for sample in dataset["measurement_rows"]:
+        meta = message.segments[sample["source_segment_index"]].metadata.values
+        units = ["km" if name == "range_km" else "deg" for name in sample["components"]]
+        row = dict(
+            sample,
+            kind="ground",
+            units=units,
+            measurement_semantics=measurement_semantics,
+            inertial_frame=inertial_frame,
+            time_s=sample["time_tai_seconds"] - dataset["first_epoch_tai_seconds"],
+            time_system="UTC",
+            station=sample["station_metadata"],
+            values=dict(zip(sample["components"], sample["vector"], strict=True)),
+            uncertainty={"matrix": np.diag(np.square(sample["sigma"])).tolist()},
+            source_sha256=digest,
+            source_format="ccsds_tdm_2_0_kvn",
+            participants=[dataset["object_id"], sample["station_id"]],
+            source_metadata=dict(meta),
+            quality_flags={"data_quality": meta.get("DATA_QUALITY")},
+            source_record=[
+                dict(keyword=keyword, epoch_utc=sample["epoch_utc"], value=value, units=unit)
+                for keyword, value, unit in zip(sample["source_keywords"], sample["vector"], units, strict=True)
+            ],
+        )
+        row["record_sha256"] = tracking_record_digest(row)
+        rows.append(row)
+    return dict(
+        rows=rows,
+        object_id=dataset["object_id"],
+        epoch_jd_utc=dataset["first_epoch_jd_utc"],
+        dataset_sha256=dataset["dataset_sha256"],
+        source=dict(path=str(path), sha256=digest, bytes=size, role="reduced_TDM_observations"),
+    )

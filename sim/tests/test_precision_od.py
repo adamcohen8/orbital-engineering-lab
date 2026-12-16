@@ -39,10 +39,16 @@ def test_native_exact_schedule_recovery_and_prediction_never_refits(model, monke
         predict_precision_orbit(result, model=model, times_s=[times[-1]])
 
 
-@pytest.mark.parametrize("times", [[-1], [0, 0], [1, 0], [np.nan], [[1]], [], [33*86400]])
+@pytest.mark.parametrize("times", [[-1], [0, 0], [1, 0], [np.nan], [[1]], [], [33*86400], [True], [0., True]])
 def test_invalid_prediction_epochs_fail_closed(model, times):
     with pytest.raises(ValueError, match="epochs"):
         PrecisionOrbitPredictor(model, times)
+
+
+def test_precision_rejects_boolean_numeric_inputs(model):
+    predictor = PrecisionOrbitPredictor(model, [60.0])
+    with pytest.raises(ValueError, match="SRP"):
+        predictor.predict([28000., 0., 2000., 0., 2.3, 2.8], True)
 
 
 def test_resource_drift_and_native_failure_reject(model, monkeypatch):

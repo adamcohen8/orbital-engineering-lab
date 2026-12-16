@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -53,6 +54,18 @@ def scenario_config_from_dict(
     path_policy: ConfigPathPolicy | None = None,
 ) -> SimulationScenarioConfig:
     root = _as_dict(data, "root")
+    authored = deepcopy(root)
+    if path_policy is None and source_path is not None:
+        path_policy = ConfigPathPolicy.default(config_path=source_path)
+    read_policy = path_policy
+    if "receipt" in root:
+        from sim.receipts import core
+        from sim.receipts.runtime import preflight, receipt_policy
+
+        base = Path(source_path).expanduser().resolve().parent if source_path is not None else Path.cwd()
+        read_policy = receipt_policy(path_policy)
+        preflight(authored, base, read_policy)
+        root = core.body(root)
     if str(_as_dict(root.get("simulator"), "simulator").get("central_body", "earth")).strip().lower() != "earth":
         from .planetary import apply_planetary_defaults
         root = apply_planetary_defaults(root)
@@ -80,10 +93,8 @@ def scenario_config_from_dict(
             f"unversioned legacy configs are represented as {LEGACY_SCENARIO_SCHEMA_VERSION!r}."
         )
     base_dir = None if source_path is None else Path(source_path).expanduser().resolve().parent
-    if path_policy is None and source_path is not None:
-        path_policy = ConfigPathPolicy.default(config_path=source_path)
     root = _resolve_agent_presets(root, base_dir=base_dir, path_policy=path_policy)
-    _validate_config_read_paths(root, path_policy)
+    _validate_config_read_paths(root, read_policy)
     if dict(root.get("metadata", {}) or {}).get("acquisition_inputs"):
         from sim.data_acquisition.binding import verify_bindings
 
@@ -143,7 +154,13 @@ def scenario_config_from_dict(
     _validate_physics_runtime_settings(cfg)
     _validate_object_references(cfg)
     _validate_orbital_analysis_references(cfg)
+    # Non-scientific provenance stays out of the typed scenario and its
+    # existing serialization contract. Store the pre-path-resolution mapping.
+    object.__setattr__(cfg, "_receipt_study", authored)
+    object.__setattr__(cfg, "_receipt_policy", read_policy)
     return cfg
+
+
 def _parse_yaml_mapping(content: bytes, source_path: str | Path) -> dict[str, Any]:
     """Syntax-only scenario parsing shared by validation and draft composition."""
     p = Path(source_path)

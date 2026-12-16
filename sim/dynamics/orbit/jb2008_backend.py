@@ -14,7 +14,7 @@ from sim.dynamics.orbit.epoch import (
     sun_position_eci_km_simple,
 )
 from sim.dynamics.orbit.frames import ecef_to_eci_harmonic
-from sim.utils.file_version import file_version
+from sim.utils.file_version import check_loaded_version, stage_file_version
 from sim.utils.geodesy import WGS84_E2, geodetic_to_ecef_km
 
 _XAMBAR_COEFFICIENTS = (28.15204, -8.5586e-2, 1.2840e-4, -1.0056e-5, -1.0210e-5, 1.5044e-6, 9.9826e-8)
@@ -58,6 +58,7 @@ def _default_jb2006_ap_path() -> Path:
 @lru_cache(maxsize=4)
 def _load_soldata(path: str, version: tuple = ()) -> np.ndarray:
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 11:
         raise ValueError(f"Unexpected SOLFSMY shape {arr.shape} from {path}")
     return arr.T
@@ -66,6 +67,7 @@ def _load_soldata(path: str, version: tuple = ()) -> np.ndarray:
 @lru_cache(maxsize=4)
 def _load_dtcdata(path: str, version: tuple = ()) -> np.ndarray:
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 26:
         raise ValueError(f"Unexpected DTCFILE shape {arr.shape} from {path}")
     return arr.T
@@ -74,6 +76,7 @@ def _load_dtcdata(path: str, version: tuple = ()) -> np.ndarray:
 @lru_cache(maxsize=4)
 def _load_apdata(path: str, version: tuple = ()) -> np.ndarray:
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 12:
         raise ValueError(f"Unexpected SOLRESAP shape {arr.shape} from {path}")
     return arr.T
@@ -759,7 +762,7 @@ def jb2006_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
     )
     ap_path = _resolve_table_path(env.get("jb2006_ap_path"), _default_jb2006_ap_path())
     # The date indices must be bound to the same table versions as the data.
-    sol_version, ap_version = file_version(sol_path), file_version(ap_path)
+    sol_version, ap_version = stage_file_version(sol_path), stage_file_version(ap_path)
     sol = _load_soldata(sol_path, sol_version)
     apdata = _load_apdata(ap_path, ap_version)
 
@@ -918,7 +921,7 @@ def jb2008_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
 
     sol_path = _resolve_table_path(env.get("jb2008_sol_path"), _default_jb2008_sol_path())
     dtc_path = _resolve_table_path(env.get("jb2008_dtc_path"), _default_jb2008_dtc_path())
-    sol_version, dtc_version = file_version(sol_path), file_version(dtc_path)
+    sol_version, dtc_version = stage_file_version(sol_path), stage_file_version(dtc_path)
     sol = _load_soldata(sol_path, sol_version)
     dtc = _load_dtcdata(dtc_path, dtc_version)
 

@@ -84,6 +84,9 @@ def _prepare_cli_output_directory(cfg, *, overwrite: bool) -> None:
     # Refuse ambiguous evidence reuse and archive only with explicit consent.
 
     output_dir = Path(cfg.outputs.output_dir).expanduser().resolve()
+    source = getattr(cfg, "source_path", None)
+    if overwrite and source and Path(source).resolve().is_relative_to(output_dir):
+        raise SystemExit("Refusing to archive the active study with its output directory.")
     if output_dir.exists() and not output_dir.is_dir():
         raise SystemExit(f"Configured output path is not a directory: {output_dir}")
     parent = output_dir.parent
@@ -199,7 +202,10 @@ def _plain_progress_reporter():
 
 
 def main() -> None:
+    from sim.receipts import cli as receipt_cli
+
     parser = argparse.ArgumentParser(description="Run a public-core Orbital Engineering Lab scenario.")
+    receipt_cli.add_arguments(parser)
     parser.add_argument("--config", default="", help="Path to a simulation scenario YAML file.")
     parser.add_argument("--campaign", type=Path, help="Run or validate a config queue.")
     parser.add_argument("--controller-bench", type=Path, help="Run or validate a controller benchmark.")
@@ -258,7 +264,7 @@ def main() -> None:
         if not _print_doctor_report(source_root=Path(__file__).resolve().parent):
             raise SystemExit(1)
         return
-    if sum(bool(value) for value in (args.config, args.quickstart, args.campaign, args.controller_bench)) != 1:
+    if sum(bool(value) for value in (args.config, args.quickstart, args.campaign, args.controller_bench, args.new_od)) != 1:
         parser.error("Choose one of --config, --quickstart, --campaign, or --controller-bench.")
     validate_only = args.validate_only or args.safe_validate
     if args.campaign or args.controller_bench:
@@ -290,10 +296,18 @@ def main() -> None:
         print(json.dumps(result, indent=2, default=str))
         return
     config_path = str(QUICKSTART_CONFIG if args.quickstart else args.config)
-    if not config_path:
+    if not config_path and not args.new_od:
         raise SystemExit("Provide --config PATH or use --quickstart.")
 
     try:
+        args.config = config_path
+        data = {} if args.new_od else receipt_cli.api.load(config_path)
+        if receipt_cli.requested(args, data):
+            receipt_cli.handle(
+                args, data,
+                before_run=lambda cfg: _prepare_cli_output_directory(cfg, overwrite=bool(args.overwrite_output)),
+            )
+            return
         cfg = load_simulation_yaml(config_path)
     except YAMLError as exc:
         if not validate_only:
@@ -329,10 +343,12 @@ def main() -> None:
 
     if analysis_study_type(cfg) in {"monte_carlo", "sensitivity", "covariance"}:
         out = run_simulation_config_file(config_path)
+        receipt_cli.report(out)
         print(json.dumps(out.get("artifacts", {}), indent=2, default=str))
         return
     _prepare_cli_output_directory(cfg, overwrite=bool(args.overwrite_output))
     out = run_simulation_config_file(config_path, step_callback=_plain_progress_reporter())
+    receipt_cli.report(out)
     run = dict(out.get("run", {}) or {})
     print("")
     print("=" * 72)
@@ -353,7 +369,7 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError) as exc:
         raise SystemExit(
             "OEL input/configuration error: "
             f"{exc}\nHint: run this config with --safe-validate for structural inspection, "

@@ -510,13 +510,12 @@ impl NativeStageContext {
                         + 0.000002 * (21.3299 * tt + 5.5431).sin()
                         + 0.000010 * (628.3076 * tt + 4.2490).sin();
                     let tdb = mjd + correction / 86400. + 2400000.5;
-                    let (sun, moon) = self
+                    self
                         .native
                         .as_ref()
                         .ok_or_else(|| error("DE440 context required"))?
                         .borrow(py)
-                        .de440_sun_moon_km(tdb, 81.3005682214972154)?;
-                    (sun.try_into().unwrap(), moon.try_into().unwrap())
+                        .de440_positions(tdb, 81.3005682214972154)?
                 } else if self.body_mode == 2 || self.body_mode == 3 {
                     if self.fixed_jd.is_none() {
                         self.frames[4].elapsed_guard(t)?;

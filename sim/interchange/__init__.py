@@ -33,6 +33,17 @@ from .maneuver_detection import (
     export_maneuver_detection_product,
 )
 from .materialization import OGPMaterializationError, canonical_scenario_digest, materialize_ogp, materialize_onp
+from .multi_arc import (
+    ArcNode,
+    JointDistribution,
+    MultiArcCheckpoint,
+    apply_origin_change,
+    fixed_interval_smooth,
+    joint_from_distribution,
+    map_joint_distribution,
+    replay_with_late_observation,
+    resume_forward,
+)
 from .overlays import ScenarioOverlayError, emit_scenario_overlay, load_scenario_overlay
 from .provenance import canonical_json_bytes, compute_manifest_id, compute_product_id, sha256_file
 from .satellite_checkpoints import (
@@ -71,6 +82,9 @@ __all__ = [
     "CompletedRunSnapshotError",
     "OGPMaterializationError",
     "ManeuverDetectionExportError",
+    "JointDistribution",
+    "ArcNode",
+    "MultiArcCheckpoint",
     "ScenarioOverlayError",
     "SatelliteCheckpointError",
     "QualityDisposition",
@@ -85,6 +99,12 @@ __all__ = [
     "export_completed_run_state",
     "export_completed_run_snapshot",
     "export_maneuver_detection_product",
+    "joint_from_distribution",
+    "map_joint_distribution",
+    "apply_origin_change",
+    "fixed_interval_smooth",
+    "replay_with_late_observation",
+    "resume_forward",
     "export_satellite_checkpoint",
     "emit_scenario_overlay",
     "inspect_document",

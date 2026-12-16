@@ -87,8 +87,20 @@ def scenario(root):
 def execute(root):
     path = root / "campaign.yaml"
     path.write_text(yaml.safe_dump(scenario(root), sort_keys=False))
+    # The confidence study is a retained public-workflow fixture, so the
+    # subprocess must execute the same checkout that supplied this adapter.
+    # Relying on the caller's cwd can launch a different checkout's
+    # ``run_simulation.py``; its implementation digest then differs from the
+    # frozen trial identity and every retained checkpoint is correctly rejected
+    # as stale.  Resolve the launcher from this module while keeping the
+    # existing strict checkpoint hash checks intact.
+    launcher = Path(__file__).resolve().parents[2] / "run_simulation.py"
     for flags in (["--safe-validate"], ["--validate-only"], []):
-        subprocess.run([sys.executable, "run_simulation.py", "--config", str(path), *flags], check=True)
+        subprocess.run(
+            [sys.executable, str(launcher), "--config", str(path), *flags],
+            cwd=launcher.parent,
+            check=True,
+        )
 
 
 def requirements():

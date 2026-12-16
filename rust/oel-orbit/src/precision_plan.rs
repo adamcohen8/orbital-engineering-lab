@@ -2,30 +2,59 @@
 //! existing kernel owners; this adapter supplies immutable tables and frames.
 
 use crate::{ocean_tides::OceanTidesContext, precision_forces, solid_tides};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
 type TideCoefficients = Arc<([f64; 25], [f64; 25])>;
-type TideCache = HashMap<Vec<u64>, TideCoefficients>;
+// A fixed-size bitwise key preserves the old cache's exact-f64 semantics
+// without allocating a Vec for every RK stage.  The key includes every
+// state-independent input to the solid-tide coefficient calculation.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct SolidCacheKey([u64; 16]);
+
+type TideCache = HashMap<SolidCacheKey, TideCoefficients>;
 static TIDE_CACHE: OnceLock<Mutex<TideCache>> = OnceLock::new();
+
+// RK4 evaluates the same epoch for K2/K3 and the next step's K1.  This
+// thread-local one-entry cache catches those exact repeats without a mutex;
+// spacecraft position/gradient work remains evaluated for every K stage.
+thread_local! {
+    static LAST_SOLID: RefCell<Option<(SolidCacheKey, TideCoefficients)>> = const { RefCell::new(None) };
+}
 
 // Repeated batch-OD trajectories revisit identical epochs. Cache only the
 // authoritative, state-independent coefficient calculation, with every numeric
 // input and convention in the key. Spacecraft gradients remain uncached.
 fn solid_coefficients(stage: &PrecisionStage, mu: f64, zero: bool, pole: bool,
                       sun_mu: f64, moon_mu: f64) -> Result<TideCoefficients, String> {
-    let mut key: Vec<u64> = stage.sun.iter().chain(stage.moon.iter()).copied()
-        .chain([mu, stage.radius, stage.jd_tt, stage.jd_ut1, stage.pole[0], stage.pole[1], sun_mu, moon_mu])
-        .map(f64::to_bits).collect();
-    key.extend([zero as u64, pole as u64]);
+    let key = SolidCacheKey([
+        stage.sun[0].to_bits(), stage.sun[1].to_bits(), stage.sun[2].to_bits(),
+        stage.moon[0].to_bits(), stage.moon[1].to_bits(), stage.moon[2].to_bits(),
+        mu.to_bits(), stage.radius.to_bits(), stage.jd_tt.to_bits(), stage.jd_ut1.to_bits(),
+        stage.pole[0].to_bits(), stage.pole[1].to_bits(), sun_mu.to_bits(), moon_mu.to_bits(),
+        zero as u64, pole as u64,
+    ]);
+    if let Some(value) = LAST_SOLID.with(|last| {
+        last.borrow()
+            .as_ref()
+            .filter(|(cached_key, _)| *cached_key == key)
+            .map(|(_, value)| Arc::clone(value))
+    }) {
+        return Ok(value);
+    }
     let cache = TIDE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Some(value) = cache.lock().unwrap().get(&key) { return Ok(Arc::clone(value)); }
+    if let Some(value) = cache.lock().unwrap().get(&key).map(Arc::clone) {
+        LAST_SOLID.with(|last| *last.borrow_mut() = Some((key, Arc::clone(&value))));
+        return Ok(value);
+    }
     let value = Arc::new(solid_tides::coefficients(stage.sun, stage.moon, mu, stage.radius,
         stage.jd_tt, stage.jd_ut1, if zero { "zero_tide" } else { "tide_free" },
         if pole { Some((stage.pole[0], stage.pole[1])) } else { None }, sun_mu, moon_mu)?);
     let mut cache = cache.lock().unwrap();
     if cache.len() >= 131072 { cache.clear(); }
     cache.insert(key, Arc::clone(&value));
+    LAST_SOLID.with(|last| *last.borrow_mut() = Some((key, Arc::clone(&value))));
     Ok(value)
 }
 

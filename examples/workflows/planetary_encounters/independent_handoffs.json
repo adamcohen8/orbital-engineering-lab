@@ -95,15 +95,15 @@
         "assumed_tai_minus_utc_s": 37,
         "gravity_frame": {
           "model": "resource",
-          "data_path": "examples/workflows/planetary_encounters/sun_rotation.json"
+          "data_path": "@problem/sun_rotation.json"
         },
         "atmosphere_frame": {
           "model": "resource",
-          "data_path": "examples/workflows/planetary_encounters/sun_rotation.json"
+          "data_path": "@problem/sun_rotation.json"
         },
         "ephemeris": {
           "model": "table",
-          "data_path": "examples/workflows/planetary_encounters/earth_mars_2036_37.json"
+          "data_path": "@problem/earth_mars_2036_37.json"
         },
         "third_bodies": [
           {

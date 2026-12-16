@@ -182,8 +182,9 @@ def _finalize_prepared_run(
     *, config: dict[str, Any], sampled: dict[str, Any], labels: dict[str, str],
     iteration: int, attempts: int,
     comparison: dict[str, Any] | None = None,
+    campaign_plan: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    return {
+    prepared = {
         "iteration": iteration,
         "sampled_parameters": sampled,
         "bundle_options": labels,
@@ -193,11 +194,37 @@ def _finalize_prepared_run(
         "config_hash": _config_fingerprint(config),
         "seed": int(config["metadata"]["seed"]),
     }
+    if campaign_plan is not None:
+        # These fields are evidence identities only.  Existing config hashes,
+        # seeds, sampling order and retry behavior remain owned by this
+        # preparation module for backwards compatibility.
+        from sim.receipts import campaign as campaign_receipts
+
+        prepared["case_id"] = campaign_receipts.case_id(campaign_plan, iteration)
+        prepared["campaign_sha256"] = str(campaign_plan["campaign_sha256"])
+        prepared["study_sha256"] = str(campaign_plan["study_sha256"])
+    return prepared
 
 
 def prepare_monte_carlo_runs(
     *, cfg: SimulationScenarioConfig, root: dict[str, Any], outdir: Path,
 ) -> list[dict[str, Any]]:
+    from sim.receipts import campaign as campaign_receipts
+
+    # The service may already have frozen the raw mapping before loading it.
+    # For direct Python callers, derive the same plan locally without changing
+    # the caller's mapping.  The execution owner's established RNG stream is
+    # intentionally left untouched.
+    existing_plan = dict(dict(root.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {})
+    if existing_plan.get("schema") == campaign_receipts.PREPARATION_SCHEMA:
+        campaign_plan = existing_plan
+    else:
+        frozen = campaign_receipts.prepare(root)
+        campaign_plan = dict(
+            dict(frozen.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {}
+        )
+    if not campaign_plan:
+        campaign_plan = None
     rng = np.random.default_rng(int(cfg.monte_carlo.base_seed))
     variations = list(cfg.monte_carlo.variations)
     bundles = list(cfg.monte_carlo.bundles)
@@ -261,6 +288,7 @@ def prepare_monte_carlo_runs(
                     attempts=_attempt,
                     comparison={"bundle": compared_bundle.name, "option": compared_bundle.options[option_index].label,
                                 "replicate": replicate, "paired": True},
+                    campaign_plan=campaign_plan,
                 ))
         return prepared
 
@@ -286,7 +314,7 @@ def prepare_monte_carlo_runs(
                                "replicate": replicate, "paired": False}
         prepared.append(_finalize_prepared_run(
             config=config, sampled=sampled, labels=labels, iteration=iteration,
-            attempts=_attempt, comparison=comparison_info,
+            attempts=_attempt, comparison=comparison_info, campaign_plan=campaign_plan,
         ))
     return prepared
 

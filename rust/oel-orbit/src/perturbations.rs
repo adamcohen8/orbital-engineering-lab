@@ -4,7 +4,6 @@
 //! plugins stay in Python.  These routines receive prepared numeric inputs and
 //! return the same km/s² quantities used by OEL's reference implementations.
 
-pub(crate) use crate::precision_forces::solid_harmonics_values;
 use crate::precision_forces::{dot, finite_vector, norm};
 pub use crate::precision_forces::{
     earth_radiation_components, schwarzschild_acceleration, tidal_acceleration_fixed,

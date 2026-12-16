@@ -159,8 +159,16 @@ class SimulationConfig:
     def to_scenario_config(self) -> SimulationScenarioConfig:
         return self.scenario
 
+    def _editable_study(self) -> dict[str, Any]:
+        from copy import deepcopy
+
+        authored = getattr(self.scenario, "_receipt_study", None)
+        if authored is not None and "receipt" in authored:
+            return deepcopy(authored)
+        return self.to_dict()
+
     def with_seed(self, seed: int) -> SimulationConfig:
-        root = self.to_dict()
+        root = self._editable_study()
         root.setdefault("metadata", {})["seed"] = int(seed)
         return SimulationConfig(
             scenario=scenario_config_from_dict(root, source_path=self.source_path, path_policy=self.path_policy),
@@ -171,7 +179,7 @@ class SimulationConfig:
     def with_value(self, parameter_path: str, value: Any) -> SimulationConfig:
         from sim.execution.parameter_paths import set_parameter_path_value
 
-        root = self.to_dict()
+        root = self._editable_study()
         set_parameter_path_value(root, str(parameter_path), value)
         return SimulationConfig(
             scenario=scenario_config_from_dict(root, source_path=self.source_path, path_policy=self.path_policy),
@@ -180,7 +188,7 @@ class SimulationConfig:
         )
 
     def with_output_dir(self, output_dir: str | Path) -> SimulationConfig:
-        root = self.to_dict()
+        root = self._editable_study()
         root.setdefault("outputs", {})["output_dir"] = str(output_dir)
         return SimulationConfig(
             scenario=scenario_config_from_dict(root, source_path=self.source_path, path_policy=self.path_policy),

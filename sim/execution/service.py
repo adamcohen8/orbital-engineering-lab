@@ -10,6 +10,7 @@ from sim.acceleration.settings import acceleration_context_from_config
 from sim.config import SimulationScenarioConfig, load_simulation_yaml, validate_scenario_plugins
 from sim.config.scenario.loader import load_simulation_yaml_bytes
 from sim.pro_features import FEATURE_CAMPAIGNS, require_pro_feature
+from sim.receipts.runtime import recorded
 from sim.security import ConfigPathPolicy
 from sim.security.sealed_mode import sealed_mode_enabled, validate_sealed_mode
 from sim.single_run import _coerce_noninteractive_for_automation, _run_single_config, _SingleRunEngine
@@ -107,6 +108,7 @@ class SimulationExecutionService:
                 max_history_samples=max_history_samples,
             )
 
+    @recorded
     def run_single(
         self,
         cfg: SimulationScenarioConfig,
@@ -121,6 +123,7 @@ class SimulationExecutionService:
             )
         return _run_single_config(cfg, step_callback=step_callback)
 
+    @recorded
     def run_session_payload(
         self,
         cfg: SimulationScenarioConfig,
@@ -167,6 +170,7 @@ class SimulationExecutionService:
             batch_progress_callback=batch_progress_callback,
         )
 
+    @recorded
     def run_config(
         self,
         cfg: SimulationScenarioConfig,
@@ -215,6 +219,7 @@ class SimulationExecutionService:
         payload = self.run_single(cfg, step_callback=step_callback)
         return self.wrap_single_file_payload(payload=payload, cfg=cfg, config_path=path)
 
+    @recorded
     def run_batch_from_config(
         self,
         cfg: SimulationScenarioConfig,

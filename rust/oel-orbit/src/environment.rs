@@ -668,30 +668,49 @@ pub fn de440_chebyshev_batch(
             .zip(row_ends_jd_tdb)
             .position(|(&start, &end)| start <= jd && jd <= end)
             .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))?;
-        let t1 = row_starts_jd_tdb[row];
-        let segment_length = span_days / segments as f64;
-        let mut segment = ((jd - t1) / segment_length).floor() as isize;
-        segment = segment.clamp(0, segments as isize - 1);
-        let ta = t1 + segment_length * segment as f64;
-        let tb = ta + segment_length;
-        let offset = row * row_width + segment as usize * coeff_count;
-        let x = de440_chebyshev_position(
-            jd,
-            ta,
-            tb,
-            &x_rows[offset..offset + coeff_count],
-            &y_rows[offset..offset + coeff_count],
-            &z_rows[offset..offset + coeff_count],
+        let x = de440_row_position(
+            jd, row_starts_jd_tdb[row], row, coeff_count, segments, span_days,
+            x_rows, y_rows, z_rows,
         )?;
         out.extend_from_slice(&x);
     }
     Ok(out)
 }
 
-#[cfg(feature = "python")]
+// Both callers validate table dimensions before selecting a row.
+#[allow(clippy::too_many_arguments)]
+fn de440_row_position(
+    jd: f64,
+    t1: f64,
+    row: usize,
+    coeff_count: usize,
+    segments: usize,
+    span_days: f64,
+    x_rows: &[f64],
+    y_rows: &[f64],
+    z_rows: &[f64],
+) -> Result<[f64; 3], String> {
+    let segment_length = span_days / segments as f64;
+    let row_width = coeff_count * segments;
+    let mut segment = ((jd - t1) / segment_length).floor() as isize;
+    segment = segment.clamp(0, segments as isize - 1);
+    let ta = t1 + segment_length * segment as f64;
+    let tb = ta + segment_length;
+    let offset = row * row_width + segment as usize * coeff_count;
+    de440_chebyshev_position(
+        jd,
+        ta,
+        tb,
+        &x_rows[offset..offset + coeff_count],
+        &y_rows[offset..offset + coeff_count],
+        &z_rows[offset..offset + coeff_count],
+    )
+}
+
 #[cfg(feature = "python")]
 #[derive(Clone)]
 struct De440BodyTable {
+    ordered: bool,
     row_starts_jd_tdb: Vec<f64>,
     row_ends_jd_tdb: Vec<f64>,
     coeff_count: usize,
@@ -700,6 +719,27 @@ struct De440BodyTable {
     x_rows: Vec<f64>,
     y_rows: Vec<f64>,
     z_rows: Vec<f64>,
+}
+
+#[cfg(feature = "python")]
+impl De440BodyTable {
+    fn position(&self, jd: f64) -> Result<[f64; 3], String> {
+        let starts = &self.row_starts_jd_tdb;
+        let ends = &self.row_ends_jd_tdb;
+        // Coverage is closed on both sides. At a shared boundary the
+        // original first-match scan chooses the earlier record.
+        let row = if self.ordered {
+            let i = ends.partition_point(|&end| end < jd);
+            (i < starts.len() && starts[i] <= jd).then_some(i)
+        } else {
+            starts.iter().zip(ends).position(|(&a, &b)| a <= jd && jd <= b)
+        }
+        .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))?;
+        de440_row_position(
+            jd, starts[row], row, self.coeff_count, self.segments, self.span_days,
+            &self.x_rows, &self.y_rows, &self.z_rows,
+        )
+    }
 }
 
 #[cfg(feature = "python")]
@@ -814,6 +854,20 @@ impl NativeEnvironmentContext {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn set_de440_body_bytes(
+        &mut self, body_index: usize, starts: &[u8], ends: &[u8],
+        coeff_count: usize, segments: usize, span_days: f64,
+        x: &[u8], y: &[u8], z: &[u8],
+    ) -> PyResult<()> {
+        use crate::numeric_bytes::decode_f64_bytes;
+        self.set_de440_body(
+            body_index, decode_f64_bytes(starts)?.into_owned(), decode_f64_bytes(ends)?.into_owned(),
+            coeff_count, segments, span_days, decode_f64_bytes(x)?.into_owned(),
+            decode_f64_bytes(y)?.into_owned(), decode_f64_bytes(z)?.into_owned(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn set_de440_body(
         &mut self,
         body_index: usize,
@@ -859,6 +913,7 @@ impl NativeEnvironmentContext {
             .and_then(|_| validate_finite(&z_rows, "DE440 z coefficients"))
             .map_err(pyo3::exceptions::PyValueError::new_err)?;
         self.de440_bodies[body_index] = Some(De440BodyTable {
+            ordered: row_starts_jd_tdb.is_sorted() && row_ends_jd_tdb.is_sorted(),
             row_starts_jd_tdb,
             row_ends_jd_tdb,
             coeff_count,
@@ -871,44 +926,41 @@ impl NativeEnvironmentContext {
         Ok(())
     }
 
-    pub(crate) fn de440_sun_moon_km(
+    fn de440_sun_moon_km(&self, jd_tdb: f64, earth_moon_mass_ratio: f64) -> PyResult<(Vec<f64>, Vec<f64>)> {
+        let (sun, moon) = self.de440_positions(jd_tdb, earth_moon_mass_ratio)?;
+        Ok((sun.to_vec(), moon.to_vec()))
+    }
+}
+
+#[cfg(feature = "python")]
+impl NativeEnvironmentContext {
+    pub(crate) fn de440_positions(
         &self,
         jd_tdb: f64,
         earth_moon_mass_ratio: f64,
-    ) -> PyResult<(Vec<f64>, Vec<f64>)> {
+    ) -> PyResult<([f64; 3], [f64; 3])> {
         if !jd_tdb.is_finite() || !earth_moon_mass_ratio.is_finite() || earth_moon_mass_ratio <= 0.0
         {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "DE440 epoch and Earth-Moon mass ratio must be finite and valid",
             ));
         }
-        let positions_m = (0..3)
-            .map(|index| {
-                let table = self.de440_bodies[index]
-                    .as_ref()
-                    .ok_or_else(|| format!("DE440 body table {index} is not configured"))?;
-                let values = de440_chebyshev_batch(
-                    &[jd_tdb],
-                    &table.row_starts_jd_tdb,
-                    &table.row_ends_jd_tdb,
-                    table.coeff_count,
-                    table.segments,
-                    table.span_days,
-                    &table.x_rows,
-                    &table.y_rows,
-                    &table.z_rows,
-                )?;
-                Ok::<[f64; 3], String>([values[0], values[1], values[2]])
-            })
-            .collect::<Result<Vec<[f64; 3]>, String>>()
-            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let mut positions_m = [[0.0; 3]; 3];
+        for (index, pos) in positions_m.iter_mut().enumerate() {
+            let table = self.de440_bodies[index].as_ref().ok_or_else(|| {
+                pyo3::exceptions::PyValueError::new_err(format!(
+                    "DE440 body table {index} is not configured"
+                ))
+            })?;
+            *pos = table.position(jd_tdb).map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
         let earth: [f64; 3] = std::array::from_fn(|axis| {
             positions_m[0][axis] - positions_m[1][axis] / (1.0 + earth_moon_mass_ratio)
         });
         let sun: [f64; 3] =
             std::array::from_fn(|axis| (positions_m[2][axis] - earth[axis]) / 1.0e3);
         let moon: [f64; 3] = std::array::from_fn(|axis| positions_m[1][axis] / 1.0e3);
-        Ok((sun.to_vec(), moon.to_vec()))
+        Ok((sun, moon))
     }
 }
 

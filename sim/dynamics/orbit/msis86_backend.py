@@ -13,8 +13,11 @@ from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.dynamics.orbit.epoch import datetime_to_julian_date, gmst_angle_rad_from_jd
 from sim.dynamics.orbit.msis86_coeff import PD, PDL_0, PDL_1, PDM, PS, PT, PTM, SW, SWC
 from sim.dynamics.orbit.space_weather_data import (
-    _load_swdata,
+    _load_swdata as _load_swdata,
+)
+from sim.dynamics.orbit.space_weather_data import (
     _validate_weather_value,
+    _weather_table,
 )
 
 
@@ -248,8 +251,7 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
     ap_a = env.get("msis86_ap_a")
     sw_path = env.get("msis86_sw_path")
     if sw_path not in (None, "") and (f107a is None or f107 is None or ap is None):
-        resolved_sw_path = _resolve_table_path(str(sw_path))
-        sw, date_index = _load_swdata(resolved_sw_path)
+        sw, date_index = _weather_table(env, sw_path, _resolve_table_path)
         i = date_index.get((dt_utc.year, dt_utc.month, dt_utc.day), -1)
         if i < 0:
             raise RuntimeError(f"MSIS-86 SW data missing day {dt_utc.year}-{dt_utc.month}-{dt_utc.day}")

@@ -87,7 +87,10 @@ def test_continuous_noise_has_correct_force_cross_terms():
     np.testing.assert_allclose(q, expected, atol=1e-12)
 
 
-@pytest.mark.parametrize("row", [None, {"measurement_id": "bad", "time_s": "not-a-number"}])
+@pytest.mark.parametrize(
+    "row",
+    [None, {"measurement_id": "bad", "time_s": "not-a-number"}, {"measurement_id": "bad", "time_s": True}],
+)
 def test_normalize_rows_rejects_malformed_rows_with_value_error(row):
     with pytest.raises(ValueError, match="tracking row|tracking epochs"):
         normalize_rows([row])

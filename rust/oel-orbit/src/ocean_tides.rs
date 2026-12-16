@@ -5,6 +5,7 @@
 //! convention, wave ordering, and normalized solid-harmonic gradient.
 
 use crate::perturbations::tidal_acceleration_fixed;
+use std::sync::Mutex;
 
 const ARCSEC: f64 = std::f64::consts::PI / 648000.0;
 const DELAUNAY: [[f64; 5]; 5] = [
@@ -59,6 +60,25 @@ pub struct OceanTidesContext {
     // Wave-major (C+ + C-, S+ + S-, S+ - S-, C+ - C-). Combining
     // these time-independent terms once preserves each original operation.
     combined: Vec<[f64; 4]>,
+    // RK4 repeats the exact epoch for K2/K3 and for the next step's K1.  The
+    // cache is keyed only by the epoch and optional pole values; spacecraft
+    // position and the gradient remain evaluated for every stage.
+    coefficient_cache: Mutex<OceanCoefficientCache>,
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct OceanCacheKey {
+    jd_tt: u64,
+    jd_ut1: u64,
+    pole_x: u64,
+    pole_y: u64,
+    has_pole: bool,
+}
+
+struct OceanCoefficientCache {
+    key: Option<OceanCacheKey>,
+    c: Vec<f64>,
+    s: Vec<f64>,
 }
 
 impl OceanTidesContext {
@@ -101,6 +121,11 @@ impl OceanTidesContext {
                 .map(|row| row.try_into().unwrap())
                 .collect(),
             combined,
+            coefficient_cache: Mutex::new(OceanCoefficientCache {
+                key: None,
+                c: vec![0.0; count],
+                s: vec![0.0; count],
+            }),
         })
     }
 
@@ -207,24 +232,30 @@ impl OceanTidesContext {
     ) -> Result<[f64; 3], String> {
         // Supported degrees have bounded coefficient scratch, no per-call
         // coefficient copying through Python, and one native gradient dispatch.
-        let mut c = [0.0; 441];
-        let mut s = [0.0; 441];
-        let count = (self.degree + 1) * (self.degree + 1);
-        self.coefficients_into(
-            jd_tt,
-            jd_ut1,
-            pole_xy_arcsec,
-            &mut c[..count],
-            &mut s[..count],
-        )?;
-        tidal_acceleration_fixed(
-            position_fixed_km,
-            &c[..count],
-            &s[..count],
-            self.degree,
-            mu_km3_s2,
-            radius_km,
-        )
+        // The coefficient table is state-independent, so exact RK stage
+        // repeats can reuse it without interpolating or changing wave sums.
+        let key = OceanCacheKey {
+            jd_tt: jd_tt.to_bits(),
+            jd_ut1: jd_ut1.to_bits(),
+            pole_x: pole_xy_arcsec.map_or(0, |(x, _)| x.to_bits()),
+            pole_y: pole_xy_arcsec.map_or(0, |(_, y)| y.to_bits()),
+            has_pole: pole_xy_arcsec.is_some(),
+        };
+        let mut cache = self
+            .coefficient_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let OceanCoefficientCache { key: last, c, s } = &mut *cache;
+        if *last != Some(key) {
+            // A rejected epoch must never leave a partially overwritten table
+            // accessible through a previous key. Only publish after success.
+            *last = None;
+            c.fill(0.0);
+            s.fill(0.0);
+            self.coefficients_into(jd_tt, jd_ut1, pole_xy_arcsec, c, s)?;
+            *last = Some(key);
+        }
+        tidal_acceleration_fixed(position_fixed_km, c, s, self.degree, mu_km3_s2, radius_km)
     }
 }
 
@@ -330,6 +361,28 @@ mod tests {
                 .unwrap(),
             fixed
         );
+    }
+
+    #[test]
+    fn coefficient_reuse_requires_exact_epochs_and_pole_inputs() {
+        let mut rows = vec![0.0; 36];
+        rows[4 * 6] = 1.0e-8;
+        let context = OceanTidesContext::new(vec![1.0, 0.0, 0.0, 0.0, 0.0, 0.0], rows, 2).unwrap();
+        let evaluate = |tt, ut1, pole| {
+            context.acceleration([6500.0, 2000.0, 1000.0], tt, ut1, pole, 398600.4418, 6378.137)
+        };
+        let jd = 2459669.5;
+        let first = evaluate(jd, jd, None).unwrap();
+        assert_eq!(evaluate(jd, jd, None).unwrap(), first);
+        assert_ne!(evaluate(jd, jd + 0.1, None).unwrap(), first);
+        assert_ne!(evaluate(jd + 1.0, jd, None).unwrap(), first);
+        let pole = Some((0.04, 0.42));
+        let with_pole = evaluate(jd, jd, pole).unwrap();
+        assert_ne!(with_pole, first);
+        assert_ne!(evaluate(jd, jd, Some((0.05, 0.42))).unwrap(), with_pole);
+        assert_eq!(evaluate(jd, jd, pole).unwrap(), with_pole);
+        assert!(evaluate(jd, f64::NAN, pole).is_err());
+        assert_eq!(evaluate(jd, jd, pole).unwrap(), with_pole);
     }
 
     #[test]

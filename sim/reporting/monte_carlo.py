@@ -430,6 +430,11 @@ def build_monte_carlo_report_payload(
         "random_seed_policy": seed_semantics["per_run_seed_rule"],
         "seed_semantics": seed_semantics,
     }
+    campaign_plan = dict(dict(root.get("metadata", {}) or {}).get("campaign_preparation", {}) or {})
+    if campaign_plan.get("schema") == "oel.campaign.preparation.v1":
+        reproducibility["campaign_sha256"] = str(campaign_plan.get("campaign_sha256", ""))
+        reproducibility["study_sha256"] = str(campaign_plan.get("study_sha256", ""))
+        reproducibility["case_count"] = int(campaign_plan.get("case_count", len(run_details)) or 0)
     sensitivity_rankings = build_parameter_sensitivity_rankings(run_details)
     top_parameter_drivers = [
         {

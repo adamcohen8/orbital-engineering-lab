@@ -49,6 +49,32 @@ def test_file_version_stays_stable_after_timestamp_tick_settles(tmp_path, monkey
     assert file_version.file_version(resource) == first
 
 
+def test_file_version_stays_stable_after_recent_digest_cache_eviction(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from sim.utils import file_version
+
+    resource = tmp_path / "resource.txt"
+    resource.write_bytes(b"stable")
+    metadata = resource.stat()
+    monkeypatch.setattr(file_version, "time", SimpleNamespace(
+        time_ns=lambda: max(metadata.st_mtime_ns, metadata.st_ctime_ns) + 1,
+    ))
+    first = file_version.file_version(resource)
+    assert first[-1] is not None
+
+    # Fill the bounded digest cache with distinct recent files so the original
+    # entry is evicted, then let the original timestamp settle.
+    for index in range(257):
+        other = tmp_path / f"recent-{index}"
+        other.write_bytes(b"x")
+        file_version.file_version(other)
+    monkeypatch.setattr(file_version, "time", SimpleNamespace(
+        time_ns=lambda: max(metadata.st_mtime_ns, metadata.st_ctime_ns) + 10_000_000_000,
+    ))
+    assert file_version.file_version(resource) == first
+
+
 def test_file_version_distinguishes_matching_inodes_across_volumes(tmp_path, monkeypatch):
     from types import SimpleNamespace
 

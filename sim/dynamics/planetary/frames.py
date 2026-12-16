@@ -143,6 +143,8 @@ def rotation_resource(body_id, selection):
     path = (
         selection["data_path"]
         if model == "resource"
+        else DATA_ROOT / "mars_mro120d_rotation.json"
+        if model == "mro120d"
         else DATA_ROOT / f"{body_id}_{model}_rotation.json"
     )
     receipt, data = read_json(path, selection.get("sha256"))

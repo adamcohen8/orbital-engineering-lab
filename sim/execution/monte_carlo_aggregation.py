@@ -119,7 +119,10 @@ def run_monte_carlo_campaign(
                     run_dir, expected_sha256=dict(cres.get("retained_evidence", {}) or {}).get("source_review_sha256")
                 )
             dataset_records.append({
-                "iteration": i, "seed": int(p["seed"]),
+                "iteration": i, "case_id": p.get("case_id"),
+                "campaign_sha256": p.get("campaign_sha256"),
+                "study_sha256": p.get("study_sha256"),
+                "seed": int(p["seed"]),
                 "sampled_parameters": dict(p["sampled_parameters"]),
                 "bundle_options": dict(p.get("bundle_options", {}) or {}),
                 "comparison": p.get("comparison"), "config_hash": p.get("config_hash"),
@@ -134,6 +137,9 @@ def run_monte_carlo_campaign(
         total_dv_runs_m_s.append(float(assessment["total_dv_m_s_total"]))
         run_detail = {
             "iteration": i,
+            "case_id": p.get("case_id"),
+            "campaign_sha256": p.get("campaign_sha256"),
+            "study_sha256": p.get("study_sha256"),
             "seed": int(p["seed"]),
             "sampled_parameters": dict(p["sampled_parameters"]),
             "bundle_options": dict(p.get("bundle_options", {}) or {}),
@@ -171,6 +177,9 @@ def run_monte_carlo_campaign(
         run_details.append(run_detail)
         entry = {
             "iteration": i,
+            "case_id": p.get("case_id"),
+            "campaign_sha256": p.get("campaign_sha256"),
+            "study_sha256": p.get("study_sha256"),
             "sampled_parameters": dict(p["sampled_parameters"]),
             "bundle_options": dict(p.get("bundle_options", {}) or {}),
             "comparison": p.get("comparison"),

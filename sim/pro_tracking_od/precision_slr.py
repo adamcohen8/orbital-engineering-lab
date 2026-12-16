@@ -14,21 +14,30 @@ from sim.pro_tracking_od.precision_covariance import forecast_precision_covarian
 from sim.slr_tracking import predict_slr_two_way_time_of_flight_s
 
 
-def precision_slr_range_km(row, state, *, predictor, context):
+def precision_slr_range_km(row, state, *, predictor, context, state_at_precise_epoch=False):
     """Two-way normal-point range (one-way equivalent), including media delay."""
     model = predictor.model
-    time = (row["time_jd_utc"]-model.epoch_jd_utc)*86400.
+    # The established public helper accepts a state at the scalar CRD epoch
+    # and applies epoch_offset_s during local propagation.  Covariance callers
+    # may explicitly opt into the distinct predictor state epoch below; this
+    # keeps the two contracts from being silently mixed.
+    epoch_offset = float(row.get("epoch_offset_s", 0.0))
+    time = (float(row["time_jd_utc"])-model.epoch_jd_utc)*86400.
+    if state_at_precise_epoch:
+        time += epoch_offset
 
     def local(offset):
-        return predictor.propagator.propagate(state, float(offset)+row["epoch_offset_s"],time,
+        relative = float(offset)
+        dt = relative if state_at_precise_epoch else relative + epoch_offset
+        return predictor.propagator.propagate(state, dt,time,
             np.zeros(3),predictor.environment,context)
 
     def at_jd(jd):
-        return local((jd-row["time_jd_utc"])*86400.-row["epoch_offset_s"])
+        return local((float(jd)-float(row["time_jd_utc"]))*86400.-epoch_offset)
 
     geometry=predict_slr_two_way_time_of_flight_s(epoch_jd_utc=row["time_jd_utc"],epoch_event=row["epoch_event"],
         station_ecef_km=row["station_metadata"]["ecef_km"],state_at_jd_utc=at_jd,state_at_offset_s=local,
-        epoch_offset_s=row["epoch_offset_s"],frame_model="hpop_like",eop_path=model.eop_path)
+        epoch_offset_s=epoch_offset,frame_model="hpop_like",eop_path=model.eop_path)
     media=two_way_optical_media_correction(row,geometry,at_jd,frame_model="hpop_like",eop_path=model.eop_path,state_at_offset_s=local)
     return float(geometry["predicted_two_way_range_km"]+media["one_way_equivalent_km"])
 
@@ -46,7 +55,11 @@ def precision_slr_covariance(solution, *, model, rows, observation_covariance, p
     """
     if not rows:
         raise ValueError("Precision SLR covariance requires observations")
-    row_times=np.array([(r["time_jd_utc"]-model.epoch_jd_utc)*86400. for r in rows])
+    row_times=np.array([
+        (float(r["time_jd_utc"])-model.epoch_jd_utc)*86400.
+        +float(r.get("epoch_offset_s", 0.0))
+        for r in rows
+    ])
     times, indices=np.unique(row_times,return_inverse=True)
     forecast=forecast_precision_covariance(solution,model=model,times_s=times,
         process_noise_joint_covariance=process_noise_joint_covariance)
@@ -63,13 +76,16 @@ def precision_slr_covariance(solution, *, model, rows, observation_covariance, p
     jacobian=np.empty((len(rows),1,6))
     for i,(row,index) in enumerate(zip(rows,indices,strict=True)):
         state=states[index]
-        predicted.append(precision_slr_range_km(row,state,predictor=predictor,context=context))
+        predicted.append(precision_slr_range_km(row,state,predictor=predictor,context=context,
+                                                state_at_precise_epoch=True))
         for j,step in enumerate(steps):
             plus,minus=state.copy(),state.copy()
             plus[j]+=step
             minus[j]-=step
-            jacobian[i,0,j]=(precision_slr_range_km(row,plus,predictor=predictor,context=context)
-                            -precision_slr_range_km(row,minus,predictor=predictor,context=context))/(2*step)
+            jacobian[i,0,j]=(precision_slr_range_km(row,plus,predictor=predictor,context=context,
+                                                    state_at_precise_epoch=True)
+                            -precision_slr_range_km(row,minus,predictor=predictor,context=context,
+                                                    state_at_precise_epoch=True))/(2*step)
     projected=project_precision_covariance(forecast,measurement_jacobians=jacobian,
         observation_covariance=observation_covariance,epoch_indices=indices)
     projected.update(predicted_range_km=predicted,

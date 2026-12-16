@@ -21,6 +21,9 @@ _export("sim.estimation.aoi", "AoITrackingEstimator")
 _export("sim.estimation.attitude_ekf", "AttitudeEKFEstimator")
 _export("sim.estimation.batch_least_squares", "BatchLeastSquaresResult", "solve_batch_least_squares")
 _export("sim.estimation.covariance", "correlation_from_covariance", "covariance_from_jacobian")
+_export("sim.estimation.od_dynamics", "CartesianEstimate", "ODFrame", "EarthONP", "PlanetaryONP", "CircularEarthMoon")
+_export("sim.estimation.cartesian_od", "fit_cartesian", "filter_cartesian", "ODLayout")
+_export("sim.estimation.cr3bp_frames", "CR3BPFrameTransform")
 _export(
     "sim.estimation.ground_station_od",
     "predict_ground_station_measurement",
@@ -158,6 +161,175 @@ _export(
     "covariance_from_sigmas",
     "validate_covariance_block",
     "whiten_residual_block",
+)
+
+_export("sim.estimation.forecast_verification", "score_forecast", "verify_forecast_partition")
+_export("sim.estimation.forecast_qualification", "ForecastProtocol", "ForecastRequirement", "qualify_forecast_records")
+_export(
+    "sim.estimation.tracking_estimator",
+    "JointODProblem",
+    "batch_estimate",
+    "filter_estimate",
+    "multi_arc_batch_estimate",
+    "multi_arc_filter_estimate",
+    "ObservationCovarianceBlock",
+)
+_export(
+    "sim.estimation.deep_space_tracking",
+    "DeepSpaceEndpoint",
+    "DsnRangeUnitCalibration",
+    "LegDelayCorrection",
+    "PhaseCenterCorrection",
+    "ShapiroBody",
+    "StationClockPair",
+    "integrate_deep_space_doppler",
+    "predict_deep_space_observation",
+    "predict_deep_space_range",
+    "predict_sequential_range",
+    "shapiro_delay_s",
+    "with_phase_center",
+)
+_export(
+    "sim.estimation.deep_space_media",
+    "DopplerComponents",
+    "separate_downlink_doppler",
+    "CSPCalibration",
+    "MediaCorrection",
+    "NeutralAtmospherePath",
+    "neutral_atmosphere_path",
+    "WeatherSample",
+    "build_media_correction",
+    "parse_csp",
+    "select_csp",
+)
+_export(
+    "sim.estimation.small_forces",
+    "SmallForcesForecastAudit",
+    "SmallForcesSchedule",
+    "attach_small_forces_schedule",
+    "audit_nav018_forecast",
+    "read_nav018_sff",
+)
+_export("sim.estimation.tracking_benchmark", "compare_tracking_benchmarks")
+_export(
+    "sim.estimation.heliocentric_od",
+    "HeliocentricEndpoint",
+    "HeliocentricObservation",
+    "fit_heliocentric_arc",
+    "evaluate_range_hypotheses",
+    "predict_heliocentric_encounter",
+)
+_export(
+    "sim.estimation.mars_od", "MarsTrackingSite", "MarsTrackingObservation", "fit_mars_tracking", "filter_mars_tracking"
+)
+_export(
+    "sim.estimation.mro_odf",
+    "read_mro_odf",
+    "audit_mro_odf",
+    "two_way_doppler_spans",
+    "screen_two_way_doppler_block",
+    "read_trk218_ramps",
+    "integrate_trk218_ramp_phase",
+)
+_export(
+    "sim.estimation.tnf",
+    "TRK234Error",
+    "TNFStationMetadata",
+    "TNFObservation",
+    "TNFDocument",
+    "read_tnf",
+    "scan_tnf",
+)
+_export("sim.estimation.doppler_quality", "DopplerQuality", "TwoWayDopplerQualityIndex", "ScreenedDopplerCount", "aggregate_two_way_count")
+_export("sim.estimation.cislunar_od", "CislunarCR3BP", "fit_cislunar_joint_od", "filter_cislunar_joint_od")
+_export("sim.estimation.cislunar_model_comparison", "run_cislunar_model_matrix")
+
+_export(
+    "sim.estimation.forecast_verification",
+    "joint_innovation_covariance",
+    "joint_innovation_covariance_from_initial_partials",
+    "score_correlated_innovations",
+)
+_export(
+    "sim.estimation.covariance_coverage",
+    "CoverageProtocol",
+    "CoverageGate",
+    "assess_coverage",
+    "reconstruct_coverage_report",
+    "covariance_scale_controls",
+)
+_export(
+    "sim.estimation.covariance_degradation",
+    "CovarianceDegradationCase",
+    "run_covariance_degradation",
+    "run_degradation_campaign",
+)
+_export(
+    "sim.estimation.nonlinear_covariance",
+    "OELCR3BPForecastModel",
+    "forecast_stm",
+    "forecast_unscented",
+    "forecast_monte_carlo",
+    "compare_nonlinear_covariance",
+)
+_export(
+    "sim.estimation.process_noise_calibration",
+    "PhysicalNoiseComponent",
+    "ProcessNoiseModel",
+    "CalibrationArc",
+    "calibrate_process_noise",
+    "process_noise_profile_digest",
+)
+_export(
+    "sim.estimation.deep_space_covariance",
+    "EmpiricalAccelerationEstimate",
+    "IntersatelliteObservation",
+    "JointTrackingForecast",
+    "JointTrackingUpdate",
+    "forecast_joint_tracking",
+    "solve_joint_tracking_update",
+    "MultiArcCovariance",
+    "project_intersatellite_observation",
+    "combine_uncertainty_budget",
+    "discretize_process_noise_history",
+    "estimate_empirical_acceleration",
+    "propagate_multi_arc_covariance",
+    "smooth_covariance_chain",
+)
+_export(
+    "sim.estimation.precision_gnss",
+    "GNSSProcessNoiseProfile",
+    "PrecisionGNSSProfile",
+    "PrecisionGNSSConfig",
+    "apply_process_noise",
+    "recover_precision_gnss",
+    "fit_precision_gnss",
+    "forecast_precision_gnss",
+    "predict_precision_gnss",
+)
+
+_export("sim.estimation.curvilinear_uncertainty", "curvilinear_forecast_error")
+_export("sim.estimation.receiver_quality", "GNSSSignalQualityModel", "normalize_gnss_signal_quality_model")
+_export(
+    "sim.estimation.receiver_calibration",
+    "RECEIVER_CALIBRATION_SCHEMA_VERSION",
+    "CausalReceiverCalibrationModel",
+    "build_matured_receiver_proxies",
+    "fit_causal_receiver_calibration",
+    "leave_one_issue_out_covariance",
+    "predict_causal_receiver_calibration",
+    "purged_residual_covariance",
+)
+_export("sim.estimation.predictive_distribution", "StudentTPrediction", "score_prediction")
+_export(
+    "sim.estimation.state_reference",
+    "STATE_LABELS",
+    "STATE_UNITS",
+    "StateReferenceContract",
+    "compare_state_reference",
+    "state_error_diagnostics",
+    "reconstruct_state_reference",
+    "validate_state_reference_record",
 )
 
 __all__ = list(_EXPORTS)

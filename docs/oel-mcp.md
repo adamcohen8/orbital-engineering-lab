@@ -241,6 +241,7 @@ retry. MCP policy messages do not recommend unsupported CLI retention switches.
 | `oel.inspect_od_json.v1` | `R0_read` | Inspects bounded metadata and record counts in one local OD JSON artifact |
 | `oel.inspect_ccsds.v1` | `R0_read` | Parses and inspects one bounded OEM, ODM, TDM, or CDM source |
 | `oel.convert_frame_time.v1` | `R0_read` | Converts one epoch, audits one EOP source, or transforms one state/covariance |
+| `oel.diagnose_od_covariance.v1` | `R0_read` | Scores an inline OD packet, optional Cartesian forecast, and paired or population state reference; summarizes covariance growth and observability without reading a path or writing an artifact |
 | `oel.fsw.describe.v1` | `R0_read` | Reports public FSW authoring templates, contracts, limits, and private boundaries |
 | `oel.fsw.inspect_candidate.v1` | `R0_read` | Hashes and inspects a candidate without importing or executing its source |
 | `oel.fsw.plan_candidate.v1` | `R0_read` | Plans one validate, component-test, deterministic-smoke, or native-build operation |
@@ -320,7 +321,7 @@ The `public_local` profile includes the following OEL tool families. Use
 
 | Workflow | Tool IDs |
 | --- | --- |
-| Orbit determination | `oel.run_dynamics_od.v1`, `oel.run_ground_sensor_od.v1`, `oel.run_ogp_od.v1`, `oel.run_sequential_od.v1`, `oel.run_relative_od.v1`, `oel.inspect_od_json.v1` |
+| Orbit determination | `oel.run_dynamics_od.v1`, `oel.run_ground_sensor_od.v1`, `oel.run_ogp_od.v1`, `oel.run_sequential_od.v1`, `oel.run_relative_od.v1`, `oel.inspect_od_json.v1`, `oel.diagnose_od_covariance.v1` |
 | Scale | `oel.inspect_scale_catalog.v1`, `oel.plan_scale_recompute.v1`, `oel.inspect_scale_recompute_plan.v1`, `oel.validate_scale_refresh.v1`, `oel.run_scale_refresh_to_onp.v1`, `oel.inspect_scale_refresh.v1` |
 | Trajectory optimization | `oel.validate_trajectory_optimization.v1`, `oel.run_trajectory_optimization.v1`, `oel.replay_trajectory_optimization.v1` |
 | FSWDK | `oel.fswdk.*.v1` |

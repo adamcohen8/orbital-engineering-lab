@@ -100,6 +100,9 @@ Start here when you already know the kind of work you want to run.
 | Build and solve a deterministic event-driven coast/burn target | [Event-Driven Trajectory Targeting](trajectory-targeting.md) |
 | Inspect a CDM or assess a bounded two-object conjunction | [Conjunction Assessment](conjunction-assessment.md) |
 | Generate a bounded optical collection opportunity | [Optical Collection Opportunity Analysis](collection-opportunity-analysis.md) |
+| Choose an orbit determination method and understand its validation limits | [Orbit determination in v1.6.0](tracking-qualification.md) |
+| Reproduce a tracking study from its YAML and input files | [Executable receipts](executable-receipts.md) and [tracking walkthrough](tracking-operations.md) |
+| Inspect orbit uncertainty and issue decisions | [Covariance review](tracking-covariance-review.md) and [continuous operations](od-operations.md) |
 | Fit reduced-geometric CCSDS TDM observations and inspect holdout predictions | [CCSDS TDM Tracking Orbit Determination](tracking-od.md) |
 | Schedule supplied observations and downlinks across a small multi-asset fleet | [Bounded Multi-Asset Mission Scheduling](mission-scheduling.md) |
 | Compare a bounded set of Walker/shell constellations and ground networks | [Constellation And Ground-Network Design](constellation-design.md) |

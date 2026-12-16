@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbital-engineering-lab"
-version = "1.5.0"
+version = "1.6.0"
 description = "Integrated spacecraft simulation and analysis platform for rendezvous, control, validation, and mission prototyping."
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
@@ -135,7 +135,95 @@ include-package-data = false
 py-modules = ["run_simulation", "run_game"]
 
 [tool.setuptools.data-files]
-"share/oel/configs" = ["configs/reference_gnc_vbar_approach.yaml", "configs/reference_gnc_nadir_pointing.yaml", "configs/reference_gnc_rpo_executive.yaml", "configs/ric_pd_10km_experiment.yaml", "configs/quickstart_5min.yaml", "configs/acceptance_relative_coast.yaml", "configs/mars_reference_drag.yaml", "configs/sun_centered_srp.yaml", "configs/controller_bench_attitude.yaml", "configs/controller_bench_attitude_case_nominal.yaml", "configs/controller_bench_attitude_case_rate_recovery.yaml"]
+"share/oel/configs" = ["configs/automation_smoke.yaml", "configs/reference_gnc_vbar_approach.yaml", "configs/reference_gnc_nadir_pointing.yaml", "configs/reference_gnc_rpo_executive.yaml", "configs/ric_pd_10km_experiment.yaml", "configs/quickstart_5min.yaml", "configs/acceptance_relative_coast.yaml", "configs/mars_reference_drag.yaml", "configs/sun_centered_srp.yaml", "configs/controller_bench_attitude.yaml", "configs/controller_bench_attitude_case_nominal.yaml", "configs/controller_bench_attitude_case_rate_recovery.yaml"]
+
+"share/oel/examples/tracking_od" = [
+  "examples/tracking_od/receiver_operations.py",
+  "examples/tracking_od/earth_mars_physical_transfer.py",
+  "examples/tracking_od/release_six_studies.py",
+  "examples/tracking_od/operations_fault_campaign.py",
+  "examples/tracking_od/tdm_od_workflow.yaml",
+  "examples/tracking_od/central_body_estimate_handoff.py",
+  "examples/tracking_od/cislunar_joint_od.py",
+  "examples/tracking_od/cislunar_model_comparison.py",
+  "examples/tracking_od/cr3bp_dynamics_verification.py",
+  "examples/tracking_od/deep_space_doppler.py",
+  "examples/tracking_od/deep_space_tracking.py",
+  "examples/tracking_od/earth_mars_synthetic_2026.json",
+  "examples/tracking_od/earth_mars_transfer.py",
+  "examples/tracking_od/covariance_coverage.py",
+  "examples/tracking_od/covariance_degradation.py",
+  "examples/tracking_od/nonlinear_covariance.py",
+  "examples/tracking_od/od_covariance_trials.py",
+  "examples/tracking_od/process_noise_calibration.py",
+  "examples/tracking_od/forecast_qualification.py",
+  "examples/tracking_od/forecast_verification.py",
+  "examples/tracking_od/generic_joint_od.py",
+  "examples/tracking_od/heliocentric_sparse_encounter.py",
+  "examples/tracking_od/imaging_handoff.py",
+  "examples/tracking_od/maneuver_tracking.py",
+  "examples/tracking_od/mars_study4.py",
+  "examples/tracking_od/mixed_tracking.py",
+  "examples/tracking_od/mro_synthetic_od.py",
+  "examples/tracking_od/od_review.py",
+  "examples/tracking_od/optical_recovery_exercise.py",
+  "examples/tracking_od/public_reduced_geometric_azel_range.tdm",
+  "examples/tracking_od/public_tdm_fit_holdout_problem.json",
+  "examples/tracking_od/radio_pass.py",
+  "examples/tracking_od/spaceborne_gnss.py",
+  "examples/tracking_od/synthetic_crd_v2.np2",
+  "examples/tracking_od/synthetic_optical_holdout.json",
+  "examples/tracking_od/synthetic_problem.json",
+  "examples/tracking_od/synthetic_visible.np2",
+  "examples/tracking_od/tracking_network_design.py",
+  "examples/tracking_od/visible_laser.py",
+]
+"share/oel/docs/contracts/schemas" = ["docs/contracts/schemas/oel-od-workflow-v1.schema.json"]
+"share/oel/docs" = [
+  "docs/od-operations.md",
+  "docs/tracking-qualification.md",
+  "docs/tracking-covariance-review.md",
+  "docs/tracking-benchmark.md",
+  "docs/tracking-deep-space-media.md",
+  "docs/tracking-small-forces.md",
+  "docs/tracking-tnf.md",
+  "docs/deep-space-covariance.md",
+  "docs/planetary-onp.md",
+  "docs/planetary-force-models.md",
+  "docs/native-source-build.md",
+  "docs/tracking-release-studies.md",
+  "docs/tracking-operations.md",
+  "docs/tracking-operations-fault-campaign.md",
+  "docs/executable-receipts.md",
+  "docs/tracking-cislunar-model-comparison.md",
+  "docs/tracking-cislunar.md",
+  "docs/tracking-cr3bp-dynamics.md",
+  "docs/tracking-deep-space.md",
+  "docs/tracking-earth-mars.md",
+  "docs/tracking-estimate-handoff.md",
+  "docs/tracking-covariance-coverage.md",
+  "docs/tracking-covariance-degradation.md",
+  "docs/tracking-nonlinear-covariance.md",
+  "docs/tracking-od-trials.md",
+  "docs/tracking-process-noise.md",
+  "docs/tracking-receiver-calibration.md",
+  "docs/tracking-forecast-verification.md",
+  "docs/tracking-forecast.md",
+  "docs/tracking-heliocentric.md",
+  "docs/tracking-imaging-handoff.md",
+  "docs/tracking-joint-estimator.md",
+  "docs/tracking-mars-od.md",
+  "docs/tracking-mro.md",
+  "docs/tracking-network.md",
+  "docs/tracking-od.md",
+  "docs/tracking-optical-recovery.md",
+  "docs/tracking-review.md",
+]
+"share/oel/examples/workflows/planetary_encounters" = [
+  "examples/workflows/planetary_encounters/powered_cruise.yaml",
+  "examples/workflows/planetary_encounters/sun_rotation.json",
+  "examples/workflows/planetary_encounters/earth_mars_2036_37.json",
+]
 
 [tool.setuptools.package-data]
 sim = [

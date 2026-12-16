@@ -21,7 +21,8 @@ orientation convention, **not J2000, ICRF, or real ephemeris alignment**.
 Primary-centered inertial axes do not rotate, but their origins accelerate.
 Velocity is the derivative of position relative to the chosen origin in the
 chosen axes. The transformation includes both origin motion and `omega × r`.
-It does not transform accelerations, attitudes, or covariances.
+For estimate covariance and state transition matrices use the fixed-epoch
+workflow below. Accelerations and attitudes are outside this transform.
 
 ```python
 from sim.dynamics.orbit import transform_cr3bp_state
@@ -44,6 +45,43 @@ and velocity scales. Research transforms accept physical units only.
 The named system selector supports Earth–Moon; low-level research helpers also
 accept explicit `CR3BPSystem` parameters, which do not establish qualification
 for another system or make Earth–Moon seed states valid in that system.
+
+## Orbit estimates and uncertainty
+
+The experimental `CR3BPFrameTransform` converts an existing Cartesian
+estimate and its covariance together. It assumes exact system constants,
+orientation and epoch. Coordinates are physical km and km/s in the ideal
+model. No Earth ephemeris, J2000 alignment or tracking fit is implied.
+
+```python
+import numpy as np
+from sim.dynamics.orbit import cr3bp_halo_seed_state_km_s
+from sim.dynamics.orbit.cr3bp import propagate_cr3bp_reference_stm
+from sim.estimation import CR3BPFrameTransform
+
+frame = CR3BPFrameTransform(target_origin="p2")  # rotating barycenter to nonrotating lunar origin
+x0 = cr3bp_halo_seed_state_km_s(family="nrho")
+p0 = np.diag([1., 4., 1., 1e-8, 1e-8, 1e-8])
+x1, phi = propagate_cr3bp_reference_stm(x0, np.eye(6), 60., 0., numeric_backend="python")
+_, start = frame.transform_estimate(x0, p0, time_s=0.)
+end_state, end = frame.transform_estimate(x1, phi @ p0 @ phi.T, time_s=60.)
+mapped = frame.transform_stm(phi, start_s=0., end_s=60.)
+np.testing.assert_allclose(end, mapped @ start @ mapped.T, atol=1e-14)
+```
+
+The example propagates a linearized covariance without process noise. The
+two routes agree because the transition uses the frame derivative at **both**
+epochs. A rotating position error also changes inertial velocity uncertainty.
+Translation alone leaves covariance unchanged when the origin is known.
+
+For a joint state, pass `cartesian_starts=(0, 6)` to transform two consecutive
+six-component spacecraft blocks in the same frame. Supply the full joint
+covariance. All unselected entries must be frame-independent parameters such
+as a clock bias. Their correlations with the transformed states are carried
+through the change. Ambiguous or overlapping blocks are rejected.
+
+Run `python -m pytest -q sim/tests/test_cr3bp_estimation_frames.py` from
+the source checkout to verify the transformations and covariance examples.
 
 ## Invariants and zero-velocity geometry
 

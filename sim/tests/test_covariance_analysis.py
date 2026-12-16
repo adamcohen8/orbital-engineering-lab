@@ -171,6 +171,21 @@ def test_covariance_uses_command_applied_over_each_interval(monkeypatch) -> None
     np.testing.assert_allclose(captured, [np.array([1e-5, 2e-5, 3e-5])])
 
 
+def test_jacobian_covariance_rejects_floating_point_overflow() -> None:
+    # Both singular values are above the numerical rank threshold, but the
+    # inverse square of the weak direction cannot be represented in float64.
+    # Returning inf here would turn an otherwise finite fit into a misleading
+    # covariance product.
+    from sim.estimation.covariance import covariance_from_jacobian
+
+    with pytest.raises(ValueError, match="non-finite"):
+        covariance_from_jacobian(
+            np.diag([1.0e-145, 1.0e-160]),
+            np.zeros(2),
+            scale_policy="absolute",
+        )
+
+
 def test_covariance_analysis_writes_artifacts_and_review_tables(tmp_path: Path) -> None:
     cfg_path = tmp_path / "covariance.yaml"
     outdir = tmp_path / "covariance_output"

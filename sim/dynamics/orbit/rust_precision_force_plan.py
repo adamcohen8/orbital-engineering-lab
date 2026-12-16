@@ -22,6 +22,7 @@ from sim.pro_perturbations.empirical import EmpiricalRICAcceleration
 from sim.pro_perturbations.ocean_tides import OceanTides
 from sim.pro_perturbations.schwarzschild import SchwarzschildAcceleration
 from sim.pro_perturbations.solid_earth_tides import SolidEarthTides
+from sim.utils.file_version import stage_file_version, version_sha256
 
 _CLASSES = {
     EarthRadiationPressure: 9,
@@ -95,11 +96,22 @@ def specifications(plugins, ctx):
     return rows
 
 
-def wrap_stages(base, plugins, env, ctx, *, immutable_resources=None):
+def wrap_stages(base, plugins, env, ctx, *, immutable_resources=None, history=None):
     selected = [plugin for plugin in plugins if precision_code(plugin) is not None]
     empty = np.eye(3).ravel().tolist() + [0.0] * 11 + [6378.137]
-    # Cache only exact time-dependent frames. Resource signatures are checked
-    # on each stage; spacecraft state, density and force outputs are never cached.
+    # Ocean coefficients are owned by the plugin. Reject a file that no longer
+    # matches the loaded array instead of labelling the old data with a new hash.
+    if history is not None:
+        from sim.utils.file_version import file_version
+
+        for plugin in selected:
+            if precision_code(plugin) == 12:
+                path = os.path.join(os.getcwd(), plugin.coeff_path)
+                version = file_version(path)
+                if version_sha256(path, version) != plugin.coefficient_sha256:
+                    raise RuntimeError(f"Ocean tide coefficients changed; rebuild the force model: {path}")
+                history.files[path] = version
+    # Only exact time-dependent frames are cached. Every state is evaluated.
     cache = {}
 
     def stage(time, state):
@@ -133,8 +145,7 @@ def wrap_stages(base, plugins, env, ctx, *, immutable_resources=None):
             if plugin.frames.eop_path:
                 path = os.path.expanduser(plugin.frames.eop_path)
                 try:
-                    stat = os.stat(path)
-                    resource = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+                    resource = stage_file_version(path)
                 except OSError:
                     resource = (path, None)
             key = (plugin.frames, float(time), resource)
@@ -186,14 +197,15 @@ def wrap_stages(base, plugins, env, ctx, *, immutable_resources=None):
                               and not (precision_code(p)==9 and f.name=="area_m2"))) for p in selected)
         stage._oel_time_only_key=(base,settings,current)
         stage._oel_time_only_resources=resources
+        stage._oel_guarded_history = history is not None
     return stage
 
 
 def immutable_sampled_stages(propagator, callback, state, times, widths, sample_ends=None):
     """Bounded exact-stage reuse across state/radiation sensitivity trials.
 
-    The native table checks resources at every RK stage and restores the
-    maintained callback on drift. Only the owner-generated metadata above can
+    Standalone tables retain live resource checks. Bounded histories check
+    the same versions around the call. Only the owner-generated metadata above can
     admit a time-only stage table; custom/state-dependent paths stay unchanged.
     """
     key=getattr(callback,"_oel_time_only_key",None)
@@ -216,7 +228,13 @@ def immutable_sampled_stages(propagator, callback, state, times, widths, sample_
         return callback
     paths=callback._oel_time_only_resources
     resources=tuple(_resource_signature(path) for path in paths)
-    signature=(key,resources,times.tobytes(),widths.tobytes())
+    guarded = getattr(callback, "_oel_guarded_history", False)
+    if guarded and not all(
+        version[1] is not None and os.path.isabs(path) and version == (path, *stage_file_version(path))
+        for path, version in zip(paths, resources)
+    ):
+        return callback
+    signature=(key,resources,guarded,times.tobytes(),widths.tobytes())
     cached=getattr(propagator,"_rust_precision_sampled_stage_cache",None)
     if cached is not None and cached[0]==signature:
         return cached[1]
@@ -227,6 +245,6 @@ def immutable_sampled_stages(propagator, callback, state, times, widths, sample_
     # Refuse a mixed-resource preparation snapshot, preserving ordinary policy.
     if resources!=tuple(_resource_signature(path) for path in paths):
         return callback
-    table=constructor(epochs.tolist(),rows,list(paths),callback)
+    table=constructor(epochs.tolist(),rows,[] if guarded else list(paths),callback)
     propagator._rust_precision_sampled_stage_cache=(signature,table)
     return table

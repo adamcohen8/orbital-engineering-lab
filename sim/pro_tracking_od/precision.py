@@ -32,12 +32,36 @@ from sim.pro_perturbations.empirical import EmpiricalRICAcceleration
 from sim.pro_perturbations.ocean_tides import OceanTides
 from sim.pro_perturbations.schwarzschild import SchwarzschildAcceleration
 from sim.pro_perturbations.solid_earth_tides import SolidEarthTides
+from sim.utils.file_version import file_version, version_sha256
 
 SCHEMA = "oel.precision_onp_od.v1"
 
 
+def _contains_boolean(value):
+    """Reject booleans before NumPy silently treats them as numeric data."""
+    if isinstance(value, (bool, np.bool_)):
+        return True
+    try:
+        values = np.asarray(value, dtype=object).reshape(-1)
+    except (TypeError, ValueError):
+        return False
+    return any(isinstance(item, (bool, np.bool_)) for item in values)
+
+
+def _numeric_scalar(value, message):
+    if _contains_boolean(value) or not isinstance(value, (int, float, np.integer, np.floating)):
+        raise ValueError(message)
+    try:
+        result = float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise ValueError(message) from exc
+    if not np.isfinite(result):
+        raise ValueError(message)
+    return result
+
+
 def _sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    return version_sha256(str(path), file_version(path))
 
 
 @dataclass(frozen=True)
@@ -130,7 +154,12 @@ class PrecisionOrbitPredictor:
     def __init__(self, model: PrecisionOrbitModel, times_s):
         self.model = model
         self.identity = model.identity()
-        self.times = np.asarray(times_s, dtype=float)
+        if _contains_boolean(times_s):
+            raise ValueError("Precision prediction requires numeric epochs, not booleans")
+        try:
+            self.times = np.asarray(times_s, dtype=float)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("Precision prediction requires distinct increasing forward epochs within 32 days") from exc
         if (self.times.ndim != 1 or not len(self.times) or not np.all(np.isfinite(self.times))
                 or self.times[0] < 0 or np.any(np.diff(self.times) <= 0) or self.times[-1] > 32 * 86400):
             raise ValueError("Precision prediction requires distinct increasing forward epochs within 32 days")
@@ -183,8 +212,12 @@ class PrecisionOrbitPredictor:
 
     def predict(self, initial_state, srp_area_mass_m2_kg, *, ecom_coefficients_km_s2=None,
                 earth_radiation_cr_area_mass_m2_kg=None):
+        if _contains_boolean(initial_state):
+            raise ValueError("Precision initial state requires six finite EME2000 values above Earth")
         state = np.asarray(initial_state, dtype=float)
-        coefficient = float(srp_area_mass_m2_kg)
+        coefficient = _numeric_scalar(
+            srp_area_mass_m2_kg, "Precision effective SRP Cr*A/m must be in [0, 1] m2/kg"
+        )
         if state.shape != (6,) or not np.all(np.isfinite(state)) or np.linalg.norm(state[:3]) <= 6378.137:
             raise ValueError("Precision initial state requires six finite EME2000 values above Earth")
         if not np.isfinite(coefficient) or not 0 <= coefficient <= 1:
@@ -213,6 +246,9 @@ class PrecisionOrbitPredictor:
             OrbitContext(mu_km3_s2=self.model.mu_km3_s2, mass_kg=1., area_m2=coefficient, cr=1.),
             step_times=self.starts,
         )
+        # Cover gravity and coefficients as well as the stage-owned resources.
+        if self.model.identity() != self.identity:
+            raise ValueError("Precision force resource drift")
         if history is None:
             raise ValueError("Precision OD requires the supported native ONP sampled force path")
         positive = iter(history[1:])
@@ -229,6 +265,8 @@ def fit_precision_orbit(*, model, times_s, positions_eme2000_km, initial_state,
                         jacobian_steps=None, initial_earth_radiation_cr_area_mass_m2_kg=.026):
     """Fit a physical initial state and the selected radiation coefficients on supplied data only."""
     predictor = PrecisionOrbitPredictor(model, times_s)
+    if _contains_boolean(positions_eme2000_km) or _contains_boolean(velocities_eme2000_km_s) or _contains_boolean(initial_state):
+        raise ValueError("Precision fitting requires eight or more finite Cartesian observations and a six-state seed")
     positions = np.asarray(positions_eme2000_km, dtype=float)
     velocities = None if velocities_eme2000_km_s is None else np.asarray(velocities_eme2000_km_s, dtype=float)
     seed = np.asarray(initial_state, dtype=float)
@@ -239,7 +277,8 @@ def fit_precision_orbit(*, model, times_s, positions_eme2000_km, initial_state,
     for sigma in (position_sigma_km, velocity_sigma_km_s):
         if isinstance(sigma, bool) or not np.isfinite(sigma) or sigma <= 0:
             raise ValueError("Precision working sigmas must be finite and positive")
-    if (not np.isfinite(initial_srp_area_mass_m2_kg) or not 0 < initial_srp_area_mass_m2_kg < 1
+    if (_contains_boolean(initial_srp_area_mass_m2_kg)
+            or not np.isfinite(initial_srp_area_mass_m2_kg) or not 0 < initial_srp_area_mass_m2_kg < 1
             or isinstance(max_nfev, bool) or not isinstance(max_nfev, int) or max_nfev < 1):
         raise ValueError("Precision SRP seed must be interior and max_nfev a positive integer")
     # Explicit full covariance uses observation-major native km/km-s rows.
@@ -334,10 +373,10 @@ def predict_precision_orbit(solution, *, model, times_s, require_independent=Tru
         raise ValueError("Precision solution/model identity mismatch")
     if solution.get("process_policy_sha256") and require_independent:
         raise ValueError("Conditioned process solution requires precision_slr_process_candidate.conditioned_states")
-    times = np.asarray(times_s, dtype=float)
-    if require_independent and np.any(times <= solution["training_end_s"]):
+    predictor = PrecisionOrbitPredictor(model, times_s)
+    if require_independent and np.any(predictor.times <= solution["training_end_s"]):
         raise ValueError("Independent precision epochs must follow every fitted observation")
-    return PrecisionOrbitPredictor(model, times).predict(
+    return predictor.predict(
         solution["initial_state_eme2000_km_km_s"], solution["srp_cr_area_mass_m2_kg"],
         ecom_coefficients_km_s2=solution.get("ecom2_coefficients_km_s2"),
         **(dict(earth_radiation_cr_area_mass_m2_kg=solution["earth_radiation_cr_area_mass_m2_kg"])

@@ -3,12 +3,19 @@
 from __future__ import annotations
 
 import csv
+import io
 import re
 from dataclasses import dataclass
 
 import numpy as np
 
-from .resources import DATA_ROOT, ResourceReceipt, read_json
+from .resources import (
+    DATA_ROOT,
+    MAX_MOON_PDS_SHA_DEGREE,
+    MAX_PDS_SHA_BYTES,
+    ResourceReceipt,
+    read_json,
+)
 
 
 @dataclass(frozen=True)
@@ -39,22 +46,36 @@ class PreparedGravity:
 
 
 def load_pds_sha(
-    path, label_path, *, body_id, frame_id, degree, order, expected_sha256=None
+    path,
+    label_path,
+    *,
+    body_id,
+    frame_id,
+    degree,
+    order,
+    expected_sha256=None,
+    harmonic_limit=None,
+    model_id="pds_sha_static",
 ):
     from sim.dynamics.orbit.spherical_harmonics import (
         SphericalHarmonicTerm,
         compile_spherical_harmonic_terms,
     )
 
-    receipt, content = ResourceReceipt.read(path, expected_sha256)
+    normalized_body = str(body_id).strip().lower()
+    max_bytes = MAX_PDS_SHA_BYTES if normalized_body == "moon" and degree > 20 else None
+    read_options = {} if max_bytes is None else {"max_bytes": max_bytes}
+    receipt, content = ResourceReceipt.read(path, expected_sha256, **read_options)
     label_receipt, label = ResourceReceipt.read(label_path)
     label_text = label.decode("ascii")
     if not re.search(
         r'TARGET_NAME\s*=\s*"?' + re.escape(body_id.upper()) + r'"?(?=\s|$)', label_text
     ):
         raise ValueError("PDS gravity label target/body mismatch")
-    rows = list(csv.reader(content.decode("ascii").splitlines()))
-    header = [float(v) for v in rows[0]]
+    # Large fields can have hundreds of thousands of records beyond the
+    # requested degree. Validate the whole archive without retaining text rows.
+    rows = csv.reader(io.TextIOWrapper(io.BytesIO(content), encoding="ascii", newline=""))
+    header = [float(v) for v in next(rows, ())]
     if (
         len(header) != 8
         or not np.all(np.isfinite(header))
@@ -69,12 +90,28 @@ def load_pds_sha(
         raise ValueError(
             "PDS SHA requires fully normalized coefficients and zero reference offsets"
         )
-    if not 2 <= degree <= min(int(nmax), 20) or not 0 <= order <= min(
+    # Keep the historical GMM-2B 80x80 envelope by default. Higher-fidelity
+    # bundled products pass their explicitly admitted limit below. A custom
+    # Moon PDS SHA field may opt into the bounded native degree-1200 path. All
+    # other primary bodies retain the established 20x20 envelope.
+    if harmonic_limit is None:
+        harmonic_limit = (
+            MAX_MOON_PDS_SHA_DEGREE
+            if normalized_body == "moon"
+            else 80
+            if normalized_body == "mars"
+            else 20
+        )
+    if not isinstance(harmonic_limit, int) or harmonic_limit < 2:
+        raise ValueError("Invalid planetary harmonic degree limit")
+    if not 2 <= degree <= min(int(nmax), harmonic_limit) or not 0 <= order <= min(
         degree, int(mmax)
     ):
-        raise ValueError("Planetary gravity qualifies degree 2..20 and order 0..degree")
+        raise ValueError(
+            f"Planetary gravity qualifies degree 2..{harmonic_limit} and order 0..degree"
+        )
     seen, terms = set(), []
-    for row in rows[1:]:
+    for row in rows:
         if not row or not row[0].strip():
             continue
         if len(row) != 6:
@@ -84,8 +121,7 @@ def load_pds_sha(
             raise ValueError("PDS SHA coefficients must be finite")
         n, m = int(vals[0]), int(vals[1])
         if (
-            not np.all(np.isfinite(vals))
-            or vals[0] != n
+            vals[0] != n
             or vals[1] != m
             or not 0 <= m <= n <= nmax
             or (n, m) in seen
@@ -108,7 +144,7 @@ def load_pds_sha(
         if isinstance(value, np.ndarray):
             value.setflags(write=False)
     return PreparedGravity(
-        "pds_sha_static",
+        model_id,
         body_id,
         mu,
         radius,
@@ -148,6 +184,29 @@ def prepare_gravity(body, config):
         result.receipts[1].verify()
         if result.receipts[1].sha256 != manifest["label_sha256"]:
             raise ValueError("Bundled gravity label SHA256 mismatch")
+        from dataclasses import replace
+
+        return replace(
+            result, model_id=model, receipts=result.receipts + (manifest_receipt,)
+        )
+    if model == "mro120d_static":
+        if body.body_id != "mars":
+            raise ValueError("mro120d_static requires Mars center")
+        manifest_receipt, manifest = read_json(DATA_ROOT / "mro120d_manifest.json")
+        result = load_pds_sha(
+            DATA_ROOT / manifest["coefficients"],
+            DATA_ROOT / manifest["label"],
+            body_id="mars",
+            frame_id=manifest["frame_id"],
+            degree=config.get("max_degree", 120),
+            order=config.get("max_order", config.get("max_degree", 120)),
+            expected_sha256=manifest["coefficients_sha256"],
+            harmonic_limit=120,
+            model_id=model,
+        )
+        result.receipts[1].verify()
+        if result.receipts[1].sha256 != manifest["label_sha256"]:
+            raise ValueError("Bundled MRO120D gravity label SHA256 mismatch")
         from dataclasses import replace
 
         return replace(

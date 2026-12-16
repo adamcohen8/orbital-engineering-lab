@@ -388,6 +388,7 @@ fn validate_reaction_wheel_inputs(
     command: &[f64],
     dt_s: f64,
     torque_tau_s: f64,
+    allow_open_speed: bool,
 ) -> Result<(), &'static str> {
     let dimensions_match = wheels > 0
         && g.len() == wheels.checked_mul(3).unwrap_or(usize::MAX)
@@ -415,8 +416,10 @@ fn validate_reaction_wheel_inputs(
         || maximum_torque
             .iter()
             .chain(maximum_momentum)
-            .chain(maximum_speed)
             .any(|x| !x.is_finite() || *x < 0.0)
+        || maximum_speed.iter().any(|x| {
+            *x < 0.0 || (!x.is_finite() && !(allow_open_speed && *x == f64::INFINITY))
+        })
         || viscous
             .iter()
             .chain(coulomb)
@@ -470,9 +473,20 @@ mod tests {
             old_motor, omega, command) = valid_inputs();
         assert!(validate_reaction_wheel_inputs(
             1, &g, &maximum_torque, &maximum_momentum, &maximum_speed, &viscous, &coulomb,
-            &inertia, &old_motor, &omega, &command, 0.1, 0.3,
+            &inertia, &old_motor, &omega, &command, 0.1, 0.3, false,
         )
         .is_ok());
+        for (speed, allow, valid) in [
+            (f64::INFINITY, false, false),
+            (f64::INFINITY, true, true),
+            (f64::NEG_INFINITY, true, false),
+            (f64::NAN, true, false),
+        ] {
+            assert_eq!(validate_reaction_wheel_inputs(
+                1, &g, &maximum_torque, &maximum_momentum, &[speed], &viscous, &coulomb,
+                &inertia, &old_motor, &omega, &command, 0.1, 0.3, allow,
+            ).is_ok(), valid);
+        }
     }
 
     #[test]
@@ -485,7 +499,7 @@ mod tests {
                      torque_tau_s: f64| {
             validate_reaction_wheel_inputs(
                 1, g, maximum_torque, maximum_momentum, maximum_speed, viscous, coulomb,
-                inertia, old_motor, omega, command, dt_s, torque_tau_s,
+                inertia, old_motor, omega, command, dt_s, torque_tau_s, false,
             )
         };
         assert!(check(
@@ -816,13 +830,14 @@ mod python {
         encode(py, &costs)
     }
 
-    #[pyfunction]
+    #[pyfunction(signature = (data, wheels, dt_s, torque_tau_s, allow_open_speed=false))]
     fn control_reaction_wheel_step_packed<'py>(
         py: Python<'py>,
         data: &[u8],
         wheels: usize,
         dt_s: f64,
         torque_tau_s: f64,
+        allow_open_speed: bool,
     ) -> PyResult<Bound<'py, PyBytes>> {
         let expected = wheels
             .checked_mul(12 * 8)
@@ -864,6 +879,7 @@ mod python {
             command,
             dt_s,
             torque_tau_s,
+            allow_open_speed,
         )
         .map_err(PyValueError::new_err)?;
         let output = py.detach(|| {
@@ -942,6 +958,7 @@ mod python {
 
     pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
         module.add_class::<RCSGeometryContext>()?;
+        module.add("CONTROL_WHEEL_OPTIONAL_SPEED", true)?;
         module.add_function(wrap_pyfunction!(
             control_reaction_wheel_step_packed,
             module

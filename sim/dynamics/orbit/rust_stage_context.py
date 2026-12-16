@@ -2,13 +2,14 @@
 
 Configuration and resource loading use the existing Python owners. Native
 contexts assemble numeric stages; Python atmosphere/custom ephemeris owners
-remain callbacks. A changed resource returns to the reference stage adapter.
+remain callbacks. Standalone stages retain live resource invalidation.
 """
 
 from __future__ import annotations
 
 import math
 import os
+from operator import is_
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +32,13 @@ _NRL_OWNERS = (
     (_atmosphere, "density_nrlmsise00", _atmosphere.density_nrlmsise00),
     (_atmosphere, "_datetime_from_env_t_s", _atmosphere._datetime_from_env_t_s),
     (_atmosphere, "_nrlmsise00_local_solar_time_hr", _atmosphere._nrlmsise00_local_solar_time_hr),
+    (
+        _atmosphere,
+        "_nrlmsise00_local_solar_time_from_sun_longitude_hr",
+        _atmosphere._nrlmsise00_local_solar_time_from_sun_longitude_hr,
+    ),
     (_atmosphere, "_nrlmsise00_sun_longitude_rad", _atmosphere._nrlmsise00_sun_longitude_rad),
+    (_atmosphere, "resolve_sun_position_eci_km", _atmosphere.resolve_sun_position_eci_km),
     (_atmosphere, "_nrlmsise00_backend", _atmosphere._nrlmsise00_backend),
     (_epoch, "julian_date_to_datetime", _epoch.julian_date_to_datetime),
     (_atmosphere, "julian_date_to_datetime", _atmosphere.julian_date_to_datetime),
@@ -53,7 +60,7 @@ def _canonical_startup_owner(module, name, owner):
     from types import FunctionType
 
     implementation = owner.__wrapped__ if type(owner) is _lru_cache_wrapper else owner
-    source_module = _epoch if name == "julian_date_to_datetime" else module
+    source_module = _epoch if name in ("julian_date_to_datetime", "resolve_sun_position_eci_km") else module
     return (
         type(implementation) is FunctionType
         and implementation.__code__.co_name == name
@@ -178,13 +185,19 @@ def _frame_spec(context: FrameContext | None, *, guard=False):
 
 
 def try_native_stage_context(
-    propagator, codes, scalars, env, native_env, native, harmonic_frame, drag_frame, density_frame, de440_path, fallback
+    propagator, codes, scalars, env, native_env, native, harmonic_frame, drag_frame, density_frame, de440_path, fallback,
+    resources=None,
 ):
     from sim.dynamics.orbit import atmosphere as atmosphere_owner
 
     density_from_model = atmosphere_owner.density_from_model
     from sim.dynamics.orbit.epoch import active_epoch_eop_paths, resolve_sun_moon_positions, resolve_time_dependent_env
-    from sim.dynamics.orbit.rust_force_plan import _FRAME_FIELDS, _SCALAR_TYPES, _resource_signature
+    from sim.dynamics.orbit.rust_force_plan import (
+        _FRAME_FIELDS,
+        _SCALAR_TYPES,
+        _resource_signature,
+        _stage_resource_paths,
+    )
     from sim.rust_environment_backend import _extension
 
     constructor = getattr(_extension(), "ONPStageContext", None)
@@ -195,69 +208,13 @@ def try_native_stage_context(
     for key, value in env.items():
         if not str(key).startswith("_") and callable(value):
             return None
-    paths = {
-        os.path.expanduser(str(value))
-        for key, value in env.items()
-        if str(key).endswith("eop_path") and value not in (None, "")
-    }
-    if de440_path is not None:
-        paths.add(str(de440_path))
+    paths = _stage_resource_paths(env, de440_path)
     # Relative EOP paths follow the current working directory on each call.
     # The reference adapter owns that uncommon dynamic-path policy.
     if (paths and os.name != "posix") or any(not os.path.isabs(path) for path in paths):
         return None
     signatures = {path: _resource_signature(path) for path in paths}
 
-    def frozen(value):
-        if value is None or isinstance(value, _SCALAR_TYPES):
-            return value
-        if isinstance(value, Path):
-            return str(value)
-        if type(value) is FrameContext:
-            return tuple((name, frozen(getattr(value, name))) for name in _FRAME_FIELDS)
-        if isinstance(value, np.ndarray):
-            return value.shape, str(value.dtype), value.tobytes()
-        if isinstance(value, np.generic):
-            return value.item()
-        if isinstance(value, (tuple, list)):
-            return tuple(frozen(item) for item in value)
-        if isinstance(value, dict):
-            return tuple(sorted((str(key), frozen(item)) for key, item in value.items()))
-        raise TypeError("unsupported native stage environment value")
-
-    try:
-        key = (
-            tuple(codes),
-            float(scalars[5]),
-            id(native),
-            tuple(sorted(signatures.items())),
-            tuple(
-                sorted(
-                    (str(name), frozen(value))
-                    for name, value in env.items()
-                    if not str(name).startswith("_")
-                    and name not in {"world_truth", "sim_t_s", "object_id", "spherical_harmonics_terms"}
-                )
-            ),
-        )
-    except TypeError:
-        return None
-    cache = getattr(propagator, "_rust_stage_context_cache", None)
-    if cache is None:
-        cache = propagator._rust_stage_context_cache = {}
-    cached = cache.get(key)
-    if cached is not None and not cached.using_fallback():
-        return cached
-    frames = []
-    for prepared in (harmonic_frame, drag_frame, density_frame):
-        context = None if prepared is None else prepared.context
-        if context is not None and context.model == FRAME_MODEL_IAU76_80_EOP and context.jd_utc_start is None:
-            return None
-        frames.append(_frame_spec(context))
-    if not (hasattr(constructor, "supports_eop_nutation") and constructor.supports_eop_nutation()):
-        if any(table and any(any(column) for column in table[5:]) for _, _, _, table, _ in frames):
-            return None  # Older wheels retain the corrected Python stage adapter.
-        frames = [(mode, jd, values, table[:5], path) for mode, jd, values, table, path in frames]
     jd = env.get("jd_utc_start")
     mode = str(env.get("ephemeris_mode", "analytic_enhanced")).lower()
     # Route either half of a sampled history through the Python owner, which
@@ -292,6 +249,90 @@ def try_native_stage_context(
         de440 and getattr(constructor, "supports_drag_only_solar_time", lambda: False)()
     ):
         body_mode = 0
+    density = env.get("density_kg_m3")
+    model = str(env.get("atmosphere_model", "")).lower()
+    explicit = None
+    if (
+        density is None
+        and model == "nrlmsise00"
+        and 2 in codes
+        and body_mode == 1
+        and (jd is not None or env.get("jd_utc") is not None)
+        and hasattr(constructor, "supports_nrlmsise00_inputs")
+        and constructor.supports_nrlmsise00_inputs()
+    ):
+        explicit = _explicit_nrlmsise00_inputs(env)
+    # Built-in atmosphere owners read versioned tables under the same history
+    # guard. Custom providers and unrecognized ephemerides remain live.
+    pinned = bool(
+        resources is not None and resources.versions is not None
+        and (de440_path is None or de440)
+        and (body_mode or resources.spice is not None or not any(code in codes for code in (3, 4, 5)))
+        and (2 not in codes or density is not None or model in {
+            "exponential", "ussa1976", "msis86", "msis-86", "hpop_msis86", "nrlmsise00",
+            "jacchia70", "jacchia-70", "hpop_jacchia70", "jb2006", "jb2008",
+            "harris_priester", "harris-priester", "hp", "hpop_harris_priester",
+        })
+    )
+    if pinned and tuple(signatures.values()) != resources.versions:
+        raise RuntimeError("ONP resources changed while preparing native history")
+
+    def frozen(value):
+        if value is None or isinstance(value, _SCALAR_TYPES):
+            return value
+        if isinstance(value, Path):
+            return str(value)
+        if type(value) is FrameContext:
+            return tuple((name, frozen(getattr(value, name))) for name in _FRAME_FIELDS)
+        if isinstance(value, np.ndarray):
+            return value.shape, str(value.dtype), value.tobytes()
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, (tuple, list)):
+            return tuple(frozen(item) for item in value)
+        if isinstance(value, dict):
+            return tuple(sorted((str(key), frozen(item)) for key, item in value.items()))
+        raise TypeError("unsupported native stage environment value")
+
+    try:
+        key = (
+            tuple(codes),
+            float(scalars[5]),
+            id(native),
+            tuple(signatures.items()),
+            pinned,
+            tuple(
+                sorted(
+                    (str(name), frozen(value))
+                    for name, value in env.items()
+                    if not str(name).startswith("_")
+                    and name not in {"world_truth", "sim_t_s", "object_id", "spherical_harmonics_terms"}
+                )
+            ),
+        )
+    except TypeError:
+        return None
+    cache = getattr(propagator, "_rust_stage_context_cache", None)
+    if cache is None:
+        cache = propagator._rust_stage_context_cache = {}
+    # A lazy SW-All loader belongs to one history. Its captured table must
+    # never escape through the propagator's persistent stage cache.
+    cacheable = "_history_sw_table" not in native_env and "_kernel_history" not in native_env
+    cached = cache.get(key) if cacheable else None
+    if cached is not None and not cached.using_fallback():
+        if pinned:
+            resources.bind()
+        return cached
+    frames = []
+    for prepared in (harmonic_frame, drag_frame, density_frame):
+        context = None if prepared is None else prepared.context
+        if context is not None and context.model == FRAME_MODEL_IAU76_80_EOP and context.jd_utc_start is None:
+            return None
+        frames.append(_frame_spec(context))
+    if not (hasattr(constructor, "supports_eop_nutation") and constructor.supports_eop_nutation()):
+        if any(table and any(any(column) for column in table[5:]) for _, _, _, table, _ in frames):
+            return None  # Older wheels retain the corrected Python stage adapter.
+        frames = [(mode, jd, values, table[:5], path) for mode, jd, values, table, path in frames]
     body_path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
     body_context = FrameContext(
         model=FRAME_MODEL_IAU76_80_EOP, jd_utc_start=jd, eop_path=body_path if body_mode == 1 else None, dat_s=37.0
@@ -320,9 +361,7 @@ def try_native_stage_context(
             propagator._builtin_time_env_cache.pop(next(iter(propagator._builtin_time_env_cache)))
         return result
 
-    density = env.get("density_kg_m3")
     density_mode = 0 if density is not None else 2
-    model = str(env.get("atmosphere_model", "")).lower()
     if 2 in codes and density is None and not model:
         return None
     if density is None and model == "exponential":
@@ -370,38 +409,42 @@ def try_native_stage_context(
         body_options["shadow_frame_inputs"] = True
     if density_frame_inputs:
         body_options["density_frame_inputs"] = True
-    if (
-        density is None
-        and model == "nrlmsise00"
-        and 2 in codes
-        and body_mode == 1
-        and (jd is not None or env.get("jd_utc") is not None)
-        and hasattr(constructor, "supports_nrlmsise00_inputs")
-        and constructor.supports_nrlmsise00_inputs()
-    ):
-        explicit = _explicit_nrlmsise00_inputs(env)
-        if explicit is not None:
-            history = env["nrlmsise00_ap_a"]
-            history_snapshot = tuple(history)
-
-            def solar(time, longitude, sun, rotation):
-                if any(getattr(module, name) is not owner for module, name, owner in _NRL_OWNERS):
+    if explicit is not None:
+        history = env["nrlmsise00_ap_a"]
+        history_snapshot = tuple(history)
+        # Only the projection is independent of the spacecraft state.
+        # K2 and K3 share it, but each gets its own longitude, solar time
+        # and density. A single entry also covers K4 followed by K1.
+        projection = None
+        def solar(time, longitude, sun, rotation):
+            nonlocal projection
+            for module, name, owner in _NRL_OWNERS:
+                if getattr(module, name) is not owner:
                     return None
-                # Snapshot conversion must not hide mutations that the original
-                # per-stage owner sees through its shallow environment copy.
+            # An unchanged list of the original immutable scalars needs
+            # no conversion. Recheck replaced items and arrays through
+            # the ordinary type, shape and finite-value guards.
+            if history is not history_snapshot and not (
+                type(history) is list
+                and len(history) == 7
+                and all(map(is_, history, history_snapshot))
+            ):
                 live_history = _nrl_history_snapshot(history)
                 if live_history is None or live_history != history_snapshot:
                     return None
-                if explicit[1] is not None:
-                    return explicit[1]
-                # Retain NumPy's exact projection and Python modulo/atan2
-                # arithmetic. Only a solar scalar crosses back to Rust.
-                stage_env = dict(native_env)
-                stage_env["sun_pos_eci_km"] = sun
-                stage_env["_native_density_rotation"] = np.asarray(rotation, dtype=float).reshape(3, 3)
-                return atmosphere_owner._nrlmsise00_local_solar_time_hr(longitude, None, time, stage_env)
-
-            body_options["nrlmsise00_inputs"] = (explicit[0], explicit[1], solar)
+            if explicit[1] is not None:
+                return explicit[1]
+            if projection is None or projection[0] != time or projection[1] != sun or projection[2] != rotation:
+                rotated_sun = np.asarray(rotation, dtype=float).reshape(3, 3) @ np.asarray(sun, dtype=float).reshape(3)
+                sun_longitude = math.atan2(float(rotated_sun[1]), float(rotated_sun[0]))
+                projection = (time, sun, rotation, sun_longitude)
+            else:
+                sun_longitude = projection[3]
+            return atmosphere_owner._nrlmsise00_local_solar_time_from_sun_longitude_hr(
+                longitude,
+                sun_longitude,
+            )
+        body_options["nrlmsise00_inputs"] = (explicit[0], explicit[1], solar)
     result = constructor(
         native,
         frames,
@@ -415,13 +458,17 @@ def try_native_stage_context(
         jd,
         env.get("jd_utc"),
         env.get("de440_tai_utc_s"),
-        sorted(paths),
+        [] if pinned else paths,
         fallback,
         **body_options,
     )
     # Reject a snapshot assembled across a concurrent rewrite.
-    if any(_resource_signature(path) != signature for path, signature in signatures.items()):
+    if pinned:
+        resources.bind()
+    elif any(_resource_signature(path) != signature for path, signature in signatures.items()):
         return None
+    if not cacheable:
+        return result
     cache[key] = result
     while len(cache) > 8:
         cache.pop(next(iter(cache)))

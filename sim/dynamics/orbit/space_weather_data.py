@@ -16,6 +16,8 @@ from pathlib import Path
 
 import numpy as np
 
+from sim.utils.file_version import file_version
+
 FIELDS = ["DATE", "BSRN", "ND", *[f"KP{i}" for i in range(1, 9)], "KP_SUM",
           *[f"AP{i}" for i in range(1, 9)], "AP_AVG", "CP", "C9", "ISN", "F10.7_OBS", "F10.7_ADJ",
           "F10.7_DATA_TYPE", "F10.7_OBS_CENTER81", "F10.7_OBS_LAST81", "F10.7_ADJ_CENTER81", "F10.7_ADJ_LAST81"]
@@ -26,14 +28,15 @@ QUALITIES = {"OBS", "INT", "PRD", "PRM", "PRF"}
 
 
 @lru_cache(maxsize=4)
-def _load_swdata(path: str) -> tuple[np.ndarray, dict[tuple[int, int, int], int]]:
+def _load_swdata(path: str, version: tuple = ()) -> tuple[np.ndarray, dict[tuple[int, int, int], int]]:
     """Load one SW-All table and its date index as one bounded cache entry.
 
     The table and index must share a cache lifetime.  Keeping an index in a
     separate process-global map lets it outlive an explicit loader cache clear
     and can select a stale row after a file is replaced.  Returning both from
     one bounded cache entry also lets the MSIS backends share parsing and makes
-    replacement deterministic.
+    replacement deterministic. Bounded histories supply a file version.
+    Standalone callbacks retain their original path-scoped cache lifetime.
     """
 
     arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
@@ -48,7 +51,37 @@ def _load_swdata(path: str) -> tuple[np.ndarray, dict[tuple[int, int, int], int]
         if not all(math.isfinite(value) and value.is_integer() for value in components):
             continue
         date_index.setdefault(tuple(int(value) for value in components), row_index)
+    if version and file_version(path) != version:
+        raise RuntimeError(f"ONP resource changed while loading space weather: {path}")
     return arr, date_index
+
+
+class _HistoryWeather:
+    """One lazily loaded SW-All input for a bounded native history."""
+
+    def __init__(self):
+        self.signature = None
+        self.table = None
+
+    def load(self, raw_path):
+        if self.table is None:
+            path = Path(str(raw_path)).expanduser()
+            if not path.is_absolute():
+                path = Path(__file__).resolve().parents[3] / path
+            # Keep the lexical path so the return guard sees retargeted links.
+            version = file_version(path)
+            self.table = _load_swdata(str(path), version)
+            self.signature = (str(path), *version)
+        return self.table
+
+
+def _weather_table(env, raw_path, resolve):
+    # Select the table only after the model checks for explicit overrides.
+    # All date, 3-hour bin and geomagnetic history selection stays per stage.
+    weather = env.get("_history_sw_table")
+    if isinstance(weather, _HistoryWeather):
+        return weather.load(raw_path)
+    return _load_swdata(resolve(str(raw_path)))
 
 
 def _validate_weather_value(value, field: str, *, positive: bool = False) -> float:

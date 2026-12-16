@@ -152,3 +152,94 @@ def robust_weights(
     if key == "cauchy":
         return 1.0 / (1.0 + z * z)
     return 1.0 / (1.0 + z**4)
+
+
+def _tracking_noise(row):
+    kind = row["kind"]
+    if kind == "ground":
+        return row["uncertainty"]["matrix"]
+    if kind == "optical":
+        return row["angular_covariance_deg2"]
+    if kind in ("radio", "slr"):
+        sigma = row["sigma" if kind == "radio" else "sigma_range_km"]
+        if sigma <= 0:
+            raise ValueError("Expected positive measurement sigma")
+        return [[sigma**2]]
+    if kind not in ("gnss", "pv"):
+        raise ValueError("unsupported tracking observable")
+    return row["covariance"]
+
+
+def prepare_tracking_groups(groups, editing, fit_stop):
+    """Subset joint blocks by principal indices and scale both covariance axes."""
+    from scipy.linalg import block_diag
+
+    from sim.estimation.ground_systematics import elevation_weighted_covariance, tracking_elevation_policy
+    from sim.estimation.measurement_evidence import components
+    from sim.estimation.partitioning import tracking_decision, tracking_rules
+
+    if not isinstance(editing, dict) or set(editing) - {"rules", "elevation", "withhold_station"}:
+        raise ValueError("Unknown tracking editing policy")
+    if "withhold_station" in editing and (
+        not isinstance(editing["withhold_station"], str) or not editing["withhold_station"]
+    ):
+        raise ValueError("Expected station to withhold")
+    rules = tracking_rules(editing.get("rules", []))
+    model = tracking_elevation_policy(editing["elevation"]) if "elevation" in editing else {}
+    selected, side, ledger = [], [], {}
+    for group in groups:
+        rows = group["epoch_rows"]
+        blocks = [
+            validate_covariance_block(
+                _tracking_noise(r), dimension=len(components(r)[0]), field_name="measurement covariance"
+            )
+            for r in rows
+        ]
+        size = sum(map(len, blocks))
+        if "epoch_covariance" in group:
+            joint = validate_covariance_block(group["epoch_covariance"], dimension=size, field_name="epoch covariance")
+        elif group["independent_measurements"]:
+            joint = block_diag(*blocks)
+        else:
+            raise ValueError("simultaneous rows require cross covariance or explicit independence")
+        scales = np.ones(size)
+        take, forecast = [], []
+        start = 0
+        for row, block in zip(rows, blocks, strict=True):
+            d = tracking_decision(row, rules, fit_stop)
+            if (
+                "withhold_station" in editing
+                and d["station_id"] == editing["withhold_station"]
+                and d["prefit"] in ("keep", "downweight")
+            ):
+                d.update(prefit="predict_only", override="station ablation")
+            ledger[row["measurement_id"]] = d
+            stop = start + len(block)
+            sl = slice(start, stop)
+            if "original_sigma_range_km" in row:
+                d.update(source_sigma=[row["original_sigma_range_km"]], session_noise=row["session_noise"])
+            if row["kind"] == "ground":
+                adjusted, d["geometry"] = elevation_weighted_covariance(np.eye(len(block)), row=row, model=model)
+                scales[sl] = np.sqrt(np.diag(adjusted))
+                d["elevation_deg"] = row["values"].get("elevation_deg")
+            scales[sl] /= np.sqrt(d["weight"])
+            sigma = np.sqrt(np.diag(joint)[sl])
+            d.update(
+                components=components(row)[0],
+                units=components(row)[1],
+                original_sigma=sigma.tolist(),
+                effective_sigma=(sigma * scales[sl]).tolist(),
+            )
+            used = d["prefit"] in ("keep", "downweight")
+            d["resulting_weight"] = (
+                scales[sl] ** -2 if used and d["partition"] == "fit" else np.zeros(len(block))
+            ).tolist()
+            if used or d["prefit"] == "predict_only":
+                (take if used else forecast).append((row, range(start, stop)))
+            start = stop
+        for subset, target in ((take, selected), (forecast, side)):
+            if subset:
+                idx = [i for _, indices in subset for i in indices]
+                cov = joint[np.ix_(idx, idx)] * np.outer(scales[idx], scales[idx])
+                target.append(dict(group, epoch_rows=[row for row, _ in subset], epoch_covariance=cov.tolist()))
+    return selected, side, ledger

@@ -294,10 +294,34 @@ def prepare_sensitivity_runs(
         ],
     )
     if method == "lhs":
-        return _prepare_lhs_sensitivity_runs(cfg=cfg, root=root, outdir=out_path)
-    if method == "two_parameter_grid":
-        return _prepare_two_parameter_grid_runs(cfg=cfg, root=root, outdir=out_path)
-    return _prepare_oaat_sensitivity_runs(cfg=cfg, root=root, outdir=out_path)
+        prepared = _prepare_lhs_sensitivity_runs(cfg=cfg, root=root, outdir=out_path)
+    elif method == "two_parameter_grid":
+        prepared = _prepare_two_parameter_grid_runs(cfg=cfg, root=root, outdir=out_path)
+    else:
+        prepared = _prepare_oaat_sensitivity_runs(cfg=cfg, root=root, outdir=out_path)
+
+    # Preserve the existing design generation exactly, then attach a stable
+    # logical identity so parent services can emit child receipts for retained
+    # iterations.  ``campaign.prepare`` is pure and idempotent; this also makes
+    # direct Python callers receive the same identities as the loader path.
+    from sim.receipts import campaign as campaign_receipts
+
+    existing_plan = dict(dict(root.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {})
+    if existing_plan.get("schema") == campaign_receipts.PREPARATION_SCHEMA:
+        campaign_plan = existing_plan
+    else:
+        frozen = campaign_receipts.prepare(root)
+        campaign_plan = dict(
+            dict(frozen.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {}
+        )
+    if campaign_plan:
+        for item in prepared:
+            iteration = int(item["iteration"])
+            item["case_id"] = campaign_receipts.case_id(campaign_plan, iteration)
+            item["campaign_sha256"] = str(campaign_plan["campaign_sha256"])
+            item["study_sha256"] = str(campaign_plan["study_sha256"])
+            item["case_seed"] = campaign_receipts.case_seed(campaign_plan, iteration)
+    return prepared
 
 
 def validate_prepared_sensitivity_runs(
@@ -899,7 +923,11 @@ def run_sensitivity_analysis(
                     run_dir, expected_sha256=dict(result.get("retained_evidence", {}) or {}).get("source_review_sha256")
                 )
             records.append({
-                "iteration": iteration, "seed": dict(item["config_dict"].get("metadata", {}) or {}).get("seed"),
+                "iteration": iteration,
+                "case_id": item.get("case_id"),
+                "campaign_sha256": item.get("campaign_sha256"),
+                "study_sha256": item.get("study_sha256"),
+                "seed": dict(item["config_dict"].get("metadata", {}) or {}).get("seed"),
                 "sampled_parameters": dict(item.get("sampled_parameters", {}) or {}),
                 "config_hash": _config_fingerprint(item["config_dict"]),
                 "status": run["status"], "error": run.get("error"), "metrics": run.get("metrics", {}),

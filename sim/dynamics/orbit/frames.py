@@ -177,9 +177,9 @@ def _eop_file_signature(path_value: str) -> tuple:
     """Return metadata that changes when an EOP file is replaced or rewritten."""
     # stat follows symlinks and preserves inode/mtime invalidation without
     # repeating realpath resolution at every integrator stage.
-    from sim.utils.file_version import file_version
+    from sim.utils.file_version import stage_file_version
 
-    return file_version(os.path.expanduser(path_value))
+    return stage_file_version(os.path.expanduser(path_value))
 
 
 @lru_cache(maxsize=16)
@@ -415,6 +415,9 @@ def _load_eop_records_cached(
             dat_s.append(values[4])
             ddpsi_rad.append(values[5] * _ARCSEC_TO_RAD)
             ddeps_rad.append(values[6] * _ARCSEC_TO_RAD)
+    from sim.utils.file_version import check_loaded_version
+
+    check_loaded_version(eop_path, signature)
     if not mjd:
         raise ValueError(f"No EOP records parsed from {eop_path}")
     arrays = (
@@ -1127,15 +1130,29 @@ def _simple_rotation_derivative_from_rotation(
 ) -> np.ndarray:
     """Differentiate a simple-GMST rotation that has already been evaluated."""
 
-    rate = EARTH_ROT_RATE_RAD_S
-    if context.jd_utc_start is not None:
-        centuries = (float(context.jd_utc_start) + float(t_s) / _DAYSEC - _J2000) / _JULIAN_CENTURY_DAYS
-        rate = np.deg2rad(
-            360.98564736629
-            + (2.0 * 0.000387933 * centuries - 3.0 * centuries**2 / 38710000.0)
-            / _JULIAN_CENTURY_DAYS
-        ) / _DAYSEC
+    rate = _simple_gmst_rate(t_s, context.jd_utc_start)
     return rate * np.array([rotation[1], -rotation[0], np.zeros(3)])
+
+
+def _simple_gmst_rate(t_s, jd_utc_start):
+    if jd_utc_start is None:
+        return EARTH_ROT_RATE_RAD_S
+    centuries = (float(jd_utc_start) + float(t_s) / _DAYSEC - _J2000) / _JULIAN_CENTURY_DAYS
+    return np.deg2rad(
+        360.98564736629
+        + (2.0 * 0.000387933 * centuries - 3.0 * centuries**2 / 38710000.0)
+        / _JULIAN_CENTURY_DAYS
+    ) / _DAYSEC
+
+
+def simple_gmst_offset_rotation(t_s: float, jd_utc_start: float, offset_s: float) -> np.ndarray:
+    """ECEF axes change for a clock offset, without rounding that offset into a JD.
+
+    Simpson integration is exact for the quadratic rate of the cubic GMST
+    polynomial. Keep the established rotation at the nominal tag unchanged.
+    """
+    rates = [_simple_gmst_rate(t_s + f * offset_s, jd_utc_start) for f in (0., .5, 1.)]
+    return _rz(offset_s * (rates[0] + 4 * rates[1] + rates[2]) / 6.)
 
 
 def _rotation_derivative_from_evaluator(t_s: float, rotation) -> np.ndarray:

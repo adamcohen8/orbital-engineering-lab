@@ -4,6 +4,7 @@ from integrations.oel_mcp import (
     access_chain_tools,
     campaign_tools,
     checkpoint_tools,
+    covariance_tools,
     imaging_tools,
     interchange_tools,
     lifecycle_tools,
@@ -32,6 +33,7 @@ FAMILIES = (
     study_product_tools,
     rf_tools,
     scale_catalog_tools,
+    covariance_tools,
 )
 CONTRACTS = tuple(contract for family in FAMILIES for contract in family.CONTRACTS)
 DISPATCH = {contract.tool_id: family.dispatch for family in FAMILIES for contract in family.CONTRACTS}

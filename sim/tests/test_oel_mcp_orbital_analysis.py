@@ -94,6 +94,7 @@ def test_analysis_workflow_resource_routes_typed_problems_without_expanding_exec
         "oel.emit_sequential_state_products.v1",
     ]
     assert "oel.inspect_od_json.v1" in by_id["local_tracking_od"]["mcp_tools"]
+    assert "oel.diagnose_od_covariance.v1" in by_id["local_tracking_od"]["mcp_tools"]
     assert by_id["rf_engineering"]["mcp_support"] == "partial"
     assert by_id["rf_engineering"]["mcp_tools"] == ["oel.evaluate_rf_link_budget.v1"]
     assert "python -m sim.pro_slr_od" in by_id["local_tracking_and_slr"]["interfaces"]

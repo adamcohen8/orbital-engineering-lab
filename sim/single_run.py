@@ -2031,4 +2031,8 @@ def _coerce_noninteractive_for_automation(cfg: SimulationScenarioConfig) -> Simu
     mode = str(outputs.get("mode", "interactive")).strip().lower()
     if mode == "interactive":
         outputs["mode"] = "save"
-    return scenario_config_from_dict(root, source_path=getattr(cfg, "source_path", None))
+    updated = scenario_config_from_dict(root, source_path=getattr(cfg, "source_path", None))
+    if hasattr(cfg, "_receipt_study"):
+        object.__setattr__(updated, "_receipt_study", cfg._receipt_study)
+        object.__setattr__(updated, "_receipt_policy", cfg._receipt_policy)
+    return updated

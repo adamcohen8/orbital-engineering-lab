@@ -17,10 +17,49 @@ remain unchanged. Propagation is deterministic and serial. Passive trajectories 
 
 | Primary | Point mass | Rotation | Harmonic gravity | Atmosphere |
 | --- | --- | --- | --- | --- |
-| Mars | DE440 physical center 499 GM | IAU 1991 gravity; IAU 2000 atmosphere | Built-in GMM-2B, degree 2–20, or user data | Built-in fixed MAVEN P00718 reference, 135.017–164.937 km, or user data |
-| Moon, Mercury, Venus | Physical-center GM | IAU 2000 | User PDS SHA table and matching declared frame | None, bounded exponential or user table |
+| Mars | DE440 physical center 499 GM | IAU 1991 for GMM-2B, MRO120D approximation for MRO120D, IAU 2000 for atmosphere | Built-in GMM-2B, degree 2–80; JPL MRO120D, degree 2–120; or user data | Built-in fixed MAVEN P00718 reference, 135.017–164.937 km, or user data |
+| Moon, Mercury, Venus | Physical-center GM | IAU 2000 | User PDS SHA table and matching declared frame (Moon up to 1200×1200) | None, bounded exponential or user table |
 | Jupiter, Saturn, Uranus, Neptune | Physical-center GM | IAU 2000 | User PDS SHA table and matching declared frame | None, bounded exponential or user table |
 | Sun | Physical-center GM, center 10 | IAU 2000 | Point mass only | None |
+
+For a Moon primary, a user-supplied `pds_sha_static` gravity field supports
+degree and order through 1200. The default remains 20. Set both `max_degree`
+and `max_order` explicitly for higher resolution. Use the matching native
+build and verify the rotation convention against the coefficient source.
+Lunar coefficient files requested above degree 20 may be up to 128 MiB.
+Labels and other resources retain the 32 MiB limit. The loader validates the
+complete file even when retaining only the requested terms. This limit
+applies to primary gravity. External-body harmonics have separate limits.
+
+Moon fields through degree/order 120 retain the established native
+solid-harmonic evaluator for compatibility. Above degree 120, the native plan
+evaluates the fully normalized coefficients directly with a bounded
+associated Legendre recurrence. This avoids underflow in the normalization
+of high-order terms. Check convergence at the radii and latitudes of the
+intended trajectory and compare at least two integration step sizes.
+The supported degree limit alone gives no bound on trajectory accuracy.
+
+Mars GMM-2B keeps the historical 20x20 default for compatibility; set both
+`max_degree` and `max_order` to 80 when the complete bundled table is required.
+The native evaluator is checked against an independent associated-Legendre
+potential gradient through degree 80, including the high-radius path that keeps
+solid-harmonic intermediates finite. This is numerical evaluator evidence, not
+modern Mars gravity-model, mission, or flight qualification.
+
+`mro120d_static` selects the JPL MRO120D SHADR field and an approximation
+to the `MRO120D_MARS` Konopliv orientation. It defaults to degree and order 120.
+The resource label defines the orientation as
+`Rz(-N) Rx(-J) Rz(-PSI) Rx(-I) Rz(-PHI)` with the stated secular and seasonal
+PHI terms. The current orientation omits the additional nutations of PSI, I
+and PHI. OEL evaluates the inverse transform required by the inertial-to-
+body gravity path. The MRO120D source uses a 3396 km reference radius and
+Mars-system GM from its header. Its static coefficients do not apply the
+optional polar-cap J3 correction or tidal terms. The 120-degree evaluator is
+checked against an independent Legendre gradient and finite-rotation tests.
+The checks establish numerical consistency for this approximation. They do
+not establish mission accuracy. Rebuild the native extension from the matching
+source revision before using degree 120. Earlier builds can have a lower Mars
+limit even if the package version is unchanged.
 
 Definition availability does not qualify a real gravity or atmosphere dataset.
 The additional-body tests exercise controlled lunar coefficients and synthetic
@@ -158,7 +197,7 @@ Moon in one simulation), see [extended third-body gravity](additional-gravity.md
 
 ```yaml
 planetary:
-  gravity: {model: gmm2b_static, max_degree: 20, max_order: 20}
+  gravity: {model: gmm2b_static, max_degree: 80, max_order: 80}
   gravity_frame: {model: iau1991}
   atmosphere_frame: {model: iau2000}
 ```

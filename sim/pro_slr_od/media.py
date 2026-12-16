@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from sim.dynamics.orbit.frames import eci_to_ecef_rotation_hpop_like
+from sim.slr_tracking import slr_station_rotation
 from sim.utils.geodesy import ecef_to_enu_rotation, ecef_to_geodetic_deg_km
 
 _MAPPING = np.array([[12100.8e-7, 1729.5e-9, 319.1e-7, -1847.8e-11],
@@ -122,28 +122,58 @@ def two_way_optical_media_correction(row: Mapping[str, Any], geometry: Mapping[s
     if bool(row["correction_flags"].get("tropospheric_refraction_applied", False)):
         return {"one_way_equivalent_km": 0.0, "troposphere_m": 0.0}
     media = dict(row["slr_media"])
+    lat, height, elevations = two_way_station_geometry(
+        row, geometry, state_at_jd, frame_model=frame_model, eop_path=eop_path, state_at_offset_s=state_at_offset_s
+    )
+    delays = []
+    for elevation in elevations:
+        delay = optical_troposphere_delay_m(
+            elevation_rad=elevation,
+            latitude_rad=math.radians(lat),
+            height_m=1000.0 * height,
+            **{
+                key: media[key]
+                for key in ("pressure_mbar", "temperature_k", "relative_humidity_percent", "wavelength_nm")
+            },
+        )
+        delays.append(delay["one_way_delay_m"])
+    value = 0.5 * sum(delays)
+    return {
+        "one_way_equivalent_km": value / 1000.0,
+        "troposphere_m": value,
+        "transmit_elevation_rad": float(elevations[0]),
+        "receive_elevation_rad": float(elevations[1]),
+    }
+
+
+def two_way_station_geometry(row, geometry, state_at_jd, *, frame_model, eop_path, state_at_offset_s=None):
+    """Geodetic latitude, height and geometric elevations at the two station events."""
     station = np.array(row["station_metadata"]["ecef_km"], dtype=float)
     lat, lon, height = ecef_to_geodetic_deg_km(station)
     enu = ecef_to_enu_rotation(lat, lon)
     relative_time = state_at_offset_s is not None
-    satellite = np.asarray(state_at_offset_s(float(geometry["bounce_offset_s"])) if relative_time
-        else state_at_jd(float(geometry["bounce_jd_utc"])), dtype=float)[:3]
-    delays, elevations = [], []
+    satellite = np.asarray(
+        state_at_offset_s(float(geometry["bounce_offset_s"]))
+        if relative_time
+        else state_at_jd(float(geometry["bounce_jd_utc"])),
+        dtype=float,
+    )[:3]
+    elevations = []
     for name in ("transmit_jd_utc", "receive_jd_utc"):
         jd = float(geometry[name])
         midnight = math.floor(jd - 0.5) + 0.5
         offset_key = name.replace("_jd_utc", "_offset_s")
-        rotation = eci_to_ecef_rotation_hpop_like(
-            float(geometry[offset_key]) + float(geometry.get("epoch_offset_s", 0.)) if relative_time else (jd - midnight) * 86400.0,
-            jd_utc_start=float(row["time_jd_utc"]) if relative_time else midnight,
-            eop_path=eop_path if frame_model == "hpop_like" else None)
+        rotation = slr_station_rotation(
+            float(geometry[offset_key]) + float(geometry.get("epoch_offset_s", 0.0))
+            if relative_time
+            else (jd - midnight) * 86400.0,
+            row["time_jd_utc"] if relative_time else midnight,
+            frame_model=frame_model,
+            eop_path=eop_path,
+            clock_offset_s=float(geometry.get("clock_offset_s", 0.0)) if relative_time else 0.0,
+            relative_time=relative_time,
+        )
         relative = enu @ (rotation @ satellite - station)
         elevation = math.atan2(relative[2], np.hypot(relative[0], relative[1]))
-        delay = optical_troposphere_delay_m(elevation_rad=elevation, latitude_rad=math.radians(lat),
-            height_m=1000.0 * height, **{key: media[key] for key in (
-                "pressure_mbar", "temperature_k", "relative_humidity_percent", "wavelength_nm")})
-        delays.append(delay["one_way_delay_m"])
         elevations.append(elevation)
-    value = 0.5 * sum(delays)
-    return {"one_way_equivalent_km": value / 1000.0, "troposphere_m": value,
-            "transmit_elevation_rad": float(elevations[0]), "receive_elevation_rad": float(elevations[1])}
+    return lat, height, elevations

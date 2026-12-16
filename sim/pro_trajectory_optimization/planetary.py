@@ -223,7 +223,22 @@ class PlanetaryEncounterProblem:
         return value
 
     def _config(self, scenario):
-        return scenario_config_from_dict(scenario, self.path, ConfigPathPolicy.default(config_path=self.path))
+        policy = ConfigPathPolicy.default(config_path=self.path)
+        # A portable encounter bundle may explicitly bind a resource to the
+        # problem directory. Plain paths keep scenario workspace semantics.
+        scenario = deepcopy(scenario)
+        planetary = scenario.get("simulator", {}).get("planetary")
+        if isinstance(planetary, dict):
+            for name in ("gravity", "gravity_frame", "atmosphere", "atmosphere_frame", "ephemeris"):
+                section = planetary.get(name)
+                if isinstance(section, dict):
+                    for key in ("data_path", "coeff_path", "label_path"):
+                        path = section.get(key)
+                        if isinstance(path, str) and path.startswith("@problem/"):
+                            section[key] = str(policy.resolve_input_file(
+                                path.removeprefix("@problem/"), purpose=f"planetary.{name}.{key}"
+                            ))
+        return scenario_config_from_dict(scenario, self.path, policy)
 
     @property
     def initial(self):

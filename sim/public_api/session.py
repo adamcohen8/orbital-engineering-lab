@@ -172,6 +172,11 @@ class SimulationSession:
         assert self._engine is not None
         try:
             payload = self._engine.run()
+            transaction = getattr(self, "_receipt_transaction", None)
+            if transaction is not None and isinstance(payload, dict) and "summary" in payload:
+                if self._controller_overrides or self._mission_overrides:
+                    transaction.limitations.append("Runtime controller or mission override")
+                transaction.finish(self._active_config.scenario.outputs.output_dir, payload)
         except _DynamicHistoryModeError:
             raise
         except BaseException:
@@ -195,6 +200,7 @@ class SimulationSession:
                 snap = self._engine.step()
             else:
                 snap = self._engine.step(dt_s=step_dt_s)
+                self._receipt_transaction.limitations.append("Interactive step overrides")
         except (_StepInputError, _StepHistoryBudgetError):
             raise
         except BaseException:
@@ -216,6 +222,7 @@ class SimulationSession:
 
         self._ensure_engine()
         assert self._engine is not None
+        self._receipt_transaction.limitations.append("Live flight software input")
         self._engine.publish_fsw_input(str(object_id), event)
 
     def flight_software_observations(self, object_id: str) -> dict:
@@ -322,6 +329,9 @@ class SimulationSession:
         scenario = self._active_config.to_scenario_config()
         self._enforce_sealed_mode(self._active_config)
         self._validate_plugins_if_strict(scenario)
+        from sim.receipts.runtime import begin
+
+        self._receipt_transaction = begin(scenario)
         self._engine = create_single_run_engine(
             scenario,
             step_callback=step_callback,

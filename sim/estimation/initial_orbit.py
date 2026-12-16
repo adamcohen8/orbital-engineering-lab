@@ -365,21 +365,31 @@ def run_angles_only_iod(
     robust_loss: str = "huber",
     sigma_clip_threshold: float | None = 6.0,
     numeric_backend: str = "rust",
+    fit_only: bool = False,
 ) -> dict[str, Any]:
-    """Run ambiguity-aware Gauss/Lambert angles-only IOD and batch refinement."""
+    """Run ambiguity-aware Gauss/Lambert angles-only IOD and batch refinement.
+
+    With fit_only=True supply only the fit packet. Score any separate holdout
+    after freezing the retained hypotheses. Legacy mode ranks on both partitions.
+    """
 
     numeric_backend = normalize_numeric_backend(numeric_backend, error_message="numeric_backend must be 'python' or 'rust'.")
 
     normalized = validate_optical_angle_packet(packet)
     rows = list(normalized["observations"])
     count = len(rows)
+    if not isinstance(fit_only, bool):
+        raise ValueError("fit_only must be boolean.")
     if fit_observation_count is None:
-        fit_count = max(3, count - max(1, count // 3))
+        fit_count = count if fit_only else max(3, count - max(1, count // 3))
     elif isinstance(fit_observation_count, bool) or not isinstance(fit_observation_count, (int, np.integer)):
         raise ValueError("fit_observation_count must be an integer.")
     else:
         fit_count = int(fit_observation_count)
-    if fit_count < 3 or fit_count >= count:
+    if fit_only:
+        if fit_count != count or fit_count < 3:
+            raise ValueError("fit_only requires a packet of at least three fit rows and no other rows.")
+    elif fit_count < 3 or fit_count >= count:
         raise ValueError("Angles-only IOD requires at least three fit rows and one withheld row.")
     fit_rows = rows[:fit_count]
     holdout_rows = rows[fit_count:]
@@ -786,7 +796,8 @@ def _angle_partition_metrics(hypothesis: IODHypothesis, rows: Sequence[Mapping[s
 
 def _hypothesis_score(metrics: Mapping[str, Any], *, physical: Mapping[str, Any], solver_success: bool) -> float:
     fit = float(dict(metrics["fit"]).get("normalized_rms", 1.0e6))
-    holdout = float(dict(metrics["holdout"]).get("normalized_rms", 1.0e6))
+    withheld = metrics["holdout"]
+    holdout = 0.0 if withheld.get("status") == "not_evaluated" else float(withheld.get("normalized_rms", 1.0e6))
     penalty = 0.0
     if not solver_success:
         penalty += 1.0e5

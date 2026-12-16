@@ -128,7 +128,7 @@ def reference_harmonic(gravity, r):
     return np.array(result)
 
 
-@pytest.mark.parametrize("degree", [2, 8, 20])
+@pytest.mark.parametrize("degree", [2, 8, 20, 40, 80])
 @pytest.mark.parametrize(
     "r",
     [
@@ -136,6 +136,7 @@ def reference_harmonic(gravity, r):
         [-4000.0, 1e-8, 500.0],
         [1.0, 2.0, 4000.0],
         [0.0, 0.0, 4000.0],
+        [1.0e8, 1.0e4, 2.0e4],
     ],
 )
 def test_gmm2b_independent_force(degree, r):
@@ -148,6 +149,143 @@ def test_gmm2b_independent_force(degree, r):
     got = plan.stage(37.0, x)[1]["forces_km_s2"]["harmonics"]
     expected = rotation.T @ reference_harmonic(env.gravity, r)
     np.testing.assert_allclose(got, expected, atol=3e-11, rtol=0.0)
+
+
+def test_mars_accepts_full_gmm2b80_and_moon_pds1200_without_widening_other_models():
+    """Bundled Mars and custom Moon fields have explicit native envelopes."""
+
+    _, default_env, _ = prepared(
+        scenario("mars", planetary={"gravity": {"model": "gmm2b_static"}})
+    )
+    assert default_env.gravity.compiled.n_max == 20
+    assert default_env.gravity.compiled.m_max == 20
+    _, env, _ = prepared(
+        scenario(
+            "mars",
+            planetary={
+                "gravity": {
+                    "model": "gmm2b_static",
+                    "max_degree": 80,
+                    "max_order": 80,
+                }
+            },
+        )
+    )
+    assert env.gravity.compiled.n_max == 80
+    assert env.gravity.compiled.m_max == 80
+    with pytest.raises(ValueError, match="degree 2..1200"):
+        scenario_config_from_dict(
+            scenario(
+                "moon",
+                planetary={
+                    "gravity": {
+                        "model": "pds_sha_static",
+                        "max_degree": 1201,
+                        "max_order": 1201,
+                        "coeff_path": "moon.sha",
+                        "label_path": "moon.lbl",
+                        "frame_id": "MOON_FIXED",
+                    }
+                },
+            )
+        )
+
+
+@pytest.mark.parametrize("body", ["mercury", "venus"])
+def test_lunar_limit_does_not_expand_other_pds_models(body):
+    with pytest.raises(ValueError, match="degree 2..20"):
+        scenario_config_from_dict(scenario(body, planetary={"gravity": {
+            "model": "pds_sha_static", "max_degree": 21, "max_order": 21,
+            "coeff_path": "gravity.sha", "label_path": "gravity.lbl", "frame_id": "FIXED",
+        }}))
+
+
+def test_large_field_receipt_preserves_digest_and_file_limit(tmp_path):
+    from sim.dynamics.planetary.resources import MAX_PDS_SHA_BYTES, MAX_RESOURCE_BYTES, ResourceReceipt
+
+    coeff = tmp_path / "coefficients"
+    with coeff.open("wb") as stream:
+        stream.truncate(MAX_RESOURCE_BYTES + 1)
+    with pytest.raises(ValueError, match="exceeds"):
+        ResourceReceipt.read(coeff)
+    receipt = ResourceReceipt.read(coeff, max_bytes=MAX_PDS_SHA_BYTES)[0]
+    receipt.verify()
+    with coeff.open("r+b") as stream:
+        stream.write(b"1")
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        receipt.verify()
+    with coeff.open("ab") as stream:
+        stream.write(b"1")
+    with pytest.raises(ValueError, match="exceeds"):
+        receipt.verify()
+
+
+@pytest.mark.parametrize("n", [120, 420, 1200])
+def test_generic_lunar_pds_sha_degree_reaches_native_plan(tmp_path, n):
+    """A complete custom Moon field can select both native evaluation paths."""
+
+    coeff = tmp_path / f"moon{n}.sha"
+    rows = [f"1737.4,4902.8,0,{n},{n},1,0,0"]
+    for degree in range(n + 1):
+        for order in range(degree + 1):
+            value = (
+                1.0
+                if (degree, order) == (0, 0)
+                else 1.0e-10
+                if (degree, order) == (n, n)
+                else 0.0
+            )
+            rows.append(f"{degree},{order},{value},0,0,0")
+    coeff.write_text("\n".join(rows) + "\n")
+    label = tmp_path / f"moon{n}.lbl"
+    label.write_text('TARGET_NAME = "MOON"\n')
+    frame = tmp_path / f"moon{n}-frame.json"
+    frame.write_text(
+        json.dumps(
+            {
+                "body_id": "moon",
+                "frame_id": f"MOON{n}_FIXED",
+                "inertial_axes": "J2000",
+                "source": f"Synthetic degree-{n} contract fixture",
+                "kind": "euler_series",
+                "axes": [2],
+                "angles": [{"offset_deg": 0.0, "rate_deg_day": 0.0}],
+                "valid_tdb_seconds": [-1.0e12, 1.0e12],
+            }
+        )
+    )
+    _, env, plan = prepared(
+        scenario(
+            "moon",
+            planetary={
+                "gravity": {
+                    "model": "pds_sha_static",
+                    "coeff_path": str(coeff),
+                    "label_path": str(label),
+                    "frame_id": f"MOON{n}_FIXED",
+                    "max_degree": n,
+                    "max_order": n,
+                },
+                "gravity_frame": {"model": "resource", "data_path": str(frame)},
+            },
+        )
+    )
+    assert env.gravity.compiled.n_max == n
+    assert env.gravity.compiled.m_max == n
+    # At longitude and latitude zero a single Cnn term has only a radial
+    # derivative. Compute the fully normalized sectorial value directly.
+    radius = 1800.0
+    force = plan.stage(30.0, np.array([radius, 0., 0., 0., 1.6, 0.]))[1][
+        "forces_km_s2"
+    ]["harmonics"]
+    # Evaluate the central-binomial expression in log space so the fixture
+    # also covers degree 1200 without converting a huge integer to float.
+    pnn = math.exp(
+        0.5 * (math.log(2 * (2 * n + 1)) + math.lgamma(2 * n + 1) - 2 * math.lgamma(n + 1))
+        - n * math.log(2)
+    )
+    radial = -4902.8 / radius**2 * (n + 1) * (1737.4 / radius)**n * pnn * 1.e-10
+    np.testing.assert_allclose(force, [radial, 0., 0.], rtol=1.e-10, atol=1.e-24)
 
 
 @pytest.mark.parametrize("body", ["mars", "moon", "venus", "sun"])
@@ -408,7 +546,12 @@ def test_planetary_session_steps_with_valid_optional_integrator_settings(tmp_pat
 def test_config_roundtrip_and_consumer_boundaries(tmp_path):
     from sim.api import SimulationSession
 
-    cfg, env, _ = prepared(scenario(duration=10.0))
+    # Keep this producer-owned index isolated from the repository-level
+    # ``outputs`` directory used by unrelated full-suite tests.  The contract
+    # under test is the Mars/J2000 metadata itself, not a shared output path.
+    raw = scenario(duration=10.0)
+    raw["outputs"]["output_dir"] = str(tmp_path / "planetary")
+    cfg, env, _ = prepared(raw)
     assert scenario_config_from_dict(cfg.to_dict()).to_dict() == cfg.to_dict()
     session = SimulationSession(cfg)
     first = session.reset()

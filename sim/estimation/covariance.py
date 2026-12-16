@@ -3,8 +3,16 @@ from __future__ import annotations
 import numpy as np
 
 
+def singular_threshold(shape, largest, *, rank_rtol=0.0):
+    """Keep covariance and reported rank on the same numerical resolution."""
+    if not np.isfinite(rank_rtol) or not 0 <= rank_rtol < 1:
+        raise ValueError("Relative rank tolerance must be in [0, 1).")
+    return max(max(shape) * np.finfo(float).eps, rank_rtol) * largest
+
+
 def covariance_from_jacobian(
-    jacobian: np.ndarray, residual: np.ndarray, *, dof: int | None = None, scale_policy: str = "conservative"
+    jacobian: np.ndarray, residual: np.ndarray, *, dof: int | None = None, scale_policy: str = "conservative",
+    rank_rtol: float = 0.0,
 ) -> np.ndarray:
     """Full-rank local covariance from a whitened Jacobian, without squaring its condition.
 
@@ -31,11 +39,13 @@ def covariance_from_jacobian(
     variance = float(np.dot(r, r) / max(degrees, 1))
     variance = 1.0 if scale_policy == "absolute" else max(variance, 1.0) if scale_policy == "conservative" else variance
     _, singular, vt = np.linalg.svd(j, full_matrices=False)
-    threshold = max(j.shape) * np.finfo(float).eps * singular[0] if singular.size else 0.0
+    threshold = singular_threshold(j.shape, singular[0], rank_rtol=rank_rtol) if singular.size else 0.0
     if singular.size < n_params or np.count_nonzero(singular > threshold) != n_params:
         raise ValueError("rank-deficient Jacobian has no finite full-parameter covariance.")
     inverse = vt.T / singular
     covariance = (inverse @ inverse.T) * variance
+    if not np.all(np.isfinite(covariance)):
+        raise ValueError("Jacobian covariance is non-finite at the requested numerical resolution.")
     return 0.5 * (covariance + covariance.T)
 
 

@@ -15,6 +15,28 @@ class ConjunctionProbabilityError(ValueError):
     """Raised for invalid covariance or probability inputs."""
 
 
+def _check_cartesian_covariance(covariance: np.ndarray) -> None:
+    """Check joint position and velocity uncertainty in dimensionless coordinates."""
+    variances = np.diag(covariance)
+    if np.any(variances < 0.0):
+        raise ConjunctionProbabilityError("Covariance must be positive semidefinite; negative variance.")
+    zero = variances == 0.0
+    if np.any(covariance[zero, :]) or np.any(covariance[:, zero]):
+        raise ConjunctionProbabilityError("Covariance must be positive semidefinite; nonzero coupling to zero variance.")
+
+    # A global tolerance can hide an impossible correlation in a small block.
+    # Divide by the smaller sigma first to avoid forming extreme products.
+    sigma = np.sqrt(np.where(zero, 1.0, variances))
+    with np.errstate(over="ignore", under="ignore"):
+        correlation = covariance / np.minimum.outer(sigma, sigma) / np.maximum.outer(sigma, sigma)
+    if not np.all(np.isfinite(correlation)) or np.max(np.abs(correlation)) > 1.0 + 1.0e-12:
+        raise ConjunctionProbabilityError("Covariance must be positive semidefinite; invalid correlation.")
+    if np.max(np.abs(correlation - correlation.T)) > 1.0e-12:
+        raise ConjunctionProbabilityError("Covariance must be symmetric.")
+    if np.linalg.eigvalsh(0.5 * (correlation + correlation.T))[0] < -1.0e-12:
+        raise ConjunctionProbabilityError("Covariance must be positive semidefinite in normalized coordinates.")
+
+
 def validate_covariance(matrix: Sequence[Sequence[float]], *, dimension: int) -> np.ndarray:
     covariance = np.asarray(matrix, dtype=float)
     if covariance.shape != (dimension, dimension) or not np.all(np.isfinite(covariance)):
@@ -22,6 +44,8 @@ def validate_covariance(matrix: Sequence[Sequence[float]], *, dimension: int) ->
     scale = float(np.max(np.abs(covariance)))
     if scale == 0.0:
         return covariance
+    if dimension == 6:
+        _check_cartesian_covariance(covariance)
     scaled = covariance / scale
     if float(np.max(np.abs(scaled - scaled.T))) > 1.0e-12:
         raise ConjunctionProbabilityError("Covariance must be symmetric.")
@@ -29,6 +53,10 @@ def validate_covariance(matrix: Sequence[Sequence[float]], *, dimension: int) ->
     minimum = float(np.min(np.linalg.eigvalsh(scaled)))
     if minimum < -1.0e-12:
         raise ConjunctionProbabilityError(f"Covariance must be positive semidefinite; minimum eigenvalue={minimum}.")
+    # Avoid losing a small position variance in a round trip through the
+    # velocity scale. Direct 2D probability inputs retain their old normalization.
+    if dimension == 6 and np.array_equal(covariance, covariance.T):
+        return covariance.copy()
     return scaled * scale
 
 

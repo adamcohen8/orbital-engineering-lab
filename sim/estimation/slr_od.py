@@ -54,9 +54,19 @@ def fit_ogp_mean_elements_to_slr_normal_points(
     rows = [_normalize_slr_row(item) for item in measurements]
     if len(rows) < 8:
         raise ValueError("SLR mean-element OD requires at least eight governed normal points.")
-    rows.sort(key=lambda item: (item["time_jd_utc"], item["station_id"], item["measurement_id"]))
+    sort_epoch = min(float(item["time_jd_utc"]) for item in rows)
+    rows.sort(key=lambda item: (
+        (float(item["time_jd_utc"]) - sort_epoch) * 86400.0
+        + float(item.get("epoch_offset_s", 0.0)),
+        item["station_id"], item["measurement_id"],
+    ))
     epoch0 = float(rows[0]["time_jd_utc"])
-    times_s = np.array([(float(row["time_jd_utc"]) - epoch0) * 86400.0 for row in rows], dtype=float)
+    epoch0_offset = float(rows[0].get("epoch_offset_s", 0.0))
+    times_s = np.array([
+        (float(row["time_jd_utc"]) - epoch0) * 86400.0
+        + float(row.get("epoch_offset_s", 0.0)) - epoch0_offset
+        for row in rows
+    ], dtype=float)
     for row, time_s in zip(rows, times_s, strict=True):
         row["time_s"] = float(time_s)
     partition = partition_time_arc(
@@ -94,7 +104,7 @@ def fit_ogp_mean_elements_to_slr_normal_points(
                 )
             )
     parameters = ParameterSet([*base.parameters, *extra])
-    state_cache: OrderedDict[tuple[TLEElements, float, str, str], np.ndarray] = OrderedDict()
+    state_cache: OrderedDict[tuple[TLEElements, float, float, str, str], np.ndarray] = OrderedDict()
 
     def residual(native_values: np.ndarray) -> np.ndarray:
         elements = _elements_from_vector(template_elements, np.asarray(native_values, dtype=float)[:6])
@@ -144,13 +154,13 @@ def fit_ogp_mean_elements_to_slr_normal_points(
     )
     estimated_values = np.asarray(solve.x_native, dtype=float)
     estimated_elements = _elements_from_vector(template_elements, estimated_values[:6])
-    state_epoch_jd_utc = float(rows[0]["time_jd_utc"])
+    state_epoch_jd_utc = float(rows[0]["time_jd_utc"]) + float(rows[0].get("epoch_offset_s", 0.0)) / 86400.0
     estimated_state_at_first_observation = _ogp_state_at_jd_factory(
         estimated_elements,
         frame_transform=frame_transform,
         state_cache=state_cache,
         numeric_backend=numeric_backend,
-    )(state_epoch_jd_utc)
+    )(epoch0, epoch0_offset)
     value_map = parameters.mapping(estimated_values)
     fit_records = _slr_residual_records(
         estimated_elements,
@@ -365,7 +375,8 @@ def _normalize_slr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
     station = dict(row["station_metadata"])
     xyz = np.asarray(station.get("ecef_km"), dtype=float).reshape(3)
     values = np.array(
-        [row["time_jd_utc"], row["observed_time_of_flight_s"], row["sigma_range_km"], *xyz],
+        [row["time_jd_utc"], row.get("epoch_offset_s", 0.0), row["observed_time_of_flight_s"],
+         row["sigma_range_km"], *xyz],
         dtype=float,
     )
     if (
@@ -378,9 +389,38 @@ def _normalize_slr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
     if not np.isfinite(event_value) or event_value not in {0.0, 1.0, 2.0}:
         raise ValueError("SLR normal-point epoch_event must be 0, 1, or 2.")
     row["epoch_event"] = int(event_value)
+    row["epoch_offset_s"] = float(row.get("epoch_offset_s", 0.0))
     row["station_metadata"] = station
     row["station_id"] = str(row["station_id"]).upper()
     return row
+
+
+def _predict_slr_row(
+    row: Mapping[str, Any],
+    *,
+    state_at_jd,
+    frame_model: str,
+    eop_path: str | Path | None,
+    aggregate_one_way_range_correction_km: float,
+) -> dict[str, Any]:
+    """Predict one row while retaining a source-bound sub-JD epoch offset."""
+    epoch = float(row["time_jd_utc"])
+    offset = float(row.get("epoch_offset_s", 0.0))
+    kwargs = dict(
+        epoch_jd_utc=epoch,
+        epoch_event=int(row["epoch_event"]),
+        station_ecef_km=dict(row["station_metadata"])["ecef_km"],
+        state_at_jd_utc=state_at_jd,
+        frame_model=frame_model,
+        eop_path=eop_path,
+        aggregate_one_way_range_correction_km=aggregate_one_way_range_correction_km,
+    )
+    if offset:
+        def state_at_offset(relative_s):
+            return state_at_jd(epoch, float(relative_s) + offset)
+
+        kwargs.update(state_at_offset_s=state_at_offset, epoch_offset_s=offset)
+    return predict_slr_two_way_time_of_flight_s(**kwargs)
 
 
 def _slr_residual_records(
@@ -392,7 +432,7 @@ def _slr_residual_records(
     frame_model: str,
     eop_path: str | Path | None,
     partition: str,
-    state_cache: OrderedDict[tuple[TLEElements, float, str, str], np.ndarray] | None = None,
+    state_cache: OrderedDict[tuple[TLEElements, float, float, str, str], np.ndarray] | None = None,
     numeric_backend: str = "rust",
 ) -> list[dict[str, Any]]:
     records: list[dict[str, Any]] = []
@@ -406,11 +446,9 @@ def _slr_residual_records(
     for row in rows:
         station_id = str(row["station_id"])
         bias = float(parameter_values.get(f"slr_range_bias_km__{station_id}", 0.0))
-        prediction = predict_slr_two_way_time_of_flight_s(
-            epoch_jd_utc=float(row["time_jd_utc"]),
-            epoch_event=int(row["epoch_event"]),
-            station_ecef_km=dict(row["station_metadata"])["ecef_km"],
-            state_at_jd_utc=state_at_jd,
+        prediction = _predict_slr_row(
+            row,
+            state_at_jd=state_at_jd,
             frame_model=frame_model,
             eop_path=eop_path,
             aggregate_one_way_range_correction_km=bias,
@@ -448,7 +486,7 @@ def _ogp_state_at_jd_factory(
     elements: TLEElements,
     *,
     frame_transform: str,
-    state_cache: OrderedDict[tuple[TLEElements, float, str, str], np.ndarray] | None = None,
+    state_cache: OrderedDict[tuple[TLEElements, float, float, str, str], np.ndarray] | None = None,
     numeric_backend: str = "rust",
 ) -> Any:
     if numeric_backend == "rust":
@@ -462,13 +500,15 @@ def _ogp_state_at_jd_factory(
     else:
         raise ValueError("numeric_backend must be 'python' or 'rust'.")
 
-    def state_at_jd(jd_utc: float) -> np.ndarray:
-        cache_key = (elements, float(jd_utc), str(frame_transform), numeric_backend)
+    def state_at_jd(jd_utc: float, offset_s: float = 0.0) -> np.ndarray:
+        # Absolute Julian dates cannot resolve microsecond transmit and
+        # bounce times. Keep the offset separate through propagation and caching.
+        cache_key = (elements, float(jd_utc), float(offset_s), str(frame_transform), numeric_backend)
         cached = None if state_cache is None else state_cache.get(cache_key)
         if cached is not None:
             state_cache.move_to_end(cache_key)
             return cached
-        tsince_min = (float(jd_utc) - float(elements.epoch_jd_utc)) * 1440.0
+        tsince_min = (float(jd_utc) - float(elements.epoch_jd_utc)) * 1440.0 + offset_s / 60.0
         if rust_context is None:
             state = (
                 ogp_propagate_teme(elements, tsince_min, backend="python")
@@ -483,7 +523,7 @@ def _ogp_state_at_jd_factory(
         position, velocity = transform_teme_to_output_frame(
             position_teme_km,
             velocity_teme_km_s,
-            jd_utc=float(jd_utc),
+            jd_utc=float(jd_utc) + offset_s / 86400.0,
             output_frame="eci",
             frame_transform=frame_transform,
         )
@@ -506,7 +546,7 @@ def _slr_residual_vector(
     frame_transform: str,
     frame_model: str,
     eop_path: str | Path | None,
-    state_cache: OrderedDict[tuple[TLEElements, float, str, str], np.ndarray] | None = None,
+    state_cache: OrderedDict[tuple[TLEElements, float, float, str, str], np.ndarray] | None = None,
     numeric_backend: str = "rust",
 ) -> np.ndarray:
     state_at_jd = _ogp_state_at_jd_factory(
@@ -518,11 +558,9 @@ def _slr_residual_vector(
     for index, row in enumerate(rows):
         station_id = str(row["station_id"])
         bias = float(parameter_values.get(f"slr_range_bias_km__{station_id}", 0.0))
-        prediction = predict_slr_two_way_time_of_flight_s(
-            epoch_jd_utc=float(row["time_jd_utc"]),
-            epoch_event=int(row["epoch_event"]),
-            station_ecef_km=dict(row["station_metadata"])["ecef_km"],
-            state_at_jd_utc=state_at_jd,
+        prediction = _predict_slr_row(
+            row,
+            state_at_jd=state_at_jd,
             frame_model=frame_model,
             eop_path=eop_path,
             aggregate_one_way_range_correction_km=bias,

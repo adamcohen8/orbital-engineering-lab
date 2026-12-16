@@ -166,7 +166,11 @@ def planetary_model_catalog():
 
     profiles = []
     for body in BODIES.values():
-        models = ("point_mass", "gmm2b_static") if body.body_id == "mars" else ("point_mass",)
+        models = (
+            ("point_mass", "gmm2b_static", "mro120d_static")
+            if body.body_id == "mars"
+            else ("point_mass",)
+        )
         for model in models:
             selection = normalize_planetary({"gravity": {"model": model}}, body.body_id)
             gravity = prepare_gravity(body, selection["gravity"])
