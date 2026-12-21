@@ -1,0 +1,10 @@
+{
+  "schema": "oel.orbint.discovery_plan.v1",
+  "impulse_refinement": "continuous",
+  "method": "targeted",
+  "per_family": 2,
+  "selection_s": [18600, 19200, 19800],
+  "confirmation_s": [20400, 21000, 21600],
+  "min_margin_nats": 5,
+  "min_upper_tail": 0.001
+}

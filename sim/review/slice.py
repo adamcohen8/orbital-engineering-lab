@@ -35,6 +35,7 @@ _TABLE_FAMILY = {
     "resource_events": "events", "resource_loads": "state", "resource_limits": "state",
     "resource_activities": "events", "resource_link_flows": "state",
     "planetary_state": "state", "planetary_attitude": "state",
+    "earth_planet_acceleration": "state",
     "additional_gravity_acceleration": "state",
     "relative_state": "relative",
     "relative_covariance": "relative", "conjunction_screening": "relative",
@@ -66,7 +67,7 @@ _TABLE_FAMILY = {
 _METADATA_TABLES = frozenset({
     "run_metadata", "objects", "frame_provenance", "object_propagation",
     "object_initialization", "object_state_frame", "time_samples",
-    "additional_gravity_environment", "planetary_environment",
+    "earth_planet_environment", "additional_gravity_environment", "planetary_environment",
 })
 _FSW_INVOCATION_CHILDREN = frozenset({
     "fsw_input_events", "fsw_load_events", "fsw_objectives", "fsw_task_timing",

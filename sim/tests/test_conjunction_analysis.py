@@ -18,7 +18,9 @@ from sim.analysis.conjunction_geometry import (
 from sim.analysis.conjunction_probability import (
     ConjunctionProbabilityError,
     collision_probability_2d,
+    covariance_rtn_si_to_eci_km,
     project_combined_covariance,
+    ric_basis,
     small_object_collision_probability,
     validate_covariance,
 )
@@ -260,6 +262,22 @@ def test_legacy_small_object_probability_rejects_invalid_hard_body_radius(radius
         small_object_collision_probability([0.0, 0.0], np.eye(2), radius)
 
 
+@pytest.mark.parametrize("x,y", [(3, 4), (4, 3), (5, 12), (12, 5), (8, 15), (15, 8), (7, 24)])
+def test_rtn_rotation_preserves_singular_covariance(x, y) -> None:
+    state = [1000 * x, 1000 * y, 0, -y, x, 0]
+    # The RTN direction (y, x, 0) lies along ECI y. Its x variance cancels.
+    axis = [y, x, 0, 0, 0, 0]
+    covariance = np.outer(axis, axis).astype(float)
+    rotated = covariance_rtn_si_to_eci_km(covariance, state)
+    validate_covariance(rotated, dimension=6)
+    expected = np.diag([0, x**2 + y**2, 0, 0, 0, 0]) * 1e-6
+    np.testing.assert_allclose(rotated, expected, rtol=1e-15, atol=1e-18)
+
+    covariance[0, 1] = covariance[1, 0] = x * y + 1
+    with pytest.raises(ConjunctionProbabilityError, match="positive semidefinite"):
+        covariance_rtn_si_to_eci_km(covariance, state)
+
+
 def test_covariance_projection_rejects_non_psd_inputs() -> None:
     bad = np.eye(6)
     bad[0, 0] = -1.0
@@ -488,11 +506,58 @@ def test_tca_stationary_roots_are_independent_of_distance_scale(scale: float) ->
     assert result["miss_distance_km"] == pytest.approx(0.0, abs=scale * 1e-14)
 
 
+def test_tca_stationary_roots_do_not_overflow_for_finite_large_states() -> None:
+    scale = 1.0e200
+    history = StateHistory.from_arrays(
+        [0.0, 1.0],
+        scale * np.array([[1.0, 0.0, 0.0, -2.0, 0.0, 0.0], [-1.0, 0.0, 0.0, -2.0, 0.0, 0.0]]),
+    )
+    reference = StateHistory.from_arrays([0.0, 1.0], np.zeros((2, 6)))
+    result = refine_time_of_closest_approach(history, reference, numeric_backend="python")
+    assert result["time_s"] == pytest.approx(0.5)
+    assert result["miss_distance_km"] == pytest.approx(0.0)
+    assert result["relative_speed_km_s"] == pytest.approx(2.0e200)
+
+
 @pytest.mark.parametrize("offset", [0.0, 1.0e-6])
 def test_encounter_frame_handles_nearly_parallel_vectors(offset: float) -> None:
     geometry = encounter_frame([7000.0 + offset, 7000.0, 7000.0], [1.0, 1.0, 1.0])
     assert geometry["orthonormality_max_abs_error"] < 1e-14
     assert np.linalg.norm(geometry["plane_miss_km"]) == pytest.approx(offset * math.sqrt(2 / 3), abs=5e-12)
+
+
+def test_encounter_frame_uses_stable_norms_for_finite_large_vectors() -> None:
+    geometry = encounter_frame([1.0e308, 0.0, 0.0], [0.0, 1.0e308, 0.0])
+    basis = np.asarray(geometry["basis_rows_eci"])
+    assert np.all(np.isfinite(basis))
+    np.testing.assert_allclose(basis @ basis.T, np.eye(3), atol=1.0e-14)
+
+
+def test_ric_basis_retains_physical_angular_momentum_threshold_for_mixed_scales() -> None:
+    basis = ric_basis([7000.0, 0.0, 0.0, 0.0, 1.0e-9, 0.0])
+    np.testing.assert_allclose(basis, np.eye(3), atol=1.0e-14)
+
+
+def test_tca_preserves_zero_dot_product_when_component_products_overflow() -> None:
+    state = [1.0e308, 1.0e308, 0.0, 1.0e308, -1.0e308, 0.0]
+    primary = StateHistory.from_arrays([0.0, 1.0], [state, state])
+    secondary = StateHistory.from_arrays([0.0, 1.0], np.zeros((2, 6)))
+    result = refine_time_of_closest_approach(primary, secondary, numeric_backend="python")
+    assert result["relative_position_dot_velocity_km2_s"] == pytest.approx(0.0)
+    assert result["relative_range_rate_km_s"] == pytest.approx(0.0)
+
+
+def test_tca_rejects_unrepresentable_dot_product() -> None:
+    state = [1.0e308, 1.0e308, 0.0, 1.0, 1.0, 0.0]
+    primary = StateHistory.from_arrays([0.0, 1.0], [state, state])
+    secondary = StateHistory.from_arrays([0.0, 1.0], np.zeros((2, 6)))
+    with pytest.raises(ConjunctionGeometryError, match="dot product is not representable"):
+        refine_time_of_closest_approach(primary, secondary, numeric_backend="python")
+
+
+def test_encounter_frame_rejects_unrepresentable_speed() -> None:
+    with pytest.raises(ConjunctionGeometryError, match="norm is not representable"):
+        encounter_frame([1.0, 0.0, 0.0], [1.3e308, 1.3e308, 0.0])
 
 
 def test_projection_rejects_nonfinite_normal() -> None:

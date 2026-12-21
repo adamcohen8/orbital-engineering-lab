@@ -34,6 +34,7 @@ signed acquisition bundle or cross-platform qualification.
 | Space-Track | `gp`, bounded `gp_history`, `satcat` | User's own account, HTTPS API, GP/SATCAT JSON |
 | Gravity | `egm96`, `egm2008` | Curated static Earth `.gfc` files, pinned size and SHA-256 |
 | CelesTrak | `eop`, `space_weather` | Documented complete CSV feeds |
+| SatNOGS Optical | Pinned optical station nights | Public HTTPS and offline replay |
 | Local | Explicitly selected files | Immutable snapshot, format inspection, supplied terms |
 
 Registration supports `gravity/icgem`, `catalog/gp-json`, `catalog/gp-csv`,
@@ -43,6 +44,61 @@ Use `opaque/opaque` for another licensed file. Opaque or incompatible inputs
 remain stored evidence; registration never makes them executable. Archive
 extraction, arbitrary URLs, commercial service connectors, SPICE/CDDIS
 acquisition, scheduled refresh and remote acquisition are outside this profile.
+
+## SatNOGS Optical station nights
+
+Use the local `optical` subcommands for the [SatNOGS Optical archive](https://optical.satnogs.org/data).
+Inventory downloads one public index into a fresh directory. Plan reads it offline.
+Use the chosen session's `manifest_sha256` as the explicit pin for fetch and replay.
+The example date and identifiers below are illustrative. Replace them with the
+session and correlated IDs you want. The CLI returns JSON under `result`.
+
+```bash
+oel data optical inventory night --offset 0 --limit 25
+oel data optical plan night --session 2025-01-01
+oel data optical fetch night --session 2025-01-01 --manifest-sha256 HASH
+oel data --offline optical inspect night --session 2025-01-01 --manifest-sha256 HASH --objects 12345 45678 --cross-check --ledger rows.jsonl
+```
+
+- Install the optional `io` extra for inspection. Planning and fetching work
+  without PyArrow. Python callers use `AcquisitionService().optical(directory)`
+  (offline by default), then `inventory()`, `plan(session)`, `load(session, pin)`
+  or `inspect(session, pin, objects=[12345], cross_check=True)`. For explicit
+  network access pass `offline=False`, use `inventory(fetch=True)` on a new
+  directory, then `acquire(session, pin)` after reviewing the plan.
+- Follow `next_offset` for local inventory pages. The supported upstream
+  profile is a complete index up to 4 MiB. Use a new directory for a new
+  index or generation. Fetch checks the manifest (up to 8 MiB), exact paths,
+  products and sizes, and every product digest. `--max-bytes` on plan and
+  fetch caps the session including its manifest at 128 MiB or less. Only
+  complete files are published. Retry with the same pin to reuse them.
+  If verification fails, retain the suspect copy and use a fresh directory.
+- Move the whole directory for offline inspection. Alternatively supply the
+  original index.json, manifest.json, measurements.parquet, tracks.parquet,
+  station-N.json, station-N-DATE.iod and station-N-DATE.tdm files together
+  using their original basenames. Missing receipt sidecars leave local
+  receipt times unknown. Save the trusted manifest pin separately. Compare
+  `receipt.binding_sha256` across copies for all source bytes including the
+  index, and `ledger_sha256` for the selected rows. A digest establishes byte
+  identity only. Publication and receipt do not prove first availability.
+- The import checks Parquet schema 1, station and track membership and
+  correlation versions. `--station`, `--track` and `--objects` intersect after
+  reconciliation. Object filtering uses the generation's correlated ID.
+  Unfiltered inspection retains unidentified tracks. The optional new JSONL
+  ledger carries dispositions, native angles, UTC, uncertainty and source
+  identities. The original files retain all columns. Session dates can span
+  UTC midnight. Treat even accepted rows as retrospective, pending checks
+  of station coordinates, timing, calibration and association.
+- `--cross-check` compares the **whole night**, independently of selection.
+  SatNOGS IOD format 2 epoch 5 can include unresolved and conflicted rows.
+  The optical KVN TDM 2.0 RADEC comparison expects accepted rows only.
+  Read the missing and unexpected counts for each encoding. Agreement at
+  published precision does not validate the frame transformation or increase
+  evidence weight. This profile does not interpret arbitrary IOD, XML, or
+  other TDM messages and does not change the reduced AZEL/range reader.
+- Preserve the provided credit and licence. Review terms before sharing
+  data or derivatives. For other authorized files use local registration
+  as described above. No account, vendor order or OD run is involved.
 
 ## Connect locally
 
@@ -327,3 +383,49 @@ configured account; automated tests never use one. Actual OS credential-store
 round trips and Windows/Linux execution require their own recorded evidence.
 Public download/format checks do not establish operational orbit accuracy,
 standards completeness, commercial readiness or release qualification.
+
+## Offline station contributions
+
+Use `oel data --offline contributions DIRECTORY [DIRECTORY ...]` to inspect
+up to 64 contributions together. The result contains counts, manifest pins and
+quarantine codes. It omits filenames, coordinates, credits, raw rows and free
+text. It never uploads data. Verify together when checking for reuploads.
+A repeated raw hash or station and observation ID is quarantined, even if
+renamed. Matching epochs at separate stations remain separate observations.
+
+A directory holds a UTF-8 `manifest.json` with schema
+`oel.station_contribution.v1`, a `sensor` of `optical` or `radio`, station_id,
+configuration, identity_version, start and stop (absolute ISO times), rights,
+credit, disclosure (`local_only` or `share_with_permission`) and files.
+Each of these seven file keys maps to an object containing a local basename
+`name` and exact byte digest `sha256`. Limits are 64 MiB per file, 128 MiB total.
+All files except raw use JSON. See the synthetic fixture in
+[the contribution tests](../sim/tests/test_data_acquisition_contributions.py).
+
+| Key | Content |
+| --- | --- |
+| raw | Original capture or immutable recording segment |
+| site | station_id, lat_deg, lon_deg, height_m, sigma_m and moved=false |
+| clock | source, locked=true, sigma_ms, first and last times covering the capture |
+| instrument | configuration plus fov_deg for a camera or antenna for radio |
+| calibration | configuration, site_sha256, valid_from, valid_to and either plate_verified, rms_arcsec, max_rms_arcsec or oscillator, carrier_hz |
+| observations | Array of rows with station_id, configuration, identity_version, id, utc and either ra_deg, dec_deg, frame or kind (frequency or integrated_doppler) and hz |
+| reduction | version and inputs mapping the other six role names to their byte digests |
+
+For a [SatNOGS Optical](https://www.libre.space/projects/satnogs-optical/)
+station, retain the camera configuration, site survey, timing source and
+exposure convention. Save clock checks against a GNSS reference, retain the
+frames, plate-solve against dated standards and check angular residuals
+before exporting UTC directions. For a radio station, retain antenna and
+receiver settings, oscillator calibration, stable transmitter reference and
+sample timing. Preserve the waveform. Reduce frequency against the documented
+carrier and integration window. A waterfall alone cannot supply a calibrated
+range rate. Keep credentials outside every bundle.
+
+Only a local analyst authorized to see the underlying data should use
+`sim.data_acquisition.contributions.load_contribution(directory, expected_sha256=pin)`.
+Changing any file invalidates replay. Authorization to redistribute or fit
+requires a separate review. The importer verifies declared receipts, without
+certifying the hardware, performing plate solving or operating a network.
+
+For ordinary OD or ORBINT, continue with [offline fusion](measurement-signals.md#offline-observation-fusion).

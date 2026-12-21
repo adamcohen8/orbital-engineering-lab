@@ -1,32 +1,33 @@
-#[cfg(not(feature = "std"))]
-use num_traits::Float;
+use crate::differential::{scalar, Left};
+
+pub(crate) const NODE_LIMIT: f64 = 5.2359877e-2;
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct Perturbations {
-    kx0: f64,
-    kx1: f64,
-    kx2: f64,
-    kx3: f64,
-    kx4: f64,
-    kx5: f64,
-    kx6: f64,
-    kx7: f64,
-    kx8: f64,
-    kx9: f64,
-    kx10: f64,
-    kx11: f64,
+pub(crate) struct Perturbations<S> {
+    kx0: S,
+    kx1: S,
+    kx2: S,
+    kx3: S,
+    kx4: S,
+    kx5: S,
+    kx6: S,
+    kx7: S,
+    kx8: S,
+    kx9: S,
+    kx10: S,
+    kx11: S,
     third_body_mean_anomaly_0: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub(crate) struct Dots {
-    pub(crate) inclination: f64,
-    pub(crate) right_ascension: f64,
-    pub(crate) eccentricity: f64,
-    pub(crate) argument_of_perigee: f64,
-    pub(crate) mean_anomaly: f64,
+pub(crate) struct Dots<S> {
+    pub(crate) inclination: S,
+    pub(crate) right_ascension: S,
+    pub(crate) eccentricity: S,
+    pub(crate) argument_of_perigee: S,
+    pub(crate) mean_anomaly: S,
 }
 
 // inclination_0: the angle between the equator and the orbit plane i₀, in rad
@@ -50,24 +51,27 @@ pub(crate) struct Dots {
 // p1: the constant p₁ = 1 − e₀²
 // b0: the constant β₀ = p₁¹ᐟ²
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn perturbations_and_dots(
-    inclination_0: f64,
-    eccentricity_0: f64,
-    argument_of_perigee_0: f64,
-    n0: f64,
+pub(crate) fn perturbations_and_dots<S: scalar::Scalar>(
+    inclination_0: S,
+    eccentricity_0: S,
+    argument_of_perigee_0: S,
+    n0: S,
     third_body_inclination_sine: f64,
     third_body_inclination_cosine: f64,
-    delta_right_ascension_sine: f64,
-    delta_right_ascension_cosine: f64,
+    delta_right_ascension_sine: S,
+    delta_right_ascension_cosine: S,
     third_body_eccentricity: f64,
     third_body_argument_of_perigee_sine: f64,
     third_body_argument_of_perigee_cosine: f64,
     third_body_perturbation_coefficient: f64,
     third_body_mean_motion: f64,
     third_body_mean_anomaly_0: f64,
-    p1: f64,
-    b0: f64,
-) -> (Perturbations, Dots) {
+    p1: S,
+    b0: S,
+) -> (Perturbations<S>, Dots<S>)
+where
+    f64: Left<S> + Left<f64>,
+{
     // aₓ₁ = cos ωₓ cos(Ω₀ - Ωₓ) + sin ωₓ cos Iₓ sin(Ω₀ - Ωₓ)
     let ax1 = third_body_argument_of_perigee_cosine * delta_right_ascension_cosine
         + third_body_argument_of_perigee_sine
@@ -179,8 +183,8 @@ pub(crate) fn perturbations_and_dots(
     //      │                                 or I₀ > π - 5.2359877 × 10⁻²
     //      │ - nₓ pₓ₁ (Zₓ₂₁ + Zₓ₂₃) / sin I₀ otherwise
     let third_body_right_ascension_dot =
-        if !(5.2359877e-2..=core::f64::consts::PI - 5.2359877e-2).contains(&inclination_0) {
-            0.0
+        if !(NODE_LIMIT..=core::f64::consts::PI - NODE_LIMIT).contains(&inclination_0.primal()) {
+            S::from(0.0)
         } else {
             -third_body_mean_motion * px1 * (zx21 + zx23) / inclination_0.sin()
         };
@@ -254,13 +258,16 @@ pub(crate) fn perturbations_and_dots(
     )
 }
 
-impl Perturbations {
+impl<S: scalar::Scalar> Perturbations<S>
+where
+    f64: Left<S> + Left<f64>,
+{
     pub(crate) fn long_period_periodic_effects(
         &self,
         third_body_eccentricity: f64,
         third_body_mean_motion: f64,
-        t: f64,
-    ) -> (f64, f64, f64, f64, f64) {
+        t: S,
+    ) -> (S, S, S, S, S) {
         // Mₓ = Mₓ₀ + nₓ t
         let third_body_mean_anomaly = self.third_body_mean_anomaly_0 + third_body_mean_motion * t;
 

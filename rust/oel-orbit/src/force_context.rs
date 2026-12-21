@@ -172,6 +172,7 @@ fn info_tuple(
 #[pyclass(name = "ONPForceContext")]
 pub struct NativeForcePlanContext {
     pub(crate) plan: ForcePlan,
+    uniform_b: bool,
 }
 
 #[cfg(feature = "python")]
@@ -187,16 +188,19 @@ impl NativeForcePlanContext {
         tables: Vec<Vec<f64>>,
         precision_specs: Option<Vec<crate::precision_plan::Specification>>,
     ) -> PyResult<Self> {
-        Ok(Self {
-            plan: plan_with_precision(
-                codes,
-                scalars,
-                shadow_model,
-                harmonic_dims,
-                tables,
-                precision_specs.unwrap_or_default(),
-            )?,
-        })
+        let plan = plan_with_precision(
+            codes,
+            scalars,
+            shadow_model,
+            harmonic_dims,
+            tables,
+            precision_specs.unwrap_or_default(),
+        )?;
+        let uniform_b = plan
+            .harmonics
+            .as_ref()
+            .is_some_and(HarmonicTerms::uniform_b);
+        Ok(Self { plan, uniform_b })
     }
 
     #[classattr]
@@ -271,7 +275,8 @@ impl NativeForcePlanContext {
                         return Err("stage input callback failed".to_owned());
                     }
                 };
-            self.plan.derivative(stage_state, &stage, command)
+            self.plan
+                .derivative_prepared(stage_state, &stage, command, self.uniform_b)
         };
         let result = match method.as_str() {
             "rkf78" => crate::adaptive::integrate_rkf78(
@@ -442,12 +447,13 @@ impl NativeForcePlanContext {
             record(&current);
         }
         let direct = two_body && self.plan.codes.is_empty();
+        let stages = crate::stage_context::fixed_stages(py, &stage_callback);
         for index in 0..steps {
             let time = t_s + index as f64 * dt_s;
             current = if direct {
                 self.two_body_step(current, time, dt_s, command)?
             } else {
-                self.rk4_state(py, current, time, dt_s, command, &stage_callback)?
+                self.rk4_state_with_stage(current, time, dt_s, command, &stages)?
             };
             if sample_stride > 0 && (index + 1) % sample_stride == 0 {
                 record(&current);
@@ -686,7 +692,7 @@ impl NativeForcePlanContext {
         let mut derivative = |time: f64, stage_state: [f64; 6]| -> PyResult<[f64; 6]> {
             let stage = prepare_stage(time, stage_state)?;
             self.plan
-                .derivative(stage_state, &stage, command)
+                .derivative_prepared(stage_state, &stage, command, self.uniform_b)
                 .map_err(pyo3::exceptions::PyValueError::new_err)
         };
         let x = state.as_array();

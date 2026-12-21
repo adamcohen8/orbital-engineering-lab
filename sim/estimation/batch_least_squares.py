@@ -59,6 +59,7 @@ def solve_batch_least_squares(
     prior_mean_native: np.ndarray | None = None,
     prior_covariance_native: np.ndarray | None = None,
     prior_parameter_names: Sequence[str] | None = None,
+    jacobian_fn_native: Callable[[np.ndarray], np.ndarray] | None = None,
     jacobian_step_native: Sequence[float] | np.ndarray | None = None,
     jacobian_scheme: str = "forward",
     residual_batch_fn_native: Callable[[np.ndarray], np.ndarray] | None = None,
@@ -68,12 +69,21 @@ def solve_batch_least_squares(
 ) -> BatchLeastSquaresResult:
     """Solve a scaled nonlinear least-squares problem with auditable weighting.
 
+    jacobian_fn_native returns the finite data-residual Jacobian in native
+    parameter units. It must use the same weighting and order as the data
+    residual. The solver owns scaling, prior rows, robust loss and clipping.
+
     Specify jacobian_scheme="central" with explicit native steps to sample
     both sides of each parameter. A bound that prevents one trial selects
     the feasible one-sided difference. The default preserves forward steps.
     An optional derivative_tolerance requires two symmetric stencils at
     the final fit and rejects unstable data sensitivities before handoff.
     """
+    if jacobian_fn_native is not None and (
+        jacobian_step_native is not None or jacobian_scheme != "forward"
+        or residual_batch_fn_native is not None or derivative_tolerance is not None
+    ):
+        raise ValueError("jacobian_fn_native cannot be combined with numerical derivative options")
     if jacobian_scheme not in ("forward", "central"):
         raise ValueError("jacobian_scheme must be forward or central")
     central = jacobian_scheme == "central"
@@ -181,9 +191,26 @@ def solve_batch_least_squares(
         return np.hstack((data, priors))
 
     initial_residual = residual_scaled(x0_scaled)
+    data_shape = (initial_residual.size - prior_count, x0_native.size)
+    prior_jacobian = None
+    if jacobian_fn_native is not None and prior_factor is not None:
+        prior_jacobian = np.linalg.solve(prior_factor, np.eye(x0_native.size)[prior_indices])
+
+    def jacobian_scaled(x_scaled: np.ndarray) -> np.ndarray:
+        # SciPy applies robust weighting in place. Never lend it callback storage.
+        data = np.asarray(jacobian_fn_native(parameters.to_native(x_scaled)), dtype=float)
+        if data.shape != data_shape or not np.isfinite(data).all():
+            raise ValueError(f"Native data Jacobian must be finite with shape {data_shape}")
+        matrix = data if prior_jacobian is None else np.vstack((data, prior_jacobian))
+        scaled = matrix * parameters.scales()
+        if not np.isfinite(scaled).all():
+            raise ValueError("Non-finite scaled Jacobian")
+        return scaled
+
     initial_cost = 0.5 * float(np.dot(initial_residual, initial_residual))
     result = _run_least_squares(
         residual_scaled,
+        jacobian_fn=jacobian_scaled if jacobian_fn_native is not None else None,
         x0_scaled=x0_scaled,
         lower_scaled=lower_scaled,
         upper_scaled=upper_scaled,
@@ -212,6 +239,11 @@ def solve_batch_least_squares(
             values[rejected] = 0.0
             return values
 
+        def clipped_jacobian(x_scaled: np.ndarray) -> np.ndarray:
+            matrix = jacobian_scaled(x_scaled)
+            matrix[rejected] = 0.0
+            return matrix
+
         def clipped_batch(trials: np.ndarray) -> np.ndarray:
             values = residual_batch_scaled(trials).copy()
             values[:, rejected] = 0.0
@@ -219,6 +251,7 @@ def solve_batch_least_squares(
 
         result = _run_least_squares(
             clipped_residual,
+            jacobian_fn=clipped_jacobian if jacobian_fn_native is not None else None,
             x0_scaled=first_x,
             lower_scaled=lower_scaled,
             upper_scaled=upper_scaled,
@@ -271,6 +304,7 @@ def solve_batch_least_squares(
     diagnostics = _batch_diagnostics(
         jacobian=jac_scaled,
         covariance_native=cov_native,
+        data_covariance_native=data_cov_native,
         x_scaled=x_scaled,
         lower_scaled=lower_scaled,
         upper_scaled=upper_scaled,
@@ -286,6 +320,8 @@ def solve_batch_least_squares(
         solver_success=bool(getattr(result, "success", False)),
         rank_rtol=rank_rtol,
     )
+    if jacobian_fn_native is not None:
+        diagnostics["jacobian_scheme"] = "native_callback"
     if central:
         diagnostics["jacobian_scheme"] = jacobian_scheme
         diagnostics["jacobian_step_native"] = step_native.tolist()
@@ -369,6 +405,7 @@ def _run_least_squares(
     gtol: float,
     robust_loss: str,
     robust_f_scale: float,
+    jacobian_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     jacobian_step_scaled: np.ndarray | None = None,
     central: bool = False,
     residual_batch_fn: Callable[[np.ndarray], np.ndarray] | None = None,
@@ -382,8 +419,27 @@ def _run_least_squares(
             weights = robust_weights(raw, loss=robust_loss, f_scale=robust_f_scale)
             return np.sqrt(weights) * raw
 
+        def fallback_jacobian(x_scaled: np.ndarray) -> np.ndarray:
+            matrix = jacobian_fn(x_scaled)
+            if robust_loss == "linear":
+                return matrix
+            # Differentiate the fallback objective sqrt(w(r)) * r, including
+            # the weight derivative. SciPy handles its own robust transform.
+            raw = residual_fn(x_scaled)
+            w = robust_weights(raw, loss=robust_loss, f_scale=robust_f_scale)
+            if robust_loss == "soft_l1":
+                factor = (1.0 + w * w) / 2.0
+            elif robust_loss == "huber":
+                factor = np.where(w < 1.0, 0.5, 1.0)
+            elif robust_loss == "cauchy":
+                factor = w
+            else:  # arctan
+                factor = 2.0 * w - 1.0
+            return matrix * (np.sqrt(w) * factor)[:, None]
+
         return _solve_gauss_newton_fallback(
             fallback_residual,
+            jacobian_fn=fallback_jacobian if jacobian_fn is not None else None,
             x0_scaled=x0_scaled,
             lower_scaled=lower_scaled,
             upper_scaled=upper_scaled,
@@ -392,7 +448,7 @@ def _run_least_squares(
             jacobian_step_scaled=jacobian_step_scaled,
             central=central,
         )
-    jacobian = "2-point"
+    jacobian = "2-point" if jacobian_fn is None else jacobian_fn
     if jacobian_step_scaled is not None:
         steps = np.asarray(jacobian_step_scaled, dtype=float).reshape(-1)
 
@@ -424,6 +480,7 @@ def _batch_diagnostics(
     *,
     jacobian: np.ndarray | None,
     covariance_native: np.ndarray | None,
+    data_covariance_native: np.ndarray | None,
     x_scaled: np.ndarray,
     lower_scaled: np.ndarray,
     upper_scaled: np.ndarray,
@@ -467,6 +524,22 @@ def _batch_diagnostics(
             correlation = correlation_from_covariance(covariance_native)
         except ValueError:
             correlation = None
+    # A prior can decorrelate the posterior without adding any data information.
+    data_correlation = correlation
+    if prior_count:
+        data_correlation = None
+        if data_covariance_native is not None:
+            try:
+                # An exact fit under residual scaling can yield zero variance.
+                # Correlations depend on geometry alone in that case.
+                geometry = data_covariance_native
+                if np.any(np.diag(geometry) <= 0.0):
+                    geometry = covariance_from_jacobian(
+                        data_jacobian, np.zeros(data_count), scale_policy="absolute", rank_rtol=rank_rtol,
+                    )
+                data_correlation = correlation_from_covariance(geometry)
+            except ValueError:
+                pass
     parameter_diagnostics = []
     prior_index_set = set(prior_parameter_indices.tolist())
     for index, name in enumerate(parameters.names):
@@ -476,13 +549,20 @@ def _batch_diagnostics(
             else 0.0
         )
         max_abs_correlation = None
-        if correlation is not None and correlation.shape == (parameter_count, parameter_count):
-            peers = np.delete(np.abs(correlation[index]), index)
+        if data_correlation is not None and data_correlation.shape == (parameter_count, parameter_count):
+            peers = np.delete(np.abs(data_correlation[index]), index)
             max_abs_correlation = float(np.max(peers)) if peers.size else 0.0
         identifiable = bool(
             data_rank >= parameter_count
+            and (not prior_count or data_correlation is not None)
             and column_norm > 1.0e-10
             and (max_abs_correlation is None or max_abs_correlation < 0.9999)
+        )
+        prior_dominated = index in prior_index_set and (
+            not identifiable or (
+                covariance_native is not None and data_covariance_native is not None
+                and covariance_native[index, index] < 0.5 * data_covariance_native[index, index]
+            )
         )
         parameter_diagnostics.append(
             {
@@ -490,7 +570,7 @@ def _batch_diagnostics(
                 "data_jacobian_column_norm": column_norm,
                 "max_abs_correlation": max_abs_correlation,
                 "identifiable": identifiable,
-                "prior_dominated": bool(not identifiable and index in prior_index_set),
+                "prior_dominated": bool(prior_dominated),
             }
         )
     active_data = np.asarray(raw_residual[:data_count], dtype=float)[~rejected[:data_count]]
@@ -535,6 +615,8 @@ def _batch_diagnostics(
         "observability": {
             "parameter_count": parameter_count,
             "data_residual_count": data_count,
+            **({"data_correlation_matrix": None if data_correlation is None else data_correlation.tolist()}
+               if prior_count else {}),
             "data_rank": data_rank,
             "data_full_rank": data_rank >= parameter_count,
             "data_condition_number": data_condition,
@@ -606,6 +688,7 @@ def _solve_gauss_newton_fallback(
     upper_scaled: np.ndarray,
     max_nfev: int,
     xtol: float,
+    jacobian_fn: Callable[[np.ndarray], np.ndarray] | None = None,
     jacobian_step_scaled: np.ndarray | None = None,
     central: bool = False,
 ) -> _FallbackResult:
@@ -620,18 +703,21 @@ def _solve_gauss_newton_fallback(
     # actual residual-evaluation ceiling for the finite-difference path.
     max_residual_evals = max(int(max_nfev), int(max_nfev) * (2 * int(x.size) + 1))
     for _ in range(max(max_nfev - 1, 0)):
-        j = _finite_difference_jacobian(
-            residual_fn, x, r, steps=jacobian_step_scaled,
-            lower=lower_scaled, upper=upper_scaled, central=central,
-        )
-        last_j = j
-        if jacobian_step_scaled is None:
-            nfev += 2 * x.size
+        if jacobian_fn is None:
+            j = _finite_difference_jacobian(
+                residual_fn, x, r, steps=jacobian_step_scaled,
+                lower=lower_scaled, upper=upper_scaled, central=central,
+            )
+            if jacobian_step_scaled is None:
+                nfev += 2 * x.size
+            else:
+                nfev += x.size
+                if central:
+                    nfev += int(np.sum((x + jacobian_step_scaled <= upper_scaled)
+                                       & (x - jacobian_step_scaled >= lower_scaled)))
         else:
-            nfev += x.size
-            if central:
-                nfev += int(np.sum((x + jacobian_step_scaled <= upper_scaled)
-                                   & (x - jacobian_step_scaled >= lower_scaled)))
+            j = jacobian_fn(x)
+        last_j = j
         base_cost = float(np.dot(r, r))
         gradient = j.T @ r
         if float(np.linalg.norm(gradient, ord=np.inf)) <= xtol:
@@ -681,6 +767,8 @@ def _solve_gauss_newton_fallback(
             return _FallbackResult(x=x, fun=r, jac=j, success=False, message="fallback damped step stalled", nfev=nfev)
         if nfev >= max_residual_evals:
             break
+    if jacobian_fn is not None:
+        last_j = jacobian_fn(x)
     return _FallbackResult(x=x, fun=r, jac=last_j, success=False, message="fallback max evaluations reached", nfev=nfev)
 
 

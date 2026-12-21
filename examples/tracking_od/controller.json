@@ -1,0 +1,26 @@
+{
+  "schema": "oel.orbint.discovery_plan.v1",
+  "method": "targeted",
+  "per_family": 2,
+  "sequence": {
+    "max_events": 3,
+    "max_interval_deviation_s": 180,
+    "max_relative_scatter": 0.25
+  },
+  "behavior": {
+    "opportunity_s": 6000,
+    "pulse_m_s": 0.002,
+    "max_pulses": 60,
+    "altitude": "perigee",
+    "altitude_gain_m_s_per_km": 0.3,
+    "period_gain_m_s_per_s": 0.75,
+    "ground_track_gain_m_s_per_deg": 45,
+    "repeat_days": 43,
+    "repeat_revolutions": 665,
+    "uncertainty": {"samples": 4096, "seed": 71, "min_adequate_weight": 0.01}
+  },
+  "selection_s": [23400, 24000, 24600, 25200, 25800, 26400],
+  "confirmation_s": [29400, 30000, 30600, 31200, 31800, 32400],
+  "min_margin_nats": 5,
+  "min_upper_tail": 0.001
+}

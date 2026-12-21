@@ -1,3 +1,4 @@
+use crate::differential::{scalar, Left};
 use crate::gp;
 use crate::model;
 use crate::propagator;
@@ -34,6 +35,15 @@ const LUNAR_PERTURBATION_COEFFICIENT: f64 = 4.7968065e-7;
 
 // |Δt| = 720 min
 const DELTA_T: f64 = 720.0;
+const SYNC_MIN: f64 = 0.0034906585;
+const SYNC_MAX: f64 = 0.0052359877;
+const HALF_MIN: f64 = 8.26e-3;
+const HALF_MAX: f64 = 9.24e-3;
+const HALF_E: f64 = 0.5;
+const G211_E: f64 = 0.65;
+const G532_E: f64 = 0.7;
+const G520_E: f64 = 0.715;
+const LYDDANE_LIMIT: f64 = 0.2;
 
 // λ₃₁ = 0.13130908
 const LAMBDA31: f64 = 0.13130908;
@@ -59,18 +69,25 @@ const G52: f64 = 1.0508330;
 // G₅₄ = 4.4108898
 const G54: f64 = 4.4108898;
 
-/// Represents the state of the deep space resonnance integrator
+fn reduce<S: scalar::Scalar>(x: S) -> S {
+    x.with_primal(x.primal() % core::f64::consts::TAU)
+}
+
+/// Represents the state of the deep space resonance integrator
 ///
 /// Use [Constants::initial_state](struct.Constants.html#method.initial_state) to initialize a resonance state.
 #[derive(Copy, Clone, PartialEq)]
-pub struct ResonanceState {
+pub struct ResonanceState<S = f64> {
     t: f64,
-    mean_motion: f64,
-    lambda: f64,
+    mean_motion: S,
+    lambda: S,
 }
 
-impl ResonanceState {
-    pub(crate) fn new(mean_motion_0: f64, lambda_0: f64) -> ResonanceState {
+impl<S: scalar::Scalar> ResonanceState<S>
+where
+    f64: Left<S> + Left<f64>,
+{
+    pub(crate) fn new(mean_motion_0: S, lambda_0: S) -> Self {
         ResonanceState {
             t: 0.0,
             mean_motion: mean_motion_0,
@@ -90,24 +107,26 @@ impl ResonanceState {
     fn integrate(
         &mut self,
         geopotential: &model::Geopotential,
-        argument_of_perigee_0: f64,
-        lambda_dot_0: f64,
-        resonance: &propagator::Resonance,
+        argument_of_perigee_0: S,
+        lambda_dot_0: S,
+        resonance: &propagator::Resonance<S>,
         sidereal_time_0: f64,
-        t: f64,
-        p22: f64,
-        p23: f64,
-    ) -> (f64, f64) {
-        if (self.t != 0.0 && self.t.is_sign_positive() != t.is_sign_positive())
-            || t.abs() < self.t.abs()
+        t: S,
+        p22: S,
+        p23: S,
+    ) -> (S, S)
+    where
+        f64: Left<S> + Left<f64>,
+    {
+        if (self.t != 0.0 && self.t.is_sign_positive() != t.primal().is_sign_positive())
+            || t.primal().abs() < self.t.abs()
         {
             panic!("the resonance integration state must be manually reset if the target times are non-monotonic");
         }
         // θ = θ₀ + 4.37526908801129966 × 10⁻³ t rem 2π
         #[allow(clippy::excessive_precision)]
-        let sidereal_time =
-            (sidereal_time_0 + t * 4.37526908801129966e-3) % (2.0 * core::f64::consts::PI);
-        let (delta_t, ordering) = if t > 0.0 {
+        let sidereal_time = reduce(sidereal_time_0 + t * 4.37526908801129966e-3);
+        let (delta_t, ordering) = if t.primal() > 0.0 {
             (DELTA_T, Ordering::Less)
         } else {
             (-DELTA_T, Ordering::Greater)
@@ -115,7 +134,7 @@ impl ResonanceState {
         loop {
             // λ̇ᵢ = nᵢ + λ̇₀
             let lambda_dot = self.mean_motion + lambda_dot_0;
-            let (ni_dot, ni_ddot) = match resonance {
+            let (ni_dot, ni_ddot) = match *resonance {
                 propagator::Resonance::OneDay { dr1, dr2, dr3 } => (
                     // ṅᵢ = 𝛿ᵣ₁ sin(λᵢ - λ₃₁) + 𝛿ᵣ₂ sin(2 (λᵢ - λ₂₂)) + 𝛿ᵣ₃ sin(3 (λᵢ - λ₃₃))
                     dr1 * (self.lambda - LAMBDA31).sin()
@@ -181,7 +200,7 @@ impl ResonanceState {
                     )
                 }
             };
-            if (t - delta_t)
+            if (t.primal() - delta_t)
                 .partial_cmp(&self.t)
                 .unwrap_or(Ordering::Equal)
                 == ordering
@@ -193,7 +212,7 @@ impl ResonanceState {
                             + ni_dot * (t - self.t)
                             + ni_ddot * (t - self.t).powi(2) * 0.5))
                         .powf(2.0 / 3.0),
-                    match resonance {
+                    match *resonance {
                         propagator::Resonance::OneDay { .. } => {
                             // p₂₉ = λᵢ + λ̇ᵢ (t - tᵢ) + ¹/₂ ṅᵢ (t - tᵢ)² - p₂₂ - p₂₃ + θ
                             self.lambda
@@ -219,33 +238,40 @@ impl ResonanceState {
             self.t += delta_t;
 
             // nᵢ₊₁ = nᵢ + ṅᵢ Δt + n̈ᵢ (Δt² / 2)
-            self.mean_motion += ni_dot * delta_t + ni_ddot * (DELTA_T.powi(2) / 2.0);
+            self.mean_motion =
+                self.mean_motion + (ni_dot * delta_t + ni_ddot * (DELTA_T.powi(2) / 2.0));
 
             // λᵢ₊₁ = λᵢ + λ̇ᵢ Δt + ṅᵢ (Δt² / 2)
-            self.lambda += lambda_dot * delta_t + ni_dot * (DELTA_T.powi(2) / 2.0);
+            self.lambda = self.lambda + (lambda_dot * delta_t + ni_dot * (DELTA_T.powi(2) / 2.0));
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn constants(
+pub(crate) fn constants<S: scalar::Scalar>(
     geopotential: model::Geopotential,
     epoch_to_sidereal_time: impl Fn(f64) -> f64,
     epoch: f64,
-    orbit_0: propagator::Orbit,
-    p1: f64,
-    a0: f64,
-    c1: f64,
-    b0: f64,
-    c4: f64,
-    k0: f64,
-    k1: f64,
-    k14: f64,
-    p2: f64,
-    p14: f64,
-    p15: f64,
-) -> propagator::Constants {
+    orbit_0: propagator::Orbit<S>,
+    common: crate::Common<S>,
+) -> propagator::Constants<S>
+where
+    f64: Left<S> + Left<f64>,
+{
     // d₁₉₀₀ = 365.25 (y₂₀₀₀ + 100)
+    let crate::Common {
+        p1,
+        a0,
+        c1,
+        b0,
+        c4,
+        k0,
+        k1,
+        k14,
+        p2,
+        p14,
+        p15,
+        ..
+    } = common;
     let d1900 = (epoch + 100.0) * 365.25;
     let (solar_perturbations, solar_dots) = third_body::perturbations_and_dots(
         orbit_0.inclination,
@@ -345,20 +371,24 @@ pub(crate) fn constants(
             inclination_dot: solar_dots.inclination + lunar_dots.inclination,
             solar_perturbations,
             lunar_perturbations,
-            resonant: if (orbit_0.mean_motion < 0.0052359877 && orbit_0.mean_motion > 0.0034906585)
-                || (orbit_0.mean_motion >= 8.26e-3
-                    && orbit_0.mean_motion <= 9.24e-3
-                    && orbit_0.eccentricity >= 0.5)
+            resonant: if (orbit_0.mean_motion.primal() < SYNC_MAX
+                && orbit_0.mean_motion.primal() > SYNC_MIN)
+                || (orbit_0.mean_motion.primal() >= HALF_MIN
+                    && orbit_0.mean_motion.primal() <= HALF_MAX
+                    && orbit_0.eccentricity.primal() >= HALF_E)
             {
                 let sidereal_time_0 = epoch_to_sidereal_time(epoch);
-                if orbit_0.mean_motion < 0.0052359877 && orbit_0.mean_motion > 0.0034906585 {
+                if orbit_0.mean_motion.primal() < SYNC_MAX
+                    && orbit_0.mean_motion.primal() > SYNC_MIN
+                {
                     propagator::Resonant::Yes {
                         // λ₀ = M₀ + Ω₀ + ω₀ − θ₀ rem 2π
-                        lambda_0: (orbit_0.mean_anomaly
-                            + orbit_0.right_ascension
-                            + orbit_0.argument_of_perigee
-                            - sidereal_time_0)
-                            % (2.0 * core::f64::consts::PI),
+                        lambda_0: reduce(
+                            orbit_0.mean_anomaly
+                                + orbit_0.right_ascension
+                                + orbit_0.argument_of_perigee
+                                - sidereal_time_0,
+                        ),
 
                         // λ̇₀ = p₁₅ + (k₁₄ + p₁₄) − θ̇ + (Ṁₛ + Ṁₗ) + (ω̇ₛ + ω̇ₗ) + (Ω̇ₛ + Ω̇ₗ) - n₀"
                         lambda_dot_0: p15 + (k14 + p14) - SIDEREAL_SPEED
@@ -408,12 +438,13 @@ pub(crate) fn constants(
                 } else {
                     propagator::Resonant::Yes {
                         // λ₀ = M₀ + 2 Ω₀ − 2 θ₀ rem 2π
-                        lambda_0: (orbit_0.mean_anomaly
-                            + orbit_0.right_ascension
-                            + orbit_0.right_ascension
-                            - sidereal_time_0
-                            - sidereal_time_0)
-                            % (2.0 * core::f64::consts::PI),
+                        lambda_0: reduce(
+                            orbit_0.mean_anomaly
+                                + orbit_0.right_ascension
+                                + orbit_0.right_ascension
+                                - sidereal_time_0
+                                - sidereal_time_0,
+                        ),
 
                         // λ̇₀ = p₁₅ + (Ṁₛ + Ṁₗ) + 2 (p₁₄ + (Ω̇ₛ + Ω̇ₗ) - θ̇) - n₀"
                         lambda_dot_0: p15
@@ -449,51 +480,52 @@ pub(crate) fn constants(
                             //        │ - 1052.797 + 4758.686 e₀ - 7193.992 e₀² + 3651.957 e₀³ otherwise
                             // G₄₂₂ = │ - 146.407 + 841.88 e₀ - 1629.014 e₀² + 1083.435 e₀³    if e₀ ≤ 0.65
                             //        │ - 3581.69 + 16178.11 e₀ - 24462.77 e₀² + 12422.52 e₀³  otherwise
-                            let (g211, g310, g322, g410, g422) = if orbit_0.eccentricity <= 0.65 {
-                                (
-                                    3.616 - 13.247 * orbit_0.eccentricity
-                                        + 16.29 * orbit_0.eccentricity.powi(2),
-                                    -19.302 + 117.39 * orbit_0.eccentricity
-                                        - 228.419 * orbit_0.eccentricity.powi(2)
-                                        + 156.591 * orbit_0.eccentricity.powi(3),
-                                    -18.9068 + 109.7927 * orbit_0.eccentricity
-                                        - 214.6334 * orbit_0.eccentricity.powi(2)
-                                        + 146.5816 * orbit_0.eccentricity.powi(3),
-                                    -41.122 + 242.694 * orbit_0.eccentricity
-                                        - 471.094 * orbit_0.eccentricity.powi(2)
-                                        + 313.953 * orbit_0.eccentricity.powi(3),
-                                    -146.407 + 841.88 * orbit_0.eccentricity
-                                        - 1629.014 * orbit_0.eccentricity.powi(2)
-                                        + 1083.435 * orbit_0.eccentricity.powi(3),
-                                )
-                            } else {
-                                (
-                                    -72.099 + 331.819 * orbit_0.eccentricity
-                                        - 508.738 * orbit_0.eccentricity.powi(2)
-                                        + 266.724 * orbit_0.eccentricity.powi(3),
-                                    -346.844 + 1582.851 * orbit_0.eccentricity
-                                        - 2415.925 * orbit_0.eccentricity.powi(2)
-                                        + 1246.113 * orbit_0.eccentricity.powi(3),
-                                    -342.585 + 1554.908 * orbit_0.eccentricity
-                                        - 2366.899 * orbit_0.eccentricity.powi(2)
-                                        + 1215.972 * orbit_0.eccentricity.powi(3),
-                                    -1052.797 + 4758.686 * orbit_0.eccentricity
-                                        - 7193.992 * orbit_0.eccentricity.powi(2)
-                                        + 3651.957 * orbit_0.eccentricity.powi(3),
-                                    -3581.69 + 16178.11 * orbit_0.eccentricity
-                                        - 24462.77 * orbit_0.eccentricity.powi(2)
-                                        + 12422.52 * orbit_0.eccentricity.powi(3),
-                                )
-                            };
+                            let (g211, g310, g322, g410, g422) =
+                                if orbit_0.eccentricity.primal() <= G211_E {
+                                    (
+                                        3.616 - 13.247 * orbit_0.eccentricity
+                                            + 16.29 * orbit_0.eccentricity.powi(2),
+                                        -19.302 + 117.39 * orbit_0.eccentricity
+                                            - 228.419 * orbit_0.eccentricity.powi(2)
+                                            + 156.591 * orbit_0.eccentricity.powi(3),
+                                        -18.9068 + 109.7927 * orbit_0.eccentricity
+                                            - 214.6334 * orbit_0.eccentricity.powi(2)
+                                            + 146.5816 * orbit_0.eccentricity.powi(3),
+                                        -41.122 + 242.694 * orbit_0.eccentricity
+                                            - 471.094 * orbit_0.eccentricity.powi(2)
+                                            + 313.953 * orbit_0.eccentricity.powi(3),
+                                        -146.407 + 841.88 * orbit_0.eccentricity
+                                            - 1629.014 * orbit_0.eccentricity.powi(2)
+                                            + 1083.435 * orbit_0.eccentricity.powi(3),
+                                    )
+                                } else {
+                                    (
+                                        -72.099 + 331.819 * orbit_0.eccentricity
+                                            - 508.738 * orbit_0.eccentricity.powi(2)
+                                            + 266.724 * orbit_0.eccentricity.powi(3),
+                                        -346.844 + 1582.851 * orbit_0.eccentricity
+                                            - 2415.925 * orbit_0.eccentricity.powi(2)
+                                            + 1246.113 * orbit_0.eccentricity.powi(3),
+                                        -342.585 + 1554.908 * orbit_0.eccentricity
+                                            - 2366.899 * orbit_0.eccentricity.powi(2)
+                                            + 1215.972 * orbit_0.eccentricity.powi(3),
+                                        -1052.797 + 4758.686 * orbit_0.eccentricity
+                                            - 7193.992 * orbit_0.eccentricity.powi(2)
+                                            + 3651.957 * orbit_0.eccentricity.powi(3),
+                                        -3581.69 + 16178.11 * orbit_0.eccentricity
+                                            - 24462.77 * orbit_0.eccentricity.powi(2)
+                                            + 12422.52 * orbit_0.eccentricity.powi(3),
+                                    )
+                                };
 
                             // G₅₂₀ = │ - 532.114 + 3017.977 e₀ - 5740.032 e₀² + 3708.276 e₀³ if e₀ ≤ 0.65
                             //        │ 1464.74 - 4664.75 e₀ + 3763.64 e₀²                    if 0.65 < e₀ < 0.715
                             //        │ - 5149.66 + 29936.92 e₀ - 54087.36 e₀² + 31324.56 e₀³ otherwise
-                            let g520 = if orbit_0.eccentricity <= 0.65 {
+                            let g520 = if orbit_0.eccentricity.primal() <= G211_E {
                                 -532.114 + 3017.977 * orbit_0.eccentricity
                                     - 5740.032 * orbit_0.eccentricity.powi(2)
                                     + 3708.276 * orbit_0.eccentricity.powi(3)
-                            } else if orbit_0.eccentricity < 0.715 {
+                            } else if orbit_0.eccentricity.primal() < G520_E {
                                 1464.74 - 4664.75 * orbit_0.eccentricity
                                     + 3763.64 * orbit_0.eccentricity.powi(2)
                             } else {
@@ -508,7 +540,7 @@ pub(crate) fn constants(
                             //        │ - 51752.104 + 218913.95 e₀ - 309468.16 e₀² + 146349.42 e₀³ otherwise
                             // G₅₃₃ = │ - 919.2277 + 4988.61 e₀ - 9064.77 e₀² + 5542.21 e₀³        if e₀ < 0.7
                             //        │ - 37995.78 + 161616.52 e₀ - 229838.2 e₀² + 109377.94 e₀³   otherwise
-                            let (g532, g521, g533) = if orbit_0.eccentricity < 0.7 {
+                            let (g532, g521, g533) = if orbit_0.eccentricity.primal() < G532_E {
                                 (
                                     -853.666 + 4690.25 * orbit_0.eccentricity
                                         - 8624.77 * orbit_0.eccentricity.powi(2)
@@ -635,21 +667,31 @@ pub(crate) fn constants(
     }
 }
 
-impl propagator::Constants {
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+impl<S: scalar::Scalar> propagator::Constants<S>
+where
+    f64: Left<S> + Left<f64>,
+{
     pub(crate) fn deep_space_orbital_elements(
         &self,
-        eccentricity_dot: f64,
-        inclination_dot: f64,
-        solar_perturbations: &third_body::Perturbations,
-        lunar_perturbations: &third_body::Perturbations,
-        resonant: &propagator::Resonant,
-        state: Option<&mut ResonanceState>,
-        t: f64,
-        p22: f64,
-        p23: f64,
+        state: Option<&mut ResonanceState<S>>,
+        t: S,
+        p22: S,
+        p23: S,
         afspc_compatibility_mode: bool,
-    ) -> core::result::Result<(propagator::Orbit, f64, f64, f64, f64, f64, f64), gp::Error> {
+        trace: &mut crate::StepTrace,
+    ) -> core::result::Result<crate::ElementsAtTime<S>, gp::Error> {
+        use crate::differential::{DeepSpaceTrace, ResonanceKind};
+        let propagator::Method::DeepSpace {
+            eccentricity_dot,
+            inclination_dot,
+            solar_perturbations,
+            lunar_perturbations,
+            resonant,
+        } = &self.method
+        else {
+            unreachable!("deep-space context required")
+        };
+        let (eccentricity_dot, inclination_dot) = (*eccentricity_dot, *inclination_dot);
         let (p28, p29) = match resonant {
             propagator::Resonant::No { a0 } => {
                 assert!(
@@ -700,8 +742,9 @@ impl propagator::Constants {
             + inclination_dot * t
             + (solar_delta_inclination + lunar_delta_inclination);
         let (sin_inclination, cos_inclination) = inclination.sin_cos();
+        let mut node_delta = None;
 
-        let (right_ascension, argument_of_perigee) = if inclination >= 0.2 {
+        let (right_ascension, argument_of_perigee) = if inclination.primal() >= LYDDANE_LIMIT {
             (
                 // Ω = p₂₂ + (pₛ₅ + pₗ₅) / sin I
                 p22 + (ps5 + pl5) / sin_inclination,
@@ -709,6 +752,7 @@ impl propagator::Constants {
                 p23 + (ps4 + pl4) - cos_inclination * ((ps5 + pl5) / sin_inclination),
             )
         } else {
+            let reduced_node = reduce(p22);
             let (sin_p22, cos_p22) = p22.sin_cos();
 
             //             sin I sin p₂₂ + (pₛ₅ + pₗ₅) cos p₂₂ + (δIₛ + δIₗ) cos I sin p₂₂
@@ -730,53 +774,89 @@ impl propagator::Constants {
             // Ω = │ p₃₀ + 2π if p₃₀ + π < p₂₂ rem 2π
             //     │ p₃₀ - 2π if p₃₀ - π > p₂₂ rem 2π
             //     │ p₃₀      otherwise
-            let right_ascension =
-                if p30 < p22 % (2.0 * core::f64::consts::PI) - core::f64::consts::PI {
-                    p30 + (2.0 * core::f64::consts::PI)
-                } else if p30 > p22 % (2.0 * core::f64::consts::PI) + core::f64::consts::PI {
-                    p30 - (2.0 * core::f64::consts::PI)
-                } else {
-                    p30
-                };
+            node_delta = Some(p30.primal() - reduced_node.primal());
+            let right_ascension = if p30.primal() < reduced_node.primal() - core::f64::consts::PI {
+                p30 + (2.0 * core::f64::consts::PI)
+            } else if p30.primal() > reduced_node.primal() + core::f64::consts::PI {
+                p30 - (2.0 * core::f64::consts::PI)
+            } else {
+                p30
+            };
             (
                 right_ascension,
                 // ω = │ p₂₃ + (pₛ₄ + pₗ₄) + cos I ((p₂₂ rem 2π) - Ω)
                 //     │ - (δIₛ + δIₗ) (p₂₂ mod 2π) sin I             if AFSPC compatibility mode
                 // ω = │ p₂₃ + (pₛ₄ + pₗ₄) + cos I ((p₂₂ rem 2π) - Ω)
                 //     │ - (δIₛ + δIₗ) (p₂₂ rem 2π) sin I             otherwise
-                p23 + (ps4 + pl4)
-                    + cos_inclination * (p22 % (2.0 * core::f64::consts::PI) - right_ascension)
+                p23 + (ps4 + pl4) + cos_inclination * (reduced_node - right_ascension)
                     - (solar_delta_inclination + lunar_delta_inclination)
                         * if afspc_compatibility_mode {
                             #[cfg(feature = "std")]
                             {
-                                p22.rem_euclid(2.0 * core::f64::consts::PI)
+                                p22.with_primal(p22.primal().rem_euclid(core::f64::consts::TAU))
                             }
                             #[cfg(not(feature = "std"))]
                             {
-                                Euclid::rem_euclid(&p22, &(2.0 * core::f64::consts::PI))
+                                p22.with_primal(Euclid::rem_euclid(
+                                    &p22.primal(),
+                                    &core::f64::consts::TAU,
+                                ))
                             }
                         } else {
-                            p22 % (2.0 * core::f64::consts::PI)
+                            reduced_node
                         }
                         * sin_inclination,
             )
         };
 
         // p₃₁ = e₀ + ė t - C₄ t
+        let resonance = match resonant {
+            propagator::Resonant::No { .. } => ResonanceKind::NonResonant,
+            propagator::Resonant::Yes {
+                resonance: propagator::Resonance::OneDay { .. },
+                ..
+            } => ResonanceKind::Synchronous,
+            propagator::Resonant::Yes { .. } => ResonanceKind::HalfDay,
+        };
+        let inclination_0 = self.orbit_0.inclination.primal();
+        trace.perturbed_inclination = inclination.primal();
+        trace.deep = Some(DeepSpaceTrace {
+            resonance,
+            motion_margins: [SYNC_MIN, SYNC_MAX, HALF_MIN, HALF_MAX]
+                .map(|limit| self.orbit_0.mean_motion.primal() - limit),
+            eccentricity_margins: [HALF_E, G211_E, G532_E, G520_E]
+                .map(|limit| self.orbit_0.eccentricity.primal() - limit),
+            secular_margins: [
+                inclination_0 - third_body::NODE_LIMIT,
+                inclination_0 - (core::f64::consts::PI - third_body::NODE_LIMIT),
+            ],
+            inclination_margin: inclination.primal() - LYDDANE_LIMIT,
+            node: p22.primal(),
+            node_delta,
+            step_boundary: resonance != ResonanceKind::NonResonant
+                && t.primal() != 0.
+                && t.primal() % DELTA_T == 0.,
+        });
         let p31 = self.orbit_0.eccentricity + eccentricity_dot * t - self.c4 * t;
-        if !(-0.001..1.0).contains(&p31) {
+        trace.unfloored_eccentricity = p31.primal();
+        if !(-0.001..1.0).contains(&p31.primal()) {
             Err(gp::Error::OutOfRangeEccentricity {
-                eccentricity: p31,
-                t,
+                eccentricity: p31.primal(),
+                t: t.primal(),
             })
         } else {
             // e = │ 10⁻⁶ + (δeₛ + δeₗ) if p₃₁ < 10⁻⁶
             //     │ p₃₁ + (δeₛ + δeₗ)  otherwise
-            let eccentricity =
-                (p31).max(1.0e-6) + (solar_delta_eccentricity + lunar_delta_eccentricity);
-            if !(0.0..=1.0).contains(&eccentricity) {
-                Err(gp::Error::OutOfRangePerturbedEccentricity { eccentricity, t })
+            let eccentricity = (if p31.primal() < 1e-6 {
+                S::from(1e-6)
+            } else {
+                p31
+            }) + (solar_delta_eccentricity + lunar_delta_eccentricity);
+            if !(0.0..=1.0).contains(&eccentricity.primal()) {
+                Err(gp::Error::OutOfRangePerturbedEccentricity {
+                    eccentricity: eccentricity.primal(),
+                    t: t.primal(),
+                })
             } else {
                 // a = p₂₈ (1 - C₁ t)²
                 let a = p28 * (1.0 - self.c1 * t).powi(2);
@@ -810,7 +890,7 @@ impl propagator::Constants {
                     //       │   1 J₃       3 + 5 cos I
                     //       │ - - -- sin I ----------- otherwise
                     //       │   4 J₂       1.5 × 10⁻¹²
-                    if (1.0 + cos_inclination).abs() > 1.5e-12 {
+                    if (1.0 + cos_inclination).primal().abs() > 1.5e-12 {
                         -0.25
                             * (self.geopotential.j3 / self.geopotential.j2)
                             * sin_inclination

@@ -43,6 +43,7 @@ from sim.analysis.directed_link import (
     evaluate_directed_link_sample,
     fixed_wgs84_site_history,
     free_space_link_ledger,
+    recompute_directed_link_semantic_sha256,
     spacecraft_endpoint_history,
     write_directed_link_artifacts,
 )
@@ -346,6 +347,23 @@ def test_directed_link_scalar_runtime_and_batch_samples_have_exact_parity() -> N
             np.testing.assert_array_equal(scalar_value, batch_value[:1])
 
 
+@pytest.mark.parametrize("available", [["false", "true"], [0, 2]])
+def test_directed_link_semantic_hash_rejects_nonbinary_availability(available) -> None:
+    with pytest.raises(ValueError, match="boolean or 0/1"):
+        recompute_directed_link_semantic_sha256(
+            normalized_config={"contract_version": "oel.directed-link-analysis.v0.1"},
+            input_evidence_sha256="a" * 64,
+            time_s=np.array([0.0, 1.0]),
+            range_km=np.array([1.0, 1.0]),
+            margin_db=np.array([0.0, 0.0]),
+            available=available,
+            primary_reason=("available", "available"),
+            intervals=(),
+            transitions=(),
+            refinement_provider_id=None,
+        )
+
+
 def test_directed_link_fixed_site_zenith_elevation_boundary() -> None:
     times = np.array([0.0, 10.0, 20.0])
     context = FrameContext(jd_utc_start=2451545.0)
@@ -449,6 +467,24 @@ def test_event_refinement_provider_failure_preserves_sample_bounded_evidence(bac
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
+def test_event_refinement_rejects_malformed_provider_result_consistently(backend: str) -> None:
+    transitions = refine_availability_transitions(
+        np.array([0.0, 10.0]),
+        np.array([False, True]),
+        ("beyond_max_range", "available"),
+        evaluator_at_time=lambda _time_s: ("false", "available"),
+        time_tolerance_s=0.1,
+        max_iterations=16,
+        numeric_backend=backend,
+    )
+    assert transitions[0].disposition == "sample_bounded"
+    assert transitions[0].time_s == 10.0
+    assert transitions[0].bracket_start_s == 0.0
+    assert transitions[0].bracket_end_s == 10.0
+    assert transitions[0].iterations == 0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
 def test_coverage_refinement_counts_failed_calls_and_restores_sampled_windows(backend: str) -> None:
     times = np.array([0.0, 10.0])
     cell_ids = np.array([0, healpix_npix(5) - 1])
@@ -488,6 +524,40 @@ def test_coverage_refinement_counts_failed_calls_and_restores_sampled_windows(ba
     with pytest.raises(ValueError, match="evaluation limit"):
         evaluate_global_coverage(replace(config, max_transition_refinement_evaluations=2), **inputs)
     assert len(calls) == 2
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_coverage_refinement_rejects_malformed_provider_mask_consistently(backend: str) -> None:
+    times = np.array([0.0, 10.0])
+    cell_ids = np.array([0, healpix_npix(5) - 1])
+    cells = healpix_wgs84_centers(5, cell_ids)
+    frame = FrameContext(jd_utc_start=2451545.0)
+    positions, attitudes = [], []
+    for index, time_s in enumerate(times):
+        rotation = eci_to_ecef_rotation_context(time_s, frame)
+        normal = cells.outward_normal_ecef[index]
+        positions.append(rotation.T @ (cells.ecef_km[index] + 500.0 * normal))
+        attitudes.append(_attitude_for_boresight_eci(rotation.T @ -normal))
+
+    def malformed(_time_s, _indices):
+        return np.array(["false"]), ("available",)
+
+    config = GlobalCoverageConfig(
+        "coverage", "sat", "state", "achieved", "attitude", "sensor", 5, 0.01,
+        (1.0, 0.0, 0.0, 0.0), transition_time_tolerance_s=0.1, transition_max_iterations=2,
+        numeric_backend=backend,
+    )
+    result = evaluate_global_coverage(
+        config,
+        times_s=times,
+        positions_eci_km=np.asarray(positions),
+        attitudes_quat_bn=np.asarray(attitudes),
+        frame_context=frame,
+        evaluator_at_time=malformed,
+    )
+    assert result.refined_transitions
+    assert {row.disposition for row in result.refined_transitions} == {"sample_bounded"}
+    assert {row.time_s for row in result.refined_transitions} == {10.0}
 
 
 @pytest.mark.parametrize("bad", [np.nan, 2.0, -1.0, "false"])

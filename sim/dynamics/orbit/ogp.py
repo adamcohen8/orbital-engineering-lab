@@ -2,6 +2,12 @@ from __future__ import annotations
 
 import numpy as np
 
+from sim.dynamics.orbit.ogp_sensitivity import (
+    OGPSensitivities as OGPSensitivities,
+)
+from sim.dynamics.orbit.ogp_sensitivity import (
+    ogp_sensitivity_teme as ogp_sensitivity_teme,
+)
 from sim.dynamics.orbit.sdp4 import sdp4_initialize, sdp4_propagate_teme, sdp4_propagate_teme_from_context
 from sim.dynamics.orbit.sgp4 import (
     SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN,

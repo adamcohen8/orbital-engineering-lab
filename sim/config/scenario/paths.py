@@ -61,7 +61,7 @@ def _validate_config_read_paths(root: dict[str, Any], path_policy: ConfigPathPol
     environment = _as_dict(simulator.get("environment"), "simulator.environment")
     atmosphere_env = _as_dict(environment.get("atmosphere_env"), "simulator.environment.atmosphere_env")
     environment_path_fields = (
-        "de440_coeff_path", "de440_eop_path", "density_eop_path", "drag_eop_path",
+        "de440_coeff_path", "de440_planets_path", "de440_eop_path", "density_eop_path", "drag_eop_path",
     )
     atmosphere_path_fields = (
         "density_eop_path", "drag_eop_path", "harris_priester_coeff_path", "hp_coeff_path",

@@ -4,6 +4,7 @@ import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -547,6 +548,10 @@ def _parse_normal_point(fields: list[str], *, session: Mapping[str, Any], line_n
     if len(fields) < 14:
         raise ValueError(f"Malformed CRD 11 normal-point record at line {line_number}.")
     seconds_of_day = float(fields[1])
+    # A valid picosecond timestamp just before midnight can round to 86400
+    # in binary64. Keep the nearest representable value on the recorded day.
+    if seconds_of_day == 86400 and Decimal(fields[1]) < 86400:
+        seconds_of_day = math.nextafter(86400.0, 0.0)
     epoch = _epoch_from_session(seconds_of_day, session)
     return {
         "seconds_of_day": seconds_of_day,
@@ -611,13 +616,36 @@ def _normalize_station_metadata(code: str, raw: Mapping[str, Any]) -> dict[str, 
     }
 
 
-def _epoch_from_session(seconds_of_day: float, session: Mapping[str, Any]) -> datetime:
+def _normal_point_midnight(seconds_of_day: float, session: Mapping[str, Any]) -> datetime:
+    """Resolve the unique nearest UTC day before datetime rounds to microseconds."""
+    if not 0 <= seconds_of_day < 86400:
+        raise ValueError("CRD normal points require ordinary UTC seconds-of-day. UTC leap seconds are unsupported.")
     start = datetime.fromisoformat(str(session["start_utc"]).replace("Z", "+00:00"))
+    end = datetime.fromisoformat(str(session.get("end_utc", session["start_utc"])).replace("Z", "+00:00"))
+    if end < start:
+        raise ValueError("CRD H4 session ends before it starts.")
     midnight = start.replace(hour=0, minute=0, second=0, microsecond=0)
-    epoch = midnight + timedelta(seconds=float(seconds_of_day))
-    if epoch + timedelta(seconds=1.0) < start:
-        epoch += timedelta(days=1)
-    return epoch
+    # Find the first occurrence at or after the start. A second occurrence
+    # inside H4 cannot be distinguished using a seconds-of-day field alone.
+    day = timedelta(days=1)
+    if seconds_of_day < (start - midnight).total_seconds():
+        midnight += day
+    end_seconds = (end - midnight).total_seconds()
+    if seconds_of_day <= end_seconds - 86400:
+        raise ValueError("Ambiguous CRD normal-point day within H4 session.")
+    if seconds_of_day <= end_seconds:
+        return midnight
+
+    # Some points lie just outside H4. Compare with the midpoint of the
+    # gap to avoid rounding two nearly equal distances to the same float.
+    midpoint = ((start - midnight).total_seconds() + 86400 + end_seconds) / 2
+    if seconds_of_day == midpoint:
+        raise ValueError("Ambiguous CRD normal-point day outside H4 session.")
+    return midnight - day if seconds_of_day > midpoint else midnight
+
+
+def _epoch_from_session(seconds_of_day: float, session: Mapping[str, Any]) -> datetime:
+    return _normal_point_midnight(seconds_of_day, session) + timedelta(seconds=seconds_of_day)
 
 
 def _crd_datetime(fields: Sequence[str]) -> datetime:

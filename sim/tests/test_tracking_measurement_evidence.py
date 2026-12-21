@@ -372,6 +372,41 @@ def test_crd_leap_is_not_aliased_to_midnight(tmp_path):
             prepare_slr_rows(path, cfg["station_catalog"])
 
 
+@pytest.mark.parametrize(
+    "header, first, last, epoch",
+    [
+        ("2017 01 01 00 00 0 2017 01 01 00 21 40", "86399", "100", None),
+        ("2017 01 01 00 00 0 2017 01 01 00 21 40", "86399.9999999", "100", None),
+        ("2016 12 31 23 59 0 2016 12 31 23 59 59", "86395", "3", None),
+        ("2016 12 31 23 59 0 2016 12 31 23 59 59", "86395", "86399.9999999", None),
+        ("2017 01 01 00 00 0 2017 01 01 00 21 40", "0", "100", np.nextafter(2457754.5, -np.inf)),
+        ("2016 12 31 23 59 0 2016 12 31 23 59 59", "86395", "86399", 2457754.5),
+    ],
+)
+def test_crd_leap_outside_session_header(tmp_path, header, first, last, epoch):
+    cfg = json.loads((EXAMPLES / "synthetic_problem.json").read_text())
+    lines = (EXAMPLES / cfg["crd_path"]).read_text().splitlines()
+    lines[3] = f"H4 1 {header} 0 1 1 1 1 1 2 0"
+    lines[4] = lines[4].replace("11 0.0000000 ", f"11 {first} ")
+    lines[5] = lines[5].replace("11 100.0000000 ", f"11 {last} ")
+    path = tmp_path / "pair.np2"
+    path.write_text("\n".join(lines[:6] + lines[-2:]) + "\n")
+    with pytest.raises(ValueError, match="Split CRD estimation arcs at UTC leap seconds"):
+        prepare_slr_rows(path, cfg["station_catalog"], epoch_jd_utc=epoch)
+
+    # Move the same arc one year later, across ordinary midnight.
+    path.write_text(path.read_text().replace("2016 12 31", "2017 12 31").replace("2017 01 01", "2018 01 01"))
+    ordinary_epoch = None if epoch is None else epoch + 365
+    rows = prepare_slr_rows(path, cfg["station_catalog"], epoch_jd_utc=ordinary_epoch)["rows"]
+    assert len(rows) == 2
+    if epoch is None:
+        assert rows[0]["time_s"] == 0.0
+    else:
+        assert rows[0]["time_s"] == (rows[0]["time_jd_utc"] - ordinary_epoch) * 86400
+    elapsed = (float(last) - float(first)) % 86400
+    assert rows[1]["time_s"] - rows[0]["time_s"] == pytest.approx(elapsed, abs=5e-5)
+
+
 @pytest.mark.parametrize("speed", [-7.5, 7.5])
 def test_equatorial_range_rate_is_clock_derivative(speed):
     # A J2000 equatorial site on inertial +X. The baseline is 800 km up

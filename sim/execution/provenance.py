@@ -52,6 +52,8 @@ def _configured_input_paths(config_dict: dict[str, Any]) -> dict[str, str]:
     orbit = _mapping(_mapping(simulator.get("dynamics")).get("orbit"))
     add("simulator.frames", simulator.get("frames"), ("eop_path",))
     add("simulator.environment", environment, _ENVIRONMENT_INPUT_FIELDS)
+    if orbit.get("third_body_planets"):
+        add("simulator.environment", environment, ("de440_planets_path",))
     add("simulator.environment.atmosphere_env", environment.get("atmosphere_env"), _ENVIRONMENT_INPUT_FIELDS)
     for index, raw in enumerate(environment.get("spice_kernels", []) or []):
         if raw not in (None, ""):

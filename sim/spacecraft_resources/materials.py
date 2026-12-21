@@ -136,10 +136,17 @@ class MaterialResponse:
                 a, b = indices[link["from"]], indices[link["to"]]
                 self.interfaces.append((a, b, conductivity[a], conductivity[b], link))
 
-    def capacity(self, base, start, end):
+    def capacity(self, base, start, end, *, cache=None):
         capacity = base.copy()
         for i, _, _, mass, cp, _ in self.components:
-            capacity[i] = mass * cp.mean(start[i], end[i])
+            before, after = start[i], end[i]
+            matched = None if cache is None else cache.get(i)
+            if matched is not None and before == matched[0] and after == matched[1]:
+                capacity[i] = matched[2]
+            else:
+                capacity[i] = mass * cp.mean(before, after)
+                if cache is not None:
+                    cache[i] = (before, after, capacity[i])
         return capacity
 
     def laplacian(self, base, temperature):

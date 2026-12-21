@@ -64,14 +64,37 @@ def ric_basis(state_eci_km_km_s: Sequence[float]) -> np.ndarray:
     state = np.asarray(state_eci_km_km_s, dtype=float)
     if state.shape != (6,) or not np.all(np.isfinite(state)):
         raise ConjunctionProbabilityError("RIC basis requires one finite six-element Cartesian state.")
-    radial = state[:3] / float(np.linalg.norm(state[:3]))
-    cross = np.cross(state[:3], state[3:])
-    cross_norm = float(np.linalg.norm(cross))
-    if cross_norm <= 1.0e-12:
+    position_norm = math.hypot(*[float(value) for value in state[:3]])
+    if not math.isfinite(position_norm) or position_norm <= 0.0:
+        raise ConjunctionProbabilityError("RIC basis requires finite nonzero position magnitude.")
+    radial = state[:3] / position_norm
+    # Scale position and velocity independently before the cross product so a
+    # valid mixed-scale orbit does not become NaN when raw angular momentum
+    # exceeds float64 range.  The physical threshold is restored below.
+    position_scale = float(np.max(np.abs(state[:3])))
+    velocity_scale = float(np.max(np.abs(state[3:])))
+    if (
+        not math.isfinite(position_scale)
+        or not math.isfinite(velocity_scale)
+        or position_scale <= 0.0
+        or velocity_scale <= 0.0
+    ):
+        raise ConjunctionProbabilityError("RIC basis requires nonzero orbital angular momentum.")
+    cross = np.cross(state[:3] / position_scale, state[3:] / velocity_scale)
+    cross_norm = math.hypot(*[float(value) for value in cross])
+    physical_cross_norm = (position_scale * velocity_scale) * cross_norm
+    if (
+        not math.isfinite(cross_norm)
+        or cross_norm <= 0.0
+        or physical_cross_norm <= 1.0e-12
+    ):
         raise ConjunctionProbabilityError("RIC basis requires nonzero orbital angular momentum.")
     cross_track = cross / cross_norm
     in_track = np.cross(cross_track, radial)
-    return np.column_stack((radial, in_track, cross_track))
+    basis = np.column_stack((radial, in_track, cross_track))
+    if not np.all(np.isfinite(basis)):
+        raise ConjunctionProbabilityError("RIC basis construction produced non-finite directions.")
+    return basis
 
 
 def covariance_rtn_si_to_eci_km(matrix: Sequence[Sequence[float]], state_eci_km_km_s: Sequence[float]) -> np.ndarray:
@@ -84,7 +107,17 @@ def covariance_rtn_si_to_eci_km(matrix: Sequence[Sequence[float]], state_eci_km_
     transform[3:, 3:] = rotation
     covariance_km = covariance_si * 1.0e-6
     rotated = transform @ covariance_km @ transform.T
-    return 0.5 * (rotated + rotated.T)
+    result = 0.5 * (rotated + rotated.T)
+    try:
+        validate_covariance(result, dimension=6)
+    except ConjunctionProbabilityError:
+        # Cancellation can turn a zero variance negative for a singular input.
+        # Retry from the validated SI matrix, rounding only after unit conversion.
+        basis = np.array([[Fraction(float(x)) for x in row] for row in transform], dtype=object)
+        original = np.array([[Fraction(float(x)) for x in row] for row in covariance_si], dtype=object)
+        result = np.asarray((basis @ original @ basis.T) / 1_000_000, dtype=float)
+        validate_covariance(result, dimension=6)
+    return result
 
 
 def project_combined_covariance(

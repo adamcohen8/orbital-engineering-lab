@@ -235,15 +235,19 @@ class ThermalNetwork:
         # resistance and radiative emission use the end-of-step temperatures.
         from scipy.optimize import root
 
+        # Finite-difference probes change one node at a time. Keep only the
+        # last exact pair of temperatures per node for this nonlinear solve.
+        capacities = {}
+
         def balance(temperature):
-            capacity = self.materials.capacity(self.capacity, previous, temperature)
+            capacity = self.materials.capacity(self.capacity, previous, temperature, cache=capacities)
             laplacian = self.materials.laplacian(self.laplacian, temperature)
             storage = capacity * (temperature - previous) / h
             return storage + laplacian @ temperature + self.emission * temperature**4 - incoming
 
         # Scale each balance by its initial W/K slope so that a small node is
         # resolved even when its neighbor has a much larger thermal mass.
-        slope = self.materials.capacity(self.capacity, previous, previous) / h
+        slope = self.materials.capacity(self.capacity, previous, previous, cache=capacities) / h
         slope += self.materials.laplacian(self.laplacian, previous).diagonal() + 4 * self.emission * previous**3
         solution = root(lambda temperature: balance(temperature) / slope, previous, tol=1e-12)
         temperature = solution.x
@@ -254,7 +258,7 @@ class ThermalNetwork:
         ):
             raise ArithmeticError(f"material thermal network solve failed at t={time_s:g} s")
         self.materials.check_range(temperature, time_s)
-        capacity = self.materials.capacity(self.capacity, previous, temperature)
+        capacity = self.materials.capacity(self.capacity, previous, temperature, cache=capacities)
         laplacian = self.materials.laplacian(self.laplacian, temperature)
         return temperature, capacity, laplacian
 

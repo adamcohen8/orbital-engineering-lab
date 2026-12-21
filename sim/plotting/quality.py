@@ -119,6 +119,7 @@ class PlotQualityReport:
         "ambiguous_numeric_tick_labels",
         "legend_data_obstruction",
         "figure_legend_axes_obstruction",
+        "figure_legend_text_obstruction",
     )
     visual_qa_status: str = "pending_agent_review"
     visual_review_required: bool = True
@@ -300,7 +301,7 @@ def assess_plot_quality(
     issues.extend(_text_overlap_issues(text_boxes, policy=policy))
     issues.extend(_ambiguous_numeric_tick_label_issues(fig))
     issues.extend(_legend_obstruction_issues(fig, renderer, policy=policy))
-    issues.extend(_figure_legend_obstruction_issues(fig, renderer, policy=policy))
+    issues.extend(_figure_legend_obstruction_issues(fig, renderer, text_boxes, policy=policy))
     return _deduplicate_issues(issues)
 
 
@@ -635,6 +636,7 @@ def _data_vertices_inside_legend(ax: Any, legend_bbox: Any) -> int:
 def _figure_legend_obstruction_issues(
     fig: Any,
     renderer: Any,
+    text_boxes: list[_TextBox],
     *,
     policy: PlotQualityPolicy,
 ) -> list[PlotQualityIssue]:
@@ -644,23 +646,27 @@ def _figure_legend_obstruction_issues(
         if not legend.get_visible():
             continue
         legend_bbox = legend.get_window_extent(renderer=renderer)
-        for axes_index, ax in enumerate(fig.get_axes()):
-            axes_bbox = ax.get_window_extent(renderer=renderer)
-            width = min(float(legend_bbox.x1), float(axes_bbox.x1)) - max(
-                float(legend_bbox.x0), float(axes_bbox.x0)
-            )
-            height = min(float(legend_bbox.y1), float(axes_bbox.y1)) - max(
-                float(legend_bbox.y0), float(axes_bbox.y0)
-            )
-            if width <= padding or height <= padding:
+        # Figure legends can cover ticks, labels or the footer without ever
+        # reaching the data rectangle. Include handles and padding in the check.
+        key = f"figure.legend[{legend_index}]"
+        targets = [
+            ("axes", f"axes[{i}]", ax.get_window_extent(renderer=renderer))
+            for i, ax in enumerate(fig.get_axes()) if ax.get_visible()
+        ]
+        targets.extend(
+            ("text", item.key, item.bbox) for item in text_boxes if not item.key.startswith(key + ".")
+        )
+        for kind, target, bbox in targets:
+            overlap = Bbox.intersection(legend_bbox, bbox)
+            if overlap is None or overlap.width <= padding or overlap.height <= padding:
                 continue
             issues.append(
                 PlotQualityIssue(
-                    check_id="figure_legend_axes_obstruction",
+                    check_id=f"figure_legend_{kind}_obstruction",
                     severity="error",
-                    message=f"figure legend {legend_index} overlaps axes[{axes_index}].",
-                    artists=(f"figure.legend[{legend_index}]", f"axes[{axes_index}]"),
-                    value={"overlap_width_px": width, "overlap_height_px": height},
+                    message=f"figure legend {legend_index} overlaps {target}.",
+                    artists=(key, target),
+                    value={"overlap_width_px": float(overlap.width), "overlap_height_px": float(overlap.height)},
                 )
             )
     return issues
@@ -769,6 +775,16 @@ def _adjacent_artists_overlap(
 
 
 def _apply_bounded_layout(fig: Any, *, reserve_right: bool) -> None:
+    from matplotlib.layout_engine import ConstrainedLayoutEngine
+
+    if isinstance(fig.get_layout_engine(), ConstrainedLayoutEngine):
+        # The next draw already reflows the grid with its existing margins.
+        return
+    if hasattr(fig, "_oel_panel_rect"):
+        from sim.plotting.static_layout import refit_static_panels
+
+        refit_static_panels(fig, reserve_right=reserve_right)
+        return
     right = 0.78 if reserve_right else 0.98
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UserWarning)

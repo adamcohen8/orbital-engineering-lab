@@ -12,7 +12,7 @@ from functools import lru_cache
 
 import numpy as np
 
-from sim.dynamics.orbit.epoch import resolve_sun_moon_positions
+from sim.dynamics.orbit.epoch import resolve_sun_position_eci_km
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
 
 EARTH_RADIUS_KM = 6378.137
@@ -137,7 +137,7 @@ class EarthRadiationPressure:
             return np.zeros(3), np.zeros(3)
         frame = self.frames.at(t_s)
         rotation = eci_to_ecef_rotation_context(t_s, frame)
-        sun, _ = resolve_sun_moon_positions(dict(env, jd_utc_start=frame.jd_utc_start), t_s)
+        sun = resolve_sun_position_eci_km(dict(env, jd_utc_start=frame.jd_utc_start), t_s)
         elapsed = (frame.jd_utc_start - REFERENCE_JD_UTC) * 86400 + float(t_s) + frame.tt_minus_utc_s - 52.184
         if env.get("_rust_numeric_backend") == "rust":
             from sim.rust_environment_backend import try_earth_radiation_components
@@ -191,7 +191,7 @@ class EarthRadiationPressure:
         for index, (time, state) in enumerate(zip(times, values, strict=True)):
             frame = self.frames.at(time)
             rotation = eci_to_ecef_rotation_context(time, frame)
-            sun, _ = resolve_sun_moon_positions(dict(env, jd_utc_start=frame.jd_utc_start), time)
+            sun = resolve_sun_position_eci_km(dict(env, jd_utc_start=frame.jd_utc_start), time)
             rotations[index] = rotation
             positions[index] = rotation @ state[:3]
             suns[index] = rotation @ sun

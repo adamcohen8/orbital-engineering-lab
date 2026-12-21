@@ -86,6 +86,10 @@ def _trajectory_only_interval_widths(
         if h <= 0.0:
             raise RuntimeError("trajectory-only dynamics produced a nonpositive interval")
         yield h
+        # Rounded subtraction can inflate the estimated count by one even
+        # when the endpoint arithmetic has already reached the exact stop.
+        if next_s == final_s:
+            return
         current_s = next_s
 
 

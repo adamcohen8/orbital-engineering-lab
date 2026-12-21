@@ -5,7 +5,11 @@
 //! convention, wave ordering, and normalized solid-harmonic gradient.
 
 use crate::perturbations::tidal_acceleration_fixed;
-use std::sync::Mutex;
+use crate::precision_forces::{EpochReader, EpochRows};
+use std::sync::{Mutex, OnceLock};
+
+type Waves = ([f64; 25], [f64; 25]);
+static WAVES: OnceLock<Mutex<EpochRows<OceanCacheKey, Waves>>> = OnceLock::new();
 
 const ARCSEC: f64 = std::f64::consts::PI / 648000.0;
 const DELAUNAY: [[f64; 5]; 5] = [
@@ -60,9 +64,11 @@ pub struct OceanTidesContext {
     // Wave-major (C+ + C-, S+ + S-, S+ - S-, C+ - C-). Combining
     // these time-independent terms once preserves each original operation.
     combined: Vec<[f64; 4]>,
+    packed: bool,
     // RK4 repeats the exact epoch for K2/K3 and for the next step's K1.  The
     // cache is keyed only by the epoch and optional pole values; spacecraft
     // position and the gradient remain evaluated for every stage.
+    history: Option<EpochReader<OceanCacheKey, Waves>>,
     coefficient_cache: Mutex<OceanCoefficientCache>,
 }
 
@@ -77,6 +83,7 @@ struct OceanCacheKey {
 
 struct OceanCoefficientCache {
     key: Option<OceanCacheKey>,
+    cursor: usize,
     c: Vec<f64>,
     s: Vec<f64>,
 }
@@ -100,7 +107,7 @@ impl OceanTidesContext {
         {
             return Err("ocean tide factors and coefficients must be finite".to_owned());
         }
-        let combined: Vec<[f64; 4]> = coefficients
+        let mut combined: Vec<[f64; 4]> = coefficients
             .chunks_exact(4)
             .map(|row| {
                 [
@@ -114,7 +121,29 @@ impl OceanTidesContext {
         if !combined.iter().flatten().all(|value| value.is_finite()) {
             return Err("combined ocean tide coefficients must be finite".to_owned());
         }
+        // Degree six uses 3 + 4 + 5 + 6 + 7 slots per wave. The public
+        // coefficient API also accepts nonzero entries outside this triangle.
+        // Preserve the full layout for those tables and for other degrees.
+        let active = |i: usize| (i % 49) / 7 >= 2 && i % 7 <= (i % 49) / 7;
+        let packed = degree == 6 && combined.iter().enumerate()
+            .all(|(i, row)| active(i) || *row == [0.; 4]);
+        if packed {
+            combined = combined.into_iter().enumerate()
+                .filter_map(|(i, row)| active(i).then_some(row))
+                .collect();
+            combined.shrink_to_fit();
+        }
+        let history = (packed && factors.len() <= 6 * 256).then(|| {
+            let source = factors
+                .iter()
+                .chain(combined.iter().flatten())
+                .map(|v| v.to_bits())
+                .collect();
+            EpochRows::bind(&WAVES, source)
+        });
         Ok(Self {
+            history,
+            packed,
             degree,
             factors: factors
                 .chunks_exact(6)
@@ -123,6 +152,7 @@ impl OceanTidesContext {
             combined,
             coefficient_cache: Mutex::new(OceanCoefficientCache {
                 key: None,
+                cursor: 0,
                 c: vec![0.0; count],
                 s: vec![0.0; count],
             }),
@@ -136,6 +166,7 @@ impl OceanTidesContext {
         pole_xy_arcsec: Option<(f64, f64)>,
         c: &mut [f64],
         s: &mut [f64],
+        scheduled: Option<(usize, OceanCacheKey)>,
     ) -> Result<(), String> {
         if !jd_tt.is_finite() || !jd_ut1.is_finite() {
             return Err("Ocean tides require finite TT and UT1 epochs.".to_owned());
@@ -168,24 +199,27 @@ impl OceanTidesContext {
         ) * ARCSEC
             + std::f64::consts::PI;
         arguments[0] = gamma;
-        let count = (self.degree + 1) * (self.degree + 1);
-        for (wave, factors) in self.factors.iter().enumerate() {
-            let mut phase = 0.0;
-            for i in 0..6 {
-                phase += factors[i] * arguments[i];
+        if self.packed {
+            let mut cp = [0.; 25];
+            let mut sp = [0.; 25];
+            let history = self.history.as_ref().zip(scheduled);
+            if let Some(pair) = history.and_then(|(h, (i, k))| h.read(i, k)) {
+                (cp, sp) = pair;
+            } else {
+                self.sum_waves(arguments, &mut cp, &mut sp)?;
+                if let Some((h, (i, k))) = history {
+                    h.store(i, k, (cp, sp));
+                }
             }
-            if !phase.is_finite() {
-                return Err("ocean tide phase must be finite".to_owned());
+            let mut start = 0;
+            for n in 2..=6 {
+                let end = start + n + 1;
+                c[7 * n..=8 * n].copy_from_slice(&cp[start..end]);
+                s[7 * n..=8 * n].copy_from_slice(&sp[start..end]);
+                start = end;
             }
-            let cosine = phase.cos();
-            let sine = phase.sin();
-            for (index, row) in self.combined[wave * count..(wave + 1) * count]
-                .iter()
-                .enumerate()
-            {
-                c[index] += row[0] * cosine + row[1] * sine;
-                s[index] += row[2] * cosine - row[3] * sine;
-            }
+        } else {
+            self.sum_waves(arguments, c, s)?;
         }
         if let Some((xp, yp)) = pole_xy_arcsec {
             let years = (jd_tt - 2451545.0) / 365.25;
@@ -208,6 +242,26 @@ impl OceanTidesContext {
         Ok(())
     }
 
+    fn sum_waves(&self, arguments: [f64; 6], c: &mut [f64], s: &mut [f64]) -> Result<(), String> {
+        let count = c.len();
+        for (factors, rows) in self.factors.iter().zip(self.combined.chunks_exact(count)) {
+            let mut phase = 0.0;
+            for i in 0..6 {
+                phase += factors[i] * arguments[i];
+            }
+            if !phase.is_finite() {
+                return Err("ocean tide phase must be finite".to_owned());
+            }
+            let cosine = phase.cos();
+            let sine = phase.sin();
+            for (index, row) in rows.iter().enumerate() {
+                c[index] += row[0] * cosine + row[1] * sine;
+                s[index] += row[2] * cosine - row[3] * sine;
+            }
+        }
+        Ok(())
+    }
+
     pub fn coefficients(
         &self,
         jd_tt: f64,
@@ -217,7 +271,7 @@ impl OceanTidesContext {
         let count = (self.degree + 1) * (self.degree + 1);
         let mut c = vec![0.0; count];
         let mut s = vec![0.0; count];
-        self.coefficients_into(jd_tt, jd_ut1, pole_xy_arcsec, &mut c, &mut s)?;
+        self.coefficients_into(jd_tt, jd_ut1, pole_xy_arcsec, &mut c, &mut s, None)?;
         Ok((c, s))
     }
 
@@ -230,6 +284,18 @@ impl OceanTidesContext {
         mu_km3_s2: f64,
         radius_km: f64,
     ) -> Result<[f64; 3], String> {
+        self.with_coefficients(jd_tt, jd_ut1, pole_xy_arcsec, |degree, c, s| {
+            tidal_acceleration_fixed(position_fixed_km, c, s, degree, mu_km3_s2, radius_km)
+        })
+    }
+
+    pub(crate) fn with_coefficients<T>(
+        &self,
+        jd_tt: f64,
+        jd_ut1: f64,
+        pole_xy_arcsec: Option<(f64, f64)>,
+        evaluate: impl FnOnce(usize, &[f64], &[f64]) -> Result<T, String>,
+    ) -> Result<T, String> {
         // Supported degrees have bounded coefficient scratch, no per-call
         // coefficient copying through Python, and one native gradient dispatch.
         // The coefficient table is state-independent, so exact RK stage
@@ -245,17 +311,27 @@ impl OceanTidesContext {
             .coefficient_cache
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let OceanCoefficientCache { key: last, c, s } = &mut *cache;
+        let OceanCoefficientCache {
+            key: last,
+            cursor,
+            c,
+            s,
+        } = &mut *cache;
         if *last != Some(key) {
             // A rejected epoch must never leave a partially overwritten table
             // accessible through a previous key. Only publish after success.
             *last = None;
             c.fill(0.0);
             s.fill(0.0);
-            self.coefficients_into(jd_tt, jd_ut1, pole_xy_arcsec, c, s)?;
+            let slot =
+                (*cursor < crate::precision_forces::EPOCH_CAPACITY).then_some((*cursor, key));
+            self.coefficients_into(jd_tt, jd_ut1, pole_xy_arcsec, c, s, slot)?;
+            if slot.is_some() {
+                *cursor += 1;
+            }
             *last = Some(key);
         }
-        tidal_acceleration_fixed(position_fixed_km, c, s, self.degree, mu_km3_s2, radius_km)
+        evaluate(self.degree, c, s)
     }
 }
 
@@ -326,6 +402,36 @@ pub fn register_py(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn degree_six_packing_preserves_dense_wave_order_and_unused_entries() {
+        let factors: Vec<_> = (0..108).map(|i| (i % 7) as f64 - 3.).collect();
+        let mut rows = vec![0.; 18 * 49 * 4];
+        for (i, value) in rows.iter_mut().enumerate() {
+            let n = i / 4 % 49 / 7;
+            let m = i / 4 % 7;
+            if n >= 2 && m <= n {
+                *value = (i as f64 - 400.) * 1e-14;
+            }
+        }
+        let compact = OceanTidesContext::new(factors.clone(), rows.clone(), 6).unwrap();
+        assert_eq!(compact.combined.len(), 18 * 25);
+        rows[0] = 1e-10;
+        let dense = OceanTidesContext::new(factors, rows, 6).unwrap();
+        assert_eq!(dense.combined.len(), 18 * 49);
+        for tt in [2451545., 2459669.5] {
+            for pole in [None, Some((0.04, 0.42))] {
+                let (c, s) = compact.coefficients(tt, tt - 0.001, pole).unwrap();
+                let (dc, ds) = dense.coefficients(tt, tt - 0.001, pole).unwrap();
+                assert_ne!(dc[0], 0.);
+                assert_eq!([c[0], s[0]], [0.; 2]);
+                for i in 1..49 {
+                    assert_eq!(c[i].to_bits(), dc[i].to_bits());
+                    assert_eq!(s[i].to_bits(), ds[i].to_bits());
+                }
+            }
+        }
+    }
 
     #[test]
     fn zero_phase_wave_retains_coefficient_arithmetic() {

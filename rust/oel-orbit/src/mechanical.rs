@@ -47,6 +47,20 @@ impl MechanicalContext {
         command: [f64; 3],
         torque: [f64; 3],
     ) -> Result<([f64; 13], [i64; 6]), &'static str> {
+        self.step_zonal(state, dt, orbit_substep, attitude_substep, command, torque, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_zonal(
+        &self,
+        state: [f64; 13],
+        dt: f64,
+        orbit_substep: Option<f64>,
+        attitude_substep: Option<f64>,
+        command: [f64; 3],
+        torque: [f64; 3],
+        include_j2: bool,
+    ) -> Result<([f64; 13], [i64; 6]), &'static str> {
         if !dt.is_finite()
             || dt <= 0.0
             || !self.mu.is_finite()
@@ -76,7 +90,7 @@ impl MechanicalContext {
         let (mut q_command, mut w_command) = (q, w);
         let parameters = OrbitParameters {
             mu_km3_s2: self.mu,
-            include_j2: false,
+            include_j2,
             command_accel_eci_km_s2: command,
         };
         for h in substeps(dt, orbit_substep) {
@@ -643,6 +657,31 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
                 .detach(|| {
                     self.context
                         .step(state, dt, orbit_substep, attitude_substep, command, torque)
+                })
+                .map_err(PyValueError::new_err)?;
+            Ok((next.to_vec(), counts.to_vec()))
+        }
+        /// Use the same RK4 zonal kernel as the split orbit owner. The
+        /// command, disturbance midpoints and guardrail counts are unchanged.
+        #[allow(clippy::too_many_arguments)]
+        fn step_with_j2(
+            &self,
+            py: Python<'_>,
+            state: Vec<f64>,
+            dt: f64,
+            orbit_substep: Option<f64>,
+            attitude_substep: Option<f64>,
+            command: Vec<f64>,
+            torque: Vec<f64>,
+        ) -> PyResult<(Vec<f64>, Vec<i64>)> {
+            let state = fixed(state)?;
+            let command = fixed(command)?;
+            let torque = fixed(torque)?;
+            let (next, counts) = py
+                .detach(|| {
+                    self.context.step_zonal(
+                        state, dt, orbit_substep, attitude_substep, command, torque, true,
+                    )
                 })
                 .map_err(PyValueError::new_err)?;
             Ok((next.to_vec(), counts.to_vec()))

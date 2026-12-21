@@ -214,6 +214,26 @@ class TestRectangularPrismCoupling(unittest.TestCase):
         )
         self.assertTrue(np.allclose(tau, np.array([0.0, 0.0, 2.0 * SOLAR_PRESSURE_N_M2])))
 
+    def test_area_only_matches_full_lookup_and_preserves_overrides(self):
+        directions = np.vstack((np.eye(3), -np.eye(3)))
+        rng = np.random.default_rng(711)
+        profile = GeometryAreaProfile(directions, np.arange(6.0), rng.normal(size=(6, 3)))
+        for direction in [np.zeros(3), *directions, *rng.normal(size=(80, 3))]:
+            full = profile.lookup(direction)
+            self.assertEqual(profile.projected_area_for_direction_m2(direction), full.projected_area_m2)
+            pressure = 2.3e-6
+            force = pressure * full.projected_area_m2 * (direction / np.linalg.norm(direction)) if direction.any() else np.zeros(3)
+            expected = np.cross(full.center_of_pressure_body_m, force) if full.projected_area_m2 else np.zeros(3)
+            actual = profile.pressure_torque_sum_body_nm(direction, pressure)
+            self.assertEqual(actual.tobytes(), expected.tobytes())
+
+        class CustomProfile(GeometryAreaProfile):
+            def lookup(self, incident_dir_body):
+                return profile.lookup(directions[-1])
+
+        custom = CustomProfile(directions, profile.projected_area_m2, profile.center_of_pressure_body_m)
+        self.assertEqual(custom.projected_area_for_direction_m2(directions[0]), 5.0)
+
     def test_geometry_profile_lookup_preserves_area_weighted_center_of_pressure(self):
         profile = GeometryAreaProfile(
             directions_body=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=float),

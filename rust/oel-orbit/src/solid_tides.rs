@@ -185,9 +185,18 @@ pub fn coefficients(
     for (label, body, gm) in [("Sun", sun_fixed, sun_mu), ("Moon", moon_fixed, moon_mu)] {
         let distance = body_distance(body, label, radius_km)?;
         let h = solid_harmonics_values_degree4(body.map(|x| x / distance));
+        // Reuse the same libm powers for all orders of each Love degree.
+        let ratio = radius_km / distance;
+        let ratio3 = ratio.powf(3.0);
+        let ratio4 = ratio.powf(4.0);
         for (n, m, kr, ki, kp) in LOVE {
             // Python's scalar ** uses libm pow for integer powers, too.
-            let scale = gm / mu * (radius_km / distance).powf((n + 1) as f64) / (2 * n + 1) as f64;
+            let ratio_power = match n {
+                2 => ratio3,
+                3 => ratio4,
+                _ => ratio.powf((n + 1) as f64),
+            };
+            let scale = gm / mu * ratio_power / (2 * n + 1) as f64;
             let (re, im) = h[n * 5 + m];
             let qr = scale * re;
             let qi = scale * im;

@@ -24,7 +24,7 @@ def _optional_module_available(name: str) -> bool:
 def dispatch_commands(optional_module_available=None) -> tuple[str, ...]:
     available = optional_module_available or _optional_module_available
     commands = [
-        "sim", "review", "io", "data", "runs", "study", "power",
+        "sim", "review", "orbint", "fusion", "io", "data", "runs", "study", "power",
         "lifetime", "fsw", "hosted", "trainer",
     ]
     if available("sim.fswdk"):

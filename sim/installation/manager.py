@@ -510,7 +510,12 @@ def _wheel_distribution_name(path: Path) -> str | None:
 
     try:
         with zipfile.ZipFile(path) as archive:
-            metadata_names = [name for name in archive.namelist() if name.endswith(".dist-info/METADATA")]
+            # Match the inventory builder's top-level dist-info rule. Wheels
+            # such as setuptools also ship metadata for vendored packages.
+            metadata_names = [
+                name for name in archive.namelist()
+                if name.count("/") == 1 and name.endswith(".dist-info/METADATA")
+            ]
             if len(metadata_names) != 1:
                 return None
             metadata = Parser().parsestr(archive.read(metadata_names[0]).decode("utf-8"))

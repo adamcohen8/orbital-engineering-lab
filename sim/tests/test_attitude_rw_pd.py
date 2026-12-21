@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 
 from sim.actuators.attitude import AttitudeActuator, ReactionWheelLimits
-from sim.control.attitude import ReactionWheelPDController
+from sim.control.attitude import ReactionWheelPDController, ReactionWheelPIDController
 from sim.core.models import StateBelief
 
 
@@ -74,6 +74,28 @@ class TestReactionWheelPDController(unittest.TestCase):
 
         self.assertGreater(float(np.dot(cmd.torque_body_nm, applied.torque_body_nm)), 0.0)
         self.assertTrue(np.allclose(applied.torque_body_nm, cmd.torque_body_nm, atol=1e-12))
+
+    def test_pid_anti_windup_includes_body_torque_limit(self):
+        ctrl = ReactionWheelPIDController(
+            wheel_axes_body=np.eye(3),
+            wheel_torque_limits_nm=np.ones(3),
+            kp=np.zeros(3),
+            kd=np.zeros(3),
+            ki=np.ones(3),
+            max_body_torque_nm=0.01,
+            numeric_backend="python",
+        )
+        state = np.zeros(13)
+        state[6:10] = np.array([np.cos(0.1), np.sin(0.1), 0.0, 0.0])
+        belief = StateBelief(state=state, covariance=np.eye(13), last_update_t_s=0.0)
+
+        ctrl.act(belief, t_s=0.0, budget_ms=1.0)
+        limited = ctrl.act(belief, t_s=1.0, budget_ms=1.0)
+
+        # The body cap, rather than an individual wheel limit, must also
+        # prevent the integral state from accumulating while saturated.
+        self.assertTrue(np.allclose(limited.mode_flags["integral_error_body"], np.zeros(3), atol=1e-15))
+        self.assertTrue(np.allclose(limited.torque_body_nm, np.zeros(3), atol=1e-15))
 
 
 if __name__ == "__main__":

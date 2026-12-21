@@ -2,32 +2,38 @@ use crate::gp;
 use crate::model;
 use crate::propagator;
 
-#[cfg(not(feature = "std"))]
-use num_traits::Float;
+use crate::differential::{scalar, Left};
+use crate::StepTrace;
 
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn constants(
+pub(crate) fn constants<S: scalar::Scalar>(
     geopotential: model::Geopotential,
-    drag_term: f64,
-    orbit_0: propagator::Orbit,
-    p1: f64,
-    a0: f64,
-    s: f64,
-    xi: f64,
-    eta: f64,
-    c1: f64,
-    c4: f64,
-    k0: f64,
-    k1: f64,
-    k6: f64,
-    k14: f64,
-    p2: f64,
-    p3: f64,
-    p7: f64,
-    p9: f64,
-    p14: f64,
-    p15: f64,
-) -> propagator::Constants {
+    drag_term: S,
+    orbit_0: propagator::Orbit<S>,
+    common: crate::Common<S>,
+) -> propagator::Constants<S>
+where
+    f64: Left<S> + Left<f64>,
+{
+    let crate::Common {
+        p1,
+        a0,
+        s,
+        xi,
+        eta,
+        c1,
+        c4,
+        k0,
+        k1,
+        k6,
+        k14,
+        p2,
+        p3,
+        p7,
+        p9,
+        p14,
+        p15,
+        ..
+    } = common;
     propagator::Constants {
         geopotential,
 
@@ -63,7 +69,7 @@ pub(crate) fn constants(
             //      │   1 J₃         3 + 5 p₁
             //      │ - - -- sin I₀ ----------- otherwise
             //      │   4 J₂        1.5 × 10⁻¹²
-            k5: if (1.0 + p1).abs() > 1.5e-12 {
+            k5: if (1.0 + p1).primal().abs() > 1.5e-12 {
                 -0.25
                     * (geopotential.j3 / geopotential.j2)
                     * orbit_0.inclination.sin()
@@ -79,7 +85,7 @@ pub(crate) fn constants(
             k6,
 
             // p₃ < 220 / (aₑ + 1)
-            high_altitude: if p3 < 220.0 / geopotential.ae + 1.0 {
+            high_altitude: if p3.primal() < 220.0 / geopotential.ae + 1.0 {
                 propagator::HighAltitude::No {}
             } else {
                 // D₂ = 4 a₀" ξ C₁²
@@ -125,7 +131,7 @@ pub(crate) fn constants(
                             + 6.0 * d2.powi(2)
                             + 15.0 * c1.powi(2) * (2.0 * d2 + c1.powi(2))),
 
-                    elliptic: if orbit_0.eccentricity > 1.0e-4 {
+                    elliptic: if orbit_0.eccentricity.primal() > 1.0e-4 {
                         propagator::Elliptic::Yes {
                             // k₁₁ = (1 + η cos M₀)³
                             k11: (1.0 + eta * orbit_0.mean_anomaly.cos()).powi(3),
@@ -158,24 +164,28 @@ pub(crate) fn constants(
     }
 }
 
-impl propagator::Constants {
+impl<S: scalar::Scalar> propagator::Constants<S>
+where
+    f64: Left<S> + Left<f64>,
+{
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     pub(crate) fn near_earth_orbital_elements(
         &self,
-        a0: f64,
-        k2: f64,
-        k3: f64,
-        k4: f64,
-        k5: f64,
-        k6: f64,
-        high_altitude: &propagator::HighAltitude,
-        t: f64,
-        p22: f64,
-        p23: f64,
-    ) -> core::result::Result<(propagator::Orbit, f64, f64, f64, f64, f64, f64), gp::Error> {
+        a0: S,
+        k2: S,
+        k3: S,
+        k4: S,
+        k5: S,
+        k6: S,
+        high_altitude: &propagator::HighAltitude<S>,
+        t: S,
+        trace: &mut StepTrace,
+        p22: S,
+        p23: S,
+    ) -> core::result::Result<crate::ElementsAtTime<S>, gp::Error> {
         // p₂₄ = M₀ + Ṁ t
         let p24 = self.orbit_0.mean_anomaly + self.mean_anomaly_dot * t;
-        let (argument_of_perigee, mean_anomaly, a, p27) = match high_altitude {
+        let (argument_of_perigee, mean_anomaly, a, p27) = match *high_altitude {
             propagator::HighAltitude::No {} => (
                 // ω = p₂₃
                 p23,
@@ -196,13 +206,13 @@ impl propagator::Constants {
                 k8,
                 k9,
                 k10,
-                elliptic,
+                ref elliptic,
             } => {
                 // ω = │ p₂₃ - p₂₅ if e₀ > 10⁻⁴
                 //     │ p₂₃       otherwise
                 // p₂₆ = │ p₂₄ + p₂₅ if e₀ > 10⁻⁴
                 //       │ p₂₄       otherwise
-                let (argument_of_perigee, p26) = match elliptic {
+                let (argument_of_perigee, p26) = match *elliptic {
                     propagator::Elliptic::Yes { k11, k12, k13 } => {
                         // p₂₅ = k₁₃ ((1 + η cos p₂₄)³ - k₁₁) + k₁₂ t
                         let p25 = k13 * ((1.0 + eta * p24.cos()).powi(3) - k11) + k12 * t;
@@ -223,15 +233,20 @@ impl propagator::Constants {
                 )
             }
         };
-        if !(-0.001..1.0).contains(&p27) {
+        trace.unfloored_eccentricity = p27.primal();
+        if !(-0.001..1.0).contains(&p27.primal()) {
             Err(gp::Error::OutOfRangeEccentricity {
-                eccentricity: p27,
-                t,
+                eccentricity: p27.primal(),
+                t: t.primal(),
             })
         } else {
             // e = │ 10⁻⁶ if p₂₇ < 10⁻⁶
             //     │ p₂₇  otherwise
-            let eccentricity = p27.max(1.0e-6);
+            let eccentricity = if p27.primal() >= 1.0e-6 {
+                p27
+            } else {
+                S::from(1.0e-6)
+            };
             Ok((
                 propagator::Orbit {
                     // I = I₀

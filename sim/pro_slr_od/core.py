@@ -37,6 +37,7 @@ from sim.estimation.slr_od import (
     fit_ogp_mean_elements_to_slr_normal_points,
 )
 from sim.observation_contracts import ObservationPacket
+from sim.pro_slr_od.timing import require_single_utc_offset
 from sim.slr_tracking import (
     C_LIGHT_KM_S,
     SLR_TWO_WAY_CONTRACT,
@@ -467,6 +468,10 @@ def _measurement_rows(problem: ProSlrOdProblem) -> list[dict[str, Any]]:
     rows = [dict(row) for row in adapted["measurement_rows"]]
     if len(rows) > MAX_NORMAL_POINTS:
         raise ProSlrOdError(f"CRD input exceeds the {MAX_NORMAL_POINTS}-normal-point bound.")
+    try:
+        require_single_utc_offset(packet, rows=rows)
+    except ValueError as exc:
+        raise ProSlrOdError(str(exc)) from exc
     times = np.asarray([float(row["time_s"]) for row in rows], dtype=float)
     if abs(float(times[0])) > 1.0e-3 or np.any(np.diff(times) <= 0.0):
         raise ProSlrOdError("The v1 Pro SLR workflow requires one strictly increasing stream beginning at time_s=0.")

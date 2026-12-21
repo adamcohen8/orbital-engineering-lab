@@ -16,6 +16,7 @@ from sim.reporting.review_store import (
     _batched_orbital_elements,
     _create_schema,
     _insert_object_orbital_elements,
+    _insert_object_state,
     _insert_run_metadata,
 )
 from sim.reporting.single_run_artifacts import _previous_owned_artifacts
@@ -176,6 +177,57 @@ def test_batched_orbital_elements_leave_edge_cases_for_scalar_fallback() -> None
     )
 
     assert _batched_orbital_elements(states) == [None, None, None]
+
+
+def test_object_state_insertion_keeps_conversion_batches_bounded() -> None:
+    class TrackingConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.executemany_sizes: list[int] = []
+
+        def executemany(self, sql, parameters=()):
+            materialized = list(parameters)
+            self.executemany_sizes.append(len(materialized))
+            return super().executemany(sql, materialized)
+
+    samples = 8_195
+    time_s = np.arange(samples, dtype=np.float64)
+    history = np.zeros((samples, 14), dtype=np.float64)
+    history[:, 0] = 7_000.0
+    history[:, 4] = 7.5
+    with sqlite3.connect(":memory:", factory=TrackingConnection) as conn:
+        _create_schema(conn)
+        _insert_object_state(conn, t_s=time_s, truth_hist={"a": history, "b": history.copy()})
+        assert conn.executemany_sizes == [8_192, 3, 8_192, 3]
+        assert conn.execute("SELECT COUNT(*) FROM object_state").fetchone()[0] == samples * 2
+
+
+def test_object_element_insertion_keeps_conversion_batches_bounded() -> None:
+    class TrackingConnection(sqlite3.Connection):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.executemany_sizes: list[int] = []
+
+        def executemany(self, sql, parameters=()):
+            materialized = list(parameters)
+            self.executemany_sizes.append(len(materialized))
+            return super().executemany(sql, materialized)
+
+    samples = 8_195
+    time_s = np.arange(samples, dtype=np.float64)
+    history = np.zeros((samples, 14), dtype=np.float64)
+    history[:, 0] = 7_000.0
+    history[:, 4] = 7.5
+    with sqlite3.connect(":memory:", factory=TrackingConnection) as conn:
+        _create_schema(conn)
+        _insert_object_orbital_elements(
+            conn,
+            t_s=time_s,
+            truth_hist={"a": history},
+            object_state_frames={"a": "eci"},
+        )
+        assert conn.executemany_sizes == [8_192, 3]
+        assert conn.execute("SELECT COUNT(*) FROM object_orbital_elements").fetchone()[0] == samples
 
 
 @pytest.mark.parametrize("ecc, inc_deg", [(0.05, 51.6), (0.2, 0.0), (0.2, 180.0), (0.0, 180.0)])

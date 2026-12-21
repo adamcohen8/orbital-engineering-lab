@@ -14,6 +14,7 @@ from sim.dynamics.orbit.environment import EARTH_ROT_RATE_RAD_S, srp_pressure_n_
 from sim.dynamics.spacecraft_geometry import GeometryAreaProfile, RectangularPrismGeometry
 from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.quaternion import quaternion_to_dcm_bn
+from sim.utils.vector_math import cross3 as _cross3
 
 # Earth dipole field parameter in T*m^3 for a simple centered dipole model.
 # The IGRF g10 coefficient is negative, so the equivalent dipole points toward
@@ -25,6 +26,13 @@ _FACET_MODE_SCALAR = 1
 _FACET_MODE_FACETS = 2
 _PROPAGATE_ATTITUDE_BUILTIN_DISTURBANCES_KERNEL = None
 _DISTURBANCE_KERNEL_LOCK = RLock()
+_SRP_ABSOLUTE_GEOMETRY_KEYS = (
+    "sun_pos_eci_km",
+    "sun_ephemeris_time_s",
+    "sun_ephemeris_eci_km",
+    "jd_utc",
+    "jd_utc_start",
+)
 
 
 def _load_builtin_disturbances_kernel():
@@ -41,18 +49,29 @@ def _load_builtin_disturbances_kernel():
     return kernel
 
 
-def _cross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
-    """Return the cross product of two three-vectors without generic axis setup."""
-    out = np.empty(3, dtype=float)
-    out[0] = a[1] * b[2] - a[2] * b[1]
-    out[1] = a[2] * b[0] - a[0] * b[2]
-    out[2] = a[0] * b[1] - a[1] * b[0]
-    return out
-
-
 def _norm3(vector: np.ndarray) -> float:
     """Return the Euclidean norm of a three-vector without generic linalg dispatch."""
     return float(np.sqrt(np.dot(vector, vector)))
+
+
+def _srp_shadow_environment(env: dict, sun_dir_eci: np.ndarray) -> dict:
+    """Bind fallback SRP shadow geometry to the direction used for torque.
+
+    A caller may provide only ``DisturbanceTorqueConfig.sun_dir_eci``.  In
+    that case the eclipse resolver has no absolute Sun position to inspect,
+    so pass the already-selected direction through its normal environment
+    contract.  Absolute positions, sampled histories, and epoch-based
+    ephemerides remain authoritative and are not overridden here.
+    """
+    if (
+        "sun_dir_eci_unit" in env
+        or "sun_dir_eci" in env
+        or any(key in env for key in _SRP_ABSOLUTE_GEOMETRY_KEYS)
+    ):
+        return env
+    shadow_env = dict(env)
+    shadow_env["sun_dir_eci_unit"] = np.asarray(sun_dir_eci, dtype=float).reshape(3)
+    return shadow_env
 
 
 def gravity_gradient_torque_body_nm(mu_km3_s2, inertia_kg_m2, position_km, c_bn):
@@ -291,7 +310,13 @@ class DisturbanceTorqueModel:
                 if "srp_shadow_factor" in env:
                     shadow = float(env["srp_shadow_factor"])
                 else:
-                    shadow = float(srp_shadow_factor(r_sc_eci_km=position_eci_km, t_s=t_s, env=env))
+                    shadow = float(
+                        srp_shadow_factor(
+                            r_sc_eci_km=position_eci_km,
+                            t_s=t_s,
+                            env=_srp_shadow_environment(env, sun_dir),
+                        )
+                    )
                 if shadow > 0.0:
                     pressure_scaled = (
                         srp_pressure_n_m2(env)
@@ -567,7 +592,13 @@ class DisturbanceTorqueModel:
         if "srp_shadow_factor" in env:
             shadow = float(env["srp_shadow_factor"])
         else:
-            shadow = float(srp_shadow_factor(r_sc_eci_km=state.position_eci_km, t_s=state.t_s, env=env))
+            shadow = float(
+                srp_shadow_factor(
+                    r_sc_eci_km=state.position_eci_km,
+                    t_s=state.t_s,
+                    env=_srp_shadow_environment(env, sun_dir_eci),
+                )
+            )
         if shadow <= 0.0:
             return np.zeros(3)
 

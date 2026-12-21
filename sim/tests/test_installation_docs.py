@@ -185,10 +185,14 @@ def test_installed_tracking_guides_include_their_local_references() -> None:
 
     data_files = tomllib.loads(_read("pyproject.toml"))["tool"]["setuptools"]["data-files"]
     guides = set(data_files["share/oel/docs"])
-    assert {"docs/tracking-od.md", "docs/tracking-qualification.md", "docs/tracking-operations.md"} <= guides
+    assert {"docs/orbint.md", "docs/tracking-od.md", "docs/tracking-qualification.md", "docs/tracking-operations.md"} <= guides
+    bootstrap_guides = set(re.findall(r"docs/[a-z0-9-]+\.md", _read("sim/installation/data/agent-bootstrap.md")))
+    assert bootstrap_guides <= guides
+    examples = set(data_files["share/oel/examples/tracking_od"])
     for guide in sorted(guides):
-        if not Path(guide).name.startswith(("tracking-", "deep-space-", "od-operations", "executable-receipts")):
-            continue
-        for target in re.findall(r"\]\(([^/#\s)]+\.md)(?:#[^)]*)?\)", _read(guide)):
+        text = _read(guide)
+        for target in re.findall(r"\]\(\.\./(examples/tracking_od/[^/#\s)]+)(?:#[^)]*)?\)", text):
+            assert target in examples and (ROOT / target).is_file(), (guide, target)
+        for target in re.findall(r"\]\((?:\./)?([^/#\s)]+\.md)(?:#[^)]*)?\)", text):
             assert f"docs/{target}" in guides, (guide, target)
             assert (ROOT / "docs" / target).is_file(), (guide, target)

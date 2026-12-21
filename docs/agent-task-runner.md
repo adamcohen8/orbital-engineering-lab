@@ -57,6 +57,13 @@ python -m sim.agent_task list
 python -m sim.agent_task list --json
 ```
 
+The private `od_pilot_catalog` recipe packages the seven OD vertical slices,
+checks evidence freshness and Batch/Scale parity, and writes a queryable
+`od_phase9_pilots` review table. Its L6 label describes reproducibility of the
+package; each pilot retains its own lower physics/covariance claim level. This
+recipe is intentionally checkout-only: it depends on private pilot configs and
+generated validation reports, so it is not included in the public wheel's
+`share/oel` resources.
 
 List named plot recipes:
 

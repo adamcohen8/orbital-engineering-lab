@@ -382,6 +382,12 @@ def run_monte_carlo_runs(
                 "initializer": initialize_campaign_worker_transport,
                 "initargs": (progress_queue, cancel_event),
             }
+            if len(tasks) > parallel_workers:
+                from .campaign_geometry import create_geometry_slot
+
+                slot = create_geometry_slot(mp)
+                if slot is not None:
+                    pool_kwargs["initargs"] += (slot,)
             if tasks:
                 executor = ProcessPoolExecutor(max_workers=parallel_workers, **pool_kwargs)
                 try:

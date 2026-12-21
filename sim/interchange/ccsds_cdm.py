@@ -403,14 +403,14 @@ def validate_cdm(message: CdmMessage) -> None:
     for label, value in scalar_values:
         try:
             finite_value = float(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise CcsdsCdmError(f"{label} must be finite numeric data.") from exc
         if not math.isfinite(finite_value):
             raise CcsdsCdmError(f"{label} must be finite numeric data.")
     try:
         relative_position = np.asarray(message.relative.relative_position_rtn_m, dtype=float)
         relative_velocity = np.asarray(message.relative.relative_velocity_rtn_m_s, dtype=float)
-    except (TypeError, ValueError) as exc:
+    except (TypeError, ValueError, OverflowError) as exc:
         raise CcsdsCdmError("CDM relative position and velocity must contain finite length-3 vectors.") from exc
     if (
         relative_position.shape != (3,)
@@ -424,7 +424,7 @@ def validate_cdm(message: CdmMessage) -> None:
     if message.relative.collision_probability is not None:
         try:
             probability = float(message.relative.collision_probability)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise CcsdsCdmError("COLLISION_PROBABILITY must be finite numeric data.") from exc
         if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
             raise CcsdsCdmError("COLLISION_PROBABILITY must be finite and lie in [0, 1].")
@@ -432,7 +432,7 @@ def validate_cdm(message: CdmMessage) -> None:
         try:
             state = np.asarray(item.state_eci_km_km_s, dtype=float)
             covariance = np.asarray(item.covariance_rtn_si, dtype=float)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise CcsdsCdmError(f"{item.object} state and covariance must be numeric arrays.") from exc
         if state.shape != (6,) or not np.all(np.isfinite(state)):
             raise CcsdsCdmError(f"{item.object} state must contain six finite values.")

@@ -28,7 +28,7 @@ def enable_hardware(hardware):
         hardware._native_actuator_intervals = True
 
 
-def advance_hardware(hardware, demand, start_time_ns, end_time_ns):
+def advance_hardware(hardware, demand, start_time_ns, end_time_ns, *, duration_s=None):
     """Called after the existing hardware owner's interval/payload checks."""
     from sim.actuators.physical import (
         ActuatorRealization,
@@ -85,8 +85,11 @@ def advance_hardware(hardware, demand, start_time_ns, end_time_ns):
     if cached is None or cached[0] != key:
         cached = (key, extension().ActuatorIntervalContext(kind, params, axes, np.matmul))
         hardware._native_interval_context = cached
+    interval_s = (end_time_ns - start_time_ns) / 1.0e9 if duration_s is None else float(duration_s)
+    if not np.isfinite(interval_s) or interval_s < 0.0:
+        raise ValueError("duration_s must be finite and nonnegative")
     requested_force, requested_torque, force, torque, next_state, saturated, flow, channels = cached[1].advance(
-        request, state, (end_time_ns - start_time_ns) / 1.0e9
+        request, state, interval_s
     )
     telemetry = ()
     if kind == 0:

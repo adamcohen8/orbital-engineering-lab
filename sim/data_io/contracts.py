@@ -35,7 +35,7 @@ def finite_array(value: Any, shape: tuple[int, ...], label: str) -> np.ndarray:
     reject_booleans(value)
     try:
         result = np.array(value, dtype=float, copy=True)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         raise DataIOError(f"{label} must be numeric.") from exc
     if result.shape != shape or not np.all(np.isfinite(result)):
         raise DataIOError(f"{label} requires finite values with shape {shape}.")
@@ -53,7 +53,7 @@ def validated_times(value: Any) -> np.ndarray:
     reject_booleans(value)
     try:
         result = np.array(value, dtype=float, copy=True)
-    except (ValueError, TypeError) as exc:
+    except (ValueError, TypeError, OverflowError) as exc:
         raise DataIOError("Sample times must be numeric.") from exc
     if result.ndim != 1 or not 1 <= len(result) <= MAX_SAMPLES:
         raise DataIOError(f"Expected 1..{MAX_SAMPLES} sample times.")

@@ -1118,12 +1118,12 @@ def _sgp4_sensor_quality_gates(report: Mapping[str, Any]) -> dict[str, Any]:
     holdout = dict(report.get("holdout_metrics", {}) or {})
     prefit_rms = float(prefit.get("weighted_rms", np.nan))
     fit_rms = float(fit.get("weighted_rms", np.nan))
-    holdout_rms = float(holdout.get("weighted_rms", np.nan))
     warnings = []
     diagnostics = dict(solver.get("diagnostics", {}) or {})
     observability = dict(diagnostics.get("observability", {}) or {})
     data_full_rank = bool(observability.get("data_full_rank", False))
     holdout_evaluated = int(holdout.get("residual_count", 0) or 0) > 0
+    holdout_rms = float(holdout["weighted_rms"]) if holdout_evaluated else None
     if not bool(solver.get("success", False)):
         warnings.append("solver_not_successful")
     if not data_full_rank:
@@ -1131,7 +1131,7 @@ def _sgp4_sensor_quality_gates(report: Mapping[str, Any]) -> dict[str, Any]:
     if not (np.isfinite(prefit_rms) and np.isfinite(fit_rms) and fit_rms < prefit_rms):
         if not (np.isfinite(fit_rms) and fit_rms < 1.0e-2):
             warnings.append("fit_did_not_improve_prefit_residual")
-    if not holdout_evaluated:
+    if holdout_rms is None:
         warnings.append("holdout_not_evaluated")
     elif np.isfinite(holdout_rms) and holdout_rms > max(10.0, 5.0 * max(fit_rms, 1.0e-12)):
         warnings.append("holdout_weighted_residual_large")
@@ -1172,7 +1172,7 @@ def _render_sgp4_sensor_report_md(report: Mapping[str, Any]) -> str:
         f"- Solver success: `{solver.get('success')}`",
         f"- Solver evaluations: `{solver.get('nfev')}`",
         f"- Fit weighted RMS: `{fit.get('weighted_rms')}`",
-        f"- Holdout weighted RMS: `{holdout.get('weighted_rms')}`",
+        f"- Holdout weighted RMS: `{holdout['weighted_rms'] if holdout.get('residual_count') else 'not evaluated'}`",
         "",
         "## Non-Claims",
         "",

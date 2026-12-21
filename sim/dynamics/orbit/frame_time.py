@@ -498,9 +498,17 @@ def _state_matrix_with_gcrf(
     raise FrameTimeError(f"Unsupported GCRF frame transform {source.value} -> {target.value}.")
 
 
+@lru_cache(maxsize=1)
 def _gcrf_to_eme2000_rotation() -> np.ndarray:
+    """Return the static ERFA frame-bias rotation as an immutable cache row."""
+
     frame_bias, _precession, _bias_precession = erfa.bp06(2451545.0, 0.0)
-    return np.asarray(frame_bias, dtype=float)
+    # The frame bias is independent of epoch.  Keep one process-local copy,
+    # and back it with bytes so a caller cannot mutate a future cache hit.
+    return np.frombuffer(
+        np.asarray(frame_bias, dtype=float).tobytes(order="C"),
+        dtype=np.float64,
+    ).reshape((3, 3))
 
 
 def _gcrf_to_itrf_state_matrix(context: FrameTransformContext) -> np.ndarray:

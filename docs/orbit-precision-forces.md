@@ -1,5 +1,9 @@
 # Optional Earth precision forces
 
+For Earth-centered ONP with planetary perturbations, use
+[optional planetary gravity](earth-planetary-gravity.md). Keep Sun and Moon
+independent and request the DE440s companion only when planets are selected.
+
 OEL's public ONP includes four experimental force options for Earth-centered
 special numerical propagation. Schwarzschild also applies to planetary ONP.
 Each option defaults off. These force models and their numeric helpers are

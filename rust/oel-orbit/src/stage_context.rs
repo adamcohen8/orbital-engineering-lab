@@ -3,13 +3,15 @@
 use crate::{
     environment::{self, NativeEnvironmentContext},
     force_plan::StageInputs,
+    precision_plan::{OCEAN, SCHWARZSCHILD, SOLID, STAGE_WIDTH},
 };
 use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use pyo3::{PyTraverseError, PyVisit};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Mutex,
+    Arc, Mutex,
 };
 
 type FrameSpec = (u8, Option<f64>, Vec<f64>, Vec<Vec<f64>>, String);
@@ -55,6 +57,20 @@ fn error(message: impl Into<String>) -> PyErr {
     pyo3::exceptions::PyValueError::new_err(message.into())
 }
 impl Frame {
+    // Identical frame slots can use one rotation cache, including the
+    // derivative stencil. Numerical equality alone conflates signed zeros.
+    fn same_inputs(&self, other: &Self) -> bool {
+        let same = |a: &[f64], b: &[f64]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+        };
+        self.mode == other.mode
+            && self.path == other.path
+            && self.jd.map(f64::to_bits) == other.jd.map(f64::to_bits)
+            && same(&self.values, &other.values)
+            && self.eop.len() == other.eop.len()
+            && self.eop.iter().zip(&other.eop).all(|(a, b)| same(a, b))
+    }
+
     fn new((mode, jd, values, eop, path): FrameSpec) -> PyResult<Self> {
         let values: [f64; 7] = values
             .try_into()
@@ -256,10 +272,38 @@ fn mtv(m: &[f64; 9], v: [f64; 3]) -> [f64; 3] {
     std::array::from_fn(|i| m[i] * v[0] + m[i + 3] * v[1] + m[i + 6] * v[2])
 }
 
+// One entry covers K2/K3 and K4/next K1. Use bit keys (including signed
+// zero), and never keep spacecraft coordinates, local time or density here.
+struct SolarProjection {
+    epoch: u64,
+    geometry: [u64; 12],
+    longitude: f64,
+}
+
+// Internal, same-host transport. Every row stores its exact epoch. A
+// rounded index is only a hint, never permission to interpolate a stage.
+const GEOMETRY_WIDTH: usize = 46;
+const ROW_BYTES: usize = GEOMETRY_WIDTH * 8;
+const MAX_GEOMETRY_ROWS: usize = (64 * 1024 * 1024) / ROW_BYTES;
+struct Geometry {
+    start: f64,
+    spacing: f64,
+    rows: Py<PyBytes>,
+}
+impl Geometry {
+    fn at(&self, py: Python<'_>, t: f64) -> Option<[f64; GEOMETRY_WIDTH]> {
+        let i = ((t - self.start) / self.spacing).round() as usize;
+        let raw = self.rows.as_bytes(py).chunks_exact(ROW_BYTES).nth(i)?;
+        let values =
+            std::array::from_fn(|j| f64::from_ne_bytes(raw[8 * j..8 * j + 8].try_into().unwrap()));
+        (values[0].to_bits() == t.to_bits()).then_some(values)
+    }
+}
+
 #[pyclass(name = "ONPStageContext")]
 pub(crate) struct NativeStageContext {
     native: Option<Py<NativeEnvironmentContext>>,
-    frames: Vec<Frame>,
+    frames: Vec<Arc<Frame>>,
     codes: Vec<u8>,
     density_mode: u8,
     density_values: [f64; 6],
@@ -268,7 +312,10 @@ pub(crate) struct NativeStageContext {
     density_body_inputs: bool,
     density_frame_inputs: bool,
     shadow_frame_inputs: bool,
+    precision_body_inputs: bool,
+    geometry: Option<Geometry>,
     nrlmsise00_inputs: Option<(Vec<f64>, Option<f64>, Option<Py<PyAny>>)>,
+    solar_projection: Option<Mutex<Option<SolarProjection>>>,
     body_callback: Option<Py<PyAny>>,
     body_mode: u8,
     jd: Option<f64>,
@@ -283,7 +330,7 @@ pub(crate) struct NativeStageContext {
 impl NativeStageContext {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(native, frames, codes, density_mode, density_values, geodetic, density_callback, body_callback, body_mode, jd, fixed_jd, dat, resource_paths, fallback, density_body_inputs=false, density_frame_inputs=false, nrlmsise00_inputs=None, shadow_frame_inputs=false))]
+    #[pyo3(signature=(native, frames, codes, density_mode, density_values, geodetic, density_callback, body_callback, body_mode, jd, fixed_jd, dat, resource_paths, fallback, density_body_inputs=false, density_frame_inputs=false, nrlmsise00_inputs=None, shadow_frame_inputs=false, native_solar_time=false, precision_body_inputs=false))]
     fn new(
         native: Option<Py<NativeEnvironmentContext>>,
         frames: Vec<FrameSpec>,
@@ -303,6 +350,8 @@ impl NativeStageContext {
         density_frame_inputs: bool,
         nrlmsise00_inputs: Option<(Vec<f64>, Option<f64>, Option<Py<PyAny>>)>,
         shadow_frame_inputs: bool,
+        native_solar_time: bool,
+        precision_body_inputs: bool,
     ) -> PyResult<Self> {
         if frames.len() != 5
             || density_mode > 2
@@ -349,12 +398,19 @@ impl NativeStageContext {
                 return Err(error("invalid explicit NRLMSISE stage inputs"));
             }
         }
+        let mut shared: Vec<Arc<Frame>> = Vec::with_capacity(frames.len());
+        for spec in frames {
+            let frame = Frame::new(spec)?;
+            let slot = shared
+                .iter()
+                .find(|old| old.same_inputs(&frame))
+                .cloned()
+                .unwrap_or_else(|| Arc::new(frame));
+            shared.push(slot);
+        }
         Ok(Self {
             native,
-            frames: frames
-                .into_iter()
-                .map(Frame::new)
-                .collect::<PyResult<_>>()?,
+            frames: shared,
             codes,
             density_mode,
             density_values,
@@ -363,7 +419,10 @@ impl NativeStageContext {
             density_body_inputs,
             density_frame_inputs,
             shadow_frame_inputs,
+            precision_body_inputs,
+            geometry: None,
             nrlmsise00_inputs,
+            solar_projection: native_solar_time.then(|| Mutex::new(None)),
             body_callback,
             body_mode,
             jd,
@@ -381,6 +440,142 @@ impl NativeStageContext {
             bodies: Mutex::new(Cache::new()),
         })
     }
+    #[staticmethod]
+    fn _geometry_capacity() -> usize {
+        MAX_GEOMETRY_ROWS
+    }
+
+    // Only the history owner requests this for pinned, uniform schedules.
+    // No force, density, local solar time or vehicle state enters the payload.
+    #[pyo3(signature=(start, spacing, count, *, project_batch=None))]
+    fn _geometry_bytes(
+        &self,
+        py: Python<'_>,
+        start: f64,
+        spacing: f64,
+        count: usize,
+        project_batch: Option<Py<PyAny>>,
+    ) -> PyResult<Option<Py<PyBytes>>> {
+        if !self.resources.is_empty()
+            || self.body_mode == 0
+                && (self.precision_body_inputs || self.codes.iter().any(|x| matches!(x, 3 | 4 | 5)))
+            || count > MAX_GEOMETRY_ROWS
+            || !spacing.is_finite()
+            || spacing <= 0.
+            || !start.is_finite()
+            || self.codes.contains(&2)
+                && (self.nrlmsise00_inputs.is_none() || self.solar_projection.is_none())
+        {
+            return Ok(None);
+        }
+        let mut bytes = Vec::with_capacity(count * ROW_BYTES);
+        let mut projections = Vec::new();
+        for i in 0..count {
+            let t = start + i as f64 * spacing;
+            let row = self.time_row(py, t)?;
+            let mut item = [0.; GEOMETRY_WIDTH];
+            item[0] = t;
+            item[1..10].copy_from_slice(&row[..9]);
+            item[10..16].copy_from_slice(&row[13..19]);
+            if let Some((_, fixed, solar)) = &self.nrlmsise00_inputs {
+                let rot = self.frames[2].rotation(py, self.native.as_ref(), t)?;
+                item[16..25].copy_from_slice(&rot);
+                if self.frames[1].mode != 0 {
+                    item[25..34].copy_from_slice(&self.frames[1].rotation(
+                        py,
+                        self.native.as_ref(),
+                        t,
+                    )?);
+                    item[34..43].copy_from_slice(&self.frames[1].derivative(
+                        py,
+                        self.native.as_ref(),
+                        t,
+                    )?);
+                }
+                if fixed.is_none() && project_batch.is_some() {
+                    for x in rot.iter().chain(&row[13..16]) {
+                        projections.extend_from_slice(&x.to_ne_bytes());
+                    }
+                } else if fixed.is_none() {
+                    let Some(value) = self.project(
+                        py,
+                        solar.as_ref().unwrap(),
+                        t,
+                        [row[13], row[14], row[15]],
+                        rot,
+                    )?
+                    else {
+                        return Ok(None);
+                    };
+                    item[43] = value;
+                }
+                let jd = self
+                    .fixed_jd
+                    .unwrap_or_else(|| self.jd.unwrap() + t / 86400.);
+                let Some(calendar) = crate::nrlmsise00_stage::calendar(jd) else {
+                    return Ok(None);
+                };
+                item[44..].copy_from_slice(&calendar);
+            }
+            for v in item {
+                if !v.is_finite() {
+                    return Ok(None);
+                }
+                bytes.extend_from_slice(&v.to_ne_bytes());
+            }
+            // Preserve NumPy's matrix-vector product, amortizing the Python
+            // crossing over a bounded block. Per-stage weather guards and
+            // the observer longitude still run in flat() for every state.
+            if !projections.is_empty() && ((i + 1) % 1024 == 0 || i + 1 == count) {
+                let project = project_batch.as_ref().unwrap();
+                let result = project.call1(py, (PyBytes::new(py, &projections),))?;
+                if result.is_none(py) {
+                    return Ok(None);
+                }
+                let raw = result.bind(py).cast::<PyBytes>()?.as_bytes();
+                let n = projections.len() / (12 * 8);
+                if raw.len() != n * 8 {
+                    return Err(error("invalid solar projection block"));
+                }
+                let first = (i + 1 - n) * ROW_BYTES;
+                for (row, angle) in bytes[first..].chunks_exact_mut(ROW_BYTES).zip(raw.chunks_exact(8)) {
+                    if !f64::from_ne_bytes(angle.try_into().unwrap()).is_finite() {
+                        return Ok(None);
+                    }
+                    row[43 * 8..44 * 8].copy_from_slice(angle);
+                }
+                projections.clear();
+            }
+        }
+        Ok(Some(PyBytes::new(py, &bytes).unbind()))
+    }
+
+    fn _bind_geometry(
+        &mut self,
+        start: f64,
+        spacing: f64,
+        rows: Py<PyBytes>,
+        py: Python<'_>,
+    ) -> PyResult<()> {
+        let len = rows.as_bytes(py).len();
+        if self.geometry.is_some()
+            || !self.resources.is_empty()
+            || len % ROW_BYTES != 0
+            || len > MAX_GEOMETRY_ROWS * ROW_BYTES
+            || !start.is_finite()
+            || !spacing.is_finite()
+            || spacing <= 0.
+        {
+            return Err(error("invalid ONP geometry schedule"));
+        }
+        self.geometry = Some(Geometry {
+            start,
+            spacing,
+            rows,
+        });
+        Ok(())
+    }
+
     fn __call__(&self, py: Python<'_>, t: f64, state: Vec<f64>) -> PyResult<Vec<f64>> {
         let state: [f64; 6] = state
             .try_into()
@@ -411,6 +606,14 @@ impl NativeStageContext {
     fn supports_nrlmsise00_inputs() -> bool {
         true
     }
+    #[staticmethod]
+    fn supports_native_solar_time() -> bool {
+        true
+    }
+    #[staticmethod]
+    fn _local_solar_time(longitude_deg: f64, sun_longitude: f64) -> f64 {
+        crate::nrlmsise00_stage::local_solar_time(longitude_deg, sun_longitude)
+    }
     #[getter]
     fn native_nrlmsise00_inputs(&self) -> bool {
         self.nrlmsise00_inputs.is_some() && !self.using_fallback()
@@ -429,6 +632,31 @@ impl NativeStageContext {
     fn using_fallback(&self) -> bool {
         self.stale.load(Ordering::Relaxed)
     }
+    fn _with_tides(
+        slf: PyRef<'_, Self>,
+        codes: Vec<u8>,
+        geometry: Py<PyAny>,
+        fallback: Py<PyAny>,
+        empty: [f64; STAGE_WIDTH],
+        hide_bodies: bool,
+    ) -> Option<TideStages> {
+        let solid = codes.contains(&SOLID);
+        if !codes.iter().all(|&c| matches!(c, SCHWARZSCHILD | OCEAN | SOLID))
+            || (solid && (slf.body_mode != 1
+                || !(slf.precision_body_inputs || slf.codes.iter().any(|x| matches!(x, 3..=5)))))
+        {
+            return None;
+        }
+        Some(TideStages {
+            base: Some(slf.into()),
+            geometry: Some(geometry),
+            fallback: Some(fallback),
+            codes, empty, solid, hide_bodies,
+            batch: None,
+            previous: Some(Mutex::new(None)),
+        })
+    }
+
     #[getter]
     fn native_preparation(&self) -> bool {
         true
@@ -463,59 +691,122 @@ impl NativeStageContext {
     }
 }
 impl NativeStageContext {
-    fn flat(&self, py: Python<'_>, t: f64, state: [f64; 6]) -> PyResult<[f64; 19]> {
-        if self.stale.load(Ordering::Relaxed)
-            || self
-                .resources
-                .iter()
-                .any(|r| r.signature.is_none() || signature(&r.path) != r.signature)
-        {
-            self.stale.store(true, Ordering::Relaxed);
-            let row = self
-                .fallback
-                .as_ref()
-                .ok_or_else(|| error("cleared stage context"))?
-                .call1(py, (t, state))?;
-            return crate::force_context::fixed_from_py(row.bind(py), "stage inputs");
+    fn solar_time(
+        &self,
+        py: Python<'_>,
+        callback: &Py<PyAny>,
+        fixed: Option<f64>,
+        t: f64,
+        longitude: f64,
+        sun: [f64; 3],
+        rot: [f64; 9],
+        scheduled: Option<f64>,
+    ) -> PyResult<Option<f64>> {
+        if self.solar_projection.is_none() {
+            return callback.call1(py, (t, longitude, sun, rot))?.extract(py);
+        };
+        // The zero-argument guard still observes live owner and weather
+        // changes on every stage, including fixed LST and cache hits.
+        if let Some(lst) = fixed {
+            return Ok(callback.call0(py)?.extract::<bool>(py)?.then_some(lst));
         }
-        if !t.is_finite() || state.iter().any(|x| !x.is_finite()) {
-            return Err(error("stage state and time must be finite"));
+        let projected = if let Some(value) = scheduled {
+            if !callback.call0(py)?.extract::<bool>(py)? {
+                return Ok(None);
+            }
+            value
+        } else if let Some(value) = self.project(py, callback, t, sun, rot)? {
+            value
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(crate::nrlmsise00_stage::local_solar_time(
+            longitude, projected,
+        )))
+    }
+
+    fn project(
+        &self,
+        py: Python<'_>,
+        callback: &Py<PyAny>,
+        t: f64,
+        sun: [f64; 3],
+        rot: [f64; 9],
+    ) -> PyResult<Option<f64>> {
+        let cache = self.solar_projection.as_ref().unwrap();
+        let epoch = t.to_bits();
+        let geometry = std::array::from_fn(|i| {
+            if i < 9 {
+                rot[i].to_bits()
+            } else {
+                sun[i - 9].to_bits()
+            }
+        });
+        let cached = cache
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|item| item.epoch == epoch && item.geometry == geometry)
+            .map(|item| item.longitude);
+        // Never hold a lock across a Python call. Keep the original NumPy
+        // matmul, including its platform-specific rounding, on each miss.
+        let projected = if let Some(value) = cached {
+            if !callback.call0(py)?.extract::<bool>(py)? {
+                return Ok(None);
+            }
+            value
+        } else {
+            let mut raw = [0_u8; 96];
+            for (slot, bits) in raw.chunks_exact_mut(8).zip(geometry) {
+                slot.copy_from_slice(&bits.to_ne_bytes());
+            }
+            let packed = pyo3::types::PyBytes::new(py, &raw);
+            let Some(value) = callback.call1(py, (packed,))?.extract::<Option<f64>>(py)? else {
+                return Ok(None);
+            };
+            *cache.lock().unwrap() = Some(SolarProjection {
+                epoch,
+                geometry,
+                longitude: value,
+            });
+            value
+        };
+        Ok(Some(projected))
+    }
+
+    fn de440_bodies(&self, py: Python<'_>, t: f64) -> PyResult<([f64; 3], [f64; 3])> {
+        if self.fixed_jd.is_none() {
+            self.frames[4].elapsed_guard(t)?;
         }
+        let jd = self
+            .fixed_jd
+            .unwrap_or_else(|| self.jd.unwrap() + t / 86400.);
+        let dat = match self.dat {
+            Some(value) => value,
+            None => self.frames[3].interp(jd)?[3],
+        };
+        let mjd = jd - 2400000.5 + (32.184 + dat) / 86400.;
+        let tt = (mjd - 51544.5) / 36525.;
+        let correction = crate::earth_planets::tdb_correction(tt);
+        let tdb = mjd + correction / 86400. + 2400000.5;
+        self.native
+            .as_ref()
+            .ok_or_else(|| error("DE440 context required"))?
+            .borrow(py)
+            .de440_positions(tdb, 81.3005682214972154, self.precision_body_inputs)
+    }
+
+    fn time_row(&self, py: Python<'_>, t: f64) -> PyResult<[f64; 19]> {
         let mut row = [0.; 19];
         row[..9].copy_from_slice(&IDENTITY);
         let body_forces = self.codes.iter().any(|x| matches!(x, 3 | 4 | 5));
-        if body_forces || self.density_body_inputs {
+        if body_forces || self.precision_body_inputs || self.density_body_inputs {
             let cached = self.bodies.lock().unwrap().get(t);
             let bodies = if let Some(bodies) = cached {
                 bodies
             } else {
                 let bodies = if self.body_mode == 1 {
-                    if self.fixed_jd.is_none() {
-                        self.frames[4].elapsed_guard(t)?;
-                    }
-                    let jd = self
-                        .fixed_jd
-                        .unwrap_or_else(|| self.jd.unwrap() + t / 86400.);
-                    let dat = match self.dat {
-                        Some(value) => value,
-                        None => self.frames[3].interp(jd)?[3],
-                    };
-                    let mjd = jd - 2400000.5 + (32.184 + dat) / 86400.;
-                    let tt = (mjd - 51544.5) / 36525.;
-                    let correction = 0.001657 * (628.3076 * tt + 6.2401).sin()
-                        + 0.000022 * (575.3385 * tt + 4.2970).sin()
-                        + 0.000014 * (1256.6152 * tt + 6.1969).sin()
-                        + 0.000005 * (606.9777 * tt + 4.0212).sin()
-                        + 0.000005 * (52.9691 * tt + 0.4444).sin()
-                        + 0.000002 * (21.3299 * tt + 5.5431).sin()
-                        + 0.000010 * (628.3076 * tt + 4.2490).sin();
-                    let tdb = mjd + correction / 86400. + 2400000.5;
-                    self
-                        .native
-                        .as_ref()
-                        .ok_or_else(|| error("DE440 context required"))?
-                        .borrow(py)
-                        .de440_positions(tdb, 81.3005682214972154)?
+                    self.de440_bodies(py, t)?
                 } else if self.body_mode == 2 || self.body_mode == 3 {
                     if self.fixed_jd.is_none() {
                         self.frames[4].elapsed_guard(t)?;
@@ -546,6 +837,35 @@ impl NativeStageContext {
         if self.codes.contains(&1) || self.shadow_frame_inputs {
             row[..9].copy_from_slice(&self.frames[0].rotation(py, self.native.as_ref(), t)?);
         }
+        Ok(row)
+    }
+    fn flat(&self, py: Python<'_>, t: f64, state: [f64; 6]) -> PyResult<[f64; 19]> {
+        if self.stale.load(Ordering::Relaxed)
+            || self
+                .resources
+                .iter()
+                .any(|r| r.signature.is_none() || signature(&r.path) != r.signature)
+        {
+            self.stale.store(true, Ordering::Relaxed);
+            let row = self
+                .fallback
+                .as_ref()
+                .ok_or_else(|| error("cleared stage context"))?
+                .call1(py, (t, state))?;
+            return crate::force_context::fixed_from_py(row.bind(py), "stage inputs");
+        }
+        if !t.is_finite() || state.iter().any(|x| !x.is_finite()) {
+            return Err(error("stage state and time must be finite"));
+        }
+        let geometry = self.geometry.as_ref().and_then(|g| g.at(py, t));
+        let mut row = if let Some(item) = &geometry {
+            let mut row = [0.; 19];
+            row[..9].copy_from_slice(&item[1..10]);
+            row[13..19].copy_from_slice(&item[10..16]);
+            row
+        } else {
+            self.time_row(py, t)?
+        };
         let position = [state[0], state[1], state[2]];
         if self.codes.contains(&2) {
             row[9] = match self.density_mode {
@@ -560,7 +880,11 @@ impl NativeStageContext {
                 )
                 .map_err(error)?,
                 _ => {
-                    let rot = self.frames[2].rotation(py, self.native.as_ref(), t)?;
+                    let rot = if let Some(item) = &geometry {
+                        item[16..25].try_into().unwrap()
+                    } else {
+                        self.frames[2].rotation(py, self.native.as_ref(), t)?
+                    };
                     let fixed = mv(&rot, position);
                     let coords = if self.geodetic {
                         let [lat, lon, alt] =
@@ -584,23 +908,38 @@ impl NativeStageContext {
                         .density_callback
                         .as_ref()
                         .ok_or_else(|| error("density callback required"))?;
-                    let prepared_density = if let Some((drivers, _lst, solar)) =
+                    let prepared_density = if let Some((drivers, fixed_lst, solar)) =
                         &self.nrlmsise00_inputs
                     {
                         // The compatibility callback observes replaced owners and
                         // mutable Ap histories before any snapshot is consumed.
-                        let lst: Option<f64> = solar
-                            .as_ref()
-                            .unwrap()
-                            .call1(py, (t, coords[2], [row[13], row[14], row[15]], rot))?
-                            .extract(py)?;
+                        let lst = self.solar_time(
+                            py,
+                            solar.as_ref().unwrap(),
+                            *fixed_lst,
+                            t,
+                            coords[2],
+                            [row[13], row[14], row[15]],
+                            rot,
+                            geometry.as_ref().map(|item| item[43]),
+                        )?;
                         match lst {
                             Some(lst) => {
                                 let jd = self
                                     .fixed_jd
                                     .unwrap_or_else(|| self.jd.unwrap() + t / 86400.);
                                 let drivers: &[f64; 10] = drivers.as_slice().try_into().unwrap();
-                                match crate::nrlmsise00_stage::packet(jd, coords, lst, drivers) {
+                                let packet = if let Some(item) = &geometry {
+                                    Some(crate::nrlmsise00_stage::from_calendar(
+                                        [item[44], item[45]],
+                                        coords,
+                                        lst,
+                                        drivers,
+                                    ))
+                                } else {
+                                    crate::nrlmsise00_stage::packet(jd, coords, lst, drivers)
+                                };
+                                match packet {
                                     Some(values) => Some(
                                         crate::nrlmsise00_native::density(values).map_err(error)?,
                                     ),
@@ -644,15 +983,26 @@ impl NativeStageContext {
                 )
                 .map_err(error)?
             } else {
-                let rot = self.frames[1].rotation(py, self.native.as_ref(), t)?;
-                let dr = self.frames[1].derivative(py, self.native.as_ref(), t)?;
+                let rot = if let Some(item) = &geometry {
+                    item[25..34].try_into().unwrap()
+                } else {
+                    self.frames[1].rotation(py, self.native.as_ref(), t)?
+                };
+                let dr = if let Some(item) = &geometry {
+                    item[34..43].try_into().unwrap()
+                } else {
+                    self.frames[1].derivative(py, self.native.as_ref(), t)?
+                };
                 let vel = mv(&rot, [state[3], state[4], state[5]]);
                 let rate = mv(&dr, position);
                 mtv(&rot, std::array::from_fn(|a| vel[a] + rate[a]))
             };
             row[10..13].copy_from_slice(&relative);
         }
-        if !body_forces && self.density_body_inputs {
+        if self.density_body_inputs
+            && !self.precision_body_inputs
+            && !self.codes.iter().any(|x| matches!(x, 3 | 4 | 5))
+        {
             // Preserve the public stage row for a drag-only plan.
             row[13..19].fill(0.);
         }
@@ -660,6 +1010,305 @@ impl NativeStageContext {
     }
     pub(crate) fn prepare(&self, py: Python<'_>, t: f64, state: [f64; 6]) -> PyResult<StageInputs> {
         StageInputs::from_flat(self.flat(py, t, state)?).map_err(error)
+    }
+}
+
+/// Only the common tide row is time-only. The base stage (including density)
+/// always runs, even at two consecutive RK stages with identical times.
+#[pyclass]
+struct TideStages {
+    batch: Option<TideBatch>,
+    base: Option<Py<NativeStageContext>>,
+    geometry: Option<Py<PyAny>>,
+    fallback: Option<Py<PyAny>>,
+    codes: Vec<u8>,
+    empty: [f64; STAGE_WIDTH],
+    solid: bool,
+    hide_bodies: bool,
+    previous: Option<Mutex<Option<(u64, [f64; STAGE_WIDTH])>>>,
+}
+
+// One bounded block per history. Index arithmetic is only a hint; even
+// a one-ulp difference in the actual integrator clock takes the scalar path.
+struct TideBatch {
+    start: f64,
+    spacing: f64,
+    count: usize,
+    prepare: Py<PyAny>,
+    block: Mutex<(usize, Vec<[f64; STAGE_WIDTH]>)>,
+    disabled: AtomicBool,
+}
+
+impl TideBatch {
+    fn at(
+        &self,
+        py: Python<'_>,
+        base: &NativeStageContext,
+        solid: bool,
+        t: f64,
+        current: &[f64],
+    ) -> PyResult<Option<[f64; STAGE_WIDTH]>> {
+        let i = ((t - self.start) / self.spacing).round() as usize;
+        let epoch = |j: usize| self.start + j as f64 * self.spacing;
+        if self.disabled.load(Ordering::Relaxed) || i >= self.count || epoch(i).to_bits() != t.to_bits() {
+            return Ok(None);
+        }
+        {
+            let (first, rows) = &*self.block.lock().unwrap();
+            if let Some(row) = i.checked_sub(*first).and_then(|j| rows.get(j)) {
+                return Ok(Some(*row));
+            }
+        }
+        const BLOCK: usize = 1024;
+        let end = self.count.min(i.saturating_add(BLOCK));
+        let mut bytes = Vec::with_capacity((end - i) * 7 * 8);
+        for j in i..end {
+            let time = epoch(j);
+            let (sun, moon) = if !solid {
+                ([0.; 3], [0.; 3])
+            } else if j == i {
+                // The base stage already resolved the first epoch.
+                (current[..3].try_into().unwrap(), current[3..].try_into().unwrap())
+            } else if let Some(item) = base.geometry.as_ref().and_then(|g| g.at(py, time)) {
+                (item[10..13].try_into().unwrap(), item[13..16].try_into().unwrap())
+            } else {
+                // Defer coverage errors until the integrator actually visits
+                // the epoch, preserving the ordinary stage error order.
+                let Ok(bodies) = base.de440_bodies(py, time) else {
+                    break;
+                };
+                // Share these exact DE440 samples with later base stages.
+                // The cache belongs to this pinned native context.
+                base.bodies.lock().unwrap().put(time, bodies, BLOCK);
+                bodies
+            };
+            for x in [time].into_iter().chain(sun).chain(moon) {
+                bytes.extend_from_slice(&x.to_ne_bytes());
+            }
+        }
+        if bytes.is_empty() {
+            return Ok(None);
+        }
+        let result = self.prepare.call1(py, (PyBytes::new(py, &bytes),))?;
+        if result.is_none(py) {
+            self.disabled.store(true, Ordering::Relaxed);
+            return Ok(None);
+        }
+        let raw = result.bind(py).cast::<PyBytes>()?.as_bytes();
+        if raw.len() != bytes.len() / 7 * STAGE_WIDTH {
+            return Err(error("invalid tide block dimensions"));
+        }
+        let rows: Vec<_> = raw
+            .chunks_exact(STAGE_WIDTH * 8)
+            .map(|chunk| {
+                std::array::from_fn(|k| {
+                    f64::from_ne_bytes(chunk[k * 8..k * 8 + 8].try_into().unwrap())
+                })
+            })
+            .collect();
+        let row = rows[0];
+        *self.block.lock().unwrap() = (i, rows);
+        Ok(Some(row))
+    }
+}
+
+#[pymethods]
+impl TideStages {
+    /// Active steps have no immutable history snapshot. Query the live
+    /// frame and radius even at matching K2/K3 times.
+    fn _use_live_geometry(&mut self) {
+        self.previous = None;
+    }
+
+    fn _set_tide_batch(
+        &mut self,
+        start: f64,
+        spacing: f64,
+        count: usize,
+        prepare: Py<PyAny>,
+    ) -> PyResult<()> {
+        if !start.is_finite() || !spacing.is_finite() || spacing <= 0. || count == 0 {
+            return Err(error("invalid tide epoch grid"));
+        }
+        self.batch = Some(TideBatch {
+            start, spacing, count, prepare,
+            block: Mutex::new((0, Vec::new())),
+            disabled: AtomicBool::new(false),
+        });
+        Ok(())
+    }
+
+    fn __call__(&self, py: Python<'_>, t: f64, state: Vec<f64>) -> PyResult<Vec<f64>> {
+        let state = state.try_into().map_err(|_| error("stage state must have six values"))?;
+        self.values(py, t, state)
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        visit.call(&self.base)?;
+        if let Some(batch) = &self.batch {
+            visit.call(&batch.prepare)?;
+        }
+        visit.call(&self.geometry)?;
+        visit.call(&self.fallback)
+    }
+
+    fn __clear__(&mut self) {
+        self.base = None;
+        self.geometry = None;
+        self.batch = None;
+        self.fallback = None;
+    }
+}
+
+// Keep the Python callback's flat layout and the native representation
+// on the same resource, validation and stage evaluation path.
+enum TideRows {
+    Native([f64; 19], [f64; STAGE_WIDTH]),
+    Fallback(Vec<f64>),
+}
+
+impl TideStages {
+    fn rows(&self, py: Python<'_>, t: f64, state: [f64; 6]) -> PyResult<TideRows> {
+        let (Some(base), Some(geometry), Some(fallback)) = (&self.base, &self.geometry, &self.fallback) else {
+            return Err(error("cleared tide stage context"));
+        };
+        let base = base.borrow(py);
+        let mut row = base.flat(py, t, state)?;
+        if base.stale.load(Ordering::Relaxed) || (self.solid &&
+            row[13..].chunks_exact(3).any(|v| v.iter().all(|&x| x == 0.0))) {
+            return fallback.call1(py, (t, row.to_vec()))?.extract(py).map(TideRows::Fallback);
+        }
+        // Never hold a lock while entering Python.
+        let previous = self.previous.as_ref().and_then(|cache| *cache.lock().unwrap());
+        let tide = if let Some((_, tide)) = previous.filter(|(key, _)| t != 0. && *key == t.to_bits()) {
+            tide
+        } else {
+            let prepared = match &self.batch {
+                Some(batch) => batch.at(py, &base, self.solid, t, &row[13..])?,
+                None => None,
+            };
+            let tide = if let Some(tide) = prepared {
+                tide
+            } else {
+                let values = geometry.call1(py, (t, row[13..].to_vec()))?;
+                crate::force_context::fixed_from_py(values.bind(py), "tide stage")?
+            };
+            if let Some(cache) = &self.previous {
+                *cache.lock().unwrap() = Some((t.to_bits(), tide));
+            }
+            tide
+        };
+        if self.hide_bodies {
+            row[13..].fill(0.);
+        }
+        Ok(TideRows::Native(row, tide))
+    }
+
+    fn precision_rows<'a>(&'a self, tide: &'a [f64; STAGE_WIDTH])
+        -> impl Iterator<Item = [f64; STAGE_WIDTH]> + 'a
+    {
+        self.codes.iter().map(move |&code| match code {
+            SCHWARZSCHILD => self.empty,
+            SOLID => *tide,
+            OCEAN => {
+                let mut ocean = *tide;
+                ocean[9..15].fill(0.);
+                ocean
+            }
+            _ => unreachable!(),
+        })
+    }
+
+    fn prepare(&self, py: Python<'_>, t: f64, state: [f64; 6]) -> PyResult<StageInputs> {
+        match self.rows(py, t, state)? {
+            TideRows::Fallback(values) => StageInputs::from_values(values).map_err(error),
+            TideRows::Native(row, tide) => {
+                let mut stage = StageInputs::from_flat(row).map_err(error)?;
+                stage.precision.reserve(self.codes.len());
+                for values in self.precision_rows(&tide) {
+                    let force = crate::precision_plan::PrecisionStage::from_flat(&values);
+                    stage.precision.push(force.map_err(error)?);
+                }
+                Ok(stage)
+            }
+        }
+    }
+
+    fn values(&self, py: Python<'_>, t: f64, state: [f64; 6]) -> PyResult<Vec<f64>> {
+        match self.rows(py, t, state)? {
+            TideRows::Fallback(values) => Ok(values),
+            TideRows::Native(row, tide) => {
+                let mut values = Vec::with_capacity(19 + STAGE_WIDTH * self.codes.len());
+                values.extend(row);
+                values.extend(self.precision_rows(&tide).flatten());
+                Ok(values)
+            }
+        }
+    }
+}
+
+/// Append the elapsed epoch to the existing precision layout only on opt-in
+/// plans. The ordinary native stage still uses its original 19 columns.
+#[pyclass(name = "ONPPlanetStages")]
+struct PlanetStages {
+    base: Option<Py<PyAny>>,
+}
+
+#[pymethods]
+impl PlanetStages {
+    #[new]
+    fn new(base: Option<Py<PyAny>>) -> Self {
+        Self { base }
+    }
+
+    fn __traverse__(&self, visit: PyVisit<'_>) -> Result<(), PyTraverseError> {
+        if let Some(base) = &self.base { visit.call(base)?; }
+        Ok(())
+    }
+
+    fn __clear__(&mut self) {
+        self.base = None;
+    }
+}
+
+fn append_planets(stage: &mut StageInputs, t: f64) -> PyResult<()> {
+    let mut row = [0.; STAGE_WIDTH];
+    row[19] = t;
+    stage
+        .precision
+        .push(crate::precision_plan::PrecisionStage::from_flat(&row).map_err(error)?);
+    Ok(())
+}
+
+// Resolve the built-in stage layout once for the entire fixed segment.
+// Borrow only final native classes. Custom owners and immutable tables
+// continue through the ordinary per-call validation and dispatch.
+pub(crate) fn fixed_stages<'py>(
+    py: Python<'py>,
+    callback: &'py Py<PyAny>,
+) -> impl Fn(f64, [f64; 6]) -> PyResult<StageInputs> + 'py {
+    let planets = callback.bind(py).extract::<PyRef<'py, PlanetStages>>().ok();
+    let base = planets
+        .as_ref()
+        .and_then(|p| p.base.as_ref())
+        .unwrap_or(callback);
+    let tides = base.bind(py).extract::<PyRef<'py, TideStages>>().ok();
+    let native = base
+        .bind(py)
+        .extract::<PyRef<'py, NativeStageContext>>()
+        .ok();
+    move |t, state| {
+        let mut stage = if let Some(owner) = &tides {
+            owner.prepare(py, t, state)?
+        } else if let Some(owner) = &native {
+            owner.prepare(py, t, state)?
+        } else {
+            return prepare(py, callback, t, state);
+        };
+        if planets.is_some() {
+            append_planets(&mut stage, t)?;
+        }
+        Ok(stage)
     }
 }
 
@@ -679,6 +1328,17 @@ pub(crate) fn prepare(
             .bind(py)
             .extract::<PyRef<'_, NativeStageContext>>()?;
         native.prepare(py, t, state)
+    } else if callback.bind(py).is_instance_of::<TideStages>() {
+        let tides = callback.bind(py).extract::<PyRef<'_, TideStages>>()?;
+        tides.prepare(py, t, state)
+    } else if callback.bind(py).is_instance_of::<PlanetStages>() {
+        let owner = callback.bind(py).extract::<PyRef<'_, PlanetStages>>()?;
+        let mut stage = match &owner.base {
+            Some(base) => prepare(py, base, t, state)?,
+            None => StageInputs::from_flat([0.; 19]).map_err(error)?,
+        };
+        append_planets(&mut stage, t)?;
+        Ok(stage)
     } else {
         let values = callback.call1(py, (t, state))?;
         if values.bind(py).len()? == 19 {
@@ -786,5 +1446,6 @@ impl ImmutableStageTable {
 
 pub(crate) fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<NativeStageContext>()?;
+    module.add_class::<PlanetStages>()?;
     module.add_class::<ImmutableStageTable>()
 }

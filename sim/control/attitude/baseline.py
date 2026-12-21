@@ -37,6 +37,10 @@ class QuaternionPDController(Controller):
         self.kp = require_finite_scalar(self.kp, "kp")
         self.kd = require_finite_scalar(self.kd, "kd")
         self.max_torque_nm = require_finite_scalar(self.max_torque_nm, "max_torque_nm", allow_positive_inf=True)
+        if self.kp < 0.0 or self.kd < 0.0:
+            raise ValueError("kp and kd must be non-negative.")
+        if self.max_torque_nm < 0.0:
+            raise ValueError("max_torque_nm must be non-negative.")
         self.desired_attitude_quat_bn = _normalize_quaternion(np.array(self.desired_attitude_quat_bn, dtype=float))
 
     def set_target(self, desired_attitude_quat_bn: np.ndarray) -> None:
@@ -139,6 +143,8 @@ class ReactionWheelPDController(Controller):
                 "max_body_torque_nm",
                 allow_positive_inf=True,
             )
+            if self.max_body_torque_nm < 0.0:
+                raise ValueError("max_body_torque_nm must be non-negative.")
 
         self._allocation = np.linalg.pinv(G)
         self._wheel_axes_3xn = G
@@ -286,7 +292,15 @@ class ReactionWheelPIDController(ReactionWheelPDController):
 
         torque_body_cmd = -(self._kp * q_err[1:4]) - (self._kd * w_err) - (self._ki * candidate_i)
         wheel_torque_unsat = self._allocate_wheel_torque(torque_body_cmd)
-        saturated = bool(np.any(np.abs(wheel_torque_unsat) > self._wheel_limits_nm + 1e-12))
+        wheel_torque_feasible = np.clip(wheel_torque_unsat, self._wheel_limits_lower_nm, self._wheel_limits_nm)
+        body_torque_before_limit = -(self._wheel_axes_3xn @ wheel_torque_feasible)
+        body_saturated = bool(
+            self.max_body_torque_nm is not None
+            and np.linalg.norm(body_torque_before_limit) > float(self.max_body_torque_nm) + 1e-12
+        )
+        saturated = bool(
+            np.any(np.abs(wheel_torque_unsat) > self._wheel_limits_nm + 1e-12) or body_saturated
+        )
 
         if saturated and dt > 0.0:
             # Conditional integration anti-windup: skip I-term update while saturated.
@@ -424,6 +438,8 @@ class SmallAngleLQRController(Controller):
                 "max_body_torque_nm",
                 allow_positive_inf=True,
             )
+            if self.max_body_torque_nm < 0.0:
+                raise ValueError("max_body_torque_nm must be non-negative.")
 
         A = np.block(
             [

@@ -90,6 +90,13 @@ from sim.utils.quaternion import (
     quaternion_to_dcm_bn,
 )
 
+_EXACT_INTERVAL_HARDWARE_TYPES = (
+    AerodynamicEffectorHardware,
+    CmgHardware,
+    IdealWrenchHardware,
+    ReactionWheelHardware,
+)
+
 
 @dataclass(frozen=True, slots=True)
 class SatellitePhysicalCommand:
@@ -178,6 +185,10 @@ _TASK_RELEASING_INPUT_KINDS = frozenset(
         InputKind.MODELED_FAULT_INDICATION,
     }
 )
+
+
+_ZERO_SENSOR_VECTOR = np.zeros(3, dtype=float)
+_ZERO_SENSOR_VECTOR.flags.writeable = False
 
 
 class SatelliteFlightSoftwareRuntime:
@@ -409,7 +420,9 @@ class SatelliteFlightSoftwareRuntime:
         sensor_due = self._next_sensor_ns <= onboard_start_ns
         missed_task_releases = (onboard_start_ns - self._next_task_ns) // self.task_period_ns if task_due else 0
         missed_sensor_releases = (onboard_start_ns - self._next_sensor_ns) // self.sensor_period_ns if sensor_due else 0
-        requested_due = any(value <= onboard_start_ns for value in self._requested_release_ns)
+        requested_due = bool(self._requested_release_ns) and any(
+            value <= onboard_start_ns for value in self._requested_release_ns
+        )
         if (
             task_due
             or sensor_due
@@ -438,7 +451,10 @@ class SatelliteFlightSoftwareRuntime:
                 docking_measurement=docking_measurement,
                 release_reasons=release_reasons,
             )
-            self._requested_release_ns = {value for value in self._requested_release_ns if value > onboard_start_ns}
+            # A stack can add future requests during _invoke. Only a release
+            # already due at this boundary needs to be removed.
+            if requested_due:
+                self._requested_release_ns = {value for value in self._requested_release_ns if value > onboard_start_ns}
             if publisher_due:
                 self._publisher_poll_requested_ns = None
             if task_due:
@@ -497,9 +513,21 @@ class SatelliteFlightSoftwareRuntime:
         start_time_ns: int,
         end_time_ns: int,
         world_truth: Mapping[str, StateTruth] | None = None,
+        duration_s: float | None = None,
     ) -> SatellitePhysicalCommand:
         if end_time_ns < start_time_ns:
             raise ValueError("physical interval must be nonnegative")
+        # The owner may supply an exact fractional interval when both runtime
+        # endpoints quantize to one onboard tick. Hardware receives the
+        # representable tick endpoints plus the exact owner duration when its
+        # state evolves over the interval; budgets use that same duration.
+        interval_s = (
+            (end_time_ns - start_time_ns) / 1.0e9
+            if duration_s is None
+            else float(duration_s)
+        )
+        if not np.isfinite(interval_s) or interval_s < 0.0:
+            raise ValueError("duration_s must be finite and nonnegative")
         self.prepare_interval(truth, start_time_ns=start_time_ns, world_truth=world_truth)
         at = self.clock_tag(start_time_ns)
         realization_records: list[tuple[object, ActuatorRealization]] = []
@@ -513,6 +541,13 @@ class SatelliteFlightSoftwareRuntime:
                     end_time_ns=end_time_ns,
                     attitude_quat_bn=tuple(float(value) for value in truth.attitude_quat_bn),
                 )
+            elif isinstance(hardware, _EXACT_INTERVAL_HARDWARE_TYPES):
+                realization = hardware.advance(
+                    demand,
+                    start_time_ns=start_time_ns,
+                    end_time_ns=end_time_ns,
+                    duration_s=interval_s,
+                )
             else:
                 realization = hardware.advance(demand, start_time_ns=start_time_ns, end_time_ns=end_time_ns)
             realization_records.append((hardware, realization))
@@ -520,20 +555,18 @@ class SatelliteFlightSoftwareRuntime:
                 positions.append((actuator_id, float(hardware.position)))
 
         force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
-        if self.max_delta_v_m_s is not None and end_time_ns > start_time_ns:
-            dt_s = (end_time_ns - start_time_ns) / 1.0e9
+        if self.max_delta_v_m_s is not None and interval_s > 0.0:
             mass_kg = max(float(truth.mass_kg), 1.0e-12)
             dcm_bn = self._quaternion_to_dcm_bn(np.asarray(truth.attitude_quat_bn, dtype=float))
-            requested_delta_v = float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * dt_s
+            requested_delta_v = float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * interval_s
             remaining = max(float(self.max_delta_v_m_s) - self.used_delta_v_m_s, 0.0)
             scale = 1.0 if requested_delta_v <= remaining or requested_delta_v <= 0.0 else remaining / requested_delta_v
             if scale < 1.0:
                 realization_records = _scale_translational_realizations(realization_records, scale)
                 force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
-        if end_time_ns > start_time_ns and mass_flow_kg_s > 0.0:
-            dt_s = (end_time_ns - start_time_ns) / 1.0e9
+        if interval_s > 0.0 and mass_flow_kg_s > 0.0:
             available_mass_kg = max(float(truth.mass_kg) - self.dry_mass_kg, 0.0)
-            requested_mass_kg = mass_flow_kg_s * dt_s
+            requested_mass_kg = mass_flow_kg_s * interval_s
             fuel_scale = min(1.0, available_mass_kg / requested_mass_kg) if requested_mass_kg > 0.0 else 1.0
             if fuel_scale < 1.0:
                 realization_records = _scale_translational_realizations(
@@ -542,11 +575,10 @@ class SatelliteFlightSoftwareRuntime:
                     propellant_only=True,
                 )
                 force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
-        if self.max_delta_v_m_s is not None and end_time_ns > start_time_ns:
-            dt_s = (end_time_ns - start_time_ns) / 1.0e9
+        if self.max_delta_v_m_s is not None and interval_s > 0.0:
             mass_kg = max(float(truth.mass_kg), 1.0e-12)
             dcm_bn = self._quaternion_to_dcm_bn(np.asarray(truth.attitude_quat_bn, dtype=float))
-            self.used_delta_v_m_s += float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * dt_s
+            self.used_delta_v_m_s += float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * interval_s
         _synchronize_stateful_realizations(realization_records)
         realizations = [item for _, item in realization_records]
         telemetry_time = self.clock_tag(end_time_ns)
@@ -1127,11 +1159,19 @@ class SatelliteFlightSoftwareRuntime:
         return InputEvent(packet_id, InputKind.MEASUREMENT, now, now, Quality(DataValidity.VALID), measurement)
 
     def _measured_own_state_event(self, truth: StateTruth, now: ClockTag) -> InputEvent:
+        # The common zero-error configuration still emits the same three
+        # measurement packets.  Reuse immutable zero vectors for the repeated
+        # parameter expansion, while retaining every RNG call in the common
+        # path so later sensor-error changes and generator state remain exact.
+        if not self.sensor_error:
+            zero = _ZERO_SENSOR_VECTOR
+            position_sigma = velocity_sigma = position_bias = velocity_bias = zero
+        else:
+            position_sigma = _expand3(self.sensor_error.get("pos_sigma_km", 0.0)) * 1.0e3
+            velocity_sigma = _expand3(self.sensor_error.get("vel_sigma_km_s", 0.0)) * 1.0e3
+            position_bias = _expand3(self.sensor_error.get("pos_bias_km", 0.0)) * 1.0e3
+            velocity_bias = _expand3(self.sensor_error.get("vel_bias_km_s", 0.0)) * 1.0e3
         events: list[InputEvent] = []
-        position_sigma = _expand3(self.sensor_error.get("pos_sigma_km", 0.0)) * 1.0e3
-        velocity_sigma = _expand3(self.sensor_error.get("vel_sigma_km_s", 0.0)) * 1.0e3
-        position_bias = _expand3(self.sensor_error.get("pos_bias_km", 0.0)) * 1.0e3
-        velocity_bias = _expand3(self.sensor_error.get("vel_bias_km_s", 0.0)) * 1.0e3
         position_m = np.asarray(truth.position_eci_km, dtype=float) * 1.0e3
         velocity_m_s = np.asarray(truth.velocity_eci_km_s, dtype=float) * 1.0e3
         gnss = GnssOwnStateMeasurement(
@@ -1141,7 +1181,7 @@ class SatelliteFlightSoftwareRuntime:
             ),
         )
         events.append(self._measurement_input("gnss", gnss, now, self.inertial_frame))
-        omega_sigma = _expand3(self.sensor_error.get("omega_sigma_rad_s", 0.0))
+        omega_sigma = _expand3(self.sensor_error.get("omega_sigma_rad_s", 0.0)) if self.sensor_error else _ZERO_SENSOR_VECTOR
         gyro = GyroMeasurement(
             tuple(
                 float(value)
@@ -1151,7 +1191,7 @@ class SatelliteFlightSoftwareRuntime:
         )
         events.append(self._measurement_input("gyro", gyro, now, self.body_frame))
         quaternion = np.asarray(truth.attitude_quat_bn, dtype=float)
-        quaternion_sigma = _expand3(self.sensor_error.get("quat_sigma", 0.0))
+        quaternion_sigma = _expand3(self.sensor_error.get("quat_sigma", 0.0)) if self.sensor_error else _ZERO_SENSOR_VECTOR
         if np.any(quaternion_sigma > 0.0):
             delta = self._sensor_rng.normal(0.0, quaternion_sigma)
             quaternion = normalize_quaternion(

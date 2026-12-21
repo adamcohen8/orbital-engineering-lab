@@ -1614,7 +1614,10 @@ def _validate_covariance(covariance: OemCovariance) -> None:
     if covariance.ref_frame is not None and not str(covariance.ref_frame).strip():
         raise CcsdsOemError("COV_REF_FRAME must not be empty when supplied.")
     _parse_epoch(covariance.epoch, label="covariance EPOCH")
-    matrix = np.asarray(covariance.matrix, dtype=float)
+    try:
+        matrix = np.asarray(covariance.matrix, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CcsdsOemError("OEM covariance must be a finite 6x6 matrix.") from exc
     if matrix.shape != (6, 6) or not np.all(np.isfinite(matrix)):
         raise CcsdsOemError("OEM covariance must be a finite 6x6 matrix.")
     scale = float(np.max(np.abs(matrix)))

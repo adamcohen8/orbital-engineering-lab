@@ -352,7 +352,9 @@ class _SatelliteStepper:
         start_interval_ns = int(round(float(t_s) * 1.0e9))
         final_interval_ns = int(round(float(t_next) * 1.0e9))
         current_ns = start_interval_ns
-        interval_s = max(float(t_next) - float(t_s), 1.0e-12)
+        interval_s = float(t_next) - float(t_s)
+        if interval_s <= 0.0:
+            raise RuntimeError("satellite step requires a positive owner-clock interval")
         tr_inner = initial_truth
         accel_time_integral = e.zero3.copy()
         torque_time_integral = e.zero3.copy()
@@ -370,16 +372,25 @@ class _SatelliteStepper:
         substep_ns = max(1, int(round(float(e.sim_substep_s) * 1.0e9)))
         resource_dynamics = isinstance(agent.dynamics, OrbitalAttitudeDynamics) and agent.dynamics.resource_model is not None
         batch = _ResourceRecordBatch() if resource_dynamics else None
-        while current_ns < final_interval_ns:
-            start_ns = current_ns
-            maximum_end_ns = min(start_ns + substep_ns, final_interval_ns)
-            control_available_ns = (
-                None
-                if agent.control_available_time_s is None
-                else int(round(float(agent.control_available_time_s) * 1.0e9))
-            )
-            if control_available_ns is not None and start_ns < control_available_ns <= maximum_end_ns:
-                maximum_end_ns = control_available_ns
+
+        control_available_ns = (
+            None
+            if agent.control_available_time_s is None
+            else int(np.ceil(float(agent.control_available_time_s) * 1.0e9))
+        )
+        control_available_s = (
+            None if agent.control_available_time_s is None else float(agent.control_available_time_s)
+        )
+
+        zero_physical = SatellitePhysicalCommand(
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0),
+            0.0,
+            (),
+        )
+
+        def _world_truth_at(target_ns: int, own_truth: StateTruth) -> dict[str, StateTruth]:
             forecast_dynamics_by_object = getattr(
                 e,
                 "_forecast_dynamics_by_object",
@@ -389,51 +400,21 @@ class _SatelliteStepper:
                 forecast_dynamics_by_object = {
                     object_id: runtime.dynamics for object_id, runtime in e.agents.items()
                 }
-            world_truth_inner = _retime_decision_truth(
+            return _retime_decision_truth(
                 world_truth_decision,
                 source_time_s=t_s,
-                target_time_s=start_ns / 1.0e9,
+                target_time_s=target_ns / 1.0e9,
                 own_id=aid,
-                own_truth=tr_inner,
+                own_truth=own_truth,
                 dynamics_by_object=forecast_dynamics_by_object,
                 environment=env_inner,
                 forecast_cache=getattr(e, "_forecast_truth_cache", None),
             )
-            runtime.prepare_interval(
-                tr_inner,
-                start_time_ns=start_ns,
-                world_truth=world_truth_inner,
-            )
-            end_ns = runtime.next_hard_boundary_ns(
-                after_time_ns=start_ns,
-                before_time_ns=maximum_end_ns,
-            )
-            h = (end_ns - start_ns) / 1.0e9
-            if resource_dynamics:
-                # Keep resource schedule lookups on the scheduler's boundaries
-                # and use the exact simulation sample epoch at the final one.
-                end_s = t_next if end_ns == final_interval_ns else end_ns / 1.0e9
-                h = end_s - tr_inner.t_s
-            if h <= 0.0:
-                raise RuntimeError("satellite event scheduler produced a nonpositive interval")
-            if control_available_ns is not None and start_ns < control_available_ns:
-                # Initialization delay is a physical command inhibit.  The
-                # onboard clock and tasks may run, but no queued command can
-                # reach hardware until the declared availability boundary.
-                physical = SatellitePhysicalCommand(
-                    (0.0, 0.0, 0.0),
-                    (0.0, 0.0, 0.0),
-                    (0.0, 0.0, 0.0),
-                    0.0,
-                    (),
-                )
-            else:
-                physical = runtime.command_interval(
-                    tr_inner,
-                    start_time_ns=start_ns,
-                    end_time_ns=end_ns,
-                    world_truth=world_truth_inner,
-                )
+
+        def _integrate_physical(physical: SatellitePhysicalCommand, h: float) -> None:
+            nonlocal tr_inner, accel_time_integral, torque_time_integral
+            nonlocal step_delta_v_m_s, step_max_accel_km_s2, burned_this_step
+
             c_bn_start = quaternion_to_dcm_bn(np.asarray(tr_inner.attitude_quat_bn, dtype=float))
             total_force_start_eci = np.asarray(physical.force_eci_n, dtype=float) + c_bn_start.T @ np.asarray(
                 physical.force_body_n,
@@ -464,6 +445,105 @@ class _SatelliteStepper:
             step_delta_v_m_s += accel_mag * h * 1.0e3
             step_max_accel_km_s2 = max(step_max_accel_km_s2, accel_mag)
             burned_this_step = burned_this_step or accel_mag > 1.0e-15
+
+        def _advance_segment(
+            start_ns: int,
+            end_ns: int,
+            *,
+            reaches_owner_end: bool,
+            world_truth_inner: dict[str, StateTruth],
+        ) -> None:
+            """Realize one runtime segment and advance by its owner-clock duration.
+
+            The onboard adapter is quantized to integer nanoseconds, whereas
+            the owner timeline can end between onboard ticks.  Runtime ticks
+            therefore select the command/release boundary; the final segment
+            always consumes the exact remaining owner duration.  If both
+            owner endpoints quantize to one tick, ``start_ns == end_ns`` is a
+            read at that representable boundary, not a zero-duration physics
+            step.  The dynamics update below still uses the positive owner
+            duration, so no physical time is lost.
+            """
+
+            end_s = float(t_next) if reaches_owner_end else end_ns / 1.0e9
+            h = end_s - float(tr_inner.t_s)
+            if h <= 0.0:
+                raise RuntimeError("satellite runtime segment produced a nonpositive owner interval")
+            if control_available_s is not None and float(tr_inner.t_s) < control_available_s:
+                # Initialization delay is an owner-clock boundary.  Rounded
+                # runtime ticks may lie on either side of it, so never expose
+                # a queued command before the exact declared availability.
+                if end_s <= control_available_s:
+                    _integrate_physical(zero_physical, h)
+                    return
+                # The exact owner boundary may round above the final runtime
+                # tick (for example, 1.1 ns in a 1.2 ns interval).  Use the
+                # final representable tick only to look up the already queued
+                # demand; the exact owner split below keeps all physical
+                # service inhibited through control_available_s.
+                query_ns = min(max(start_ns, control_available_ns or start_ns), end_ns)
+                inhibited_h = control_available_s - float(tr_inner.t_s)
+                if inhibited_h > 0.0:
+                    _integrate_physical(zero_physical, inhibited_h)
+                active_h = end_s - float(tr_inner.t_s)
+                if active_h <= 0.0:
+                    return
+                active_world_truth = _world_truth_at(query_ns, tr_inner)
+                runtime.prepare_interval(
+                    tr_inner,
+                    start_time_ns=query_ns,
+                    world_truth=active_world_truth,
+                )
+                physical = runtime.command_interval(
+                    tr_inner,
+                    start_time_ns=query_ns,
+                    end_time_ns=end_ns,
+                    world_truth=active_world_truth,
+                    duration_s=active_h,
+                )
+                _integrate_physical(physical, active_h)
+                return
+            physical = runtime.command_interval(
+                tr_inner,
+                start_time_ns=start_ns,
+                end_time_ns=end_ns,
+                world_truth=world_truth_inner,
+                duration_s=h,
+            )
+            _integrate_physical(physical, h)
+
+        first_segment = True
+        while first_segment or current_ns < final_interval_ns:
+            first_segment = False
+            start_ns = current_ns
+            world_truth_inner = _world_truth_at(start_ns, tr_inner)
+            runtime.prepare_interval(
+                tr_inner,
+                start_time_ns=start_ns,
+                world_truth=world_truth_inner,
+            )
+            collapsed_owner_interval = final_interval_ns <= start_interval_ns
+            if collapsed_owner_interval:
+                # Both owner endpoints map to the same onboard tick.  This is
+                # a boundary read; the exact owner duration is supplied to the
+                # physical budget gate and the dynamics update below.
+                end_ns = start_ns
+                reaches_owner_end = True
+            else:
+                maximum_end_ns = min(start_ns + substep_ns, final_interval_ns)
+                if control_available_ns is not None and start_ns < control_available_ns <= maximum_end_ns:
+                    maximum_end_ns = control_available_ns
+                end_ns = runtime.next_hard_boundary_ns(
+                    after_time_ns=start_ns,
+                    before_time_ns=maximum_end_ns,
+                )
+                reaches_owner_end = end_ns == final_interval_ns
+            _advance_segment(
+                start_ns,
+                end_ns,
+                reaches_owner_end=reaches_owner_end,
+                world_truth_inner=world_truth_inner,
+            )
             current_ns = end_ns
         if batch is not None:
             batch.publish(tr_inner)

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from sim.dynamics.orbit.eclipse import srp_shadow_factor
-from sim.dynamics.orbit.epoch import AU_KM, resolve_sun_moon_positions
+from sim.dynamics.orbit.epoch import AU_KM, resolve_sun_position_eci_km
 
 
 def ecom2_acceleration(state, sun_eci_km, coefficients_km_s2):
@@ -54,5 +54,5 @@ class ECOM2Radiation:
         object.__setattr__(self, "coefficients_km_s2", tuple(map(float, c)))
 
     def __call__(self, t_s, state, env, ctx):
-        sun, _ = resolve_sun_moon_positions(env, t_s)
+        sun = resolve_sun_position_eci_km(env, t_s)
         return ecom2_acceleration(state, sun, self.coefficients_km_s2)

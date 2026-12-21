@@ -7,7 +7,7 @@ available explicitly through `numeric_backend: python`. Trainer uses
 `--backend python` for its complete Python path. A missing native wheel or an
 unsupported explicitly selected Rust path is an error, not a model substitution.
 
-The development core profile requires `oel-rust-orbit>=0.18.6,<0.19` and
+The development core profile requires `oel-rust-orbit>=0.18.7,<0.19` and
 `oel-rust-game>=0.5.1,<0.6`. Install compatible wheels for the host before
 installing from source, or use the matching signed offline release bundle
 when available. Native ABI tags alone do not establish runtime or physics
@@ -119,8 +119,10 @@ DE440 light ephemerides accelerate the mandatory Earth-Moon barycenter, Moon,
 and Sun Chebyshev evaluations in one no-fast-math kernel when the compact NPZ
 coefficient format is selected. The Sun/Moon-only path also performs UTC-to-TDB
 conversion and geocentric reduction inside that boundary. Callers that need
-only the geocentric Sun/Moon pair avoid constructing the complete position dictionary; optional planetary
-bodies and MAT-file coefficient sources retain the authoritative Python paths.
+only the geocentric Sun/Moon pair avoid constructing the complete position dictionary.
+[Optional planetary gravity](earth-planetary-gravity.md) uses a separate Rust
+force with compact DE440s coefficients. The direct plugin and MAT reader
+retain their existing Python implementations.
 Cannonball SRP similarly fuses spacecraft-to-Sun geometry, cylindrical or
 conical eclipse evaluation, pressure scaling, and acceleration into one
 no-fast-math kernel whenever the time-dependent environment has resolved a Sun

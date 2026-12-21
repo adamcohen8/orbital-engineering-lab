@@ -6,7 +6,7 @@ from unittest.mock import patch
 import numpy as np
 
 from sim.actuators.attitude import AttitudeActuator, ControlMomentGyroLimits, MagnetorquerLimits, ReactionWheelLimits
-from sim.control.attitude.baseline import QuaternionPDController, SmallAngleLQRController
+from sim.control.attitude.baseline import QuaternionPDController, ReactionWheelPDController, SmallAngleLQRController
 from sim.control.attitude.bdot_magnetorquer import MagnetorquerBdotController
 from sim.core.models import Command, StateTruth
 from sim.dynamics import model as dynamics_model_module
@@ -61,6 +61,14 @@ class TestControlActuationContracts(unittest.TestCase):
     def test_nonfinite_controller_and_actuator_configuration_fails_closed(self) -> None:
         with self.assertRaisesRegex(ValueError, "kp"):
             QuaternionPDController(kp=np.nan)
+        wheel_defaults = {"max_torque_nm": np.array([0.1]), "max_momentum_nms": np.array([1.0])}
+        for kwargs, field in (
+            ({"kp": -1.0}, "kp"),
+            ({"kd": -1.0}, "kd"),
+            ({"max_torque_nm": -1.0}, "max_torque_nm"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                QuaternionPDController(**kwargs)
         with self.assertRaisesRegex(ValueError, "inertia_kg_m2"):
             SmallAngleLQRController(
                 inertia_kg_m2=np.array([[np.nan, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]),
@@ -68,8 +76,38 @@ class TestControlActuationContracts(unittest.TestCase):
             )
         with self.assertRaisesRegex(ValueError, "gain"):
             MagnetorquerBdotController(gain=np.nan)
+        for kwargs, field in (
+            ({"gain": -1.0}, "gain"),
+            ({"max_torque_nm": -1.0}, "max_torque_nm"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                MagnetorquerBdotController(**kwargs)
+        with self.assertRaisesRegex(ValueError, "max_body_torque_nm"):
+            ReactionWheelPDController(
+                wheel_axes_body=np.eye(3),
+                wheel_torque_limits_nm=np.ones(3),
+                max_body_torque_nm=-1.0,
+                numeric_backend="python",
+            )
+        with self.assertRaisesRegex(ValueError, "max_body_torque_nm"):
+            SmallAngleLQRController(
+                inertia_kg_m2=np.eye(3), max_body_torque_nm=-1.0, numeric_backend="python"
+            )
         with self.assertRaisesRegex(ValueError, "max_torque_nm"):
             ReactionWheelLimits(max_torque_nm=np.array([np.nan]), max_momentum_nms=np.array([1.0]))
+        for kwargs, field in (
+            ({"max_torque_nm": np.array([-0.1])}, "max_torque_nm"),
+            ({"max_momentum_nms": np.array([-0.1])}, "max_momentum_nms"),
+            ({"max_speed_rad_s": np.array([-0.1])}, "max_speed_rad_s"),
+            ({"wheel_inertia_kg_m2": np.array([-0.1])}, "wheel_inertia_kg_m2"),
+            ({"torque_time_constant_s": -0.1}, "torque_time_constant_s"),
+            ({"viscous_friction_nms": np.array([-0.1])}, "viscous_friction_nms"),
+            ({"coulomb_friction_nm": np.array([-0.1])}, "coulomb_friction_nm"),
+        ):
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, field):
+                ReactionWheelLimits(
+                    **{**wheel_defaults, **kwargs},
+                )
         with self.assertRaisesRegex(ValueError, "max_dipole_a_m2"):
             MagnetorquerLimits(max_dipole_a_m2=np.array([np.nan, 1.0, 1.0]))
         with self.assertRaisesRegex(ValueError, "gimbal_rate_limit_rad_s"):

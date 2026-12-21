@@ -462,8 +462,8 @@ def _nrlmsise00_local_solar_time_hr(lon_deg: float, dt_utc: datetime, t_s: float
 def _nrlmsise00_local_solar_time_from_sun_longitude_hr(lon_deg: float, sun_longitude_rad: float) -> float:
     """Convert a longitude and already-resolved Sun longitude to local time.
 
-    Keeping this small arithmetic tail shared by the Python owner and native
-    stage callback avoids two subtly different solar-time implementations.
+    The native stage mirrors this arithmetic in nrlmsise00_stage.rs. Keep
+    the exact operation order and check parity across the midnight wrap.
     """
     hour_angle = (
         math.radians(float(lon_deg)) - float(sun_longitude_rad) + math.pi

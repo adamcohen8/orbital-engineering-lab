@@ -1,0 +1,34 @@
+{
+  "schema": "oel.ogp.differential.v1",
+  "frame": "TEME",
+  "constants": "WGS72",
+  "mode": "improved",
+  "input_axes": ["mean_motion_rev_day", "eccentricity", "inclination_deg", "raan_deg", "argp_deg", "mean_anomaly_deg", "bstar_per_earth_radius"],
+  "input_scales": [1.0, 0.01, 1.0, 1.0, 1.0, 1.0, 0.0001],
+  "output_axes": ["x_km", "y_km", "z_km", "vx_km_s", "vy_km_s", "vz_km_s"],
+  "output_scales": [1, 1, 1, 0.001, 0.001, 0.001],
+  "time_coordinate": "minutes_since_fixed_utc_epoch",
+  "reference": {"dsgp4": "1.5.1", "torch": "2.8.0", "dtype": "float64", "esa_columns": [7,3,5,8,4,6,0]},
+  "controls": {
+    "leo": ["1 25544U 98067A   24001.00000000  .00016717  00000+0  10270-3 0  9003", "2 25544  51.6416  43.6012 0005423  52.3066  50.1234 15.50000000  1004"],
+    "vanguard": ["1 00005U 58002B   00179.78495062  .00000023  00000-0  28098-4 0  4753", "2 00005  34.2682 348.7242 1859667 331.7664  19.3264 10.82419157413667"],
+    "geo": ["1 91001U 24001A   24001.00000000  .00000000  00000+0  00000+0 0  9993", "2 91001   0.0500  80.0000 0001000  10.0000  20.0000  1.00270000    00"],
+    "molniya": ["1 91002U 24002A   24001.00000000  .00000000  00000+0  00000+0 0  9992", "2 91002  63.4000 120.0000 7400000 270.0000  10.0000  2.00600000    02"]
+  },
+  "times_min": [-1440, -720, 0, 60, 720, 1440, 2880],
+  "fit": {"case": "leo", "spacing_min": 12, "fit_samples": 121, "holdout_samples": 60, "phase_error_deg": 0.3, "max_nfev": 100, "repeats": 10},
+  "budgets": {
+    "primitive_abs_rel": 2e-14,
+    "recovered_motion_rad_min_abs": 2e-15,
+    "recovery_partial_abs": 2e-15,
+    "same_build_ordinary_state_max_ulp": 0,
+    "dual_state_max_km": 1e-7,
+    "dual_state_max_km_s": 1e-10,
+    "scaled_jacobian_atol": 1e-8,
+    "scaled_jacobian_rtol": 1e-5,
+    "central_steps": [0.01, 0.001, 0.0001, 0.00001, 0.000001, 0.0000001],
+    "metric_absolute": {"python": 0.2, "rust_python_whitening": 0.001},
+    "ordinary_slowdown_fraction": 0.05,
+    "future_fit_speedup": 1.5
+  }
+}

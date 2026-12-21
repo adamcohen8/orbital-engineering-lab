@@ -252,9 +252,8 @@ Primary implementation files:
 - `sim/runtime_support.py::_build_orbit_propagator`: scenario YAML to runtime
   propagator/plugin wiring.
 
-`sim/dynamics/orbit/propagator.py` also contains a selected-planet
-third-body plugin used by lower-level tests and extension paths. The ordinary
-scenario builder currently wires the public Sun and Moon third-body booleans.
+See [planetary gravity for Earth ONP](../earth-planetary-gravity.md)
+for the independent Sun, Moon and planetary system selectors and data limits.
 
 ## Validation Evidence Hooks
 

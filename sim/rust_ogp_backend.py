@@ -210,6 +210,7 @@ class RustOGPObservationBatch:
 
     def __init__(self, times_jd_utc, positions, velocities, factors) -> None:
         native = _extension()
+        self.supports_deep_jacobian = getattr(native, "OGP_DEEP_SPACE_DERIVATIVES", False)
         if not hasattr(native, "OGPObservationBatch"):
             raise RuntimeError("Fused Rust OGP residuals require an oel_rust_orbit wheel with OGPObservationBatch.")
         observations = np.column_stack((positions, velocities))
@@ -226,6 +227,46 @@ class RustOGPObservationBatch:
             np.asarray(factors, dtype=float).ravel().tolist(),
         )
 
+    @property
+    def supports_jacobian(self) -> bool:
+        return hasattr(self._native, "residual_jacobian_bytes")
+
+    def residual_and_jacobian(self, elements: TLEElements) -> tuple[np.ndarray, np.ndarray]:
+        """Return whitened rows and physical element columns in the sensitivity contract order."""
+        if not self.supports_jacobian:
+            raise RuntimeError("OGP fit derivatives require an updated full Rust orbit wheel.")
+        r, j = self._native.residual_jacobian_bytes(_numeric_elements(elements))
+        residual = np.frombuffer(r, dtype="<f8")
+        return residual, np.frombuffer(j, dtype="<f8").reshape(residual.size, 7)
+
     def residual(self, elements: TLEElements) -> np.ndarray:
         values = self._native.residual_bytes(_numeric_elements(elements))
         return np.frombuffer(values, dtype="<f8").copy()
+
+
+def _sensitivity_class(name: str):
+    native = _extension()
+    if not hasattr(native, name):
+        try:
+            native = import_module("oel_rust_ogp")
+        except ImportError:
+            pass
+    if not hasattr(native, name):
+        raise RuntimeError("OGP sensitivities require a current oel_rust_orbit or oel_rust_ogp wheel.")
+    return getattr(native, name)
+
+
+class RustOGPSensitivityContext:
+    """Prepared native element and time sensitivities, with no scalar fallback."""
+
+    def __init__(self, elements: TLEElements) -> None:
+        context = _sensitivity_class("OGPSensitivityContext")
+        self.values = tuple(_numeric_elements(elements))
+        self._native = context(self.values)
+
+    def sample(self, minutes, *, columns=None, direction=None, loss_gradient=None, probes=()):
+        """Use zero-based column indices and full-width physical input and loss vectors."""
+        return self._native.sample(
+            float(minutes), columns=columns, direction=direction, loss_gradient=loss_gradient,
+            probes=[_numeric_elements(point) for point in probes],
+        )

@@ -13,6 +13,7 @@ from sim.dynamics.orbit.frames import (
     transform_position,
 )
 from sim.plotting.capability_common import _show_save_close
+from sim.plotting.static_layout import layout_static_panels, panel_legend
 from sim.plotting.style import tight_layout_oel_figure
 from sim.utils.figure_size import cap_figsize
 from sim.utils.frames import ric_dcm_ir_from_rv, ric_rect_to_curv
@@ -521,7 +522,9 @@ def plot_multi_ric_2d_projections(
         ax.set_title(f"{xlbl}-{ylbl}")
         ax.grid(True, alpha=0.3)
     handles, labels = axes[0].get_legend_handles_labels()
-    _bottom_center_figure_legend(fig, handles, labels)
+    legend = panel_legend(
+        fig, handles, labels, fontsize="small", handlelength=1.6, handletextpad=0.5, columnspacing=0.9
+    )
     fig.suptitle(f"RIC 2D Projections Multi ({'Rect' if frame == 'ric_rect' else 'Curvilinear'})")
-    tight_layout_oel_figure(fig, rect=(0.0, 0.17, 1.0, 1.0))
+    layout_static_panels(fig, legend=legend)
     _show_save_close(fig, mode=mode, out_path=out_path)

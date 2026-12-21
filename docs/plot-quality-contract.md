@@ -66,6 +66,21 @@ the renderer must check:
 not proof that these invariants hold. OEL checks the rendered artist bounding
 boxes in display coordinates.
 
+### Space above and below static panels
+
+The scientific renderer and standard review grids measure the title,
+subtitle and shared legend in physical units. Keep about 12 points between
+the heading and the first panel and 10 points from the last axis label
+to the bottom legend. Leave about 6 points above the provenance footer.
+These are layout targets. Measure the edges of the rendered content,
+including tick labels and exponents, when checking the result.
+
+Fit the legend columns to their actual width. A multiline title or another
+legend row needs more room. Increasing the number of panels alone should
+not increase the gaps. Give the remaining space to the data. Check the
+whole figure legend against visible text and plot areas after repairs.
+A plot with a fixed aspect ratio may need extra space to preserve geometry.
+
 ## Bounded Repairs
 
 The strict policy may apply only presentation-level repairs that preserve the

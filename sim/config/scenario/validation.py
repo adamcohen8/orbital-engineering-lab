@@ -274,6 +274,9 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
             getattr(obj, "propagation_method", "") or default_propagation_method or "special"
         ).strip().lower()
 
+    if "third_body_planets" in orbit or "third_body_planets" in (getattr(simulator, "environment", None) or {}):
+        from .earth_planets import validate_selection
+        validate_selection(cfg, orbit, orbit_backend)
     if getattr(simulator, "additional_gravity", None) is not None:
         from .additional_gravity import validate_additional_gravity
         validate_additional_gravity(cfg)

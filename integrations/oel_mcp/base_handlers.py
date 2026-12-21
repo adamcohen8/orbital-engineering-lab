@@ -550,7 +550,9 @@ class BaseOELMCPHandlers:
                     request_digest=request_digest or "",
                     authority_id=authority_id or "",
                     envelope=envelope,
-                    status=status,
+                    # The start request finishes when the owner accepts it. Retain
+                    # the accepted envelope so replay cannot imply run completion.
+                    status="completed" if contract.tool_id == "oel.start_run.v1" and status == "accepted" else status,
                 )
             return envelope
         finally:

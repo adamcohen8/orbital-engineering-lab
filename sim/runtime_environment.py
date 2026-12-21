@@ -27,11 +27,14 @@ def configure_runtime_caches(
 ) -> tuple[str, str, tuple[str, ...]]:
     """Prepare writable plotting/font caches without selecting a backend."""
 
-    root = (
-        Path(cache_root).expanduser()
-        if cache_root is not None
-        else Path(tempfile.gettempdir()) / "oel-matplotlib"
-    )
+    if cache_root is None:
+        try:
+            root = Path(tempfile.gettempdir()) / "oel-matplotlib"
+        except FileNotFoundError as exc:
+            # Analysis-only consumers can import review without plotting.
+            return (os.environ.get("MPLCONFIGDIR", ""), os.environ.get("XDG_CACHE_HOME", ""), (str(exc),))
+    else:
+        root = Path(cache_root).expanduser()
     defaults = {
         "MPLCONFIGDIR": str(root / "config"),
         "XDG_CACHE_HOME": str(root / "cache"),
@@ -70,9 +73,7 @@ def configure_headless_runtime(
         return HeadlessRuntimeStatus(enabled=False)
 
     os.environ.setdefault("MPLBACKEND", "Agg")
-    matplotlib_config_dir, xdg_cache_dir, errors = configure_runtime_caches(
-        cache_root=cache_root
-    )
+    matplotlib_config_dir, xdg_cache_dir, errors = configure_runtime_caches(cache_root=cache_root)
 
     return HeadlessRuntimeStatus(
         enabled=True,

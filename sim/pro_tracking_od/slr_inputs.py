@@ -5,10 +5,13 @@ from __future__ import annotations
 import copy
 from pathlib import Path
 
-from sim.frame_time import parse_epoch, tai_minus_utc
 from sim.observation_contracts import tracking_record_digest
 from sim.pro_slr_od.media import attach_slr_media_inputs
-from sim.slr_tracking import adapt_ilrs_crd_normal_points, parse_ilrs_crd_v2_normal_points
+from sim.pro_slr_od.timing import require_single_utc_offset
+from sim.slr_tracking import (
+    adapt_ilrs_crd_normal_points,
+    parse_ilrs_crd_v2_normal_points,
+)
 from sim.utils.io import sha256_regular_file_nofollow
 
 
@@ -22,22 +25,16 @@ def prepare_slr_rows(
     """
     path = Path(crd_path).absolute()
     packet = parse_ilrs_crd_v2_normal_points(path)
-    # Elapsed time in this adapter uses scalar UTC Julian dates. A leap
-    # second would otherwise alias midnight or shorten an inter-session gap.
-    offsets = {
-        tai_minus_utc(parse_epoch(session[key], "UTC"))
-        for session in packet["sessions"]
-        for key in ("start_utc", "end_utc")
-    }
-    if len(offsets) > 1:
-        raise ValueError("Split CRD estimation arcs at UTC leap seconds")
+    epoch = float(epoch_jd_utc) if epoch_jd_utc is not None else None
+    require_single_utc_offset(packet, epoch_jd_utc=epoch)
     adapted = adapt_ilrs_crd_normal_points(packet, station_catalog=station_catalog, sigma_floor_ps=sigma_floor_ps)
     if adapted.get("omitted_sessions"):
         raise ValueError("SLR source has unsupported observations; review exclusions explicitly")
     rows = attach_slr_media_inputs(adapted["measurement_rows"], packet)
     if not rows:
         raise ValueError("SLR source contains no supported normal points")
-    epoch = float(epoch_jd_utc if epoch_jd_utc is not None else rows[0]["time_jd_utc"])
+    if epoch is None:
+        epoch = float(rows[0]["time_jd_utc"])
     for row in rows:
         _, session_index, point_index = row["measurement_id"].split(":")
         session = packet["sessions"][int(session_index)]

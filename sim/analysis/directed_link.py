@@ -24,7 +24,7 @@ from sim.dynamics.orbit.frames import (
     eci_to_ecef_rotation_context,
     eci_to_ecef_rotation_derivative_context,
 )
-from sim.numeric_backend import normalize_numeric_backend
+from sim.numeric_backend import normalize_numeric_backend, validate_binary_mask
 from sim.utils.geodesy import (
     WGS84_A_KM,
     WGS84_B_KM,
@@ -1000,7 +1000,12 @@ def recompute_directed_link_semantic_sha256(
     times = np.asarray(time_s, dtype=float)
     ranges = np.asarray(range_km, dtype=float)
     margins = np.asarray(margin_db, dtype=float)
-    mask = np.asarray(available, dtype=bool)
+    mask = validate_binary_mask(
+        available,
+        name="available",
+        expected_ndim=1,
+        shape_description="(samples,)",
+    )
     reasons = tuple(str(value) for value in primary_reason)
     if (
         times.ndim != 1

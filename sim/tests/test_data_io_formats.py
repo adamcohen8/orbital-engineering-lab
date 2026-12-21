@@ -80,6 +80,15 @@ def test_trajectory_contract_wraps_malformed_times_and_missing_fields(trajectory
             [0.0, "bad"],
             trajectory.states,
         )
+    with pytest.raises(DataIOError, match="Sample times must be numeric"):
+        Trajectory(
+            trajectory.object_id,
+            trajectory.center,
+            trajectory.frame,
+            trajectory.epoch,
+            [0.0, 10**1000],
+            trajectory.states,
+        )
 
     document = {
         "schema": "oel.trajectory.v1",
@@ -349,6 +358,32 @@ def test_apm_rejects_quaternion_and_rate_fields_outside_their_blocks(attitude):
     moved_rate = moved_rate.replace("ANGVEL_STOP", f"ANGVEL_STOP\n{rate_assignment}", 1)
     with pytest.raises(DataIOError, match="angular velocity fields belong inside"):
         parse_adm(moved_rate, kind="apm")
+
+
+def test_attitude_readers_wrap_malformed_numeric_fields(tmp_path, attitude):
+    raw, _ = encode_data(attitude, format="apm-kvn", options={"sample_index": 2})
+    with pytest.raises(DataIOError, match="ADM quaternion and angular-rate"):
+        parse_adm(raw.decode().replace("Q1 = 0", "Q1 = bad"), kind="apm")
+
+    path = tmp_path / "bad-attitude.a"
+    path.write_text(
+        "\n".join(
+            [
+                "stk.v.12.0",
+                "BEGIN Attitude",
+                "NumberOfAttitudePoints 1",
+                "ScenarioEpoch 01 Jan 2024 00:00:00.000000",
+                "CentralBody Earth",
+                "CoordinateAxes J2000",
+                "AttitudeTimeQuaternions",
+                "0 bad 0 0 1",
+                "END Attitude",
+            ]
+        )
+        + "\n"
+    )
+    with pytest.raises(DataIOError, match="STK attitude rows"):
+        read_data(path, format="stk-attitude", options={"object_id": "SAT"})
 
 
 def test_opm_profile_frame_and_center_matching_is_case_insensitive():
@@ -659,6 +694,46 @@ def test_rinex_observation_values_and_quality_indicators_roundtrip(version):
     obs = value.records[0]["satellites"][0]["observations"]["C1C"]
     assert obs == {"value": 20000000, "lli": "1", "ssi": "5"}
     assert parse_rinex(encode_rinex(value).decode()).records == value.records
+
+
+def test_rinex_malformed_numeric_observation_is_reported_as_data_io_error():
+    raw = (
+        "\n".join(
+            [
+                _rinex_header("     3.05           O                   G", "RINEX VERSION / TYPE"),
+                _rinex_header("G    1 C1C", "SYS / # / OBS TYPES"),
+                _rinex_header("", "END OF HEADER"),
+                "> 2024 01 01 00 00  0.0000000  0  1",
+                "G01" + f"{'bad':>14}15",
+            ]
+        )
+        + "\n"
+    )
+
+    with pytest.raises(DataIOError, match="RINEX values must be finite"):
+        parse_rinex(raw)
+
+
+def test_tdm_malformed_numeric_observation_is_reported_as_data_io_error():
+    raw = "\n".join(
+        [
+            "CCSDS_TDM_VERS = 2.0",
+            "CREATION_DATE = 2024-01-01T00:00:00Z",
+            "ORIGINATOR = OEL",
+            "META_START",
+            "TIME_SYSTEM = UTC",
+            "PARTICIPANT_1 = STA",
+            "PARTICIPANT_2 = SAT",
+            "MODE = SEQUENTIAL",
+            "META_STOP",
+            "DATA_START",
+            "RANGE = 2024-01-01T00:00:00Z bad",
+            "DATA_STOP",
+        ]
+    )
+
+    with pytest.raises(DataIOError, match="TDM observation must be a finite numeric value"):
+        parse_tracking(raw)
 
 
 @pytest.mark.parametrize("clock", ["", "       0.000000123456"])

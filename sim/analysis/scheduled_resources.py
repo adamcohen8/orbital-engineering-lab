@@ -303,6 +303,16 @@ def _schedule_payload(schedule: Mapping[str, Any] | str | Path) -> dict[str, Any
     return value
 
 
+def _initial_storage_id(opportunity_ids: set[str]) -> str:
+    """Keep the synthetic FIFO source distinct from all supplied opportunities."""
+    candidate = "__initial_storage__"
+    suffix = 0
+    while candidate in opportunity_ids:
+        suffix += 1
+        candidate = f"__initial_storage__{suffix}"
+    return candidate
+
+
 def _activity_rows(
     schedule: Mapping[str, Any],
     *,
@@ -1017,11 +1027,12 @@ def assess_scheduled_resources(
     # partial observation never enters the packet ledger.  Initial storage is
     # an explicit FIFO source so an early downlink cannot accidentally credit a
     # later observation.
+    initial_storage_id = _initial_storage_id({item["opportunity_id"] for item in activities})
     storage_peak = initial_storage
     packets: list[dict[str, Any]] = []
     if initial_storage > _EPS:
         packets.append({
-            "opportunity_id": "__initial_storage__",
+            "opportunity_id": initial_storage_id,
             "produced_bytes": initial_storage,
             "remaining_bytes": initial_storage,
             "delivered_bytes": 0.0,
@@ -1081,10 +1092,10 @@ def assess_scheduled_resources(
         for packet in packets
     )
     initial_storage_delivered = sum(
-        item.delivered_bytes for item in final_deliveries if item.opportunity_id == "__initial_storage__"
+        item.delivered_bytes for item in final_deliveries if item.opportunity_id == initial_storage_id
     )
     data_produced = sum(
-        item.produced_bytes for item in final_deliveries if item.opportunity_id != "__initial_storage__"
+        item.produced_bytes for item in final_deliveries if item.opportunity_id != initial_storage_id
     )
     data_delivered = sum(item.delivered_bytes for item in final_deliveries)
     data_undelivered = sum(item.undelivered_bytes for item in final_deliveries)
@@ -1099,7 +1110,7 @@ def assess_scheduled_resources(
         item.opportunity_id
         for item in final_deliveries
         if (
-            item.opportunity_id != "__initial_storage__"
+            item.opportunity_id != initial_storage_id
             and item.produced_bytes > _EPS
             and item.delivery_deadline_s is not None
             and float(item.delivery_deadline_s) <= end + _EPS
@@ -1410,11 +1421,12 @@ def inspect_scheduled_resource_artifacts(output_dir: str | Path) -> dict[str, An
             actual = sum(float(item[name]) for item in activities)
             if not math.isclose(actual, float(summary[f"total_{name}"]), rel_tol=1.0e-10, abs_tol=1.0e-10):
                 raise ScheduledResourceError(f"Scheduled-resource summary {name} does not reconcile.")
+        initial_storage_id = _initial_storage_id({item["opportunity_id"] for item in activities})
         delivery_totals = {
             "data_produced_bytes": sum(
                 float(item["produced_bytes"])
                 for item in deliveries
-                if item["opportunity_id"] != "__initial_storage__"
+                if item["opportunity_id"] != initial_storage_id
             ),
             "data_delivered_bytes": sum(float(item["delivered_bytes"]) for item in deliveries),
             "data_undelivered_bytes": sum(float(item["undelivered_bytes"]) for item in deliveries),

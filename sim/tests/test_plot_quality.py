@@ -237,3 +237,56 @@ def test_small_density_axis_excludes_outside_ticks():
     from sim.plotting.quality import _tick_is_in_view
     assert not _tick_is_in_view(2.30e-10, (2.25e-10, 2.29e-10))
     assert _tick_is_in_view(2.27e-10, (2.25e-10, 2.29e-10))
+
+
+def test_figure_legend_cannot_cover_axis_label_outside_data_area() -> None:
+    fig, ax = plt.subplots(figsize=(6, 4))
+    try:
+        fig.subplots_adjust(bottom=0.35)
+        ax.set_xlabel("Time in seconds")
+        ax.plot([0, 1], [0, 1], label="Range")
+        fig.canvas.draw()
+        label = ax.xaxis.label.get_window_extent()
+        center = fig.transFigure.inverted().transform(label.get_points().mean(axis=0))
+        fig.legend(loc="center", bbox_to_anchor=center)
+        issues = assess_plot_quality(fig)
+        assert any(i.check_id == "figure_legend_text_obstruction" and "axes[0].x_label" in i.artists for i in issues)
+        assert not any(i.check_id == "figure_legend_axes_obstruction" for i in issues)
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("dpi", [90, 160, 240])
+@pytest.mark.parametrize("above", [True, False])
+def test_panel_margins_survive_legend_repair_at_multiple_resolutions(dpi, above):
+    from sim.plotting.static_layout import layout_static_panels, panel_legend
+
+    fig, ax = plt.subplots(figsize=(8, 5), dpi=dpi)
+    try:
+        (line,) = ax.plot([0, 0.5, 1], [0, 0.5, 1], label="Signal")
+        ax.set_xlabel("Time (s)")
+        ax.set_title("Recorded history")
+        ax.legend(loc="center")
+        heading = fig.suptitle("A comparison\nover the full record")
+        note = fig.text(0.5, 1, "Retained samples only", ha="center", va="top", fontsize=9)
+        legend = panel_legend(fig, [line], ["Series"])
+        layout_static_panels(fig, subtitle=note, legend=legend, above=above)
+        add_artifact_footer(fig, metadata=artifact_metadata(artifact_id="spacing"))
+        report = apply_plot_quality_policy(fig)
+        assert report.automated_status == "passed"
+        assert any("moved legend outside" in repair for repair in report.repairs)
+        r = fig.canvas.get_renderer()
+        box = ax.get_tightbbox(r)
+        key = legend.get_window_extent(r)
+        description = note.get_window_extent(r)
+        pt = 72 / dpi
+        assert 3 <= (heading.get_window_extent(r).y0 - description.y1) * pt <= 7
+        if above:
+            assert 3 <= (description.y0 - key.y1) * pt <= 7
+            assert 8 <= (key.y0 - box.y1) * pt <= 16
+        else:
+            assert 8 <= (description.y0 - box.y1) * pt <= 16
+            assert 7 <= (box.y0 - key.y1) * pt <= 14
+            assert (key.y0 - fig.texts[-1].get_window_extent(r).y1) * pt >= 4
+    finally:
+        plt.close(fig)

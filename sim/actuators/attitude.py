@@ -33,6 +33,25 @@ def _validate_config_values(
         raise ValueError(f"{name} must contain finite values.")
 
 
+def _validate_nonnegative_config_values(
+    value: object,
+    name: str,
+    *,
+    allow_none: bool = False,
+    allow_positive_inf: bool = False,
+) -> None:
+    _validate_config_values(
+        value,
+        name,
+        allow_none=allow_none,
+        allow_positive_inf=allow_positive_inf,
+    )
+    if value is None and allow_none:
+        return
+    if np.any(np.asarray(value, dtype=float) < 0.0):
+        raise ValueError(f"{name} must contain non-negative values.")
+
+
 @dataclass(frozen=True)
 class ReactionWheelLimits:
     max_torque_nm: np.ndarray
@@ -46,13 +65,18 @@ class ReactionWheelLimits:
     numeric_backend: str = "rust"
 
     def __post_init__(self) -> None:
-        _validate_config_values(self.max_torque_nm, "max_torque_nm", allow_positive_inf=True)
-        _validate_config_values(self.max_momentum_nms, "max_momentum_nms", allow_positive_inf=True)
-        _validate_config_values(self.wheel_inertia_kg_m2, "wheel_inertia_kg_m2", allow_none=True)
-        _validate_config_values(self.max_speed_rad_s, "max_speed_rad_s", allow_none=True, allow_positive_inf=True)
-        _validate_config_values(self.torque_time_constant_s, "torque_time_constant_s")
-        _validate_config_values(self.viscous_friction_nms, "viscous_friction_nms", allow_positive_inf=False)
-        _validate_config_values(self.coulomb_friction_nm, "coulomb_friction_nm", allow_positive_inf=False)
+        _validate_nonnegative_config_values(self.max_torque_nm, "max_torque_nm", allow_positive_inf=True)
+        _validate_nonnegative_config_values(self.max_momentum_nms, "max_momentum_nms", allow_positive_inf=True)
+        _validate_nonnegative_config_values(self.wheel_inertia_kg_m2, "wheel_inertia_kg_m2", allow_none=True)
+        _validate_nonnegative_config_values(
+            self.max_speed_rad_s,
+            "max_speed_rad_s",
+            allow_none=True,
+            allow_positive_inf=True,
+        )
+        _validate_nonnegative_config_values(self.torque_time_constant_s, "torque_time_constant_s")
+        _validate_nonnegative_config_values(self.viscous_friction_nms, "viscous_friction_nms")
+        _validate_nonnegative_config_values(self.coulomb_friction_nm, "coulomb_friction_nm")
 
 
 @dataclass(frozen=True)

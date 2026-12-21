@@ -34,6 +34,57 @@ class OrbitEpochTests(unittest.TestCase):
         self.assertIn("sun_dir_eci", out)
         self.assertAlmostEqual(float(np.linalg.norm(out["sun_dir_eci"])), 1.0, places=8)
 
+    def test_sun_only_stage_resolution_ignores_unneeded_moon_history(self):
+        env = {
+            "jd_utc_start": 2451545.0,
+            "ephemeris_mode": "analytic_enhanced",
+            "moon_ephemeris_time_s": [0.0, 1.0],
+            "moon_ephemeris_eci_km": [[384400.0, 0.0, 0.0], [384401.0, 0.0, 0.0]],
+        }
+        out = resolve_time_dependent_env(env, 5.0, required_bodies="sun")
+        self.assertIn("sun_pos_eci_km", out)
+        self.assertIn("sun_dir_eci", out)
+        self.assertNotIn("moon_pos_eci_km", out)
+        np.testing.assert_array_equal(resolve_body_position_eci_km("sun", env, 5.0), out["sun_pos_eci_km"])
+        with self.assertRaisesRegex(ValueError, "moon ephemeris time .* outside supplied coverage"):
+            resolve_time_dependent_env(env, 5.0)
+
+    def test_moon_only_stage_resolution_ignores_unneeded_sun_history(self):
+        env = {
+            "jd_utc_start": 2451545.0,
+            "ephemeris_mode": "analytic_enhanced",
+            "sun_ephemeris_time_s": [0.0, 1.0],
+            "sun_ephemeris_eci_km": [[149597870.7, 0.0, 0.0], [149597870.7, 1.0, 0.0]],
+            "moon_ephemeris_time_s": [0.0, 10.0],
+            "moon_ephemeris_eci_km": [[384400.0, 0.0, 0.0], [384500.0, 0.0, 0.0]],
+        }
+        out = resolve_time_dependent_env(env, 5.0, required_bodies="moon")
+        self.assertIn("moon_pos_eci_km", out)
+        self.assertNotIn("sun_pos_eci_km", out)
+        np.testing.assert_array_equal(out["moon_pos_eci_km"], [384450.0, 0.0, 0.0])
+        np.testing.assert_array_equal(resolve_body_position_eci_km("moon", env, 5.0), [384450.0, 0.0, 0.0])
+        with self.assertRaisesRegex(ValueError, "sun ephemeris time .* outside supplied coverage"):
+            resolve_time_dependent_env(env, 5.0)
+
+    def test_sun_only_and_pair_environment_caches_do_not_cross_contaminate(self):
+        env = {"jd_utc_start": 2451545.0, "ephemeris_mode": "analytic_enhanced"}
+        cache = {}
+        sun_only = resolve_time_dependent_env(env, 5.0, cache_override=cache, required_bodies="sun")
+        paired = resolve_time_dependent_env(env, 5.0, cache_override=cache)
+        self.assertIn("sun_pos_eci_km", sun_only)
+        self.assertNotIn("moon_pos_eci_km", sun_only)
+        self.assertIn("moon_pos_eci_km", paired)
+
+    def test_moon_only_and_pair_environment_caches_do_not_cross_contaminate(self):
+        env = {"jd_utc_start": 2451545.0, "ephemeris_mode": "analytic_enhanced"}
+        cache = {}
+        moon_only = resolve_time_dependent_env(env, 5.0, cache_override=cache, required_bodies="moon")
+        paired = resolve_time_dependent_env(env, 5.0, cache_override=cache)
+        self.assertIn("moon_pos_eci_km", moon_only)
+        self.assertNotIn("sun_pos_eci_km", moon_only)
+        self.assertIn("sun_pos_eci_km", paired)
+        self.assertIn("moon_pos_eci_km", paired)
+
     def test_enhanced_ephemeris_vectors_finite(self):
         jd = 2461110.5
         s = sun_position_eci_km_enhanced(jd)

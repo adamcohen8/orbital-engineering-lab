@@ -408,6 +408,9 @@ class SingleRunPayloadAssembler:
         if engine.cfg.simulator.central_body == "earth" and engine.cfg.simulator.additional_gravity is not None:
             from sim.reporting.additional_gravity import attach_earth_evidence
             attach_earth_evidence(payload, engine, parts)
+        if engine.cfg.simulator.dynamics.get("orbit", {}).get("third_body_planets"):
+            from sim.reporting.earth_planets import attach
+            attach(payload, engine)
         resources = {
             aid: [row for row in rows if row["time_s"] <= float(parts.t_s[-1]) + 1e-9]
             for aid, rows in getattr(engine, "resource_hist", {}).items()

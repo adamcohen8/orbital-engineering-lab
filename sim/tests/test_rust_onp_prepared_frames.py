@@ -185,6 +185,42 @@ def test_sampled_schedule_preserves_explicit_decimal_stage_epochs_and_history():
     assert prepared.last_numeric_path == 'rust_native_force_plan_sampled_history'
 
 
+def test_frame_cache_reuses_validated_scalars_and_rechecks_live_values(monkeypatch):
+    import pickle
+
+    from sim.dynamics.orbit import rust_force_plan as plans
+
+    prop = OrbitPropagator(numeric_backend="rust")
+    env = dict(jd_utc_start=2459669.5, xp_arcsec=0.05)
+    calls = []
+
+    def build(**kwargs):
+        calls.append(kwargs)
+        return FrameContext(**kwargs)
+
+    monkeypatch.setattr(plans, "FrameContext", build)
+
+    def prepare():
+        return plans._prepared_frame(prop, env, "drag_frame_model", "drag_eop_path", None)
+
+    first = prepare()
+    assert prepare() is first and len(calls) == 1
+    env["xp_arcsec"] = 0.04
+    assert prepare().context.xp_arcsec == 0.04 and len(calls) == 2
+    env["dut1_s"] = np.array(0.1)
+    assert prepare().context.dut1_s == 0.1
+    env["dut1_s"][...] = 0.2
+    assert prepare().context.dut1_s == 0.2
+    env["dut1_s"][...] = np.nan
+    with pytest.raises(ValueError, match="dut1_s"):
+        prepare()
+    for i in range(12):
+        env["dut1_s"] = float(i)
+        prepare()
+    assert len(prop._rust_prepared_frame_cache) == 8
+    assert pickle.loads(pickle.dumps(prop))._rust_prepared_frame_cache is None
+
+
 def test_passive_harmonic_signature_preserves_fields_and_observes_mutations():
     from dataclasses import fields, replace
 
@@ -208,6 +244,10 @@ def test_passive_harmonic_signature_preserves_fields_and_observes_mutations():
     recorded = dict(first[-3])["spherical_harmonics_terms"]
     assert recorded == (expected,)
     assert np.signbit(dict(recorded[0][1])["s_nm"])
+    assert dict(signature()[-3])["spherical_harmonics_terms"] is recorded
+    terms[0] = replace(term, s_nm=0.0)
+    changed = dict(signature()[-3])["spherical_harmonics_terms"]
+    assert not np.signbit(dict(changed[0][1])["s_nm"])
     terms[0] = replace(term, c_nm=term.c_nm * 2.0)
     assert signature() != first
     terms[0] = term

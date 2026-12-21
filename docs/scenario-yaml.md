@@ -664,8 +664,10 @@ or ideal rotating barycentric CR3BP (`model: cr3bp`, requiring wheel 0.6.0
 or newer). CR3BP state and reference/STM integration use native equations
 and the existing configured Earth–Moon system and physical units.
 J2/J3/J4 and supported normalized spherical harmonics, drag, SRP, and Sun/Moon
-gravity use native Rust force evaluation. Other built-in forces, Pro forces,
-and user-supplied Python force models use the existing Python force callback
+gravity use native Rust force evaluation. Passive Earth ONP can also select
+[`third_body_planets: all`](earth-planetary-gravity.md) or a list of systems
+with matching DE440s data. See [precision forces](orbit-precision-forces.md)
+for other native combinations. User-supplied Python force models use a callback
 at every Rust integration stage. Synchronized two-object forces and coupled
 orbit/attitude stepping also use Python stage callbacks. Validation rejects an
 unavailable wheel, an older wheel without CR3BP when requested, or an unsupported

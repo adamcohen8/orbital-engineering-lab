@@ -32,6 +32,36 @@ first, then follow the public implementation maps in
 `docs/config-api-architecture.md`, `docs/runtime-architecture.md`, and
 `docs/plotting.md` to the focused owner.
 
+## Investigating an orbital event
+
+When asked what happened between satellites, use ORBINT before writing
+analysis code. Read the data notes and identify the time origin, interval,
+availability cutoff and evidence type. For two catalog source manifests
+(TLE or GP fits), run the following with the actual paths and elapsed seconds.
+
+```sh
+python -m sim.orbint pair FIRST.json SECOND.json --start-s START --end-s END --cutoff-s CUTOFF
+```
+
+Compare the range history across fit choices and the frozen versus refreshed
+predictions. Hourly samples can miss fast passes. For a short-pass check
+repeat with `--screen-age-s 86400`. A longer age (up to 345600 seconds) is
+a separate extrapolation sensitivity test only. Label gaps as unresolved.
+Before calling an encounter brief or sustained, measure persistence using
+`--within-km 10` or another stated distance suited to the study. Report the
+longest run of hourly samples across all fit choices. Fit refreshes
+can reflect stale predictions or refitting. Treat deliberate action as a
+hypothesis. Only quote minima as model estimates with fit sensitivity.
+Use `--full` with filtered output for specific hourly checks. Avoid dumping
+the full packet into context. Each `age_s` is sample time minus fit epoch
+in seconds. Divide by 3600 for hours. A negative value uses a future fit
+backwards. `support_s` is availability, not age. Convert times with code.
+Check every time and unit against the cited row before answering.
+Report the numbers, competing explanations and what the evidence cannot
+resolve. A catalog change alone cannot establish a maneuver, intent or
+collision risk. For other inputs, inspect `python -m sim.orbint capabilities`.
+Keep raw measurements separate from related catalog estimates.
+
 ## Instruction Scope And Product Boundary
 
 - Follow the closest applicable `AGENTS.md`. This root file is the public-safe

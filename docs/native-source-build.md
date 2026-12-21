@@ -16,6 +16,15 @@ with `.[dev]`. Build both crates for the same interpreter and pass
 `--find-links dist/native` so pip can find the wheels. The `game` extra adds
 Trainer dependencies.
 
+When upgrading a source installation from OEL 1.6, rebuild the native wheels
+from the new checkout before installing OEL. The orbit wheel from 1.6
+(`0.18.6`) lacks the Earth planetary gravity binding. OEL 1.7 requires
+`oel-rust-orbit>=0.18.7,<0.19`. Use an empty wheel directory and the
+constraints file for your Python version. After installation, verify that
+`python -c "import oel_rust_orbit as orbit; print(orbit.ONP_EARTH_PLANETS_VERSION)"`
+prints `1`. For a managed installation, follow the
+[managed update procedure](installation.md) instead.
+
 Install Rust/Cargo 1.85 or newer and Maturin, then run from the repository root.
 The example uses CPython 3.14; select the matching constraints file for your
 interpreter (for example, `constraints/py313.txt` for Python 3.13):

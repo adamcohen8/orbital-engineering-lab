@@ -707,8 +707,7 @@ def prepare_recipe_config(
     resource_profile: str = "config",
     output_writer: OutputWriter | None = None,
 ) -> dict[str, Any]:
-    root = _repo_root()
-    config_path = (root / recipe.config_path).resolve()
+    config_path = _recipe_config_path(recipe)
     if output_dir is None and output_root is None and output_writer is not None:
         output_dir = Path(output_writer.logical_root)
     if output_dir is None and output_root is not None:
@@ -717,6 +716,31 @@ def prepare_recipe_config(
         config_path, output_dir, label=recipe.recipe_id,
         resource_profile=resource_profile, output_writer=output_writer
     )
+
+
+def _recipe_config_path(recipe: AgentTaskRecipe) -> Path:
+    """Resolve a bundled recipe from a checkout or installed OEL resources.
+
+    Recipe paths are maintained package data, never user-controlled paths.
+    Prefer the checkout so source development and tests retain their existing
+    layout, then use the installation resource resolver for wheel installs.
+    """
+
+    relative = Path(recipe.config_path)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
+        raise ValueError(f"Agent task recipe has an invalid bundled config path: {recipe.config_path!r}")
+    checkout_path = (_repo_root() / relative).resolve()
+    if checkout_path.is_file():
+        return checkout_path
+    from sim.installation.resources import ResourceNotFoundError, resource_path
+
+    try:
+        return resource_path(*relative.parts)
+    except ResourceNotFoundError as exc:
+        raise FileNotFoundError(
+            f"Bundled config for agent task recipe {recipe.recipe_id!r} was not found: "
+            f"{recipe.config_path}"
+        ) from exc
 
 
 def _prepare_config(

@@ -48,7 +48,9 @@ extern crate alloc;
 #[cfg(not(feature = "std"))]
 use num_traits::Float;
 
+use differential::{scalar, Left};
 mod deep_space;
+pub mod differential;
 mod gp;
 mod model;
 mod near_earth;
@@ -251,29 +253,8 @@ impl Orbit {
         if kozai_mean_motion <= 0.0 {
             Err(KozaiElementsError::NegativeKozaiMeanMotion)
         } else {
-            let mean_motion = {
-                // a₁ = (kₑ / n₀)²ᐟ³
-                let a1 = (geopotential.ke / kozai_mean_motion).powf(2.0 / 3.0);
-
-                //      3      3 cos²I₀ - 1
-                // p₀ = - J₂ ---------------
-                //      4       (1 − e₀²)³ᐟ²
-                let p0 = 0.75 * geopotential.j2 * (3.0 * inclination.cos().powi(2) - 1.0)
-                    / (1.0 - eccentricity.powi(2)).powf(3.0 / 2.0);
-
-                // 𝛿₁ = p₀ / a₁²
-                let d1 = p0 / a1.powi(2);
-
-                // 𝛿₀ = p₀ / (a₁ (1 - ¹/₃ 𝛿₁ - 𝛿₁² - ¹³⁴/₈₁ 𝛿₁³))²
-                let d0 = p0
-                    / (a1 * (1.0 - d1.powi(2) - d1 * (1.0 / 3.0 + 134.0 * d1.powi(2) / 81.0)))
-                        .powi(2);
-
-                //         n₀
-                // n₀" = ------
-                //       1 + 𝛿₀
-                kozai_mean_motion / (1.0 + d0)
-            };
+            let mean_motion =
+                differential::recover(geopotential, inclination, eccentricity, kozai_mean_motion);
             if mean_motion <= 0.0 {
                 Err(KozaiElementsError::NegativeBrouwerMeanMotion)
             } else {
@@ -286,6 +267,181 @@ impl Orbit {
                     mean_motion,
                 })
             }
+        }
+    }
+}
+
+const NEAR_LIMIT: f64 = 2.0 * core::f64::consts::PI / 225.0;
+struct Common<S> {
+    p1: S,
+    a0: S,
+    s: S,
+    xi: S,
+    eta: S,
+    c1: S,
+    c4: S,
+    k0: S,
+    k1: S,
+    k6: S,
+    k14: S,
+    p2: S,
+    p3: S,
+    p7: S,
+    p9: S,
+    p14: S,
+    p15: S,
+    b0: S,
+    perigee_km: f64,
+}
+impl<S: scalar::Scalar> Common<S>
+where
+    f64: Left<S> + Left<f64>,
+{
+    fn new(geopotential: Geopotential, drag_term: S, orbit_0: &Orbit<S>) -> Self {
+        // p₁ = cos I₀
+        let p1 = orbit_0.inclination.cos();
+
+        // p₂ = 1 − e₀²
+        let p2 = 1.0 - orbit_0.eccentricity.powi(2);
+
+        // k₆ = 3 p₁² - 1
+        let k6 = 3.0 * p1.powi(2) - 1.0;
+
+        // a₀" = (kₑ / n₀")²ᐟ³
+        let a0 = (geopotential.ke / orbit_0.mean_motion).powf(2.0 / 3.0);
+
+        // p₃ = a₀" (1 - e₀)
+        let p3 = a0 * (1.0 - orbit_0.eccentricity);
+        let (s, p6, perigee_km) = {
+            // p₄ = aₑ (p₃ - 1)
+            let p4 = geopotential.ae * (p3 - 1.0);
+
+            // p₅ = │ 20      if p₄ < 98
+            //      │ p₄ - 78 if 98 ≤ p₄ < 156
+            //      │ 78      otherwise
+            let p5 = if p4.primal() < 98.0 {
+                S::from(20.0)
+            } else if p4.primal() < 156.0 {
+                p4 - 78.0
+            } else {
+                S::from(78.0)
+            };
+            (
+                // s = p₅ / aₑ + 1
+                p5 / geopotential.ae + 1.0,
+                // p₆ = ((120 - p₅) / aₑ)⁴
+                ((120.0 - p5) / geopotential.ae).powi(4),
+                p4.primal(),
+            )
+        };
+
+        // ξ = 1 / (a₀" - s)
+        let xi = 1.0 / (a0 - s);
+
+        // p₇ = p₆ ξ⁴
+        let p7 = p6 * xi.powi(4);
+
+        // η = a₀" e₀ ξ
+        let eta = a0 * orbit_0.eccentricity * xi;
+
+        // p₈ = |1 - η²|
+        let p8 = (1.0 - eta.powi(2)).abs();
+
+        // p₉ = p₇ / p₈⁷ᐟ²
+        let p9 = p7 / p8.powf(3.5);
+
+        // C₁ = B* p₉ n₀" (a₀" (1 + ³/₂ η² + e₀ η (4 + η²))
+        //      + ³/₈ J₂ ξ k₆ (8 + 3 η² (8 + η²)) / p₈)
+        let c1 = drag_term
+            * (p9
+                * orbit_0.mean_motion
+                * (a0
+                    * (1.0
+                        + 1.5 * eta.powi(2)
+                        + orbit_0.eccentricity * eta * (4.0 + eta.powi(2)))
+                    + 0.375 * geopotential.j2 * xi / p8
+                        * k6
+                        * (8.0 + 3.0 * eta.powi(2) * (8.0 + eta.powi(2)))));
+
+        // p₁₀ = (a₀" p₂)⁻²
+        let p10 = 1.0 / (a0 * p2).powi(2);
+
+        // β₀ = p₂¹ᐟ²
+        let b0 = p2.sqrt();
+
+        // p₁₁ = ³/₂ J₂ p₁₀ n₀"
+        let p11 = 1.5 * geopotential.j2 * p10 * orbit_0.mean_motion;
+
+        // p₁₂ = ¹/₂ p₁₁ J₂ p₁₀
+        let p12 = 0.5 * p11 * geopotential.j2 * p10;
+
+        // p₁₃ = - ¹⁵/₃₂ J₄ p₁₀² n₀"
+        let p13 = -0.46875 * geopotential.j4 * p10.powi(2) * orbit_0.mean_motion;
+
+        // p₁₄ = - p₁₁ p₁ + (¹/₂ p₁₂ (4 - 19 p₁²) + 2 p₁₃ (3 - 7 p₁²)) p₁
+        let p14 = -p11 * p1
+            + (0.5 * p12 * (4.0 - 19.0 * p1.powi(2)) + 2.0 * p13 * (3.0 - 7.0 * p1.powi(2))) * p1;
+
+        // k₁₄ = - ¹/₂ p₁₁ (1 - 5 p₁²) + ¹/₁₆ p₁₂ (7 - 114 p₁² + 395 p₁⁴)
+        let k14 = -0.5 * p11 * (1.0 - 5.0 * p1.powi(2))
+            + 0.0625 * p12 * (7.0 - 114.0 * p1.powi(2) + 395.0 * p1.powi(4))
+            + p13 * (3.0 - 36.0 * p1.powi(2) + 49.0 * p1.powi(4));
+
+        // p₁₅ = n₀" + ¹/₂ p₁₁ β₀ k₆ + ¹/₁₆ p₁₂ β₀ (13 - 78 p₁² + 137 p₁⁴)
+        let p15 = orbit_0.mean_motion
+            + 0.5 * p11 * b0 * k6
+            + 0.0625 * p12 * b0 * (13.0 - 78.0 * p1.powi(2) + 137.0 * p1.powi(4));
+
+        // C₄ = 2 B* n₀" p₉ a₀" p₂ (
+        //      η (2 + ¹/₂ η²)
+        //      + e₀ (¹/₂ + 2 η²)
+        //      - J₂ ξ / (a p₈) (-3 k₆ (1 - 2 e₀ η + η² (³/₂ - ¹/₂ e₀ η))
+        //      + ³/₄ (1 - p₁²) (2 η² - e₀ η (1 + η²)) cos 2 ω₀)
+        let c4 = drag_term
+            * (2.0
+                * orbit_0.mean_motion
+                * p9
+                * a0
+                * p2
+                * (eta * (2.0 + 0.5 * eta.powi(2))
+                    + orbit_0.eccentricity * (0.5 + 2.0 * eta.powi(2))
+                    - geopotential.j2 * xi / (a0 * p8)
+                        * (-3.0
+                            * k6
+                            * (1.0 - 2.0 * orbit_0.eccentricity * eta
+                                + eta.powi(2) * (1.5 - 0.5 * orbit_0.eccentricity * eta))
+                            + 0.75
+                                * (1.0 - p1.powi(2))
+                                * (2.0 * eta.powi(2)
+                                    - orbit_0.eccentricity * eta * (1.0 + eta.powi(2)))
+                                * (2.0 * orbit_0.argument_of_perigee).cos())));
+
+        // k₀ = - ⁷/₂ p₂ p₁₁ p₁ C₁
+        let k0 = 3.5 * p2 * (-p11 * p1) * c1;
+
+        // k₁ = ³/₂ C₁
+        let k1 = 1.5 * c1;
+
+        Self {
+            p1,
+            a0,
+            s,
+            xi,
+            eta,
+            c1,
+            c4,
+            k0,
+            k1,
+            k6,
+            k14,
+            p2,
+            p3,
+            p7,
+            p9,
+            p14,
+            p15,
+            b0,
+            perigee_km,
         }
     }
 }
@@ -342,152 +498,13 @@ impl Constants {
         if orbit_0.eccentricity < 0.0 || orbit_0.eccentricity >= 1.0 {
             Err(OutOfRangeEpochEccentricity(orbit_0.eccentricity))
         } else {
-            // p₁ = cos I₀
-            let p1 = orbit_0.inclination.cos();
-
-            // p₂ = 1 − e₀²
-            let p2 = 1.0 - orbit_0.eccentricity.powi(2);
-
-            // k₆ = 3 p₁² - 1
-            let k6 = 3.0 * p1.powi(2) - 1.0;
-
-            // a₀" = (kₑ / n₀")²ᐟ³
-            let a0 = (geopotential.ke / orbit_0.mean_motion).powf(2.0 / 3.0);
-
-            // p₃ = a₀" (1 - e₀)
-            let p3 = a0 * (1.0 - orbit_0.eccentricity);
-            let (s, p6) = {
-                // p₄ = aₑ (p₃ - 1)
-                let p4 = geopotential.ae * (p3 - 1.0);
-
-                // p₅ = │ 20      if p₄ < 98
-                //      │ p₄ - 78 if 98 ≤ p₄ < 156
-                //      │ 78      otherwise
-                let p5 = if p4 < 98.0 {
-                    20.0
-                } else if p4 < 156.0 {
-                    p4 - 78.0
-                } else {
-                    78.0
-                };
-                (
-                    // s = p₅ / aₑ + 1
-                    p5 / geopotential.ae + 1.0,
-                    // p₆ = ((120 - p₅) / aₑ)⁴
-                    ((120.0 - p5) / geopotential.ae).powi(4),
-                )
-            };
-
-            // ξ = 1 / (a₀" - s)
-            let xi = 1.0 / (a0 - s);
-
-            // p₇ = p₆ ξ⁴
-            let p7 = p6 * xi.powi(4);
-
-            // η = a₀" e₀ ξ
-            let eta = a0 * orbit_0.eccentricity * xi;
-
-            // p₈ = |1 - η²|
-            let p8 = (1.0 - eta.powi(2)).abs();
-
-            // p₉ = p₇ / p₈⁷ᐟ²
-            let p9 = p7 / p8.powf(3.5);
-
-            // C₁ = B* p₉ n₀" (a₀" (1 + ³/₂ η² + e₀ η (4 + η²))
-            //      + ³/₈ J₂ ξ k₆ (8 + 3 η² (8 + η²)) / p₈)
-            let c1 = drag_term
-                * (p9
-                    * orbit_0.mean_motion
-                    * (a0
-                        * (1.0
-                            + 1.5 * eta.powi(2)
-                            + orbit_0.eccentricity * eta * (4.0 + eta.powi(2)))
-                        + 0.375 * geopotential.j2 * xi / p8
-                            * k6
-                            * (8.0 + 3.0 * eta.powi(2) * (8.0 + eta.powi(2)))));
-
-            // p₁₀ = (a₀" p₂)⁻²
-            let p10 = 1.0 / (a0 * p2).powi(2);
-
-            // β₀ = p₂¹ᐟ²
-            let b0 = p2.sqrt();
-
-            // p₁₁ = ³/₂ J₂ p₁₀ n₀"
-            let p11 = 1.5 * geopotential.j2 * p10 * orbit_0.mean_motion;
-
-            // p₁₂ = ¹/₂ p₁₁ J₂ p₁₀
-            let p12 = 0.5 * p11 * geopotential.j2 * p10;
-
-            // p₁₃ = - ¹⁵/₃₂ J₄ p₁₀² n₀"
-            let p13 = -0.46875 * geopotential.j4 * p10.powi(2) * orbit_0.mean_motion;
-
-            // p₁₄ = - p₁₁ p₁ + (¹/₂ p₁₂ (4 - 19 p₁²) + 2 p₁₃ (3 - 7 p₁²)) p₁
-            let p14 = -p11 * p1
-                + (0.5 * p12 * (4.0 - 19.0 * p1.powi(2)) + 2.0 * p13 * (3.0 - 7.0 * p1.powi(2)))
-                    * p1;
-
-            // k₁₄ = - ¹/₂ p₁₁ (1 - 5 p₁²) + ¹/₁₆ p₁₂ (7 - 114 p₁² + 395 p₁⁴)
-            let k14 = -0.5 * p11 * (1.0 - 5.0 * p1.powi(2))
-                + 0.0625 * p12 * (7.0 - 114.0 * p1.powi(2) + 395.0 * p1.powi(4))
-                + p13 * (3.0 - 36.0 * p1.powi(2) + 49.0 * p1.powi(4));
-
-            // p₁₅ = n₀" + ¹/₂ p₁₁ β₀ k₆ + ¹/₁₆ p₁₂ β₀ (13 - 78 p₁² + 137 p₁⁴)
-            let p15 = orbit_0.mean_motion
-                + 0.5 * p11 * b0 * k6
-                + 0.0625 * p12 * b0 * (13.0 - 78.0 * p1.powi(2) + 137.0 * p1.powi(4));
-
-            // C₄ = 2 B* n₀" p₉ a₀" p₂ (
-            //      η (2 + ¹/₂ η²)
-            //      + e₀ (¹/₂ + 2 η²)
-            //      - J₂ ξ / (a p₈) (-3 k₆ (1 - 2 e₀ η + η² (³/₂ - ¹/₂ e₀ η))
-            //      + ³/₄ (1 - p₁²) (2 η² - e₀ η (1 + η²)) cos 2 ω₀)
-            let c4 = drag_term
-                * (2.0
-                    * orbit_0.mean_motion
-                    * p9
-                    * a0
-                    * p2
-                    * (eta * (2.0 + 0.5 * eta.powi(2))
-                        + orbit_0.eccentricity * (0.5 + 2.0 * eta.powi(2))
-                        - geopotential.j2 * xi / (a0 * p8)
-                            * (-3.0
-                                * k6
-                                * (1.0 - 2.0 * orbit_0.eccentricity * eta
-                                    + eta.powi(2) * (1.5 - 0.5 * orbit_0.eccentricity * eta))
-                                + 0.75
-                                    * (1.0 - p1.powi(2))
-                                    * (2.0 * eta.powi(2)
-                                        - orbit_0.eccentricity * eta * (1.0 + eta.powi(2)))
-                                    * (2.0 * orbit_0.argument_of_perigee).cos())));
-
-            // k₀ = - ⁷/₂ p₂ p₁₁ p₁ C₁
-            let k0 = 3.5 * p2 * (-p11 * p1) * c1;
-
-            // k₁ = ³/₂ C₁
-            let k1 = 1.5 * c1;
-
-            if orbit_0.mean_motion > 2.0 * core::f64::consts::PI / 225.0 {
+            let common = Common::new(geopotential, drag_term, &orbit_0);
+            if orbit_0.mean_motion > NEAR_LIMIT {
                 Ok(near_earth::constants(
                     geopotential,
                     drag_term,
                     orbit_0,
-                    p1,
-                    a0,
-                    s,
-                    xi,
-                    eta,
-                    c1,
-                    c4,
-                    k0,
-                    k1,
-                    k6,
-                    k14,
-                    p2,
-                    p3,
-                    p7,
-                    p9,
-                    p14,
-                    p15,
+                    common,
                 ))
             } else {
                 Ok(deep_space::constants(
@@ -495,17 +512,7 @@ impl Constants {
                     epoch_to_sidereal_time,
                     epoch,
                     orbit_0,
-                    p1,
-                    a0,
-                    c1,
-                    b0,
-                    c4,
-                    k0,
-                    k1,
-                    k14,
-                    p2,
-                    p14,
-                    p15,
+                    common,
                 ))
             }
         }
@@ -595,34 +602,6 @@ impl Constants {
         )?)
     }
 
-    /// Returns the initial deep space resonance integrator state
-    ///
-    /// For most orbits, SGP4 propagation is stateless.
-    /// That is, predictions at different times are always calculated from the epoch quantities.
-    /// No calculations are saved by propagating to successive times sequentially.
-    ///
-    /// However, resonant deep space orbits (geosynchronous or Molniya) use an integrator
-    /// to estimate the resonance effects of Earth gravity, with a 720 min time step. If the propagation
-    /// times are monotonic, a few operations per prediction can be saved by re-using the integrator state.
-    ///
-    /// The high-level API `Constants::propagate` re-initializes the state with each propagation for simplicity.
-    /// `Constants::initial_state` and `Constants::propagate_from_state` can be used together
-    /// to speed up resonant deep space satellite propagation.
-    /// For non-deep space or non-resonant orbits, their behavior is identical to `Constants::propagate`.
-    ///
-    /// See `Constants::propagate_from_state` for an example.
-    pub fn initial_state(&self) -> Option<ResonanceState> {
-        match &self.method {
-            propagator::Method::NearEarth { .. } => None,
-            propagator::Method::DeepSpace { resonant, .. } => match resonant {
-                propagator::Resonant::No { .. } => None,
-                propagator::Resonant::Yes { lambda_0, .. } => {
-                    Some(ResonanceState::new(self.orbit_0.mean_motion, *lambda_0))
-                }
-            },
-        }
-    }
-
     /// Calculates the SGP4 position and velocity predictions
     ///
     /// This is an advanced API which results in marginally faster propagation than `Constants::propagate` in some cases
@@ -677,13 +656,95 @@ impl Constants {
         afspc_compatibility_mode: bool,
         near_earth_inclination_trig: Option<(f64, f64)>,
     ) -> core::result::Result<Prediction, gp::Error> {
+        let (p22, p23) = self.secular_angles(t.0);
+        let mut trace = StepTrace::default();
+        let elements = match &self.method {
+            propagator::Method::NearEarth { .. } => {
+                assert!(
+                    state.is_none(),
+                    "state must be None with a near-earth propagator"
+                );
+                self.near_elements(t.0, p22, p23, &mut trace)
+            }
+            propagator::Method::DeepSpace { .. } => self.deep_space_orbital_elements(
+                state,
+                t.0,
+                p22,
+                p23,
+                afspc_compatibility_mode,
+                &mut trace,
+            ),
+        }?;
+
+        self.finish(t, elements, near_earth_inclination_trig, &mut trace)
+    }
+}
+
+type ElementsAtTime<S> = (Orbit<S>, S, S, S, S, S, S);
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct StepTrace {
+    pub deep: Option<differential::DeepSpaceTrace>,
+    pub perturbed_inclination: f64,
+    pub unfloored_eccentricity: f64,
+    pub longitude_rad: f64,
+    pub argument_rad: f64,
+    pub iterations: u8,
+    pub clipped: bool,
+    pub converged: bool,
+    pub last_correction_rad: f64,
+    pub root_slope: f64,
+}
+
+impl<S: scalar::Scalar> Constants<S>
+where
+    f64: Left<S> + Left<f64>,
+{
+    /// Returns the initial deep space resonance integrator state
+    ///
+    /// For most orbits, SGP4 propagation is stateless.
+    /// That is, predictions at different times are always calculated from the epoch quantities.
+    /// No calculations are saved by propagating to successive times sequentially.
+    ///
+    /// However, resonant deep space orbits (geosynchronous or Molniya) use an integrator
+    /// to estimate the resonance effects of Earth gravity, with a 720 min time step. If the propagation
+    /// times are monotonic, a few operations per prediction can be saved by re-using the integrator state.
+    ///
+    /// The high-level API `Constants::propagate` re-initializes the state with each propagation for simplicity.
+    /// `Constants::initial_state` and `Constants::propagate_from_state` can be used together
+    /// to speed up resonant deep space satellite propagation.
+    /// For non-deep space or non-resonant orbits, their behavior is identical to `Constants::propagate`.
+    ///
+    /// See `Constants::propagate_from_state` for an example.
+    pub fn initial_state(&self) -> Option<ResonanceState<S>> {
+        match &self.method {
+            propagator::Method::NearEarth { .. } => None,
+            propagator::Method::DeepSpace { resonant, .. } => match resonant {
+                propagator::Resonant::No { .. } => None,
+                propagator::Resonant::Yes { lambda_0, .. } => {
+                    Some(ResonanceState::new(self.orbit_0.mean_motion, *lambda_0))
+                }
+            },
+        }
+    }
+
+    fn secular_angles(&self, t: S) -> (S, S) {
         // p₂₂ = Ω₀ + Ω̇ t + k₀ t²
-        let p22 =
-            self.orbit_0.right_ascension + self.right_ascension_dot * t.0 + self.k0 * t.0.powi(2);
+        let p22 = self.orbit_0.right_ascension + self.right_ascension_dot * t + self.k0 * t.powi(2);
 
         // p₂₃ = ω₀ + ω̇ t
-        let p23 = self.orbit_0.argument_of_perigee + self.argument_of_perigee_dot * t.0;
-        let (orbit, a, p32, p33, p34, p35, p36) = match &self.method {
+        let p23 = self.orbit_0.argument_of_perigee + self.argument_of_perigee_dot * t;
+        (p22, p23)
+    }
+
+    fn near_elements(
+        &self,
+        t: S,
+        p22: S,
+        p23: S,
+        trace: &mut StepTrace,
+    ) -> Result<ElementsAtTime<S>, gp::Error> {
+        match &self.method {
             propagator::Method::NearEarth {
                 a0,
                 k2,
@@ -692,44 +753,31 @@ impl Constants {
                 k5,
                 k6,
                 high_altitude,
-            } => {
-                assert!(
-                    state.is_none(),
-                    "state must be None with a near-earth propagator",
-                );
-                self.near_earth_orbital_elements(
-                    *a0,
-                    *k2,
-                    *k3,
-                    *k4,
-                    *k5,
-                    *k6,
-                    high_altitude,
-                    t.0,
-                    p22,
-                    p23,
-                )
-            }
-            propagator::Method::DeepSpace {
-                eccentricity_dot,
-                inclination_dot,
-                solar_perturbations,
-                lunar_perturbations,
-                resonant,
-            } => self.deep_space_orbital_elements(
-                *eccentricity_dot,
-                *inclination_dot,
-                solar_perturbations,
-                lunar_perturbations,
-                resonant,
-                state,
-                t.0,
+            } => self.near_earth_orbital_elements(
+                *a0,
+                *k2,
+                *k3,
+                *k4,
+                *k5,
+                *k6,
+                high_altitude,
+                t,
+                trace,
                 p22,
                 p23,
-                afspc_compatibility_mode,
             ),
-        }?;
+            propagator::Method::DeepSpace { .. } => unreachable!("near-Earth context required"),
+        }
+    }
 
+    #[inline(always)]
+    fn finish(
+        &self,
+        t: MinutesSinceEpoch,
+        (orbit, a, p32, p33, p34, p35, p36): ElementsAtTime<S>,
+        near_earth_inclination_trig: Option<(S, S)>,
+        trace: &mut StepTrace,
+    ) -> Result<Prediction<S>, gp::Error> {
         // p₃₇ = 1 / (a (1 - e²))
         let p37 = 1.0 / (a * (1.0 - orbit.eccentricity.powi(2)));
 
@@ -742,19 +790,22 @@ impl Constants {
         let ayn = orbit.eccentricity * sin_perigee + p37 * p32;
 
         // p₃₈ = M + ω + p₃₇ p₃₅ aₓₙ rem 2π
-        let p38 = (orbit.mean_anomaly + orbit.argument_of_perigee + p37 * p35 * axn)
-            % (2.0 * core::f64::consts::PI);
+        let longitude = orbit.mean_anomaly + orbit.argument_of_perigee + p37 * p35 * axn;
+        trace.longitude_rad = longitude.primal();
+        let p38 = longitude.primal() % (2.0 * core::f64::consts::PI);
+        let (ax, ay) = (axn.primal(), ayn.primal());
 
         // (E + ω)₀ = p₃₈
         let mut ew = p38;
         let mut converged_trig = None;
-        for _ in 0..10 {
+        for iteration in 1..=10 {
+            trace.iterations = iteration;
             //             p₃₈ - aᵧₙ cos (E + ω)ᵢ + aₓₙ sin (E + ω)ᵢ - (E + ω)ᵢ
             // Δ(E + ω)ᵢ = ---------------------------------------------------
             //                   1 - cos (E + ω)ᵢ aₓₙ - sin (E + ω)ᵢ aᵧₙ
             let (sin_ew, cos_ew) = ew.sin_cos();
-            let delta =
-                (p38 - ayn * cos_ew + axn * sin_ew - ew) / (1.0 - cos_ew * axn - sin_ew * ayn);
+            let delta = (p38 - ay * cos_ew + ax * sin_ew - ew) / (1.0 - cos_ew * ax - sin_ew * ay);
+            trace.last_correction_rad = delta;
 
             if delta.abs() < 1.0e-12 {
                 converged_trig = Some((sin_ew, cos_ew));
@@ -762,6 +813,7 @@ impl Constants {
             }
 
             // (E + ω)ᵢ₊₁ = (E + ω)ᵢ + Δ(E + ω)ᵢ|[-0.95, 0.95]
+            trace.clipped |= delta.abs() > 0.95;
             ew += delta.clamp(-0.95, 0.95);
         }
 
@@ -770,10 +822,13 @@ impl Constants {
 
         // pₗ = a (1 - p₃₉)
         let pl = a * (1.0 - p39);
-        if pl < 0.0 {
+        if pl.primal() < 0.0 {
             Err(gp::Error::NegativeSemiLatusRectum { t: t.0 })
         } else {
-            let (sin_ew, cos_ew) = converged_trig.unwrap_or_else(|| ew.sin_cos());
+            trace.converged = converged_trig.is_some();
+            let (s, c) = converged_trig.unwrap_or_else(|| ew.sin_cos());
+            trace.root_slope = 1.0 - c * ax - s * ay;
+            let (sin_ew, cos_ew) = longitude.kepler_trig(axn, ayn, s, c);
 
             // p₄₀ = aₓₙ sin(E + ω) - aᵧₙ cos(E + ω)
             let p40 = axn * sin_ew - ayn * cos_ew;
@@ -800,6 +855,7 @@ impl Constants {
             // u = tan⁻¹ ---
             //           p₄₃
             let u = p42.atan2(p43);
+            trace.argument_rad = u.primal();
 
             // p₄₄ = 2 p₄₃ p₄₂
             let p44 = 2.0 * p43 * p42;
@@ -813,8 +869,11 @@ impl Constants {
             // rₖ = r (1 - ³/₂ p₄₆ β p₃₆) + ¹/₂ (¹/₂ J₂ / pₗ) p₃₃ p₄₅
             let rk = r * (1.0 - 1.5 * p46 * b * p36)
                 + 0.5 * (0.5 * self.geopotential.j2 / pl) * p33 * p45;
-            if rk < 1.0 {
-                return Err(gp::Error::Decayed { radius: rk, t: t.0 });
+            if rk.primal() < 1.0 {
+                return Err(gp::Error::Decayed {
+                    radius: rk.primal(),
+                    t: t.0,
+                });
             }
 
             // uₖ = u - ¹/₄ p₄₆ p₃₄ p₄₄
@@ -873,7 +932,9 @@ impl Constants {
             })
         }
     }
+}
 
+impl Constants {
     /// Calculates the SGP4 position and velocity predictions
     ///
     /// This is the recommended method to propagate epoch orbital elements.

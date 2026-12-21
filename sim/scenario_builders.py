@@ -22,6 +22,9 @@ def build_basic_propagation_scenario(
     spherical_harmonics: Mapping[str, Any] | None = None,
     review_detail: str = "standard",
     trajectory_only: bool = False,
+    third_body_planets: str | list[str] | None = None,
+    de440_coeff_path: str | Path | None = None,
+    de440_planets_path: str | Path | None = None,
 ) -> ScenarioArtifact:
     packet_obj = packet if isinstance(packet, MissionInputPacket) else packet_from_dict(packet)
     objects = packet_obj.objects
@@ -50,6 +53,17 @@ def build_basic_propagation_scenario(
         review_detail=review_detail,
         packet=packet_obj,
     )
+    if third_body_planets is not None:
+        from sim.dynamics.orbit.earth_planets import normalize_selection
+        names = normalize_selection(third_body_planets)
+        if names:
+            if not trajectory_only or initial_jd_utc is None or not de440_coeff_path or not de440_planets_path:
+                raise ValueError("third_body_planets requires trajectory_only, an epoch and both DE440 paths")
+            root["simulator"]["dynamics"]["orbit"]["third_body_planets"] = names
+            root["simulator"]["environment"].update(
+                ephemeris_mode="de440", de440_coeff_path=str(de440_coeff_path),
+                de440_planets_path=str(de440_planets_path),
+            )
     for oid, obj in objects.items():
         root["objects"][str(oid)] = _scenario_object(obj, trajectory_only=trajectory_only)
     return ScenarioArtifact.from_dict(root)

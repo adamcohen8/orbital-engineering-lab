@@ -95,6 +95,12 @@ def test_ground_station_yaml_parses_list_and_mapping_forms(tmp_path: Path) -> No
     assert cfg3.ground_stations[0].measurements["noise"]["range_sigma_km"] == 0.01
 
 
+def test_ground_station_yaml_preserves_signed_ellipsoidal_height(tmp_path: Path) -> None:
+    cfg = _ground_station_config(tmp_path)
+    cfg["ground_stations"][0]["alt_km"] = -0.1
+    assert scenario_config_from_dict(cfg).ground_stations[0].alt_km == -0.1
+
+
 def test_ground_station_yaml_rejects_invalid_values(tmp_path: Path) -> None:
     cfg = _ground_station_config(tmp_path)
     cfg["ground_stations"][0]["lat_deg"] = 120.0

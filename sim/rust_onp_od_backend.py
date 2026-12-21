@@ -216,7 +216,13 @@ class RustONPForcePlanObservationContext:
         raw = artifact.to_dict()
         obj = raw.get("objects", {}).get(str(object_id), {})
         flight_software = obj.get("flight_software") or {}
-        if flight_software.get("stack") != "fsw.passive":
+        # The validated Earth planetary profile removes the passive stack
+        # entirely. Keep the other force-plan eligibility rules below.
+        planetary_trajectory = (
+            obj.get("runtime_profile") == "trajectory_only" and not flight_software
+            and raw["simulator"]["dynamics"]["orbit"].get("third_body_planets")
+        )
+        if flight_software.get("stack") != "fsw.passive" and not planetary_trajectory:
             raise ValueError("batched force-plan OD requires the passive flight-software stack")
         session = SimulationSession.from_config(artifact, history_mode="dynamic")
         if session.reset() is None:

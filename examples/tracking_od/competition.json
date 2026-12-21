@@ -1,0 +1,33 @@
+{
+  "schema": "oel.orbint.competition.v1",
+  "times_s": [27000, 27600, 28200, 28800, 29400, 30000],
+  "min_margin_nats": 5,
+  "min_upper_tail": 0.001,
+  "hypotheses": [
+    {
+      "id": "passive",
+      "variants": [{"kind": "passive"}]
+    },
+    {
+      "id": "density_step",
+      "variants": [
+        {"kind": "density", "at_s": 25200, "until_s": 32400, "factor": 2},
+        {"kind": "density", "at_s": 25200, "until_s": 32400, "factor": 4},
+        {"kind": "density", "at_s": 25200, "until_s": 32400, "factor": 6}
+      ]
+    },
+    {
+      "id": "velocity_change",
+      "variants": [
+        {"kind": "impulse", "at_s": 25200, "delta_v_km_s": [0, 0.000006, 0]},
+        {"kind": "impulse", "at_s": 25200, "delta_v_km_s": [0, -0.000006, 0]}
+      ]
+    },
+    {
+      "id": "position_bias",
+      "variants": [
+        {"kind": "bias", "at_s": 25200, "offset_km_km_s": [0.020, 0, 0, 0, 0, 0]}
+      ]
+    }
+  ]
+}

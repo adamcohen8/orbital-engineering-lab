@@ -9,3 +9,6 @@ pub mod ocean_tides;
 pub mod perturbations;
 #[path = "../../oel-orbit/src/solid_tides.rs"]
 pub mod solid_tides;
+
+// The shared solid-tide kernel uses this internal name in the orbit crate.
+use perturbations as precision_forces;

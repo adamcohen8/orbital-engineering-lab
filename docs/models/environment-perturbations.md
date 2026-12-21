@@ -277,10 +277,9 @@ epoch-driven `ephemeris_mode`. Supported modes include `analytic_simple`,
 `analytic_enhanced`, `de440_hpop`/`de440`, and `spice`/`spiceypy`, depending on
 available local data and dependencies.
 
-`third_body_planets_plugin` exists for Mercury through Pluto when selected via
-`third_body_planets`, but the standard scenario runtime currently wires only
-the Sun and Moon booleans. Planetary third bodies require direct API/plugin
-use or workflow-specific wiring.
+For passive Earth-centered special ONP, select
+[`third_body_planets`](../earth-planetary-gravity.md) under
+`simulator.dynamics.orbit`. This requires a matched DE440s companion.
 
 ## Aerodynamic heating
 
@@ -409,5 +408,4 @@ For completed runs, prefer structured artifacts:
 - Re-entry diagnostics are first-pass aero/thermal estimates. They do not
   model ablation, breakup, plasma, debris, plume heating, detailed TPS
   response, or high-fidelity hypersonic aerodynamics.
-- Planetary third-body support exists at the plugin/API level, but standard
-  scenario booleans currently cover Sun and Moon only.
+- Planetary systems are distant point masses. Do not use them for close encounters.

@@ -21,7 +21,7 @@ from sim.utils.parallel import (
 _WORKER_CANCEL_EVENT: Any | None = None
 
 
-def initialize_campaign_worker_transport(progress_queue: Any, cancel_event: Any) -> None:
+def initialize_campaign_worker_transport(progress_queue: Any, cancel_event: Any, geometry_slot=None) -> None:
     """Install cancellation at launch so ordinary steps use shared memory.
 
     A multiprocessing Event must be passed during process creation, rather
@@ -31,6 +31,10 @@ def initialize_campaign_worker_transport(progress_queue: Any, cancel_event: Any)
     global _WORKER_CANCEL_EVENT
     initialize_worker_progress_queue(progress_queue)
     _WORKER_CANCEL_EVENT = cancel_event
+    if geometry_slot is not None:
+        from .campaign_geometry import install_geometry_slot
+
+        install_geometry_slot(geometry_slot)
 
 
 def run_mc_iteration_from_dict(task: dict[str, Any]) -> dict[str, Any]:

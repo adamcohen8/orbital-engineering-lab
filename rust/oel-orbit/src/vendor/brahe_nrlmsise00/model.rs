@@ -742,103 +742,171 @@ fn sumex(ex: f64) -> f64 {
 
 // Equation A24a
 #[inline]
-fn sg0(ex: f64, p: &[f64], ap: &[f64]) -> f64 {
-    (g0(ap[1], p)
-        + (g0(ap[2], p) * ex
-            + g0(ap[3], p) * ex * ex
-            + g0(ap[4], p) * ex.powi(3)
-            + (g0(ap[5], p) * ex.powi(4) + g0(ap[6], p) * ex.powi(12)) * (1.0 - ex.powi(8))
-                / (1.0 - ex)))
+fn sg0(ex: f64, g: &[f64; 6]) -> f64 {
+    (g[0]
+        + (g[1] * ex
+            + g[2] * ex * ex
+            + g[3] * ex.powi(3)
+            + (g[4] * ex.powi(4) + g[5] * ex.powi(12)) * (1.0 - ex.powi(8)) / (1.0 - ex)))
         / sumex(ex)
+}
+
+// Only these daily terms are independent of the observer and local time.
+// Each immutable model row keeps its own seasonal phases and Ap transforms.
+// The observer-dependent exponential weighting still runs at every call.
+struct DailyTerms {
+    p: &'static [f64; 150],
+    seasonal: [f64; 4],
+    magnetic: [f64; 6],
+}
+
+impl DailyTerms {
+    fn new(p: &'static [f64; 150], input: &NrlmsiseInput) -> Self {
+        const DR: f64 = 1.72142e-2;
+        let day = input.doy as f64;
+        Self {
+            p,
+            seasonal: [
+                (DR * (day - p[31])).cos(),
+                (2.0 * DR * (day - p[17])).cos(),
+                (DR * (day - p[13])).cos(),
+                (2.0 * DR * (day - p[38])).cos(),
+            ],
+            magnetic: std::array::from_fn(|i| g0(input.ap_array[i + 1], p)),
+        }
+    }
+}
+
+struct DailyDrivers {
+    key: (i32, [u64; 7]),
+    temperature: DailyTerms,
+    gradient: DailyTerms,
+    species: [DailyTerms; 9],
+}
+
+thread_local! {
+    static DRIVERS: std::cell::RefCell<Option<DailyDrivers>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Arguments to `globe7` that depend only on the current geodetic point and
+/// local solar time.  The thermosphere evaluates `globe7` once per species,
+/// while these values are identical for every coefficient row.  Keeping one
+/// copy preserves each original operation and avoids recomputing the same
+/// trigonometric and Legendre terms for every species.
+#[derive(Clone, Copy)]
+struct Globe7Shared {
+    plg: [[f64; 9]; 4],
+    ctloc: f64,
+    stloc: f64,
+    c2tloc: f64,
+    s2tloc: f64,
+    s3tloc: f64,
+    c3tloc: f64,
+    lat_sin: f64,
+    lon_cos: f64,
+    lon_sin: f64,
+}
+
+impl Globe7Shared {
+    fn new(input: &NrlmsiseInput, flags: &NrlmsiseFlags) -> Self {
+        const DGTR: f64 = 1.74533e-2;
+        const HR: f64 = 0.2618;
+        let tloc = input.lst;
+        let c = (input.g_lat * DGTR).sin();
+        let s = (input.g_lat * DGTR).cos();
+        let c2 = c * c;
+        let c4 = c2 * c2;
+        let s2 = s * s;
+        let mut plg = [[0.0; 9]; 4];
+
+        plg[0][1] = c;
+        plg[0][2] = 0.5 * (3.0 * c2 - 1.0);
+        plg[0][3] = 0.5 * (5.0 * c * c2 - 3.0 * c);
+        plg[0][4] = (35.0 * c4 - 30.0 * c2 + 3.0) / 8.0;
+        plg[0][5] = (63.0 * c2 * c2 * c - 70.0 * c2 * c + 15.0 * c) / 8.0;
+        plg[0][6] = (11.0 * c * plg[0][5] - 5.0 * plg[0][4]) / 6.0;
+
+        plg[1][1] = s;
+        plg[1][2] = 3.0 * c * s;
+        plg[1][3] = 1.5 * (5.0 * c2 - 1.0) * s;
+        plg[1][4] = 2.5 * (7.0 * c2 * c - 3.0 * c) * s;
+        plg[1][5] = 1.875 * (21.0 * c4 - 14.0 * c2 + 1.0) * s;
+        plg[1][6] = (11.0 * c * plg[1][5] - 6.0 * plg[1][4]) / 5.0;
+
+        plg[2][2] = 3.0 * s2;
+        plg[2][3] = 15.0 * s2 * c;
+        plg[2][4] = 7.5 * (7.0 * c2 - 1.0) * s2;
+        plg[2][5] = 3.0 * c * plg[2][4] - 2.0 * plg[2][3];
+        plg[2][6] = (11.0 * c * plg[2][5] - 7.0 * plg[2][4]) / 4.0;
+        plg[2][7] = (13.0 * c * plg[2][6] - 8.0 * plg[2][5]) / 5.0;
+
+        plg[3][3] = 15.0 * s2 * s;
+        plg[3][4] = 105.0 * s2 * s * c;
+        plg[3][5] = (9.0 * c * plg[3][4] - 7.0 * plg[3][3]) / 2.0;
+        plg[3][6] = (11.0 * c * plg[3][5] - 8.0 * plg[3][4]) / 3.0;
+
+        let mut stloc = 0.0;
+        let mut ctloc = 0.0;
+        let mut s2tloc = 0.0;
+        let mut c2tloc = 0.0;
+        let mut s3tloc = 0.0;
+        let mut c3tloc = 0.0;
+        if !((flags.sw[7] == 0.0) && (flags.sw[8] == 0.0) && (flags.sw[14] == 0.0)) {
+            stloc = (HR * tloc).sin();
+            ctloc = (HR * tloc).cos();
+            s2tloc = (2.0 * HR * tloc).sin();
+            c2tloc = (2.0 * HR * tloc).cos();
+            s3tloc = (3.0 * HR * tloc).sin();
+            c3tloc = (3.0 * HR * tloc).cos();
+        }
+        let lon = DGTR * input.g_lon;
+        let lon_cos = lon.cos();
+        let lon_sin = lon.sin();
+        Self {
+            plg,
+            ctloc,
+            stloc,
+            c2tloc,
+            s2tloc,
+            s3tloc,
+            c3tloc,
+            lat_sin: c,
+            lon_cos,
+            lon_sin,
+        }
+    }
 }
 
 /// Calculate G(L) function
 #[allow(clippy::too_many_arguments)]
 fn globe7(
-    p: &[f64],
+    daily: &DailyTerms,
     input: &NrlmsiseInput,
     flags: &NrlmsiseFlags,
-) -> (
-    f64,
-    f64,
-    [[f64; 9]; 4],
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    [f64; 4],
-) {
+    shared: &Globe7Shared,
+) -> (f64, f64, f64, [f64; 4]) {
     // Working variables
     let mut t = [0.0; 15];
 
-    // LPOLY Variables
-    let mut plg = [[0.0; 9]; 4];
-    let mut ctloc = 0.0;
-    let mut stloc = 0.0;
-    let mut c2tloc = 0.0;
-    let mut s2tloc = 0.0;
-    let mut s3tloc = 0.0;
-    let mut c3tloc = 0.0;
     let mut apdf = 0.0;
     let mut apt = [0.0; 4];
 
     // Upper thermosphere parameters
     const SR: f64 = 7.2722e-5; // Angular velocity [rad/s]
     const DGTR: f64 = 1.74533e-2;
-    const DR: f64 = 1.72142e-2;
+    let p = daily.p;
     const HR: f64 = 0.2618;
 
     let tloc = input.lst;
+    let plg = &shared.plg;
+    let ctloc = shared.ctloc;
+    let stloc = shared.stloc;
+    let c2tloc = shared.c2tloc;
+    let s2tloc = shared.s2tloc;
+    let s3tloc = shared.s3tloc;
+    let c3tloc = shared.c3tloc;
 
-    // Calculate Legendre polynomials
-    let c = (input.g_lat * DGTR).sin();
-    let s = (input.g_lat * DGTR).cos();
-    let c2 = c * c;
-    let c4 = c2 * c2;
-    let s2 = s * s;
-
-    plg[0][1] = c;
-    plg[0][2] = 0.5 * (3.0 * c2 - 1.0);
-    plg[0][3] = 0.5 * (5.0 * c * c2 - 3.0 * c);
-    plg[0][4] = (35.0 * c4 - 30.0 * c2 + 3.0) / 8.0;
-    plg[0][5] = (63.0 * c2 * c2 * c - 70.0 * c2 * c + 15.0 * c) / 8.0;
-    plg[0][6] = (11.0 * c * plg[0][5] - 5.0 * plg[0][4]) / 6.0;
-
-    plg[1][1] = s;
-    plg[1][2] = 3.0 * c * s;
-    plg[1][3] = 1.5 * (5.0 * c2 - 1.0) * s;
-    plg[1][4] = 2.5 * (7.0 * c2 * c - 3.0 * c) * s;
-    plg[1][5] = 1.875 * (21.0 * c4 - 14.0 * c2 + 1.0) * s;
-    plg[1][6] = (11.0 * c * plg[1][5] - 6.0 * plg[1][4]) / 5.0;
-
-    plg[2][2] = 3.0 * s2;
-    plg[2][3] = 15.0 * s2 * c;
-    plg[2][4] = 7.5 * (7.0 * c2 - 1.0) * s2;
-    plg[2][5] = 3.0 * c * plg[2][4] - 2.0 * plg[2][3];
-    plg[2][6] = (11.0 * c * plg[2][5] - 7.0 * plg[2][4]) / 4.0;
-    plg[2][7] = (13.0 * c * plg[2][6] - 8.0 * plg[2][5]) / 5.0;
-
-    plg[3][3] = 15.0 * s2 * s;
-    plg[3][4] = 105.0 * s2 * s * c;
-    plg[3][5] = (9.0 * c * plg[3][4] - 7.0 * plg[3][3]) / 2.0;
-    plg[3][6] = (11.0 * c * plg[3][5] - 8.0 * plg[3][4]) / 3.0;
-
-    if !((flags.sw[7] == 0.0) && (flags.sw[8] == 0.0) && (flags.sw[14] == 0.0)) {
-        stloc = (HR * tloc).sin();
-        ctloc = (HR * tloc).cos();
-        s2tloc = (2.0 * HR * tloc).sin();
-        c2tloc = (2.0 * HR * tloc).cos();
-        s3tloc = (3.0 * HR * tloc).sin();
-        c3tloc = (3.0 * HR * tloc).cos();
-    }
-
-    let cd32 = (DR * (input.doy as f64 - p[31])).cos();
-    let cd18 = (2.0 * DR * (input.doy as f64 - p[17])).cos();
-    let cd14 = (DR * (input.doy as f64 - p[13])).cos();
-    let cd39 = (2.0 * DR * (input.doy as f64 - p[38])).cos();
+    let [cd32, cd18, cd14, cd39] = daily.seasonal;
 
     // F10.7 Effect
     let df = input.f107 - input.f107a;
@@ -905,7 +973,7 @@ fn globe7(
             exp1 = 0.99999;
         }
 
-        apt[0] = sg0(exp1, p, &input.ap_array);
+        apt[0] = sg0(exp1, &daily.magnetic);
 
         if flags.sw[9] != 0.0 {
             t[8] = apt[0]
@@ -954,7 +1022,7 @@ fn globe7(
                     + flags.swc[5]
                         * (p[109] * plg[1][1] + p[110] * plg[1][3] + p[111] * plg[1][5])
                         * cd14)
-                    * (DGTR * input.g_lon).cos()
+                    * shared.lon_cos
                     + (p[90] * plg[1][2]
                         + p[91] * plg[1][4]
                         + p[92] * plg[1][6]
@@ -964,7 +1032,7 @@ fn globe7(
                         + flags.swc[5]
                             * (p[112] * plg[1][1] + p[113] * plg[1][3] + p[114] * plg[1][5])
                             * cd14)
-                        * (DGTR * input.g_lon).sin());
+                        * shared.lon_sin);
         }
 
         // UT and mixed UT, longitude
@@ -1027,9 +1095,7 @@ fn globe7(
         tinf += flags.sw[i + 1].abs() * t[i];
     }
 
-    (
-        tinf, dfa, plg, ctloc, stloc, c2tloc, s2tloc, c3tloc, s3tloc, apdf, apt,
-    )
+    (tinf, dfa, apdf, apt)
 }
 
 /// Calculate G(L) function for lower atmosphere
@@ -1038,21 +1104,24 @@ fn glob7s(
     p: &[f64],
     input: &NrlmsiseInput,
     flags: &NrlmsiseFlags,
+    shared: &Globe7Shared,
     dfa: f64,
-    plg: &[[f64; 9]; 4],
-    ctloc: f64,
-    stloc: f64,
-    c2tloc: f64,
-    s2tloc: f64,
-    s3tloc: f64,
-    c3tloc: f64,
     apdf: f64,
     apt: &[f64; 4],
 ) -> f64 {
     // Working variables
     let mut t = [0.0; 14];
     const DR: f64 = 1.72142e-2;
-    const DGTR: f64 = 1.74533e-2;
+    let Globe7Shared {
+        ref plg,
+        ctloc,
+        stloc,
+        c2tloc,
+        s2tloc,
+        c3tloc,
+        s3tloc,
+        ..
+    } = *shared;
 
     let cd32 = (DR * (input.doy as f64 - p[31])).cos();
     let cd18 = (2.0 * DR * (input.doy as f64 - p[17])).cos();
@@ -1125,14 +1194,14 @@ fn glob7s(
                 + p[74] * plg[1][1]
                 + p[75] * plg[1][3]
                 + p[76] * plg[1][5])
-                * (DGTR * input.g_lon).cos()
+                * shared.lon_cos
                 + (p[90] * plg[1][2]
                     + p[91] * plg[1][4]
                     + p[92] * plg[1][6]
                     + p[77] * plg[1][1]
                     + p[78] * plg[1][3]
                     + p[79] * plg[1][5])
-                    * (DGTR * input.g_lon).sin());
+                    * shared.lon_sin);
     }
 
     let mut tt = 0.0;
@@ -1155,9 +1224,18 @@ fn glob7s(
 /// * `output` - Output densities and temperatures
 #[allow(unused_assignments)]
 pub fn gtd7(input: &mut NrlmsiseInput, flags: &mut NrlmsiseFlags, output: &mut NrlmsiseOutput) {
-    // Set input
     flags.tselec();
+    gtd7_selected(input, flags, output);
+}
 
+/// Evaluate the model with an already selected flag set.
+///
+/// This is kept separate from `gtd7` because the native OEL path uses one
+/// immutable switch configuration for every call.  The public entry point
+/// still performs the normal selection step.  The selected path performs the
+/// same model arithmetic and only omits that repeated bookkeeping.
+#[inline]
+fn gtd7_selected(input: &mut NrlmsiseInput, flags: &NrlmsiseFlags, output: &mut NrlmsiseOutput) {
     // Latitude variation of gravity
     let xlat = if flags.sw[2] == 0.0 {
         45.0
@@ -1176,10 +1254,8 @@ pub fn gtd7(input: &mut NrlmsiseInput, flags: &mut NrlmsiseFlags, output: &mut N
     let zn2 = [72.5, 55.0, 45.0, 32.5];
     let zmix = 62.5;
 
-    let mut meso_tn1 = [0.0; 5];
     let mut meso_tn2 = [0.0; 4];
     let mut meso_tn3 = [0.0; 5];
-    let mut meso_tgn1 = [0.0; 2];
     let mut meso_tgn2 = [0.0; 2];
     let mut meso_tgn3 = [0.0; 2];
 
@@ -1193,10 +1269,27 @@ pub fn gtd7(input: &mut NrlmsiseInput, flags: &mut NrlmsiseFlags, output: &mut N
     let tmp = input.alt;
     input.alt = altt;
 
-    let (dm28, tn1, tgn1, dfa, plg, ctloc, stloc, c2tloc, s2tloc, s3tloc, c3tloc, apdf, apt) =
-        gts7(input, flags, output, gsurf, re);
-    meso_tn1 = tn1;
-    meso_tgn1 = tgn1;
+    let shared = Globe7Shared::new(input, flags);
+    let (dm28, meso_tn1, meso_tgn1, dfa, apdf, apt) = DRIVERS.with_borrow_mut(|cache| {
+        let key = (input.doy, input.ap_array.map(f64::to_bits));
+        if cache.as_ref().is_none_or(|day| day.key != key) {
+            *cache = Some(DailyDrivers {
+                key,
+                temperature: DailyTerms::new(&PT, input),
+                gradient: DailyTerms::new(&PS, input),
+                species: std::array::from_fn(|i| DailyTerms::new(&PD[i], input)),
+            });
+        }
+        gts7(
+            input,
+            flags,
+            output,
+            gsurf,
+            re,
+            &shared,
+            cache.as_ref().unwrap(),
+        )
+    });
 
     let _altt = input.alt;
     input.alt = tmp;
@@ -1222,32 +1315,20 @@ pub fn gtd7(input: &mut NrlmsiseInput, flags: &mut NrlmsiseFlags, output: &mut N
     meso_tgn2[0] = meso_tgn1[1];
     meso_tn2[0] = meso_tn1[4];
     meso_tn2[1] = PMA[0][0] * PAVGM[0]
-        / (1.0
-            - flags.sw[20]
-                * glob7s(
-                    &PMA[0], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc, c3tloc, apdf, &apt,
-                ));
+        / (1.0 - flags.sw[20] * glob7s(&PMA[0], input, flags, &shared, dfa, apdf, &apt));
     meso_tn2[2] = PMA[1][0] * PAVGM[1]
-        / (1.0
-            - flags.sw[20]
-                * glob7s(
-                    &PMA[1], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc, c3tloc, apdf, &apt,
-                ));
+        / (1.0 - flags.sw[20] * glob7s(&PMA[1], input, flags, &shared, dfa, apdf, &apt));
     meso_tn2[3] = PMA[2][0] * PAVGM[2]
         / (1.0
             - flags.sw[20]
                 * flags.sw[22]
-                * glob7s(
-                    &PMA[2], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc, c3tloc, apdf, &apt,
-                ));
+                * glob7s(&PMA[2], input, flags, &shared, dfa, apdf, &apt));
     meso_tgn2[1] = PAVGM[8]
         * PMA[9][0]
         * (1.0
             + flags.sw[20]
                 * flags.sw[22]
-                * glob7s(
-                    &PMA[9], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc, c3tloc, apdf, &apt,
-                ))
+                * glob7s(&PMA[9], input, flags, &shared, dfa, apdf, &apt))
         * meso_tn2[3]
         * meso_tn2[3]
         / ((PMA[2][0] * PAVGM[2]).powi(2));
@@ -1257,41 +1338,16 @@ pub fn gtd7(input: &mut NrlmsiseInput, flags: &mut NrlmsiseFlags, output: &mut N
     if input.alt < zn3[0] {
         meso_tgn3[0] = meso_tgn2[1];
         meso_tn3[1] = PMA[3][0] * PAVGM[3]
-            / (1.0
-                - flags.sw[22]
-                    * glob7s(
-                        &PMA[3], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[22] * glob7s(&PMA[3], input, flags, &shared, dfa, apdf, &apt));
         meso_tn3[2] = PMA[4][0] * PAVGM[4]
-            / (1.0
-                - flags.sw[22]
-                    * glob7s(
-                        &PMA[4], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[22] * glob7s(&PMA[4], input, flags, &shared, dfa, apdf, &apt));
         meso_tn3[3] = PMA[5][0] * PAVGM[5]
-            / (1.0
-                - flags.sw[22]
-                    * glob7s(
-                        &PMA[5], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[22] * glob7s(&PMA[5], input, flags, &shared, dfa, apdf, &apt));
         meso_tn3[4] = PMA[6][0] * PAVGM[6]
-            / (1.0
-                - flags.sw[22]
-                    * glob7s(
-                        &PMA[6], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[22] * glob7s(&PMA[6], input, flags, &shared, dfa, apdf, &apt));
         meso_tgn3[1] = PMA[7][0]
             * PAVGM[7]
-            * (1.0
-                + flags.sw[22]
-                    * glob7s(
-                        &PMA[7], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ))
+            * (1.0 + flags.sw[22] * glob7s(&PMA[7], input, flags, &shared, dfa, apdf, &apt))
             * meso_tn3[4]
             * meso_tn3[4]
             / ((PMA[6][0] * PAVGM[6]).powi(2));
@@ -1369,24 +1425,11 @@ fn gts7(
     output: &mut NrlmsiseOutput,
     gsurf: f64,
     re: f64,
-) -> (
-    f64,
-    [f64; 5],
-    [f64; 2],
-    f64,
-    [[f64; 9]; 4],
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    f64,
-    [f64; 4],
-) {
+    shared: &Globe7Shared,
+    daily: &DailyDrivers,
+) -> (f64, [f64; 5], [f64; 2], f64, f64, [f64; 4]) {
     let mn1 = 5;
     let mut zn1 = [120.0, 110.0, 100.0, 90.0, 72.5];
-    const DGTR: f64 = 1.74533e-2;
     const DR: f64 = 1.72142e-2;
     let alpha = [-0.38, 0.0, 0.0, 0.0, 0.17, 0.0, -0.38, 0.0, 0.0];
     let altl = [200.0, 300.0, 160.0, 250.0, 240.0, 450.0, 320.0, 450.0];
@@ -1402,85 +1445,46 @@ fn gts7(
     }
 
     // Tinf variations not important below za or zn1[0]
-    let (tinf, dfa, plg, ctloc, stloc, c2tloc, s2tloc, c3tloc, s3tloc, _apdf, _apt) =
-        if input.alt > zn1[0] {
-            let result = globe7(&PT, input, flags);
-            let tinf = PTM[0] * PT[0] * (1.0 + flags.sw[16] * result.0);
-            (
-                tinf, result.1, result.2, result.3, result.4, result.5, result.6, result.7,
-                result.8, result.9, result.10,
-            )
-        } else {
-            let result = globe7(&PT, input, flags);
-            (
-                PTM[0] * PT[0],
-                result.1,
-                result.2,
-                result.3,
-                result.4,
-                result.5,
-                result.6,
-                result.7,
-                result.8,
-                result.9,
-                result.10,
-            )
-        };
+    let (variation, dfa, _, _) = globe7(&daily.temperature, input, flags, shared);
+    let tinf = if input.alt > zn1[0] {
+        PTM[0] * PT[0] * (1.0 + flags.sw[16] * variation)
+    } else {
+        PTM[0] * PT[0]
+    };
     output.t[0] = tinf;
 
     // Gradient variations not important below zn1[4]
     let g0_val = if input.alt > zn1[4] {
-        let result = globe7(&PS, input, flags);
+        let result = globe7(&daily.gradient, input, flags, shared);
         PTM[3] * PS[0] * (1.0 + flags.sw[19] * result.0)
     } else {
         PTM[3] * PS[0]
     };
 
-    let result = globe7(&PD[3], input, flags);
+    let result = globe7(&daily.species[3], input, flags, shared);
     let tlb = PTM[1] * (1.0 + flags.sw[17] * result.0) * PD[3][0];
-    let (apdf, apt) = (result.9, result.10);
+    let (apdf, apt) = (result.2, result.3);
     let s = g0_val / (tinf - tlb);
 
     // Lower thermosphere temp variations
     if input.alt < 300.0 {
         meso_tn1[1] = PTM[6] * PTL[0][0]
-            / (1.0
-                - flags.sw[18]
-                    * glob7s(
-                        &PTL[0], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[18] * glob7s(&PTL[0], input, flags, shared, dfa, apdf, &apt));
         meso_tn1[2] = PTM[2] * PTL[1][0]
-            / (1.0
-                - flags.sw[18]
-                    * glob7s(
-                        &PTL[1], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[18] * glob7s(&PTL[1], input, flags, shared, dfa, apdf, &apt));
         meso_tn1[3] = PTM[7] * PTL[2][0]
-            / (1.0
-                - flags.sw[18]
-                    * glob7s(
-                        &PTL[2], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+            / (1.0 - flags.sw[18] * glob7s(&PTL[2], input, flags, shared, dfa, apdf, &apt));
         meso_tn1[4] = PTM[4] * PTL[3][0]
             / (1.0
                 - flags.sw[18]
                     * flags.sw[20]
-                    * glob7s(
-                        &PTL[3], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ));
+                    * glob7s(&PTL[3], input, flags, shared, dfa, apdf, &apt));
         meso_tgn1[1] = PTM[8]
             * PMA[8][0]
             * (1.0
                 + flags.sw[18]
                     * flags.sw[20]
-                    * glob7s(
-                        &PMA[8], input, flags, dfa, &plg, ctloc, stloc, c2tloc, s2tloc, s3tloc,
-                        c3tloc, apdf, &apt,
-                    ))
+                    * glob7s(&PMA[8], input, flags, shared, dfa, apdf, &apt))
             * meso_tn1[4]
             * meso_tn1[4]
             / ((PTM[4] * PTL[3][0]).powi(2));
@@ -1494,16 +1498,13 @@ fn gts7(
     }
 
     // N2 variations factor at Zlb
-    let result = globe7(&PD[2], input, flags);
+    let result = globe7(&daily.species[2], input, flags, shared);
     let g28 = flags.sw[21] * result.0;
 
     // Variation of turbopause height
     let zhf = PDL[1][24]
         * (1.0
-            + flags.sw[5]
-                * PDL[0][24]
-                * (DGTR * input.g_lat).sin()
-                * (DR * (input.doy as f64 - PT[13])).cos());
+            + flags.sw[5] * PDL[0][24] * shared.lat_sin * (DR * (input.doy as f64 - PT[13])).cos());
     output.t[0] = tinf;
     let xmm = PDM[2][4];
     let z = input.alt;
@@ -1585,7 +1586,7 @@ fn gts7(
     };
 
     // HE density
-    let result = globe7(&PD[0], input, flags);
+    let result = globe7(&daily.species[0], input, flags, shared);
     let g4 = flags.sw[21] * result.0;
 
     // Diffusive density at Zlb
@@ -1668,7 +1669,7 @@ fn gts7(
     }
 
     // O density
-    let result = globe7(&PD[1], input, flags);
+    let result = globe7(&daily.species[1], input, flags, shared);
     let g16 = flags.sw[21] * result.0;
 
     // Diffusive density at Zlb
@@ -1756,7 +1757,7 @@ fn gts7(
     }
 
     // O2 Density
-    let result = globe7(&PD[4], input, flags);
+    let result = globe7(&daily.species[4], input, flags, shared);
     let g32 = flags.sw[21] * result.0;
 
     // Diffusive density at Zlb
@@ -1849,7 +1850,7 @@ fn gts7(
     }
 
     // AR density
-    let result = globe7(&PD[5], input, flags);
+    let result = globe7(&daily.species[5], input, flags, shared);
     let g40 = flags.sw[21] * result.0;
 
     // Diffusive density at Zlb
@@ -1932,7 +1933,7 @@ fn gts7(
     }
 
     // Hydrogen density
-    let result = globe7(&PD[6], input, flags);
+    let result = globe7(&daily.species[6], input, flags, shared);
     let g1 = flags.sw[21] * result.0;
 
     // Diffusive density at Zlb
@@ -2021,7 +2022,7 @@ fn gts7(
     }
 
     // Atomic Nitrogen density
-    let result = globe7(&PD[7], input, flags);
+    let result = globe7(&daily.species[7], input, flags, shared);
     let g14 = flags.sw[21] * result.0;
 
     // Diffusive density at Zlb
@@ -2110,8 +2111,8 @@ fn gts7(
     }
 
     // Anomalous Oxygen density
-    let result = globe7(&PD[8], input, flags);
-    let (apdf, apt) = (result.9, result.10);
+    let result = globe7(&daily.species[8], input, flags, shared);
+    let (apdf, apt) = (result.2, result.3);
     let g16h = flags.sw[21] * result.0;
     let db16h = PDM[7][0] * g16h.exp() * PD[8][0];
     let tho = PDM[7][9] * PDL[0][6];
@@ -2176,10 +2177,25 @@ fn gts7(
         output.d[5] /= 1000.0;
     }
 
-    (
-        dm28, meso_tn1, meso_tgn1, dfa, plg, ctloc, stloc, c2tloc, s2tloc, s3tloc, c3tloc,
-        apdf, apt,
-    )
+    (dm28, meso_tn1, meso_tgn1, dfa, apdf, apt)
+}
+
+#[inline]
+fn add_anomalous_oxygen_mass_density(flags: &NrlmsiseFlags, output: &mut NrlmsiseOutput) {
+    // Recalculate total mass density including anomalous oxygen.
+    output.d[5] = 1.66e-24
+        * (4.0 * output.d[0]
+            + 16.0 * output.d[1]
+            + 28.0 * output.d[2]
+            + 32.0 * output.d[3]
+            + 40.0 * output.d[4]
+            + 1.0 * output.d[6]
+            + 14.0 * output.d[7]
+            + 16.0 * output.d[8]);
+
+    if flags.sw[0] != 0.0 {
+        output.d[5] /= 1000.0;
+    }
 }
 
 /// NRLMSISE-00 driver with anomalous oxygen contribution (gtd7d)
@@ -2194,19 +2210,16 @@ fn gts7(
 /// * `output` - Output densities and temperatures
 pub fn gtd7d(input: &mut NrlmsiseInput, flags: &mut NrlmsiseFlags, output: &mut NrlmsiseOutput) {
     gtd7(input, flags, output);
+    add_anomalous_oxygen_mass_density(flags, output);
+}
 
-    // Recalculate total mass density including anomalous oxygen
-    output.d[5] = 1.66e-24
-        * (4.0 * output.d[0]
-            + 16.0 * output.d[1]
-            + 28.0 * output.d[2]
-            + 32.0 * output.d[3]
-            + 40.0 * output.d[4]
-            + 1.0 * output.d[6]
-            + 14.0 * output.d[7]
-            + 16.0 * output.d[8]); // Include anomalous oxygen
-
-    if flags.sw[0] != 0.0 {
-        output.d[5] /= 1000.0;
-    }
+/// NRLMSISE-00 driver with anomalous oxygen and preselected flags.
+#[inline]
+pub fn gtd7d_selected(
+    input: &mut NrlmsiseInput,
+    flags: &NrlmsiseFlags,
+    output: &mut NrlmsiseOutput,
+) {
+    gtd7_selected(input, flags, output);
+    add_anomalous_oxygen_mass_density(flags, output);
 }

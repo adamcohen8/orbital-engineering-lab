@@ -334,8 +334,17 @@ def tle_to_rv_eci(
     mean_motion_rad_s = float(elements.mean_motion_rev_per_day) * 2.0 * np.pi / 86400.0
     if mean_motion_rad_s <= 0.0:
         raise ValueError("TLE mean motion must be positive.")
-    a_km = (float(mu_km3_s2) / (mean_motion_rad_s**2)) ** (1.0 / 3.0)
-    dt_s = 0.0 if target_jd_utc is None else (float(target_jd_utc) - float(elements.epoch_jd_utc)) * 86400.0
+    mu = float(mu_km3_s2)
+    if not math.isfinite(mu) or mu <= 0.0:
+        raise ValueError("TLE gravitational parameter must be finite and positive.")
+    if target_jd_utc is None:
+        dt_s = 0.0
+    else:
+        target_jd = float(target_jd_utc)
+        if not math.isfinite(target_jd):
+            raise ValueError("TLE target_jd_utc must be finite.")
+        dt_s = (target_jd - float(elements.epoch_jd_utc)) * 86400.0
+    a_km = (mu / (mean_motion_rad_s**2)) ** (1.0 / 3.0)
     mean_anomaly_rad = np.deg2rad(float(elements.mean_anomaly_deg)) + mean_motion_rad_s * dt_s
     ecc_anomaly = _solve_eccentric_anomaly(mean_anomaly_rad, float(elements.eccentricity))
     e = float(elements.eccentricity)
@@ -350,7 +359,7 @@ def tle_to_rv_eci(
         raan_deg=float(elements.raan_deg),
         argp_deg=float(elements.argp_deg),
         true_anomaly_deg=float(np.rad2deg(true_anomaly_rad)),
-        mu_km3_s2=mu_km3_s2,
+        mu_km3_s2=mu,
     )
 
 

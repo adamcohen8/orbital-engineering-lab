@@ -168,6 +168,7 @@ def _candidate_artifact(
         dynamics_model=dynamics_model,
         j2=j2,
         review_detail="standard",
+        trajectory_only=bool((orbit_force_model or {}).get("third_body_planets")),
     )
     raw = artifact.to_dict()
     orbit = raw.setdefault("simulator", {}).setdefault("dynamics", {}).setdefault("orbit", {})

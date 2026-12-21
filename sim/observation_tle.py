@@ -1,4 +1,6 @@
 # ruff: noqa: F401,F403,F405,I001
+import math
+
 from sim.observation_normalization import *
 from sim.observation_ingestion import ingest_observations
 
@@ -28,10 +30,10 @@ def sample_sgp4_observations_from_tle(
 
     duration = float(duration_s)
     dt = float(dt_s)
-    if duration <= 0.0:
-        raise ValueError("duration_s must be positive.")
-    if dt <= 0.0:
-        raise ValueError("dt_s must be positive.")
+    if not math.isfinite(duration) or duration <= 0.0:
+        raise ValueError("duration_s must be finite and positive.")
+    if not math.isfinite(dt) or dt <= 0.0:
+        raise ValueError("dt_s must be finite and positive.")
     if float(mass_kg) <= 0.0:
         raise ValueError("mass_kg must be positive.")
 

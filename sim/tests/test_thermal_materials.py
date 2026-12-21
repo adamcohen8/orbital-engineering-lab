@@ -480,3 +480,47 @@ def test_property_mean_matches_segment_quadrature_bitwise():
                 expected = np.dot(np.diff(points) / (hi - lo), 0.5 * values[:-1] + 0.5 * values[1:])
             assert prop.mean(start, end).hex() == float(expected).hex()
             assert prop.mean(float(start), float(end)).hex() == float(expected).hex()
+
+
+def test_thermal_solver_reuses_unchanged_node_properties_within_one_solve(monkeypatch):
+    from scipy import optimize
+
+    from sim.spacecraft_resources.materials import Property
+
+    specs = {
+        "numeric_backend": "python",
+        "aero": {"drag_area_m2": 2.0, "cd": 0.9, "cl": 1.0, "nose_radius_m": 0.5},
+        "thermal": demo_specs(),
+    }
+    network = SpacecraftResources.from_specs(
+        specs, dynamics={"aerodynamic_heating": {"enabled": True}, "orbit": {"drag": True}}
+    ).network
+    original_root, original_mean = optimize.root, Property.mean
+    calls = []
+
+    def count_mean(prop, start, end):
+        calls.append((prop, start, end))
+        return original_mean(prop, start, end)
+
+    def probe_root(residual, initial, **kwargs):
+        trial = initial + 1.0
+        calls.clear()
+        first = residual(trial)
+        assert len(calls) == len(network.materials.components)
+        calls.clear()
+        np.testing.assert_array_equal(residual(trial.copy()), first)
+        assert not calls
+        trial[0] = np.nextafter(trial[0], np.inf)
+        residual(trial)
+        assert len(calls) == 1
+        return original_root(residual, initial, **kwargs)
+
+    initial = network.initial.copy()
+    watts = np.full_like(initial, 75.0)
+    reference = network._advance_temperatures(initial, watts, 0.5, 0.5)
+    monkeypatch.setattr(Property, "mean", count_mean)
+    monkeypatch.setattr(optimize, "root", probe_root)
+    for _ in range(2):
+        actual = network._advance_temperatures(initial, watts, 0.5, 0.5)
+        for observed, expected in zip(actual, reference, strict=True):
+            np.testing.assert_array_equal(observed, expected)

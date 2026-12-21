@@ -21,6 +21,7 @@ from sim.flight_software.contracts import (
     ThrusterPulseCommand,
     Vector3,
 )
+from sim.utils.vector_math import cross3
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +54,17 @@ class _NativeIntervalCacheState:
 
     def __setstate__(self, state):
         self.__dict__.update(state)
+
+
+def _interval_duration_s(start_time_ns: int, end_time_ns: int, duration_s: float | None) -> float:
+    """Resolve the physical duration without losing a fractional owner interval."""
+
+    if end_time_ns < start_time_ns:
+        raise ValueError("actuator interval must be nonnegative")
+    interval_s = (end_time_ns - start_time_ns) / 1.0e9 if duration_s is None else float(duration_s)
+    if not isfinite(interval_s) or interval_s < 0.0:
+        raise ValueError("duration_s must be finite and nonnegative")
+    return interval_s
 
 
 class IdealWrenchHardware(_NativeIntervalCacheState):
@@ -92,15 +104,21 @@ class IdealWrenchHardware(_NativeIntervalCacheState):
         self.realized_force_n: Vector3 = (0.0, 0.0, 0.0)
         self.realized_torque_n_m: Vector3 = (0.0, 0.0, 0.0)
 
-    def advance(self, demand: ActuatorDemand, *, start_time_ns: int, end_time_ns: int) -> ActuatorRealization:
-        if end_time_ns < start_time_ns:
-            raise ValueError("actuator interval must be nonnegative")
+    def advance(
+        self,
+        demand: ActuatorDemand,
+        *,
+        start_time_ns: int,
+        end_time_ns: int,
+        duration_s: float | None = None,
+    ) -> ActuatorRealization:
+        interval_s = _interval_duration_s(start_time_ns, end_time_ns, duration_s)
         payload = demand.payload
         if payload is not None and not isinstance(payload, IdealWrenchCommand):
             raise TypeError("ideal wrench hardware requires IdealWrenchCommand demand")
         if type(self) is IdealWrenchHardware and getattr(self, "_native_actuator_intervals", False):
             from sim.actuators.rust_physical import advance_hardware
-            return advance_hardware(self, demand, start_time_ns, end_time_ns)
+            return advance_hardware(self, demand, start_time_ns, end_time_ns, duration_s=interval_s)
         if isinstance(payload, IdealWrenchCommand):
             requested_force = payload.force_n
             requested_torque = payload.torque_n_m
@@ -109,8 +127,7 @@ class IdealWrenchHardware(_NativeIntervalCacheState):
             requested_torque = (0.0, 0.0, 0.0)
         target_force, force_saturated = _limit_norm(requested_force, self.max_force_n)
         target_torque, torque_saturated = _limit_norm(requested_torque, self.max_torque_n_m)
-        dt_s = (end_time_ns - start_time_ns) / 1.0e9
-        alpha = 1.0 if self.response_time_constant_s <= 0.0 else 1.0 - exp(-dt_s / self.response_time_constant_s)
+        alpha = 1.0 if self.response_time_constant_s <= 0.0 else 1.0 - exp(-interval_s / self.response_time_constant_s)
         self.realized_force_n = _blend(self.realized_force_n, target_force, alpha)
         self.realized_torque_n_m = _blend(self.realized_torque_n_m, target_torque, alpha)
         return ActuatorRealization(
@@ -195,27 +212,32 @@ class ReactionWheelHardware(_NativeIntervalCacheState):
             raise ValueError("initial wheel momentum must be finite, match wheel count, and remain within limits")
         self.momentum_n_m_s = initial.copy()
 
-    def advance(self, demand: ActuatorDemand, *, start_time_ns: int, end_time_ns: int) -> ActuatorRealization:
-        if end_time_ns < start_time_ns:
-            raise ValueError("actuator interval must be nonnegative")
+    def advance(
+        self,
+        demand: ActuatorDemand,
+        *,
+        start_time_ns: int,
+        end_time_ns: int,
+        duration_s: float | None = None,
+    ) -> ActuatorRealization:
+        interval_s = _interval_duration_s(start_time_ns, end_time_ns, duration_s)
         payload = demand.payload
         if payload is not None and not isinstance(payload, ReactionWheelTorqueCommand):
             raise TypeError("reaction-wheel hardware requires ReactionWheelTorqueCommand demand")
         if type(self) is ReactionWheelHardware and getattr(self, "_native_actuator_intervals", False):
             from sim.actuators.rust_physical import advance_hardware
-            return advance_hardware(self, demand, start_time_ns, end_time_ns)
+            return advance_hardware(self, demand, start_time_ns, end_time_ns, duration_s=interval_s)
         requested = np.zeros(self.axes_body.shape[0]) if payload is None else np.asarray(payload.torque_n_m, dtype=float)
         if requested.size != self.axes_body.shape[0]:
             raise ValueError("reaction-wheel command count must match configured wheels")
         clipped = np.clip(requested, -self.max_torque_n_m, self.max_torque_n_m)
-        dt_s = (end_time_ns - start_time_ns) / 1.0e9
-        if dt_s > 0.0:
+        if interval_s > 0.0:
             next_momentum = np.clip(
-                self.momentum_n_m_s + clipped * dt_s,
+                self.momentum_n_m_s + clipped * interval_s,
                 -self.max_momentum_n_m_s,
                 self.max_momentum_n_m_s,
             )
-            realized_wheel_torque = (next_momentum - self.momentum_n_m_s) / dt_s
+            realized_wheel_torque = (next_momentum - self.momentum_n_m_s) / interval_s
             self.momentum_n_m_s = next_momentum
         else:
             realized_wheel_torque = clipped
@@ -273,7 +295,13 @@ class MagnetorquerHardware(_NativeIntervalCacheState):
         if not np.all(np.isfinite(self.magnetic_field_body_t)):
             raise ValueError("magnetic field must contain three finite values")
 
-    def advance(self, demand: ActuatorDemand, *, start_time_ns: int, end_time_ns: int) -> ActuatorRealization:
+    def advance(
+        self,
+        demand: ActuatorDemand,
+        *,
+        start_time_ns: int,
+        end_time_ns: int,
+    ) -> ActuatorRealization:
         if end_time_ns < start_time_ns:
             raise ValueError("actuator interval end must not precede start")
         payload = demand.payload
@@ -326,18 +354,26 @@ class CmgHardware(_NativeIntervalCacheState):
         self.max_gimbal_rate_rad_s = _coordinate_limits(max_gimbal_rate_rad_s, 3, "CMG gimbal rate")
         self.gimbal_angle_rad = np.zeros(3)
 
-    def advance(self, demand: ActuatorDemand, *, start_time_ns: int, end_time_ns: int) -> ActuatorRealization:
+    def advance(
+        self,
+        demand: ActuatorDemand,
+        *,
+        start_time_ns: int,
+        end_time_ns: int,
+        duration_s: float | None = None,
+    ) -> ActuatorRealization:
         if end_time_ns < start_time_ns:
             raise ValueError("actuator interval end must not precede start")
+        interval_s = _interval_duration_s(start_time_ns, end_time_ns, duration_s)
         payload = demand.payload
         if payload is not None and not isinstance(payload, CmgGimbalRateCommand):
             raise TypeError("CMG hardware requires CmgGimbalRateCommand demand")
         if type(self) is CmgHardware and getattr(self, "_native_actuator_intervals", False):
             from sim.actuators.rust_physical import advance_hardware
-            return advance_hardware(self, demand, start_time_ns, end_time_ns)
+            return advance_hardware(self, demand, start_time_ns, end_time_ns, duration_s=interval_s)
         requested = np.zeros(3) if payload is None else np.asarray(payload.gimbal_rate_rad_s, dtype=float)
         realized = np.clip(requested, -self.max_gimbal_rate_rad_s, self.max_gimbal_rate_rad_s)
-        self.gimbal_angle_rad += realized * ((end_time_ns - start_time_ns) / 1.0e9)
+        self.gimbal_angle_rad += realized * interval_s
         requested_torque = requested * self.momentum_n_m_s
         realized_torque = realized * self.momentum_n_m_s
         return ActuatorRealization(
@@ -467,7 +503,13 @@ class RcsThrusterHardware:
             raise ValueError("specific_impulse_s must be positive and finite when provided")
         self.specific_impulse_s = None if specific_impulse_s is None else float(specific_impulse_s)
 
-    def advance(self, demand: ActuatorDemand, *, start_time_ns: int, end_time_ns: int) -> ActuatorRealization:
+    def advance(
+        self,
+        demand: ActuatorDemand,
+        *,
+        start_time_ns: int,
+        end_time_ns: int,
+    ) -> ActuatorRealization:
         if end_time_ns < start_time_ns:
             raise ValueError("actuator interval must be nonnegative")
         payload = demand.payload
@@ -479,7 +521,14 @@ class RcsThrusterHardware:
         if payload is not None and payload.thruster_id != self.actuator_id:
             raise ValueError("RCS command thruster_id does not match physical device")
         force = tuple(float(value) for value in self.direction_body * (self.max_thrust_n if enabled else 0.0))
-        torque = tuple(float(value) if value != 0.0 else 0.0 for value in np.cross(self.position_body_m, force))
+        arm = self.position_body_m
+        # Keep NumPy's shape checks for externally replaced hardware vectors.
+        moment = (
+            cross3(arm, force)
+            if type(arm) is np.ndarray and arm.shape == (3,) and arm.dtype == np.float64 and len(force) == 3
+            else np.cross(arm, force)
+        )
+        torque = tuple(float(value) if value != 0.0 else 0.0 for value in moment)
         return ActuatorRealization(
             self.actuator_id,
             start_time_ns,
@@ -539,16 +588,21 @@ class AerodynamicEffectorHardware:
             return False, "effector_position_out_of_range"
         return True, None
 
-    def advance(self, demand: ActuatorDemand, *, start_time_ns: int, end_time_ns: int) -> ActuatorRealization:
-        if end_time_ns < start_time_ns:
-            raise ValueError("actuator interval must be nonnegative")
+    def advance(
+        self,
+        demand: ActuatorDemand,
+        *,
+        start_time_ns: int,
+        end_time_ns: int,
+        duration_s: float | None = None,
+    ) -> ActuatorRealization:
+        dt_s = _interval_duration_s(start_time_ns, end_time_ns, duration_s)
         if demand.mode is DemandMode.ZERO:
             target = self.neutral
         elif isinstance(demand.payload, AerodynamicEffectorPositionCommand):
             target = float(demand.payload.position)
         else:
             target = self.position
-        dt_s = (end_time_ns - start_time_ns) / 1.0e9
         max_delta = self.rate_limit_per_s * dt_s
         delta = max(-max_delta, min(max_delta, target - self.position))
         self.position += delta

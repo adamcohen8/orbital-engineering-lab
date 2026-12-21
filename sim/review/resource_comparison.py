@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from contextlib import closing
 from pathlib import Path
 
+from sim.plotting.static_layout import layout_static_panels, panel_legend
 from sim.reporting.review_store import refresh_review_schema
 from sim.review.workspace import ReviewWorkspace
 
@@ -135,11 +136,6 @@ def draw_resource_comparison(plt, result, spec):
         ax.grid(alpha=0.24)
     axes[-1, 0].set_xlabel("Elapsed simulation time (s)")
     fig.suptitle(spec.title or "Resource comparison")
-    fig.legend(
-        *axes[0, 0].get_legend_handles_labels(),
-        loc="upper center",
-        bbox_to_anchor=(0.5, 0.94),
-        ncol=min(2, len(labels)),
-    )
-    fig.tight_layout(rect=(0, 0.035, 1, 0.92 - 0.045 * math.ceil(len(labels) / 2)))
+    legend = panel_legend(fig, *axes[0, 0].get_legend_handles_labels())
+    layout_static_panels(fig, legend=legend, above=True)
     return fig

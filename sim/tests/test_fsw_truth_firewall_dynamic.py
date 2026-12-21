@@ -218,3 +218,49 @@ def test_runtime_checks_publicly_enqueued_open_kind_at_point_of_use() -> None:
     )
     with pytest.raises(TypeError, match="forbidden simulator-owned"):
         runtime.prepare_interval(truth, start_time_ns=0)
+
+
+def test_zero_error_measured_sensor_fast_path_preserves_packets_and_queue() -> None:
+    truth = StateTruth(
+        np.array([7000.0, 12.0, -4.0]),
+        np.array([0.1, 7.5, -0.02]),
+        np.array([1.0, 0.0, 0.0, 0.0]),
+        np.array([0.01, -0.02, 0.03]),
+        100.0,
+        0.0,
+    )
+    inertial = FrameId("OEL/ECI/J2000", "frames-v1")
+    body = FrameId("OEL/BODY/satellite", "frames-v1")
+
+    def make_runtime(sensor_error: dict[str, float] | None = None) -> SatelliteFlightSoftwareRuntime:
+        return SatelliteFlightSoftwareRuntime(
+            satellite_id="satellite",
+            stack=PassiveFlightSoftwareStack(
+                PassiveStackConfig(satellite_id="satellite", inertial_frame=inertial, body_frame=body)
+            ),
+            devices=(),
+            hardware={},
+            inertial_frame=inertial,
+            body_frame=body,
+            task_period_ns=1_000_000_000,
+            ideal_navigation=False,
+            sensor_error=sensor_error,
+        )
+
+    optimized = make_runtime()
+    reference = make_runtime(
+        {
+            "pos_sigma_km": 0.0,
+            "vel_sigma_km_s": 0.0,
+            "omega_sigma_rad_s": 0.0,
+            "quat_sigma": 0.0,
+        }
+    )
+    at = optimized.clock_tag(0)
+    fast = optimized._measured_own_state_event(truth, at)
+    slow = reference._measured_own_state_event(truth, reference.clock_tag(0))
+    assert canonical_json_bytes(fast) == canonical_json_bytes(slow)
+    assert canonical_json_bytes(optimized.inputs.snapshot_state()) == canonical_json_bytes(
+        reference.inputs.snapshot_state()
+    )
+    assert optimized._sensor_rng.bit_generator.state == reference._sensor_rng.bit_generator.state

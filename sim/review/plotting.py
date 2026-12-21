@@ -12,6 +12,7 @@ from typing import Any, Sequence
 import numpy as np
 
 from sim.plotting.quality import STRICT_AGENT_PLOT_QUALITY, PlotQualityReport, apply_plot_quality_policy
+from sim.plotting.static_layout import layout_static_panels, panel_legend
 from sim.plotting.style import add_artifact_footer, artifact_metadata, oel_plot_context, save_oel_figure
 from sim.review.plot_recipes import REVIEW_PLOT_RECIPES, ReviewPlotRecipe
 from sim.review.queries import get_saved_review_query
@@ -598,7 +599,7 @@ def _save_review_plot_from_result(
             _draw_plot(ax, result, spec)
             ax.set_title(spec.title or _default_title(spec.y_columns, spec.x_column))
             if spec.subtitle:
-                fig.suptitle(spec.subtitle, y=0.975, fontsize=9)
+                fig.suptitle(spec.subtitle, fontsize=9)
             default_x_label = spec.x_column
             default_y_label = _default_y_label(spec.y_columns)
             plot_type = _normalize_plot_type(spec.plot_type)
@@ -611,7 +612,7 @@ def _save_review_plot_from_result(
             ax.grid(True, alpha=0.35)
             if _needs_legend(spec):
                 ax.legend(loc="best")
-            fig.tight_layout(rect=(0, 0.025, 1, 0.96 if spec.subtitle else 1))
+            layout_static_panels(fig)
             if str(spec.extra.get("recipe_id", "")).startswith("planetary_"):
                 from matplotlib.ticker import MaxNLocator
 
@@ -942,12 +943,10 @@ def _draw_ric_rectangular_2d(plt: Any, result: ReviewQueryResult, spec: ReviewPl
         axis.grid(True, alpha=0.3)
 
     handles, labels = axes[0].get_legend_handles_labels()
-    if handles:
-        fig.legend(handles, labels, loc="lower center", ncol=min(5, len(handles)), frameon=False)
-    fig.suptitle(spec.title or "Relative Trajectory in Rectangular RIC", y=0.98)
-    if spec.subtitle:
-        fig.text(0.5, 0.925, spec.subtitle, ha="center", va="top", fontsize=9)
-    fig.tight_layout(rect=(0.0, 0.11, 1.0, 0.91 if spec.subtitle else 0.94))
+    legend = panel_legend(fig, handles, labels, max_columns=5, frameon=False)
+    fig.suptitle(spec.title or "Relative Trajectory in Rectangular RIC")
+    subtitle = fig.text(0.5, 1, spec.subtitle, ha="center", va="top", fontsize=9) if spec.subtitle else None
+    layout_static_panels(fig, subtitle=subtitle, legend=legend)
     return fig
 
 
@@ -971,8 +970,16 @@ def _draw_directed_link_margin(plt: Any, result: ReviewQueryResult, spec: Review
         ]
         if not any(point[0] is not None and point[1] is not None for point in points):
             continue
-        x_values = np.asarray([point[0] for point in points], dtype=float)
-        y_values = np.asarray([point[1] for point in points], dtype=float)
+        # Keep incomplete evidence as a gap instead of handing ``None`` to
+        # NumPy.  The plot validator intentionally permits sparse finite
+        # histories, and Matplotlib can represent those gaps with NaNs while
+        # preserving the recorded sample ordering.
+        x_values = np.asarray(
+            [np.nan if point[0] is None else point[0] for point in points], dtype=float
+        )
+        y_values = np.asarray(
+            [np.nan if point[1] is None else point[1] for point in points], dtype=float
+        )
         available = np.asarray([point[2] and point[0] is not None and point[1] is not None for point in points], dtype=bool)
         color = palette[index % len(palette)]
         ax.plot(x_values, y_values, color=color, linewidth=1.8, label=group, zorder=3)
@@ -990,12 +997,12 @@ def _draw_directed_link_margin(plt: Any, result: ReviewQueryResult, spec: Review
     ax.axhline(0.0, color="#F59E0B", linewidth=1.2, linestyle="--", label="Closure threshold")
     ax.set_title(spec.title or "Directed-link margin")
     if spec.subtitle:
-        fig.suptitle(spec.subtitle, y=0.975, fontsize=9)
+        fig.suptitle(spec.subtitle, fontsize=9)
     ax.set_xlabel(spec.x_label or "Analysis time (s)")
     ax.set_ylabel(spec.y_label or "Margin (dB)")
     ax.grid(True, alpha=0.3)
     ax.legend(loc="best")
-    fig.tight_layout(rect=(0, 0.025, 1, 0.96 if spec.subtitle else 1))
+    layout_static_panels(fig)
     return fig
 
 

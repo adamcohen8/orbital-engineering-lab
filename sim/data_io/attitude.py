@@ -179,8 +179,11 @@ def parse_adm(raw: str, *, kind="aem") -> AttitudeHistory:
             > 1e-6
         ):
             raise DataIOError("AEM STOP_TIME differs from final sample.")
-    quaternions = [[float(row[4]), *map(float, row[1:4])] for row in rows]
-    rates = np.deg2rad([[float(value) for value in row[5:8]] for row in rows]) if rate else None
+    try:
+        quaternions = [[float(row[4]), *map(float, row[1:4])] for row in rows]
+        rates = np.deg2rad([[float(value) for value in row[5:8]] for row in rows]) if rate else None
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DataIOError("ADM quaternion and angular-rate fields must be finite numeric values.") from exc
     return AttitudeHistory(
         fields["OBJECT_ID"],
         fields["REF_FRAME_A"],
@@ -267,7 +270,10 @@ def read_stk_attitude(path, *, object_id: str, body_frame="SC_BODY_1") -> Attitu
                 raise DataIOError("Duplicate STK attitude section.")
             in_data, rate = True, line.endswith("AngVels")
         elif in_data:
-            row = [float(v) for v in line.split()]
+            try:
+                row = [float(v) for v in line.split()]
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DataIOError("STK attitude rows must contain finite numeric values.") from exc
             if len(row) != (8 if rate else 5):
                 raise DataIOError("Incorrect STK quaternion/rate row shape.")
             rows.append(row)
@@ -284,7 +290,11 @@ def read_stk_attitude(path, *, object_id: str, body_frame="SC_BODY_1") -> Attitu
         "InterpolationOrder",
         "BlockingFactor",
     }
-    if set(fields) - allowed or not rows or int(fields.get("NumberOfAttitudePoints", -1)) != len(rows):
+    try:
+        point_count = int(fields.get("NumberOfAttitudePoints", -1))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DataIOError("Unsupported STK attitude metadata or count mismatch.") from exc
+    if set(fields) - allowed or not rows or point_count != len(rows):
         raise DataIOError("Unsupported STK attitude metadata or count mismatch.")
     if fields.get("CentralBody") != "Earth" or fields.get("CoordinateAxes") not in FRAMES:
         raise DataIOError("STK attitude requires explicit Earth and a supported reference frame.")

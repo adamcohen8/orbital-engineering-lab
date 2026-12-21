@@ -119,6 +119,14 @@ def test_tle_parser_converts_mean_elements_to_eci_state() -> None:
     assert 7.0 < np.linalg.norm(vel) < 8.0
 
 
+@pytest.mark.parametrize("target_jd_utc", [float("nan"), float("inf"), -float("inf")])
+def test_keplerian_tle_conversion_rejects_nonfinite_target_epoch(target_jd_utc: float) -> None:
+    elements = parse_tle_lines(ISS_LINE1, ISS_LINE2)
+
+    with pytest.raises(ValueError, match="target_jd_utc must be finite"):
+        tle_to_rv_eci(elements, target_jd_utc=target_jd_utc)
+
+
 def test_tle_parser_accepts_crlf_terminated_standard_lines() -> None:
     elements = parse_tle_lines(ISS_LINE1 + "\r\n", ISS_LINE2 + "\r\n", require_checksum=True)
 

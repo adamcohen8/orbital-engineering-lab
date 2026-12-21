@@ -54,6 +54,11 @@ def test_noneditable_wheel_launches_trainer_help_outside_checkout(tmp_path: Path
     wheel = next(wheel_dir.glob("*.whl"))
     with zipfile.ZipFile(wheel) as archive:
         assert "run_game.py" in archive.namelist()
+        names = set(archive.namelist())
+        # The private source tree owns the unfiltered manifest, but private
+        # wheels must not ship it (or the public export-only resource).
+        assert not any(name.endswith("configs/performance_benchmark_suite.yaml") for name in names)
+        assert not any(name.endswith("public_performance_benchmark_suite.yaml") for name in names)
     environment = tmp_path / "installed"
     venv.EnvBuilder(with_pip=True, system_site_packages=True).create(environment)
     scripts = environment / ("Scripts" if os.name == "nt" else "bin")

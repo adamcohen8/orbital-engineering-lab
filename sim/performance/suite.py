@@ -23,7 +23,16 @@ from sim.config import validate_scenario_plugins
 from sim.security.config_paths import ConfigPathPolicy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_MANIFEST_PATH = REPO_ROOT / "configs" / "performance_benchmark_suite.yaml"
+_CHECKOUT_MANIFEST_PATH = REPO_ROOT / "configs" / "performance_benchmark_suite.yaml"
+# The public wheel carries only the export-filtered manifest as package data.
+# Keep this filename distinct from the private checkout manifest so a private
+# wheel build cannot accidentally package the unfiltered benchmark matrix.
+_PUBLIC_PACKAGED_MANIFEST_PATH = Path(__file__).with_name("public_performance_benchmark_suite.yaml")
+DEFAULT_MANIFEST_PATH = (
+    _CHECKOUT_MANIFEST_PATH
+    if _CHECKOUT_MANIFEST_PATH.is_file()
+    else _PUBLIC_PACKAGED_MANIFEST_PATH
+)
 
 # Encoding state is local to each encode() call; reuse only the fixed options.
 _PHYSICS_JSON_ENCODER = json.JSONEncoder(
@@ -288,7 +297,20 @@ def _case_config_path(case: PerformanceCase) -> Path:
     if case.config_path is None:
         raise ValueError(f"Performance case {case.name!r} requires config_path.")
     path = Path(case.config_path)
-    return path.resolve() if path.is_absolute() else (REPO_ROOT / path).resolve()
+    if path.is_absolute():
+        return path.resolve()
+    checkout_path = (REPO_ROOT / path).resolve()
+    if checkout_path.is_file():
+        return checkout_path
+    # Public wheels keep scenario fixtures in share/oel using the same
+    # relative paths as the public manifest.  Resolve through the maintained
+    # installer resource contract only after the source checkout path misses.
+    try:
+        from sim.installation.resources import resource_path
+
+        return resource_path(*path.parts)
+    except (FileNotFoundError, ValueError):
+        return checkout_path
 
 
 def _effective_scenario_config(

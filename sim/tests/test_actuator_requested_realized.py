@@ -90,6 +90,24 @@ def test_mounted_rcs_realizes_moment_and_scales_it_with_available_thrust() -> No
     assert centered.advance(demand, start_time_ns=0, end_time_ns=1_000_000_000).realized_torque_n_m == (0.0, 0.0, 0.0)
 
 
+def test_rcs_cross_product_preserves_live_arm_and_zero_signs() -> None:
+    import numpy as np
+
+    from sim.actuators.command_bus import ActuatorDemand, DemandMode
+    from sim.actuators.physical import RcsThrusterHardware
+    from sim.flight_software import ThrusterOnOffCommand
+
+    jet = RcsThrusterHardware("jet", direction_body=(0.6, -0.8, 0.0), max_thrust_n=1.7)
+    for enabled in (True, False):
+        demand = ActuatorDemand("jet", DemandMode.COMMANDED, None, ThrusterOnOffCommand("jet", enabled))
+        for arm in ((0., -0., 0.), (0.12, -0.77, 0.2), (-1.5, 0.3, 1.e-15)):
+            jet.position_body_m[:] = arm
+            result = jet.advance(demand, start_time_ns=0, end_time_ns=100_000_000)
+            moment = np.cross(arm, result.realized_force_n)
+            moment[moment == 0.] = 0.
+            assert np.asarray(result.realized_torque_n_m).tobytes() == moment.tobytes()
+
+
 def test_wheel_rotor_speed_limits_momentum_and_reports_speed() -> None:
     from sim.actuators.command_bus import ActuatorDemand, DemandMode
     from sim.actuators.physical import ReactionWheelHardware

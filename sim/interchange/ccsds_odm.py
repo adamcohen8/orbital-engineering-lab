@@ -253,6 +253,9 @@ def validate_odm(message: OdmMessage) -> None:
             raise CcsdsOdmError(f"{label} must not be empty.")
     _validate_epoch(message.header.creation_date, "UTC", "CREATION_DATE")
     if isinstance(message, OpmMessage):
+        missing_state = sorted(set(_STATE) - set(message.state))
+        if missing_state:
+            raise CcsdsOdmError(f"OPM state is missing: {missing_state}.")
         _validate_epoch(message.state["EPOCH"], message.metadata.time_system, "EPOCH")
         _finite_fields(message.state, _STATE[1:])
         _finite_fields(message.keplerian, _KEPLERIAN)
@@ -268,6 +271,11 @@ def validate_odm(message: OdmMessage) -> None:
             )
             _finite_fields(maneuver, tuple(key for key in _MANEUVER if key != "MAN_REF_FRAME" and key != "MAN_EPOCH_IGNITION"))
     else:
+        if not message.metadata.mean_element_theory or not str(message.metadata.mean_element_theory).strip():
+            raise CcsdsOdmError("OMM requires MEAN_ELEMENT_THEORY.")
+        missing_mean = sorted(set(_MEAN) - set(message.mean_elements))
+        if missing_mean:
+            raise CcsdsOdmError(f"OMM mean elements are missing: {missing_mean}.")
         _validate_epoch(message.mean_elements["EPOCH"], message.metadata.time_system, "EPOCH")
         _finite_fields(message.mean_elements, tuple(key for key in _MEAN if key != "EPOCH"))
         eccentricity = float(message.mean_elements["ECCENTRICITY"])
@@ -550,7 +558,10 @@ def _finite_fields(values: Mapping[str, str], keys: Sequence[str]) -> None:
 
 
 def _validate_covariance(covariance: OdmCovariance) -> None:
-    matrix = np.asarray(covariance.matrix, dtype=float)
+    try:
+        matrix = np.asarray(covariance.matrix, dtype=float)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise CcsdsOdmError("ODM covariance must be a finite symmetric 6x6 matrix.") from exc
     if matrix.shape != (6, 6) or not np.all(np.isfinite(matrix)):
         raise CcsdsOdmError("ODM covariance must be a finite symmetric 6x6 matrix.")
     scale = float(np.max(np.abs(matrix)))

@@ -28,7 +28,7 @@
     {
       "path": "../ccsds_odm.py",
       "role": "authoritative ODM implementation owner",
-      "sha256": "c9152c107ae5addf6449501a4734aea298e22e9997c5a0058d088fd6bc1ef6a8"
+      "sha256": "50a533d4a675bb7bf3764adc141aa76e4f21e29bb0dfbd40929787488b491700"
     },
     {
       "path": "../../ccsds.py",

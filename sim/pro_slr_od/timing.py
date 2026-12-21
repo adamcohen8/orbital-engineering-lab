@@ -2,12 +2,48 @@
 from __future__ import annotations
 
 import copy
-from datetime import datetime, timezone
 
 import numpy as np
 
-from sim.dynamics.orbit.epoch import datetime_to_julian_date
-from sim.slr_tracking import _epoch_from_session
+from sim.dynamics.orbit.epoch import datetime_to_julian_date, julian_date_to_datetime
+from sim.frame_time import parse_epoch, tai_minus_utc
+from sim.slr_tracking import _normal_point_midnight
+
+
+def require_single_utc_offset(packet, *, rows=None, epoch_jd_utc=None):
+    """Reject arcs where fixed 86400-second days lose a UTC leap second.
+
+    Continuous preparation covers the entire source including H4 and its
+    optional origin. Batch and pooled fits can omit sessions, so only their
+    retained observations determine the elapsed-time span.
+    """
+    sessions = packet["sessions"]
+    offsets = set()
+    days = set()
+    if epoch_jd_utc is not None:
+        days.add(julian_date_to_datetime(epoch_jd_utc).date())
+
+    def include(session, point):
+        # H4 can exclude a nearby point, and scalar rounding can move a
+        # late point to midnight. Check both sides of that conversion.
+        days.add(_normal_point_midnight(point["seconds_of_day"], session).date())
+        days.add(julian_date_to_datetime(point["time_jd_utc"]).date())
+
+    if rows is None:
+        for session in sessions:
+            for key in ("start_utc", "end_utc"):
+                offsets.add(tai_minus_utc(parse_epoch(session[key], "UTC")))
+            for point in session["normal_points"]:
+                include(session, point)
+    else:
+        for row in rows:
+            _, session_index, point_index = row["measurement_id"].split(":")
+            session = sessions[int(session_index)]
+            include(session, session["normal_points"][int(point_index)])
+
+    offsets.update(tai_minus_utc(parse_epoch(f"{day}T00:00:00Z", "UTC")) for day in days)
+    if len(offsets) > 1:
+        raise ValueError("Split CRD estimation arcs at UTC leap seconds")
 
 
 def bind_precise_slr_epochs(rows, packets, *, reference_epoch=None):
@@ -29,8 +65,7 @@ def bind_precise_slr_epochs(rows, packets, *, reference_epoch=None):
                 seconds = float(point["seconds_of_day"])
                 if not np.isfinite(seconds) or not 0 <= seconds < 86400:
                     raise ValueError("Precise SLR timing requires ordinary UTC seconds-of-day; leap seconds are unsupported")
-                day = _epoch_from_session(seconds, session).date()
-                midnight = datetime.combine(day, datetime.min.time(), tzinfo=timezone.utc)
+                midnight = _normal_point_midnight(seconds, session)
                 value = (datetime_to_julian_date(midnight), seconds,
                          str(session["station"]["code"]).upper(), float(point["time_jd_utc"]))
                 key = (str(packet["source_sha256"]), f"crd:{si:04d}:{pi:04d}")

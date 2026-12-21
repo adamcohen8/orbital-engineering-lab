@@ -338,3 +338,23 @@ def test_delivery_deadline_is_enforced_in_time_order() -> None:
     assert result.summary["data_delivered_bytes"] == pytest.approx(0.0)
     assert not result.deliveries[0].fully_delivered
     assert any(row["time_s"] == pytest.approx(15.0) for row in result.history)
+
+
+@pytest.mark.parametrize("initial_storage", [0.0, 25.0])
+def test_observation_id_cannot_be_confused_with_initial_storage(tmp_path, initial_storage):
+    schedule = _schedule()
+    schedule["activities"][0].update(opportunity_id="__initial_storage__", delivery_deadline_s=15.0)
+    result = assess_scheduled_resources(
+        schedule, _history(), _specs(), activity_power_w={"observation": 10.0, "downlink": 2.0},
+        initial_storage_bytes=initial_storage,
+    )
+    # The downlink ends too late for the observation but can drain preloaded data.
+    assert result.summary["data_produced_bytes"] == 100.0
+    assert result.summary["initial_storage_delivered_bytes"] == initial_storage
+    assert result.summary["data_undelivered_bytes"] == 100.0
+    assert result.summary["missed_activity_count"] == 1
+    assert result.activities[0].disposition == "missed"
+    assert len({row.opportunity_id for row in result.deliveries}) == len(result.deliveries)
+    assert result.deliveries[-1].opportunity_id == "__initial_storage__"
+    path = write_scheduled_resource_artifacts(result, tmp_path / "evidence")
+    assert inspect_scheduled_resource_artifacts(path)["summary"] == result.summary

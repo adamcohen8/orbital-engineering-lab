@@ -15,7 +15,9 @@ ENVIRONMENT = {
     "eop": ("https://celestrak.org/SpaceData/EOP-All.csv", "eop", "celestrak-eop-csv"),
     "space_weather": ("https://celestrak.org/SpaceData/SW-All.csv", "space-weather", "celestrak-weather-csv"),
 }
+OPTICAL_HOST = "pub-ace0a918977843e5a065d3239b3ae105.r2.dev"
 HOSTS = {
+    "satnogs-optical": {OPTICAL_HOST},
     "spacetrack": {"www.space-track.org"},
     "gravity": {"icgem.gfz.de", "icgem.gfz-potsdam.de"},
     "celestrak": {"celestrak.org"},
@@ -32,8 +34,12 @@ def describe_providers():
         {"id": "spacetrack", "products": ["gp", "gp_history", "satcat"], "authentication": "local-os-credential-store", "read_only": True},
         {"id": "gravity", "products": list(GRAVITY), "authentication": "none", "models": GRAVITY, "static_earth_only": True},
         {"id": "celestrak", "products": list(ENVIRONMENT), "authentication": "none"},
+        {"id": "satnogs-optical", "products": ["station-night"], "authentication": "none",
+         "command": "optical", "reader": "io (pyarrow>=21,<27)",
+         "profiles": ["Parquet schema 1", "IOD 25", "SatNOGS KVN TDM 2.0 RADEC"],
+         "unsupported": ["arbitrary URLs", "TDM XML", "orbit fitting"]},
         {"id": "local", "operation": "register", "authentication": "filesystem-permissions"}],
-        "mcp_network_tools": False, "purchases": False}
+        "offline_workflows": ["contributions"], "mcp_network_tools": False, "purchases": False}
 
 
 def route(request: Request):

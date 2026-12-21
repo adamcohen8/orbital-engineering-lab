@@ -1,0 +1,19 @@
+schema: oel.visualization.v1
+sources:
+  tracks: {product: orbit_candidates, revision: issued_03}
+  errors: {product: forecast_comparison, revision: issued_03}
+clock: {field: observation_cutoff, mode: as_issued}
+selection: {name: members, key: candidate_id}
+layout: {columns: 2}
+panels:
+  - id: geometry
+    type: spatial_3d
+    frame: earth_moon_rotating
+    aspect: equal
+    layers:
+      - {source: tracks, mark: trajectory, xyz: [x_km, y_km, z_km], group: candidate_id, color: family, highlight: members, max_gap_s: 60}
+  - id: prediction
+    type: cartesian
+    layers:
+      - {source: errors, mark: line, x: horizon_s, y: scored_error_km, group: candidate_id, color: family, highlight: members, max_gap_s: 60}
+outputs: [png, mp4, html]
