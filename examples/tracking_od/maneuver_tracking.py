@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
+import argparse
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -16,7 +16,9 @@ from sim.pro_tracking_od.continuous import SCHEMA, validate_problem
 ERRORS = np.array([[0.00014, -0.00008, 0.00011], [-0.00012, 0.00009, 0.00006], [0.00009, 0.00015, -0.00010]])
 
 
-def maneuver_problem(*, lag=None, fault=None):
+def maneuver_problem(*, lag=None, fault=None, periodic=False):
+    if periodic and fault is not None:
+        raise ValueError("Select one synthetic control")
     if fault not in (None, "quiet", "impulse", "weak", "range_bias", "clock_offset"):
         raise ValueError("Unknown synthetic control")
     scene = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs/automation_smoke.yaml").read_text())
@@ -42,6 +44,9 @@ def maneuver_problem(*, lag=None, fault=None):
         if fault is None
         else []
     )
+    if periodic:
+        # Compressed cadence for a stationkeeping review exercise.
+        commands = [dict(id=f"trim-{t}", time_s=float(t), delta_v_eci_km_s=[0.0, 0.001, 0.0]) for t in (60, 180, 300)]
     params = []
     for c in commands:
         c["correction_slots"] = [c["id"] + "_" + axis for axis in "xyz"]
@@ -85,7 +90,11 @@ def maneuver_problem(*, lag=None, fault=None):
             h = min(5.0, t - previous)
             x[:6] = d.propagator.propagate(x[:6].copy(), h, previous, held, env, ctx)
             previous += h
-        if commands:
+        if periodic:
+            if t in (60, 180, 300):
+                k = (t - 60) // 120
+                x[3:6] += commands[k]["delta_v_eci_km_s"] + ERRORS[k]
+        elif commands:
             if t in (60, 180):
                 k = 0 if t == 60 else 2
                 x[3:6] += commands[k]["delta_v_eci_km_s"] + ERRORS[k]
@@ -127,4 +136,11 @@ def maneuver_problem(*, lag=None, fault=None):
 
 
 if __name__ == "__main__":
-    Path(sys.argv[1]).write_text(json.dumps(maneuver_problem(), allow_nan=False, indent=2) + "\n")
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("output", type=Path)
+    case = parser.add_mutually_exclusive_group()
+    case.add_argument("--periodic", action="store_true", help="Three scheduled stationkeeping trims")
+    case.add_argument("--fault", choices=["quiet", "impulse", "weak", "range_bias", "clock_offset"])
+    args = parser.parse_args()
+    problem = maneuver_problem(periodic=args.periodic, fault=args.fault)
+    args.output.write_text(json.dumps(problem, allow_nan=False, indent=2) + "\n")

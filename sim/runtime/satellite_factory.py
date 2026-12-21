@@ -184,6 +184,10 @@ def _build_orbit_propagator(
         plugins.append(third_body_sun_plugin)
     if bool(orbit.get("third_body_moon", False)):
         plugins.append(third_body_moon_plugin)
+    if orbit.get("third_body_planets"):
+        from sim.dynamics.orbit.earth_planets import EarthPlanets
+        s = cfg.simulator
+        plugins.append(EarthPlanets.prepare(orbit["third_body_planets"], s.initial_jd_utc, s.duration_s, s.environment))
     if force_models and cfg.simulator.initial_jd_utc is None:
         raise ValueError("force models require simulator.initial_jd_utc")
     for index, pointer in enumerate(force_models or []):

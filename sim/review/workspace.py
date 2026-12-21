@@ -1306,6 +1306,11 @@ def execute_bounded_review_query(
     # callers that provide their own read-only connection get the same safety
     # contract as protected review callers.
     connection.set_authorizer(_read_only_authorizer)
+    previous_value_limit = (
+        connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+        if hasattr(connection, "getlimit")
+        else None
+    )
     if hasattr(connection, "setlimit"):
         connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, value_budget)
     steps = 0
@@ -1339,6 +1344,8 @@ def execute_bounded_review_query(
         raise ReviewQueryError(_bounded_sqlite_error_message(exc, value_budget_enabled=True)) from exc
     finally:
         connection.set_progress_handler(None, 0)
+        if previous_value_limit is not None:
+            connection.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, previous_value_limit)
 
 def _validate_select_sql(sql: str) -> str:
     statement = str(sql or "").strip()

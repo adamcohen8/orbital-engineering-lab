@@ -36,6 +36,21 @@ def test_invalid_geometry_fails(state, sun, c):
         ecom2_acceleration(state, sun, c)
 
 
+def test_sun_only_resolution_ignores_unneeded_moon_history():
+    state = np.array([26000.0, 1000.0, 1000.0, 0.0, 2.7, 2.4])
+    sun = np.array([1.4e8, 2e7, -1e7])
+    coefficients = (-1.2e-10, 2e-12, -3e-12, 4e-12, 5e-12, -6e-12, 7e-12)
+    env = {
+        "sun_pos_eci_km": sun,
+        "moon_ephemeris_time_s": np.array([0.0, 1.0]),
+        "moon_ephemeris_eci_km": np.array([[384400.0, 0, 0], [384401.0, 0, 0]]),
+    }
+    expected_env = {"sun_pos_eci_km": sun}
+    force = ECOM2Radiation(coefficients)
+    ctx = OrbitContext(398600.4418, 1.0)
+    np.testing.assert_array_equal(force(10.0, state, env, ctx), force(10.0, state, expected_env, ctx))
+
+
 def test_native_forces_and_trajectories_match_python_reference():
     c = (-1.2e-10, 2e-12, -3e-12, 4e-12, 5e-12, -6e-12, 7e-12)
     env = dict(sun_pos_eci_km=np.array([1.4e8, 2e7, -1e7]))

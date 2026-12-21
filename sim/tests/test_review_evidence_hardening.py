@@ -160,6 +160,29 @@ def test_review_query_enforces_value_aggregate_row_and_vm_caps(tmp_path: Path) -
                 )
 
 
+def test_bounded_review_query_restores_connection_value_limit(tmp_path: Path) -> None:
+    _review_fixture(tmp_path)
+
+    with ReviewWorkspace.open(tmp_path) as workspace:
+        with closing(workspace._connect(authorize=True)) as connection:
+            original_limit = connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH)
+            with pytest.raises(ReviewQueryError, match="size budget"):
+                execute_bounded_review_query(
+                    connection,
+                    "SELECT value FROM evidence LIMIT 1",
+                    max_value_bytes=3,
+                    max_result_bytes=128,
+                )
+            assert connection.getlimit(sqlite3.SQLITE_LIMIT_LENGTH) == original_limit
+            rows = execute_bounded_review_query(
+                connection,
+                "SELECT value FROM evidence LIMIT 1",
+                max_value_bytes=128,
+                max_result_bytes=128,
+            )
+            assert rows[0][0] == b"1234"
+
+
 def test_capsule_verification_query_count_is_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     database = _review_fixture(tmp_path)
     monkeypatch.setattr(evidence_capsule, "MAX_CAPSULE_VERIFICATION_QUERIES", 0)

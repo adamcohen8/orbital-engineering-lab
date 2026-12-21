@@ -24,6 +24,7 @@ PUBLIC_ORBIT_MODULES = frozenset(
         "coverage",
         "estimation",
         "environment",
+        "earth_planets",
         "ecom",
         "force_context",
         "stage_context",

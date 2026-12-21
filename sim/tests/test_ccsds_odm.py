@@ -3,12 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from sim.ccsds import (
     CcsdsOdmError,
+    OdmCovariance,
     OmmMessage,
     OpmMessage,
     compare_odm,
@@ -42,6 +44,33 @@ def test_opm_parses_round_trips_and_is_ready_for_bounded_import() -> None:
     assert inspection["covariance_present"] is True
     assert message.source_sha256 == hashlib.sha256(OPM.read_bytes()).hexdigest()
     assert compare_odm(message, parse_odm_kvn(serialize_odm_kvn(message)))["status"] == "equivalent"
+
+
+@pytest.mark.parametrize(
+    ("fixture", "field", "key"), [(OPM, "state", "X_DOT"), (OMM, "mean_elements", "ECCENTRICITY")]
+)
+def test_direct_odm_rejects_incomplete_state(fixture, field, key) -> None:
+    message = read_odm_kvn(fixture)
+    values = dict(getattr(message, field))
+    del values[key]
+    with pytest.raises(CcsdsOdmError, match=key):
+        serialize_odm_kvn(replace(message, **{field: values}))
+
+
+def test_direct_omm_validation_requires_mean_element_theory() -> None:
+    message = read_odm_kvn(OMM)
+    broken = replace(message, metadata=replace(message.metadata, mean_element_theory=""))
+
+    with pytest.raises(CcsdsOdmError, match="MEAN_ELEMENT_THEORY"):
+        serialize_odm_kvn(broken)
+
+
+def test_direct_odm_validation_wraps_malformed_covariance_values() -> None:
+    message = read_odm_kvn(OPM)
+    broken = replace(message, covariance=OdmCovariance((('not-a-number',),)))
+
+    with pytest.raises(CcsdsOdmError, match="finite symmetric 6x6 matrix"):
+        serialize_odm_kvn(broken)
 
 
 def test_omm_preserves_mean_elements_without_silent_state_conversion() -> None:

@@ -142,6 +142,29 @@ def test_precision_source_checks_only_gate_immutable_tables():
     assert ordinary(1.0, X) == hooked(1.0, X)
 
 
+def test_sun_only_precision_rows_ignore_unneeded_moon_history():
+    from sim.dynamics.orbit import rust_precision_force_plan as precision
+    from sim.pro_perturbations.ecom import ECOM2Radiation
+
+    frame = FrameContext(jd_utc_start=2459669.5)
+    env = {
+        "sun_pos_eci_km": np.array([1.49e8, 2.e6, -1.e6]),
+        "moon_ephemeris_time_s": np.array([0.0, 1.0]),
+        "moon_ephemeris_eci_km": np.array([[3.7e5, -8.e4, 3.e4], [3.7e5, -8.e4, 3.e4]]),
+    }
+
+    def base(_time, _state):
+        return [0.0] * 19
+
+    plugins = [
+        EarthRadiationPressure(frame, quadrature_order=8),
+        ECOM2Radiation((-1.2e-10, 2e-12, -3e-12, 4e-12, 5e-12, -6e-12, 7e-12)),
+    ]
+    for plugin in plugins:
+        row = precision.wrap_stages(base, [plugin], env, CTX)(10.0, X)
+        assert np.all(np.isfinite(row))
+
+
 def test_context_refresh_and_speculative_signature_bind_model_settings():
     forces = models()
     prop = OrbitPropagator(numeric_backend="rust", plugins=forces)
@@ -240,3 +263,113 @@ def test_ocean_history_refuses_stale_plugin_coefficients(tmp_path):
     path.write_bytes(path.read_bytes() + b"\n")
     with pytest.raises(RuntimeError, match="Ocean tide coefficients changed"):
         prop.try_propagate_fixed_steps(*args, sample_stride=1)
+
+
+@pytest.mark.parametrize("order", [(1, 3, 2), (2, 3), (3, 3), (2, 1, 3)])
+@pytest.mark.parametrize("batched", [False, True, None], ids=["history", "batch", "live"])
+def test_native_tide_stages_match_original_assembly_for_each_state(native, order, tmp_path, batched):
+    import os
+
+    from sim.dynamics.orbit import rust_precision_force_plan as precision
+    from sim.dynamics.orbit.rust_force_plan import HistoryResources
+    from sim.tests.test_de440_hpop import _constant_body, _light_payload_from_row
+
+    if os.name != "posix" or not hasattr(native.ONPStageContext, "_with_tides"):
+        pytest.skip("requires native tide preparation and guarded histories")
+    plugins = models()
+    if batched:
+        from dataclasses import replace
+        eop = tmp_path / "eop.txt"
+        eop.write_text(
+            "NUM_OBSERVED_POINTS 2\n"
+            "2022 03 31 59669 0.04 0.42 -0.09 0 0.002 0.001 0 0 37\n"
+            "2022 04 01 59670 0.05 0.43 -0.10 0 0.001 0.002 0 0 37\n"
+        )
+        frame = FrameContext(model="iau76_80_eop", jd_utc_start=2459669.5, eop_path=str(eop),
+                             ddpsi_rad=1.e-9, ddeps_rad=-3.e-9)
+        plugins[2:] = [replace(p, frames=frame) for p in plugins[2:]]
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[srp_plugin, *(plugins[i] for i in order)])
+    row = np.zeros(900)
+    row[:2] = [2459669., 2459701.]
+    _constant_body(row, "earthmoon", (100., 200., 300.))
+    _constant_body(row, "moon", (380000., 370000., 360000.))
+    _constant_body(row, "sun", (1.49e8, 1.50e8, 1.51e8))
+    path = tmp_path / "test_ephemeris.npz"
+    np.savez_compressed(path, **_light_payload_from_row(row))
+    env = dict(jd_utc_start=2459669.5, ephemeris_mode="de440", de440_coeff_path=str(path))
+    history = HistoryResources() if batched is not None else None
+    if batched:
+        env["eop_path"] = str(eop)
+        history.fixed_grid = (0., .5, 1026)
+    active_env = dict(env)
+    *_, packed, force = make_plan(prop, X, 0., active_env, CTX, history=history)
+    if history is None:
+        *_, guarded, _ = make_plan(prop, X, 0., dict(env), CTX, history=HistoryResources())
+        if not hasattr(guarded, "_use_live_geometry"):
+            pytest.skip("native extension predates live tide geometry")
+    assert type(packed).__name__ == "TideStages"
+    if batched and not hasattr(packed, "_set_tide_batch"):
+        pytest.skip("native extension predates batched tides")
+    if batched:
+        before = precision._tide_frames.cache_info()
+    # Disable admission through a live hook while keeping the same native base.
+    with patch.object(precision, "eci_to_ecef_rotation_context", wraps=precision.eci_to_ecef_rotation_context):
+        *_, reference, _ = make_plan(
+            prop, X, 0., active_env, CTX, history=HistoryResources() if history is not None else None
+        )
+        assert type(reference).__name__ != "TideStages"
+        probes = [(0., X), (5., X), (5., X * 1.001), (5.25, X), (5., X), (0., X)]
+        if batched:
+            probes.extend([(np.nextafter(5., 6.), X), (511.5, X), (512., X), (512.5, X), (513., X)])
+        for t, x in probes:
+            actual = packed(t, x)
+            expected = reference(t, x)
+            assert np.asarray(actual).tobytes() == np.asarray(expected).tobytes()
+            assert force.acceleration(x, actual, [0.] * 3) == force.acceleration(x, expected, [0.] * 3)
+        if history is None:
+            # The two RK4 midpoint evaluations share time but may see different live inputs.
+            first = np.asarray(packed(5., X))
+            active_env["spherical_harmonics_reference_radius_km"] = 6350.
+            second = np.asarray(packed(5., X))
+            assert first.tobytes() != second.tobytes()
+            assert second.tobytes() == np.asarray(reference(5., X)).tobytes()
+    if history is not None:
+        history.verify()
+    if batched:
+        # Only the two blocks are needed. The off-grid probe and the
+        # nextafter probe must go through the original scalar callback.
+        after = precision._tide_frames.cache_info()
+        assert after.hits + after.misses - before.hits - before.misses == 2
+
+
+def test_exact_tide_block_versions_and_coverage(tmp_path):
+    from dataclasses import replace
+
+    from sim.dynamics.orbit import rust_precision_force_plan as precision
+
+    path = tmp_path / "eop.txt"
+    text = ("NUM_OBSERVED_POINTS 2\n"
+            "2022 03 31 59669 0.04 0.42 -0.09 0 0.002 0.001 0 0 37\n"
+            "2022 04 01 59670 0.05 0.43 -0.10 0 0.001 0.002 0 0 37\n")
+    path.write_text(text)
+    frame = FrameContext(model="iau76_80_eop", jd_utc_start=2459669.5, eop_path=str(path))
+    inputs = np.zeros((3, 7))
+    inputs[:, 0] = [0., .5, 86400.]
+
+    def block(context=frame):
+        return precision._tide_block(inputs.tobytes(), context, 6378., True)
+
+    original = block()
+    assert original is not None
+    hits = precision._tide_frames.cache_info().hits
+    inputs[:, 1] = 1.5e8
+    assert block() != original
+    assert precision._tide_frames.cache_info().hits == hits + 1
+    inputs[:, 1] = 0.
+    path.write_text(text.replace("0.04", "0.14"))
+    assert block() != original
+    inputs[-1, 0] += 1.
+    assert block() is None
+    assert block(replace(frame, eop_extrapolation="hold")) is not None
+    path.write_text(text.rstrip()[:-2] + "38\n")
+    assert block(replace(frame, eop_extrapolation="hold")) is None

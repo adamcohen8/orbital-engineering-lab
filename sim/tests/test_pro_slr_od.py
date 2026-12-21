@@ -173,3 +173,62 @@ def test_pro_slr_od_rejects_ambiguous_station_and_solver_inputs() -> None:
 def test_cli_validate(tmp_path: Path, capsys) -> None:
     assert main(["validate", str(EXAMPLE)]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "valid"
+
+
+def _midnight_problem(year: int, *, inferred: bool) -> ProSlrOdProblem:
+    # Put the first point 100 s before midnight. The remaining 13 begin
+    # at midnight, so an ordinary rollover preserves the example windows.
+    raw = json.loads(EXAMPLE.read_text(encoding="utf-8"))
+    del raw["crd_path"]
+    raw["object_id"] = "LAGEOS-1"
+    for key in ("line1", "line2"):
+        raw["template_tle"][key] = raw["template_tle"][key].replace("25544", "08820")
+    lines = CRD.read_text(encoding="utf-8").splitlines()
+    lines[2] = "H3 LAGEOS-1 7603901 0000 08820 0 1 0"
+    lines[3] = lines[3].replace("2024", str(year))
+    for i in range(14):
+        fields = lines[4 + i].split()
+        fields[1] = str((i * 100 - 100) % 86400)
+        lines[4 + i] = " ".join(fields)
+    if not inferred:
+        previous = f"{year - 1} 12 31 23 58 20"
+        first = f"H4 1 {previous} {previous} 0 1 1 1 1 1 2 0"
+        lines[3:5] = [first, lines[4], "H8", lines[3]]
+    raw["crd_text"] = "\n".join(lines) + "\n"
+    return ProSlrOdProblem.from_mapping(raw)
+
+
+@pytest.mark.parametrize("inferred", [False, True])
+def test_slr_validation_and_run_reject_leap_crossing(tmp_path: Path, inferred: bool) -> None:
+    problem = _midnight_problem(2017, inferred=inferred)
+    with pytest.raises(ProSlrOdError, match="UTC leap seconds"):
+        validate_problem(problem)
+    with pytest.raises(ProSlrOdError, match="UTC leap seconds"):
+        run_pro_slr_od(problem, tmp_path / "out")
+    assert not list(tmp_path.iterdir())
+    control = validate_problem(_midnight_problem(2018, inferred=inferred))
+    assert [control[key] for key in ("fit_count", "validation_count", "holdout_count")] == [8, 3, 3]
+
+
+@pytest.mark.parametrize("inferred", [False, True])
+def test_pooled_slr_rejects_leap_before_precise_timing(inferred: bool) -> None:
+    from sim.pro_slr_od.pooled_forecast import PooledSlrOdError, _observations
+
+    with pytest.raises(PooledSlrOdError, match="UTC leap seconds"):
+        _observations(_midnight_problem(2017, inferred=inferred))
+    rows, omitted = _observations(_midnight_problem(2018, inferred=inferred))
+    assert not omitted
+    assert [row["time_s"] for row in rows] == list(range(0, 1400, 100))
+
+
+def test_slr_omitted_station_does_not_extend_arc_across_leap() -> None:
+    from sim.pro_slr_od.pooled_forecast import _observations
+
+    raw = _midnight_problem(2017, inferred=False).to_dict()
+    del raw["crd_sha256"]
+    raw["crd_text"] = raw["crd_text"].replace("H2 WETL", "H2 NONE").replace("H8\nH4", "H8\nH2 WETL 8834 01 01 3 ILRS\nH4")
+    problem = ProSlrOdProblem.from_mapping(raw)
+    assert validate_problem(problem)["measurement_count"] == 13
+    rows, omitted = _observations(problem)
+    assert len(rows) == 13
+    assert [item["reason"] for item in omitted] == ["missing_station_metadata"]

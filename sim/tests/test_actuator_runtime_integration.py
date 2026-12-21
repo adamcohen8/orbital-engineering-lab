@@ -204,6 +204,65 @@ def test_delta_v_limit_does_not_scale_independent_reaction_wheel_torque() -> Non
     assert runtime.used_delta_v_m_s == pytest.approx(1.0e-5)
 
 
+def test_subnanosecond_command_interval_enforces_delta_v_budget() -> None:
+    runtime, truth = _mixed_propulsion_attitude_runtime(dry_mass_kg=0.0)
+    runtime.max_delta_v_m_s = 5.0e-13
+
+    command = runtime.command_interval(
+        truth,
+        start_time_ns=0,
+        end_time_ns=0,
+        duration_s=1.0e-10,
+    )
+    engine = next(item for item in command.realizations if item.actuator_id == "engine")
+
+    assert engine.saturated
+    assert engine.realized_force_n[0] == pytest.approx(0.5)
+    assert runtime.used_delta_v_m_s == pytest.approx(5.0e-13)
+
+
+def test_subnanosecond_command_interval_enforces_propellant_budget() -> None:
+    available_mass_kg = 5.0e-14
+    runtime, truth = _mixed_propulsion_attitude_runtime(dry_mass_kg=100.0 - available_mass_kg)
+
+    command = runtime.command_interval(
+        truth,
+        start_time_ns=0,
+        end_time_ns=0,
+        duration_s=1.0e-10,
+    )
+    engine = next(item for item in command.realizations if item.actuator_id == "engine")
+
+    assert engine.saturated
+    assert engine.mass_flow_kg_s * 1.0e-10 == pytest.approx(available_mass_kg)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_subnanosecond_command_interval_advances_reaction_wheel_owner_duration(native: bool) -> None:
+    runtime, truth = _mixed_propulsion_attitude_runtime(dry_mass_kg=0.0)
+    if native:
+        pytest.importorskip("oel_rust_orbit")
+        from sim.actuators.rust_physical import enable_hardware
+
+        enable_hardware(runtime.hardware["wheels"])
+
+    command = runtime.command_interval(
+        truth,
+        start_time_ns=0,
+        end_time_ns=0,
+        duration_s=1.5e-9,
+    )
+    wheel = next(item for item in command.realizations if item.actuator_id == "wheels")
+
+    np.testing.assert_allclose(
+        runtime.hardware["wheels"].momentum_n_m_s,
+        (1.5e-10, 0.0, 0.0),
+        rtol=1.0e-12,
+        atol=1.0e-20,
+    )
+    np.testing.assert_allclose(wheel.realized_torque_n_m, (-0.1, 0.0, 0.0))
+
+
 def test_configured_v2_stack_commands_physical_continuous_engine(tmp_path: Path) -> None:
     payload = _run_single_config(scenario_config_from_dict(_actuator_config(tmp_path)))
     evidence = payload["flight_software_evidence_by_object"]["target"]
@@ -217,6 +276,62 @@ def test_configured_v2_stack_commands_physical_continuous_engine(tmp_path: Path)
     assert mass_history[-1] < mass_history[0]
     assert mass_history[-1] >= 450.0
     assert any(float(row["mass_flow_kg_s"]) > 0.0 for row in evidence["realizations"])
+
+
+def test_subnanosecond_startup_interval_honors_control_inhibit(tmp_path: Path) -> None:
+    config = _actuator_config(tmp_path)
+    config["simulator"]["duration_s"] = 4.0e-10
+    config["simulator"]["dt_s"] = 4.0e-10
+    config["objects"]["target"]["initial_state"]["initialization_delay_s"] = 6.0e-10
+
+    payload = _run_single_config(scenario_config_from_dict(config))
+    evidence = payload["flight_software_evidence_by_object"]["target"]
+
+    # Both owner endpoints round to runtime tick zero.  The quantized-boundary
+    # query must still apply the normal startup inhibit and never expose the
+    # queued continuous-engine demand as physical thrust.
+    assert evidence["realizations"] == []
+    mass_history = np.asarray(payload["truth_by_object"]["target"], dtype=float)
+    assert mass_history[-1, 13] == mass_history[0, 13]
+
+
+def test_startup_command_never_precedes_exact_control_boundary(tmp_path: Path) -> None:
+    config = _actuator_config(tmp_path)
+    config["simulator"]["duration_s"] = 1.5e-9
+    config["simulator"]["dt_s"] = 1.5e-9
+    delay_s = 1.4e-9
+    config["objects"]["target"]["initial_state"]["initialization_delay_s"] = delay_s
+
+    payload = _run_single_config(scenario_config_from_dict(config))
+    evidence = payload["flight_software_evidence_by_object"]["target"]
+
+    assert evidence["realizations"]
+    assert all(float(row["interval_start_ns"]) * 1.0e-9 >= delay_s for row in evidence["realizations"])
+
+
+def test_startup_command_keeps_owner_tail_after_rounded_delay(tmp_path: Path) -> None:
+    config = _actuator_config(tmp_path)
+    config["simulator"]["duration_s"] = 1.2e-9
+    config["simulator"]["dt_s"] = 1.2e-9
+    config["objects"]["target"]["initial_state"]["initialization_delay_s"] = 1.1e-9
+    # Make the 0.1 ns active-tail mass change measurable without changing the
+    # command timing under test.
+    config["objects"]["target"]["specs"]["isp_s"] = 1.0e-4
+
+    payload = _run_single_config(scenario_config_from_dict(config))
+    evidence = payload["flight_software_evidence_by_object"]["target"]
+
+    assert len(evidence["realizations"]) == 1
+    mass_history = np.asarray(payload["truth_by_object"]["target"], dtype=float)
+    realization = evidence["realizations"][0]
+    # The command is physically active for the exact 0.1 ns owner tail, even
+    # though both the delay and the interval end are between runtime ticks.
+    assert float(realization["mass_flow_kg_s"]) > 0.0
+    assert mass_history[0, 13] - mass_history[-1, 13] == pytest.approx(
+        float(realization["mass_flow_kg_s"]) * 0.1e-9,
+        rel=1.0e-8,
+        abs=1.0e-14,
+    )
 
 
 def test_legacy_actuator_preset_does_not_replace_declared_v2_hardware(tmp_path: Path) -> None:

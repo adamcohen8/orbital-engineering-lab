@@ -351,19 +351,37 @@ def ecef_to_eci(r_ecef_km: np.ndarray, t_s: float, jd_utc_start: float | None = 
     return eci_to_ecef_rotation(t_s, jd_utc_start=jd_utc_start).T @ r_ecef_km
 
 
+def _rotation_batch(angle, axis):
+    """Stack the scalar rotations, preserving libm and signed zero."""
+    sine = np.fromiter(map(math.sin, angle), float, len(angle))
+    cosine = np.fromiter(map(math.cos, angle), float, len(angle))
+    result = np.zeros((len(angle), 3, 3))
+    j, k = (axis + 1) % 3, (axis + 2) % 3
+    result[:, axis, axis] = 1.0
+    result[:, j, j] = result[:, k, k] = cosine
+    result[:, j, k], result[:, k, j] = sine, -sine
+    return result
+
+
 def _rx(angle_rad: float) -> np.ndarray:
+    if isinstance(angle_rad, np.ndarray) and angle_rad.ndim == 1:
+        return _rotation_batch(angle_rad, 0)
     s = math.sin(float(angle_rad))
     c = math.cos(float(angle_rad))
     return np.array([[1.0, 0.0, 0.0], [0.0, c, s], [0.0, -s, c]], dtype=float)
 
 
 def _ry(angle_rad: float) -> np.ndarray:
+    if isinstance(angle_rad, np.ndarray) and angle_rad.ndim == 1:
+        return _rotation_batch(angle_rad, 1)
     s = math.sin(float(angle_rad))
     c = math.cos(float(angle_rad))
     return np.array([[c, 0.0, -s], [0.0, 1.0, 0.0], [s, 0.0, c]], dtype=float)
 
 
 def _rz(angle_rad: float) -> np.ndarray:
+    if isinstance(angle_rad, np.ndarray) and angle_rad.ndim == 1:
+        return _rotation_batch(angle_rad, 2)
     s = math.sin(float(angle_rad))
     c = math.cos(float(angle_rad))
     return np.array([[c, s, 0.0], [-s, c, 0.0], [0.0, 0.0, 1.0]], dtype=float)
@@ -559,10 +577,15 @@ def _interp_eop(
 
 
 def _precession_iau1976_matrix(jd_tt: float) -> np.ndarray:
-    t = (float(jd_tt) - _J2000) / _JULIAN_CENTURY_DAYS
-    zeta = (2306.2181 * t + 0.30188 * (t**2) + 0.017998 * (t**3)) * _ARCSEC_TO_RAD
-    theta = (2004.3109 * t - 0.42665 * (t**2) - 0.041833 * (t**3)) * _ARCSEC_TO_RAD
-    z = (2306.2181 * t + 1.09468 * (t**2) + 0.018203 * (t**3)) * _ARCSEC_TO_RAD
+    if isinstance(jd_tt, np.ndarray):
+        t = (jd_tt - _J2000) / _JULIAN_CENTURY_DAYS
+        t2, t3 = np.float_power(t, 2), np.float_power(t, 3)
+    else:
+        t = (float(jd_tt) - _J2000) / _JULIAN_CENTURY_DAYS
+        t2, t3 = t**2, t**3
+    zeta = (2306.2181 * t + 0.30188 * t2 + 0.017998 * t3) * _ARCSEC_TO_RAD
+    theta = (2004.3109 * t - 0.42665 * t2 - 0.041833 * t3) * _ARCSEC_TO_RAD
+    z = (2306.2181 * t + 1.09468 * t2 + 0.018203 * t3) * _ARCSEC_TO_RAD
     return _rz(-z) @ _ry(theta) @ _rz(-zeta)
 
 
@@ -578,7 +601,7 @@ def _load_nut80_table() -> tuple[np.ndarray, np.ndarray]:
 
 
 def _fundamental_args_iau1980(ttt: float) -> tuple[float, float, float, float, float]:
-    t = float(ttt)
+    t = ttt if isinstance(ttt, np.ndarray) else float(ttt)
     args_deg = (
         (((0.064 * t + 31.310) * t + 1717915922.6330) * t) / 3600.0 + 134.96298139,
         (((-0.012 * t - 0.577) * t + 129596581.2240) * t) / 3600.0 + 357.52772333,
@@ -586,6 +609,8 @@ def _fundamental_args_iau1980(ttt: float) -> tuple[float, float, float, float, f
         (((0.019 * t - 6.891) * t + 1602961601.3280) * t) / 3600.0 + 297.85036306,
         (((0.008 * t + 7.455) * t - 6962890.5390) * t) / 3600.0 + 125.04452222,
     )
+    if isinstance(t, np.ndarray):
+        return tuple(np.radians(arg % 360.0) for arg in args_deg)
     return tuple(math.radians(arg % 360.0) for arg in args_deg)
 
 
@@ -620,26 +645,44 @@ def _precession_iau1976_vallado_matrix(jd_tt: float) -> np.ndarray:
     )
 
 
+def _mean_obliquity_degrees(ttt):
+    ttt2 = ttt * ttt
+    ttt3 = ttt2 * ttt
+    return ((-46.8150 * ttt - 0.00059 * ttt2 + 0.001813 * ttt3 + 84381.448) / 3600.0) % 360.0
+
+
+def _nutation_angles_iau1980(jd_tt, ddpsi_rad, ddeps_rad):
+    """Use a matrix-vector product and a contiguous sum per epoch in both paths."""
+    batch = isinstance(jd_tt, np.ndarray)
+    t = ((jd_tt if batch else float(jd_tt)) - _J2000) / _JULIAN_CENTURY_DAYS
+    mean = _mean_obliquity_degrees(t)
+    args = _fundamental_args_iau1980(t)
+    coeffs, terms = _load_nut80_table()
+    if batch:
+        mean = np.radians(mean)
+        phase = (coeffs @ np.stack(args, axis=1)[:, :, None])[:, :, 0]
+        t = t[:, None]
+    else:
+        mean = math.radians(mean)
+        phase = coeffs @ np.asarray(args)
+    psi = np.sum((terms[:, 0] + terms[:, 1] * t) * np.sin(phase), axis=-1)
+    eps = np.sum((terms[:, 2] + terms[:, 3] * t) * np.cos(phase), axis=-1)
+    if batch:
+        psi = np.fmod(psi + ddpsi_rad, 2.0 * math.pi)
+        eps = np.fmod(eps + ddeps_rad, 2.0 * math.pi)
+    else:
+        psi = math.fmod(float(psi) + float(ddpsi_rad), 2.0 * math.pi)
+        eps = math.fmod(float(eps) + float(ddeps_rad), 2.0 * math.pi)
+    return psi, mean + eps, mean, args[4]
+
+
 def _nutation_iau1980_vallado_matrix(
     jd_tt: float,
     *,
     ddpsi_rad: float = 0.0,
     ddeps_rad: float = 0.0,
 ) -> tuple[float, float, float, float, np.ndarray]:
-    ttt = (float(jd_tt) - _J2000) / _JULIAN_CENTURY_DAYS
-    ttt2 = ttt * ttt
-    ttt3 = ttt2 * ttt
-    meaneps = ((-46.8150 * ttt - 0.00059 * ttt2 + 0.001813 * ttt3 + 84381.448) / 3600.0) % 360.0
-    meaneps_rad = math.radians(meaneps)
-    args = np.array(_fundamental_args_iau1980(ttt), dtype=float)
-    coeffs, terms = _load_nut80_table()
-    phase = coeffs @ args
-    deltapsi = float(np.sum((terms[:, 0] + terms[:, 1] * ttt) * np.sin(phase)))
-    deltaeps = float(np.sum((terms[:, 2] + terms[:, 3] * ttt) * np.cos(phase)))
-    deltapsi = float(math.fmod(deltapsi + float(ddpsi_rad), 2.0 * math.pi))
-    deltaeps = float(math.fmod(deltaeps + float(ddeps_rad), 2.0 * math.pi))
-    trueeps = meaneps_rad + deltaeps
-    omega = float(args[4])
+    deltapsi, trueeps, meaneps_rad, omega = _nutation_angles_iau1980(jd_tt, ddpsi_rad, ddeps_rad)
 
     cospsi = math.cos(deltapsi)
     sinpsi = math.sin(deltapsi)
@@ -728,11 +771,7 @@ def _precession_nutation_matrix_iau76_80(
     ddpsi_rad: float = 0.0,
     ddeps_rad: float = 0.0,
 ) -> tuple[np.ndarray, float, float]:
-    dpsi, true_eps, mean_eps, _omega, _nut_vallado = _nutation_iau1980_vallado_matrix(
-        jd_tt,
-        ddpsi_rad=ddpsi_rad,
-        ddeps_rad=ddeps_rad,
-    )
+    dpsi, true_eps, mean_eps, _ = _nutation_angles_iau1980(jd_tt, ddpsi_rad, ddeps_rad)
     precession = _precession_iau1976_matrix(jd_tt)
     nutation = _rx(-true_eps) @ _rz(-dpsi) @ _rx(mean_eps)
     # This explicit Vallado rotation is the transpose of the matrix returned
@@ -770,13 +809,16 @@ def _gmst_iau1982_split(jd_utc_start: float, elapsed_s: float, dut1_s: float) ->
     fractional UT1 day. Adding DUT1 or a light-time interval to a large JD
     first needlessly quantizes Earth rotation at the centimeter scale.
     """
-    offset_days = (float(elapsed_s) + float(dut1_s)) / _DAYSEC
+    batch = isinstance(elapsed_s, np.ndarray)
+    offset_days = ((elapsed_s + dut1_s) if batch else (float(elapsed_s) + float(dut1_s))) / _DAYSEC
     centuries = ((float(jd_utc_start) - _J2000) + offset_days) / _JULIAN_CENTURY_DAYS
-    fractional_seconds = _DAYSEC * (math.fmod(float(jd_utc_start), 1.0) + math.fmod(offset_days, 1.0))
+    fraction = np.fmod(offset_days, 1.0) if batch else math.fmod(offset_days, 1.0)
+    fractional_seconds = _DAYSEC * (math.fmod(float(jd_utc_start), 1.0) + fraction)
     gmst_seconds = (24110.54841 - _DAYSEC / 2.0
                     + (8640184.812866 + (0.093104 - 6.2e-6 * centuries) * centuries) * centuries
                     + fractional_seconds)
-    return float((gmst_seconds * (2.0 * math.pi / _DAYSEC)) % (2.0 * math.pi))
+    result = (gmst_seconds * (2.0 * math.pi / _DAYSEC)) % (2.0 * math.pi)
+    return result if batch else float(result)
 
 
 def _equation_of_equinoxes_iau1994(jd_tt: float, dpsi_rad: float) -> float:
@@ -785,8 +827,16 @@ def _equation_of_equinoxes_iau1994(jd_tt: float, dpsi_rad: float) -> float:
     The longitude term uses mean obliquity. The two complementary terms
     become active at 1997-02-27 00:00 UTC (IERS 1996/Orekit convention).
     """
-    centuries = (float(jd_tt) - _J2000) / _JULIAN_CENTURY_DAYS
+    batch = isinstance(jd_tt, np.ndarray)
+    centuries = ((jd_tt if batch else float(jd_tt)) - _J2000) / _JULIAN_CENTURY_DAYS
     mean_eps = (84381.448 + (-46.8150 + (-0.00059 + 0.001813 * centuries) * centuries) * centuries) * _ARCSEC_TO_RAD
+    if batch:
+        omega = _fundamental_args_iau1980(centuries)[4]
+        sine = np.fromiter(map(math.sin, omega), float, len(omega))
+        double = np.fromiter(map(math.sin, 2.0 * omega), float, len(omega))
+        cosine = np.fromiter(map(math.cos, mean_eps), float, len(omega))
+        complementary = (0.00264 * sine + 0.000063 * double) * _ARCSEC_TO_RAD
+        return dpsi_rad * cosine + np.where(jd_tt >= 2450506.5 + 62.184 / _DAYSEC, complementary, 0.0)
     complementary = 0.0
     if float(jd_tt) >= 2450506.5 + 62.184 / _DAYSEC:
         omega = _fundamental_args_iau1980(centuries)[4]
@@ -872,6 +922,42 @@ def _polar_motion_matrix(xp_rad: float, yp_rad: float, sp_rad: float) -> np.ndar
     return _rz(sp_rad) @ _ry(-xp_rad) @ _rx(-yp_rad)
 
 
+def _eop_rotation_batch(context, times):
+    """Evaluate a bounded block of exact EOP-backed epochs for native tides.
+
+    No interpolated attitude or truncated nutation. Retain the scalar matrix
+    products and one contiguous reduction over the full table per epoch.
+    Return None for a coverage gap so the normal caller reports it in order.
+    """
+    path = context.eop_path
+    jd = context.jd_utc_start + times / _DAYSEC
+    mjd = jd - _MJD0
+    table = _load_eop_stage_table(path)
+    if context.eop_extrapolation != "hold" and (mjd[0] < table[0][0] or mjd[-1] > table[0][-1]):
+        return None
+    for left, right in _eop_dat_change_intervals(path):
+        start = context.jd_utc_start - _MJD0
+        if (min(start, start + times[0] / _DAYSEC) < right <= max(start, start + times[-1] / _DAYSEC)
+                or np.any((left < mjd) & (mjd < right))):
+            return None
+    xp, yp, dut, dat, dp, de = (np.interp(mjd, table[0], column) for column in table[1:])
+    tt = dat + 32.184
+    jd_tt = jd + tt / _DAYSEC
+    rbpn, psi, _ = _precession_nutation_matrix_iau76_80(
+        jd_tt, ddpsi_rad=context.ddpsi_rad + dp, ddeps_rad=context.ddeps_rad + de,
+    )
+    rotation = _compose_eop_rotation(context.jd_utc_start, times, dut, jd_tt, psi, xp, yp, rbpn)
+    return rotation, jd_tt, jd + dut / _DAYSEC, xp, yp, tt
+
+
+def _compose_eop_rotation(jd_start, elapsed, dut, jd_tt, psi, xp, yp, rbpn):
+    gast = (_gmst_iau1982_split(jd_start, elapsed, dut)
+            + _equation_of_equinoxes_iau1994(jd_tt, psi)) % (2.0 * math.pi)
+    sp = -47.0e-6 * ((jd_tt - _J2000) / _JULIAN_CENTURY_DAYS) * _ARCSEC_TO_RAD
+    polar = _polar_motion_matrix(xp * _ARCSEC_TO_RAD, yp * _ARCSEC_TO_RAD, sp)
+    return polar @ _rz(gast) @ rbpn
+
+
 def _eci_to_ecef_rotation_hpop_like_uncached(
     t_s: float,
     jd_utc_start: float | None = None,
@@ -928,10 +1014,8 @@ def _eci_to_ecef_rotation_hpop_like_uncached(
         ddpsi_rad=ddpsi_rad,
         ddeps_rad=ddeps_rad,
     )
-    gast = float((_gmst_iau1982_split(float(jd_utc_start), float(t_s), float(dut1_s))
-                  + _equation_of_equinoxes_iau1994(jd_tt, dpsi)) % (2.0 * math.pi))
-    sp = -47.0e-6 * ((jd_tt - _J2000) / _JULIAN_CENTURY_DAYS) * _ARCSEC_TO_RAD
-    return _polar_motion_matrix(float(xp_arcsec) * _ARCSEC_TO_RAD, float(yp_arcsec) * _ARCSEC_TO_RAD, sp) @ _rz(gast) @ rbpn
+    return _compose_eop_rotation(float(jd_utc_start), float(t_s), float(dut1_s), jd_tt,
+                                 dpsi, float(xp_arcsec), float(yp_arcsec), rbpn)
 
 
 @lru_cache(maxsize=8192)
@@ -1013,7 +1097,11 @@ def eci_to_ecef_rotation_hpop_like(
 
 
 def eci_to_ecef_rotation_context(t_s: float, context: FrameContext) -> np.ndarray:
-    ctx = context.at(t_s)
+    return _eci_to_ecef_rotation_at(t_s, context.at(t_s))
+
+
+def _eci_to_ecef_rotation_at(t_s: float, ctx: FrameContext) -> np.ndarray:
+    """Rotate using a context already sampled at exactly t_s."""
     if ctx.model == FRAME_MODEL_IAU76_80_EOP:
         if ctx.eop_path and ctx.jd_utc_start is None:
             raise ValueError("IAU76/80 EOP frame rotation requires simulator.initial_jd_utc when eop_path is set.")

@@ -587,23 +587,40 @@ pub fn jb_upper_atmosphere(
     Ok([zend, z, tloc, gravl, ain, total])
 }
 
-fn chebyshev_value(t: f64, coeffs: &[f64]) -> Result<f64, String> {
-    if coeffs.is_empty() || coeffs.iter().any(|value| !value.is_finite()) {
-        return Err("Chebyshev coefficients must be finite and nonempty".to_owned());
-    }
-    let mut f1 = 0.0;
-    let mut f2 = 0.0;
-    for &coefficient in coeffs.iter().skip(1).rev() {
-        let old_f1 = f1;
-        f1 = 2.0 * t * f1 - f2 + coefficient;
-        f2 = old_f1;
-    }
-    Ok(t * f1 - f2 + coeffs[0])
-}
-
 /// Evaluate one DE440 Chebyshev subinterval.  Coefficients are supplied by
 /// Python after the resource has been loaded and validated.
 pub fn de440_chebyshev_position(
+    jd_tdb: f64,
+    ta: f64,
+    tb: f64,
+    x_coefficients: &[f64],
+    y_coefficients: &[f64],
+    z_coefficients: &[f64],
+) -> Result<[f64; 3], String> {
+    de440_position::<false>(
+        jd_tdb,
+        ta,
+        tb,
+        x_coefficients,
+        y_coefficients,
+        z_coefficients,
+    )
+}
+
+/// Only immutable tables which checked the entire coefficient set at
+/// construction can skip the per-query finite scan.
+pub(crate) fn de440_prevalidated_position(
+    jd_tdb: f64,
+    ta: f64,
+    tb: f64,
+    x: &[f64],
+    y: &[f64],
+    z: &[f64],
+) -> Result<[f64; 3], String> {
+    de440_position::<true>(jd_tdb, ta, tb, x, y, z)
+}
+
+fn de440_position<const VALIDATED: bool>(
     jd_tdb: f64,
     ta: f64,
     tb: f64,
@@ -621,12 +638,25 @@ pub fn de440_chebyshev_position(
     {
         return Err("DE440 Chebyshev input shape or coverage is invalid".to_owned());
     }
+    let (x, y, z) = (x_coefficients, y_coefficients, z_coefficients);
+    if x.is_empty() || (!VALIDATED && x.iter().chain(y).chain(z).any(|v| !v.is_finite())) {
+        return Err("Chebyshev coefficients must be finite and nonempty".to_owned());
+    }
+    // The three Clenshaw chains are independent. Advance them together
+    // without changing the arithmetic or coefficient order of any axis.
     let tau = (2.0 * jd_tdb - ta - tb) / (tb - ta);
-    Ok([
-        1.0e3 * chebyshev_value(tau, x_coefficients)?,
-        1.0e3 * chebyshev_value(tau, y_coefficients)?,
-        1.0e3 * chebyshev_value(tau, z_coefficients)?,
-    ])
+    let mut f1 = [0.0; 3];
+    let mut f2 = [0.0; 3];
+    for i in (1..x.len()).rev() {
+        let coefficients = [x[i], y[i], z[i]];
+        let next = std::array::from_fn(|k| 2.0 * tau * f1[k] - f2[k] + coefficients[k]);
+        f2 = f1;
+        f1 = next;
+    }
+    let first = [x[0], y[0], z[0]];
+    Ok(std::array::from_fn(|k| {
+        1.0e3 * (tau * f1[k] - f2[k] + first[k])
+    }))
 }
 
 /// Evaluate a flattened DE440 light-body table over many epochs.
@@ -668,7 +698,7 @@ pub fn de440_chebyshev_batch(
             .zip(row_ends_jd_tdb)
             .position(|(&start, &end)| start <= jd && jd <= end)
             .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))?;
-        let x = de440_row_position(
+        let x = de440_row_position::<false>(
             jd, row_starts_jd_tdb[row], row, coeff_count, segments, span_days,
             x_rows, y_rows, z_rows,
         )?;
@@ -679,7 +709,7 @@ pub fn de440_chebyshev_batch(
 
 // Both callers validate table dimensions before selecting a row.
 #[allow(clippy::too_many_arguments)]
-fn de440_row_position(
+fn de440_row_position<const VALIDATED: bool>(
     jd: f64,
     t1: f64,
     row: usize,
@@ -697,7 +727,7 @@ fn de440_row_position(
     let ta = t1 + segment_length * segment as f64;
     let tb = ta + segment_length;
     let offset = row * row_width + segment as usize * coeff_count;
-    de440_chebyshev_position(
+    de440_position::<VALIDATED>(
         jd,
         ta,
         tb,
@@ -735,7 +765,7 @@ impl De440BodyTable {
             starts.iter().zip(ends).position(|(&a, &b)| a <= jd && jd <= b)
         }
         .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))?;
-        de440_row_position(
+        de440_row_position::<true>(
             jd, starts[row], row, self.coeff_count, self.segments, self.span_days,
             &self.x_rows, &self.y_rows, &self.z_rows,
         )
@@ -927,7 +957,7 @@ impl NativeEnvironmentContext {
     }
 
     fn de440_sun_moon_km(&self, jd_tdb: f64, earth_moon_mass_ratio: f64) -> PyResult<(Vec<f64>, Vec<f64>)> {
-        let (sun, moon) = self.de440_positions(jd_tdb, earth_moon_mass_ratio)?;
+        let (sun, moon) = self.de440_positions(jd_tdb, earth_moon_mass_ratio, false)?;
         Ok((sun.to_vec(), moon.to_vec()))
     }
 }
@@ -938,6 +968,7 @@ impl NativeEnvironmentContext {
         &self,
         jd_tdb: f64,
         earth_moon_mass_ratio: f64,
+        batch_km_order: bool,
     ) -> PyResult<([f64; 3], [f64; 3])> {
         if !jd_tdb.is_finite() || !earth_moon_mass_ratio.is_finite() || earth_moon_mass_ratio <= 0.0
         {
@@ -953,6 +984,17 @@ impl NativeEnvironmentContext {
                 ))
             })?;
             *pos = table.position(jd_tdb).map_err(pyo3::exceptions::PyValueError::new_err)?;
+        }
+        // The standalone precision resolver uses try_de440_chebyshev_batch:
+        // each vector crosses the kilometre boundary before the geocentric
+        // subtraction. Keep that rounding distinct from the body-force path.
+        if batch_km_order {
+            let [emb, moon, sun] = positions_m.map(|v| v.map(|x| x / 1.0e3));
+            let geocentric = std::array::from_fn(|i| {
+                let earth = emb[i] - moon[i] / (1.0 + earth_moon_mass_ratio);
+                -earth + sun[i]
+            });
+            return Ok((geocentric, moon));
         }
         let earth: [f64; 3] = std::array::from_fn(|axis| {
             positions_m[0][axis] - positions_m[1][axis] / (1.0 + earth_moon_mass_ratio)
@@ -1294,6 +1336,31 @@ mod tests {
             assert!((result[0] - lat_deg).abs() < 1.0e-10);
             assert!((result[2] - altitude).abs() < 1.0e-9);
         }
+    }
+
+    #[test]
+    fn de440_chains_match_scalar_at_endpoints_and_interiors() {
+        let coefficients: Vec<_> = (0..96).map(|i| (i as f64 - 30.5).sin()).collect();
+        for n in 1..=32 {
+            let x = &coefficients[..n];
+            let y = &coefficients[n..2 * n];
+            let z = &coefficients[2 * n..3 * n];
+            for epoch in [0., 0.001, 0.25, 0.5, 0.75, 1.] {
+                let scalar = |row: &[f64]| {
+                    let t = 2. * epoch - 1.;
+                    let (mut f1, mut f2) = (0., 0.);
+                    for &c in row[1..].iter().rev() {
+                        (f1, f2) = (2. * t * f1 - f2 + c, f1);
+                    }
+                    1.0e3 * (t * f1 - f2 + row[0])
+                };
+                let expected = [x, y, z].map(scalar).map(f64::to_bits);
+                let position = super::de440_prevalidated_position(epoch, 0., 1., x, y, z).unwrap();
+                assert_eq!(position.map(f64::to_bits), expected);
+            }
+        }
+        assert!(super::de440_chebyshev_position(0., 0., 1., &[1.], &[f64::NAN], &[1.]).is_err());
+        assert!(super::de440_prevalidated_position(2., 0., 1., &[1.], &[1.], &[1.]).is_err());
     }
 
     #[test]

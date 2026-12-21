@@ -135,7 +135,19 @@ def refine_availability_transitions(
         ):
             midpoint = 0.5 * (left_time + right_time)
             try:
-                midpoint_available, midpoint_reason = evaluator_at_time(midpoint)
+                midpoint_result = evaluator_at_time(midpoint)
+                if (
+                    not isinstance(midpoint_result, (tuple, list))
+                    or len(midpoint_result) != 2
+                    or not isinstance(midpoint_result[0], (bool, np.bool_))
+                    or not isinstance(midpoint_result[1], str)
+                    or not midpoint_result[1].strip()
+                ):
+                    raise ValueError(
+                        "evaluator_at_time must return a (bool, str) pair with a non-empty reason."
+                    )
+                midpoint_available = bool(midpoint_result[0])
+                midpoint_reason = midpoint_result[1].strip()
             except Exception:
                 # Arbitrary-epoch evaluation is an optional precision upgrade.
                 # A provider that cannot service the requested epoch must not
@@ -148,10 +160,6 @@ def refine_availability_transitions(
                 iterations = 0
                 provider_unavailable = True
                 break
-            midpoint_available = bool(midpoint_available)
-            midpoint_reason = str(midpoint_reason or "").strip()
-            if not midpoint_reason:
-                raise ValueError("evaluator_at_time must return a non-empty reason.")
             if midpoint_available == left_available:
                 left_time = midpoint
                 left_reason = midpoint_reason

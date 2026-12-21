@@ -1,0 +1,307 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; img-src data:; script-src 'sha256-@SCRIPT@'; style-src 'sha256-@STYLE@'; base-uri 'none'; form-action 'none'; connect-src 'none'"
+  />
+  <title>OEL · Ensemble overview</title>
+  <style>
+    body {
+      background: #f1f5f7;
+      color: #152e47;
+      font: 15px/1.5 system-ui;
+      margin: 0 auto;
+      padding: 1.3rem;
+      max-width: 1220px;
+    }
+    header,
+    nav,
+    section {
+      display: flex;
+      align-items: center;
+      gap: 0.6rem;
+      flex-wrap: wrap;
+    }
+    header {
+      justify-content: space-between;
+    }
+    strong {
+      color: #08695f;
+      letter-spacing: 0.08em;
+      font-size: 0.87em;
+    }
+    button,
+    select {
+      max-width: 100%;
+      background: white;
+      border: 1px solid #c9d6e0;
+      color: inherit;
+      font: inherit;
+      border-radius: 6px;
+      padding: 0.42rem 0.75rem;
+      cursor: pointer;
+    }
+    button:hover,
+    button:focus,
+    select:focus {
+      outline: 2px solid #118279;
+    }
+    #save {
+      background: #076459;
+      color: white;
+    }
+    article,
+    section,
+    details {
+      border: 1px solid #d7e1e7;
+      border-radius: 10px;
+      background: white;
+      margin: 0.9rem 0;
+      overflow: hidden;
+    }
+    section,
+    details {
+      padding: 0.85rem;
+    }
+    section {
+      justify-content: space-between;
+    }
+    canvas {
+      width: 100%;
+      display: block;
+      cursor: crosshair;
+    }
+    canvas:focus {
+      outline: 2px solid #14897b;
+      outline-offset: -3px;
+    }
+    #detail {
+      font-variant-numeric: tabular-nums;
+      white-space: pre-line;
+      overflow-wrap: anywhere;
+    }
+    p,
+    li,
+    #context {
+      overflow-wrap: anywhere;
+      color: #486079;
+    }
+    summary {
+      cursor: pointer;
+      font-weight: 600;
+    }
+    #context {
+      margin-top: 0.8rem;
+    }
+    .stack {
+      display: none;
+    }
+    @media (max-width: 670px) {
+      body {
+        padding: 0.7rem;
+        font-size: 14px;
+      }
+      #view {
+        display: none;
+      }
+      .stack {
+        display: block;
+      }
+      div.stack {
+        padding: 0.7rem;
+      }
+      #second,
+      #third {
+        cursor: default;
+      }
+      #third:empty[hidden] {
+        display: none;
+      }
+    }
+  </style>
+  <header><strong>OEL / EXPLORATORY EVIDENCE</strong><button id="save">Export selected cell</button></header>
+  <div id="context"></div>
+  <article>
+    <canvas
+      id="view"
+      tabindex="0"
+      aria-label="Density and quantiles. Arrow keys cycle through occupied cells."
+    ></canvas>
+    <div class="stack" id="totals"></div>
+    <canvas
+      class="stack"
+      id="first"
+      tabindex="0"
+      aria-label="Density. Arrow keys cycle through occupied cells."
+    ></canvas>
+    <canvas class="stack" id="second" aria-label="Conditional quantiles"></canvas>
+    <canvas class="stack" id="third" aria-label="Display histories"></canvas>
+    <div class="stack" id="counts"></div>
+  </article>
+  <nav id="nav">
+    <label
+      >Occupied cell
+      <select id="pick"></select
+    ></label>
+  </nav>
+  <section><div id="detail" aria-live="polite"></div></section>
+  <details>
+    <summary>Display sample and event identities</summary>
+    <p id="sampling"></p>
+    <ol id="runs"></ol>
+  </details>
+  <p id="limits"></p>
+  <script id="data" type="application/json">
+    @MODEL@
+  </script>
+  <script>
+    "use strict";
+    const el = (id) => document.getElementById(id);
+    const { overview: m, overview_sha256, rects, png } = JSON.parse(el("data").textContent);
+    el("data").remove();
+    const c = el("view"),
+      ctx = c.getContext("2d"),
+      img = new Image(),
+      n = m.spec.bins,
+      pick = el("pick");
+    const num = (x) => Number(x.toPrecision(7)).toString();
+    const fmt = (x) => x.toLocaleString("en-US");
+    el("context").textContent = [
+      m.provenance,
+      n + " × " + n + " bins",
+      m.spec.through === null ? "All authorized release times" : "Available through " + m.spec.through + " s",
+      ...Object.entries(m.spec.where).map(([k, v]) => k + " = " + v),
+    ].join("   ·   ");
+    el("limits").textContent = m.local_required + " " + m.quantiles.uncertainty;
+    el("sampling").textContent = m.sampling.method + " " + m.sampling.history;
+    for (const h of m.histories) {
+      const li = document.createElement("li");
+      li.textContent = h.id.join(" / ") + " · " + h.points.length + " of " + fmt(h.rows) + " rows shown";
+      for (const p of h.points) {
+        if (p.event) li.textContent += " · " + p.event + " @ " + p.time_s + " s (" + p.sample + ")";
+      }
+      el("runs").append(li);
+    }
+    let selected = 0;
+    const lookup = new Map();
+    m.cells.forEach(([i, j, count], idx) => {
+      pick.add(new Option(i + ", " + j + "  ·  " + fmt(count) + (count === 1 ? " row" : " rows"), idx));
+      lookup.set(i * n + j, idx);
+    });
+    const narrow = matchMedia("(max-width: 670px)");
+    el("totals").textContent =
+      fmt(m.complete) + " complete pairs / " + fmt(m.population.rows) + " rows in scope";
+    el("counts").textContent = [
+      "Missing pairs " + fmt(m.missing),
+      ...["failed", "invalid", "rejected", "deferred"].map((k) => k + " " + fmt(m.population[k])),
+    ].join(" · ");
+    function stack() {
+      const [, y, , h] = rects[0],
+        top = Math.round(y * c.height) - 44,
+        bottom = Math.round((y + h) * c.height) + 62;
+      function draw(id, x, start, w, height) {
+        const tile = el(id);
+        tile.width = w;
+        tile.height = height;
+        tile.getContext("2d").drawImage(c, x, start, w, height, 0, 0, w, height);
+      }
+      draw("first", 0, top, c.width / 2, bottom - top);
+      draw("second", c.width / 2, top, c.width / 2, bottom - top);
+      el("third").hidden = c.height - bottom < 125;
+      if (!el("third").hidden) draw("third", 0, bottom, c.width, c.height - bottom - 45);
+    }
+    narrow.onchange = () => {
+      if (narrow.matches && img.complete) stack();
+    };
+    function select(idx) {
+      if (!Number.isInteger(idx) || idx < 0 || idx >= m.cells.length) throw Error("Unknown cell");
+      selected = idx;
+      pick.value = String(idx);
+      const [i, j, count, mass] = m.cells[idx],
+        qs = m.quantiles.by_x[i];
+      const labels = Object.entries(m.extremes)
+        .filter(([, v]) => v.cell[0] === i && v.cell[1] === j)
+        .map(
+          ([k, v]) =>
+            k +
+            " = " +
+            v.value +
+            (v.tied_rows > 1 ? " · " + fmt(v.tied_rows) + " tied · example " : "  ·  ") +
+            v.id.join(" / "),
+        );
+      function range(k, b) {
+        const a = m.bounds[k],
+          z = m.bounds[k + 1];
+        return a === z
+          ? num(a)
+          : "[" +
+              num(a + ((z - a) * b) / n) +
+              ", " +
+              num(a + ((z - a) * (b + 1)) / n) +
+              (b === n - 1 ? "]" : ")");
+      }
+      el("detail").textContent = [
+        fmt(count) +
+          " of " +
+          fmt(m.complete) +
+          " complete pairs" +
+          (m.spec.weighted ? "  ·  weight " + num(mass) : ""),
+        m.spec.x + " " + range(0, i) + "  ·  " + m.spec.y + " " + range(2, j),
+        "Full x bin  ·  P05 / median / P95   " + (qs ? qs.map(num).join(" / ") : "undefined"),
+        ...labels,
+      ].join("\n");
+      ctx.drawImage(img, 0, 0);
+      rects.forEach(([x, y, w, h], k) => {
+        const a = (x + (i * w) / n) * c.width,
+          b = (y + (k ? 0 : 1 - (j + 1) / n) * h) * c.height;
+        ctx.strokeStyle = "#c51b54";
+        ctx.lineWidth = 3;
+        ctx.strokeRect(a, b, (w * c.width) / n, (h * c.height) / (k ? 1 : n));
+      });
+      if (narrow.matches) stack();
+      return { overview_sha256, cell: [i, j], count };
+    }
+    pick.onchange = () => select(Number(pick.value));
+    for (const [name, v] of Object.entries(m.extremes)) {
+      const b = document.createElement("button");
+      b.textContent = name.replace("_", " ") + "  " + num(v.value);
+      b.onclick = () => select(lookup.get(v.cell[0] * n + v.cell[1]));
+      el("nav").append(b);
+    }
+    el("first").onkeydown = c.onkeydown = (e) => {
+      if (e.key.startsWith("Arrow")) {
+        e.preventDefault();
+        select(
+          (selected + (["ArrowLeft", "ArrowUp"].includes(e.key) ? -1 : 1) + m.cells.length) % m.cells.length,
+        );
+      }
+    };
+    el("first").onclick = c.onclick = (e) => {
+      const tile = e.currentTarget,
+        ratio = tile.width / tile.clientWidth;
+      const offset = tile === c ? 0 : Math.round(rects[0][1] * c.height) - 44;
+      const [x, y, w, h] = rects[0],
+        i = Math.floor((((e.offsetX * ratio) / c.width - x) * n) / w),
+        j = n - 1 - Math.floor((((e.offsetY * ratio + offset) / c.height - y) * n) / h);
+      if (i < 0 || j < 0 || i >= n || j >= n) return;
+      const idx = lookup.get(i * n + j);
+      if (idx !== undefined) select(idx);
+    };
+    el("save").onclick = () => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(new Blob([JSON.stringify(select(selected))], { type: "application/json" }));
+      a.download = "cell.json";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    };
+    img.onload = () => {
+      c.width = img.width;
+      c.height = img.height;
+      select(0);
+      window.OELEnsemble = Object.freeze({ select });
+    };
+    img.src = "data:image/png;base64," + png;
+  </script>
+</html>

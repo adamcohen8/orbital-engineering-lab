@@ -7,10 +7,12 @@ remain callbacks. Standalone stages retain live resource invalidation.
 
 from __future__ import annotations
 
+import marshal
 import math
 import os
-from operator import is_
+from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
@@ -26,6 +28,36 @@ from sim.dynamics.orbit.frames import (
 # Missing frame slots always use this frozen, resource-free definition.
 # _frame_spec still builds independent numeric lists for each slot.
 _EMPTY_FRAME = FrameContext()
+_geometry_provider = ContextVar("onp_geometry_provider", default=None)
+
+# The campaign provider has its own lifetime and memory limit. A serial
+# fixed-step history may reuse one immutable geometry table across newly
+# constructed propagators. Never retain a propagator, driver or callback.
+_last_geometry = None
+_geometry_lock = Lock()
+
+
+def _local_geometry(signature, prepare):
+    global _last_geometry
+    # Compare exact float bits (including signed zeros), even inside frame
+    # tuples. Binary format 2 encodes doubles without rounding or alias
+    # tracking. These process-local keys are never deserialized.
+    try:
+        key = marshal.dumps(signature, 2)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if len(key) > 65536:
+        return None
+    with _geometry_lock:
+        if _last_geometry is not None and _last_geometry[0] == key:
+            return _last_geometry[1]
+    # Never hold a lock while invoking a live owner.
+    payload = prepare()
+    if payload is not None:
+        with _geometry_lock:
+            _last_geometry = (key, payload)
+    return payload
+
 
 _NRL_OWNERS = (
     (_atmosphere, "density_from_model", _atmosphere.density_from_model),
@@ -102,6 +134,34 @@ _NRL_STARTUP_CANONICAL = _canonical_numpy_startup_owners() and all(
 _NRL_SCALAR_TYPES = (int, float, np.float16, np.float32, np.float64, np.longdouble)
 
 
+_EXPECTED_NRL = tuple(owner for _, _, owner in _NRL_OWNERS)
+
+
+def _nrl_owners_current(expected=_EXPECTED_NRL):
+    # Direct module attributes let CPython specialize these live identity
+    # checks. Keep the order and short circuit on the first replaced owner.
+    return (
+        len(expected) == 17
+        and _atmosphere.density_from_model is expected[0]
+        and _atmosphere.density_nrlmsise00 is expected[1]
+        and _atmosphere._datetime_from_env_t_s is expected[2]
+        and _atmosphere._nrlmsise00_local_solar_time_hr is expected[3]
+        and _atmosphere._nrlmsise00_local_solar_time_from_sun_longitude_hr is expected[4]
+        and _atmosphere._nrlmsise00_sun_longitude_rad is expected[5]
+        and _atmosphere.resolve_sun_position_eci_km is expected[6]
+        and _atmosphere._nrlmsise00_backend is expected[7]
+        and _epoch.julian_date_to_datetime is expected[8]
+        and _atmosphere.julian_date_to_datetime is expected[9]
+        and _nrl._day_of_year is expected[10]
+        and np.round is expected[11]
+        and np.floor is expected[12]
+        and _nrl.nrlmsise00_density is expected[13]
+        and _nrl._solar_geomagnetic_inputs is expected[14]
+        and _nrl._native_density_kernel is expected[15]
+        and _nrl._native_low_altitude_density_kernel is expected[16]
+    )
+
+
 def _nrl_history_snapshot(history):
     # Check shape and canonical scalar types before equality or conversion.
     # In particular [array([4.]), ...] is not an unchanged scalar history.
@@ -131,7 +191,7 @@ def _explicit_nrlmsise00_inputs(env):
         # during setup; the original callback owns their deferred errors.
         if value is not None and not (type(value) is str and value == ""):
             return None
-    if any(getattr(module, name) is not owner for module, name, owner in _NRL_OWNERS):
+    if not _nrl_owners_current():
         return None
     values = [env.get("nrlmsise00_" + key, env.get(key)) for key in ("f107a", "f107", "ap")]
     history = _nrl_history_snapshot(env.get("nrlmsise00_ap_a"))
@@ -186,12 +246,18 @@ def _frame_spec(context: FrameContext | None, *, guard=False):
 
 def try_native_stage_context(
     propagator, codes, scalars, env, native_env, native, harmonic_frame, drag_frame, density_frame, de440_path, fallback,
-    resources=None,
+    resources=None, *, tide_bodies=False,
 ):
     from sim.dynamics.orbit import atmosphere as atmosphere_owner
 
     density_from_model = atmosphere_owner.density_from_model
-    from sim.dynamics.orbit.epoch import active_epoch_eop_paths, resolve_sun_moon_positions, resolve_time_dependent_env
+    from sim.dynamics.orbit.epoch import (
+        active_epoch_eop_paths,
+        resolve_body_position_eci_km,
+        resolve_sun_moon_positions,
+        resolve_sun_position_eci_km,
+        resolve_time_dependent_env,
+    )
     from sim.dynamics.orbit.rust_force_plan import (
         _FRAME_FIELDS,
         _SCALAR_TYPES,
@@ -237,7 +303,15 @@ def try_native_stage_context(
     body_mode = 1 if de440 else 0
     if not explicit_bodies:
         if jd is None and "jd_utc" not in env:
-            body_mode = 4
+            # Native mode 4 fixes the Sun on +X. A supplied direction
+            # needs the same one-AU fallback as the Python force owner. A
+            # Moon-only stage should not publish an unused fixed Sun row.
+            if (
+                any(code in (3, 4) for code in codes)
+                and "sun_dir_eci" not in env
+                and "sun_dir_eci_unit" not in env
+            ):
+                body_mode = 4
         elif mode in {"analytic_simple", "simple"}:
             body_mode = 2
         elif mode in {"analytic_enhanced", "enhanced", ""}:
@@ -295,20 +369,24 @@ def try_native_stage_context(
         raise TypeError("unsupported native stage environment value")
 
     try:
+        # Most live environment fields are simple scalars. Keep the same
+        # sorted snapshot and recursively freeze all compound values.
+        fields = [
+            (str(name), value if type(value) in (float, str, int, bool) else frozen(value))
+            for name, value in env.items()
+            if not str(name).startswith("_")
+            and name not in {"world_truth", "sim_t_s", "object_id", "spherical_harmonics_terms"}
+        ]
+        fields.sort()
         key = (
             tuple(codes),
             float(scalars[5]),
             id(native),
             tuple(signatures.items()),
             pinned,
-            tuple(
-                sorted(
-                    (str(name), frozen(value))
-                    for name, value in env.items()
-                    if not str(name).startswith("_")
-                    and name not in {"world_truth", "sim_t_s", "object_id", "spherical_harmonics_terms"}
-                )
-            ),
+            explicit is not None,
+            tide_bodies,
+            tuple(fields),
         )
     except TypeError:
         return None
@@ -318,6 +396,21 @@ def try_native_stage_context(
     # A lazy SW-All loader belongs to one history. Its captured table must
     # never escape through the propagator's persistent stage cache.
     cacheable = "_history_sw_table" not in native_env and "_kernel_history" not in native_env
+    provider = _geometry_provider.get()
+    grid = resources.grid if pinned else None
+    if (provider is None and pinned and cacheable and explicit is not None and de440
+            and hasattr(constructor, "_geometry_capacity")):
+        schedule = getattr(resources, "fixed_grid", None)
+        if schedule and 0 < schedule[2] <= constructor._geometry_capacity():
+            grid = schedule
+            provider = _local_geometry
+    share = (provider is not None and pinned and grid and cacheable
+             and hasattr(constructor, "_geometry_bytes")
+             and (2 not in codes or explicit is not None)
+             and (body_mode == 1 or (1 in codes and not any(c in codes for c in (3, 4, 5)))))
+    # Never install schedule data into a previously published context.
+    if share:
+        cacheable = False
     cached = cache.get(key) if cacheable else None
     if cached is not None and not cached.using_fallback():
         if pinned:
@@ -349,14 +442,32 @@ def try_native_stage_context(
     frames.append(
         _frame_spec(FrameContext(jd_utc_start=jd, eop_path=epoch_path), guard=True)
     )
+    precision_body_inputs = False
 
     def bodies(time):
+        needs_moon = 5 in codes or precision_body_inputs
+        needs_sun = any(code in (3, 4) for code in codes) or density_body_inputs or precision_body_inputs
+        required_bodies = (
+            None if needs_sun and needs_moon
+            else "moon" if needs_moon
+            else "sun" if needs_sun
+            else ()
+        )
         resolved = resolve_time_dependent_env(
-            native_env, float(time), cache_override=propagator._builtin_time_env_cache
+            native_env,
+            float(time),
+            cache_override=propagator._builtin_time_env_cache,
+            required_bodies=required_bodies,
         )
-        result = tuple(
-            np.asarray(value, dtype=float).tolist() for value in resolve_sun_moon_positions(resolved, float(time))
-        )
+        if needs_sun and needs_moon:
+            values = resolve_sun_moon_positions(resolved, float(time))
+        elif needs_sun:
+            values = (resolve_sun_position_eci_km(resolved, float(time)), np.zeros(3))
+        elif needs_moon:
+            values = (np.zeros(3), resolve_body_position_eci_km("moon", resolved, float(time)))
+        else:
+            values = (np.zeros(3), np.zeros(3))
+        result = tuple(np.asarray(value, dtype=float).tolist() for value in values)
         while len(propagator._builtin_time_env_cache) > 8:
             propagator._builtin_time_env_cache.pop(next(iter(propagator._builtin_time_env_cache)))
         return result
@@ -377,7 +488,8 @@ def try_native_stage_context(
     # DE440 vectors already have the same resource/epoch guards as the
     # reference resolver. Keep other ephemeris modes on their original route.
     density_body_inputs = bool(
-        model == "nrlmsise00"
+        2 in codes
+        and model == "nrlmsise00"
         and body_mode == 1
         and callable(getattr(atmosphere_owner, "_nrlmsise00_sun_longitude_rad", None))
         and env.get("nrlmsise00_lst_hr") is None
@@ -403,6 +515,9 @@ def try_native_stage_context(
         return float(density_from_model(model, np.asarray(raw_state, dtype=float)[:3], float(time), env=stage_env))
 
     body_options = {"density_body_inputs": True} if density_body_inputs else {}
+    if tide_bodies and de440 and pinned and hasattr(constructor, "_geometry_bytes"):
+        precision_body_inputs = True
+        body_options["precision_body_inputs"] = True
     if str(env.get("srp_shadow_model", "")).lower() == "conical_ellipsoid" and 3 in codes:
         if not (hasattr(constructor, "supports_shadow_frame_inputs") and constructor.supports_shadow_frame_inputs()):
             return None
@@ -412,26 +527,58 @@ def try_native_stage_context(
     if explicit is not None:
         history = env["nrlmsise00_ap_a"]
         history_snapshot = tuple(history)
-        # Only the projection is independent of the spacecraft state.
-        # K2 and K3 share it, but each gets its own longitude, solar time
-        # and density. A single entry also covers K4 followed by K1.
-        projection = None
-        def solar(time, longitude, sun, rotation):
-            nonlocal projection
-            for module, name, owner in _NRL_OWNERS:
-                if getattr(module, name) is not owner:
-                    return None
+
+        def current():
+            if not _nrl_owners_current():
+                return False
             # An unchanged list of the original immutable scalars needs
             # no conversion. Recheck replaced items and arrays through
             # the ordinary type, shape and finite-value guards.
             if history is not history_snapshot and not (
                 type(history) is list
                 and len(history) == 7
-                and all(map(is_, history, history_snapshot))
+                and history[0] is history_snapshot[0]
+                and history[1] is history_snapshot[1]
+                and history[2] is history_snapshot[2]
+                and history[3] is history_snapshot[3]
+                and history[4] is history_snapshot[4]
+                and history[5] is history_snapshot[5]
+                and history[6] is history_snapshot[6]
             ):
                 live_history = _nrl_history_snapshot(history)
                 if live_history is None or live_history != history_snapshot:
-                    return None
+                    return False
+            return True
+
+        def project(packed=None):
+            if packed is None:
+                return current()
+            if not current():
+                return None
+            geometry = np.frombuffer(packed, dtype=np.float64, count=12)
+            rotated = geometry[:9].reshape(3, 3) @ geometry[9:]
+            return math.atan2(float(rotated[1]), float(rotated[0]))
+
+        def project_batch(packed):
+            if not current():
+                return None
+            rows = np.frombuffer(packed, dtype=np.float64).reshape(-1, 12)
+            rotations = rows[:, :9].reshape(-1, 3, 3)
+            sun = rows[:, 9:, None]
+            rotated = (rotations @ sun)[:, :, 0]
+            values = np.fromiter(map(math.atan2, rotated[:, 1], rotated[:, 0]), float, len(rows))
+            first = project(packed)
+            if first is None or values[0].tobytes() != np.float64(first).tobytes():
+                return None
+            return values.tobytes()
+
+        # Older wheels own neither projection caching nor the arithmetic tail.
+        projection = None
+
+        def solar(time, longitude, sun, rotation):
+            nonlocal projection
+            if not current():
+                return None
             if explicit[1] is not None:
                 return explicit[1]
             if projection is None or projection[0] != time or projection[1] != sun or projection[2] != rotation:
@@ -444,7 +591,11 @@ def try_native_stage_context(
                 longitude,
                 sun_longitude,
             )
-        body_options["nrlmsise00_inputs"] = (explicit[0], explicit[1], solar)
+
+        native_solar = hasattr(constructor, "supports_native_solar_time") and constructor.supports_native_solar_time()
+        if native_solar:
+            body_options["native_solar_time"] = True
+        body_options["nrlmsise00_inputs"] = (explicit[0], explicit[1], project if native_solar else solar)
     result = constructor(
         native,
         frames,
@@ -467,6 +618,30 @@ def try_native_stage_context(
         resources.bind()
     elif any(_resource_signature(path) != signature for path, signature in signatures.items()):
         return None
+    if share:
+        # Cross-process identity uses content and version, never an object id.
+        # Frame tables are pinned by their paths and digests.
+        frame_key = tuple((mode, epoch, values, path) for mode, epoch, values, _, path in frames)
+        native_key = (getattr(propagator, "_rust_environment_context_cache", None) or (None,))[0]
+        if provider is _local_geometry and (
+            native_key is None or any(path and path not in resources.files for *_, path in frames)
+        ):
+            return result
+        signature = ("onp-geometry-v1", grid, key[:2], key[3:], frame_key,
+                     native_key, resources.verify())
+
+        def prepare():
+            try:
+                if provider is _local_geometry:
+                    return result._geometry_bytes(*grid, project_batch=project_batch)
+                return result._geometry_bytes(*grid)
+            except (ValueError, OverflowError):
+                # Let live stages report gaps in coverage in caller order.
+                return None
+
+        payload = provider(signature, prepare)
+        if payload is not None:
+            result._bind_geometry(*grid[:2], payload)
     if not cacheable:
         return result
     cache[key] = result

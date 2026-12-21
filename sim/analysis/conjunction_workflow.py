@@ -304,15 +304,28 @@ def _ric_basis(state: np.ndarray) -> np.ndarray:
 
     position = np.asarray(state[:3], dtype=float)
     velocity = np.asarray(state[3:], dtype=float)
-    radius = float(np.linalg.norm(position))
-    angular_momentum = np.cross(position, velocity)
-    angular_momentum_norm = float(np.linalg.norm(angular_momentum))
+    radius = math.hypot(*[float(value) for value in position])
+    position_scale = float(np.max(np.abs(position)))
+    velocity_scale = float(np.max(np.abs(velocity)))
+    if (
+        not math.isfinite(position_scale)
+        or not math.isfinite(velocity_scale)
+        or position_scale <= 0.0
+        or velocity_scale <= 0.0
+    ):
+        raise ConjunctionAssessmentError(
+            "RIC burn frame requires finite position and nonzero angular momentum."
+        )
+    angular_momentum = np.cross(position / position_scale, velocity / velocity_scale)
+    angular_momentum_norm = math.hypot(*[float(value) for value in angular_momentum])
+    physical_angular_momentum_norm = (position_scale * velocity_scale) * angular_momentum_norm
     if (
         not math.isfinite(radius)
         or radius <= 1.0e-12
         or not np.all(np.isfinite(angular_momentum))
         or not math.isfinite(angular_momentum_norm)
-        or angular_momentum_norm <= 1.0e-12
+        or angular_momentum_norm <= 0.0
+        or physical_angular_momentum_norm <= 1.0e-12
     ):
         raise ConjunctionAssessmentError(
             "RIC burn frame requires finite position and nonzero angular momentum."

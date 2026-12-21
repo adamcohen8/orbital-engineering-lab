@@ -26,6 +26,7 @@ from sim.dynamics.orbit.atmosphere import (
     density_from_model,
 )
 from sim.dynamics.orbit.cr3bp import cr3bp_system, propagate_cr3bp_state
+from sim.dynamics.orbit.earth_planets import EarthPlanets
 from sim.dynamics.orbit.eclipse import resolve_srp_geometry, srp_shadow_factor
 from sim.dynamics.orbit.environment import (
     EARTH_RADIUS_KM,
@@ -499,6 +500,14 @@ def third_body_planets_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: Orb
     return acc
 
 
+def _uniform_stage_grid(start, width, steps):
+    """Bound a uniform exact half-step schedule to 32,769 epochs."""
+    if (32 <= steps <= 16384 and float(width) > 0 and np.isfinite(float(width))
+            and np.isfinite(float(start)) and np.isfinite(float(start) + float(width) * steps)):
+        return float(start), float(width) * .5, int(steps) * 2 + 1
+    return None
+
+
 @dataclass
 class OrbitPropagator:
     model: str = "two_body"
@@ -601,6 +610,8 @@ class OrbitPropagator:
 
         state = dict(self.__dict__)
         state.pop("_python_dispatch_key", None)
+        state.pop("_rust_term_snapshot", None)
+        state.pop("_rust_table_signature_cache", None)
         state.pop("_rust_force_context_cache", None)
         state.pop("_rust_environment_context_cache", None)
         state.pop("_rust_mechanical_context_cache", None)
@@ -707,6 +718,11 @@ class OrbitPropagator:
             if harmonic is None or not harmonic.all_normalized or harmonic.n_max > native_harmonic_degree_limit():
                 return None
         history = HistoryResources()
+        history.grid = _uniform_stage_grid(t_s, dt_s, steps)
+        # Campaign transport has a smaller fixed capacity. Local geometry
+        # and streaming tide blocks can also use longer exact schedules.
+        if steps >= 32 and float(dt_s) * .5 > 0 and np.isfinite(float(t_s) + float(dt_s) * steps):
+            history.fixed_grid = (float(t_s), float(dt_s) * .5, int(steps) * 2 + 1)
         *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
         function = getattr(force_context, "fixed_history", None)
         if function is None:
@@ -749,11 +765,6 @@ class OrbitPropagator:
             harmonic = env.get("_compiled_spherical_harmonics_terms")
             if harmonic is None or not harmonic.all_normalized or harmonic.n_max > native_harmonic_degree_limit():
                 return None
-        history = HistoryResources()
-        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
-        function = getattr(force_context, "sampled_history", None)
-        if not callable(function):
-            return None
         widths = np.asarray(step_widths, dtype="<f8").reshape(-1)
         if step_times is None:
             times = np.empty(widths.size, dtype="<f8")
@@ -763,6 +774,15 @@ class OrbitPropagator:
                 clock += float(width)
         else:
             times = np.asarray(step_times, dtype="<f8").reshape(-1)
+        history = HistoryResources()
+        if widths.size and times.shape == widths.shape and np.all(widths == widths[0]):
+            grid = _uniform_stage_grid(times[0], widths[0], widths.size)
+            if grid and np.array_equal(times, times[0] + np.arange(times.size) * widths[0]):
+                history.grid = grid
+        *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
+        function = getattr(force_context, "sampled_history", None)
+        if not callable(function):
+            return None
         ends = [int(value) for value in sample_ends]
         from sim.dynamics.orbit.rust_precision_force_plan import immutable_sampled_stages
         with history.stages():
@@ -914,6 +934,8 @@ class OrbitPropagator:
                     and harmonic_terms.n_max <= native_harmonic_degree_limit()
                     and harmonic_terms.m_max <= native_harmonic_degree_limit()
                 )
+            if not native_plan and any(type(p) is EarthPlanets for p in self.plugins):
+                raise ValueError("Selected planetary forces require native ONP execution")
             def acceleration_callback(stage_t, stage_x):
                 if stage_acceleration is not None:
                     return stage_acceleration(float(stage_t), np.asarray(stage_x, dtype=float)).tolist()
@@ -1653,7 +1675,10 @@ class OrbitPropagator:
                 ) or (
                     needs_moon and (moon is None or "moon_ephemeris_time_s" in stage_env or "moon_ephemeris_eci_km" in stage_env)
                 ):
-                    sun, moon = resolve_sun_moon_positions(stage_env, stage_time)
+                    if needs_moon:
+                        sun, moon = resolve_sun_moon_positions(stage_env, stage_time)
+                    elif needs_sun:
+                        sun = resolve_sun_position_eci_km(stage_env, stage_time)
                 if needs_sun:
                     self._compiled_sun_positions[stage_index] = _validated_position_vector(sun, "sun_pos_eci_km")
                 if needs_moon:
@@ -1901,10 +1926,18 @@ class OrbitPropagator:
         if needs_time_env:
             stage_env = stage_env_cache.get(float(t_s))
             if stage_env is None:
+                needs_sun = any(code in (FORCE_SRP, FORCE_THIRD_BODY_SUN) for code in force_codes)
+                needs_moon = FORCE_THIRD_BODY_MOON in force_codes
                 stage_env = resolve_time_dependent_env(
                     env,
                     float(t_s),
                     cache_override=self._builtin_time_env_cache,
+                    required_bodies=(
+                        None if needs_sun and needs_moon
+                        else "moon" if needs_moon
+                        else "sun" if needs_sun
+                        else ()
+                    ),
                 )
                 stage_env_cache[float(t_s)] = stage_env
                 while len(self._builtin_time_env_cache) > 8:
@@ -1986,9 +2019,14 @@ class OrbitPropagator:
         sun = stage_env.get("sun_pos_eci_km")
         moon = stage_env.get("moon_pos_eci_km")
         if (needs_sun and sun is None) or (needs_moon and moon is None):
-            resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, t_s)
-            sun = resolved_sun if sun is None else sun
-            moon = resolved_moon if moon is None else moon
+            if needs_sun and needs_moon:
+                resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, t_s)
+                sun = resolved_sun if sun is None else sun
+                moon = resolved_moon if moon is None else moon
+            elif needs_sun:
+                sun = resolve_sun_position_eci_km(stage_env, t_s)
+            elif needs_moon:
+                moon = resolve_body_position_eci_km("moon", stage_env, t_s)
         sun_position = _validated_position_vector(sun, "sun_pos_eci_km") if needs_sun else np.zeros(3)
         moon_position = _validated_position_vector(moon, "moon_pos_eci_km") if needs_moon else np.zeros(3)
 
@@ -2165,10 +2203,20 @@ class OrbitPropagator:
         key = float(t_s)
         stage_env = cache.get(key)
         if stage_env is None:
+            needs_moon = any(plugin is third_body_moon_plugin for plugin in self.plugins)
+            # The tuple form keeps the identity checks explicit while avoiding
+            # a paired ephemeris lookup for Sun-only or planet-only plans.
+            needs_sun = any(plugin is srp_plugin or plugin is third_body_sun_plugin for plugin in self.plugins)
             stage_env = resolve_time_dependent_env(
                 env,
                 key,
                 cache_override=self._builtin_time_env_cache,
+                required_bodies=(
+                    None if needs_sun and needs_moon
+                    else "moon" if needs_moon
+                    else "sun" if needs_sun
+                    else ()
+                ),
             )
             cache[key] = stage_env
             while len(self._builtin_time_env_cache) > 8:

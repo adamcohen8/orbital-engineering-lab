@@ -6,6 +6,24 @@ This project follows semantic versioning. The notes below retain historical
 pre-1.0 behavior where relevant; v1.0.0 is the first stable public local
 release, and migration-sensitive behavior is called out explicitly.
 
+## 1.7.0 - 2026-12-21
+
+### ORBINT evidence workflows
+
+- Add public, composable routes for catalog history, competing physical
+  hypotheses, native observation comparisons, relative-orbit structure fits and
+  cislunar periodic-family comparisons. Results retain source provenance,
+  availability cutoffs, frozen forecasts, alternatives and unresolved cases.
+- Add integrated J1--J5 teaching investigations with portable receipts and
+  deterministic replay. These fixtures exercise workflow boundaries and do not
+  establish operational accuracy, live-agent performance or operator intent.
+- Let agents create custom evidence-bound plots, animations and interactive
+  views through the review visualization workflow. A visualization remains a
+  view of retained evidence and cannot serve as an independent observation.
+- Document explicit scenario migration and matching native-extension
+  requirements for the v1.7.0 interfaces. Migration plans are
+  digest-bound, reviewable and transactional.
+
 ## 1.6.0 - 2026-12-15
 
 ### Orbit determination and reproducible studies

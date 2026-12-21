@@ -81,4 +81,31 @@ def build_orbit_od_parameter_set(selected: Sequence[str]) -> ParameterSet:
         )
     return ParameterSet(params)
 
+
+EFFECTIVE_FORCES = ("drag_m2_kg", "srp_m2_kg")
+PROPERTY_PARAMETERS = (*EFFECTIVE_FORCES, "bias_x_km")
+
+
+def build_property_parameter_set(bounds: Mapping[str, Sequence[float]]) -> ParameterSet:
+    """Native effective coefficients and the constant ECI x measurement offset."""
+    if set(bounds) != set(PROPERTY_PARAMETERS):
+        raise ValueError("Specify both effective force bounds and the x offset bounds")
+    parameters = []
+    for name, description in zip(
+        PROPERTY_PARAMETERS,
+        ("Cd times projected drag area per mass", "Cr times illuminated area per mass", "Constant measured x offset"),
+        strict=True,
+    ):
+        lo, hi = bounds[name]
+        if hi <= lo or (name in EFFECTIVE_FORCES and lo <= 0):
+            raise ValueError("Use ordered physical bounds and positive effective coefficients")
+        parameters.append(
+            EstimatedParameter(
+                name, lo + (hi - lo) / 2, lower=lo, upper=hi, scale=hi - lo,
+                unit="m2/kg" if name in EFFECTIVE_FORCES else "km", description=description,
+            )
+        )
+    return ParameterSet(parameters)
+
+
 __all__ = [name for name in globals() if not name.startswith("__")]

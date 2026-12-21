@@ -216,6 +216,23 @@ def test_serial_object_step_does_not_clone_result_without_bridge(tmp_path: Path)
         session.run()
 
 
+def test_trajectory_only_stops_at_rounded_endpoint_and_keeps_real_remainder() -> None:
+    from sim.execution.passive_history import _trajectory_only_interval_widths
+
+    dt = 182.14114499623074
+    start, stop, step = 90 * dt, 91 * dt, dt / 182
+    # The rounded ratio exceeds 182, yet the 182nd endpoint is exactly stop.
+    assert (stop - start) / step > 182 + 1e-12
+    assert start + 182 * step == stop
+    widths = list(_trajectory_only_interval_widths(start, stop, step))
+    assert len(widths) == 182 and min(widths) > 0
+    assert sum(widths) == stop - start
+    later = float(np.nextafter(stop, np.inf))
+    assert list(_trajectory_only_interval_widths(start, later, step)) == widths + [later - stop]
+    with pytest.raises(RuntimeError, match="nonpositive interval"):
+        list(_trajectory_only_interval_widths(start, start, step))
+
+
 def test_trajectory_only_substeps_retain_large_epoch_remainder() -> None:
     calls: list[float] = []
 

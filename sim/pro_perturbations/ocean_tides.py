@@ -9,14 +9,23 @@ from __future__ import annotations
 import hashlib
 import math
 import re
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Lock
 
 import numpy as np
 
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
 from sim.pro_perturbations.solid_earth_tides import _ARCSEC, _DELAUNAY, _poly, tidal_acceleration_fixed
+
+# Keep only validated numeric snapshots, never the source text or caller-owned
+# arrays. Bound both the number of truncations and the retained table size.
+_FES_CACHE = OrderedDict()
+_FES_LOCK = Lock()
+_FES_MAX_ENTRIES = 4
+_FES_MAX_ENTRY_BYTES = 4 * 1024 * 1024
 
 
 def load_fes_coefficients(path, degree=6, order=6):
@@ -28,6 +37,28 @@ def load_fes_coefficients(path, degree=6, order=6):
     ):
         raise ValueError("Ocean tides require integer 2 <= degree <= 20 and 0 <= order <= degree.")
     data = Path(path).read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    key = digest, degree, order
+    with _FES_LOCK:
+        packed = _FES_CACHE.get(key)
+        if packed is not None:
+            _FES_CACHE.move_to_end(key)
+    if packed is None:
+        # Parse the very bytes we hashed. Concurrent misses may independently
+        # validate the same snapshot without blocking unrelated cache hits.
+        packed = _parse_fes_coefficients(data, degree, order)
+        if sum(map(len, packed)) <= _FES_MAX_ENTRY_BYTES:
+            with _FES_LOCK:
+                _FES_CACHE[key] = packed
+                _FES_CACHE.move_to_end(key)
+                if len(_FES_CACHE) > _FES_MAX_ENTRIES:
+                    _FES_CACHE.popitem(last=False)
+    factors = np.frombuffer(packed[0], dtype=np.int64).reshape(-1, 6)
+    coefficients = np.frombuffer(packed[1], dtype=float).reshape(-1, degree + 1, degree + 1, 4)
+    return factors, coefficients, digest
+
+
+def _parse_fes_coefficients(data, degree, order):
     text = data.decode("utf-8")
     if (
         not re.search(r"\bnormalized\b", text[:600], re.IGNORECASE)
@@ -68,10 +99,7 @@ def load_fes_coefficients(path, degree=6, order=6):
         s, h, p, node, ps = [(doodson // power % 10) - 5 for power in (10000, 1000, 100, 10, 1)]
         factors.append([tau, -p, -ps, -tau + s + h + p + ps, -h - ps, -tau + s + h + p - node + ps])
         coefficients.append(wave)
-    factors, coefficients = np.asarray(factors), np.asarray(coefficients)
-    factors.setflags(write=False)
-    coefficients.setflags(write=False)
-    return factors, coefficients, hashlib.sha256(data).hexdigest()
+    return np.asarray(factors, dtype=np.int64).tobytes(), np.asarray(coefficients).tobytes()
 
 
 def ocean_pole_coefficients(jd_tt, xp_arcsec, yp_arcsec):

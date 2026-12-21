@@ -28,7 +28,10 @@ class RinexDocument:
 
 def _number(value):
     value = value.strip().replace("D", "E").replace("d", "e")
-    result = None if not value else float(value)
+    try:
+        result = None if not value else float(value)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise DataIOError("RINEX values must be finite or explicitly blank.") from exc
     if result is not None and not np.isfinite(result):
         raise DataIOError("RINEX values must be finite or explicitly blank.")
     return result

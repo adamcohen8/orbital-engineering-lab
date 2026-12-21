@@ -1,11 +1,28 @@
 # Agent Capability Routing
 
+For Earth-centered ONP with planetary perturbations, use
+[optional planetary gravity](earth-planetary-gravity.md). Keep Sun and Moon
+independent and request the DE440s companion only when planets are selected.
+
 For external formats, use [modular data IO](data-io.md): discover with `oel io
 formats`, inspect explicit profiles, convert supported local files, compose
 objects through `oel io object`, materialize a new validated scenario, or export
 an already-completed review store. Fit a saved
 ONP review arc to a catalog product through the separate `fit-review`
 operation. A format conversion never implicitly runs propagation or estimation.
+
+For retrospective tracking questions, [inspect orbital history](orbital-history.md)
+with `python -m sim.orbint inventory` or inspect a completed continuous OD
+revision. Compare individual station residuals before interpreting a warning.
+For competing explanations, a relative formation or an Earth–Moon reference
+orbit, start with the [ORBINT guide](orbint.md). Inspect available operations
+with `oel orbint capabilities`. Freeze proposed predictions before releasing
+later measurements. Report the free-state baseline, unresolved alternatives
+and any missing controls alongside the strongest result.
+
+For “what happened between these satellites?” with two historical catalog
+manifests, start with [ORBINT pair](catalog-history.md#compare-two-objects).
+Use the Python module directly when the launcher cannot write local state.
 
 Use this routing map when a user asks for OEL help that is broader than the
 checked-in agent examples. The goal is to choose the smallest documented OEL

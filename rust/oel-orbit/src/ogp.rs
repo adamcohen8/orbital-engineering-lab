@@ -47,6 +47,24 @@ impl Elements {
     }
 }
 
+/// WGS-72 Brouwer mean motion (rad/min) and its partials in the input
+/// order of Elements after epoch. This is an initialization diagnostic
+/// only, not a state Jacobian or a propagator regime decision.
+pub fn mean_motion_partials(elements: Elements) -> Result<(f64, [f64; 7]), String> {
+    let (orbit, _) = sensitivity::seeded(elements)?;
+    let result = orbit.mean_motion;
+    Ok((result.value, std::array::from_fn(|k| result.tangent[k])))
+}
+
+#[path = "ogp_sensitivity.rs"]
+pub mod sensitivity;
+#[path = "ogp_sensitivity_batch.rs"]
+pub mod sensitivity_batch;
+
+#[cfg(test)]
+#[path = "ogp_differential_tests.rs"]
+mod differential_tests;
+
 pub struct Propagator {
     constants: PreparedPropagation,
     resonance: Option<ResonanceState>,
@@ -146,72 +164,78 @@ pub fn propagate_batch_with_workers(
         .len()
         .checked_mul(3)
         .ok_or("OGP batch output size overflow")?;
-    let available = std::thread::available_parallelism().map_or(1, usize::from);
-    let workers = if times_min.len() < MIN_PARALLEL_BATCH_SAMPLES {
-        1
-    } else {
-        requested_workers.min(objects).min(available)
-    };
+    let workers = object_workers(objects, times_min.len(), requested_workers);
     let mut result = BatchPrediction {
         positions: vec![0.0; output_len],
         velocities: vec![0.0; output_len],
         errors: Vec::new(),
         workers_used: workers,
     };
-    if workers == 1 {
-        result.errors = propagate_object_rows(
-            numeric_elements,
-            times_min,
-            samples_per_object,
-            0,
-            &mut result.positions,
-            &mut result.velocities,
-        );
-    } else {
-        result.errors = std::thread::scope(|scope| -> Result<_, String> {
-            let mut positions = result.positions.as_mut_slice();
-            let mut velocities = result.velocities.as_mut_slice();
-            let mut first_object = 0;
-            let mut handles = Vec::with_capacity(workers);
-            for worker in 0..workers {
-                let count = objects / workers + usize::from(worker < objects % workers);
-                let first_sample = first_object * samples_per_object;
-                let sample_count = count * samples_per_object;
-                let elements = &numeric_elements[first_object * 8..(first_object + count) * 8];
-                let times = &times_min[first_sample..first_sample + sample_count];
-                let (worker_positions, rest) = positions.split_at_mut(sample_count * 3);
-                positions = rest;
-                let (worker_velocities, rest) = velocities.split_at_mut(sample_count * 3);
-                velocities = rest;
-                let handle = std::thread::Builder::new()
-                    .name(format!("oel-ogp-{worker}"))
-                    .spawn_scoped(scope, move || {
-                        propagate_object_rows(
-                            elements,
-                            times,
-                            samples_per_object,
-                            first_sample,
-                            worker_positions,
-                            worker_velocities,
-                        )
-                    })
-                    .map_err(|error| format!("OGP worker creation failed: {error}"))?;
-                handles.push(handle);
-                first_object += count;
-            }
-            let mut errors = Vec::new();
-            // Join in object order, independent of completion order.
-            for handle in handles {
-                errors.extend(
-                    handle
-                        .join()
-                        .map_err(|_| "OGP worker panicked".to_owned())?,
-                );
-            }
-            Ok(errors)
-        })?;
-    }
+    let mut positions = result.positions.as_mut_slice();
+    let mut velocities = result.velocities.as_mut_slice();
+    result.errors = run_object_workers(objects, workers, |first, count| {
+        let start = first * samples_per_object;
+        let len = count * samples_per_object;
+        let elements = &numeric_elements[first * 8..(first + count) * 8];
+        let times = &times_min[start..start + len];
+        let pos = take_prefix(&mut positions, len * 3);
+        let vel = take_prefix(&mut velocities, len * 3);
+        move || propagate_object_rows(elements, times, samples_per_object, start, pos, vel)
+    })?;
     Ok(result)
+}
+
+fn object_workers(objects: usize, samples: usize, requested: usize) -> usize {
+    if samples < MIN_PARALLEL_BATCH_SAMPLES {
+        return 1;
+    }
+    let available = std::thread::available_parallelism().map_or(1, usize::from);
+    requested.min(objects).min(available)
+}
+
+fn take_prefix<'a, T>(remaining: &mut &'a mut [T], len: usize) -> &'a mut [T] {
+    let (prefix, rest) = std::mem::take(remaining).split_at_mut(len);
+    *remaining = rest;
+    prefix
+}
+
+type RowErrors = Vec<(usize, String)>;
+
+/// Partition disjoint output slices on the owner thread. Each job receives
+/// whole objects and joins in input order, independent of completion order.
+fn run_object_workers<Job>(
+    objects: usize,
+    workers: usize,
+    mut partition: impl FnMut(usize, usize) -> Job,
+) -> Result<RowErrors, String>
+where
+    Job: FnOnce() -> RowErrors + Send,
+{
+    if workers == 1 {
+        return Ok(partition(0, objects)());
+    }
+    std::thread::scope(|scope| {
+        let mut first = 0;
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            let count = objects / workers + usize::from(worker < objects % workers);
+            let handle = std::thread::Builder::new()
+                .name(format!("oel-ogp-{worker}"))
+                .spawn_scoped(scope, partition(first, count))
+                .map_err(|error| format!("OGP worker creation failed: {error}"))?;
+            handles.push(handle);
+            first += count;
+        }
+        let mut errors = Vec::new();
+        for handle in handles {
+            errors.extend(
+                handle
+                    .join()
+                    .map_err(|_| "OGP worker panicked".to_owned())?,
+            );
+        }
+        Ok(errors)
+    })
 }
 
 fn propagate_object_rows(
@@ -306,7 +330,6 @@ impl ObservationBatch {
         for (sample, jd_utc) in self.times_jd_utc.iter().enumerate() {
             let (position, velocity) =
                 propagator.propagate((*jd_utc - elements.epoch_jd_utc) * 1440.0)?;
-            let observed = &self.observations[sample * 6..sample * 6 + 6];
             let predicted = [
                 position[0],
                 position[1],
@@ -315,21 +338,75 @@ impl ObservationBatch {
                 velocity[1],
                 velocity[2],
             ];
-            let factor = &self.factors[sample * 36..sample * 36 + 36];
-            let mut whitened = [0.0; 6];
-            for row in 0..6 {
-                let mut residual = predicted[row] - observed[row];
-                for column in 0..row {
-                    residual -= factor[row * 6 + column] * whitened[column];
-                }
-                whitened[row] = residual / factor[row * 6 + row];
-                if !whitened[row].is_finite() {
-                    return Err("OGP residual block must be finite".into());
-                }
-            }
-            result.extend_from_slice(&whitened);
+            self.whiten(
+                sample,
+                predicted,
+                [[0.; 0]; 6],
+                &mut result,
+                &mut Vec::new(),
+            )?;
         }
         Ok(result)
+    }
+
+    /// Whiten predicted minus observed TEME state and its seven physical
+    /// columns together. One initialization covers the entire fit mask.
+    pub fn residuals_and_jacobian(
+        &self,
+        elements: Elements,
+    ) -> Result<(Vec<f64>, Vec<f64>), String> {
+        let propagator = sensitivity::DifferentialPropagator::new(elements)?;
+        let mut residuals = Vec::with_capacity(self.observations.len());
+        let mut jacobian = Vec::with_capacity(self.observations.len() * 7);
+        for (sample, jd) in self.times_jd_utc.iter().enumerate() {
+            let s = propagator.propagate((*jd - elements.epoch_jd_utc) * 1440.)?;
+            let partials = s.jacobian.ok_or_else(|| {
+                format!(
+                    "Unsupported OGP derivative at fit sample {sample}: {:?}",
+                    s.reason
+                )
+            })?;
+            self.whiten(sample, s.state, partials, &mut residuals, &mut jacobian)?;
+        }
+        Ok((residuals, jacobian))
+    }
+
+    // N=0 specializes away the tangent work for ordinary residual calls.
+    fn whiten<const N: usize>(
+        &self,
+        sample: usize,
+        predicted: [f64; 6],
+        mut partials: [[f64; N]; 6],
+        residuals: &mut Vec<f64>,
+        jacobian: &mut Vec<f64>,
+    ) -> Result<(), String> {
+        let observed = &self.observations[sample * 6..sample * 6 + 6];
+        let factor = &self.factors[sample * 36..sample * 36 + 36];
+        let mut whitened = [0.; 6];
+        for row in 0..6 {
+            let mut residual = predicted[row] - observed[row];
+            for column in 0..row {
+                let l = factor[row * 6 + column];
+                residual -= l * whitened[column];
+                for k in 0..N {
+                    partials[row][k] -= l * partials[column][k];
+                }
+            }
+            let diagonal = factor[row * 6 + row];
+            whitened[row] = residual / diagonal;
+            if !whitened[row].is_finite() {
+                return Err("OGP residual block must be finite".into());
+            }
+            for entry in &mut partials[row] {
+                *entry /= diagonal;
+                if !entry.is_finite() {
+                    return Err("OGP residual Jacobian must be finite".into());
+                }
+            }
+            jacobian.extend_from_slice(&partials[row]);
+        }
+        residuals.extend_from_slice(&whitened);
+        Ok(())
     }
 }
 

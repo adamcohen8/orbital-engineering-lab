@@ -21,6 +21,63 @@ class ConjunctionGeometryError(ValueError):
     """Raised when closest-approach inputs cannot define valid geometry."""
 
 
+def _stable_norm3(vector: Sequence[float]) -> float:
+    """Return a finite three-vector norm without squaring in ``float64``."""
+
+    values = tuple(float(value) for value in vector)
+    if len(values) != 3 or not all(math.isfinite(value) for value in values):
+        raise ConjunctionGeometryError("Geometry vectors must contain finite three-vectors.")
+    norm = math.hypot(*values)
+    if not math.isfinite(norm):
+        raise ConjunctionGeometryError("Geometry vector norm is not representable as a finite value.")
+    return norm
+
+
+def _stable_dot3(left: Sequence[float], right: Sequence[float]) -> float:
+    """Return a finite three-vector dot product without ``inf - inf`` cancellation."""
+
+    left_values = tuple(float(value) for value in left)
+    right_values = tuple(float(value) for value in right)
+    if (
+        len(left_values) != 3
+        or len(right_values) != 3
+        or not all(math.isfinite(value) for value in (*left_values, *right_values))
+    ):
+        raise ConjunctionGeometryError("Geometry vectors must contain finite three-vectors.")
+    products = [left_value * right_value for left_value, right_value in zip(left_values, right_values, strict=True)]
+    if all(math.isfinite(value) for value in products):
+        try:
+            result = math.fsum(products)
+        except OverflowError:
+            # ``fsum`` can overflow while combining finite products even if
+            # cancellation would leave a representable result.  Recompute
+            # from independently scaled vectors below instead of leaking a
+            # low-level exception to the geometry API.
+            result = None
+        else:
+            if math.isfinite(result):
+                return result
+            raise ConjunctionGeometryError("Geometry dot product is not representable as a finite value.")
+    left_scale = max(abs(value) for value in left_values)
+    right_scale = max(abs(value) for value in right_values)
+    if left_scale == 0.0 or right_scale == 0.0:
+        return 0.0
+    normalized = math.fsum(
+        (left_value / left_scale) * (right_value / right_scale)
+        for left_value, right_value in zip(left_values, right_values, strict=True)
+    )
+    if normalized == 0.0:
+        return 0.0
+    log_abs = math.log(abs(normalized)) + math.log(left_scale) + math.log(right_scale)
+    if log_abs > math.log(np.finfo(float).max):
+        raise ConjunctionGeometryError("Geometry dot product is not representable as a finite value.")
+    try:
+        magnitude = math.exp(log_abs)
+    except OverflowError as exc:
+        raise ConjunctionGeometryError("Geometry dot product is not representable as a finite value.") from exc
+    return math.copysign(magnitude, normalized)
+
+
 @dataclass(frozen=True)
 class StateHistory:
     """One ECI Cartesian state history in km and km/s."""
@@ -118,12 +175,29 @@ def _stationary_fractions(left_relative: np.ndarray, right_relative: np.ndarray,
     velocity_left = left_relative[3:]
     position_right = right_relative[:3]
     velocity_right = right_relative[3:]
+    # Squaring the cubic coefficients can overflow even when every supplied
+    # state component is finite.  The stationary roots are invariant under a
+    # common scale of the relative position polynomial, so normalize before
+    # forming the derivative convolution.
+    scaled_velocity_left = dt_s * velocity_left
+    scaled_velocity_right = dt_s * velocity_right
+    coefficient_scale = float(
+        np.max(np.abs(np.vstack((position_left, scaled_velocity_left, position_right, scaled_velocity_right))))
+    )
+    if not math.isfinite(coefficient_scale):
+        raise ConjunctionGeometryError("Relative history scale overflowed during TCA refinement.")
+    if coefficient_scale == 0.0:
+        return [0.0, 1.0]
+    position_left = position_left / coefficient_scale
+    velocity_left = scaled_velocity_left / coefficient_scale
+    position_right = position_right / coefficient_scale
+    velocity_right = scaled_velocity_right / coefficient_scale
     coefficients = np.vstack(
         (
             position_left,
-            dt_s * velocity_left,
-            -3.0 * position_left - 2.0 * dt_s * velocity_left + 3.0 * position_right - dt_s * velocity_right,
-            2.0 * position_left + dt_s * velocity_left - 2.0 * position_right + dt_s * velocity_right,
+            velocity_left,
+            -3.0 * position_left - 2.0 * velocity_left + 3.0 * position_right - velocity_right,
+            2.0 * position_left + velocity_left - 2.0 * position_right + velocity_right,
         )
     )
     derivative = np.vstack((coefficients[1], 2.0 * coefficients[2], 3.0 * coefficients[3]))
@@ -208,12 +282,12 @@ def refine_time_of_closest_approach(primary: StateHistory, secondary: StateHisto
                 cases.append(np.concatenate((relative_left, relative_right, [duration, fraction])))
             else:
                 relative = _hermite_state(relative_left, relative_right, duration, fraction)
-                distance_squared = float(relative[:3] @ relative[:3])
-                candidates.append((distance_squared, *descriptor))
+                distance = _stable_norm3(relative[:3])
+                candidates.append((distance, *descriptor))
     if backend == "rust":
         for relative, descriptor in zip(hermite_batch(cases), pending, strict=True):
-            candidates.append((float(relative[:3] @ relative[:3]), *descriptor))
-    distance2, time_s, boundary, interval_index, stationary_roots, winner_side = min(
+            candidates.append((_stable_norm3(relative[:3]), *descriptor))
+    distance, time_s, boundary, interval_index, stationary_roots, winner_side = min(
         candidates, key=lambda item: item[0]
     )
     primary_state = _interpolate_prepared(
@@ -226,18 +300,16 @@ def refine_time_of_closest_approach(primary: StateHistory, secondary: StateHisto
     # Recompute the metric from the same one-sided state returned to callers.
     # This keeps range-rate and miss-distance evidence internally consistent
     # even when an impulse lies at the winning interval boundary.
-    distance2 = float(relative[:3] @ relative[:3])
-    r_dot_v = float(relative[:3] @ relative[3:])
+    distance = _stable_norm3(relative[:3])
+    r_dot_v = _stable_dot3(relative[:3], relative[3:])
     result = {
         "time_s": time_s,
-        "miss_distance_km": math.sqrt(max(distance2, 0.0)),
-        "relative_speed_km_s": float(np.linalg.norm(relative[3:])),
+        "miss_distance_km": distance,
+        "relative_speed_km_s": _stable_norm3(relative[3:]),
         "relative_position_eci_km": relative[:3].tolist(),
         "relative_velocity_eci_km_s": relative[3:].tolist(),
         "relative_position_dot_velocity_km2_s": r_dot_v,
-        "relative_range_rate_km_s": None
-        if distance2 <= 0.0
-        else r_dot_v / math.sqrt(max(distance2, 0.0)),
+        "relative_range_rate_km_s": None if distance <= 0.0 else r_dot_v / distance,
         "primary_state_eci_km_km_s": primary_state.tolist(),
         "secondary_state_eci_km_km_s": secondary_state.tolist(),
         "interval_start_s": float(breakpoints[interval_index]),
@@ -264,24 +336,24 @@ def encounter_frame(
     velocity = np.asarray(relative_velocity_eci_km_s, dtype=float)
     if position.shape != (3,) or velocity.shape != (3,) or not np.all(np.isfinite(np.hstack((position, velocity)))):
         raise ConjunctionGeometryError("Encounter position and velocity must be finite three-vectors.")
-    speed = float(np.linalg.norm(velocity))
+    speed = _stable_norm3(velocity)
     if speed <= 1.0e-12:
         raise ConjunctionGeometryError("Encounter geometry requires nonzero relative velocity.")
     z_hat = velocity / speed
     # A small residual from subtracting nearly parallel vectors can point
     # along z. Construct the normal first so x stays in the encounter plane.
     normal = np.cross(z_hat, position)
-    normal_norm = float(np.linalg.norm(normal))
-    if normal_norm <= max(1.0e-12, 8.0 * np.finfo(float).eps * np.linalg.norm(position)):
+    normal_norm = _stable_norm3(normal)
+    if normal_norm <= max(1.0e-12, 8.0 * np.finfo(float).eps * _stable_norm3(position)):
         seed = np.array([1.0, 0.0, 0.0])
         if abs(float(seed @ z_hat)) > 0.9:
             seed = np.array([0.0, 1.0, 0.0])
         normal = np.cross(z_hat, seed)
     x_hat = np.cross(normal, z_hat)
-    x_hat /= np.linalg.norm(x_hat)
+    x_hat /= _stable_norm3(x_hat)
     y_hat = np.cross(z_hat, x_hat)
     basis = np.vstack((x_hat, y_hat, z_hat))
-    coordinates = basis @ position
+    coordinates = np.asarray([_stable_dot3(row, position) for row in basis], dtype=float)
     return {
         "basis_rows_eci": basis.tolist(),
         "relative_position_encounter_km": coordinates.tolist(),

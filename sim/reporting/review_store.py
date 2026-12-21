@@ -181,6 +181,9 @@ def write_single_run_review_store(
                 _insert_object_initialization(conn, payload=payload)
                 _insert_object_propagation(conn, payload=payload)
                 _insert_object_state_frame(conn, payload=payload)
+                if "earth_planets" in payload:
+                    from sim.reporting.earth_planets import insert_review as insert_planet_review
+                    insert_planet_review(conn, cfg, payload, t_s, truth_hist, include_standard_detail)
                 if "additional_gravity" in payload:
                     from sim.reporting.additional_gravity import insert_review
                     insert_review(conn, payload, include_samples=include_standard_detail)
@@ -1550,33 +1553,42 @@ def _insert_object_state(
     t_s: np.ndarray,
     truth_hist: dict[str, np.ndarray],
 ) -> None:
-    rows = []
+    insert_sql = """
+        INSERT INTO object_state VALUES (
+            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+        )
+    """
+    # Keep the Python row buffer bounded by the conversion batch. A complete
+    # run can retain millions of state rows; collecting every object's rows
+    # before one executemany call needlessly duplicates that history in Python
+    # and can make review-store writing exceed the available memory.
+    batch_size = 8_192
+
     for object_id, hist in truth_hist.items():
         n = int(min(t_s.size, hist.shape[0]))
         if not (type(hist) is np.ndarray and hist.dtype == np.float64 and hist.ndim == 2):
+            rows = []
             for i in range(n):
                 row = hist[i]
                 rows.append((i, _finite_float(t_s[i]), object_id, *(_state_value(row, j) for j in range(14))))
+                if len(rows) >= batch_size:
+                    conn.executemany(insert_sql, rows)
+                    rows.clear()
+            if rows:
+                conn.executemany(insert_sql, rows)
             continue
         # Convert float64 slices in batches to bound temporary list storage.
         # Nonfinite values and missing columns still serialize as SQL NULL.
         padding = (None,) * max(0, 14 - hist.shape[1])
-        batch_size = 8_192
         for start in range(0, n, batch_size):
             block = hist[start : min(start + batch_size, n), :14]
             finite = np.isfinite(block).all()
+            rows = []
             for i, values in enumerate(block.tolist(), start):
                 if not finite:
                     values = [value if math.isfinite(value) else None for value in values]
                 rows.append((i, _finite_float(t_s[i]), object_id, *values, *padding))
-    conn.executemany(
-        """
-        INSERT INTO object_state VALUES (
-            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        )
-        """,
-        rows,
-    )
+            conn.executemany(insert_sql, rows)
 
 
 def _insert_object_orbital_elements(
@@ -1586,6 +1598,8 @@ def _insert_object_orbital_elements(
     truth_hist: dict[str, np.ndarray],
     object_state_frames: dict[str, str],
 ) -> None:
+    insert_sql = "INSERT INTO object_orbital_elements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    batch_size = 8_192
     rows = []
     for object_id, hist in truth_hist.items():
         if str(object_state_frames.get(object_id, "eci") or "eci").strip().lower() != "eci" or hist.shape[1] < 6:
@@ -1631,9 +1645,11 @@ def _insert_object_orbital_elements(
             rows.append(
                 (i, _finite_float(t_s[i]), object_id, radius, speed, *values, circular, equatorial, status)
             )
-    conn.executemany(
-        "INSERT INTO object_orbital_elements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows
-    )
+            if len(rows) >= batch_size:
+                conn.executemany(insert_sql, rows)
+                rows.clear()
+    if rows:
+        conn.executemany(insert_sql, rows)
 
 
 def _batched_orbital_elements(states: np.ndarray) -> list[tuple[float, ...] | None]:

@@ -536,6 +536,17 @@ class AugmentedONPDynamics:
         return x
 
 
+def log_force_partials(design, drag_m2_kg, srp_m2_kg):
+    """Chain effective ONP partials through common log area, mass, density, Cd and Cr factors."""
+    partials = np.asarray(design, dtype=float)
+    if partials.ndim != 2 or partials.shape[1] != 2 or not np.isfinite(partials).all():
+        raise ValueError("Require finite drag and solar sensitivity columns")
+    if not np.isfinite([drag_m2_kg, srp_m2_kg]).all() or min(drag_m2_kg, srp_m2_kg) <= 0:
+        raise ValueError("Effective force parameters must be positive")
+    drag, solar = partials.T * np.array([[drag_m2_kg], [srp_m2_kg]])
+    return np.column_stack([drag + solar, -drag - solar, drag, drag, solar])
+
+
 def canonical_digest(value: Any):
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()

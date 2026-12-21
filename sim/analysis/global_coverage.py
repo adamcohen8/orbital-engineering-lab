@@ -842,7 +842,12 @@ def evaluate_global_coverage(
                     available_at_time, reason_at_time = evaluator_at_time(
                         float(time_s), np.asarray([selected_cell], dtype=np.int64)
                     )
-                    available_array = np.asarray(available_at_time, dtype=bool).reshape(-1)
+                    available_array = validate_binary_mask(
+                        available_at_time,
+                        name="coverage refinement available",
+                        expected_ndim=1,
+                        shape_description="(cells,)",
+                    )
                     reason_tuple = tuple(str(value) for value in reason_at_time)
                     if available_array.size != 1 or len(reason_tuple) != 1 or not reason_tuple[0]:
                         raise ValueError("Coverage refinement evaluator returned malformed evidence.")

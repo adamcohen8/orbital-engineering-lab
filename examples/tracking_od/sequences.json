@@ -1,0 +1,14 @@
+{
+  "schema": "oel.orbint.discovery_plan.v1",
+  "method": "targeted",
+  "per_family": 2,
+  "sequence": {
+    "max_events": 3,
+    "max_interval_deviation_s": 180,
+    "max_relative_scatter": 0.25
+  },
+  "selection_s": [11400, 12000, 12600],
+  "confirmation_s": [13200, 13800, 14400],
+  "min_margin_nats": 5,
+  "min_upper_tail": 0.001
+}

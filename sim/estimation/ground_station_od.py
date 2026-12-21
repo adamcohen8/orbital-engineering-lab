@@ -1646,8 +1646,8 @@ def _sensor_residual_metrics(rows: Sequence[Mapping[str, Any]]) -> dict[str, Any
     norm_arr = np.array(norm_values, dtype=float)
     return {
         "residual_count": int(norm_arr.size),
-        "weighted_rms": float(np.sqrt(np.mean(norm_arr**2))) if norm_arr.size else float("nan"),
-        "weighted_max_abs": float(np.max(np.abs(norm_arr))) if norm_arr.size else float("nan"),
+        "weighted_rms": float(np.sqrt(np.mean(norm_arr**2))) if norm_arr.size else None,
+        "weighted_max_abs": float(np.max(np.abs(norm_arr))) if norm_arr.size else None,
         "components": component_metrics,
     }
 
@@ -1736,8 +1736,8 @@ def _station_comparison(
         rejected_count = sum(not bool(item.get("accepted", True)) for item in station_decisions)
         decision_count = len(station_decisions)
         rejection_fraction = float(rejected_count / decision_count) if decision_count else 0.0
-        fit_rms = float(fit_metrics["weighted_rms"])
-        fit_max = float(fit_metrics["weighted_max_abs"])
+        fit_rms = _finite_or_none(fit_metrics["weighted_rms"])
+        fit_max = _finite_or_none(fit_metrics["weighted_max_abs"])
         if station_id in excluded:
             disposition = "excluded_by_request"
             reason = "station_excluded_by_request"
@@ -1745,8 +1745,8 @@ def _station_comparison(
             disposition = "holdout_only"
             reason = "cross_station_holdout"
         elif (
-            (np.isfinite(fit_rms) and fit_rms > 5.0)
-            or (np.isfinite(fit_max) and fit_max > 10.0)
+            (fit_rms is not None and fit_rms > 5.0)
+            or (fit_max is not None and fit_max > 10.0)
             or rejection_fraction >= 0.2
         ):
             disposition = "review_required"
@@ -1763,8 +1763,8 @@ def _station_comparison(
                 "prefit_residual_count": int(prefit_metrics["residual_count"]),
                 "prefit_weighted_rms": _finite_or_none(prefit_metrics["weighted_rms"]),
                 "fit_residual_count": int(fit_metrics["residual_count"]),
-                "fit_weighted_rms": _finite_or_none(fit_metrics["weighted_rms"]),
-                "fit_weighted_max_abs": _finite_or_none(fit_metrics["weighted_max_abs"]),
+                "fit_weighted_rms": fit_rms,
+                "fit_weighted_max_abs": fit_max,
                 "holdout_residual_count": int(holdout_metrics["residual_count"]),
                 "holdout_weighted_rms": _finite_or_none(holdout_metrics["weighted_rms"]),
                 "decision_count": decision_count,
@@ -1787,6 +1787,8 @@ def _station_comparison(
 
 
 def _finite_or_none(value: Any) -> float | None:
+    if value is None:
+        return None
     parsed = float(value)
     return parsed if np.isfinite(parsed) else None
 
@@ -1798,7 +1800,6 @@ def _ground_sensor_quality_gates(report: Mapping[str, Any]) -> dict[str, Any]:
     holdout = dict(report.get("holdout_metrics", {}) or {})
     prefit_rms = float(prefit.get("weighted_rms", np.nan))
     fit_rms = float(fit.get("weighted_rms", np.nan))
-    holdout_rms = float(holdout.get("weighted_rms", np.nan))
     fit_improved = bool(np.isfinite(prefit_rms) and np.isfinite(fit_rms) and fit_rms < prefit_rms)
     solver_reported_success = bool(solver.get("success", False))
     solver_success = solver_reported_success
@@ -1807,6 +1808,7 @@ def _ground_sensor_quality_gates(report: Mapping[str, Any]) -> dict[str, Any]:
     observability = dict(diagnostics.get("observability", {}) or {})
     data_full_rank = bool(observability.get("data_full_rank", False))
     holdout_evaluated = int(holdout.get("residual_count", 0) or 0) > 0
+    holdout_rms = float(holdout["weighted_rms"]) if holdout_evaluated else None
     station_comparison = dict(report.get("station_comparison", {}) or {})
     review_required_stations = list(station_comparison.get("review_required_station_ids", []) or [])
     systematic_evidence = list(report.get("systematic_parameter_evidence", []) or [])
@@ -1822,7 +1824,7 @@ def _ground_sensor_quality_gates(report: Mapping[str, Any]) -> dict[str, Any]:
         warnings.append("data_jacobian_rank_deficient")
     if not fit_improved:
         warnings.append("fit_did_not_improve_prefit_residual")
-    if not holdout_evaluated:
+    if holdout_rms is None:
         warnings.append("holdout_not_evaluated")
     elif np.isfinite(holdout_rms) and holdout_rms > max(10.0, 5.0 * max(fit_rms, 1.0e-12)):
         warnings.append("holdout_weighted_residual_large")
@@ -2024,7 +2026,7 @@ def _render_report_md(report: Mapping[str, Any]) -> str:
         f"- Method: `{report.get('method')}`",
         f"- Solver success: `{solver.get('success')}`",
         f"- Fit weighted RMS: `{fit.get('weighted_rms')}`",
-        f"- Holdout weighted RMS: `{holdout.get('weighted_rms')}`",
+        f"- Holdout weighted RMS: `{holdout['weighted_rms'] if holdout.get('residual_count') else 'not evaluated'}`",
         f"- Included stations: `{', '.join(report.get('included_station_ids', []) or [])}`",
         f"- Held-out stations: `{', '.join(report.get('holdout_station_ids', []) or [])}`",
         f"- Excluded stations: `{', '.join(report.get('excluded_station_ids', []) or [])}`",

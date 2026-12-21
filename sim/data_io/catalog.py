@@ -143,6 +143,11 @@ def read_catalog(path, *, format: str, provider_profile="celestrak-gp") -> list[
 
 def parse_catalog(raw: str, *, format: str, provider_profile="celestrak-gp") -> list[CatalogRecord]:
     """Parse serialized catalog bytes without an intermediate filesystem artifact."""
+    return _unique_catalog(decode_catalog_deliveries(raw, format=format, provider_profile=provider_profile))
+
+
+def decode_catalog_deliveries(raw: str, *, format: str, provider_profile="celestrak-gp") -> list[CatalogRecord]:
+    """Decode before reconciliation. Consumers needing a unique catalog must use parse_catalog."""
     if format == "gp-json":
         values = strict_json(raw)
         values = values if isinstance(values, list) else [values]
@@ -207,7 +212,7 @@ def parse_catalog(raw: str, *, format: str, provider_profile="celestrak-gp") -> 
             index += 2
         if not result or len(result) > MAX_OBJECTS:
             raise DataIOError("Empty or oversized TLE catalog.")
-        return _unique_catalog(result)
+        return result
     else:
         raise DataIOError(f"Not a catalog format: {format}.")
     if (
@@ -217,7 +222,7 @@ def parse_catalog(raw: str, *, format: str, provider_profile="celestrak-gp") -> 
     ):
         raise DataIOError("Expected a bounded catalog of mappings.")
     records = [from_gp_fields(value, provider_profile=provider_profile) for value in values]
-    return _unique_catalog(records)
+    return records
 
 
 def _unique_catalog(records: list[CatalogRecord]) -> list[CatalogRecord]:

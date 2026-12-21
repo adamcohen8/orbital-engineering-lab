@@ -26,6 +26,10 @@ class AcquisitionService:
         self.transport_factory = transport_factory
         self.clock = clock
 
+    def optical(self, directory, *, offline=True):
+        from .satnogs import OpticalArchive
+        return OpticalArchive(self, directory, offline=offline)
+
     def _scope(self, request):
         return self.connections.describe(request.connection)["scope"] if request.provider == "spacetrack" else "public-" + request.provider
 

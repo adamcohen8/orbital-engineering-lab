@@ -382,21 +382,22 @@ def _find_coeff_row(pc: np.ndarray, jd_tdb: float) -> np.ndarray:
     return np.asarray(pc[int(idx[0]), :], dtype=float).reshape(-1)
 
 
+def _tdb_correction_s(t_tt: float) -> float:
+    """Periodic TDB minus TT in seconds, given Julian centuries since J2000 TT."""
+    return (
+        0.001657 * np.sin(628.3076 * t_tt + 6.2401)
+        + 0.000022 * np.sin(575.3385 * t_tt + 4.2970)
+        + 0.000014 * np.sin(1256.6152 * t_tt + 6.1969)
+        + 0.000005 * np.sin(606.9777 * t_tt + 4.0212)
+        + 0.000005 * np.sin(52.9691 * t_tt + 0.4444)
+        + 0.000002 * np.sin(21.3299 * t_tt + 5.5431)
+        + 0.000010 * np.sin(628.3076 * t_tt + 4.2490)
+    )
+
+
 def mjd_tt_to_mjd_tdb(mjd_tt: float) -> float:
     t_tt = (float(mjd_tt) - 51544.5) / 36525.0
-    return (
-        float(mjd_tt)
-        + (
-            0.001657 * np.sin(628.3076 * t_tt + 6.2401)
-            + 0.000022 * np.sin(575.3385 * t_tt + 4.2970)
-            + 0.000014 * np.sin(1256.6152 * t_tt + 6.1969)
-            + 0.000005 * np.sin(606.9777 * t_tt + 4.0212)
-            + 0.000005 * np.sin(52.9691 * t_tt + 0.4444)
-            + 0.000002 * np.sin(21.3299 * t_tt + 5.5431)
-            + 0.000010 * np.sin(628.3076 * t_tt + 4.2490)
-        )
-        / 86400.0
-    )
+    return float(mjd_tt) + _tdb_correction_s(t_tt) / 86400.0
 
 
 def _de440_tai_minus_utc(jd_utc: float, eop_path: str | None, tai_utc_s: float | None) -> float:

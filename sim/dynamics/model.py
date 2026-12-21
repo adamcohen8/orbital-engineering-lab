@@ -8,7 +8,7 @@ import sim.aero.core as aero_core
 from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.core.interfaces import DynamicsModel
 from sim.core.models import Command, StateTruth
-from sim.dynamics.attitude.disturbances import DisturbanceTorqueModel
+from sim.dynamics.attitude.disturbances import DisturbanceTorqueConfig, DisturbanceTorqueModel
 from sim.dynamics.attitude.rigid_body import guard_attitude_state_output, propagate_attitude_exponential_map
 from sim.dynamics.coupled_satellite import (
     CoupledDerivative,
@@ -21,10 +21,61 @@ from sim.dynamics.orbit.atmosphere import density_from_model
 from sim.dynamics.orbit.eclipse import resolve_srp_geometry, srp_shadow_factor
 from sim.dynamics.orbit.environment import EARTH_ROT_RATE_RAD_S
 from sim.dynamics.orbit.epoch import resolve_time_dependent_env
-from sim.dynamics.orbit.propagator import OrbitPropagator
+from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin
 from sim.dynamics.spacecraft_geometry import GeometryAreaProfile, RectangularPrismGeometry
 from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.quaternion import quaternion_to_dcm_bn
+
+
+def _profile_owners():
+    return (
+        GeometryAreaProfile.lookup,
+        GeometryAreaProfile.projected_area_for_direction_m2,
+        DisturbanceTorqueModel.total_torque_body_nm,
+        DisturbanceTorqueModel.try_propagate_compiled,
+        DisturbanceTorqueModel._drag_torque,
+        DisturbanceTorqueModel._srp_torque,
+        resolve_srp_geometry,
+        aero_core.atmosphere_relative_velocity_eci_km_s,
+    )
+
+
+_PROFILE_OWNERS = _profile_owners()
+
+
+def _uses_profile_torque_geometry(model, profile, env):
+    """Built-in pressure torques look up both area and pressure center themselves."""
+    return (
+        type(profile) is GeometryAreaProfile
+        and type(model) is DisturbanceTorqueModel
+        and type(model.config) is DisturbanceTorqueConfig
+        and model.config.geometry_area_profile is profile
+        and not any(callable(value) for value in env.values())
+        and _profile_owners() == _PROFILE_OWNERS
+        and not vars(profile).keys() & {"lookup", "projected_area_for_direction_m2"}
+        and not vars(model).keys() & {"total_torque_body_nm", "try_propagate_compiled", "_drag_torque", "_srp_torque"}
+    )
+
+
+_SRP_DIRECTION_ENV_KEYS = (
+    "sun_dir_eci_unit",
+    "sun_dir_eci",
+    "sun_pos_eci_km",
+    "sun_ephemeris_time_s",
+    "sun_ephemeris_eci_km",
+    "jd_utc",
+    "jd_utc_start",
+)
+
+
+def _seed_srp_direction_from_config(stage_env: dict, disturbance_model: object | None) -> None:
+    """Expose a config Sun direction when no absolute Sun geometry is present."""
+    config = getattr(disturbance_model, "config", None)
+    if config is None or not bool(getattr(config, "use_srp", False)):
+        return
+    if any(key in stage_env for key in _SRP_DIRECTION_ENV_KEYS):
+        return
+    stage_env["sun_dir_eci"] = np.array(config.sun_dir_eci, dtype=float, copy=True)
 
 
 def _owned_default_orbit_propagator() -> OrbitPropagator:
@@ -257,14 +308,19 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                 # The ordinary owner gives an explicitly provided zero wrench
                 # precedence over commanded acceleration.
                 acceleration = np.zeros(3, dtype=float)
-            values, counts = native_context.step(
+            zonal = bool(self.orbit_propagator.plugins)
+            advance = native_context.step_with_j2 if zonal else native_context.step
+            values, counts = advance(
                 raw_state.tolist(), float(dt_s), self.orbit_substep_s, self.attitude_substep_s,
                 acceleration.tolist(),
                 np.asarray(command.torque_body_nm, dtype=float).tolist(),
             )
             _add_guardrail_counts(counts)
             vector = np.asarray(values, dtype=float)
-            self.orbit_propagator.last_numeric_path = "rust_native_mechanical"
+            # Preserve the orbit diagnostic for the same native RK4 J2 kernel.
+            self.orbit_propagator.last_numeric_path = "rust_native_zonal" if zonal else "rust_native_mechanical"
+            if zonal:
+                self.orbit_propagator.last_adaptive_step_info = None
             min_mass_kg = float(command.mode_flags.get("min_mass_kg", 0.0))
             if not np.isfinite(min_mass_kg):
                 min_mass_kg = 0.0
@@ -300,6 +356,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             env_local["lift_area_m2"] = float(self.lift_area_m2)
         if self.srp_area_m2 is not None:
             env_local["srp_area_m2"] = float(self.srp_area_m2)
+        _seed_srp_direction_from_config(env_local, self.disturbance_model)
         area_profile = self.geometry_area_profile
         geom = self._rectangular_prism_geometry()
         base_env = dict(env_local)
@@ -467,12 +524,17 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                 x_orbit_next=x_orbit_next,
                 dt_s=dt_s,
             )
-            env_local = stage_environment(
-                midpoint_truth.position_eci_km,
-                midpoint_truth.velocity_eci_km_s,
-                midpoint_truth.t_s,
-                q_force_evaluation,
-            )
+            # Translation has already sampled its own areas. Only omit the
+            # unused scalar areas for the built-in profile torque owner.
+            if self.lift_axis_body is not None or not _uses_profile_torque_geometry(
+                self.disturbance_model, area_profile, base_env
+            ):
+                env_local = stage_environment(
+                    midpoint_truth.position_eci_km,
+                    midpoint_truth.velocity_eci_km_s,
+                    midpoint_truth.t_s,
+                    q_force_evaluation,
+                )
             disturbance_cfg = getattr(self.disturbance_model, "config", None)
             if self.disturbance_model is not None and bool(getattr(disturbance_cfg, "use_drag", False)):
                 if "density_kg_m3" not in env_local:
@@ -597,12 +659,15 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         )
 
     def _native_mechanical_context(self, command: Command, env: dict):
-        """Select the exact fused point-mass/GG/magnetic split-step envelope."""
+        """Select the fused point-mass or J2 split step with compatible torques."""
         prop = self.orbit_propagator
         if (
             type(self) is not OrbitalAttitudeDynamics or type(prop) is not OrbitPropagator
             or self.attitude_numeric_backend != "rust" or prop.numeric_backend != "rust"
-            or prop.model != "two_body" or prop.integrator != "rk4" or prop.plugins
+            or prop.model != "two_body" or prop.integrator != "rk4"
+            or (prop.plugins and (len(prop.plugins) != 1 or prop.plugins[0] is not j2_plugin
+                                  or prop.state_frame != "eci" or "propagate" in vars(prop)
+                                  or "_propagate" in vars(prop)))
             or not self.propagate_attitude or bool(env.get("attitude_disabled", False))
             or self.geometry_area_profile is not None or self.use_rectangular_prism_for_aero_srp
             or self.lift_axis_body is not None or self.coefficient_table is not None
@@ -638,7 +703,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         from sim.rust_orbit_backend import _extension
 
         constructor = getattr(_extension(), "MechanicalContext", None)
-        if constructor is None:
+        if constructor is None or (prop.plugins and not hasattr(constructor, "step_with_j2")):
             return None
         inertia = np.asarray(self.inertia_kg_m2, dtype=float).reshape(3, 3)
         key = (float(self.mu_km3_s2), inertia.tobytes(), gravity_gradient)
@@ -669,6 +734,9 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         This API executes no scenario lifecycle, controller or event boundaries.
         The ordinary step method uses the same native numerical owner.
         """
+        if self.orbit_propagator.plugins:
+            # The history ABI only propagates an unperturbed point mass.
+            return None
         if self.resource_model is not None:
             # Resource evolution belongs to step's outer interval owner.
             return None
@@ -851,6 +919,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                     config.drag_area_m2, config.drag_cd, config.srp_area_m2, config.srp_cr))):
             return None
         base_env = dict(env)
+        _seed_srp_direction_from_config(base_env, model)
         if self.drag_area_m2 is not None:
             base_env.setdefault("drag_area_m2", float(self.drag_area_m2))
         if self.lift_area_m2 is not None:
@@ -1085,6 +1154,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         for key in ("sun_pos_eci_km", "moon_pos_eci_km"):
             if key not in stage_env and key in resolved_epoch:
                 stage_env[key] = resolved_epoch[key]
+        _seed_srp_direction_from_config(stage_env, self.disturbance_model)
         if self.drag_area_m2 is not None:
             stage_env.setdefault("drag_area_m2", float(self.drag_area_m2))
         if self.lift_area_m2 is not None:

@@ -1,6 +1,6 @@
 [package]
 name = "oel-rust-orbit"
-version = "0.18.6"
+version = "0.18.7"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"

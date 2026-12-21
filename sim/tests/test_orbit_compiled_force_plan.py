@@ -95,6 +95,26 @@ def _assert_compiled_steps_are_numerically_equivalent(plugins: list, step_count:
             state = expected
 
 
+def test_sun_only_compiled_stage_ignores_unrelated_moon_history() -> None:
+    state = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0])
+    context = OrbitContext(398600.4418, 300.0)
+    env = {
+        "jd_utc_start": 2451545.0,
+        "ephemeris_mode": "analytic_enhanced",
+        "moon_ephemeris_time_s": [0.0, 1.0],
+        "moon_ephemeris_eci_km": [[384400.0, 0.0, 0.0], [384401.0, 0.0, 0.0]],
+    }
+    plugins = [j2_plugin, j3_plugin, j4_plugin, third_body_sun_plugin]
+    propagator = OrbitPropagator(
+        integrator="rk4",
+        plugins=plugins,
+        acceleration_mode="auto",
+        numeric_backend="python",
+    )
+    result = propagator.propagate(state, 10.0, 0.0, np.zeros(3), env, context)
+    assert np.all(np.isfinite(result))
+
+
 def test_compiled_force_plan_is_numerically_equivalent_for_drag_and_full_force_subsets() -> None:
     _assert_compiled_steps_are_numerically_equivalent([spherical_harmonics_plugin, drag_plugin])
     _assert_compiled_steps_are_numerically_equivalent(

@@ -16,7 +16,7 @@ No Python 3.10 managed bundle or clean-audit claim is provided. See
 
 The managed installation instructions below target macOS arm64 with CPython 3.11.
 Check the selected release for a matching signed bundle. To use the
-[v1.6.0 OD workflows](tracking-qualification.md), verify the installed
+[v1.7.0 ORBINT workflows](orbint.md), verify the installed
 engine version before transferring a study. If the managed channel offers
 only an earlier version, use the [matching source](#developer-source-installation)
 and build both native wheels from that checkout.

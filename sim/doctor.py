@@ -104,7 +104,7 @@ def _pillow_spec(version: tuple[int, int]) -> DependencySpec:
 
 CORE_SPECS = (
     DependencySpec("oel-rust-game", "0.5.1", "0.6"),
-    DependencySpec("oel-rust-orbit", "0.18.6", "0.19"),
+    DependencySpec("oel-rust-orbit", "0.18.7", "0.19"),
     DependencySpec("numpy", "2.1", "2.5"),
     DependencySpec("jsonschema", "4.26", "5"),
     DependencySpec("matplotlib", "3.8", "3.12"),

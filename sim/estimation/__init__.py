@@ -163,7 +163,25 @@ _export(
     "whiten_residual_block",
 )
 
+_export("sim.estimation.physical_observability", "analyze_physical_observability")
+_export("sim.estimation.physical_profiles", "profile_parameter", "check_step_refinement")
 _export("sim.estimation.forecast_verification", "score_forecast", "verify_forecast_partition")
+_export(
+    "sim.estimation.uncertainty_propagation",
+    "UNCERTAINTY_PROPAGATION_SCHEMA_VERSION",
+    "CrossCovariance",
+    "JointUncertaintyForecast",
+    "UncertaintyLedger",
+    "UncertaintySource",
+    "build_uncertainty_packet",
+    "compare_nonlinear_uncertainty",
+    "forecast_nonlinear_uncertainty",
+    "propagate_from_initial_partials",
+    "propagate_linear_uncertainty",
+    "score_uncertainty_prediction",
+    "uncertainty_packet_digest",
+    "verify_uncertainty_packet",
+)
 _export("sim.estimation.forecast_qualification", "ForecastProtocol", "ForecastRequirement", "qualify_forecast_records")
 _export(
     "sim.estimation.tracking_estimator",
@@ -240,7 +258,13 @@ _export(
     "read_tnf",
     "scan_tnf",
 )
-_export("sim.estimation.doppler_quality", "DopplerQuality", "TwoWayDopplerQualityIndex", "ScreenedDopplerCount", "aggregate_two_way_count")
+_export(
+    "sim.estimation.doppler_quality",
+    "DopplerQuality",
+    "TwoWayDopplerQualityIndex",
+    "ScreenedDopplerCount",
+    "aggregate_two_way_count",
+)
 _export("sim.estimation.cislunar_od", "CislunarCR3BP", "fit_cislunar_joint_od", "filter_cislunar_joint_od")
 _export("sim.estimation.cislunar_model_comparison", "run_cislunar_model_matrix")
 

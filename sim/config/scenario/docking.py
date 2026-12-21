@@ -130,7 +130,7 @@ def validate_docking_scenario(cfg: SimulationScenarioConfig) -> None:
             or orbit.get("integrator", "rk4") != "rk4" or not attitude.get("enabled", True)
             or any(obj.propagation_method not in (None, "", "special") for obj in active.values())):
         raise ValueError(f"{_PATH} requires attitude-enabled Earth-centered two-body ONP with RK4.")
-    perturbations = ("j2", "j3", "j4", "drag", "lift", "srp", "third_body_sun", "third_body_moon")
+    perturbations = ("j2", "j3", "j4", "drag", "lift", "srp", "third_body_sun", "third_body_moon", "third_body_planets")
     precision_forces = ("spherical_harmonics", "schwarzschild", "earth_radiation", "ocean_tides", "solid_earth_tides")
     if (any(orbit.get(name, False) for name in perturbations)
             or any((orbit.get(name) or {}).get("enabled", False) for name in precision_forces)

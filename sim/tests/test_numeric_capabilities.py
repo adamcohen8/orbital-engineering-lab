@@ -24,7 +24,7 @@ def test_capability_manifest_is_versioned_and_machine_readable() -> None:
     document = capability_manifest()
     assert document["schema_version"] == "oel.native_capability_manifest.v1"
     assert document["distribution"] == "oel-rust-orbit"
-    assert document["compatibility_floor"] == "0.18.6"
+    assert document["compatibility_floor"] == "0.18.7"
     assert set(document["capabilities"]) == set(CAPABILITIES)
     assert json.loads(capability_manifest_json()) == document
     for capability in document["capabilities"].values():
@@ -41,7 +41,7 @@ def test_discovery_reports_symbols_and_version_without_scientific_imports() -> N
     assert report["schema_version"] == "oel.native_capability_manifest.v1"
     assert "mission_scheduling.exact_search" in report["capabilities"]
     item = report["capabilities"]["mission_scheduling.exact_search"]
-    assert item["minimum_version"] == "0.18.6"
+    assert item["minimum_version"] == "0.18.7"
     assert isinstance(item["missing_symbols"], list)
 
 
@@ -70,7 +70,7 @@ def test_python_preflight_does_not_require_native_module() -> None:
 def test_native_preflight_reports_missing_symbol_and_explicit_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
     import sim.numeric_capabilities as capabilities
 
-    fake = SimpleNamespace(__version__="0.18.6")
+    fake = SimpleNamespace(__version__="0.18.7")
     monkeypatch.setattr(capabilities.importlib, "import_module", lambda _name: fake)
     with pytest.raises(NumericCapabilityError, match="mission_scheduling.exact_search"):
         preflight_numeric_backend("rust", capability="mission_scheduling.exact_search")
@@ -81,10 +81,18 @@ def test_native_preflight_reports_missing_symbol_and_explicit_fallback(monkeypat
     assert fallback["selected_backend"] == "python"
 
 
+def test_previous_release_orbit_wheel_is_rejected_even_with_a_shared_symbol() -> None:
+    previous = SimpleNamespace(__version__="0.18.6", optical_pointing=lambda: None)
+    report = discover_native_symbols(("optical_pointing",), module=previous)
+    assert report["missing_symbols"] == []
+    assert report["version_compatible"] is False
+    assert report["status"] == "unavailable"
+
+
 def test_unregistered_native_symbol_preflight_is_compatibility_only(monkeypatch: pytest.MonkeyPatch) -> None:
     import sim.numeric_capabilities as capabilities
 
-    fake = SimpleNamespace(__version__="0.18.6", optical_pointing=lambda: None)
+    fake = SimpleNamespace(__version__="0.18.7", optical_pointing=lambda: None)
     monkeypatch.setattr(capabilities.importlib, "import_module", lambda _name: fake)
     report = discover_native_symbols(("optical_pointing",))
     assert report["status"] == "ready"

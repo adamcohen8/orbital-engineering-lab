@@ -22,6 +22,7 @@ from sim.flight_software import (
     CommandDisposition,
     GroundCommandKind,
     GroundCommandPayload,
+    GyroMeasurement,
     IdealWrenchCommand,
     InputEvent,
     InputKind,
@@ -32,6 +33,7 @@ from sim.flight_software import (
     PacketId,
     Quality,
     ReactionWheelTorqueCommand,
+    StarTrackerMeasurement,
     SunVectorMeasurement,
     TelemetryField,
     canonical_json_bytes,
@@ -302,6 +304,53 @@ def test_ideal_attitude_navigation_skips_unused_sensor_frame_rotation(
     solution = navigator.control_solution(clock(1))
 
     assert solution.attitude_quat_bn == (1.0, 0.0, 0.0, 0.0)
+
+
+def test_attitude_navigator_reuses_stable_sensor_transform(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = 0
+    original = attitude_v2.quaternion_to_dcm_bn
+
+    def count_transform(value: np.ndarray) -> np.ndarray:
+        nonlocal calls
+        calls += 1
+        return original(value)
+
+    monkeypatch.setattr(attitude_v2, "quaternion_to_dcm_bn", count_transform)
+    navigator = AttitudeNavigator(body_frame=BODY_FRAME, inertial_frame=INERTIAL_FRAME)
+    navigator.ingest((_measurement_event(0, 1, "gyro", GyroMeasurement((0.1, 0.2, 0.3))),))
+    navigator.ingest((_measurement_event(1, 2, "gyro", GyroMeasurement((0.2, 0.3, 0.4))),))
+    navigator.ingest((_measurement_event(2, 3, "gyro", StarTrackerMeasurement((1.0, 0.0, 0.0, 0.0))),))
+
+    assert calls == 1
+
+
+def test_attitude_navigator_does_not_cache_mutable_sensor_definitions() -> None:
+    quaternion = [1.0, 0.0, 0.0, 0.0]
+    scale = [1.0, 1.0, 1.0]
+    bias = [0.0, 0.0, 0.0]
+    navigator = AttitudeNavigator(
+        body_frame=BODY_FRAME,
+        inertial_frame=INERTIAL_FRAME,
+        mountings=(attitude_v2.SensorMounting("gyro", quaternion),),  # type: ignore[arg-type]
+        calibrations=(attitude_v2.SensorCalibration("gyro", scale, bias),),  # type: ignore[arg-type]
+    )
+    navigator.ingest((_measurement_event(0, 1, "gyro", GyroMeasurement((0.1, 0.2, 0.3))),))
+    quaternion[:] = [0.0, 1.0, 0.0, 0.0]
+    scale[:] = [2.0, 3.0, 4.0]
+    bias[:] = [0.01, 0.02, 0.03]
+    navigator.ingest((_measurement_event(1, 2, "gyro", GyroMeasurement((0.2, 0.3, 0.4))),))
+
+    expected = AttitudeNavigator(
+        body_frame=BODY_FRAME,
+        inertial_frame=INERTIAL_FRAME,
+        mountings=(attitude_v2.SensorMounting("gyro", quaternion),),  # type: ignore[arg-type]
+        calibrations=(attitude_v2.SensorCalibration("gyro", scale, bias),),  # type: ignore[arg-type]
+    )
+    expected.ingest((_measurement_event(1, 2, "gyro", GyroMeasurement((0.2, 0.3, 0.4))),))
+    assert (
+        navigator.control_solution(clock(2)).angular_rate_body_rad_s
+        == expected.control_solution(clock(2)).angular_rate_body_rad_s
+    )
 
 
 @pytest.mark.parametrize(

@@ -51,7 +51,7 @@ from sim.estimation.sequential_od import SequentialODConfig
 from sim.pro_slr_od import core as owner
 from sim.pro_slr_od.covariance_calibration import COMPONENT_NAMES, SlrPooledCovariance
 from sim.pro_slr_od.media import attach_slr_media_inputs
-from sim.pro_slr_od.timing import bind_precise_slr_epochs
+from sim.pro_slr_od.timing import bind_precise_slr_epochs, require_single_utc_offset
 from sim.slr_tracking import C_LIGHT_KM_S, slr_station_rotation
 from sim.utils.io import SafeReadError, read_regular_file_nofollow
 
@@ -579,6 +579,10 @@ def _observations(problem: Any) -> tuple[list[dict[str, Any]], list[dict[str, An
         raise PooledSlrOdError("CRD target differs from pooled SLR target")
     if any(item["reason"] != "missing_station_metadata" for item in adapted["omitted_sessions"]):
         raise PooledSlrOdError("unexpected SLR normal-point omission")
+    try:
+        require_single_utc_offset(packet, rows=adapted["measurement_rows"])
+    except ValueError as exc:
+        raise PooledSlrOdError(str(exc)) from exc
     rows = attach_slr_media_inputs(adapted["measurement_rows"], packet)
     rows, _ = bind_precise_slr_epochs(rows, [packet])
     for row in rows:

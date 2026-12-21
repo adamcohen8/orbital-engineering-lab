@@ -28,7 +28,7 @@ NATIVE_SYMBOL_CONTRACT_VERSION = "oel.numeric.symbol_presence.v1"
 # release line.  Individual contracts may require a newer wheel when a symbol
 # was added later; a generic symbol request never claims support below this
 # floor.
-NATIVE_COMPATIBILITY_FLOOR = "0.18.6"
+NATIVE_COMPATIBILITY_FLOOR = "0.18.7"
 
 
 class NumericCapabilityError(RuntimeError):

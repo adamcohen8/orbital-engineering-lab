@@ -1,0 +1,1031 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; script-src 'sha256-@SCRIPT@'; style-src 'sha256-@STYLE@'; base-uri 'none'; form-action 'none'; connect-src 'none'; object-src 'none'"
+  />
+  <title>OEL · Linked evidence</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: #f3f6f8;
+      --ink: #182c41;
+      --muted: #496275;
+      --paper: white;
+      --rule: #d9e2e9;
+      --accent: #076459;
+      --select: #ad2557;
+      --tint: #e5f4ef;
+    }
+    body.dark {
+      color-scheme: dark;
+      --bg: #0e1928;
+      --ink: #edf3fa;
+      --muted: #afc4d6;
+      --paper: #182639;
+      --rule: #344961;
+      --accent: #72decb;
+      --select: #ffd16c;
+      --tint: #214641;
+    }
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      font:
+        14px/1.42 system-ui,
+        sans-serif;
+      background: var(--bg);
+      color: var(--ink);
+      margin: 0;
+    }
+    main {
+      max-width: 1520px;
+      margin: auto;
+      padding: 24px 3.5%;
+    }
+    .embedded main {
+      padding: 10px;
+    }
+    header,
+    .line,
+    .tools,
+    footer,
+    .row {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 9px 14px;
+    }
+    header,
+    .line {
+      justify-content: space-between;
+    }
+    header {
+      margin-bottom: 16px;
+    }
+    h1,
+    h2,
+    p {
+      margin: 0;
+      overflow-wrap: anywhere;
+    }
+    h1 {
+      font-size: clamp(21px, 2.2vw, 30px);
+      letter-spacing: -0.035em;
+    }
+    h2 {
+      font-size: 16px;
+      font-weight: 650;
+    }
+    small,
+    .sub,
+    #message,
+    .axis,
+    caption {
+      color: var(--muted);
+      font-size: 13px;
+    }
+    .kicker {
+      color: var(--accent);
+      text-transform: uppercase;
+      font-size: 11px;
+      letter-spacing: 0.12em;
+      font-weight: 750;
+    }
+    button,
+    select,
+    input {
+      font: inherit;
+      border: 1px solid var(--rule);
+      border-radius: 6px;
+      background: var(--paper);
+      color: var(--ink);
+      padding: 7px 10px;
+      max-width: 100%;
+    }
+    input[type="range"] {
+      flex: 1;
+      min-width: 100px;
+      padding: 0;
+      accent-color: var(--accent);
+    }
+    button,
+    select,
+    summary {
+      cursor: pointer;
+    }
+    button:hover,
+    button[aria-pressed="true"] {
+      background: var(--tint);
+      border-color: var(--accent);
+    }
+    button:disabled {
+      opacity: 0.5;
+      cursor: auto;
+    }
+    .primary {
+      color: var(--paper);
+      background: var(--accent);
+      border-color: var(--accent);
+    }
+    .primary:hover {
+      color: var(--ink);
+    }
+    :focus-visible {
+      outline: 3px solid var(--select);
+      outline-offset: 3px;
+    }
+    section,
+    article,
+    details {
+      background: var(--paper);
+      border: 1px solid var(--rule);
+      border-radius: 10px;
+      min-width: 0;
+    }
+    section,
+    details {
+      padding: 13px 16px;
+      margin-bottom: 14px;
+    }
+    .metrics {
+      font-variant-numeric: tabular-nums;
+      font-size: 15px;
+    }
+    .metrics strong {
+      color: var(--select);
+    }
+    .tools {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid var(--rule);
+      gap: 8px 12px;
+    }
+    label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      color: var(--muted);
+      max-width: 100%;
+    }
+    #grid {
+      display: grid;
+      gap: 14px;
+      margin: 12px 0;
+    }
+    #grid.two {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    article {
+      padding: 14px 16px 10px;
+    }
+    svg {
+      width: 100%;
+      display: block;
+      max-height: 425px;
+      touch-action: none;
+      cursor: crosshair;
+      user-select: none;
+    }
+    svg text {
+      fill: var(--muted);
+      font-size: 12px;
+    }
+    svg .label {
+      fill: var(--ink);
+      font-size: 13px;
+      font-weight: 500;
+    }
+    svg .grid {
+      stroke: var(--rule);
+    }
+    svg .pick {
+      stroke: var(--select);
+      fill: none;
+      stroke-width: 2.5;
+    }
+    @media (max-width: 600px) {
+      svg text {
+        font-size: 16px;
+      }
+      svg .label {
+        font-size: 17px;
+      }
+    }
+    svg .brush {
+      stroke: var(--accent);
+      fill: var(--accent);
+      fill-opacity: 0.11;
+    }
+    .ledger {
+      max-height: 360px;
+      overflow: auto;
+    }
+    summary {
+      font-weight: 600;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    th,
+    td {
+      text-align: left;
+      padding: 7px;
+      border-bottom: 1px solid var(--rule);
+    }
+    th {
+      position: sticky;
+      top: 0;
+      background: var(--bg);
+    }
+    tr.chosen {
+      background: var(--tint);
+    }
+    #tip {
+      min-height: 23px;
+      font-size: 13px;
+      color: var(--accent);
+      font-weight: 550;
+      overflow-wrap: anywhere;
+    }
+    #message {
+      color: var(--select);
+      overflow-wrap: anywhere;
+    }
+    #clock {
+      font-weight: 650;
+    }
+    #legend button {
+      padding: 4px 9px;
+      font-size: 13px;
+    }
+    #legend svg {
+      display: inline-block;
+      width: 12px;
+      height: 12px;
+      vertical-align: middle;
+      margin-right: 5px;
+      cursor: pointer;
+    }
+    #legend button[aria-pressed="false"] {
+      text-decoration: line-through;
+      color: var(--muted);
+    }
+    footer {
+      padding-bottom: 15px;
+    }
+    footer label {
+      flex: 1;
+      min-width: 210px;
+    }
+    footer input {
+      flex: 1;
+      min-width: 0;
+    }
+    [hidden] {
+      display: none !important;
+    }
+    @media (max-width: 840px) {
+      #grid.two {
+        grid-template-columns: minmax(0, 1fr);
+      }
+      main {
+        padding: 14px;
+      }
+      article,
+      section {
+        padding: 11px;
+      }
+      .tools {
+        gap: 6px;
+      }
+      button,
+      select {
+        padding: 7px;
+      }
+      label {
+        flex-wrap: wrap;
+      }
+    }
+  </style>
+  <body class="@MODE@">
+    <main>
+      <header>
+        <div>
+          <div class="kicker">OEL &nbsp; / &nbsp; Exploratory evidence</div>
+          <h1 id="title"></h1>
+        </div>
+        <div class="row">
+          <button id="reset">Reset</button><button id="load">Load selection</button
+          ><input id="file" type="file" accept=".json" hidden />
+          <button id="save" class="primary">Export selection</button>
+        </div>
+      </header>
+      <section>
+        <div class="line">
+          <div class="metrics" id="counts" aria-live="polite"></div>
+          <div id="clock"></div>
+        </div>
+        <div id="time" class="row">
+          <button id="prev" aria-label="Previous tick">←</button
+          ><input type="range" min="0" step="1" id="slider" aria-label="Timeline" /><button
+            id="next"
+            aria-label="Next tick"
+          >
+            →
+          </button>
+        </div>
+        <div class="line sub"><span id="context"></span><span id="event"></span></div>
+        <div class="tools">
+          <label
+            >Drag
+            <select id="tool">
+              <option value="replace">Select</option>
+              <option value="intersect">Intersect</option>
+              <option value="union">Add</option>
+              <option value="zoom">Zoom</option>
+            </select></label
+          >
+          <label
+            >Display
+            <select id="mode">
+              <option value="original">Original</option>
+              <option value="selected">Selected only</option>
+            </select></label
+          >
+          <label
+            >Mean of
+            <select id="summary">
+              <option value="original">All filtered rows</option>
+              <option value="selected">Selected rows</option>
+            </select></label
+          >
+          <div class="row" id="filters"></div>
+          <button id="clear">Clear selection</button>
+        </div>
+      </section>
+      <div class="line">
+        <div class="row" id="legend"></div>
+        <span class="sub">Ring or shaded trace · selected &nbsp; Square · active epoch</span>
+      </div>
+      <div id="grid"></div>
+      <div id="tip" role="status">Drag across a chart or select an ID in the table.</div>
+      <details id="details">
+        <summary id="tableTitle">Evidence table</summary>
+        <div class="ledger">
+          <table>
+            <thead>
+              <tr>
+                <th>Selection</th>
+                <th>Layer</th>
+                <th id="key"></th>
+                <th>Row key</th>
+                <th>Coordinates</th>
+                <th>Interval</th>
+                <th>Fields</th>
+                <th>Weight</th>
+              </tr>
+            </thead>
+            <tbody id="body"></tbody>
+          </table>
+        </div>
+        <div class="row">
+          <button id="back">Previous page</button><span id="page"></span><button id="more">Next page</button>
+        </div>
+      </details>
+      <footer>
+        <label>Reason <input id="reason" maxlength="120" /></label
+        ><label>Annotation <input id="note" maxlength="120" placeholder="Optional note on the view" /></label>
+      </footer>
+      <p id="message" role="alert"></p>
+    </main>
+    <script type="application/json" id="evidence">
+      @MODEL@
+    </script>
+    <script>
+      "use strict";
+      (() => {
+        const $ = (id) => document.getElementById(id),
+          M = JSON.parse($("evidence").textContent);
+        const clone = structuredClone,
+          key = JSON.stringify,
+          unique = (a) => [...new Set(a)];
+        const flat = (f) => f.series.flat(),
+          ids = (rows) => unique(rows.map((p) => key(p.id)));
+        const check = (ok, msg = "Invalid linked action") => {
+          if (!ok) throw Error(msg);
+        };
+        const equal = (a, b) =>
+          a === b ||
+          !!(
+            a &&
+            b &&
+            typeof a === "object" &&
+            typeof b === "object" &&
+            Array.isArray(a) === Array.isArray(b) &&
+            Object.keys(a).length === Object.keys(b).length &&
+            Object.keys(a).every((k) => Object.hasOwn(b, k) && equal(a[k], b[k]))
+          );
+        const init = () => ({
+          index: 0,
+          ids: [],
+          where: {},
+          hidden: [],
+          zoom: {},
+          camera: {},
+          mode: "original",
+          summary: "original",
+          note: "",
+          reason: "Exploratory selection",
+        });
+        const validText = (x) =>
+          typeof x === "string" && x.trim() && x.length <= 120 && !/[\u0000-\u001f\u007f]/.test(x);
+        const pair = (x) => Array.isArray(x) && x.length === 2 && x.every(Number.isFinite) && x[0] < x[1];
+        const matches = (p, s) => Object.entries(s.where).every(([k, v]) => p.attrs[k] === v);
+        const xy = (p, s, panel) => (p.poses ? p.poses[s.camera[panel] ?? 0] : p.xy);
+        const fmt = (x) => Number(x.toPrecision(6)).toString();
+        function step(s, a) {
+          const f = M.frames[s.index],
+            op = a.op,
+            prior = new Set(s.ids.map(key)),
+            panel = a.panel;
+          if (Object.hasOwn(a, "reason") && !["select", "brush", "reset"].includes(op)) {
+            check(validText(a.reason));
+            a = { ...a };
+            delete a.reason;
+          }
+          const fields = (req = [], opt = []) =>
+            check(
+              req.every((k) => Object.hasOwn(a, k)) &&
+                Object.keys(a).every((k) => k === "op" || req.includes(k) || opt.includes(k)),
+            );
+          if (op === "reset") {
+            fields();
+            return init();
+          }
+          if (["brush", "zoom", "camera"].includes(op)) check(Object.hasOwn(M.panels, panel));
+          if (["brush", "zoom"].includes(op)) check(pair(a.x) && pair(a.y));
+          if (op === "select" || op === "brush") {
+            fields(op === "select" ? ["ids"] : ["panel", "x", "y"], ["combine", "reason"]);
+            let hit = new Set();
+            if (op === "select") {
+              check(Array.isArray(a.ids) && a.ids.length <= 10000);
+              const allowed = new Set(ids(flat(f).filter((p) => matches(p, s))));
+              a.ids.forEach((v) => {
+                const k = key(v);
+                check(!hit.has(k) && allowed.has(k), "Unknown, excluded or duplicate ID");
+                hit.add(k);
+              });
+            } else {
+              M.layers.forEach((layer, i) => {
+                if (layer.panel !== panel || s.hidden.includes(layer.id)) return;
+                for (const p of f.series[i]) {
+                  const q = xy(p, s, panel),
+                    k = key(p.id);
+                  if (
+                    q &&
+                    matches(p, s) &&
+                    (s.mode === "original" || prior.has(k)) &&
+                    q[0] >= a.x[0] &&
+                    q[0] <= a.x[1] &&
+                    q[1] >= a.y[0] &&
+                    q[1] <= a.y[1]
+                  )
+                    hit.add(k);
+                }
+              });
+            }
+            const combine = a.combine ?? "replace";
+            check(["union", "intersect", "replace"].includes(combine));
+            if (combine === "union") prior.forEach((k) => hit.add(k));
+            if (combine === "intersect")
+              hit.forEach((k) => {
+                if (!prior.has(k)) hit.delete(k);
+              });
+            s.ids = unique([...ids(flat(f)), ...prior])
+              .filter((k) => hit.has(k))
+              .map((v) => JSON.parse(v));
+            if (Object.hasOwn(a, "reason")) {
+              check(validText(a.reason));
+              s.reason = a.reason;
+            }
+          } else if (op === "filter") {
+            fields(["where"]);
+            check(
+              a.where &&
+                !Array.isArray(a.where) &&
+                typeof a.where === "object" &&
+                Object.entries(a.where).every(
+                  ([k, v]) => M.filters.includes(k) && (typeof v === "string" || Number.isFinite(v)),
+                ),
+            );
+            s.where = a.where;
+          } else if (op === "mode" || op === "summary") {
+            fields(["value"]);
+            check(["original", "selected"].includes(a.value));
+            s[op] = a.value;
+          } else if (op === "note" || op === "reason") {
+            fields(["text"]);
+            check(validText(a.text));
+            s[op] = a.text;
+          } else if (op === "seek") {
+            fields(["tick"]);
+            s.index = M.frames.findIndex((v) => v.tick === a.tick);
+            check(s.index >= 0, "No exact tick in this package");
+          } else if (op === "zoom") {
+            fields(["panel", "x", "y"]);
+            s.zoom[panel] = [a.x, a.y];
+          } else if (op === "camera") {
+            fields(["panel", "pose"]);
+            check(Number.isInteger(a.pose) && a.pose >= 0 && a.pose < M.panels[panel].poses);
+            s.camera[panel] = a.pose;
+          } else if (op === "legend") {
+            fields(["layer", "visible"]);
+            check(M.layers.some((l) => l.id === a.layer) && typeof a.visible === "boolean");
+            s.hidden = s.hidden.filter((v) => v !== a.layer);
+            if (!a.visible) s.hidden.push(a.layer);
+          } else throw Error("Unsupported action");
+          return s;
+        }
+        function record(state, actions) {
+          const f = M.frames[state.index],
+            rows = flat(f),
+            all = ids(rows),
+            avail = ids(rows.filter((p) => matches(p, state))),
+            chosen = new Set(state.ids.map(key));
+          const selected = avail.filter((k) => chosen.has(k)),
+            weights = new Map(rows.filter((p) => "weight" in p).map((p) => [key(p.id), p.weight]));
+          return {
+            schema: "oel.visualization.selection.v1",
+            disposition: "exploratory",
+            view_sha256: M.view_sha256,
+            sources: M.sources,
+            key: M.key,
+            tick: f.tick,
+            revision: f.revision,
+            actions,
+            state,
+            selected: selected.map((k) => JSON.parse(k)),
+            weights: weights.size ? selected.map((k) => weights.get(k)) : [],
+            denominator: all.length,
+            excluded: all.length - avail.length,
+            omitted: f.omitted,
+          };
+        }
+        let state = init(),
+          actions = [],
+          table = [],
+          page = 0;
+        function load(input) {
+          const r = clone(input);
+          check(
+            r.schema === "oel.visualization.selection.v1" &&
+              Array.isArray(r.actions) &&
+              r.actions.length <= 256 &&
+              r.view_sha256 === M.view_sha256,
+            "Stale selection",
+          );
+          const s = r.actions.reduce(step, init());
+          check(equal(r, record(s, r.actions)), "Selection does not match the source projection");
+          state = s;
+          actions = r.actions;
+          paint();
+          return snapshot();
+        }
+        const snapshot = () => clone(record(state, actions));
+        function dispatch(action) {
+          const a = clone(action);
+          check(actions.length < 256 || a.op === "reset", "Trace limit reached. Export and reset.");
+          const s = step(clone(state), a);
+          actions = a.op === "reset" ? [] : [...actions, a];
+          state = s;
+          paint();
+          return snapshot();
+        }
+        function safely(fn) {
+          try {
+            $("message").textContent = "";
+            return fn();
+          } catch (e) {
+            $("message").textContent = e.message;
+          }
+        }
+        const send = (a) => safely(() => dispatch(a));
+        function el(parent, tag, text, cls) {
+          const e = document.createElement(tag);
+          if (text != null) e.textContent = text;
+          if (cls) e.className = cls;
+          parent.append(e);
+          return e;
+        }
+        function svg(parent, tag, attrs, text) {
+          const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+          for (const [k, v] of Object.entries(attrs)) e.setAttribute(k, v);
+          if (text != null) e.textContent = text;
+          parent.append(e);
+          return e;
+        }
+        const coords = (p) => (p.xyz || p.xy || []).join(", ") || "Unavailable";
+        const extra = (p) =>
+          Object.entries(p.attrs)
+            .map(([k, v]) => k + " = " + v)
+            .concat(p.status || [], p.available_s == null ? [] : ["released " + p.available_s + " s"])
+            .join(" · ");
+        const describe = (l, p) =>
+          [
+            l.label,
+            p.id.join(" / "),
+            coords(p),
+            l.units.join(", "),
+            p.bounds?.join(" to "),
+            extra(p),
+            p.weight == null ? "" : "weight " + p.weight,
+          ]
+            .filter(Boolean)
+            .join("  ·  ");
+        function ledger() {
+          const body = $("body");
+          body.replaceChildren();
+          const start = page * 40;
+          $("tableTitle").textContent = "Evidence table  ·  " + table.length + " rows";
+          $("page").textContent =
+            (table.length ? start + 1 : 0) + "–" + Math.min(start + 40, table.length) + " of " + table.length;
+          $("back").disabled = page === 0;
+          $("more").disabled = start + 40 >= table.length;
+          table.slice(start, start + 40).forEach(([l, p, selected], i) => {
+            const row = el(body, "tr", null, selected ? "chosen" : "");
+            const button = el(el(row, "td"), "button", selected ? "Remove" : "Select");
+            button.setAttribute("aria-label", button.textContent + " " + p.id.join(" / "));
+            button.setAttribute("aria-pressed", String(selected));
+            button.onclick = () => {
+              const old = page;
+              send({
+                op: "select",
+                ids: selected ? snapshot().selected.filter((v) => key(v) !== key(p.id)) : [p.id],
+                combine: selected ? "replace" : "union",
+              });
+              page = Math.min(old, Math.max(0, Math.ceil(table.length / 40) - 1));
+              ledger();
+              body.querySelectorAll("button")[i]?.focus();
+            };
+            [
+              l.label,
+              p.id.join(" / "),
+              p.key.join(" / "),
+              coords(p) + "  (" + l.units.join(", ") + ")",
+              p.bounds?.join(" to ") || "—",
+              extra(p),
+              p.weight ?? "—",
+            ].forEach((v) => el(row, "td", v));
+          });
+        }
+        function chart(name, panel, f, chosen) {
+          const card = el($("grid"), "article"),
+            top = el(card, "div", null, "line");
+          el(top, "h2", panel.title + (panel.frame ? " · " + panel.frame : ""));
+          if (panel.poses) {
+            const num = state.camera[name] ?? 0;
+            const b = el(top, "button", "Rotate · " + (num + 1) + "/4");
+            b.onclick = () => send({ op: "camera", panel: name, pose: (num + 1) % 4 });
+          }
+          const plot = svg(card, "svg", {
+            viewBox: "0 0 550 312",
+            role: "img",
+            "aria-label": panel.title + " · values available in evidence table",
+          });
+          const [[xl, xh], [yl, yh]] = state.zoom[name] ?? panel.bounds;
+          let w = 446,
+            h = 232,
+            x0 = 75,
+            y0 = 22;
+          if (panel.frame) {
+            const scale = Math.min(w / (xh - xl), h / (yh - yl)),
+              nw = scale * (xh - xl),
+              nh = scale * (yh - yl);
+            x0 += (w - nw) / 2;
+            y0 += (h - nh) / 2;
+            w = nw;
+            h = nh;
+          }
+          const X = (x) => x0 + ((x - xl) * w) / (xh - xl),
+            Y = (y) => y0 + h - ((y - yl) * h) / (yh - yl);
+          const at = (x, y) => ({ x: X(x), y: Y(y) });
+          const line = (dest, x1, y1, x2, y2, attrs) => svg(dest, "line", { x1, y1, x2, y2, ...attrs });
+          function ticks(lo, hi, count) {
+            const target = (hi - lo) / count,
+              power = 10 ** Math.floor(Math.log10(target));
+            const step = [1, 2, 2.5, 5, 10].find((x) => x * power >= target) * power;
+            const start = Math.ceil(lo / step);
+            const result = [];
+            for (let i = 0; i < 12 && (start + i) * step <= hi; i++) result.push((start + i) * step);
+            return result;
+          }
+          for (const v of ticks(xl, xh, w > 240 ? 6 : 4)) {
+            const x = X(v);
+            line(plot, x, y0, x, y0 + h, { class: "grid" });
+            svg(plot, "text", { x, y: y0 + h + 18, "text-anchor": "middle" }, fmt(v));
+          }
+          for (const v of ticks(yl, yh, h > 95 ? 6 : 3)) {
+            const y = Y(v);
+            line(plot, x0, y, x0 + w, y, { class: "grid" });
+            svg(plot, "text", { x: x0 - 8, y: y + 4, "text-anchor": "end" }, fmt(v));
+          }
+          svg(
+            plot,
+            "text",
+            { x: x0 + w / 2, y: y0 + h + 41, "text-anchor": "middle", class: "label" },
+            panel.labels[0],
+          );
+          svg(
+            plot,
+            "text",
+            {
+              transform: "translate(15 " + (y0 + h / 2) + ") rotate(-90)",
+              "text-anchor": "middle",
+              class: "label",
+            },
+            panel.labels[1],
+          );
+          const clip = "plot" + Object.keys(M.panels).indexOf(name);
+          svg(svg(plot, "clipPath", { id: clip }), "rect", {
+            x: x0 - 5,
+            y: y0 - 5,
+            width: w + 10,
+            height: h + 10,
+          });
+          const g = svg(plot, "g", { "clip-path": "url(#" + clip + ")" }),
+            samples = [],
+            stats = [];
+          M.layers.forEach((l, i) => {
+            if (l.panel !== name || state.hidden.includes(l.id)) return;
+            if (l.cursor) {
+              const cursor = X(f.tick * l.cursor);
+              line(g, cursor, y0, cursor, y0 + h, {
+                stroke: "var(--select)",
+                "stroke-dasharray": "5 4",
+                "stroke-width": 1.5,
+              });
+            }
+            let last = null,
+              lastSelected = false,
+              sum = 0,
+              n = 0;
+            for (const p of f.series[i]) {
+              const q = xy(p, state, name),
+                selected = chosen.has(key(p.id));
+              if (!matches(p, state)) {
+                last = null;
+                continue;
+              }
+              if (q && (state.summary === "original" || selected)) {
+                sum += q[1];
+                n++;
+              }
+              if (state.mode === "selected" && !selected) {
+                last = null;
+                continue;
+              }
+              table.push([l, p, selected]);
+              if (!q) {
+                last = null;
+                continue;
+              }
+              const { x, y } = at(...q);
+              const highlight = selected && p.join && last && lastSelected;
+              if (highlight)
+                line(g, ...last, x, y, {
+                  stroke: "var(--select)",
+                  "stroke-width": l.width + 5,
+                  "stroke-opacity": 0.28,
+                });
+              if (p.join && last) line(g, ...last, x, y, { stroke: l.color, "stroke-width": l.width });
+              if (p.bounds)
+                line(g, x, Y(p.bounds[0]), x, Y(p.bounds[1]), { stroke: l.color, "stroke-width": l.width });
+              last = [x, y];
+              lastSelected = selected;
+              samples.push({ x, y, p, l, selected: selected && !highlight });
+            }
+            if (!panel.frame) stats.push(panel.labels[1] + " mean " + (n ? fmt(sum / n) : "—") + " · n = " + n);
+            if (l.interval)
+              stats.push(
+                [l.interval.kind.replaceAll("_", " "), l.interval.level, l.interval.definition]
+                  .filter(Boolean)
+                  .join(" · "),
+              );
+          });
+          for (const { x, y, l, p, selected } of samples) {
+            svg(g, "circle", { cx: x, cy: y, r: l.size * 0.85, fill: l.color });
+            if (selected) svg(g, "circle", { cx: x, cy: y, r: 6.5, class: "pick" });
+            if (p.active) svg(g, "rect", { x: x - 8, y: y - 8, width: 16, height: 16, class: "pick" });
+          }
+          if (!samples.length)
+            svg(plot, "text", { x: 290, y: 145, "text-anchor": "middle" }, "No visible samples");
+          const hint = el(
+            card,
+            "div",
+            stats.join("   /   ") || f.cameras[name]?.[state.camera[name] ?? 0]?.frame.origin,
+            "sub",
+          );
+          const caption = hint.textContent;
+          plot.onpointerleave = () => {
+            hint.textContent = caption;
+          };
+          let origin, brush;
+          const local = (e) =>
+            new DOMPoint(e.clientX, e.clientY).matrixTransform(plot.getScreenCTM().inverse());
+          function nearest(v) {
+            let result = null,
+              d = 14;
+            for (const p of samples) {
+              const t = Math.hypot(p.x - v.x, p.y - v.y);
+              if (t < d) {
+                result = p;
+                d = t;
+              }
+            }
+            return result;
+          }
+          plot.onpointerdown = (e) => {
+            if (e.button !== 0) return;
+            origin = local(e);
+            plot.setPointerCapture(e.pointerId);
+            brush = svg(plot, "rect", { class: "brush" });
+          };
+          plot.onpointermove = (e) => {
+            const p = local(e),
+              hit = nearest(p);
+            if (!origin) {
+              hint.textContent = hit ? describe(hit.l, hit.p) : caption;
+              return;
+            }
+            const box = {
+              x: Math.min(origin.x, p.x),
+              y: Math.min(origin.y, p.y),
+              width: Math.abs(origin.x - p.x),
+              height: Math.abs(origin.y - p.y),
+            };
+            for (const [k, v] of Object.entries(box)) brush.setAttribute(k, v);
+          };
+          plot.onpointercancel = () => {
+            origin = null;
+            brush?.remove();
+          };
+          plot.onpointerup = (e) => {
+            if (!origin) return;
+            const from = origin,
+              to = local(e),
+              mode = $("tool").value;
+            origin = null;
+            brush.remove();
+            if (Math.hypot(to.x - from.x, to.y - from.y) < 4) {
+              const hit = nearest(to);
+              if (hit) {
+                send({ op: "select", ids: [hit.p.id], combine: mode === "zoom" ? "replace" : mode });
+                $("tip").textContent = describe(hit.l, hit.p);
+              }
+              return;
+            }
+            const x = [from.x, to.x].map((v) => xl + ((v - x0) * (xh - xl)) / w).sort((a, b) => a - b);
+            const y = [from.y, to.y].map((v) => yh - ((v - y0) * (yh - yl)) / h).sort((a, b) => a - b);
+            if (pair(x) && pair(y))
+              send(
+                mode === "zoom"
+                  ? { op: "zoom", panel: name, x, y }
+                  : { op: "brush", panel: name, x, y, combine: mode },
+              );
+          };
+        }
+        function paint() {
+          const r = snapshot(),
+            f = M.frames[state.index],
+            chosen = new Set(state.ids.map(key));
+          $("title").textContent = M.title;
+          $("clock").textContent = f.heading[0];
+          $("context").textContent = [
+            f.heading[1],
+            ...Object.entries(state.where).map(([k, v]) => k + " = " + v),
+          ].join("  ·  ");
+          $("event").textContent = [f.event, state.note].filter(Boolean).join(" · ");
+          $("counts").replaceChildren();
+          el($("counts"), "strong", r.selected.length + " selected");
+          $("counts").append(
+            "  /  " +
+              r.denominator +
+              (r.denominator === 1 ? " ID   ·   " : " IDs   ·   ") +
+              r.excluded +
+              " excluded" +
+              (r.omitted ? "   ·   " + r.omitted + " omitted marks" : ""),
+          );
+          $("time").hidden = M.frames.length === 1;
+          $("slider").max = M.frames.length - 1;
+          $("slider").value = state.index;
+          $("prev").disabled = state.index === 0;
+          $("next").disabled = state.index === M.frames.length - 1;
+          $("mode").value = state.mode;
+          $("summary").value = state.summary;
+          $("reason").value = state.reason;
+          $("note").value = state.note;
+          $("key").textContent = M.key.join(" / ");
+          $("filters").replaceChildren();
+          for (const k of M.filters) {
+            const sel = el(el($("filters"), "label", k), "select");
+            sel.add(new Option("All", ""));
+            const vals = unique(
+              flat(f)
+                .map((p) => p.attrs[k])
+                .concat(Object.hasOwn(state.where, k) ? [state.where[k]] : []),
+            );
+            vals.forEach((v) => sel.add(new Option(String(v), key(v))));
+            sel.value = key(state.where[k]) ?? "";
+            sel.onchange = () => {
+              let where = { ...state.where };
+              if (sel.value) where[k] = JSON.parse(sel.value);
+              else delete where[k];
+              send({ op: "filter", where });
+            };
+          }
+          $("legend").replaceChildren();
+          for (const l of M.layers) {
+            const b = el($("legend"), "button");
+            svg(svg(b, "svg", { viewBox: "0 0 10 10" }), "circle", { cx: 5, cy: 5, r: 4, fill: l.color });
+            b.append(l.label);
+            b.setAttribute("aria-pressed", String(!state.hidden.includes(l.id)));
+            b.onclick = () => send({ op: "legend", layer: l.id, visible: state.hidden.includes(l.id) });
+          }
+          $("grid").replaceChildren();
+          $("grid").classList.toggle("two", M.columns === 2);
+          $("tip").textContent = r.selected.length
+            ? "Selected · " +
+              r.selected
+                .slice(0, 10)
+                .map((i) => i.join(" / "))
+                .join(", ") +
+              (r.selected.length > 10 ? " …" : "")
+            : "Drag across a chart or select an ID in the table.";
+          page = 0;
+          table = [];
+          for (const [name, panel] of Object.entries(M.panels)) chart(name, panel, f, chosen);
+          ledger();
+        }
+        function seekIndex(i) {
+          if (i >= 0 && i < M.frames.length) send({ op: "seek", tick: M.frames[i].tick });
+        }
+        $("slider").onchange = (e) => seekIndex(Number(e.target.value));
+        $("next").onclick = () => seekIndex(state.index + 1);
+        $("prev").onclick = () => seekIndex(state.index - 1);
+        $("back").onclick = () => {
+          page--;
+          ledger();
+        };
+        $("more").onclick = () => {
+          page++;
+          ledger();
+        };
+        $("clear").onclick = () => send({ op: "select", ids: [] });
+        $("reset").onclick = () => {
+          $("tool").value = "replace";
+          send({ op: "reset" });
+        };
+        for (const op of ["mode", "summary"]) $(op).onchange = (e) => send({ op, value: e.target.value });
+        for (const op of ["reason", "note"]) $(op).onchange = (e) => send({ op, text: e.target.value });
+        $("load").onclick = () => $("file").click();
+        $("file").onchange = async (e) => {
+          const f = e.target.files[0];
+          e.target.value = "";
+          if (!f) return;
+          if (f.size > 16777216) {
+            $("message").textContent = "Selection is too large";
+            return;
+          }
+          const text = await f.text();
+          safely(() => load(JSON.parse(text)));
+        };
+        $("save").onclick = () => {
+          const url = URL.createObjectURL(new Blob([key(snapshot())], { type: "application/json" })),
+            a = document.createElement("a");
+          a.href = url;
+          a.download = "selection.json";
+          a.click();
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+        };
+        document.body.classList.toggle("dark", M.theme === "dark");
+        window.OELView = Object.freeze({
+          version: 1,
+          load,
+          dispatch,
+          select: (ids) => dispatch({ op: "select", ids }),
+          seek: (tick) => dispatch({ op: "seek", tick }),
+          export: snapshot,
+        });
+        load(M.initial);
+      })();
+    </script>
+  </body>
+</html>

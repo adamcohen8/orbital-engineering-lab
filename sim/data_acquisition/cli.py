@@ -22,6 +22,29 @@ def parser():
     root.add_argument("--offline", action="store_true")
     commands = root.add_subparsers(dest="command", required=True)
     commands.add_parser("providers")
+    sub = commands.add_parser("contributions", help="Offline station manifest inspection")
+    sub.add_argument("directories", nargs="+")
+    optical = commands.add_parser("optical", help="SatNOGS Optical station-night bundles")
+    operations = optical.add_subparsers(dest="operation", required=True)
+    for name in ("inventory", "plan", "fetch", "inspect"):
+        sub = operations.add_parser(name)
+        sub.add_argument("directory", help="one local directory per generation")
+        if name == "inventory":
+            sub.add_argument("--offset", type=int, default=0)
+            sub.add_argument("--limit", type=int, default=25)
+        else:
+            sub.add_argument("--session", required=True)
+            sub.add_argument("--manifest-sha256", required=name != "plan")
+        if name in ("plan", "fetch"):
+            sub.add_argument("--max-bytes", type=int, default=128 * 1024**2)
+        if name == "inspect":
+            sub.add_argument("--station", type=int)
+            sub.add_argument("--track", type=int)
+            sub.add_argument("--objects", type=int, nargs="+", default=[])
+            sub.add_argument("--ledger", help="new JSONL file for selected rows and dispositions")
+            sub.add_argument("--extended", action="store_true", help="Include optional timing, reduction and photometry columns")
+            sub.add_argument("--cross-check", action="store_true", help="audit IOD and optical TDM")
+
     sub = commands.add_parser("schema")
     sub.add_argument("kind", choices=["request", "receipt"])
     for name in ("plan", "fetch"):
@@ -74,8 +97,21 @@ def parser():
 
 
 def dispatch(args, service):
+    if args.command == "contributions":
+        from .contributions import inspect_contributions
+        return inspect_contributions(args.directories)
     if args.command == "providers":
         return describe_providers()
+    if args.command == "optical":
+        archive = service.optical(args.directory, offline=args.offline)
+        if args.operation == "inventory":
+            return archive.inventory(offset=args.offset, limit=args.limit, fetch=True)
+        if args.operation in ("plan", "fetch"):
+            method = archive.plan if args.operation == "plan" else archive.acquire
+            return method(args.session, args.manifest_sha256, max_bytes=args.max_bytes)
+        return archive.inspect(args.session, args.manifest_sha256, station=args.station,
+                               track=args.track, objects=args.objects, ledger=args.ledger,
+                               cross_check=args.cross_check, extended=args.extended)
     if args.command == "schema":
         from importlib.resources import files
 

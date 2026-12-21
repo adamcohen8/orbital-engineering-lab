@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 
 _ENVIRONMENT_FIELDS = {
-    "de440_coeff_path", "de440_eop_path", "density_eop_path", "drag_eop_path",
+    "de440_coeff_path", "de440_planets_path", "de440_eop_path", "density_eop_path", "drag_eop_path",
     "harris_priester_coeff_path", "hp_coeff_path", "jacchia70_sw_path",
     "jb2006_ap_path", "jb2006_sol_path", "jb2008_dtc_path", "jb2008_sol_path",
     "msis86_sw_path", "msis_sw_path", "nrlmsise00_sw_path", "spherical_harmonics_eop_path",

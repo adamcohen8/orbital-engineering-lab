@@ -35,6 +35,10 @@ class MagnetorquerBdotController(Controller):
         )
         self.gain = require_finite_scalar(self.gain, "gain")
         self.max_torque_nm = require_finite_scalar(self.max_torque_nm, "max_torque_nm", allow_positive_inf=True)
+        if self.gain < 0.0:
+            raise ValueError("gain must be non-negative.")
+        if self.max_torque_nm < 0.0:
+            raise ValueError("max_torque_nm must be non-negative.")
 
     def act(self, belief: StateBelief, t_s: float, budget_ms: float) -> Command:
         i0, i1 = self.angular_rate_slice

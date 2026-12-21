@@ -2,7 +2,7 @@
 
 use crate::{
     harmonics::HarmonicTerms,
-    precision_plan::{PrecisionForce, PrecisionStage, STAGE_WIDTH},
+    precision_plan::{PrecisionForce, PrecisionStage, OCEAN, SOLID, STAGE_WIDTH},
     zonal,
 };
 
@@ -69,7 +69,7 @@ impl ForcePlan {
             return Err("shadow model must be 0, 1, 2, or 3");
         }
         for &code in &self.codes {
-            if !(HARMONICS..=crate::precision_plan::ECOM2).contains(&code) {
+            if !(HARMONICS..=crate::precision_plan::PLANETS).contains(&code) {
                 return Err("unsupported Rust force code");
             }
             if code == HARMONICS && self.harmonics.is_none() {
@@ -107,6 +107,17 @@ impl ForcePlan {
         command: [f64; 3],
         mass_kg: f64,
     ) -> Result<[f64; 3], String> {
+        self.acceleration_prepared(state, stage, command, mass_kg, false)
+    }
+
+    fn acceleration_prepared(
+        &self,
+        state: [f64; 6],
+        stage: &StageInputs,
+        command: [f64; 3],
+        mass_kg: f64,
+        uniform_b: bool,
+    ) -> Result<[f64; 3], String> {
         if stage.precision.len() != self.precision.len() {
             return Err("precision stage count does not match force plan".into());
         }
@@ -123,8 +134,15 @@ impl ForcePlan {
             scale * r[1] + command[1],
             scale * r[2] + command[2],
         ];
-        for &code in &self.codes {
+        let mut codes = self.codes.iter();
+        while let Some(&code) = codes.next() {
             let part = match code {
+                HARMONICS if uniform_b => self.harmonics.as_ref().unwrap().evaluate::<true>(
+                    r,
+                    stage.rotation,
+                    self.scalars[14],
+                    self.scalars[1],
+                ),
                 HARMONICS => self.harmonics.as_ref().unwrap().acceleration_eci(
                     r,
                     stage.rotation,
@@ -146,8 +164,29 @@ impl ForcePlan {
                 // reserved for a harmonic model's coefficient-set mu and
                 // may intentionally differ from the central mu in slot 0.
                 J2..=J4 => zonal::component(code - 4, r, self.scalars[0]),
-                crate::precision_plan::RADIATION..=crate::precision_plan::ECOM2 => {
+                crate::precision_plan::RADIATION..=crate::precision_plan::PLANETS => {
                     let index = precision_index;
+                    // Only fuse adjacent tides. If either input is invalid, let
+                    // the individual kernels report errors in original order.
+                    if matches!(code, OCEAN | SOLID)
+                        && matches!(codes.as_slice().first().copied(), Some(OCEAN | SOLID))
+                    {
+                        if let Ok(Some(parts)) = PrecisionForce::tide_pair(
+                            &self.precision[index..],
+                            &stage.precision[index..],
+                            r,
+                            self.scalars[0],
+                        ) {
+                            for part in parts {
+                                for axis in 0..3 {
+                                    total[axis] += part[axis];
+                                }
+                            }
+                            precision_index += 2;
+                            codes.next();
+                            continue;
+                        }
+                    }
                     precision_index += 1;
                     self.precision[index].acceleration(
                         state,
@@ -172,7 +211,17 @@ impl ForcePlan {
         stage: &StageInputs,
         command: [f64; 3],
     ) -> Result<[f64; 6], String> {
-        let a = self.acceleration(state, stage, command)?;
+        self.derivative_prepared(state, stage, command, false)
+    }
+
+    pub(crate) fn derivative_prepared(
+        &self,
+        state: [f64; 6],
+        stage: &StageInputs,
+        command: [f64; 3],
+        uniform_b: bool,
+    ) -> Result<[f64; 6], String> {
+        let a = self.acceleration_prepared(state, stage, command, self.scalars[2], uniform_b)?;
         Ok([state[3], state[4], state[5], a[0], a[1], a[2]])
     }
 }

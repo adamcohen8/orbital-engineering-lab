@@ -91,7 +91,27 @@ def test_positive_subnanosecond_duration_executes_a_step(tmp_path: Path) -> None
 
     np.testing.assert_array_equal(result.time_s, np.array([0.0, duration_s]))
     assert result.num_steps == 2
+    # The flight-software adapter uses integer nanosecond ticks, but the
+    # owner timeline still accepts a positive sub-nanosecond interval.  The
+    # physical truth must reach the owner endpoint instead of remaining at
+    # the pre-step timestamp when both runtime ticks round to zero.
+    assert session._engine is not None
+    assert session._engine.agents["probe"].truth.t_s == duration_s
     assert session.done is True
+
+
+def test_nonintegral_nanosecond_endpoint_does_not_round_physics_time(tmp_path: Path) -> None:
+    duration_s = 1.6e-9
+    session = SimulationSession.from_config(_config(tmp_path, duration_s=duration_s, dt_s=duration_s))
+
+    result = session.run()
+
+    np.testing.assert_array_equal(result.time_s, np.array([0.0, duration_s]))
+    assert session._engine is not None
+    # Runtime release boundaries are integer nanoseconds, but the dynamics
+    # owner must consume the exact final owner interval rather than the rounded
+    # two-nanosecond runtime span.
+    assert session._engine.agents["probe"].truth.t_s == duration_s
 
 
 def test_owner_preserves_cadence_and_shortens_nonintegral_final_step(tmp_path: Path) -> None:

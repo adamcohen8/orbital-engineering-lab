@@ -31,7 +31,9 @@ OGP-only configuration described below.
 The public crate compiles the same authoritative `rust/oel-orbit/src/ogp.rs`
 and shared Python bindings as the full native build. It includes the pinned
 MIT-licensed SGP4 dependency, its license, patch notes and upstream hashes. It
-exposes only scalar and batch OGP propagation. It does not expose ONP kernels,
+exposes scalar and batch OGP propagation and [fixed-epoch sensitivity
+histories](ogp-reference-accuracy.md#batched-sensitivity-histories).
+It does not expose ONP kernels,
 OD observation fitting, Scale screening or campaign entry points. The existing
 full native core keeps its reviewed public source surface. A compatible
 installed `oel_rust_orbit` wheel also works.

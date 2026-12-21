@@ -194,6 +194,23 @@ def test_import_preserves_uncalibrated_covariance_without_claiming_simulator_use
     assert source["full_ephemeris_replayed"] is False
 
 
+def test_direct_oem_validation_wraps_malformed_covariance_values() -> None:
+    message = read_oem_kvn(REFERENCE)
+    segment = message.segments[0]
+    broken = replace(
+        message,
+        segments=(
+            replace(
+                segment,
+                covariances=(OemCovariance(epoch=segment.states[0].epoch, matrix=(("not-a-number",),)),),
+            ),
+        ),
+    )
+
+    with pytest.raises(CcsdsOemError, match="finite 6x6 matrix"):
+        serialize_oem_kvn(broken)
+
+
 def test_non_profile_frame_remains_inspectable_but_is_not_importable() -> None:
     message = read_oem_kvn(REFERENCE)
     metadata = message.segments[0].metadata

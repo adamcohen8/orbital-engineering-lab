@@ -118,6 +118,32 @@ def test_repeated_epoch_conversions_use_bounded_pure_function_caches() -> None:
     assert frame_time_module._tai_minus_utc_cached.cache_info().hits == 1
 
 
+def test_gcrf_frame_bias_is_cached_and_immutable(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sim.dynamics.orbit.frame_time as frame_time_module
+
+    frame_time_module._gcrf_to_eme2000_rotation.cache_clear()
+    original_bp06 = frame_time_module.erfa.bp06
+    calls = 0
+
+    def counted_bp06(*args):
+        nonlocal calls
+        calls += 1
+        return original_bp06(*args)
+
+    monkeypatch.setattr(frame_time_module.erfa, "bp06", counted_bp06)
+    try:
+        first = frame_time_module._gcrf_to_eme2000_rotation()
+        second = frame_time_module._gcrf_to_eme2000_rotation()
+
+        assert calls == 1
+        assert first is second
+        assert not first.flags.writeable
+        with pytest.raises(ValueError):
+            first[0, 0] = first[0, 0]
+    finally:
+        frame_time_module._gcrf_to_eme2000_rotation.cache_clear()
+
+
 def test_frame_names_reject_generic_or_unvalidated_aliases() -> None:
     assert normalize_canonical_frame("OEL/ECI/J2000") is CanonicalFrame.EME2000
     assert normalize_canonical_frame("OEL/ECEF/IAU76_80_EOP") is CanonicalFrame.ITRF

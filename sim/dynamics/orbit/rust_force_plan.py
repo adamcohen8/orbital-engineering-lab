@@ -31,7 +31,13 @@ from sim.dynamics.orbit.environment import (
     SUN_RADIUS_KM,
     srp_pressure_n_m2,
 )
-from sim.dynamics.orbit.epoch import AU_KM, resolve_sun_moon_positions, resolve_time_dependent_env
+from sim.dynamics.orbit.epoch import (
+    AU_KM,
+    resolve_body_position_eci_km,
+    resolve_sun_moon_positions,
+    resolve_sun_position_eci_km,
+    resolve_time_dependent_env,
+)
 from sim.dynamics.orbit.frames import (
     FRAME_MODEL_IAU76_80_EOP,
     FrameContext,
@@ -122,6 +128,20 @@ def native_force_plan_codes(propagator, env):
     return codes
 
 
+def _unchanged_harmonics(terms, snapshot):
+    # Check the actual scalar objects retained in the signature. This catches
+    # edits to the list or its terms, including replacement of +0.0 by -0.0.
+    if len(terms) != len(snapshot):
+        return False
+    for term, (_, scalars) in zip(terms, snapshot):
+        if (type(term) is not SphericalHarmonicTerm
+                or term.n is not scalars[0][1] or term.m is not scalars[1][1]
+                or term.c_nm is not scalars[2][1] or term.s_nm is not scalars[3][1]
+                or term.normalized is not scalars[4][1]):
+            return False
+    return True
+
+
 def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None:
     """Bind speculative passive rows to all built-in numeric inputs.
 
@@ -164,6 +184,17 @@ def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None
         if isinstance(value, np.generic):
             return value.item()
         if isinstance(value, (tuple, list)):
+            if (_STANDARD_HARMONIC_FIELDS and type(value) in (tuple, list) and value
+                    and type(value[0]) is SphericalHarmonicTerm):
+                cached = getattr(propagator, "_rust_term_snapshot", None)
+                if cached is not None and _unchanged_harmonics(value, cached):
+                    return cached
+                snapshot = tuple(frozen(item) for item in value)
+                if all(type(t) is SphericalHarmonicTerm and type(t.n) is int and type(t.m) is int
+                       and type(t.c_nm) is float and type(t.s_nm) is float and type(t.normalized) is bool
+                       for t in value):
+                    propagator._rust_term_snapshot = snapshot
+                return snapshot
             return tuple(frozen(item) for item in value)
         if isinstance(value, dict):
             return tuple(sorted((str(key), frozen(item)) for key, item in value.items()))
@@ -224,6 +255,8 @@ class HistoryResources:
     """Guard one synchronous history. Never put this object in a cached plan."""
 
     def __init__(self):
+        self.grid = None
+        self.fixed_grid = None
         self.versions = None
         self.files = {}
         self.bound = False
@@ -265,7 +298,7 @@ class HistoryResources:
 def _table_signature(values) -> tuple:
     array = np.asarray(values)
     # The harmonic and nutation tables repeatedly use these exact native
-    # dtypes. Reuse only their labels, never the bytes or content digest.
+    # dtypes. Avoid formatting the same dtype label on each call.
     dtype = array.dtype
     if dtype is _FLOAT64:
         label = _FLOAT64_LABEL
@@ -274,6 +307,46 @@ def _table_signature(values) -> tuple:
     else:
         label = str(dtype)
     return (array.shape, label, hashlib.sha256(array.tobytes()).hexdigest())
+
+
+_TABLE_SIGNATURE_CACHE_MIN_BYTES = 4096
+
+
+def _cached_table_signature(propagator, index, values) -> tuple:
+    """Return an exact table signature with a cheap mutation guard.
+
+    ``make_plan`` recreates flattened views of the same harmonic arrays for
+    each mechanical interval.  Hashing those tables on every call was a
+    measurable part of active coupled propagation.  Keep the previous bytes
+    for each table slot and compare the current bytes exactly.  A changed
+    shape, dtype, or any element rebuilds the digest and replaces the snapshot.
+    The cache is bounded by the fixed number of tables and retains no array
+    objects or data pointers.
+
+    This is an invalidation optimization only.  It never treats object
+    identity or an array length as proof that contents are unchanged.
+    """
+    array = np.asarray(values)
+    if array.nbytes < _TABLE_SIGNATURE_CACHE_MIN_BYTES:
+        return _table_signature(array)
+    try:
+        raw = array.tobytes()
+    except (TypeError, ValueError):
+        return _table_signature(array)
+    dtype = array.dtype
+    label = _FLOAT64_LABEL if dtype is _FLOAT64 else _INT64_LABEL if dtype is _INT64 else str(dtype)
+    cache = getattr(propagator, "_rust_table_signature_cache", None)
+    if cache is None:
+        cache = []
+        propagator._rust_table_signature_cache = cache
+    while len(cache) <= index:
+        cache.append(None)
+    entry = cache[index]
+    if entry is not None and entry[0] == array.shape and entry[1] == label and entry[2] == raw:
+        return entry[3]
+    signature = (array.shape, label, hashlib.sha256(raw).hexdigest())
+    cache[index] = (array.shape, label, raw, signature)
+    return signature
 
 
 def _configure_native_environment_context(propagator, env: dict, *, need_de440: bool):
@@ -326,7 +399,7 @@ def _configure_native_environment_context(propagator, env: dict, *, need_de440: 
 
 
 def _native_force_context(propagator, codes, scalars, shadow, dims, tables, ctx=None):
-    table_signature = tuple(_table_signature(table) for table in tables)
+    table_signature = tuple(_cached_table_signature(propagator, index, table) for index, table in enumerate(tables))
     from sim.dynamics.orbit.rust_precision_force_plan import precision_code, precision_signature, specifications
     precision_key = tuple(precision_signature(plugin, ctx) for plugin in propagator.plugins if precision_code(plugin) is not None) if ctx is not None else ()
     key = (precision_key, tuple(codes), tuple(float(value) for value in scalars), int(shadow), tuple(dims), table_signature)
@@ -341,7 +414,9 @@ def _native_force_context(propagator, codes, scalars, shadow, dims, tables, ctx=
 
 
 def _prepared_frame(propagator, env, model_key, path_key, native_context):
-    context = FrameContext(
+    # Look up standard scalar inputs before constructing and validating
+    # another FrameContext. Resource freshness still belongs to refresh().
+    inputs = dict(
         model=env.get(model_key, "simple"), jd_utc_start=env.get("jd_utc_start"),
         eop_path=env.get(path_key), eop_extrapolation=env.get("eop_extrapolation", "error") or "error",
         tt_minus_utc_s=69.184 if env.get("tt_minus_utc_s") is None else float(env["tt_minus_utc_s"]),
@@ -349,14 +424,22 @@ def _prepared_frame(propagator, env, model_key, path_key, native_context):
         dat_s=env.get("dat_s"), ddpsi_rad=float(env.get("ddpsi_rad", 0.0) or 0.0),
         ddeps_rad=float(env.get("ddeps_rad", 0.0) or 0.0), source="rust_onp",
     )
+    # Nonstandard values can have mutable conversions or comparison
+    # operators. Validate and normalize those through the original owner.
+    context = None
+    if (type(inputs["model"]) is str and type(inputs["eop_extrapolation"]) is str
+            and all(v is None or type(v) in (str, int, float) for v in inputs.values())):
+        key = (tuple(inputs.values()), id(native_context))
+    else:
+        context = FrameContext(**inputs)
+        key = (context, id(native_context))
     cache = getattr(propagator, "_rust_prepared_frame_cache", None)
     if cache is None:
         cache = {}
         propagator._rust_prepared_frame_cache = cache
-    key = (context, id(native_context))
     prepared = cache.get(key)
     if prepared is None:
-        prepared = PreparedFrameEvaluator(context, native_context)
+        prepared = PreparedFrameEvaluator(context if context is not None else FrameContext(**inputs), native_context)
         cache[key] = prepared
         while len(cache) > 8:
             cache.pop(next(iter(cache)))
@@ -444,7 +527,16 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
         and not callable(env.get("ephemeris_callable"))
         and not any(key in env for key in ("sun_pos_eci_km", "sun_ephemeris_time_s", "sun_ephemeris_eci_km"))
     )
-    need_de440 = (has_bodies or need_solar_time) and ephemeris_mode in {"de440", "hpop_de440", "de440_hpop"}
+    de440_mode = ephemeris_mode in {"de440", "hpop_de440", "de440_hpop"}
+    tide_bodies = False
+    # A drag-only solar projection uses the base context's metre-first
+    # arithmetic. Do not replace that vector with a precision-only one.
+    if history is not None and de440_mode and 11 in codes and not has_bodies and 2 not in codes:
+        from sim.acceleration.settings import acceleration_enabled_from_mode
+        from sim.dynamics.orbit.rust_precision_force_plan import needs_tide_bodies
+
+        tide_bodies = acceleration_enabled_from_mode() and needs_tide_bodies(propagator.plugins, env)
+    need_de440 = (has_bodies or need_solar_time or tide_bodies) and de440_mode
     need_native_frame = bool(
         (1 in codes and normalize_frame_model(env.get("spherical_harmonics_frame_model", "simple")) == FRAME_MODEL_IAU76_80_EOP)
         or (2 in codes and any(normalize_frame_model(model) == FRAME_MODEL_IAU76_80_EOP for model in (
@@ -528,8 +620,16 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
         if has_bodies:
             stage_env = stage_env_cache.get(stage_time)
             if stage_env is None:
+                needs_sun_for_stage = any(code in (3, 4) for code in codes) or need_solar_time
                 stage_env = resolve_time_dependent_env(
-                    native_env, float(stage_time), cache_override=propagator._builtin_time_env_cache,
+                    native_env,
+                    float(stage_time),
+                    cache_override=propagator._builtin_time_env_cache,
+                    required_bodies=(
+                        None if 5 in codes and needs_sun_for_stage
+                        else "moon" if 5 in codes
+                        else "sun"
+                    ),
                 )
                 stage_env_cache[stage_time] = stage_env
                 while len(stage_env_cache) > 8:
@@ -574,9 +674,14 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
         sun = stage_env.get("sun_pos_eci_km")
         moon = stage_env.get("moon_pos_eci_km")
         if ((3 in codes or 4 in codes) and sun is None) or (5 in codes and moon is None):
-            resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, stage_time)
-            sun = resolved_sun if sun is None else sun
-            moon = resolved_moon if moon is None else moon
+            if 5 in codes and (3 in codes or 4 in codes):
+                resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, stage_time)
+                sun = resolved_sun if sun is None else sun
+                moon = resolved_moon if moon is None else moon
+            elif 3 in codes or 4 in codes:
+                sun = resolve_sun_position_eci_km(stage_env, stage_time)
+            elif 5 in codes:
+                moon = resolve_body_position_eci_km("moon", stage_env, stage_time)
         if sun is not None:
             result[13:16] = np.asarray(sun, dtype=float).reshape(3).tolist()
         if moon is not None:
@@ -592,7 +697,7 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
     try:
         native_stage = try_native_stage_context(
             propagator, codes, scalars, env, native_env, native_environment_context,
-            harmonic_frame, drag_frame, density_frame, de440_path, stage_inputs, history,
+            harmonic_frame, drag_frame, density_frame, de440_path, stage_inputs, history, tide_bodies=tide_bodies,
         )
     except (TypeError, ValueError):
         # Unsupported snapshot metadata retains the reference adapter and its
@@ -603,6 +708,7 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
         return codes, scalars, shadow, dims, tables, wrap_stages(
             native_stage if native_stage is not None else stage_inputs, propagator.plugins,
             native_env if history is not None and history.spice is not None else env, ctx,
+            tide_bodies=tide_bodies and native_stage is not None,
             history=history if history is not None and history.bound else None,
             immutable_resources=(tuple(eop_paths)+((str(de440_path),) if de440_path else ())
                                  if native_stage is not None and 2 not in codes

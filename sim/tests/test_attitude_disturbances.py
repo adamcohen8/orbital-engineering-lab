@@ -177,6 +177,72 @@ class TestAttitudeDisturbances(unittest.TestCase):
         tau = model.total_torque_body_nm(state)
         self.assertGreater(np.linalg.norm(tau), 0.0)
 
+    def test_direction_only_srp_uses_config_direction_for_torque_and_shadow(self):
+        state = StateTruth(
+            position_eci_km=np.array([7000.0, 0.0, 0.0]),
+            velocity_eci_km_s=np.array([0.0, 7.5, 0.0]),
+            attitude_quat_bn=np.array([1.0, 0.0, 0.0, 0.0]),
+            angular_rate_body_rad_s=np.zeros(3),
+            mass_kg=100.0,
+            t_s=0.0,
+        )
+        model = DisturbanceTorqueModel(
+            mu_km3_s2=398600.4418,
+            inertia_kg_m2=np.eye(3),
+            config=DisturbanceTorqueConfig(
+                use_gravity_gradient=False,
+                use_magnetic=False,
+                use_drag=False,
+                use_srp=True,
+                srp_area_m2=2.0,
+                srp_cr=1.0,
+                srp_cp_offset_body_m=np.array([0.0, 0.0, 1.0]),
+                sun_dir_eci=np.array([-1.0, 0.0, 0.0]),
+                numeric_backend="python",
+            ),
+        )
+
+        # The spacecraft is behind Earth relative to a Sun at -X.  A
+        # direction-only config must therefore be eclipsed, rather than using
+        # the resolver's historical +X fallback.
+        np.testing.assert_allclose(model.total_torque_body_nm(state), np.zeros(3), atol=1.0e-15)
+
+    def test_sequential_srp_preserves_configured_direction(self):
+        inertia = np.eye(3)
+        state = StateTruth(
+            position_eci_km=np.array([7000.0, 0.0, 0.0]),
+            velocity_eci_km_s=np.array([0.0, 7.5, 0.0]),
+            attitude_quat_bn=np.array([1.0, 0.0, 0.0, 0.0]),
+            angular_rate_body_rad_s=np.zeros(3),
+            mass_kg=100.0,
+            t_s=0.0,
+        )
+        config = DisturbanceTorqueConfig(
+            use_gravity_gradient=False,
+            use_magnetic=False,
+            use_drag=False,
+            use_srp=True,
+            srp_area_m2=2.0,
+            srp_cr=1.0,
+            srp_cp_offset_body_m=np.array([0.0, 0.0, 1.0]),
+            sun_dir_eci=np.array([0.0, 1.0, 0.0]),
+            numeric_backend="python",
+        )
+        dynamics = OrbitalAttitudeDynamics(
+            mu_km3_s2=398600.4418,
+            inertia_kg_m2=inertia,
+            disturbance_model=DisturbanceTorqueModel(398600.4418, inertia, config),
+            orbit_substep_s=10.0,
+            attitude_substep_s=10.0,
+            acceleration_mode="off",
+            attitude_numeric_backend="python",
+        )
+
+        result = dynamics.step(state, Command.zero(), {}, dt_s=1.0)
+
+        self.assertGreater(float(result.angular_rate_body_rad_s[0]), 0.0)
+        self.assertLess(abs(float(result.angular_rate_body_rad_s[1])), 1.0e-8)
+
     def test_magnetic_dipole_field_has_leo_order_of_magnitude(self):
         inertia = np.diag([120.0, 100.0, 80.0])
         state = StateTruth(

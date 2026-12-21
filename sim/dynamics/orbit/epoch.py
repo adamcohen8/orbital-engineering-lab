@@ -324,6 +324,18 @@ def _sampled_ephemeris_position(body: str, env: dict, t_s: float) -> np.ndarray 
     return np.array([np.interp(float(t_s), tt, rr[:, j]) for j in range(3)], dtype=float)
 
 
+def _fallback_sun_position(env: dict) -> np.ndarray:
+    """Place a direction-only Sun at one AU when no ephemeris is available."""
+    key = "sun_dir_eci_unit" if "sun_dir_eci_unit" in env else "sun_dir_eci"
+    if key in env:
+        direction = _validated_position_vector(env[key], key)
+        scale = float(np.max(np.abs(direction)))
+        if scale > 0.0:
+            direction /= scale
+            return (direction / np.linalg.norm(direction)) * AU_KM
+    return np.array([AU_KM, 0.0, 0.0], dtype=float)
+
+
 def resolve_sun_position_eci_km(env: dict, t_s: float) -> np.ndarray:
     """Resolve only the Sun vector, honoring sampled, explicit, then provider inputs.
 
@@ -342,7 +354,7 @@ def resolve_sun_position_eci_km(env: dict, t_s: float) -> np.ndarray:
 
     jd = resolved_jd_utc(env=env, t_s=t_s)
     if jd is None:
-        return np.array([AU_KM, 0.0, 0.0], dtype=float)
+        return _fallback_sun_position(env)
 
     eph_callable = env.get("ephemeris_callable", None)
     if callable(eph_callable):
@@ -389,6 +401,64 @@ def resolve_sun_position_eci_km(env: dict, t_s: float) -> np.ndarray:
     return _validated_position_vector(sun, "sun_pos_eci_km")
 
 
+def _resolve_moon_position_eci_km(env: dict, t_s: float) -> np.ndarray:
+    """Resolve only the Moon vector without inspecting Sun histories."""
+    t_s = _validated_elapsed_seconds(t_s)
+    moon = _sampled_ephemeris_position("moon", env, t_s)
+    if moon is None and "moon_pos_eci_km" in env:
+        moon = _validated_position_vector(env["moon_pos_eci_km"], "moon_pos_eci_km")
+    if moon is not None:
+        return moon
+
+    jd = resolved_jd_utc(env=env, t_s=t_s)
+    if jd is None:
+        return np.array([384400.0, 0.0, 0.0], dtype=float)
+
+    eph_callable = env.get("ephemeris_callable", None)
+    if callable(eph_callable):
+        out = eph_callable(float(jd), env)
+        if isinstance(out, dict) and "moon_pos_eci_km" in out:
+            return _validated_position_vector(out["moon_pos_eci_km"], "moon_pos_eci_km")
+
+    mode = str(env.get("ephemeris_mode", "analytic_enhanced")).lower()
+    if mode in ("de440_hpop", "hpop_de440", "de440"):
+        from sim.acceleration.settings import acceleration_enabled_from_mode
+        from sim.dynamics.orbit.de440_hpop import (
+            hpop_de440_positions_km,
+            hpop_de440_sun_moon_positions_km,
+        )
+
+        if acceleration_enabled_from_mode():
+            _sun, moon = hpop_de440_sun_moon_positions_km(jd, env)
+        else:
+            moon = hpop_de440_positions_km(jd, env)["moon"]
+        return _validated_position_vector(moon, "moon_pos_eci_km")
+    if mode in ("spice", "spiceypy"):
+        spice_pair_callable = env.get("spice_ephemeris_callable", None)
+        spice_body_callable = env.get("spice_body_ephemeris_callable", None)
+        if callable(spice_body_callable) or not callable(spice_pair_callable):
+            from sim.dynamics.orbit.spice import spice_body_position_eci_km
+
+            moon = spice_body_position_eci_km("moon", jd, env)
+        else:
+            out = spice_pair_callable(float(jd), env)
+            if not isinstance(out, dict) or "moon_pos_eci_km" not in out:
+                raise RuntimeError(
+                    "spice_ephemeris_callable must return a dict containing 'moon_pos_eci_km'."
+                )
+            moon = out["moon_pos_eci_km"]
+        return _validated_position_vector(moon, "moon_pos_eci_km")
+    if mode in ("analytic_simple", "simple"):
+        _sun, moon = _analytic_sun_moon_positions(float(jd), True)
+        return _validated_position_vector(moon, "moon_pos_eci_km")
+    if mode in ("analytic_enhanced", "enhanced", ""):
+        _sun, moon = _analytic_sun_moon_positions(float(jd), False)
+        return _validated_position_vector(moon, "moon_pos_eci_km")
+    raise ValueError(
+        "ephemeris_mode must be one of: analytic_enhanced, analytic_simple, de440, hpop_de440, de440_hpop, spice, spiceypy."
+    )
+
+
 def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.ndarray]:
     """
     Resolve Sun and Moon inertial position vectors (km) using explicit env values,
@@ -406,7 +476,7 @@ def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.nd
 
     jd = resolved_jd_utc(env=env, t_s=t_s)
     if jd is None:
-        sun = sun_explicit if sun_explicit is not None else np.array([AU_KM, 0.0, 0.0], dtype=float)
+        sun = sun_explicit if sun_explicit is not None else _fallback_sun_position(env)
         moon = moon_explicit if moon_explicit is not None else np.array([384400.0, 0.0, 0.0], dtype=float)
         return sun, moon
 
@@ -467,9 +537,10 @@ def resolve_body_position_eci_km(body_name: str, env: dict, t_s: float) -> np.nd
                 return sampled
         return _validated_position_vector(env[key], key)
 
-    if name in ("sun", "moon"):
-        sun, moon = resolve_sun_moon_positions(env, t_s)
-        return sun if name == "sun" else moon
+    if name == "moon":
+        return _resolve_moon_position_eci_km(env, t_s)
+    if name == "sun":
+        return resolve_sun_position_eci_km(env, t_s)
 
     jd = resolved_jd_utc(env=env, t_s=t_s)
     if jd is None:
@@ -547,19 +618,47 @@ def resolved_jd_utc(env: dict, t_s: float) -> float | None:
     return None
 
 
+def _requested_ephemeris_bodies(required_bodies: tuple[str, ...] | str | None) -> tuple[str, ...]:
+    """Normalize the optional body subset used by stage preparation."""
+    if required_bodies is None:
+        return ("sun", "moon")
+    if isinstance(required_bodies, str):
+        values = (required_bodies,)
+    else:
+        try:
+            values = tuple(required_bodies)
+        except TypeError as exc:
+            raise ValueError("required_bodies must contain only 'sun' and/or 'moon'.") from exc
+    normalized = tuple(dict.fromkeys(str(value).strip().lower() for value in values))
+    if any(value not in {"sun", "moon"} for value in normalized):
+        raise ValueError("required_bodies must contain only 'sun' and/or 'moon'.")
+    return tuple(value for value in ("sun", "moon") if value in normalized)
+
+
 def resolve_time_dependent_env(
     env: dict,
     t_s: float,
     *,
     cache_override: dict[tuple, dict[str, np.ndarray]] | None = None,
+    required_bodies: tuple[str, ...] | str | None = None,
 ) -> dict:
+    """Resolve stage environment fields for the requested ephemeris bodies.
+
+    The default preserves the paired Sun/Moon contract.  Stage owners may
+    request only the Sun so an unrelated Moon history cannot gate a Sun-only
+    force; a real Moon consumer must retain the default paired request.
+    """
     t_s = _validated_elapsed_seconds(t_s)
+    requested_bodies = _requested_ephemeris_bodies(required_bodies)
+    sun_only = requested_bodies == ("sun",)
+    moon_only = requested_bodies == ("moon",)
+    paired = requested_bodies == ("sun", "moon")
     out = dict(env)
     out["sim_t_s"] = t_s
     jd = resolved_jd_utc(env=out, t_s=t_s)
     if jd is None:
         # Sampled histories are in elapsed seconds and need no absolute epoch.
-        for body in ("sun", "moon"):
+        for body in requested_bodies:
             if f"{body}_ephemeris_time_s" in out or f"{body}_ephemeris_eci_km" in out:
                 sampled = _sampled_ephemeris_position(body, out, t_s)
                 out[f"{body}_pos_eci_km"] = sampled
@@ -569,6 +668,8 @@ def resolve_time_dependent_env(
                         out["sun_dir_eci"] = sampled / norm
         return out
     out["jd_utc"] = float(jd)
+    if not requested_bodies:
+        return out
 
     mode = str(out.get("ephemeris_mode", "analytic_enhanced")).lower()
     cache = cache_override if cache_override is not None else out.get(TIME_DEPENDENT_ENV_CACHE_KEY)
@@ -613,8 +714,10 @@ def resolve_time_dependent_env(
                 None if eop_resource in (None, "") else _resource_signature(eop_resource),
                 out.get("de440_tai_utc_s"),
             )
+            if not paired:
+                cache_key += (requested_bodies,)
         else:
-            cache_key = (mode, float(jd))
+            cache_key = (mode, float(jd), requested_bodies) if not paired else (mode, float(jd))
         additions = cache.get(cache_key)
         if isinstance(additions, dict):
             # A force model may modify its stage-local copy.
@@ -638,18 +741,37 @@ def resolve_time_dependent_env(
         "external",
         "callable",
     ):
-        sun, moon = resolve_sun_moon_positions(out, t_s)
-        computed_additions: dict[str, np.ndarray] = {}
-        if "sun_pos_eci_km" not in out or "sun_ephemeris_time_s" in out:
-            out["sun_pos_eci_km"] = sun
-            computed_additions["sun_pos_eci_km"] = sun
-        if "moon_pos_eci_km" not in out or "moon_ephemeris_time_s" in out:
-            out["moon_pos_eci_km"] = moon
-            computed_additions["moon_pos_eci_km"] = moon
-        s_norm = float(np.linalg.norm(sun))
-        if s_norm > 0.0 and "sun_dir_eci" not in out:
-            out["sun_dir_eci"] = sun / s_norm
-            computed_additions["sun_dir_eci"] = out["sun_dir_eci"]
+        if sun_only:
+            sun = resolve_sun_position_eci_km(out, t_s)
+            if "sun_pos_eci_km" not in out or "sun_ephemeris_time_s" in out:
+                out["sun_pos_eci_km"] = sun
+                computed_additions = {"sun_pos_eci_km": sun}
+            else:
+                computed_additions = {}
+            s_norm = float(np.linalg.norm(sun))
+            if s_norm > 0.0 and "sun_dir_eci" not in out:
+                out["sun_dir_eci"] = sun / s_norm
+                computed_additions["sun_dir_eci"] = out["sun_dir_eci"]
+        elif moon_only:
+            moon = _resolve_moon_position_eci_km(out, t_s)
+            if "moon_pos_eci_km" not in out or "moon_ephemeris_time_s" in out:
+                out["moon_pos_eci_km"] = moon
+                computed_additions = {"moon_pos_eci_km": moon}
+            else:
+                computed_additions = {}
+        else:
+            sun, moon = resolve_sun_moon_positions(out, t_s)
+            computed_additions = {}
+            if "sun_pos_eci_km" not in out or "sun_ephemeris_time_s" in out:
+                out["sun_pos_eci_km"] = sun
+                computed_additions["sun_pos_eci_km"] = sun
+            if "moon_pos_eci_km" not in out or "moon_ephemeris_time_s" in out:
+                out["moon_pos_eci_km"] = moon
+                computed_additions["moon_pos_eci_km"] = moon
+            s_norm = float(np.linalg.norm(sun))
+            if s_norm > 0.0 and "sun_dir_eci" not in out:
+                out["sun_dir_eci"] = sun / s_norm
+                computed_additions["sun_dir_eci"] = out["sun_dir_eci"]
         if cacheable_ephemeris and cache_key is not None:
             # Keep an independent, read-only snapshot in the shared cache.
             # The returned environment remains writable, while cache hits

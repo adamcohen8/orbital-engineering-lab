@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import re
 import shutil
 import stat
 import uuid
@@ -40,8 +41,40 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+# Source checkouts declare X.Y.Z.devN. Keep these identities out of the
+# shared release, channel and managed-installation version grammar.
+_NUMBER = r"(?:0|[1-9][0-9]*)"
+_DEVELOPMENT_VERSION = re.compile(rf"({_NUMBER}\.{_NUMBER}\.{_NUMBER})\.dev{_NUMBER}")
+
+
+def _development_core(version: str) -> str | None:
+    match = _DEVELOPMENT_VERSION.fullmatch(version)
+    return match[1] if match else None
+
+
+def _workspace_version(value: Any, *, label: str) -> str:
+    if isinstance(value, str) and _development_core(value):
+        return value
+    return validate_version(value, label=label)
+
+
+def _workspace_satisfies(version: str, requirement: str) -> bool:
+    core = _development_core(version)
+    if core is None or requirement in ("", "*"):
+        return version_satisfies(version, requirement)
+    # Numeric bounds use the same dotted core as preview/build labels.
+    # A source pin must name the entire identity, even for dev0.
+    for clause in map(str.strip, requirement.split(",")):
+        if clause.startswith(("<", ">")):
+            if not version_satisfies(core, clause):
+                return False
+        elif clause and clause.removeprefix("==").strip() != version:
+            return False
+    return True
+
+
 def _default_engine_requirement(version: str) -> str:
-    parts = version_tuple(version)
+    parts = version_tuple(_development_core(version) or version)
     if len(parts) < 2:
         return f"=={version}"
     return f">={parts[0]}.{parts[1]},<{parts[0]}.{parts[1] + 3}"
@@ -128,13 +161,13 @@ def validate_workspace_manifest(value: Mapping[str, Any], *, root: str | Path) -
     policy = value["policy"]
     if not all(isinstance(item, Mapping) for item in (engine, contracts, paths, dependencies, policy)):
         raise ContractError("Workspace engine, contracts, paths, dependencies, and policy must be objects.")
-    locked_version = validate_version(engine.get("locked_version"), label="engine.locked_version")
-    created_with = validate_version(value["created_with"], label="created_with")
+    locked_version = _workspace_version(engine.get("locked_version"), label="engine.locked_version")
+    created_with = _workspace_version(value["created_with"], label="created_with")
     channel = engine.get("channel", "stable")
     if not isinstance(channel, str) or channel not in {"stable", "preview"}:
         raise ContractError("Workspace engine.channel must be 'stable' or 'preview'.")
     requirement = str(engine.get("requirement", f"=={locked_version}") or "").strip()
-    if not version_satisfies(locked_version, requirement):
+    if not _workspace_satisfies(locked_version, requirement):
         raise ContractError(f"Locked engine {locked_version} does not satisfy engine.requirement {requirement!r}.")
     resolved_paths: dict[str, str] = {}
     legacy_paths: dict[str, str] = {}
@@ -221,7 +254,7 @@ def init_workspace(
     if root.exists() and (not root.is_dir() or any(root.iterdir())):
         raise FileExistsError(f"Refusing to initialize a non-empty workspace: {root}")
     version = engine_version or source_project_version() or installed_project_version() or "0.0.0"
-    validate_version(version, label="engine version")
+    _workspace_version(version, label="engine version")
     identifier = _workspace_identifier(root, workspace_id)
     manifest = {
         "schema_version": WORKSPACE_SCHEMA,
@@ -373,9 +406,9 @@ def audit_workspace(
     workspace = load_workspace(value)
     issues: list[dict[str, Any]] = []
     configs: list[dict[str, Any]] = []
-    target = validate_version(target_version, label="target version")
+    target = _workspace_version(target_version, label="target version")
     requirement = workspace["engine"]["requirement"]
-    if not version_satisfies(target, requirement):
+    if not _workspace_satisfies(target, requirement):
         issues.append(
             {
                 "code": "engine_requirement",

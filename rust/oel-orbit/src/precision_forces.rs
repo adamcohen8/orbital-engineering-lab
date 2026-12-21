@@ -8,6 +8,105 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+// A single bounded sequence per model. Slots predict access order only.
+// Both the immutable source table and every epoch input must match by bit.
+// Replacing a table detaches live readers via identity, so even concurrent
+// propagators can never consume another model's rows.
+// Rows grow on demand. Across both model caches the maximum payload
+// is 110 MiB (440 bytes of waves and 200 bytes of positions per slot).
+pub(crate) const EPOCH_CAPACITY: usize = 176 * 1024;
+pub(crate) struct EpochRows<K, V> {
+    identity: Arc<()>,
+    source: Vec<u64>,
+    blocks: Vec<Vec<(K, V)>>,
+}
+
+impl<K: Copy + Eq, V: Copy> EpochRows<K, V> {
+    const BLOCK: usize = 256;
+
+    pub(crate) fn bind(
+        cache: &'static OnceLock<Mutex<Self>>,
+        source: Vec<u64>,
+    ) -> EpochReader<K, V> {
+        let slot = cache.get_or_init(|| {
+            Mutex::new(Self {
+                identity: Arc::new(()),
+                source: Vec::new(),
+                blocks: Vec::new(),
+            })
+        });
+        let mut guard = slot.lock().unwrap();
+        if guard.source != source {
+            guard.identity = Arc::new(());
+            guard.source = source;
+            guard.blocks.clear();
+        }
+        EpochReader {
+            identity: guard.identity.clone(),
+            slot,
+        }
+    }
+}
+
+pub(crate) struct EpochReader<K: 'static, V: 'static> {
+    identity: Arc<()>,
+    slot: &'static Mutex<EpochRows<K, V>>,
+}
+
+impl<K: Copy + Eq, V: Copy> EpochReader<K, V> {
+    pub(crate) fn read(&self, i: usize, key: K) -> Option<V> {
+        let guard = self.slot.lock().ok()?;
+        if !Arc::ptr_eq(&guard.identity, &self.identity) {
+            return None;
+        }
+        let n = EpochRows::<K, V>::BLOCK;
+        let (stored, value) = guard.blocks.get(i / n)?.get(i % n)?;
+        (*stored == key).then_some(*value)
+    }
+
+    pub(crate) fn store(&self, i: usize, key: K, value: V) {
+        if i >= EPOCH_CAPACITY {
+            return;
+        }
+        let n = EpochRows::<K, V>::BLOCK;
+        let Ok(mut guard) = self.slot.lock() else {
+            return;
+        };
+        if !Arc::ptr_eq(&guard.identity, &self.identity) {
+            return;
+        }
+        if i / n == guard.blocks.len() && i % n == 0 {
+            guard.blocks.push(Vec::with_capacity(n));
+        }
+        if let Some(block) = guard.blocks.get_mut(i / n) {
+            if i % n == block.len() {
+                block.push((key, value));
+            } else if i % n < block.len() {
+                block[i % n] = (key, value);
+            }
+        }
+    }
+}
+
+#[test]
+fn epoch_slots_require_source_identity_and_exact_key() {
+    static MODEL: OnceLock<Mutex<EpochRows<u64, u64>>> = OnceLock::new();
+    let old = EpochRows::bind(&MODEL, vec![0]);
+    let repeat = EpochRows::bind(&MODEL, vec![0]);
+    for i in 0..513 {
+        old.store(i, i as u64, i as u64 + 1);
+        assert_eq!(repeat.read(i, i as u64), Some(i as u64 + 1));
+        assert_eq!(repeat.read(i, i as u64 + 1), None);
+    }
+    let changed = EpochRows::bind(&MODEL, vec![(-0.0_f64).to_bits()]);
+    assert_eq!(changed.read(0, 0), None);
+    old.store(0, 0, 10);
+    assert_eq!(changed.read(0, 0), None);
+    changed.store(0, 0, 20);
+    assert_eq!(old.read(0, 0), None);
+    assert_eq!(changed.read(0, 0), Some(20));
+}
+
 const DAY_S: f64 = 86_400.0;
 const SPEED_OF_LIGHT_KM_S: f64 = 299_792.458;
 pub(crate) const AU_KM: f64 = 149_597_870.7;
@@ -216,10 +315,11 @@ fn solid_harmonics_into(
             let current = index(m + 1, m);
             let prior = index(m, m);
             let factor = (2 * m + 1) as f64;
-            h[current] = h[prior].scale(factor * z);
+            let factor_z = factor * z;
+            h[current] = h[prior].scale(factor_z);
             g[current] = [
-                g[prior][0].scale(factor * z),
-                g[prior][1].scale(factor * z),
+                g[prior][0].scale(factor_z),
+                g[prior][1].scale(factor_z),
                 g[prior][2].add(h[prior]).scale(factor),
             ];
         }
@@ -228,16 +328,18 @@ fn solid_harmonics_into(
             let prior = index(n - 1, m);
             let prior_two = index(n - 2, m);
             let denominator = (n - m) as f64;
-            let first = h[prior].scale((2 * n - 1) as f64 * z);
-            let second = h[prior_two].scale((n + m - 1) as f64 * r2);
+            let z_factor = (2 * n - 1) as f64 * z;
+            let r_factor = (n + m - 1) as f64 * r2;
+            let first = h[prior].scale(z_factor);
+            let second = h[prior_two].scale(r_factor);
             h[current] = first.sub(second).scale(1.0 / denominator);
             let mut gradient = [Complex::default(); 3];
             for axis in 0..3 {
                 let z_term = g[prior][axis]
-                    .scale((2 * n - 1) as f64 * z)
+                    .scale(z_factor)
                     .add(h[prior].scale((2 * n - 1) as f64 * if axis == 2 { 1.0 } else { 0.0 }));
                 let r_term = g[prior_two][axis]
-                    .scale((n + m - 1) as f64 * r2)
+                    .scale(r_factor)
                     .add(h[prior_two].scale((n + m - 1) as f64 * 2.0 * position[axis]));
                 gradient[axis] = z_term.sub(r_term).scale(1.0 / denominator);
             }
@@ -268,59 +370,56 @@ pub fn tidal_acceleration_fixed(
     mu_km3_s2: f64,
     reference_radius_km: f64,
 ) -> Result<[f64; 3], String> {
+    let field = (degree, c_nm, s_nm, reference_radius_km);
+    Ok(tidal_accelerations_fixed(position_km, mu_km3_s2, [field])?[0])
+}
+
+/// Each field retains its degree, reference radius and independent summation.
+/// Only the normalized Cartesian basis at this particular position is shared.
+pub(crate) fn tidal_accelerations_fixed<const N: usize>(
+    position_km: [f64; 3],
+    mu_km3_s2: f64,
+    fields: [(usize, &[f64], &[f64], f64); N],
+) -> Result<[[f64; 3]; N], String> {
     finite_vector(position_km, "spacecraft position")?;
-    let coefficient_count = degree
-        .checked_add(1)
-        .and_then(|side| side.checked_mul(side));
-    if coefficient_count != Some(c_nm.len()) || s_nm.len() != c_nm.len() {
-        return Err("tidal coefficient dimensions are invalid".to_owned());
-    }
-    if !c_nm.iter().chain(s_nm).all(|value| value.is_finite())
-        || ![mu_km3_s2, reference_radius_km]
-            .iter()
-            .all(|value| value.is_finite())
-        || mu_km3_s2 <= 0.0
-        || reference_radius_km <= 0.0
-    {
-        return Err("tidal parameters must be finite with positive mu and radius".to_owned());
+    let mut basis_degree = 0;
+    for &(degree, c_nm, s_nm, reference_radius_km) in &fields {
+        let coefficient_count = degree
+            .checked_add(1)
+            .and_then(|side| side.checked_mul(side));
+        if coefficient_count != Some(c_nm.len()) || s_nm.len() != c_nm.len() {
+            return Err("tidal coefficient dimensions are invalid".to_owned());
+        }
+        if !c_nm.iter().chain(s_nm).all(|value| value.is_finite())
+            || ![mu_km3_s2, reference_radius_km]
+                .iter()
+                .all(|value| value.is_finite())
+            || mu_km3_s2 <= 0.0
+            || reference_radius_km <= 0.0
+        {
+            return Err("tidal parameters must be finite with positive mu and radius".to_owned());
+        }
+        basis_degree = basis_degree.max(degree);
     }
     let radius = norm(position_km);
     if radius <= 0.0 {
         return Err("tidal acceleration requires a positive radius".to_owned());
     }
     let unit_position = std::array::from_fn(|axis| position_km[axis] / radius);
-    // Common solid/ocean degrees avoid allocating scratch on every force call.
-    // Larger and arbitrary degrees retain dynamically sized scratch.
-    if degree <= 6 {
-        let mut h = [Complex::default(); 49];
-        let mut g = [[Complex::default(); 3]; 49];
-        solid_harmonics_into(unit_position, degree, &mut h, &mut g);
-        return Ok(tidal_gradient_sum(
-            position_km,
-            radius,
-            c_nm,
-            s_nm,
-            degree,
-            mu_km3_s2,
-            reference_radius_km,
-            &h,
-            &g,
-        ));
+    let evaluate = |h: &mut [Complex], g: &mut [[Complex; 3]]| {
+        solid_harmonics_into(unit_position, basis_degree, h, g);
+        fields.map(|(degree, c, s, reference)| {
+            tidal_gradient_sum(
+                position_km, radius, c, s, degree, mu_km3_s2, reference, basis_degree, h, g,
+            )
+        })
+    };
+    if basis_degree <= 6 {
+        Ok(evaluate(&mut [Complex::default(); 49], &mut [[Complex::default(); 3]; 49]))
+    } else {
+        let count = (basis_degree + 1).pow(2);
+        Ok(evaluate(&mut vec![Complex::default(); count], &mut vec![[Complex::default(); 3]; count]))
     }
-    let mut h = vec![Complex::default(); c_nm.len()];
-    let mut g = vec![[Complex::default(); 3]; c_nm.len()];
-    solid_harmonics_into(unit_position, degree, &mut h, &mut g);
-    Ok(tidal_gradient_sum(
-        position_km,
-        radius,
-        c_nm,
-        s_nm,
-        degree,
-        mu_km3_s2,
-        reference_radius_km,
-        &h,
-        &g,
-    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -332,6 +431,7 @@ fn tidal_gradient_sum(
     degree: usize,
     mu_km3_s2: f64,
     reference_radius_km: f64,
+    basis_degree: usize,
     h: &[Complex],
     g: &[[Complex; 3]],
 ) -> [f64; 3] {
@@ -339,11 +439,17 @@ fn tidal_gradient_sum(
     let mut acceleration = [0.0; 3];
     for n in 2..=degree {
         let scale = mu_km3_s2 / radius.powi(2) * (reference_radius_km / radius).powi(n as i32);
+        // The radial factor is common to all orders of this degree.
+        let radial_scale = [
+            (2 * n + 1) as f64 * position_km[0] / radius,
+            (2 * n + 1) as f64 * position_km[1] / radius,
+            (2 * n + 1) as f64 * position_km[2] / radius,
+        ];
         for m in 0..=n {
             let idx = index(n, m);
+            let basis = n * (basis_degree + 1) + m;
             for axis in 0..3 {
-                let gradient =
-                    g[idx][axis].sub(h[idx].scale((2 * n + 1) as f64 * position_km[axis] / radius));
+                let gradient = g[basis][axis].sub(h[basis].scale(radial_scale[axis]));
                 acceleration[axis] += scale * (c_nm[idx] * gradient.re + s_nm[idx] * gradient.im);
             }
         }

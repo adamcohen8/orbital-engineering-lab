@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 import yaml
 
+import sim.performance.suite as performance_suite
 from sim.performance import load_performance_manifest, physics_payload_hash, run_performance_suite
 from sim.performance.suite import (
     _deterministic_payload,
@@ -153,6 +154,27 @@ def test_ogp_performance_cases_override_compatibility_fsw_with_trajectory_only(t
         assert runtime_object.flight_software is None
         assert "trajectory_only" in case.tags
         assert case.checks[f"summary.object_runtime_profiles.{object_id}"] == {"equals": "trajectory_only"}
+
+
+def test_performance_case_config_falls_back_to_installed_resource(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = next(case for case in load_performance_manifest().cases if case.name == "zonal_rk4_accelerated")
+    packaged = tmp_path / "share" / "oel" / "configs" / "performance" / "zonal_rk4.yaml"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_text("scenario_name: packaged_fixture\n", encoding="utf-8")
+    checkout = tmp_path / "checkout"
+
+    monkeypatch.setattr(performance_suite, "REPO_ROOT", checkout)
+
+    def resolve_resource(*parts: str) -> Path:
+        assert parts == ("configs", "performance", "zonal_rk4.yaml")
+        return packaged
+
+    from sim.installation import resources
+
+    monkeypatch.setattr(resources, "resource_path", resolve_resource)
+    assert performance_suite._case_config_path(case) == packaged
 
 
 def test_drag_model_cases_share_one_two_body_fixture() -> None:

@@ -198,6 +198,8 @@ class ToolContract:
     def mcp_definition(self) -> dict[str, Any]:
         output_schema = deepcopy(ENVELOPE_SCHEMA)
         output_schema["properties"]["tool_id"] = {"const": self.tool_id}
+        if self.tool_id == "oel.start_run.v1":
+            output_schema["properties"]["status"]["enum"].append("accepted")
         output_schema["properties"]["risk_class"] = {"const": self.risk_class}
         output_schema["properties"]["effects"] = object_schema(
             {

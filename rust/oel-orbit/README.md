@@ -66,3 +66,40 @@ requested, allocated, and used workers. Queries within each object remain
 ordered; small batches and single-object batches stay serial. Scale worker
 selection remains a Pro workflow. This does not change public single-scenario
 serial stepping or establish a universal throughput improvement.
+
+## Local profile-guided builds
+
+Profile-guided optimization (PGO) is optional. For a local timing study,
+install the matching Rust tool with `rustup component add llvm-tools-preview`.
+Keep the same Rust toolchain, features, interpreter and sources for both
+passes. Use a new absolute working directory for each profile. The following
+Bash commands assume the repository root, an active Python environment with
+Maturin, and a trusted representative ONP workload in `$TRAINING_SCRIPT`.
+Set `$WORK` to the working directory.
+
+```bash
+set -eu
+host=$(rustc -vV | sed -n 's/^host: //p')
+profdata="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-profdata"
+manifest=rust/oel-orbit/Cargo.toml
+python -m maturin build --release --locked --manifest-path "$manifest" \
+  --out "$WORK/instrumented" -i python -- "-Cprofile-generate=$WORK/raw"
+python -m zipfile -e "$WORK"/instrumented/*.whl "$WORK/instrumented"
+PYTHONPATH="$WORK/instrumented:$PWD" python "$TRAINING_SCRIPT"
+"$profdata" merge -o "$WORK/combined.profdata" "$WORK/raw"
+python -m maturin build --release --locked --manifest-path "$manifest" \
+  --out "$WORK/optimized" -i python -- "-Cprofile-use=$WORK/combined.profdata"
+```
+
+Check the extension path during training. Verify the optimized wheel in a
+fresh process against the ordinary release build with identical inputs and
+full state histories. Keep compiler training outside timed runs, record
+training inputs and profile identity, and label PGO timings separately.
+The standard release build remains portable across its supported CPU target.
+
+Repeated ONP histories can retain exact, state-independent epoch data.
+The planetary and packed ocean-tide caches grow in blocks with a combined
+row payload limit of 110 MiB per process, plus the source keys. These are
+in addition to frame, geometry and solid-tide storage. Budget separately for
+each worker process. A changed epoch or table requires an exact match before
+reuse. Every stage still evaluates the forces for its current state.

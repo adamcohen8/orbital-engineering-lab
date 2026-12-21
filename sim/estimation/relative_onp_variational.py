@@ -126,6 +126,10 @@ def onp_relative_variational_propagate(
         "configured_plugin_count": len(propagator.plugins),
         "integration_substep_s": float(integration_substep_s),
     }
+    from sim.dynamics.orbit.earth_planets import EarthPlanets
+    for plugin in propagator.plugins:
+        if isinstance(plugin, EarthPlanets):
+            metadata["earth_planets"] = plugin.metadata()
     if backend == "rust":
         metadata["numeric_backend"] = "rust"
     return ONPRelativeVariationalResult(

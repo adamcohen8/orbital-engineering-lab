@@ -37,7 +37,7 @@ __all__ = [
 # deliberately absent; callers that need non-OEL metadata can use `extensions`.
 _ENVIRONMENT_ALLOWED_FIELDS = {
     "air_gamma", "air_gas_constant_j_kg_k", "atmosphere_env", "atmosphere_model",
-    "atmosphere_sun_model", "dat_s", "ddeps_rad", "ddpsi_rad", "de440_coeff_path",
+    "atmosphere_sun_model", "dat_s", "ddeps_rad", "ddpsi_rad", "de440_coeff_path", "de440_planets_path",
     "de440_eop_path", "de440_tai_utc_s", "density_eop_path", "density_frame_model",
     "density_kg_m3", "drag_earth_rotation_rad_s", "drag_eop_path", "drag_frame_model",
     "dut1_s", "earth_radius_km", "eop_extrapolation", "ephemeris_body_callable",
@@ -622,6 +622,7 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
             "srp",
             "third_body_sun",
             "third_body_moon",
+            "third_body_planets",
             "atmosphere_model",
             "drag_frame_model",
             "drag_eop_path",
@@ -635,6 +636,11 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
             "earth_radiation",
         },
     )
+    if "third_body_planets" in orbit:
+        from sim.dynamics.orbit.earth_planets import normalize_selection
+        selected = normalize_selection(orbit.pop("third_body_planets"))
+        if selected:
+            orbit["third_body_planets"] = selected
     if "lift" in orbit:
         orbit["lift"] = _parse_bool(orbit["lift"], "simulator.dynamics.orbit.lift")
     if "schwarzschild" in orbit:

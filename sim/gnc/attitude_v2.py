@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from math import isfinite
 from typing import Protocol
 
@@ -81,6 +82,20 @@ class SensorCalibration:
             raise ValueError("calibration scale must contain three finite, nonzero values")
         if bias.size != 3 or not np.all(np.isfinite(bias)):
             raise ValueError("calibration bias must contain three finite values")
+
+
+@lru_cache(maxsize=64)
+def _default_mounting(sensor_id: str, rotation):
+    """Share only built-in immutable defaults. User-supplied definitions stay live."""
+    q = np.asarray(SensorMounting(sensor_id).quat_body_from_sensor, dtype=float)
+    matrix = rotation(q)
+    q.flags.writeable = matrix.flags.writeable = False
+    return q, matrix
+
+
+@lru_cache(maxsize=64)
+def _default_calibration(sensor_id: str) -> SensorCalibration:
+    return SensorCalibration(sensor_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,12 +381,13 @@ class AttitudeNavigator:
         ):
             return False
         if mounting is None:
-            mounting = SensorMounting(measurement.sensor_id)
+            q_bs, c_bs = _default_mounting(measurement.sensor_id, quaternion_to_dcm_bn)
+        else:
+            q_bs = np.asarray(mounting.quat_body_from_sensor, dtype=float)
+            c_bs = quaternion_to_dcm_bn(q_bs)
         calibration = self._calibrations.get(measurement.sensor_id)
         if calibration is None:
-            calibration = SensorCalibration(measurement.sensor_id)
-        q_bs = np.asarray(mounting.quat_body_from_sensor, dtype=float)
-        c_bs = quaternion_to_dcm_bn(q_bs)
+            calibration = _default_calibration(measurement.sensor_id)
         if isinstance(payload, GyroMeasurement):
             self._propagate_attitude(measurement.sample_time)
             self._rate = tuple(

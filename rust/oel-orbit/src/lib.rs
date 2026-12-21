@@ -17,6 +17,7 @@ pub mod covariance_orbit;
 pub mod coverage;
 pub mod cr3bp;
 pub mod environment;
+pub mod earth_planets;
 pub mod estimation;
 pub mod force_context;
 #[cfg(feature = "python")]
@@ -332,6 +333,19 @@ mod python {
                 decode_f64_bytes(observations)?.into_owned(),
                 decode_f64_bytes(factors)?.into_owned(),
             )
+        }
+
+        fn residual_jacobian_bytes(
+            &self,
+            py: Python<'_>,
+            values: Vec<f64>,
+        ) -> PyResult<(Py<PyBytes>, Py<PyBytes>)> {
+            let elements = ogp::Elements::from_array(fixed(values, "OGP elements")?)
+                .map_err(PyValueError::new_err)?;
+            let (residuals, jacobian) = py
+                .detach(|| self.batch.residuals_and_jacobian(elements))
+                .map_err(PyValueError::new_err)?;
+            Ok((output_bytes(py, &residuals)?, output_bytes(py, &jacobian)?))
         }
 
         fn residual_bytes(&self, py: Python<'_>, values: Vec<f64>) -> PyResult<Py<PyBytes>> {
@@ -1019,6 +1033,8 @@ mod python {
         module.add("ONP_EMPIRICAL_RIC_VERSION", 1)?;
         module.add("ONP_EMPIRICAL_RIC_HARMONIC_VERSION", 1)?;
         module.add("ONP_ECOM2_VERSION", 1)?;
+        module.add_class::<super::earth_planets::Planets>()?;
+        module.add("ONP_EARTH_PLANETS_VERSION", 1)?;
         module.add("ONP_IMMUTABLE_STAGE_TABLE_MAX_EPOCHS", 262144)?;
         module.add("ONP_IAU76_80_SIDEREAL_VERSION", 2)?;
         module.add("__version__", env!("CARGO_PKG_VERSION"))?;

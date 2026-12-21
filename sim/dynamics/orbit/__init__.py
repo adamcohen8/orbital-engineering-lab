@@ -118,8 +118,16 @@ _export("sim.dynamics.orbit.lambert", "LambertSolution", "solve_lambert_universa
 _export("sim.dynamics.orbit.lambert_multirevolution", "MultiRevolutionLambertBranch",
         "MultiRevolutionLambertResult", "solve_multi_revolution_lambert")
 _export(
+    "sim.dynamics.orbit.ogp_sensitivity_batch",
+    "OGPSensitivityBlock",
+    "iter_ogp_sensitivity_teme",
+    "ogp_sensitivity_teme_batch",
+)
+_export(
     "sim.dynamics.orbit.ogp",
     "OGP_DEEP_SPACE_PERIOD_THRESHOLD_MIN",
+    "OGPSensitivities",
+    "ogp_sensitivity_teme",
     "ogp_propagate_teme",
     "ogp_propagate_teme_batch_accelerated",
     "ogp_propagate_teme_batch_reference",

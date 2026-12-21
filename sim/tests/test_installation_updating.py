@@ -357,6 +357,72 @@ def test_qualified_version_pins_match_only_the_named_build() -> None:
     assert not version_satisfies("1.2.0+preview.2", ">=1.2.0+preview.1")
 
 
+@pytest.mark.parametrize("version", ["1.6.0.dev0", "1.7.0.dev0", "1.7.0.dev12"])
+def test_workspace_development_pin_round_trips_and_selects_only_matching_source(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], version: str,
+) -> None:
+    paths = _paths(tmp_path)
+    root = tmp_path / "study"
+    cli = ["--data-root", str(paths.data_root), "--config-root", str(paths.config_root)]
+    monkeypatch.setattr("sim.installation.cli.source_project_version", lambda **kwargs: version)
+    assert main([*cli, "workspace", "init", str(root)]) == 0
+    capsys.readouterr()
+    workspace = load_workspace(root)
+    assert workspace["created_with"] == workspace["engine"]["locked_version"] == version
+    minor = int(version.split(".")[1])
+    assert workspace["engine"]["requirement"] == f">=1.{minor},<1.{minor + 3}"
+    assert registered_workspace_versions(read_state(paths.workspaces_state)) == {version: ["study"]}
+    selected = [*cli, "--workspace", str(root), "version"]
+    assert main(selected) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert (payload["version"], payload["disposition"]) == (version, "developer")
+    monkeypatch.setattr("sim.installation.cli.source_project_version", lambda **kwargs: "1.7.0.dev1")
+    assert main(selected) == 2
+    assert f"pinned to OEL {version}" in json.loads(capsys.readouterr().out)["error"]["message"]
+
+
+def test_workspace_development_pin_respects_ranges_and_exact_identity(tmp_path: Path) -> None:
+    version = "1.7.0.dev0"
+    root = tmp_path / "exact"
+    init_workspace(root, engine_version=version, engine_requirement=">=1.7,<1.10,==1.7.0.dev0")
+    assert audit_workspace(root, target_version=version)["status"] == "compatible"
+    for other in ("1.7.0.dev1", "1.7.0", "1.7.0-dev0", "1.7.0+build.1"):
+        assert audit_workspace(root, target_version=other)["status"] == "blocked"
+    for requirement in ("<1.7", ">=1.8", "==1.7.0", "==1.7.0.dev1", ">=1.7.0.dev0", "==1.7.0+build.1"):
+        with pytest.raises(ContractError, match="does not satisfy"):
+            init_workspace(tmp_path / "bad", engine_version=version, engine_requirement=requirement)
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize("suffix", ["", "-1", "01", "a", "0.1", "0/x", "0junk"])
+def test_workspace_development_pin_rejects_malformed_numbers(tmp_path: Path, suffix: str) -> None:
+    with pytest.raises(ContractError, match="dotted version"):
+        init_workspace(tmp_path / "bad", engine_version="1.7.0.dev" + suffix)
+    assert not (tmp_path / "bad").exists()
+
+
+@pytest.mark.parametrize(
+    ("roots", "expected"),
+    [(("setuptools",), "setuptools"), ((), None), (("setuptools", "other"), None)],
+)
+def test_wheel_distribution_ignores_nested_metadata(tmp_path: Path, roots, expected) -> None:
+    wheel = tmp_path / "setuptools-84.1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("setuptools/_vendor/helper-1.dist-info/METADATA", "Name: helper\n")
+        for name in roots:
+            archive.writestr(f"{name}-84.1.0.dist-info/METADATA", f"Name: {name}\n")
+    assert installation_manager._wheel_distribution_name(wheel) == expected
+
+
+def test_workspace_development_pin_is_not_a_signed_release(tmp_path: Path, signing_keys) -> None:
+    private, keys = signing_keys
+    manifest, _ = _release(tmp_path, "1.7.0.dev0", private)
+    signed = json.loads(manifest.read_text(encoding="utf-8"))
+    assert verify_payload(signed, keys)
+    with pytest.raises(ContractError, match="dotted version"):
+        validate_release_manifest(signed)
+
+
 def test_launcher_preserves_downstream_flags() -> None:
     head, downstream = _split_dispatch_argv(
         ["--workspace", "workspace with spaces", "sim", "--quickstart", "--validate-only"]

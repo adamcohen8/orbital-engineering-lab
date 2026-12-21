@@ -128,3 +128,45 @@ def test_cdm_validation_rejects_nonfinite_programmatic_scalars_and_states() -> N
     )
     with pytest.raises(CcsdsCdmError, match="state.*finite"):
         serialize_cdm_kvn(invalid_state)
+
+
+def test_cdm_validation_wraps_oversized_programmatic_scalars() -> None:
+    message = parse_cdm_kvn(_cdm())
+    invalid = replace(
+        message,
+        relative=replace(message.relative, miss_distance_m=10**1000),
+    )
+
+    with pytest.raises(CcsdsCdmError, match="MISS_DISTANCE.*finite"):
+        serialize_cdm_kvn(invalid)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_cdm_singular_rtn_covariance_preserves_encounter_plane(backend) -> None:
+    message = parse_cdm_kvn(_cdm())
+    first, second = message.objects
+    axis = [4, 3, 0, 0, 0, 0]
+    first = replace(
+        first,
+        state_eci_km_km_s=(4200, 5600, 0, -6, 4.5, 0),
+        covariance_rtn_si=tuple(map(tuple, np.outer(axis, axis))),
+    )
+    second = replace(
+        second,
+        state_eci_km_km_s=(4200 + 1 / 256, 5600, 0, -6, 4.5, 1 / 64),
+        covariance_rtn_si=tuple(map(tuple, 25 * np.eye(6))),
+    )
+    relative = replace(
+        message.relative,
+        miss_distance_m=1000 / 256,
+        relative_speed_m_s=1000 / 64,
+        relative_position_rtn_m=(600 / 256, -800 / 256, 0),
+        relative_velocity_rtn_m_s=(0, 0, 1000 / 64),
+    )
+    message = replace(message, objects=(first, second), relative=relative, source_sha256=None)
+    restored = parse_cdm_kvn(serialize_cdm_kvn(message))
+    result = assess_cdm_message(restored, primary_radius_m=1, secondary_radius_m=1, numeric_backend=backend)["computed"]
+    # 4 R + 3 T = (0, 5, 0), so the combined plane variances are 25 and 50 m².
+    plane = result["covariance_projection"]["encounter_plane_covariance_km2"]
+    np.testing.assert_allclose(plane, np.diag([25e-6, 50e-6]), rtol=0, atol=1e-19)
+    assert 0 < result["probability"]["collision_probability"] < 1

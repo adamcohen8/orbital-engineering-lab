@@ -113,7 +113,10 @@ def parse_tracking(raw: str) -> TrackingDocument:
             if len(parts) != 2:
                 raise DataIOError("TDM observable requires epoch and one scalar value.")
             epoch = parse_time(parts[0], active.get("TIME_SYSTEM", "UTC"))
-            number = float(parts[1])
+            try:
+                number = float(parts[1])
+            except (TypeError, ValueError, OverflowError) as exc:
+                raise DataIOError("TDM observation must be a finite numeric value.") from exc
             if not np.isfinite(number):
                 raise DataIOError("TDM observation must be finite.")
             data.append({"keyword": key, "epoch": parts[0], "value": number, "tai_seconds": epoch.tai_seconds})

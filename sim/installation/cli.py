@@ -43,6 +43,7 @@ from .resources import quickstart_config_path, resource_path
 from .state import StateLock, atomic_write_json, atomic_write_text, read_state
 from .workspace import (
     WORKSPACE_FILENAME,
+    _development_core,
     _register_workspace_unlocked,
     _workspace_identifier,
     _workspace_registry_slot,
@@ -106,10 +107,11 @@ def _selected_engine(paths: InstallationPaths, workspace: Path | None) -> tuple[
     if workspace is not None:
         loaded = load_workspace(workspace)
         version = str(loaded["engine"]["locked_version"])
-        verified = verify_installation(version, paths=paths, full=True)
-        if verified["status"] in {"official", "developer"}:
-            source, python = _source_from_record(version, paths)
-            return version, source, python, verified["status"]
+        if _development_core(version) is None:
+            verified = verify_installation(version, paths=paths, full=True)
+            if verified["status"] in {"official", "developer"}:
+                source, python = _source_from_record(version, paths)
+                return version, source, python, verified["status"]
         developer_version = source_project_version() or installed_project_version()
         if developer_version == version:
             source = Path(__file__).resolve().parents[2]
@@ -202,8 +204,12 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
         argv = [str(python), "-m", "sim.spacecraft_twin", *arguments]
     elif command == "review":
         argv = [str(python), "-m", "sim.review", *arguments]
+    elif command == "orbint":
+        argv = [str(python), "-m", "sim.orbint", *arguments]
     elif command == "io":
         argv = [str(python), "-m", "sim.data_io", *arguments]
+    elif command == "fusion":
+        argv = [str(python), "-m", "sim.estimation.fusion_interface", *arguments]
     elif command == "data":
         argv = [str(python), "-m", "sim.data_acquisition", *arguments]
     elif command == "runs":

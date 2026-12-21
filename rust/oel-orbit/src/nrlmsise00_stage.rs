@@ -1,5 +1,14 @@
 //! Calendar packet assembly matching OEL's Python Julian-date owner.
 //! Solar projection remains with its NumPy owner; density uses the unchanged core.
+/// Match atmosphere._nrlmsise00_local_solar_time_from_sun_longitude_hr.
+/// Keep CPython's positive-divisor remainder and order of operations.
+#[cfg_attr(not(feature = "python"), allow(dead_code))]
+pub(crate) fn local_solar_time(longitude_deg: f64, sun_longitude: f64) -> f64 {
+    use std::f64::consts::{PI, TAU};
+    let angle = (longitude_deg.to_radians() - sun_longitude + PI).rem_euclid(TAU) - PI;
+    (12.0 + angle * 12.0 / PI).rem_euclid(24.0)
+}
+
 #[cfg_attr(not(feature = "python"), allow(dead_code))]
 pub(crate) fn packet(
     jd_utc: f64,
@@ -7,6 +16,10 @@ pub(crate) fn packet(
     lst: f64,
     drivers: &[f64; 10],
 ) -> Option<[f64; 16]> {
+    Some(from_calendar(calendar(jd_utc)?, coordinates, lst, drivers))
+}
+
+pub(crate) fn calendar(jd_utc: f64) -> Option<[f64; 2]> {
     if !jd_utc.is_finite() || !(1721425.5..5373484.5).contains(&jd_utc) {
         return None;
     }
@@ -73,9 +86,18 @@ pub(crate) fn packet(
     }
     let doy = days[..(month - 1) as usize].iter().sum::<i64>() + day_int;
     let sec = hour as f64 * 3600. + minute as f64 * 60. + second as f64 + usec as f64 * 1e-6;
+    Some([doy as f64, sec])
+}
+
+pub(crate) fn from_calendar(
+    [doy, sec]: [f64; 2],
+    coordinates: [f64; 3],
+    lst: f64,
+    drivers: &[f64; 10],
+) -> [f64; 16] {
     let mut values = [0.; 16];
     values[..6].copy_from_slice(&[
-        doy as f64,
+        doy,
         sec,
         coordinates[0].max(0.),
         coordinates[1],
@@ -83,7 +105,7 @@ pub(crate) fn packet(
         lst,
     ]);
     values[6..].copy_from_slice(drivers);
-    Some(values)
+    values
 }
 #[cfg(test)]
 mod tests {

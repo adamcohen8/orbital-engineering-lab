@@ -9,6 +9,15 @@ from scipy.linalg import solve_triangular
 from sim.estimation.covariance import validate_covariance
 
 
+def _safe_symmetric(matrix: np.ndarray) -> np.ndarray:
+    """Average a finite square matrix without overflowing or halving equal subnormals."""
+    with np.errstate(over="ignore", under="ignore"):
+        total = matrix + matrix.T
+        if np.isfinite(total).all():
+            return total * 0.5
+        return np.where(np.isfinite(total), total * 0.5, matrix * 0.5 + matrix.T * 0.5)
+
+
 def validate_covariance_block(
     covariance: Sequence[Sequence[float]] | np.ndarray,
     *,
@@ -29,9 +38,15 @@ def validate_covariance_block(
     # negative variance in a small angular or velocity block.
     if not require_positive_definite or not exactly_symmetric:
         validate_covariance(cov, int(dimension), name=field_name)
-    symmetric = 0.5 * (cov + cov.T)
-    if require_positive_definite and float(np.min(np.linalg.eigvalsh(symmetric))) <= 0.0:
-        raise ValueError(f"{field_name} must be positive definite for whitening.")
+    symmetric = cov.copy() if exactly_symmetric else _safe_symmetric(cov)
+    if require_positive_definite:
+        diagonal = np.diag(symmetric)
+        if np.any(diagonal <= 0.0):
+            raise ValueError(f"{field_name} must be positive definite for whitening.")
+        scales = np.sqrt(diagonal)
+        normalized = symmetric / np.outer(scales, scales)
+        if float(np.min(np.linalg.eigvalsh(normalized))) <= 0.0:
+            raise ValueError(f"{field_name} must be positive definite for whitening.")
     return symmetric
 
 

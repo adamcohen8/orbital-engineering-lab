@@ -14,6 +14,8 @@ from typing import Any, Mapping
 
 import numpy as np
 
+from sim.plotting.static_layout import layout_static_panels
+
 
 def _finite_float(value: Any) -> float | None:
     try:
@@ -280,12 +282,12 @@ def draw_thermal_network(plt: Any, result: Any, spec: Any) -> Any:
         "Signed conductive heat flows; arrow direction follows the recorded sign"
         if links else "Bulk-node temperatures; no link-flow records were retained"
     )
-    fig.suptitle(subtitle, y=0.98, fontsize=9)
+    fig.suptitle(subtitle, fontsize=9)
     ax.grid(False)
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=plt.Normalize(vmin=lower, vmax=upper))
     sm.set_array(means)
     fig.colorbar(sm, ax=ax, label="Mean bulk temperature (K)", pad=0.08, fraction=0.05)
-    fig.tight_layout(rect=(0.0, 0.0, 0.91, 0.93))
+    layout_static_panels(fig, right=0.91)
     return fig
 
 
@@ -367,12 +369,12 @@ def draw_thermal_surface(plt: Any, result: Any, spec: Any) -> Any:
         else:
             subtitle = getattr(spec, "subtitle", "") or "Explicit synthetic face-to-node mesh mapping; color = recorded applied flux"
             color_label = "Applied heat flux (W/m²)"
-        fig.suptitle(subtitle, y=0.98, fontsize=9)
+        fig.suptitle(subtitle, fontsize=9)
         sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
         sm.set_array(color_values)
         fig.colorbar(sm, ax=ax, label=color_label, pad=0.03)
         ax.grid(True, alpha=0.25)
-        fig.tight_layout(rect=(0.0, 0.0, 0.91, 0.93))
+        layout_static_panels(fig, right=0.91)
         return fig
 
     # Without an explicit mapping preserve the useful face-level loading view,
@@ -393,12 +395,12 @@ def draw_thermal_surface(plt: Any, result: Any, spec: Any) -> Any:
     else:
         subtitle = getattr(spec, "subtitle", "") or "No resolved surface temperature map is available. Colors show applied flux."
         color_label = "Applied heat flux (W/m²)"
-    fig.suptitle(subtitle, y=0.98, fontsize=9)
+    fig.suptitle(subtitle, fontsize=9)
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
     sm.set_array(color_values)
     fig.colorbar(sm, ax=ax, label=color_label, pad=0.03)
     ax.grid(True, axis="y", alpha=0.3)
-    fig.tight_layout(rect=(0.0, 0.0, 0.91, 0.93))
+    layout_static_panels(fig, right=0.91)
     return fig
 
 
@@ -544,11 +546,11 @@ def draw_thermal_temperature_activity(plt: Any, result: Any, spec: Any) -> Any:
         "Bulk-node temperatures with recorded control events, limits, and activity spans"
         if overlay_present else "Bulk-node temperatures; no sparse control records were retained"
     )
-    fig.suptitle(subtitle, y=0.98, fontsize=9)
+    fig.suptitle(subtitle, fontsize=9)
     ax.set_xlabel(getattr(spec, "x_label", "") or "Time (s)")
     ax.set_ylabel(getattr(spec, "y_label", "") or "Bulk node temperature (K)")
     ax.grid(True, alpha=0.3)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.93))
+    layout_static_panels(fig)
     return fig
 
 
@@ -615,8 +617,8 @@ def draw_thermal_heat_flow(plt: Any, result: Any, spec: Any) -> Any:
         if energy_terms else
         "The saved samples contain heat-flow rates in watts."
     )
-    fig.text(0.5, 0.955, subtitle, ha="center", va="top", fontsize=9)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94))
+    note = fig.text(0.5, 1, subtitle, ha="center", va="top", fontsize=9)
+    layout_static_panels(fig, subtitle=note)
     return fig
 
 
@@ -674,10 +676,10 @@ def draw_thermal_energy_balance(plt: Any, result: Any, spec: Any) -> Any:
         axis.grid(True, alpha=0.3)
         axis.legend(loc="best", ncol=min(2, len(terms)))
     axes_flat[-1].set_xlabel(getattr(spec, "x_label", "") or "Time (s)")
-    fig.suptitle(getattr(spec, "title", "") or "Spacecraft thermal and electrical energy balance", y=0.985)
-    if getattr(spec, "subtitle", ""):
-        fig.text(0.5, 0.955, spec.subtitle, ha="center", va="top", fontsize=9)
-    fig.tight_layout(rect=(0.0, 0.0, 1.0, 0.94 if getattr(spec, "subtitle", "") else 0.96))
+    fig.suptitle(getattr(spec, "title", "") or "Spacecraft thermal and electrical energy balance")
+    subtitle = getattr(spec, "subtitle", "")
+    note = fig.text(0.5, 1, subtitle, ha="center", va="top", fontsize=9) if subtitle else None
+    layout_static_panels(fig, subtitle=note)
     return fig
 
 

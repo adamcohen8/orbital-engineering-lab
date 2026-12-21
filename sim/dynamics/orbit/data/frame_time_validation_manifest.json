@@ -28,7 +28,7 @@
     {
       "path": "../frame_time.py",
       "role": "authoritative frame/time implementation owner",
-      "sha256": "8befe98f87aba7965908aa2ecf17cf66e747310f2ac722892b8f3cdeb150553e"
+      "sha256": "28cd0e2173805d2a0b15cb797c0bb70dc228c6e53555c9d069038ba885144ce3"
     },
     {
       "path": "../eop.py",

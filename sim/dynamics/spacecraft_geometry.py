@@ -5,9 +5,11 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
+
+from sim.utils.vector_math import cross3
 
 
 @dataclass(frozen=True)
@@ -112,6 +114,10 @@ class RectangularPrismGeometry:
 class GeometryProfileLookup:
     projected_area_m2: float
     center_of_pressure_body_m: np.ndarray
+
+
+_PROFILE_NEIGHBORS = 4
+_PROFILE_DISTANCE_POWER = 2.0
 
 
 @dataclass(frozen=True)
@@ -312,17 +318,28 @@ class GeometryAreaProfile:
         self,
         incident_dir_body: np.ndarray,
         *,
-        nearest_neighbors: int = 4,
-        distance_power: float = 2.0,
+        nearest_neighbors: int = _PROFILE_NEIGHBORS,
+        distance_power: float = _PROFILE_DISTANCE_POWER,
     ) -> GeometryProfileLookup:
+        result = self._interpolate(incident_dir_body, nearest_neighbors, distance_power, area_only=False)
+        return cast(GeometryProfileLookup, result)
+
+    def _interpolate(
+        self, incident_dir_body: np.ndarray, nearest_neighbors: int, distance_power: float, *, area_only: bool
+    ) -> GeometryProfileLookup | float:
+        # The force and torque owners must select the very same neighbors and weights.
         u = np.asarray(incident_dir_body, dtype=float).reshape(3)
         n = float(np.linalg.norm(u))
         if n <= 0.0:
+            if area_only:
+                return 0.0
             return GeometryProfileLookup(projected_area_m2=0.0, center_of_pressure_body_m=np.zeros(3))
         u = u / n
         dots = self.directions_body @ u
         best = int(np.argmax(dots))
         if dots[best] >= 1.0 - 1e-12:
+            if area_only:
+                return float(self.projected_area_m2[best])
             return GeometryProfileLookup(
                 projected_area_m2=float(self.projected_area_m2[best]),
                 center_of_pressure_body_m=np.array(self.center_of_pressure_body_m[best], dtype=float),
@@ -334,6 +351,8 @@ class GeometryAreaProfile:
         weights = weights / np.sum(weights)
         weighted_areas = self.projected_area_m2[idx] * weights
         area = float(np.sum(weighted_areas))
+        if area_only:
+            return area
         if area > 0.0:
             cp = np.sum(self.center_of_pressure_body_m[idx] * weighted_areas[:, None], axis=0) / area
         else:
@@ -341,7 +360,11 @@ class GeometryAreaProfile:
         return GeometryProfileLookup(projected_area_m2=area, center_of_pressure_body_m=cp)
 
     def projected_area_for_direction_m2(self, incident_dir_body: np.ndarray) -> float:
-        return float(self.lookup(incident_dir_body).projected_area_m2)
+        if (type(self) is not GeometryAreaProfile or GeometryAreaProfile.lookup is not _PROFILE_LOOKUP
+                or "lookup" in vars(self)):
+            return float(self.lookup(incident_dir_body).projected_area_m2)
+        result = self._interpolate(incident_dir_body, _PROFILE_NEIGHBORS, _PROFILE_DISTANCE_POWER, area_only=True)
+        return cast(float, result)
 
     def pressure_torque_sum_body_nm(
         self,
@@ -363,7 +386,12 @@ class GeometryAreaProfile:
         arm_body_m = np.array(lookup.center_of_pressure_body_m, dtype=float)
         if moment_origin_body_m is not None:
             arm_body_m = arm_body_m - np.array(moment_origin_body_m, dtype=float).reshape(3)
+        if arm_body_m.shape == (3,) and type(force_body_n) is np.ndarray and force_body_n.shape == (3,) and force_body_n.dtype == np.float64:
+            return cross3(arm_body_m, force_body_n)
         return np.cross(arm_body_m, force_body_n)
+
+
+_PROFILE_LOOKUP = GeometryAreaProfile.lookup
 
 
 def fibonacci_sphere_directions(sample_count: int, *, include_body_axes: bool = True) -> np.ndarray:

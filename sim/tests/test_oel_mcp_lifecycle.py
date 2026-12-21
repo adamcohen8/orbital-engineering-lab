@@ -402,3 +402,30 @@ def test_secure_lifecycle_config_policy_rejects_nested_symlink(tmp_path: Path) -
 
     with pytest.raises((ConfigPathSecurityError, SecureReadError, OSError)):
         policy.resolve_input_file("nested.dat", purpose="nested lifecycle input", base_dir=tmp_path)
+
+
+def test_start_operation_ledger_replays_acceptance_without_restarting(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("OEL_MCP_OPERATION_LEDGER_ROOT", str(tmp_path / "ledger"))
+    handler = _handler(monkeypatch, tmp_path)
+    contract = handler.contracts["oel.start_run.v1"]
+    assert "accepted" in contract.mcp_definition()["outputSchema"]["properties"]["status"]["enum"]
+    args = _start_arguments(tmp_path / "outputs" / "once")
+    args["approval"]["operation_id"] = "single-start"
+    first = dispatch(handler, contract, args)
+    assert first is not None and first["status"] == "accepted"
+    accepted = first["result"]
+    identity = {
+        "run_id": accepted["handle"]["run_id"],
+        "expected_manifest_ref": accepted["manifest_ref"],
+        "expected_normalized_config_sha256": accepted["normalized_config_sha256"],
+        "handling": args["handling"],
+    }
+    awaited = dispatch(
+        handler,
+        handler.contracts["oel.await_run.v1"],
+        {**identity, "timeout_s": 30.0, "wake_condition": "terminal", "after_sequence": 0},
+    )
+    assert awaited["result"]["state"]["state"] == "completed"
+    replay = dispatch(handler, contract, args)
+    assert replay["status"] == "accepted"
+    assert replay["result"]["handle"] == accepted["handle"]

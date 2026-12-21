@@ -24,6 +24,7 @@ from sim.dynamics.orbit.sdp4 import sdp4_initialize
 from sim.dynamics.orbit.sgp4 import sgp4_orbital_period_min
 from sim.dynamics.orbit.tle import TLEElements, parse_tle_lines
 from sim.estimation.batch_least_squares import BatchLeastSquaresResult, solve_batch_least_squares
+from sim.estimation.ogp_jacobian import choose_mode, element_map, fit_evidence
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
 from sim.estimation.residual_audit import build_residual_audit
 from sim.estimation.weighting import (
@@ -65,8 +66,13 @@ def fit_ogp_mean_elements_to_observations(
     sigma_clip_threshold: float | None = None,
     validation_reference: Mapping[str, Any] | None = None,
     propagation_backend: str = "rust",
+    jacobian_mode: str = "finite_difference",
 ) -> dict[str, Any]:
     """Fit a regime-specific OGP mean-element product to native TEME PV rows.
+
+    jacobian_mode="analytic" requires smooth fixed-epoch samples and the full
+    native observation binding. "auto" permits a disclosed numerical fit
+    for unsupported configurations. The default uses finite differences.
 
     The estimator dispatches propagation through the checked-in OGP-SGP4 or
     OGP-SDP4 implementation. Optional B* and epoch adjustment are admitted only
@@ -109,6 +115,7 @@ def fit_ogp_mean_elements_to_observations(
     active_epoch = bool(optional_decisions["epoch_offset"]["preflight_accepted"])
 
     solve_bundle = _solve_ogp_fit(
+        jacobian_mode=jacobian_mode,
         times=times,
         positions=positions,
         velocities=velocities,
@@ -132,8 +139,20 @@ def fit_ogp_mean_elements_to_observations(
         fallback_reasons=fallback_reasons,
     )
     solve = solve_bundle["solve"]
+    attempts = [solve_bundle["derivatives"]]
     optional_names = [name for name in ("bstar", "epoch_offset_s") if name in solve_bundle["parameters"].names]
     rejected_postfit = _unidentifiable_optional_parameters(solve, optional_names)
+    # Deep-space drag can be nonzero at machine precision yet unconstrained
+    # over the entire allowed interval. Use data alone for this decision.
+    if regime == "sdp4" and active_bstar and attempts[0] and attempts[0]["used"] == "analytic":
+        parameters = solve_bundle["parameters"]
+        column = parameters.names.index("bstar")
+        span = float(parameters.upper_native()[column] - parameters.lower_native()[column])
+        data_cov = solve.data_covariance_native
+        sigma = None if data_cov is None else math.sqrt(float(data_cov[column, column]))
+        optional_decisions["bstar"].update(data_only_sigma=sigma, allowed_span=span)
+        if "bstar" not in rejected_postfit and (sigma is None or sigma >= span):
+            rejected_postfit.append("bstar")
     if rejected_postfit:
         for name in rejected_postfit:
             decision_key = "epoch_offset" if name == "epoch_offset_s" else name
@@ -145,6 +164,7 @@ def fit_ogp_mean_elements_to_observations(
                 }
             )
         solve_bundle = _solve_ogp_fit(
+            jacobian_mode=jacobian_mode,
             times=times,
             positions=positions,
             velocities=velocities,
@@ -168,6 +188,7 @@ def fit_ogp_mean_elements_to_observations(
             fallback_reasons=fallback_reasons,
         )
         solve = solve_bundle["solve"]
+        attempts.append(solve_bundle["derivatives"])
     else:
         for name in optional_names:
             decision_key = "epoch_offset" if name == "epoch_offset_s" else name
@@ -179,6 +200,9 @@ def fit_ogp_mean_elements_to_observations(
                 }
             )
 
+    if attempts[-1] and attempts[-1]["used"] == "analytic":
+        if not solve.success or not solve.diagnostics["observability"]["data_full_rank"]:
+            raise ValueError("Analytic OGP fit did not resolve a converged, full-rank data solution")
     estimated = solve_bundle["estimated_elements"]
     initial_pos_error, initial_vel_error = _ogp_state_errors(
         template_elements, times, positions, velocities,
@@ -331,6 +355,8 @@ def fit_ogp_mean_elements_to_observations(
             "This workflow does not format or publish an operational TLE.",
         ],
     }
+    if jacobian_mode != "finite_difference":
+        report["fit_derivatives"] = attempts
     if backend in {"accelerated", "rust"}:
         report["propagation_backend"] = {
             "requested": backend,
@@ -384,6 +410,7 @@ def run_ogp_pv_packet(packet: Mapping[str, Any], *, output_dir: str | Path) -> d
 
 def _solve_ogp_fit(
     *,
+    jacobian_mode: str,
     times: np.ndarray,
     positions: np.ndarray,
     velocities: np.ndarray,
@@ -423,17 +450,46 @@ def _solve_ogp_fit(
                 times[fit_mask], positions[fit_mask], velocities[fit_mask], covariance_factors[fit_mask],
             )
 
+    analytic, reason = choose_mode(jacobian_mode, native_residual, regime, active_epoch)
+    calls = dict(residual_calls=0, jacobian_calls=0, fused_evaluations=0)
+    sample_count = int(np.count_nonzero(fit_mask))
+
+    def candidate(vector):
+        elements = _elements_from_parameters(
+            template, parameters, vector, parameterization=parameterization, active_epoch=active_epoch,
+        )
+        if ogp_regime_for_elements(elements) != regime:
+            raise ValueError("OGP OD candidate crossed the fixed propagator regime boundary")
+        return elements
+
+    # One point, one fit mask and one coordinate chart. A refit has its own
+    # cache. The shared solver copies both arrays before weighting or clipping.
+    cached_key = None
+    cached_pair = None
+
+    def fused(vector):
+        nonlocal cached_key, cached_pair
+        key = vector.tobytes()
+        if key != cached_key:
+            elements = candidate(vector)
+            mapping = element_map(template, parameters, vector, parameterization)
+            observed_backends.add("ogp_rust")
+            calls["fused_evaluations"] += 1
+            values, physical = native_residual.residual_and_jacobian(elements)
+            cached_pair = values, physical @ mapping
+            cached_key = key
+        return cached_pair
+
+    def jacobian(vector):
+        calls["jacobian_calls"] += 1
+        return fused(vector)[1]
+
     def residual(vector: np.ndarray) -> np.ndarray:
+        calls["residual_calls"] += 1
         try:
-            elements = _elements_from_parameters(
-                template,
-                parameters,
-                vector,
-                parameterization=parameterization,
-                active_epoch=active_epoch,
-            )
-            if ogp_regime_for_elements(elements) != regime:
-                raise ValueError("OGP OD candidate crossed the fixed propagator regime boundary")
+            if analytic:
+                return fused(vector)[0]
+            elements = candidate(vector)
             if native_residual is not None:
                 observed_backends.add("ogp_rust")
                 return native_residual.residual(elements)
@@ -480,6 +536,7 @@ def _solve_ogp_fit(
         prior_mean_native=np.asarray(prior_means, dtype=float) if prior_names else None,
         prior_covariance_native=np.diag(np.square(prior_sigmas)) if prior_names else None,
         prior_parameter_names=prior_names or None,
+        jacobian_fn_native=jacobian if analytic else None,
     )
     estimated = _elements_from_parameters(
         template,
@@ -490,7 +547,11 @@ def _solve_ogp_fit(
     )
     if ogp_regime_for_elements(estimated) != regime:
         raise ValueError("OGP OD solution crossed the fixed propagator regime boundary")
+    evidence = None
+    if jacobian_mode != "finite_difference":
+        evidence = fit_evidence(solve, jacobian_mode, reason, calls, sample_count)
     return {"solve": solve, "parameters": parameters, "estimated_elements": estimated,
+            "derivatives": evidence,
             "residual_backend": "rust_fused" if native_residual is not None else "python_whitening"}
 
 
