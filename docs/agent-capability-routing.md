@@ -1,5 +1,12 @@
 # Agent Capability Routing
 
+For an explicit local Blender request, see [the recorded rendezvous workflow](blender.md).
+Inspect the completed run and explain the event and camera choice before
+exporting. Review the trusted script and its resource budget before launching
+it. Verify the pinned evidence and inspect the preview, decoded movie and
+contact sheet. Keep script execution outside MCP. Use the managed review
+recipes for matching review-animation requests.
+
 For Earth-centered ONP with planetary perturbations, use
 [optional planetary gravity](earth-planetary-gravity.md). Keep Sun and Moon
 independent and request the DE440s companion only when planets are selected.

@@ -20,7 +20,8 @@ public simulation core.
 8. [Python API](python-api.md)
 9. [Modular Data IO And Review Exports](data-io.md)
    [Acquire Authorized Data And Register Licensed Files](data-acquisition.md).
-10. [Known Limitations](known-limitations.md)
+10. [Replay a recorded rendezvous in Blender](blender.md)
+11. [Known Limitations](known-limitations.md)
 
 
 ## Evaluator Or Buyer

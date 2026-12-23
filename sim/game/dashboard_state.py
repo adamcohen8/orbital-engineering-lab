@@ -329,6 +329,9 @@ class DashboardStateMixin:
             if r_norm > 0.0 and np.isfinite(r_norm):
                 self.mean_motion_rad_s = h_norm / (r_norm**2)
         elif reference_arr.size >= 6:
+            # Anchor the Earth view before the first target sample can leave the history ring.
+            if getattr(self, "target_orbit_reference_state_eci", None) is None:
+                self.target_orbit_reference_state_eci = target_state_eci.copy()
             self.reference_state_eci = reference_arr[:6].astype(float)
             r_norm = float(np.linalg.norm(reference_arr[:3]))
             if r_norm > 0.0 and np.isfinite(r_norm):

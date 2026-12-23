@@ -6,6 +6,26 @@ This project follows semantic versioning. The notes below retain historical
 pre-1.0 behavior where relevant; v1.0.0 is the first stable public local
 release, and migration-sensitive behavior is called out explicitly.
 
+## 1.8.0 - 2026-12-22
+
+### Recorded simulations in Blender
+
+- Export selected evidence from completed runs and use the optional
+  [Blender workflow](docs/blender.md) to create editable scenes, verified
+  camera views and silent movies. Rendering choices stay in Python and Blender.
+- Place cameras and draw relative trajectories using rectangular or
+  curvilinear RIC coordinates. Inspect simulated binary systems in rotating
+  and inertial frames.
+- Add engineering replays for flight software and navigation, device
+  commands, docking, spacecraft resources, communications, imaging,
+  conjunctions, forecasts, three-body motion and planetary encounters.
+  Each replay identifies its source evidence and selection.
+
+### RPO Trainer
+
+- Keep the Earth-centered inertial view anchored during an attempt. The
+  target orbit stays in place as the vehicles and their trails move.
+
 ## 1.7.0 - 2026-12-21
 
 ### ORBINT evidence workflows

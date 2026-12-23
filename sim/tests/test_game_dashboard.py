@@ -931,6 +931,100 @@ def test_dashboard_eci_projection_uses_target_orbit_plane() -> None:
     np.testing.assert_allclose(projected, np.array([[0.0, 7000.0], [1.0, 7000.0]], dtype=float))
 
 
+def test_earth_orbit_guide_keeps_circular_orbits_centered_and_skips_unbound_states() -> None:
+    radius = 7000.0
+    target = np.array([radius, 0, 0, 0, np.sqrt(EARTH_MU_KM3_S2 / radius), 0])
+    guide, apoapsis = game_pygame_dashboard._earth_orbit_guide_xy(target)
+    np.testing.assert_allclose(np.linalg.norm(guide, axis=1), radius)
+    assert apoapsis == pytest.approx(radius)
+    target[4] *= 2
+    guide, _ = game_pygame_dashboard._earth_orbit_guide_xy(target)
+    assert guide.size == 0
+
+
+@pytest.mark.parametrize("anomaly", [60.0, 140.0, 100.0], ids=["level7", "level8", "level9"])
+def test_eci_panels_draw_full_target_ellipse_at_startup(anomaly: float, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    pygame = pytest.importorskip("pygame")
+    target = np.hstack(coes_mapping_to_rv_eci({
+        "a_km": 9000.0, "ecc": 0.25, "inc_deg": 45.0, "raan_deg": 0.0,
+        "argp_deg": 0.0, "true_anomaly_deg": anomaly,
+    }))
+    dashboard = PygameRPODashboard(fullscreen=False, numeric_backend="python")
+    guides = []
+
+    def capture_lines(surface, color, closed, points, width=1):
+        guides.append((surface.get_clip(), np.asarray(points)))
+
+    try:
+        # One sample per vehicle means no history trail can supply the orbit.
+        dashboard._target_eci_array = target[None, :]
+        dashboard._chaser_eci_array = target[None, :]
+        monkeypatch.setattr(pygame.draw, "lines", capture_lines)
+        panel = pygame.Rect(0, 0, 600, 600)
+        for plane, axis in (("RI", 1), ("RC", 2)):
+            dashboard.toggle_eci_plot(plane)
+            dashboard._draw_panel(panel, plane, x_axis=axis, y_axis=0)
+        assert len(guides) == 2
+        nu = np.deg2rad(anomaly)
+        periapsis = np.array([-np.sin(nu), -np.cos(nu)])  # screen y points down
+        for plot, guide in guides:
+            scale = min(plot.size) / (2 * 11250.0 * 1.18)
+            offsets = guide - plot.center
+            for expected in (6750.0 * periapsis, -11250.0 * periapsis, [0.0, -np.linalg.norm(target[:3])]):
+                assert np.min(np.linalg.norm(offsets - scale * np.asarray(expected), axis=1)) < 2.0
+    finally:
+        dashboard.close()
+
+
+def test_earth_eci_camera_stays_fixed_across_history_rollover_and_view_swaps(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SDL_VIDEODRIVER", "dummy")
+    monkeypatch.setenv("SDL_AUDIODRIVER", "dummy")
+    pygame = pytest.importorskip("pygame")
+    dashboard = PygameRPODashboard(fullscreen=False, numeric_backend="python", max_history=2)
+    plot = pygame.Rect(0, 0, 500, 500)
+    guides, markers = [], []
+
+    def capture_lines(surface, color, closed, points, width=1):
+        if width == 1:
+            guides.append(np.asarray(points))
+
+    def capture_marker(center, *, role, **kwargs):
+        if role == "target":
+            markers.append(center)
+
+    def push(index, anomaly):
+        coes = dict(a_km=9000, ecc=0.25, inc_deg=45, raan_deg=0, argp_deg=0, true_anomaly_deg=anomaly)
+        target = np.hstack(coes_mapping_to_rv_eci(coes))
+        dashboard.push_snapshot(SimulationSnapshot(
+            step_index=index, time_s=float(index), truth={"target": target, "chaser": target.copy()},
+            belief={}, applied_thrust={}, applied_torque={},
+        ))
+
+    try:
+        monkeypatch.setattr(pygame.draw, "lines", capture_lines)
+        monkeypatch.setattr(dashboard, "_draw_satellite_marker", capture_marker)
+        push(0, 0)
+        dashboard.toggle_eci_plot("RI")
+        dashboard._draw_eci_orbit_plane_panel(plot)
+        dashboard.toggle_eci_plot("RI")
+        push(1, 45)
+        push(2, 90)
+        dashboard.toggle_eci_plot("RC")
+        dashboard._draw_eci_orbit_plane_panel(plot)
+        assert len(guides) == 2
+        np.testing.assert_array_equal(guides[0], guides[1])
+        assert markers[0][0] == plot.centerx and markers[0][1] < plot.centery
+        assert markers[1][0] > plot.centerx and markers[1][1] == plot.centery
+        dashboard.clear()
+        push(0, 90)
+        dashboard._draw_eci_orbit_plane_panel(plot)
+        assert markers[-1][0] == plot.centerx and markers[-1][1] < plot.centery
+    finally:
+        dashboard.close()
+
+
 def test_satellite_marker_size_uses_physical_plot_scale() -> None:
     assert game_pygame_dashboard._satellite_marker_size_px(100.0, 100.0) == 1
     assert game_pygame_dashboard._satellite_marker_size_px(1000.0, 1000.0) == 6

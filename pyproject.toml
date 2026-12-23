@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbital-engineering-lab"
-version = "1.7.0"
+version = "1.8.0"
 description = "Integrated spacecraft simulation and analysis platform for rendezvous, control, validation, and mission prototyping."
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
@@ -47,6 +47,7 @@ oel-mcp = "integrations.oel_mcp.public_server:main"
 oel-study-mcp = "integrations.oel_mcp.study_server:main"
 
 [project.optional-dependencies]
+blender = ["imageio-ffmpeg>=0.6,<1"]
 acquisition = [
   "keyring>=25,<26",
 ]
@@ -135,7 +136,7 @@ include-package-data = false
 py-modules = ["run_simulation", "run_game"]
 
 [tool.setuptools.data-files]
-"share/oel/configs" = ["configs/automation_smoke.yaml", "configs/reference_gnc_vbar_approach.yaml", "configs/reference_gnc_nadir_pointing.yaml", "configs/reference_gnc_rpo_executive.yaml", "configs/ric_pd_10km_experiment.yaml", "configs/quickstart_5min.yaml", "configs/acceptance_relative_coast.yaml", "configs/mars_reference_drag.yaml", "configs/sun_centered_srp.yaml", "configs/controller_bench_attitude.yaml", "configs/controller_bench_attitude_case_nominal.yaml", "configs/controller_bench_attitude_case_rate_recovery.yaml",
+"share/oel/configs" = ["configs/agent_auto_02_rendezvous_demo.yaml", "configs/automation_smoke.yaml", "configs/reference_gnc_vbar_approach.yaml", "configs/reference_gnc_nadir_pointing.yaml", "configs/reference_gnc_rpo_executive.yaml", "configs/ric_pd_10km_experiment.yaml", "configs/quickstart_5min.yaml", "configs/acceptance_relative_coast.yaml", "configs/mars_reference_drag.yaml", "configs/sun_centered_srp.yaml", "configs/controller_bench_attitude.yaml", "configs/controller_bench_attitude_case_nominal.yaml", "configs/controller_bench_attitude_case_rate_recovery.yaml",
   "configs/rocket_ascent_smoke.yaml",
   "configs/reentry_smoke.yaml",
   "configs/plotting_rendezvous_demo.yaml",
@@ -324,6 +325,7 @@ py-modules = ["run_simulation", "run_game"]
   "docs/python-api.md",
   "docs/quickstart.md",
   "docs/resource-properties.md",
+  "docs/blender.md",
   "docs/review-store.md",
   "docs/scenario-yaml.md",
   "docs/scheduled-resources.md",
