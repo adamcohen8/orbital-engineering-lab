@@ -120,22 +120,11 @@ def schedule(clock, playback):
                 raise ValueError("Pause frames must be positive integers")
             mapping[t] = entry[value]
     ordered = ticks[::-1] if playback.get("direction") == "reverse" else ticks
-    count = len(ticks) + sum(pauses.values())
-    if count > POLICY.max_frames or count / fps > POLICY.max_duration_s:
-        raise ValueError("Limit playback including pauses to 600 frames and 30 seconds")
-    frames = []
-    for tick in ordered:
-        for hold in range(1 + pauses.get(tick, 0)):
-            frames.append(
-                dict(
-                    tick=tick,
-                    index=len(frames),
-                    pts_s=len(frames) / fps,
-                    hold=bool(hold),
-                    event=events.get(tick) if not hold else None,
-                )
-            )
-    return frames
+    from sim.review.scene.clock import expand_ticks
+
+    return expand_ticks(
+        ordered, fps, pauses, events, max_frames=POLICY.max_frames, max_duration_s=POLICY.max_duration_s
+    )
 
 
 def select_revision(history, clock, ticks, tick):

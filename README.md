@@ -60,8 +60,8 @@ It does not assess image quality or reschedule missed activities.
 ## Install And Run
 
 These managed installation steps target **macOS arm64 with CPython 3.11**.
-For [v1.6.0 orbit determination](docs/tracking-qualification.md), use the
-matching source or an installer that explicitly lists that version.
+For [Blender replays in v1.8.0](docs/blender.md), follow the source
+installation instructions in the guide and install Blender separately.
 On Windows, Linux or Intel Mac, use the
 [source installation](#source-installation-for-contributors).
 

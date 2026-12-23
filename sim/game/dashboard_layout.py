@@ -733,7 +733,9 @@ class DashboardLayoutMixin:
             target_xy = _project_moon_rotating_yz_to_plane(target_centered[:, :3])
             chaser_xy = _project_moon_rotating_yz_to_plane(chaser_centered[:, :3])
         else:
-            basis = self._eci_target_plane_basis(target_centered[-1])
+            # Use the attempt's initial I/R directions, even when ECI is opened mid-flight.
+            reference = self._target_orbit_reference_state()
+            basis = self._eci_target_plane_basis(reference) if reference is not None else None
             if basis is None:
                 self._text("Orbit-plane view unavailable", (plot.x + 16, plot.y + 16), self.small_font, (232, 194, 74))
                 return
@@ -748,17 +750,16 @@ class DashboardLayoutMixin:
             if target_orbit.size:
                 target_orbit_centered = np.array(target_orbit, dtype=float).reshape(-1, 6) - center_state
                 target_orbit_xy = _project_moon_rotating_yz_to_plane(target_orbit_centered[:, :3])
-        target_radius_km = float(np.linalg.norm(target_centered[-1, :3]))
-        half_span_km = max(target_radius_km * 1.18, center_radius_km * 1.25, 1.0)
-        target_scale_xy = target_xy if draw_history_trails else target_xy[-1:].copy()
-        chaser_scale_xy = chaser_xy if draw_history_trails else chaser_xy[-1:].copy()
-        all_xy_rows = [target_scale_xy, chaser_scale_xy, np.array([[0.0, 0.0]], dtype=float)]
-        if target_orbit_xy.size and frame_key != "moon_ric":
-            all_xy_rows.append(target_orbit_xy)
-        all_xy = np.vstack(all_xy_rows)
-        max_abs = float(np.nanmax(np.abs(all_xy))) if all_xy.size else 0.0
-        if np.isfinite(max_abs):
-            half_span_km = max(half_span_km, max_abs * 1.18)
+            orbit_radius_km = float(np.linalg.norm(target_centered[-1, :3]))
+            target_extent = target_xy if draw_history_trails else target_xy[-1:]
+            chaser_extent = chaser_xy if draw_history_trails else chaser_xy[-1:]
+            max_abs = float(np.nanmax(np.abs(np.vstack((target_extent, chaser_extent)))))
+            extent = max(orbit_radius_km, max_abs) if np.isfinite(max_abs) else orbit_radius_km
+        else:
+            # Keep the reference path and zoom fixed. Only the vehicles and trails move.
+            target_orbit_xy, apoapsis = _earth_orbit_guide_xy(reference)
+            extent = max(apoapsis, float(np.linalg.norm(reference[:3])))
+        half_span_km = max(extent * PLOT_OVERLAY_MARGIN, center_radius_km * 1.25, 1.0)
         scale = min(plot.width, plot.height) * 0.5 / half_span_km
 
         def to_px_xy(xy: np.ndarray) -> tuple[int, int]:
@@ -781,9 +782,10 @@ class DashboardLayoutMixin:
         if target_orbit_xy.size:
             target_orbit_trail = rows_to_px(_sample_rows(target_orbit_xy, MAX_TARGET_ORBIT_DRAW_POINTS))
             if len(target_orbit_trail) >= 2:
-                pygame.draw.lines(self.screen, (66, 76, 92), False, target_orbit_trail, width=1)
-        else:
-            orbit_radius_px = max(2, int(round(target_radius_km * scale)))
+                guide_color = (66, 76, 92) if frame_key == "moon_ric" else (103, 124, 150)
+                pygame.draw.lines(self.screen, guide_color, False, target_orbit_trail, width=1)
+        elif frame_key == "moon_ric":
+            orbit_radius_px = max(2, int(round(orbit_radius_km * scale)))
             orbit_rect = pygame.Rect(0, 0, orbit_radius_px * 2, orbit_radius_px * 2)
             orbit_rect.center = plot.center
             pygame.draw.ellipse(self.screen, (66, 76, 92), orbit_rect, width=1)
@@ -817,8 +819,8 @@ class DashboardLayoutMixin:
             fallback_radius_px=7,
         )
         self.screen.set_clip(previous_clip)
-        x_label = "T" if frame_key == "moon_ric" else "I"
-        y_label = "N" if frame_key == "moon_ric" else "R"
+        x_label = "T" if frame_key == "moon_ric" else "I0"
+        y_label = "N" if frame_key == "moon_ric" else "R0"
         self._text(x_label, (plot.right - 34, plot.centery + 8), self.small_font, (170, 180, 195))
         self._text(y_label, (plot.centerx + 8, plot.top + 8), self.small_font, (170, 180, 195))
         self._text(panel_label, (plot.x + 14, plot.bottom - 24), self.small_font, (150, 160, 176))
@@ -861,7 +863,7 @@ class DashboardLayoutMixin:
         plane = _plane_key_for_axes(x_axis=x_axis, y_axis=y_axis) or "RIC"
         if _relative_frame_key(getattr(self, "relative_frame", "ric")) == "moon_ric":
             return f"Moon View ({plane} Swap): Tangential Vs Normal"
-        return f"ECI View ({plane} Swap): In-Track Vs Radial"
+        return f"ECI View ({plane} Swap): Fixed orbit plane"
 
     def _plot_view_mode_for_axes(self, *, x_axis: int, y_axis: int) -> str:
         if _relative_frame_key(getattr(self, "relative_frame", "ric")) == "cislunar_l1":

@@ -272,6 +272,25 @@ def _project_eci_positions_to_plane(positions_eci_km: np.ndarray, *, x_hat: np.n
     return np.column_stack((positions[:, :3] @ x_axis, positions[:, :3] @ y_axis)).astype(float)
 
 
+def _earth_orbit_guide_xy(target_state_eci: np.ndarray) -> tuple[np.ndarray, float]:
+    """Return the Earth orbit guide in the supplied state's I/R axes and its apoapsis radius."""
+    try:
+        elements = rv_to_coe_eci(target_state_eci[:3], target_state_eci[3:6])
+    except ValueError:
+        # An unbound state has no closed orbit. Keep its actual trail visible.
+        return np.empty((0, 2), dtype=float), 0.0
+
+    a, e = elements.a_km, elements.ecc
+    # Sample eccentric anomaly, including both apsides and the closing point.
+    anomaly = np.linspace(0.0, 2.0 * np.pi, 361)
+    p = a * (np.cos(anomaly) - e)
+    q = a * np.sqrt(1.0 - e * e) * np.sin(anomaly)
+    # Rotate the perifocal ellipse into the reference plane axes used for the trails.
+    nu = np.deg2rad(elements.true_anomaly_deg)
+    sn, cs = np.sin(nu), np.cos(nu)
+    return np.column_stack((q * cs - p * sn, p * cs + q * sn)), a * (1.0 + e)
+
+
 def _project_moon_rotating_yz_to_plane(moon_centered_positions_km: np.ndarray) -> np.ndarray:
     positions = np.array(moon_centered_positions_km, dtype=float)
     if positions.size == 0:
