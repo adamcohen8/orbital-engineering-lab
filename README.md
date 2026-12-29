@@ -16,7 +16,7 @@ events and engineering margins behind the result. No service account is required
 
 | [Relative motion](docs/quickstart.md) | [Radar imaging](examples/imaging/README.md) | [Thermal control](examples/coupled_engineering/README.md) |
 | :---: | :---: | :---: |
-| [![Chaser distance falls from about 3.00 to 2.46 km over 300 seconds](docs/assets/plots/quickstart-range.png)](docs/assets/plots/quickstart-range.png) | [![Modeled stripmap SAR resolution across a coastal grid beside the satellite ground track](docs/assets/plots/coastal-sar.png)](docs/assets/plots/coastal-sar.png) | [![Payload temperature reaches its 335 K limit five times as protection cycles the load](docs/assets/plots/payload-temperature.png)](docs/assets/plots/payload-temperature.png) |
+| [![Chaser distance falls from about 3.00 to 2.46 km over 300 seconds](https://raw.githubusercontent.com/adamcohen8/orbital-engineering-lab/b81b69991d88b91d8c3ca9c4b01d6424638524cc/docs/assets/plots/quickstart-range.png)](docs/assets/plots/quickstart-range.png) | [![Modeled stripmap SAR resolution across a coastal grid beside the satellite ground track](https://raw.githubusercontent.com/adamcohen8/orbital-engineering-lab/b81b69991d88b91d8c3ca9c4b01d6424638524cc/docs/assets/plots/coastal-sar.png)](docs/assets/plots/coastal-sar.png) | [![Payload temperature reaches its 335 K limit five times as protection cycles the load](https://raw.githubusercontent.com/adamcohen8/orbital-engineering-lab/b81b69991d88b91d8c3ca9c4b01d6424638524cc/docs/assets/plots/payload-temperature.png)](docs/assets/plots/payload-temperature.png) |
 
 ## Will the image reach the ground?
 
