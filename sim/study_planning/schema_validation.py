@@ -29,7 +29,10 @@ def validate_schema(value: Any, schema: Mapping[str, Any], *, path: str = "$") -
 
 
 def _validate(value: Any, schema: Mapping[str, Any], *, path: str, issues: list[SchemaIssue]) -> None:
-    if "const" in schema and value != schema["const"]:
+    # JSON booleans are distinct from the numbers 0 and 1.
+    if "const" in schema and (
+        isinstance(value, bool) != isinstance(schema["const"], bool) or value != schema["const"]
+    ):
         issues.append(SchemaIssue(path, f"must equal {schema['const']!r}"))
         return
     if "enum" in schema and value not in schema["enum"]:

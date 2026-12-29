@@ -410,7 +410,10 @@ class DashboardPredictionMixin:
                 for target_t in times:
                     step_s = float(target_t - previous_t)
                     if step_s > 0.0:
-                        absolute = propagate_cr3bp_state(absolute, step_s, propagation_time, **self._prediction_numeric_options())
+                        absolute = propagate_cr3bp_state(
+                            absolute, step_s, propagation_time,
+                            **self._prediction_numeric_options(), **_cr3bp_projection_step_options(step_s)
+                        )
                         propagation_time += step_s
                     rows.append(absolute - origin)
                     previous_t = float(target_t)
@@ -658,11 +661,12 @@ class DashboardPredictionMixin:
             now_s = self._current_time_s()
             reference = self._reference_cache_state()
             cached = prediction_cache.get(str(cache_name))
-            if cached is not None and interval_s > 0.0:
+            if cached is not None and interval_s > 0.0 and cached.get("active_burn", False) == active_burn:
                 age_s = now_s - float(cached.get("time_s", -np.inf))
                 if (
                     age_s >= 0.0
                     and age_s < float(interval_s)
+                    and (age_s == 0.0 or not self._cr3bp_horizon_limited_by_time())
                     and _cr3bp_relative_cache_valid(cached.get("rel0"), rel0)
                     and _cr3bp_reference_cache_valid(
                         cached.get("reference"),
@@ -691,6 +695,7 @@ class DashboardPredictionMixin:
             prediction_cache[str(cache_name)] = {
                 "time_s": now_s,
                 "rel0": rel0.copy(),
+                "active_burn": bool(active_burn),
                 "prediction": prediction,
                 "reference": reference,
             }
@@ -715,7 +720,7 @@ class DashboardPredictionMixin:
         now_s = self._current_time_s()
         reference = self._reference_cache_state()
         cached = prediction_cache.get(str(cache_name))
-        if cached is not None and interval_s > 0.0:
+        if cached is not None and interval_s > 0.0 and cached.get("active_burn", False) == active_burn:
             age_s = now_s - float(cached.get("time_s", -np.inf))
             if age_s >= 0.0 and age_s < float(interval_s):
                 prediction = cached.get("prediction")
@@ -731,6 +736,7 @@ class DashboardPredictionMixin:
         prediction_cache[str(cache_name)] = {
             "time_s": now_s,
             "rel0": rel0.copy(),
+            "active_burn": bool(active_burn),
             "prediction": prediction,
             "reference": reference,
         }
@@ -763,11 +769,19 @@ class DashboardPredictionMixin:
     def _current_time_s(self) -> float:
         return float(self.t_s[-1]) if self.t_s else 0.0
 
+    def _cr3bp_horizon_limited_by_time(self) -> bool:
+        mode = _cr3bp_coast_prediction_horizon_mode_key(getattr(self, "cr3bp_coast_prediction_horizon_mode", "default"))
+        if mode != "time_remaining":
+            return False
+        remaining = self._mission_time_remaining_s()
+        cap = _positive_float_or_none(getattr(self, "cr3bp_coast_prediction_horizon_s", None))
+        return remaining is not None and (cap is None or remaining < cap)
+
     def _mission_time_remaining_s(self) -> float | None:
         budget = _positive_float_or_none(getattr(self, "mission_time_budget_s", None))
         if budget is None:
             return None
-        start_s = float(self.t_s[0]) if self.t_s else 0.0
+        start_s = float(getattr(self, "_mission_start_time_s", self.t_s[0])) if self.t_s else 0.0
         elapsed_s = max(self._current_time_s() - start_s, 0.0)
         return max(float(budget) - elapsed_s, 0.0)
 
@@ -843,6 +857,7 @@ class DashboardPredictionMixin:
             stms=stms,
             basis_axes=basis_axes,
             basis_omega=basis_omega,
+            **self._prediction_numeric_options(),
         )
 
     def _capped_projection_points_for_zoom(
@@ -958,7 +973,10 @@ class DashboardPredictionMixin:
             for target_t in times:
                 step_s = float(target_t - previous_t)
                 if step_s > 0.0:
-                    state = propagate_cr3bp_state(state, step_s, current_t, **self._prediction_numeric_options())
+                    state = propagate_cr3bp_state(
+                        state, step_s, current_t,
+                        **self._prediction_numeric_options(), **_cr3bp_projection_step_options(step_s)
+                    )
                     current_t += step_s
                 rows.append(state - origin)
                 previous_t = float(target_t)

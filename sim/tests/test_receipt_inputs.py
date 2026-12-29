@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 
 import pytest
@@ -201,3 +202,35 @@ def test_symlink_parent_input_is_rejected(tmp_path: Path) -> None:
         pytest.skip("symbolic links are unavailable")
     with pytest.raises(InputCaptureError, match="symbolic"):
         capture({"data_sources": {"obs": {"path": "link/obs.dat"}}}, tmp_path)
+
+
+def test_capture_inline_ids_skip_reserved_suffixes_and_reset_across_reads(tmp_path: Path) -> None:
+    archive = tmp_path / "batch.json"
+    reserved = tmp_path / "reserved.txt"
+    reserved.write_bytes(b"reserved")
+    study = {
+        "data_sources": {
+            "batch-inline-3": {"path": reserved.name},
+            "batch": {"path": archive.name},
+        }
+    }
+    for count in (11, 4):
+        groups = [{"records": [i, -0.0]} for i in range(count)]
+        archive.write_text(json.dumps({"groups": groups}), encoding="utf-8")
+        _, manifest, reasons = capture(study, tmp_path)
+        ids = ["batch-inline", "batch-inline-2", *(f"batch-inline-{i}" for i in range(4, count + 2))]
+        entries = manifest["entries"]
+        assert reasons == []
+        assert list(entries) == sorted(["batch", "batch-inline-3", *ids])
+        assert manifest["inputs"] == list(entries.values())
+        assert entries["batch"]["sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+        assert entries["batch-inline-3"]["logical_path"] == "inputs/reserved.txt"
+        for i, name in enumerate(ids):
+            entry = entries[name]
+            assert entry["role"] == f"study.data_sources.batch.path::resource.groups[{i}].records"
+            assert entry["sha256"] == hashlib.sha256(f"[{i},-0.0]".encode()).hexdigest()
+            assert entry["value"] == groups[i]["records"]
+
+    reserved.unlink()
+    with pytest.raises(FileNotFoundError, match="reserved.txt"):
+        capture(study, tmp_path)

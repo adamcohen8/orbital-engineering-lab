@@ -23,7 +23,7 @@ import numpy as np
 from scipy.optimize import Bounds, NonlinearConstraint, minimize
 
 from sim.dynamics.orbit.accelerations import OrbitContext
-from sim.dynamics.orbit.elements import rv_to_coe_eci
+from sim.dynamics.orbit.elements import _escape_energy_roundoff, rv_to_coe_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin, j3_plugin, j4_plugin
 from sim.pro_features import FEATURE_TRAJECTORY_OPTIMIZATION, require_pro_feature
@@ -156,6 +156,13 @@ def _integer(value: Any, context: str) -> int:
     if result != value:
         raise TrajectoryOptimizationError(f"{context} must be an integer.")
     return result
+
+
+def _seed(value: Any, context: str) -> int:
+    seed = _integer(value, context)
+    if seed < 0:
+        raise TrajectoryOptimizationError(f"{context} must be nonnegative.")
+    return seed
 
 
 def _vector(value: Any, size: int, context: str) -> tuple[float, ...]:
@@ -468,16 +475,7 @@ class TrajectoryOptimizationProblem:
             raise TrajectoryOptimizationError("Only one shooting node may precede a segment.")
         solver = _parse_solver(raw.get("solver") or {})
         robustness = _parse_robustness(raw.get("robustness") or {})
-        duration_bound_s = 0.0
-        for segment in segments:
-            duration_bound_s += float(segment.get("duration_s", segment.get("stop", {}).get("max_duration_s", 0.0)))
-        derived_steps = math.ceil(duration_bound_s / propagation["step_s"])
-        derived_steps *= solver["evaluation_budget"] + robustness["sample_count"] + 1
-        if derived_steps > _MAX_DERIVED_PROPAGATION_STEPS:
-            raise TrajectoryOptimizationError(
-                "Problem exceeds the bounded derived propagation workload limit."
-            )
-        return cls(
+        problem = cls(
             name,
             _vector(raw.get("initial_state_eci_km_km_s"), 6, "initial state"),
             wet,
@@ -492,6 +490,32 @@ class TrajectoryOptimizationProblem:
             solver,
             robustness,
         )
+        if problem.derived_propagation_steps > _MAX_DERIVED_PROPAGATION_STEPS:
+            raise TrajectoryOptimizationError(
+                "Problem exceeds the bounded derived propagation workload limit."
+            )
+        return problem
+
+    @property
+    def derived_propagation_steps(self) -> int:
+        """Bound the outer steps per solve including repropagation and robustness."""
+        # Materialization replaces nominal durations with decision values.
+        duration_limits = {v.segment: v.upper for v in self.variables if v.field == "duration_s"}
+        steps = 0
+        for segment in self.segments:
+            if segment["type"] == "impulsive_burn":
+                continue
+            if "stop" in segment:
+                duration = segment["stop"]["max_duration_s"]
+                steps += self.propagation["event_max_iterations"] + 1
+            else:
+                duration = duration_limits.get(segment["name"], segment["duration_s"])
+            ratio = duration / self.propagation["step_s"]
+            if not math.isfinite(ratio):
+                raise TrajectoryOptimizationError("Problem exceeds the bounded derived propagation workload limit.")
+            # Each segment propagates its own partial final step.
+            steps += math.ceil(ratio)
+        return steps * (self.solver["evaluation_budget"] + self.robustness["sample_count"] + 1)
 
     @classmethod
     def from_json(cls, path: Path | str) -> TrajectoryOptimizationProblem:
@@ -694,7 +718,7 @@ def _parse_solver(value: Mapping[str, Any]) -> dict[str, Any]:
         "finite_difference_rel_step": _positive(raw.get("finite_difference_rel_step", 1e-6), "finite difference step"),
         "evaluation_budget": _integer(raw.get("evaluation_budget", 5000), "solver.evaluation_budget"),
         "multi_start_count": _integer(raw.get("multi_start_count", 1), "solver.multi_start_count"),
-        "seed": _integer(raw.get("seed", 0), "solver.seed"),
+        "seed": _seed(raw.get("seed", 0), "solver.seed"),
     }
     if (
         not 1 <= result["max_iterations"] <= _MAX_SOLVER_ITERATIONS
@@ -715,7 +739,7 @@ def _parse_robustness(value: Mapping[str, Any]) -> dict[str, Any]:
     )
     result = {
         "sample_count": _integer(raw.get("sample_count", 0), "robustness.sample_count"),
-        "seed": _integer(raw.get("seed", 0), "robustness.seed"),
+        "seed": _seed(raw.get("seed", 0), "robustness.seed"),
         "position_sigma_km": _finite(raw.get("position_sigma_km", 0.0), "position sigma"),
         "velocity_sigma_km_s": _finite(raw.get("velocity_sigma_km_s", 0.0), "velocity sigma"),
         "thrust_scale_sigma": _finite(raw.get("thrust_scale_sigma", 0.0), "thrust sigma"),
@@ -863,20 +887,21 @@ def _sample_state_fields(state: np.ndarray, problem: TrajectoryOptimizationProbl
     r_norm = float(np.linalg.norm(state[:3]))
     v_norm = float(np.linalg.norm(state[3:]))
     if r_norm <= 0.0:
-        raise ValueError("Position norm must be positive.")
+        raise TrajectoryOptimizationError("Position norm must be positive.")
     h = (y * vz - z * vy, z * vx - x * vz, x * vy - y * vx)
     if float(np.linalg.norm(h)) <= 0.0:
-        raise ValueError("Angular momentum norm must be positive.")
+        raise TrajectoryOptimizationError("Angular momentum norm must be positive.")
     mu = problem.propagation["mu_km3_s2"]
     e = (
         np.asarray((vy * h[2] - vz * h[1], vz * h[0] - vx * h[2], vx * h[1] - vy * h[0])) / mu
         - state[:3] / r_norm
     )
-    energy = 0.5 * v_norm * v_norm - mu / r_norm
-    if abs(energy) <= 1e-15:
-        raise ValueError("Parabolic COEs are not supported.")
+    gravity_term = mu / r_norm
+    energy = 0.5 * v_norm * v_norm - gravity_term
+    if abs(energy) <= max(1e-15, _escape_energy_roundoff(gravity_term)):
+        raise TrajectoryOptimizationError("Parabolic COEs are not supported.")
     if -mu / (2.0 * energy) <= 0.0 or float(np.linalg.norm(e)) >= 1.0:
-        raise ValueError("Only elliptical Earth-centered COEs are supported.")
+        raise TrajectoryOptimizationError("Only elliptical Earth-centered COEs are supported.")
     return {
         "position_x_km": x, "position_y_km": y, "position_z_km": z,
         "velocity_x_km_s": vx, "velocity_y_km_s": vy, "velocity_z_km_s": vz,
@@ -917,6 +942,13 @@ def _coast_samples(
     return samples()
 
 
+def _validate_physical_decisions(values: np.ndarray, lower: np.ndarray, upper: np.ndarray) -> None:
+    if values.shape != lower.shape or not np.all(np.isfinite(values)):
+        raise TrajectoryOptimizationError("Decision vector has the wrong shape or nonfinite values.")
+    if np.any(values < lower - 1e-12) or np.any(values > upper + 1e-12):
+        raise TrajectoryOptimizationError("Decision vector violates declared bounds.")
+
+
 def _evaluate_trajectory(
     problem: TrajectoryOptimizationProblem,
     physical: Sequence[float],
@@ -926,11 +958,8 @@ def _evaluate_trajectory(
 ) -> dict[str, Any]:
     _require_numeric_backend(problem)
     values = np.asarray(physical, dtype=float)
-    names, _, lower, upper, _ = _decision_contract(problem)
-    if values.shape != (len(names),) or not np.all(np.isfinite(values)):
-        raise TrajectoryOptimizationError("Decision vector has the wrong shape or nonfinite values.")
-    if np.any(values < lower - 1e-12) or np.any(values > upper + 1e-12):
-        raise TrajectoryOptimizationError("Decision vector violates declared bounds.")
+    _, _, lower, upper, _ = _decision_contract(problem)
+    _validate_physical_decisions(values, lower, upper)
     segments, nodes = _materialize(problem, values)
     state = np.asarray(problem.initial_state, dtype=float).copy()
     if initial_perturbation is not None:
@@ -1012,17 +1041,10 @@ def _evaluate_trajectory(
                 prior_actual = _state_metrics(state, elapsed, mass, problem)[stop["quantity"]]
                 if stop["quantity"] in _ANGULAR_METRICS:
                     prior_unwrapped = prior_actual
-                    angular_delta = _wrap_degrees(stop["target"] - prior_actual)
-                    if stop["direction"] == "increasing" and angular_delta < 0.0:
-                        angular_delta += 360.0
-                    elif stop["direction"] == "decreasing" and angular_delta > 0.0:
-                        angular_delta -= 360.0
-                    event_target = prior_actual + angular_delta
                 else:
                     event_target = stop["target"]
             remaining = duration
             found_event = False
-            event_search_started = False
             coast_samples = _coast_samples(problem, segment, state, remaining)
             while remaining > 1e-12:
                 dt = min(problem.propagation["step_s"], remaining)
@@ -1052,7 +1074,6 @@ def _evaluate_trajectory(
                     resources["finite_burn_delta_v_m_s"] += thrust / (0.5 * (previous_mass + mass)) * dt
                 sample(segment["name"], thrust)
                 if stop and elapsed - start_time >= stop["minimum_elapsed_s"]:
-                    first_search_step = not event_search_started
                     actual = _state_metrics(state, elapsed, mass, problem)[stop["quantity"]]
                     if stop["quantity"] in _ANGULAR_METRICS:
                         current_unwrapped = prior_unwrapped + _wrap_degrees(actual - prior_actual)
@@ -1078,24 +1099,20 @@ def _evaluate_trajectory(
                         else:
                             left_unwrapped = left_actual
                     if stop["quantity"] in _ANGULAR_METRICS:
-                        if stop["minimum_elapsed_s"] > 0.0 and first_search_step:
-                            event_target = _angular_event_target_at_boundary(
-                                stop["target"],
-                                left_unwrapped,
-                                stop["direction"],
-                                current_unwrapped - left_unwrapped,
-                                problem.propagation["event_value_tolerance"],
-                            )
-                        elif stop["direction"] == "either":
-                            turns = (prior_unwrapped - stop["target"]) / 360.0
-                            branch = math.ceil(turns) if current_unwrapped >= prior_unwrapped else math.floor(turns)
-                            event_target = stop["target"] + 360.0 * branch
+                        # A reversal may bring a previously passed branch back into
+                        # reach in the requested direction, even without a full turn.
+                        event_target = _angular_event_target_at_boundary(
+                            stop["target"],
+                            left_unwrapped,
+                            stop["direction"],
+                            current_unwrapped - left_unwrapped,
+                            problem.propagation["event_value_tolerance"],
+                        )
                         left_value = left_unwrapped - event_target
                         current_value = current_unwrapped - event_target
                     else:
                         left_value = left_actual - event_target
                         current_value = current_unwrapped - event_target
-                    event_search_started = True
                     left_hit = abs(left_value) <= problem.propagation["event_value_tolerance"] and (
                         stop["direction"] == "either"
                         or (stop["direction"] == "increasing" and current_value > left_value)
@@ -1319,7 +1336,11 @@ class _Evaluator:
                 raise EvaluationBudgetExceeded("Authoritative trajectory evaluation budget exhausted.")
             self.calls += 1
             try:
-                self.cache[key] = _evaluate_trajectory(self.problem, self.physical(scaled))
+                trial = _evaluate_trajectory(self.problem, self.physical(scaled))
+                # Only fresh accepted repropagation needs the full series.
+                # Retain sampled extrema and constraint results for the solver.
+                del trial["trajectory"]
+                self.cache[key] = trial
             except TrajectoryOptimizationError as exc:
                 self.cache[key] = {
                     "status": "invalid",
@@ -1463,6 +1484,7 @@ def _finite_difference_derivatives(
     values = np.asarray(physical, dtype=float)
     if values.shape != initial.shape:
         raise TrajectoryOptimizationError("Decision vector has the wrong shape.")
+    _validate_physical_decisions(values, lower, upper)
     evaluator = _Evaluator(parsed, initial, scale)
     scaled = (values - initial) / scale
     scaled_lower, scaled_upper = (lower - initial) / scale, (upper - initial) / scale
@@ -1534,6 +1556,9 @@ def _solve_trajectory_optimization(
                 options["ftol"] = parsed.solver["ftol"]
             else:
                 options["gtol"] = parsed.solver["ftol"]
+                # Bounds alone otherwise give trust-constr a sparse Jacobian,
+                # which is incompatible with its dense SVD factorization.
+                options["sparse_jacobian"] = False
                 options["factorization_method"] = "SVDFactorization"
             objective_function = partial(_objective_value, evaluator)
             objective_jacobian = partial(

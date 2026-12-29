@@ -2,7 +2,10 @@
 
 Starting with v1.0, OEL has one open-source local edition. The package retains
 its dependency profiles and existing module names, including legacy names
-containing `pro`. Local workflows require no license activation.
+containing `pro`. Local workflows require no license activation. Development
+checkouts, linked Git worktrees and public builds share the same local feature
+list in `sim.pro_features`. The legacy `require_pro_feature` function checks
+the workflow name without reading a license file or requiring owner mode.
 
 See [OEL local workflows](v1-local-workflows.md) for campaign and parallel
 execution, covariance and conjunction, trajectory and constellation design, RF,

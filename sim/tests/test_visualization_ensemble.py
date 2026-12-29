@@ -67,6 +67,27 @@ def test_full_reference_and_exact_pages(index):
         ]
 
 
+@pytest.mark.parametrize(
+    "bins,values,expected",
+    [
+        (22, [0, 15, 22], [0, 15, 21]),
+        (2, [-1e50, -1, 0, 1e50], [0, 0, 1, 1]),
+        (3, [0, 1 / 3, 2 / 3, 1], [0, 0, 1, 2]),
+    ],
+)
+def test_exact_bin_edges_and_drill(tmp_path, bins, values, expected):
+    base = dict(next(observations()), status="ok")
+    rows = [dict(base, sample=str(i), time_s=value, signal=value) for i, value in enumerate(values)]
+    src = make(tmp_path / "edges", rows)
+    view = dict(VIEW, bins=bins, through=2)
+    m = inspect_ensemble(*src, dict(SUMMARY, view=view))["overview"]
+    assert m["cells"] == [[i, i, n, n] for i, n in sorted(Counter(expected).items())]
+    for i in set(expected):
+        matches = [row for row, slot in zip(rows, expected) if slot == i]
+        assert inspect_ensemble(*src, dict(action="drill", view=view, cell=[i, i]))["rows"] == matches
+        assert m["quantiles"]["by_x"][i][0] == matches[0]["signal"]
+
+
 def test_hierarchy_and_original_rows(index):
     for level in KEY:
         r = inspect_ensemble(*index, dict(action="inventory", level=level))
@@ -80,6 +101,24 @@ def test_hierarchy_and_original_rows(index):
         "2",
         "3",
     ]
+
+
+def test_sample_inventory_pages_preserve_identity_and_counts(tmp_path):
+    rows = [dict(row, run=run) for row in observations() for run in ("2", "10")]
+    src = make(tmp_path / "samples", reversed(rows))
+    request = dict(action="inventory", level="sample", where={"family": "A"}, through=12, limit=5)
+    expected = []
+    for row in sorted(rows, key=lambda r: tuple(r[k] for k in KEY)):
+        if row["family"] == "A" and row["available_s"] <= 12:
+            group = {k: row[k] for k in KEY}
+            group["rows"] = 1
+            for status in ("ok", "failed", "invalid", "deferred", "rejected"):
+                group[status] = int(row["status"] == status)
+            expected.append(group)
+    for offset in (0, 5, 10, 15, 20, 22):
+        page = inspect_ensemble(*src, dict(request, offset=offset))
+        assert page["next_offset"] == (offset + 5 if offset + 5 < len(expected) else None)
+        assert json.dumps(page["groups"]) == json.dumps(expected[offset : offset + 5])
 
 
 def test_weighted_cdf_ties_zero_and_missing(tmp_path, index):
@@ -98,6 +137,30 @@ def test_weighted_cdf_ties_zero_and_missing(tmp_path, index):
     assert all(e["tied_rows"] == 124 for e in m["extremes"].values())
     assert m["quantiles"]["overall"] is None and m["cells"] == [[2, 2, 124, 0]]
     assert len(inspect_ensemble(*src, dict(action="drill", view=spec, cell=[2, 2], limit=200))["rows"]) == 124
+
+
+def test_weighted_quantiles_preserve_fractional_ranks_and_exclusions(tmp_path):
+    base = dict(next(observations()), status="ok", time_s=1, weight=0.1)
+    rows = [dict(base, sample=str(i), signal=i) for i in range(1, 21)]
+    rows += [dict(base, run="missing", signal=None, weight=100), dict(base, run="failed", status="failed", weight=100)]
+    src = make(tmp_path / "fractional", rows)
+    req = dict(SUMMARY, view=dict(VIEW, weighted=True, bins=2))
+    m = inspect_ensemble(*src, req)["overview"]
+    assert m["population"]["failed"] == m["missing"] == 1
+    assert m["complete"] == 20 and m["mass"] == 2
+    assert m["cells"] == [[1, 0, 10, 1], [1, 1, 10, 1]]
+    assert m["quantiles"]["overall"] == [1, 10, 19]
+    assert m["quantiles"]["by_x"] == [None, [1, 10, 19]]
+
+
+def test_weighted_median_accounts_for_mass_below_roundoff(tmp_path):
+    base = dict(next(observations()), status="ok", time_s=1)
+    rows = [dict(base, sample=str(i), signal=i, weight=w) for i, w in enumerate((1, 1, 5e-324))]
+    src = make(tmp_path / "tiny", rows)
+    req = dict(SUMMARY, view=dict(VIEW, weighted=True))
+    m = inspect_ensemble(*src, req)["overview"]
+    # Any positive third weight puts the first row strictly below half the total.
+    assert m["quantiles"]["overall"] == [0, 1, 1]
 
 
 def test_order_workers_cutoff_and_history(tmp_path, index):
@@ -182,6 +245,18 @@ def test_reject_bad_projection(index, args):
         inspect_ensemble(*index, dict(SUMMARY, view=VIEW | args))
 
 
+def test_reject_legacy_rounded_weight_cache(index, tmp_path):
+    req = dict(SUMMARY, view=dict(VIEW, weighted=True))
+    overview = inspect_ensemble(*index, req)["overview"]
+    saved = tmp_path / "weighted.json"
+    saved.write_text(json.dumps(overview))
+    assert inspect_ensemble(*index, req, reuse=(saved, _digest(overview)))["timings"]["cached"]
+    del overview["quantiles"]["weight_algorithm"]
+    saved.write_text(json.dumps(overview))
+    with pytest.raises(ValueError, match="Stale"):
+        inspect_ensemble(*index, req, reuse=(saved, _digest(overview)))
+
+
 def test_binding_and_cache(index, tmp_path):
     r = inspect_ensemble(*index, SUMMARY)
     saved = tmp_path / "summary.json"
@@ -195,6 +270,11 @@ def test_binding_and_cache(index, tmp_path):
         updated = make(tmp_path / key, (p if p["sample"] != "97" else p | {key: 1.23} for p in observations()))
         with pytest.raises(ValueError, match="Stale"):
             inspect_ensemble(*updated, SUMMARY, reuse=reuse)
+    legacy = dict(r["overview"])
+    del legacy["bin_algorithm"]
+    saved.write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="Stale"):
+        inspect_ensemble(*index, SUMMARY, reuse=(saved, _digest(legacy)))
     saved.write_text("{}")
     with pytest.raises(ValueError, match="Stale"):
         inspect_ensemble(*index, SUMMARY, reuse=reuse)

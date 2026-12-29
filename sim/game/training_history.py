@@ -1,4 +1,5 @@
 # ruff: noqa: F401,F403,F405,I001
+from .operator import DELTA_V_BUDGET_TOLERANCE_M_S
 from .training_models import *
 from .scoring import *
 from .training_geometry import *
@@ -40,10 +41,11 @@ def _aerodynamic_control_telemetry(
     except (AttributeError, IndexError, TypeError, ValueError, ZeroDivisionError):
         return empty
     state = getattr(provider, "command_state", None)
-    values["control_active"] = bool(
+    legacy_active = bool(
         state is not None
         and (abs(float(getattr(state, "pitch", 0.0))) > 1.0e-9 or abs(float(getattr(state, "roll", 0.0))) > 1.0e-9)
     )
+    values["control_active"] = bool(getattr(provider, "aerodynamic_control_active", legacy_active))
     for key in (
         "ballistic_coefficient_kg_m2",
         "drag_area_m2",
@@ -120,6 +122,7 @@ class RPOTrainingTracker:
         self._guided_tutorial_speed_complete = False
         self._sun_angle_ok_by_constraint: dict[str, list[bool]] = {}
         self._sun_angle_deg_by_constraint: dict[str, list[float]] = {}
+        self._keepout_prefix: tuple[float, int, bool] | None = None
         self._history_capacity = 0
         self._history_count = 0
         self._t_array = np.zeros(0, dtype=float)
@@ -175,6 +178,7 @@ class RPOTrainingTracker:
             self._guided_tutorial_speed_complete = False
         self._sun_angle_ok_by_constraint.clear()
         self._sun_angle_deg_by_constraint.clear()
+        self._keepout_prefix = None
         self._history_count = 0
 
     def mark_guided_tutorial_burn_complete(self, name: str) -> None:
@@ -203,14 +207,18 @@ class RPOTrainingTracker:
         if target is None or chaser is None:
             return
         native_frames = _native_training_frames(self.config, snapshot, target, chaser) if self.numeric_backend == "rust" else None
-        rel = native_frames[0] if native_frames is not None else relative_state_from_arrays(target, chaser, frame=self.config.relative_frame)
+        rel = native_frames[0] if native_frames is not None else relative_state_from_arrays(
+            target, chaser, frame=self.config.relative_frame, numeric_backend=self.numeric_backend
+        )
         self.t_s.append(float(snapshot.time_s))
         self.rel_ric_hist.append(rel)
         reference = snapshot.truth.get(self.config.target_reference_object_id)
         if native_frames is not None:
             target_reference_rel = native_frames[1]
         elif reference is not None:
-            target_reference_rel = relative_state_from_arrays(reference, target, frame=self.config.relative_frame)
+            target_reference_rel = relative_state_from_arrays(
+                reference, target, frame=self.config.relative_frame, numeric_backend=self.numeric_backend
+            )
         else:
             target_reference_rel = np.full(6, np.nan, dtype=float)
         self.target_reference_rel_hist.append(target_reference_rel)
@@ -689,8 +697,9 @@ class RPOTrainingTracker:
             return False, None, 0.0
         coast_s = 0.0
         best_s = 0.0
-        for idx in range(int(active_idx[0]) + 1, n - 1):
-            dt = float(t[idx + 1] - t[idx])
+        # Snapshot i reports the control applied over the interval ending at t[i].
+        for idx in range(int(active_idx[0]) + 1, n):
+            dt = float(t[idx] - t[idx - 1])
             if not np.isfinite(dt) or dt <= 0.0:
                 continue
             if active[idx]:
@@ -699,7 +708,7 @@ class RPOTrainingTracker:
             coast_s += dt
             best_s = max(best_s, coast_s)
             if coast_s >= float(required_s):
-                return True, idx + 1, best_s
+                return True, idx, best_s
         return False, None, best_s
 
     def _record_inspection_gate_sample(
@@ -1050,6 +1059,27 @@ class RPOTrainingTracker:
         center_c = float(np.array(self.config.goal_nmt_center_ric_km, dtype=float).reshape(3)[2])
         return float(np.sqrt((state[2] - center_c) ** 2 + (state[5] / n) ** 2))
 
+    def _keepout_segment_crossing(self, positions: np.ndarray, radius_km: float) -> bool:
+        # Only the tracker's private array has an append-only prefix. Manually
+        # populated list histories may change between scores.
+        if not self._history_arrays_available():
+            return _segment_crosses_sphere_km(positions, radius_km)
+
+        start, crossed = 0, False
+        prefix = self._keepout_prefix
+        if prefix is not None and prefix[0] == radius_km and prefix[1] <= len(positions):
+            # Include the previous endpoint to test the segment across the join.
+            start, crossed = prefix[1] - 1, prefix[2]
+        try:
+            # Cache only clean evaluations. Replay exceptional data with the
+            # original array and caller's NumPy warning/error policy.
+            with np.errstate(all="raise"):
+                crossed = _segment_crosses_sphere_km(positions[start:], radius_km) or crossed
+        except FloatingPointError:
+            return _segment_crosses_sphere_km(positions, radius_km)
+        self._keepout_prefix = (radius_km, len(positions), crossed)
+        return crossed
+
     def score(self) -> RPOTrainingScore:
         if self._score_cache is not None:
             return self._score_cache
@@ -1088,8 +1118,8 @@ class RPOTrainingTracker:
                 final_nmt_drift_velocity_error_km_s=float("nan"),
                 goal_met=False,
                 level_passed=False,
-                level_failed=True,
-                pass_fail_reasons=("No samples recorded.",),
+                level_failed=bool(self.config.enabled),
+                pass_fail_reasons=("No samples recorded.",) if self.config.enabled else (),
                 keepout_violation=False,
                 hard_speed_limit_violation=False,
                 forbidden_region_violation=False,
@@ -1159,7 +1189,7 @@ class RPOTrainingTracker:
         keepout_violation = False
         if self.config.keepout_radius_km is not None:
             inside = ranges < float(self.config.keepout_radius_km)
-            keepout_violation = bool(np.any(inside)) or _segment_crosses_sphere_km(
+            keepout_violation = bool(np.any(inside)) or self._keepout_segment_crossing(
                 rel[:, :3],
                 float(self.config.keepout_radius_km),
             )
@@ -1323,7 +1353,12 @@ class RPOTrainingTracker:
         if time_failed:
             reasons.append(f"Time budget exceeded ({float(self.config.max_time_s):.0f} s).")
         dv_failed = False
-        if self.config.max_delta_v_m_s is not None and dv_m_s > float(self.config.max_delta_v_m_s):
+        # Timestamp subtraction can perturb an exact-budget impulse.
+        # Use the same comparison as the operator plan and mission HUD.
+        if (
+            self.config.max_delta_v_m_s is not None
+            and dv_m_s > float(self.config.max_delta_v_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
+        ):
             if self.config.fail_on_delta_v_budget:
                 budget_ok = False
                 dv_failed = True
@@ -1332,7 +1367,7 @@ class RPOTrainingTracker:
         if (
             not self.config.coast_target_after_delta_v_budget
             and self.config.max_target_delta_v_m_s is not None
-            and target_dv_m_s > float(self.config.max_target_delta_v_m_s)
+            and target_dv_m_s > float(self.config.max_target_delta_v_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
         ):
             budget_ok = False
             target_dv_failed = True

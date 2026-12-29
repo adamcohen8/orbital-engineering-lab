@@ -1,0 +1,18 @@
+{
+  "id": "decision:local-edition-v1",
+  "revision": 1,
+  "state": "active",
+  "scope": "OEL local edition",
+  "effective_from": "1.0.0",
+  "owner": "OEL product owner",
+  "supersedes": [],
+  "facts": {
+    "local_edition_count": 1,
+    "product_activation_required": false,
+    "retired_product_names": ["OEL Pro"]
+  },
+  "aliases": ["require_pro_feature", "license", "paid tier", "upgrade", "activation", "hosted service access"],
+  "summary": "OEL Pro was retired. One open-source local edition requires no product license or activation. No replacement paid tier is implied. Legacy names remain for compatibility. Private services require separate access. Check dependencies, tools and permissions independently.",
+  "sources": ["docs/public-vs-pro.md", "sim/pro_features.py"],
+  "rules": ["KG001", "KG002", "KG003"]
+}

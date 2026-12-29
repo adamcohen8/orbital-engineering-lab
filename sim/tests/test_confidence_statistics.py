@@ -136,3 +136,57 @@ def test_invalid_counts_and_probabilities_are_rejected(call):
 def test_planning_range_error_is_explicit_for_unresolvable_target():
     with pytest.raises(ValueError, match="supported trial-count range"):
         minimum_trials(math.nextafter(1.0, 0.0), 0.95)
+
+
+def test_small_positive_confidence_preserves_the_failure_tail():
+    # With one success the complementary tail is (1 - p)**20.
+    confidence = 1e-20
+    assert lower_bound(1, 20, confidence) == pytest.approx(0.9, abs=1e-15)
+    assert minimum_trials(0.95, confidence, 19) > 20
+    # At target reliability, the chance of 18+ failures is below the
+    # confidence level, but 17+ reaches it. Four successes are required.
+    assert _success_tail(18, 20, 0.05) < confidence < _success_tail(17, 20, 0.05)
+    assert demonstration_power(0.2, 20, 0.95, confidence, 19) == pytest.approx(_success_tail(4, 20, 0.2))
+
+
+def test_exact_half_probability_includes_the_boundary_outcome():
+    # At p=1/2, P(X>=4) = (15 + 6 + 1) / 64 for six trials.
+    confidence = 42 / 64
+    assert lower_bound(4, 6, confidence) == 0.5
+    assert minimum_trials(0.5, confidence, 2) == 6
+    assert demonstration_power(0.5, 6, 0.5, confidence, 2) == pytest.approx(22 / 64)
+
+
+@pytest.mark.parametrize("allowed_failures", [0, 1])
+def test_high_reliability_plan_meets_the_defining_tail_at_adjacent_counts(allowed_failures):
+    target = 0.9999999999999921
+    confidence = 0.95
+
+    def tail(n):
+        # Exact all-success term plus, when allowed, exactly one failure.
+        return target**n + allowed_failures * n * (1 - target) * target ** (n - 1)
+
+    count = minimum_trials(target, confidence, allowed_failures)
+    assert tail(count) <= 1 - confidence < tail(count - 1)
+    assert lower_bound(count - allowed_failures, count, confidence) >= target
+    assert lower_bound(count - 1 - allowed_failures, count - 1, confidence) < target
+
+
+@pytest.mark.parametrize(
+    ("trials", "failures", "target"),
+    [(3, 0, 9 / 16), (14, 2, 5 / 8)],
+)
+def test_exact_dyadic_threshold_is_eligible(trials, failures, target):
+    # Each term and the sum are exactly representable for these inputs.
+    successes = trials - failures
+    confidence = 1 - _success_tail(successes, trials, target)
+    assert lower_bound(successes, trials, confidence) == target
+    assert minimum_trials(target, confidence, failures) == trials
+    assert demonstration_power(0.5, trials, target, confidence, failures) == pytest.approx(
+        _success_tail(successes, trials, 0.5)
+    )
+
+
+def test_resolvable_all_success_bound_preserves_retained_assessment_precision():
+    # A one-bit change here invalidates the digest of a retained assessment.
+    assert lower_bound(59, 59, 0.95) == math.exp(math.log1p(-0.95) / 59)

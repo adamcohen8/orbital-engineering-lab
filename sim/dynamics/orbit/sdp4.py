@@ -115,6 +115,8 @@ def sdp4_propagate_teme_from_context(context: SDP4Context, tsince_min: float) ->
             np.zeros(3),
             _sdp4_error_message(error, getattr(context.record, "error_message", None)),
         )
+    if not all(map(math.isfinite, position)) or not all(map(math.isfinite, velocity)):
+        return SGP4State(np.zeros(3), np.zeros(3), "Non-finite OGP state")
     return SGP4State(
         position_teme_km=np.array(position, dtype=float),
         velocity_teme_km_s=np.array(velocity, dtype=float),

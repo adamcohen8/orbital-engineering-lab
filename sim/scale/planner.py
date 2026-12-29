@@ -37,7 +37,7 @@ from sim.scale.store import (
     summarize_onp_refinement_execution_queue,
     summarize_store,
 )
-from sim.scale.windows import build_propagation_windows
+from sim.scale.windows import PropagationWindow, build_propagation_windows
 from sim.security import ConfigPathPolicy
 from sim.security.output_writes import OutputWriter
 
@@ -104,6 +104,7 @@ class ScalePlannerConfig:
     screening_distance_comparison: str = "exact_sqrt"
     screening_numeric_backend: str = "rust"
     propagation_workers: int = 0
+    requested_propagation_backend: str | None = None
 
     @property
     def onp_handoff_enabled(self) -> bool:
@@ -358,7 +359,7 @@ def load_scale_planner_config(config_path: str | Path, *, output_dir: Path | Non
     if propagation_model_raw not in {"ogp", "sgp4"}:
         raise ValueError("Scale catalog propagation supports scale_catalog.propagation.model: ogp.")
     propagation_model = "ogp"
-    propagation_backend = str(propagation_cfg.get("backend", "scalar") or "scalar").strip().lower()
+    propagation_backend = str(propagation_cfg.get("backend", "rust")).strip().lower()
     if propagation_backend not in {"scalar", "numpy", "rust"}:
         raise ValueError("Scale catalog supports propagation.backend scalar, numpy, or rust.")
     propagation_workers = propagation_cfg.get("workers", 0)
@@ -486,18 +487,14 @@ def load_scale_planner_config(config_path: str | Path, *, output_dir: Path | Non
         screening_distance_comparison=distance_comparison,
         screening_numeric_backend=screening_numeric_backend,
         propagation_workers=propagation_workers,
+        requested_propagation_backend=propagation_cfg.get("backend"),
     )
 
 
 def build_dry_run_payload(cfg: ScalePlannerConfig, *, store_summary: StoreSummary) -> dict[str, Any]:
     snapshot = current_resource_snapshot()
     disk = shutil.disk_usage(cfg.output_dir.parent if cfg.output_dir.parent.exists() else Path.cwd())
-    propagation_windows = build_propagation_windows(
-        start_jd_utc=cfg.start_jd_utc,
-        duration_s=cfg.duration_s,
-        step_s=cfg.step_s,
-        chunk_duration_s=cfg.chunk_duration_s,
-    )
+    propagation_windows = _planned_propagation_windows(cfg)
     sample_count_per_chunk = [window.sample_count for window in propagation_windows]
     sample_count_per_object = int(sum(sample_count_per_chunk))
     chunk_count = len(propagation_windows)
@@ -505,11 +502,10 @@ def build_dry_run_payload(cfg: ScalePlannerConfig, *, store_summary: StoreSummar
     selected_object_count = len(selected_object_ids)
     estimated_samples = int(selected_object_count * sample_count_per_object)
     expected_propagation_chunks = int(selected_object_count * chunk_count)
-    expected_windows = _expected_propagation_windows(cfg)
     existing_propagation_products = count_matching_current_propagation_products(
         cfg.store_path,
         object_ids=selected_object_ids,
-        windows=expected_windows,
+        windows=propagation_windows,
         model=cfg.propagation_model,
         backend=cfg.propagation_backend,
         output_frame=cfg.output_frame,
@@ -525,7 +521,7 @@ def build_dry_run_payload(cfg: ScalePlannerConfig, *, store_summary: StoreSummar
     estimated_pair_windows = estimate_matching_pair_window_count(
         cfg.store_path,
         object_ids=selected_object_ids,
-        windows=expected_windows,
+        windows=propagation_windows,
         model=cfg.propagation_model,
         backend=cfg.propagation_backend,
         output_frame=cfg.output_frame,
@@ -533,7 +529,7 @@ def build_dry_run_payload(cfg: ScalePlannerConfig, *, store_summary: StoreSummar
     existing_screening_windows = count_screening_windows_for_current_products(
         cfg.store_path,
         object_ids=selected_object_ids,
-        windows=expected_windows,
+        windows=propagation_windows,
         model=cfg.propagation_model,
         backend=cfg.propagation_backend,
         output_frame=cfg.output_frame,
@@ -545,6 +541,7 @@ def build_dry_run_payload(cfg: ScalePlannerConfig, *, store_summary: StoreSummar
         cfg.store_path,
         object_ids=selected_object_ids,
         materialization_signature=onp_materialization_signature(
+            backend=cfg.propagation_backend,
             refinement_step_s=cfg.refinement_step_s,
         ),
     )
@@ -882,15 +879,19 @@ def _warnings(cfg: ScalePlannerConfig, *, selected_object_count: int) -> list[st
     return warnings
 
 
+def _planned_propagation_windows(cfg: ScalePlannerConfig) -> tuple[PropagationWindow, ...]:
+    return build_propagation_windows(
+        start_jd_utc=cfg.start_jd_utc,
+        duration_s=cfg.duration_s,
+        step_s=cfg.step_s,
+        chunk_duration_s=cfg.chunk_duration_s,
+    )
+
+
 def _expected_propagation_windows(cfg: ScalePlannerConfig) -> tuple[tuple[float, float, float], ...]:
     return tuple(
         (window.start_jd_utc, window.end_jd_utc, window.step_s)
-        for window in build_propagation_windows(
-            start_jd_utc=cfg.start_jd_utc,
-            duration_s=cfg.duration_s,
-            step_s=cfg.step_s,
-            chunk_duration_s=cfg.chunk_duration_s,
-        )
+        for window in _planned_propagation_windows(cfg)
     )
 
 

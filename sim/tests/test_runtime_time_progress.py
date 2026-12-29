@@ -83,6 +83,17 @@ def test_invalid_step_rejected_before_history_mutation(
     assert session.step().time_s == 2.0
 
 
+def test_reference_snapshot_uses_mass_of_named_source(tmp_path: Path) -> None:
+    root = _config(tmp_path, duration_s=1.0, dt_s=1.0).to_dict()
+    root["objects"]["probe"]["reference_orbit"] = {"enabled": True}
+    session = SimulationSession.from_config(root)
+    try:
+        snapshot = session.reset()
+        assert snapshot.truth["target_reference"][13] == snapshot.truth["probe"][13] == 100.0
+    finally:
+        session.close()
+
+
 def test_positive_subnanosecond_duration_executes_a_step(tmp_path: Path) -> None:
     duration_s = 1.0e-10
     session = SimulationSession.from_config(_config(tmp_path, duration_s=duration_s, dt_s=duration_s))
@@ -134,6 +145,27 @@ def test_owner_preserves_cadence_and_shortens_nonintegral_final_step(tmp_path: P
     np.testing.assert_array_equal(result.time_s, np.array([0.0, 1.0, 2.0, 2.5]))
     assert result.num_steps == 4
     assert session.done is True
+
+
+@pytest.mark.parametrize("shape", [(8,), (8, 0), (8, 14), (8, 2, 3)])
+@pytest.mark.parametrize(("start", "count", "fill"), [(2, 6, np.nan), (5, 2, -0.0), (0, 7, 1.5)])
+def test_history_compaction_preserves_float_bits_and_aliases(shape, start, count, fill) -> None:
+    from sim.execution.single_run_history import SingleRunHistoryStore
+
+    # Offset contiguous view with guards on both sides, including a NaN
+    # payload and signed zero in the source rows.
+    backing = np.arange(10 * int(np.prod(shape[1:])), dtype=float).reshape(10, *shape[1:])
+    arr = backing[1:-1]
+    if arr.size:
+        arr.view(np.uint64)[start] = 0x7FF8000000000123
+        arr[start + 1] = -0.0
+    expected = backing.copy()
+    expected[1:-1] = fill
+    expected[1 : 1 + count] = arr[start : start + count]
+    result = SingleRunHistoryStore.compact_axis0_latest(arr, start=start, count=count, fill=fill)
+
+    assert result is arr
+    assert backing.tobytes() == expected.tobytes()
 
 
 def test_dynamic_history_compaction_refreshes_retained_write_index(tmp_path: Path) -> None:
@@ -223,3 +255,12 @@ def test_earth_impact_terminates_at_earliest_localized_crossing(
     assert result.time_s[-1] == pytest.approx(result.summary["termination_time_s"])
     assert result.truth["near_probe"][-1, 0] == pytest.approx(EARTH_RADIUS_KM)
     assert result.truth["far_probe"][-1, 0] > EARTH_RADIUS_KM
+
+    session = SimulationSession.from_config(root)
+    final = session.step()
+    assert session.done
+    for snapshot in (final, session.current_snapshot(), session.step()):
+        assert snapshot.time_s == result.time_s[-1]
+        for object_id in object_ids:
+            np.testing.assert_array_equal(snapshot.truth[object_id], result.truth[object_id][-1])
+            np.testing.assert_array_equal(snapshot.belief[object_id], result.belief[object_id][-1])

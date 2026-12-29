@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import runpy
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -133,3 +135,33 @@ def test_precision_wrapper_matches_native_gnss_fit_and_rejects_force_drift():
     altered.model_identity["test_force_drift"] = True
     with pytest.raises(ValueError, match="force model"):
         forecast_precision_gnss(wrapped, altered, [130.0], profile=profile)
+
+
+def test_precision_gnss_forecast_binds_physical_inputs_without_manual_model_labels():
+    from sim.dynamics.orbit.propagator import j2_plugin
+
+    rows, product, orbit, _ = _DEMO["fixture"](("G",))
+    result = recover_precision_gnss(rows, product, orbit, _DEMO["rotation"], fit_count=13)
+    forecast_precision_gnss(result, orbit, [180.0])
+    changed = copy.copy(orbit)
+    changed.context = replace(orbit.context, mu_km3_s2=390000.0)
+    with pytest.raises(ValueError, match="force model"):
+        forecast_precision_gnss(result, changed, [180.0])
+    changed = copy.copy(orbit)
+    changed.propagator = replace(orbit.propagator, plugins=[j2_plugin])
+    with pytest.raises(ValueError, match="force model"):
+        forecast_precision_gnss(result, changed, [180.0])
+    orbit.model_identity["new_force"] = True
+    with pytest.raises(ValueError, match="force model"):
+        forecast_precision_gnss(result, orbit, [180.0])
+
+
+@pytest.mark.parametrize("override_zero", [False, True])
+def test_precision_gnss_forecast_reports_applied_orbit_noise(override_zero):
+    rows, product, orbit, _ = _DEMO["fixture"](("G",))
+    orbit.spectral_density[:] = (1.0e-12, 0.0, 0.0)
+    profile = GNSSProcessNoiseProfile((0.0,) * 3) if override_zero else None
+    result = recover_precision_gnss(rows, product, orbit, _DEMO["rotation"], fit_count=13, profile=profile)
+    forecast = forecast_precision_gnss(result, orbit, [130.0, 140.0])
+    assert forecast["profile_sha256"] == (profile.digest if profile is not None else None)
+    assert forecast["process_noise_applied"] is (not override_zero)

@@ -250,8 +250,11 @@ def test_preparation_config_deduplicates_shared_physical_members():
     assert len(group["design_ids"]) == len(packet["candidates"])
 
 
-def test_coupled_preparation_keeps_candidate_groups_separate():
-    problem = _generated_problem(execution={"coupled": True})
+@pytest.mark.parametrize("nested", [False, True])
+def test_coupled_preparation_keeps_candidate_groups_separate(nested):
+    problem = _generated_problem()
+    controls = problem["propagation"] if nested else problem
+    controls["execution"] = {"coupled": True}
     problem["design_space"]["satellite_counts"] = [1, 2]
     problem["design_space"]["plane_counts"] = [1]
     packet = expand_designs(problem)
@@ -269,3 +272,66 @@ def test_shared_member_id_with_changed_descriptor_is_rejected():
     second["propagation_inputs"]["members"][0]["initial_state"]["position_eci_km"][0] += 1.0
     with pytest.raises(ImagingDesignSpaceError, match="incompatible propagation descriptors"):
         preparation_config(problem, [first, second])
+
+
+def test_fixed_ogp_cannot_silently_circularize_or_erase_cartesian_phase():
+    problem = {
+        "members": {
+            "a": {"position_eci_km": [6900.0, 0.0, 0.0], "velocity_eci_km_s": [0.0, 7.6, 0.0]},
+            "b": {"position_eci_km": [-6900.0, 0.0, 0.0], "velocity_eci_km_s": [0.0, -7.6, 0.0]},
+        },
+        "design_space": {"subset_sizes": [2]},
+        "propagation": {"mode": "ogp"},
+    }
+    with pytest.raises(ImagingDesignSpaceError, match="mean elements or a TLE"):
+        expand_designs(problem)
+    problem["propagation"]["mode"] = "onp"
+    rows = expand_designs(problem)["candidates"][0]["propagation_inputs"]["members"]
+    assert [row["initial_state"]["position_eci_km"][0] for row in rows] == [6900.0, -6900.0]
+
+
+def test_fixed_ogp_mean_elements_require_ogp_mode():
+    elements = {
+        "epoch_jd_utc": 2451545.0, "inclination_deg": 53.0, "raan_deg": 0.0, "eccentricity": 0.01,
+        "argp_deg": 45.0, "mean_anomaly_deg": 120.0, "mean_motion_rev_per_day": 15.0,
+    }
+    problem = {
+        "members": {"a": {"ogp_mean_elements": elements}},
+        "design_space": {"subset_sizes": [1]},
+        "propagation": {"mode": "onp"},
+    }
+    with pytest.raises(ImagingDesignSpaceError, match="Use OGP"):
+        expand_designs(problem)
+    problem["propagation"]["mode"] = "ogp"
+    rows = expand_designs(problem)["candidates"][0]["propagation_inputs"]["members"]
+    assert rows[0]["ogp_mean_elements"] == elements
+
+
+@pytest.mark.parametrize("fixed", [False, True])
+def test_ogp_preparation_separates_catalog_epoch_from_design_phase(tmp_path, fixed):
+    from sim.imaging.constellation_optimization import _stage_spec
+    from sim.imaging.optimization_propagation import _preparation_scenario
+
+    elements = {
+        "epoch_jd_utc": 2460200.5, "inclination_deg": 53.0, "raan_deg": 0.0,
+        "eccentricity": 0.01, "argp_deg": 45.0, "mean_anomaly_deg": 120.0,
+        "mean_motion_rev_per_day": 15.25,
+    }
+    problem = {"propagation": {"mode": "ogp", "initial_jd_utc": 2460201.5}}
+    if fixed:
+        problem.update(members={"a": {"ogp_mean_elements": elements}}, design_space={"subset_sizes": [1]})
+    else:
+        problem["design_space"] = {"satellite_counts": [1], "plane_counts": [1]}
+    candidate = expand_designs(problem)["candidates"][0]
+    refined = _stage_spec(problem, candidate, {"propagation_overrides": {"initial_jd_utc": 2460202.5}})
+    for spec, start in ((candidate, 2460201.5), (refined, 2460202.5)):
+        group = preparation_config(problem, [spec])["groups"][0]
+        scenario, _, _ = _preparation_scenario(group, mode="ogp", epoch=group["epoch_jd_utc"], base_dir=tmp_path)
+        assert scenario["simulator"]["initial_jd_utc"] == start
+        member_id = spec["member_ids"][0]
+        actual = scenario["objects"][member_id]["initial_state"]["ogp_mean_elements"]
+        if fixed:
+            assert spec["members"][0]["ogp_mean_elements"] == elements
+            assert actual == elements
+        else:
+            assert actual["epoch_jd_utc"] == start

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import tempfile
@@ -103,7 +104,9 @@ def import_result_transfer(
         )
         try:
             temporary_root.rename(target)
-        except FileExistsError:
+        except OSError as exc:
+            if exc.errno not in {errno.EEXIST, errno.ENOTEMPTY}:
+                raise
             # Another exact retry may have won the destination race after the
             # initial existence check.  Verify that committed import instead of
             # turning a successful concurrent import into a spurious failure.

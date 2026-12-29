@@ -6,6 +6,11 @@
 
 use sgp4::{Constants, MinutesSinceEpoch, Orbit, PreparedPropagation, ResonanceState, WGS72};
 
+// Vallado's XPDOTP converts rad/min to rev/day. Divide by the same
+// rounded constant for numeric Kozai input in both scalar and dual paths.
+// Multiplying by pi first can move the recovered motion across a resonance.
+const XPDOTP: f64 = 1440.0 / std::f64::consts::TAU;
+
 /// Numeric OGP input independent of TLE text, so fitted mean elements use the
 /// same backend without manufacturing a TLE.
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +73,6 @@ mod differential_tests;
 pub struct Propagator {
     constants: PreparedPropagation,
     resonance: Option<ResonanceState>,
-    last_t: Option<f64>,
 }
 
 impl Propagator {
@@ -80,7 +84,7 @@ impl Propagator {
             elements.eccentricity,
             elements.argp_deg.to_radians(),
             elements.mean_anomaly_deg.to_radians(),
-            elements.mean_motion_rev_day * std::f64::consts::PI / 720.0,
+            elements.mean_motion_rev_day / XPDOTP,
         )
         .map_err(|error| error.to_string())?;
         let constants = Constants::new(
@@ -96,7 +100,6 @@ impl Propagator {
         Ok(Self {
             constants,
             resonance,
-            last_t: None,
         })
     }
 
@@ -104,8 +107,13 @@ impl Propagator {
         if !tsince_min.is_finite() {
             return Err("OGP time offset must be finite".into());
         }
-        let mut resonance = if self.last_t.is_some_and(|last| {
-            tsince_min.signum() != last.signum() || tsince_min.abs() < last.abs()
+        // The resonance integrator commits only complete 720-minute steps.
+        // Its fractional prediction does not alter that checkpoint. Queries
+        // toward epoch can therefore reuse it until they cross the checkpoint.
+        let mut resonance = if self.resonance.is_some_and(|state| {
+            let checkpoint = state.t();
+            (checkpoint != 0.0 && checkpoint.is_sign_positive() != tsince_min.is_sign_positive())
+                || tsince_min.abs() < checkpoint.abs()
         }) {
             self.constants.initial_state()
         } else {
@@ -118,8 +126,15 @@ impl Propagator {
             .constants
             .propagate_from_state(MinutesSinceEpoch(tsince_min), resonance.as_mut(), false)
             .map_err(|error| error.to_string())?;
+        if !prediction
+            .position
+            .iter()
+            .chain(&prediction.velocity)
+            .all(|x| x.is_finite())
+        {
+            return Err("Non-finite OGP state".into());
+        }
         self.resonance = resonance;
-        self.last_t = Some(tsince_min);
         Ok((prediction.position, prediction.velocity))
     }
 }
@@ -486,7 +501,7 @@ mod tests {
                 0.001,
                 0.5,
                 0.7,
-                mean_motion * std::f64::consts::PI / 720.0,
+                mean_motion / super::XPDOTP,
             )
             .unwrap();
             let constants = sgp4::Constants::new(
@@ -545,6 +560,38 @@ mod tests {
             for axis in 0..3 {
                 assert!((actual.0[axis] - expected.0[axis]).abs() < 1.0e-9);
                 assert!((actual.1[axis] - expected.1[axis]).abs() < 1.0e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn resonant_queries_toward_epoch_match_fresh_contexts_bitwise() {
+        for row in [
+            [2_460_310.5, 1.0027, 0.0001, 0.05, 80.0, 10.0, 20.0, 0.0],
+            [2_460_310.5, 2.006, 0.74, 63.4, 120.0, 270.0, 10.0, 0.0],
+        ] {
+            let elements = Elements::from_array(row).unwrap();
+            let mut reused = Propagator::new(elements).unwrap();
+            for sign in [-1.0, 1.0] {
+                let boundary = 60.0_f64 * 720.0;
+                for offset in [
+                    boundary + 719.5,
+                    boundary + 60.0,
+                    boundary,
+                    f64::from_bits(boundary.to_bits() - 1),
+                    boundary - 0.25,
+                    0.0,
+                    1441.0,
+                ] {
+                    let time = sign * offset;
+                    let actual = reused.propagate(time).unwrap();
+                    let expected = Propagator::new(elements).unwrap().propagate(time).unwrap();
+                    assert_eq!(actual.0.map(f64::to_bits), expected.0.map(f64::to_bits));
+                    assert_eq!(actual.1.map(f64::to_bits), expected.1.map(f64::to_bits));
+                    if offset >= boundary {
+                        assert_eq!(reused.resonance.unwrap().t(), sign * boundary);
+                    }
+                }
             }
         }
     }

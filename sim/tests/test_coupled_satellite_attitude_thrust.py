@@ -71,3 +71,39 @@ def test_production_dynamics_uses_rotating_body_force_and_consumes_propellant() 
     assert result.velocity_eci_km_s[0] > 0.0
     assert result.velocity_eci_km_s[1] > 1.0e-5
     assert result.mass_kg == pytest.approx(9.5)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_coupled_attitude_applies_torque_guardrails_at_each_stage(backend):
+    from sim.dynamics.attitude.rigid_body import (
+        get_attitude_guardrail_stats,
+        new_attitude_guardrail_stats,
+        reset_attitude_guardrail_stats,
+    )
+    from sim.dynamics.orbit.propagator import OrbitPropagator
+
+    dynamics = OrbitalAttitudeDynamics(
+        mu_km3_s2=398600.4418,
+        inertia_kg_m2=np.eye(3),
+        attitude_numeric_backend=backend,
+        orbit_propagator=OrbitPropagator(numeric_backend="python"),
+    )
+    initial = StateTruth(
+        np.array([7000.0, 0.0, 0.0]), np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]),
+        np.zeros(3), 10.0, 0.0,
+    )
+    command = Command(
+        torque_body_nm=np.array([2e12, 0.0, 0.0]),
+        mode_flags={"physical_force_body_n": (1.0, 0.0, 0.0)},
+    )
+    try:
+        reset_attitude_guardrail_stats(new_attitude_guardrail_stats(policy="error"))
+        with pytest.raises(FloatingPointError, match="torque_clamp_events"):
+            dynamics.step(initial, command, {}, 1e-8)
+
+        reset_attitude_guardrail_stats(new_attitude_guardrail_stats(policy="sanitize"))
+        result = dynamics.step(initial, command, {}, 1e-8)
+        np.testing.assert_allclose(result.angular_rate_body_rad_s, [1e4, 0.0, 0.0])
+        assert get_attitude_guardrail_stats()["torque_clamp_events"] == 4
+    finally:
+        reset_attitude_guardrail_stats()

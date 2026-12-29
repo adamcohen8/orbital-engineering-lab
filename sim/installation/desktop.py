@@ -94,7 +94,8 @@ def publish_trainer(paths: InstallationPaths, *, home: Path | None = None, syste
         marker = paths.launcher / "rpo-trainer-owner.json"
         _reject_symlink_ancestors(target)
         _check_owner(target, marker, paths)
-        start_menu = Path(os.environ.get("APPDATA", home / "AppData/Roaming")) / "Microsoft/Windows/Start Menu/Programs"
+        roaming = Path(os.environ.get("APPDATA", "").strip() or home / "AppData/Roaming")
+        start_menu = roaming / "Microsoft/Windows/Start Menu/Programs"
         start_menu.mkdir(parents=True, exist_ok=True)
         shortcut = start_menu / "RPO Trainer.lnk"
         _reject_symlink_ancestors(shortcut)
@@ -152,9 +153,8 @@ def publish_trainer(paths: InstallationPaths, *, home: Path | None = None, syste
             check=True,
         )
     else:
-        target = (
-            Path(os.environ.get("XDG_DATA_HOME", home / ".local/share")) / "applications" / "oel-rpo-trainer.desktop"
-        )
+        data_home = Path(os.environ.get("XDG_DATA_HOME", "").strip() or home / ".local/share")
+        target = data_home / "applications" / "oel-rpo-trainer.desktop"
         marker = target.with_suffix(".owner.json")
         _reject_symlink_ancestors(target)
         _check_owner(target, marker, paths)

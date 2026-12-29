@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -9,7 +11,11 @@ from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.core.interfaces import DynamicsModel
 from sim.core.models import Command, StateTruth
 from sim.dynamics.attitude.disturbances import DisturbanceTorqueConfig, DisturbanceTorqueModel
-from sim.dynamics.attitude.rigid_body import guard_attitude_state_output, propagate_attitude_exponential_map
+from sim.dynamics.attitude.rigid_body import (
+    guard_attitude_state_output,
+    propagate_attitude_exponential_map,
+    rigid_body_derivatives,
+)
 from sim.dynamics.coupled_satellite import (
     CoupledDerivative,
     CoupledIntegratorConfig,
@@ -25,6 +31,36 @@ from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin
 from sim.dynamics.spacecraft_geometry import GeometryAreaProfile, RectangularPrismGeometry
 from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.quaternion import quaternion_to_dcm_bn
+
+
+def _direct_command_acceleration(command: Command) -> np.ndarray | None:
+    """Realized forces replace nominal acceleration but retain explicit fault bias."""
+    flags = command.mode_flags
+    if flags.get("physical_force_eci_n") is not None or flags.get("physical_force_body_n") is not None:
+        bias = flags.get("actuator_fault_thrust_bias_eci_km_s2")
+        return None if bias is None else np.asarray(bias, dtype=float).reshape(3)
+    return np.asarray(command.thrust_eci_km_s2, dtype=float)
+
+
+def _orbit_substep_schedule(
+    start_s: float, duration_s: float, widths: Sequence[float],
+) -> Iterator[tuple[float, float]]:
+    """Preserve integration widths while bounding force epochs by the owner's interval."""
+    clock = float(start_s)
+    end = clock + float(duration_s)
+    last = len(widths) - 1
+    for index, h in enumerate(widths):
+        # Summing decimal widths can drift past a closed ephemeris boundary.
+        # Anchor the last stage to the owner's end, keeping the actual steps
+        # identical to the time-independent native kernels.
+        stop = clock + h
+        if stop > end or (index == last and stop != end):
+            clock = max(float(start_s), end - h)
+            if clock + h > end:  # subtraction and addition can round differently
+                clock = math.nextafter(clock, -math.inf)
+            stop = clock + h
+        yield clock, h
+        clock = stop
 
 
 def _profile_owners():
@@ -82,6 +118,41 @@ def _owned_default_orbit_propagator() -> OrbitPropagator:
     propagator = OrbitPropagator(integrator="rk4")
     propagator._pending_orbital_attitude_default_configuration = True
     return propagator
+
+
+def _coupled_epoch(env, t_s, prop, model):
+    """Keep paired ephemerides for Moon forces and unknown consumers."""
+    from sim.dynamics.orbit.propagator import (
+        drag_plugin,
+        j3_plugin,
+        j4_plugin,
+        lift_plugin,
+        spherical_harmonics_plugin,
+        srp_plugin,
+        third_body_sun_plugin,
+    )
+
+    required = None
+    if type(prop) is OrbitPropagator and (model is None or type(model) is DisturbanceTorqueModel):
+        needs_sun = model is not None and model.config.use_srp
+        for plugin in prop.plugins:
+            if plugin is srp_plugin or plugin is third_body_sun_plugin:
+                needs_sun = True
+            elif not any(plugin is known for known in (
+                drag_plugin, lift_plugin, j2_plugin, j3_plugin, j4_plugin, spherical_harmonics_plugin,
+            )):
+                from sim.pro_perturbations.earth_radiation import EarthRadiationPressure
+                from sim.pro_perturbations.ecom import ECOM2Radiation
+
+                # Subclasses may consume additional ephemerides.
+                if type(plugin) is EarthRadiationPressure or type(plugin) is ECOM2Radiation:
+                    needs_sun = True
+                else:
+                    break
+        else:
+            if needs_sun:
+                required = "sun"
+    return resolve_time_dependent_env(env, t_s, required_bodies=required)
 
 
 def _prepare_coupled_srp(position_eci_km, t_s, stage_env, geometry=None):
@@ -166,6 +237,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             if (not self.propagate_attitude or self.orbit_propagator.state_frame != "eci"
                     or self.orbit_propagator.integrator != "rk4"
                     or any(p in (drag_plugin, lift_plugin) for p in self.orbit_propagator.plugins)
+                    or getattr(getattr(self.disturbance_model, "config", None), "use_drag", False)
                     or self.lift_axis_body is not None):
                 raise ValueError("Coefficient tables require coupled ECI RK4 and exclusive aerodynamic ownership.")
         if self.geometry_area_profile is not None and self.use_rectangular_prism_for_aero_srp:
@@ -246,17 +318,25 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         if not flags:
             return self._integrate_mechanical_interval(state, command, env, dt_s)
         flow = float(flags.get("mass_flow_kg_s", 0.0) or 0.0)
-        if "mass_flow_kg_s" not in flags and "delta_mass_kg" in flags and (
-            self.coefficient_table is not None
-            or np.any(flags.get("physical_force_body_n", ()))
-            or np.any(flags.get("physical_force_eci_n", ()))
-        ):
-            # Some actuators report only an interval total. Coupled loads
-            # still need the mass at every force evaluation.
-            flow = float(flags["delta_mass_kg"]) / dt_s
-            flags = {**flags, "mass_flow_kg_s": flow}
-            command = Command(command.thrust_eci_km_s2, command.torque_body_nm, flags)
         floor = float(flags.get("min_mass_kg", 0.0))
+        # The orbital actuator reports either a fixed/gimbaled mount moment
+        # or the RCS contribution to a combined wheel and jet command.
+        jet_torque = flags.get("rcs_torque_body_nm", flags.get("thruster_torque_body_nm"))
+        if "mass_flow_kg_s" not in flags and "delta_mass_kg" in flags:
+            # Interval totals determine cutoff even for prescribed acceleration.
+            # Only physical loads need the inferred flow at each force evaluation.
+            stage_mass = (
+                self.coefficient_table is not None
+                or np.any(flags.get("physical_force_body_n", ()))
+                or np.any(flags.get("physical_force_eci_n", ()))
+                or "actuator_fault_thrust_bias_eci_km_s2" in flags
+            )
+            # Opposed jets can expend propellant with zero net force.
+            if stage_mass or (floor > 0.0 and (jet_torque is not None or np.any(command.thrust_eci_km_s2))):
+                flow = float(flags["delta_mass_kg"]) / dt_s
+            if stage_mass:
+                flags = {**flags, "mass_flow_kg_s": flow}
+                command = Command(command.thrust_eci_km_s2, command.torque_body_nm, flags)
         available = state.mass_kg - floor
         if not (flow > 0.0 and floor > 0.0 and available <= flow * dt_s + 1.0e-12):
             return self._integrate_mechanical_interval(state, command, env, dt_s)
@@ -279,16 +359,24 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                 return cutoff
             cutoff.mass_kg = floor
             coast_s = end_s - cutoff.t_s
+        # Remove only the jet moment. The total can include independent
+        # wheel torque and bias, and fault scaling follows jet allocation.
+        if jet_torque is not None and not flags.get("actuator_fault_stuck_off"):
+            scale = float(flags.get("actuator_fault_torque_scale", 1.0))
+            coast_torque = command.torque_body_nm - scale * np.asarray(jet_torque, dtype=float)
+            command = Command(command.thrust_eci_km_s2, coast_torque, flags)
         # Retain the same coupled stage sampling for force and torque
-        # callbacks. The coupled owner already gates thrust at dry mass.
+        # callbacks. The coupled owner gates thrust at dry mass only when
+        # given a flow rate. Interval-only acceleration needs an explicit coast.
         if self.coefficient_table is not None or (
-            self.propagate_attitude and not env.get("attitude_disabled")
+            "mass_flow_kg_s" in flags and self.propagate_attitude and not env.get("attitude_disabled")
             and self.orbit_propagator.state_frame == "eci"
         ):
             return self._integrate_mechanical_interval(cutoff, command, env, coast_s)
         coast_flags = {**flags, "mass_flow_kg_s": 0.0, "delta_mass_kg": 0.0}
         coast_flags.pop("physical_force_body_n", None)
         coast_flags.pop("physical_force_eci_n", None)
+        coast_flags.pop("actuator_fault_thrust_bias_eci_km_s2", None)
         coast = Command(np.zeros(3), command.torque_body_nm, coast_flags)
         return self._integrate_mechanical_interval(cutoff, coast, env, coast_s)
 
@@ -303,10 +391,8 @@ class OrbitalAttitudeDynamics(DynamicsModel):
 
             raw_state = np.concatenate((state.position_eci_km, state.velocity_eci_km_s,
                                         state.attitude_quat_bn, state.angular_rate_body_rad_s))
-            acceleration = np.asarray(command.thrust_eci_km_s2, dtype=float)
-            if command.mode_flags.get("physical_force_eci_n") is not None or command.mode_flags.get("physical_force_body_n") is not None:
-                # The ordinary owner gives an explicitly provided zero wrench
-                # precedence over commanded acceleration.
+            acceleration = _direct_command_acceleration(command)
+            if acceleration is None:
                 acceleration = np.zeros(3, dtype=float)
             zonal = bool(self.orbit_propagator.plugins)
             advance = native_context.step_with_j2 if zonal else native_context.step
@@ -439,12 +525,15 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             cr=self.cr,
         )
         orbit_dt = self._effective_substep(self.orbit_substep_s, dt_s)
-        command_acceleration_eci_km_s2 = np.asarray(command.thrust_eci_km_s2, dtype=float)
+        direct_acceleration = _direct_command_acceleration(command)
+        command_acceleration_eci_km_s2 = direct_acceleration
         total_force_eci_n = None
         if command.mode_flags.get("physical_force_eci_n") is not None or command.mode_flags.get("physical_force_body_n") is not None:
             c_bn_force = quaternion_to_dcm_bn(q_force_evaluation)
             total_force_eci_n = force_eci_n.reshape(3) + c_bn_force.T @ force_body_n.reshape(3)
             command_acceleration_eci_km_s2 = total_force_eci_n / max(float(state.mass_kg), 1.0e-12) / 1.0e3
+            if direct_acceleration is not None:
+                command_acceleration_eci_km_s2 += direct_acceleration
 
         # With attitude held fixed, force direction stays constant while
         # propellant consumption changes the acceleration.
@@ -459,6 +548,8 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             acceleration = command_acceleration_eci_km_s2
             if total_force_eci_n is not None:
                 acceleration = total_force_eci_n / mass / 1.0e3
+                if direct_acceleration is not None:
+                    acceleration += direct_acceleration
             return self.orbit_propagator.acceleration_at(
                 t_s=stage_t,
                 x_eci=stage_x,
@@ -469,15 +560,14 @@ class OrbitalAttitudeDynamics(DynamicsModel):
 
         q_command = np.asarray(state.attitude_quat_bn, dtype=float).copy()
         w_command = np.asarray(state.angular_rate_body_rad_s, dtype=float).copy()
-        t_local = float(state.t_s)
         x_orbit_next = x_orbit.copy()
-        for h in self._substep_sequence(dt_s, orbit_dt):
+        widths = self._substep_sequence(dt_s, orbit_dt)
+        for t_local, h in _orbit_substep_schedule(state.t_s, dt_s, widths):
             if varying_mass:
                 x_orbit_next = self.orbit_propagator._propagate(
                     x_orbit_next, h, t_local, command_acceleration_eci_km_s2, base_env, orbit_ctx,
                     stage_acceleration=fixed_attitude_acceleration,
                 )
-                t_local += float(h)
                 continue
             q_stage = q_command
             if propagate_attitude:
@@ -514,7 +604,6 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                     acceleration_mode=self.acceleration_mode,
                     numeric_backend=self.attitude_numeric_backend,
                 )
-            t_local += float(h)
 
         q_next = state.attitude_quat_bn.copy()
         w_next = state.angular_rate_body_rad_s.copy()
@@ -695,7 +784,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
                 or cfg.numeric_backend != "rust"
                 or cfg.use_drag or cfg.use_srp
                 or float(model.mu_km3_s2) != float(self.mu_km3_s2)
-                or not np.array_equal(model._compiled_inertia, self.inertia_kg_m2)
+                or not np.array_equal(model.inertia_kg_m2, self.inertia_kg_m2)
             ):
                 return None
             gravity_gradient = bool(model._compiled_enabled[0])
@@ -931,9 +1020,9 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         if native_force_plan_codes(prop, base_env) is None:
             return None
         if any(_CODES[plugin] == 1 for plugin in prop.plugins):
-            from sim.dynamics.orbit.propagator import spherical_harmonics_plugin
+            from sim.dynamics.orbit.propagator import _current_harmonic_table, spherical_harmonics_plugin
 
-            if base_env.get("_compiled_spherical_harmonics_terms") is None:
+            if _current_harmonic_table(base_env) is None:
                 spherical_harmonics_plugin(state.t_s, initial6, base_env, context)
             harmonic = base_env.get("_compiled_spherical_harmonics_terms")
             if (harmonic is None or not harmonic.all_normalized
@@ -942,7 +1031,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         codes, _, _, dimensions, _, force_stage, force_context = make_plan(prop, initial6, state.t_s, base_env, context)
         if (force_context is None or (1 in codes and dimensions[0] > native_harmonic_degree_limit())):
             return None
-        disturbance_context = model._native_disturbance_context()
+        disturbance_context = model._native_disturbance_context(base_env)
         if disturbance_context is None:
             return None
         field = np.asarray(env.get("magnetic_field_eci_t", (0.0, 0.0, 0.0)), dtype=float).reshape(3).tolist()
@@ -953,7 +1042,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             x = np.asarray(raw_state, dtype=float).reshape(6)
             result = list(force_stage(t_s, raw_state))
             stage_env = dict(base_env)
-            epoch = resolve_time_dependent_env(base_env, t_s)
+            epoch = _coupled_epoch(base_env, t_s, prop, model)
             for key in ("sun_pos_eci_km", "moon_pos_eci_km"):
                 if key not in stage_env and key in epoch:
                     stage_env[key] = epoch[key]
@@ -1003,14 +1092,11 @@ class OrbitalAttitudeDynamics(DynamicsModel):
     def _step_coupled_v2(self, state: StateTruth, command: Command, env: dict, dt_s: float) -> StateTruth:
         """Run the production v2 stage-consistent coupled physics path."""
 
-        # Realized forces take precedence even when an actuator reports zero.
-        # A standalone ECI acceleration requires a force proportional to the
-        # changing stage mass. The fused kernel accepts only fixed forces.
-        direct_acceleration = None
-        if (command.mode_flags.get("physical_force_eci_n") is None
-                and command.mode_flags.get("physical_force_body_n") is None
-                and np.any(command.thrust_eci_km_s2)):
-            direct_acceleration = np.asarray(command.thrust_eci_km_s2, dtype=float)
+        # Both prescribed acceleration and additive bias require a force
+        # proportional to stage mass. The fused kernel accepts only fixed forces.
+        direct_acceleration = _direct_command_acceleration(command)
+        if direct_acceleration is not None and not np.any(direct_acceleration):
+            direct_acceleration = None
         if self.coefficient_table is None and direct_acceleration is None:
             native = self._try_native_coupled_step(state, command, env, dt_s)
             if native is not None:
@@ -1075,18 +1161,10 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             )
             total_torque = commanded_torque + disturbance + aero_torque
             omega = stage.angular_rate_body_rad_s
-            if self.attitude_numeric_backend == "rust":
-                from sim.dynamics.attitude.rigid_body import rigid_body_derivatives
-
-                _, angular_acceleration = rigid_body_derivatives(
-                    stage.attitude_quat_bn, omega, self.inertia_kg_m2, total_torque,
-                    numeric_backend="rust",
-                )
-            else:
-                angular_acceleration = np.linalg.solve(
-                    self.inertia_kg_m2,
-                    total_torque - np.cross(omega, self.inertia_kg_m2 @ omega),
-                )
+            _, angular_acceleration = rigid_body_derivatives(
+                stage.attitude_quat_bn, omega, self.inertia_kg_m2, total_torque,
+                numeric_backend=self.attitude_numeric_backend,
+            )
             return CoupledDerivative(
                 position_rate_km_s=stage.velocity_eci_km_s,
                 velocity_rate_km_s2=acceleration,
@@ -1103,7 +1181,10 @@ class OrbitalAttitudeDynamics(DynamicsModel):
             and not np.any(state.angular_rate_body_rad_s)
             and (
                 self.disturbance_model is None
-                or not bool(getattr(self.disturbance_model, "_compiled_has_disturbances", True))
+                or (
+                    type(self.disturbance_model) is DisturbanceTorqueModel
+                    and not self.disturbance_model._compiled_has_disturbances
+                )
             )
         ):
             # A static attitude makes the body-to-inertial force transform
@@ -1150,7 +1231,7 @@ class OrbitalAttitudeDynamics(DynamicsModel):
         attitude_dcm_bn: np.ndarray | None = None,
     ) -> dict:
         stage_env = dict(env)
-        resolved_epoch = resolve_time_dependent_env(env, state.t_s)
+        resolved_epoch = _coupled_epoch(env, state.t_s, self.orbit_propagator, self.disturbance_model)
         for key in ("sun_pos_eci_km", "moon_pos_eci_km"):
             if key not in stage_env and key in resolved_epoch:
                 stage_env[key] = resolved_epoch[key]

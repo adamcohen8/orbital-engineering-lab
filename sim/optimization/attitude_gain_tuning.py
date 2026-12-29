@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable, Literal
 
 import numpy as np
 
-from sim.actuators.attitude import ReactionWheelLimits
 from sim.control.attitude import (
     ReactionWheelPDController,
     ReactionWheelPIDController,
@@ -87,7 +86,7 @@ class AttitudeTuneCase:
         steps = float(self.duration_s) / float(self.dt_s)
         if not np.isclose(steps, round(steps), rtol=0.0, atol=1.0e-12):
             raise ValueError("duration_s must be an integer multiple of dt_s.")
-        if self.wheel_scale <= 0.0:
+        if not np.isfinite(float(self.wheel_scale)) or self.wheel_scale <= 0.0:
             raise ValueError("wheel_scale must be positive.")
 
 
@@ -315,9 +314,14 @@ def _run_case(algorithm: ControllerAlgorithm, params: dict[str, float], case: At
     if hasattr(sat.actuator, "attitude") and hasattr(sat.actuator.attitude, "reaction_wheels"):
         rw = sat.actuator.attitude.reaction_wheels
         if rw is not None:
-            sat.actuator.attitude.reaction_wheels = ReactionWheelLimits(
-                max_torque_nm=rw.max_torque_nm * float(case.wheel_scale),
-                max_momentum_nms=rw.max_momentum_nms * float(case.wheel_scale),
+            # Keep the preset motor lag, geometry and inertia. The preset
+            # derives its speed limit from momentum capacity at fixed inertia.
+            scale = float(case.wheel_scale)
+            sat.actuator.attitude.reaction_wheels = replace(
+                rw,
+                max_torque_nm=rw.max_torque_nm * scale,
+                max_momentum_nms=rw.max_momentum_nms * scale,
+                max_speed_rad_s=None if rw.max_speed_rad_s is None else rw.max_speed_rad_s * scale,
             )
 
     n = round(case.duration_s / case.dt_s)

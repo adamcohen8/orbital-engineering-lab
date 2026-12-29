@@ -62,14 +62,15 @@ pub fn pointing(
     }
     let los = unit(los);
     let g = axes.map(|axis| dot(axis, los));
-    let angle = g[2].clamp(-1., 1.).acos();
-    let xd = dot(axes[0], los);
-    let mut x = std::array::from_fn(|i| axes[0][i] - xd * los[i]);
-    if norm(x) <= 1e-12 {
-        let yd = dot(axes[1], los);
-        x = std::array::from_fn(|i| axes[1][i] - yd * los[i]);
+    // Retain small transverse angles even when g[2] rounds to +/-1.
+    let angle = g[0].hypot(g[1]).atan2(g[2]);
+    // Project the mounting axis via two cross products. Subtracting its
+    // component along the LOS loses orthogonality near a parallel LOS.
+    let mut normal = cross(los, axes[0]);
+    if norm(normal) <= 1e-12 {
+        normal = cross(los, axes[1]);
     }
-    let x = unit(x);
+    let x = unit(cross(normal, los));
     Ok(([x, cross(los, x), los], g, angle))
 }
 #[cfg(feature = "python")]

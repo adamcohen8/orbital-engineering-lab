@@ -7,6 +7,7 @@ import numpy as np
 
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.propagator import OrbitPropagator
+from sim.estimation.covariance import validate_central_steps
 from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.frames import eci_relative_to_ric_rect, ric_rect_state_to_eci
 
@@ -75,6 +76,7 @@ def onp_relative_variational_propagate(
 
     trial_relatives = [relative0]
     if dt > 0.0:
+        validate_central_steps(relative0, steps)
         for axis, step in enumerate(steps):
             plus, minus = relative0.copy(), relative0.copy()
             plus[axis] += step
@@ -84,6 +86,18 @@ def onp_relative_variational_propagate(
         ric_rect_state_to_eci(value, chief0[:3], chief0[3:], chief_accel_eci_km_s2=chief_accel0)
         for value in trial_relatives
     ]
+    if dt > 0.0:
+        # Adding the chief can erase a trial even when its RIC step survived.
+        # A position step must change position, not just the rotating-frame rate.
+        for axis in range(6):
+            block = slice(0, 3) if axis < 3 else slice(3, 6)
+            nominal = initial_deputies[0][block]
+            plus, minus = initial_deputies[2 * axis + 1:2 * axis + 3]
+            if (not np.isfinite([plus, minus]).all()
+                    or np.array_equal(plus[block], nominal)
+                    or np.array_equal(minus[block], nominal)
+                    or np.array_equal(plus[block], minus[block])):
+                raise ValueError(f"RIC perturbation on axis {axis} is not representable in ECI.")
     trial_deputies = None
     if backend == "rust":
         from sim.rust_relative_backend import try_orbit_trial_batch

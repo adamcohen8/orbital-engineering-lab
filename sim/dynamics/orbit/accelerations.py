@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from threading import RLock
 
@@ -47,9 +48,14 @@ class OrbitContext:
 def accel_two_body(r_eci_km: np.ndarray, mu_km3_s2: float) -> np.ndarray:
     # Preserve dot3's deterministic scalar reduction without paying its helper
     # call and iterator setup on every numerical-integrator stage.
+    if not math.isfinite(mu_km3_s2) or mu_km3_s2 < 0.0:
+        raise ValueError("mu_km3_s2 must be finite and nonnegative")
+    r_eci_km = np.asarray(r_eci_km, dtype=np.float64)
     rx, ry, rz = map(float, r_eci_km)
     r2 = rx * rx + ry * ry + rz * rz
     if r2 == 0.0:
+        if mu_km3_s2 > 0.0:
+            raise ValueError("two-body gravity is undefined at zero radius")
         return np.zeros(3)
     r = float(np.sqrt(r2))
     return (-mu_km3_s2 / (r * r2)) * r_eci_km
@@ -58,6 +64,7 @@ def accel_two_body(r_eci_km: np.ndarray, mu_km3_s2: float) -> np.ndarray:
 def accel_j2(
     r_eci_km: np.ndarray, mu_km3_s2: float, j2: float = EARTH_J2, re_km: float = EARTH_RADIUS_KM
 ) -> np.ndarray:
+    r_eci_km = np.asarray(r_eci_km, dtype=np.float64)
     x, y, z = r_eci_km
     r2 = float(x) * float(x) + float(y) * float(y) + float(z) * float(z)
     r = float(np.sqrt(r2))
@@ -84,6 +91,7 @@ def accel_j3(
 
     Uses the standard spherical-harmonic zonal expansion for n=3.
     """
+    r_eci_km = np.asarray(r_eci_km, dtype=np.float64)
     x, y, z = r_eci_km
     r2 = float(np.dot(r_eci_km, r_eci_km))
     r = np.sqrt(r2)
@@ -118,6 +126,7 @@ def accel_j4(
 
     Uses the standard spherical-harmonic zonal expansion for n=4.
     """
+    r_eci_km = np.asarray(r_eci_km, dtype=np.float64)
     x, y, z = r_eci_km
     r2 = float(np.dot(r_eci_km, r_eci_km))
     r = np.sqrt(r2)

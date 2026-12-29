@@ -891,8 +891,17 @@ class LifecycleStore:
                         manifest_sha256="",
                     ).with_digest()
                     _atomic_write_json(manifest_path, updated.to_dict())
-                    _append_event(events_path, self._event_for(updated, event=event))
-                self._write_locator(manifest_path, updated)
+                    try:
+                        _append_event(events_path, self._event_for(updated, event=event))
+                        self._write_locator(manifest_path, updated)
+                    except (OSError, RunPolicyError):
+                        # The terminal manifest already committed. Report it only
+                        # if the normal locator still resolves to that exact commit.
+                        if (
+                            not updated.is_terminal
+                            or self.read_manifest(run_id).manifest_sha256 != updated.manifest_sha256
+                        ):
+                            raise
                 return updated
 
     def read_manifest(self, run_id: str) -> RunManifest:

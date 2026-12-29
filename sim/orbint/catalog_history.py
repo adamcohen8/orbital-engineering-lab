@@ -12,7 +12,7 @@ import numpy as np
 from sim.data_io.catalog import FIELDS, decode_catalog_deliveries, from_gp_fields
 from sim.data_io.common import decode_text, digest, read_bytes
 from sim.data_io.time import parse_time
-from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_reference
+from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_rust
 from sim.dynamics.orbit.sgp4 import sgp4_orbital_period_min
 from sim.estimation.augmented_dynamics import canonical_digest
 
@@ -169,7 +169,7 @@ def elements(version):
 def _metrics(version):
     el = elements(version)
     half = sgp4_orbital_period_min(el) / 2
-    result = ogp_propagate_teme_batch_reference([el], np.linspace(-half, half, 361))
+    result = ogp_propagate_teme_batch_rust([el], np.linspace(-half, half, 361))
     if not result.success.all():
         raise ValueError("Catalog revolution outside propagation domain")
     radius = np.linalg.norm(result.position_teme_km[0], axis=1)
@@ -294,12 +294,8 @@ def usable_rows(data):
     return [dict(id=e["id"], time_s=e["time_s"], **e["versions"][0]) for e in data["epochs"] if e["status"] == "usable"]
 
 
-def catalog_revision(earlier, later, *, earlier_sha256, later_sha256):
-    """Explicit retrospective comparison. Never include this in a blind issue."""
-    if not earlier_sha256 or not later_sha256:
-        raise ValueError("Pin both revisions")
-    a = _open(earlier, HISTORY, earlier_sha256)
-    b = _open(later, HISTORY, later_sha256)
+def _check_revision(a, b):
+    """Require a common context and retain every delivery already visible at issue."""
     if any(a[k] != b[k] for k in ("object_id", "epoch_utc", "clock", "tolerances")) or a["cutoff_s"] >= b["cutoff_s"]:
         raise ValueError("Expected successive issues in the same context")
     for k, r in a["deliveries"].items():
@@ -310,15 +306,25 @@ def catalog_revision(earlier, later, *, earlier_sha256, later_sha256):
             or any(current["clocks"].get(f) != v for f, v in r["clocks"].items())
         ):
             raise ValueError("Previously issued delivery changed")
+    next_clock = min((s["support_s"] for k, s in b["deliveries"].items() if k not in a["deliveries"]), default=None)
+    if next_clock is not None and next_clock <= a["cutoff_s"]:
+        raise ValueError("Backdated delivery in a later issue")
+    return next_clock
+
+
+def catalog_revision(earlier, later, *, earlier_sha256, later_sha256):
+    """Explicit retrospective comparison. Never include this in a blind issue."""
+    if not earlier_sha256 or not later_sha256:
+        raise ValueError("Pin both revisions")
+    a = _open(earlier, HISTORY, earlier_sha256)
+    b = _open(later, HISTORY, later_sha256)
+    next_clock = _check_revision(a, b)
     old = {e["id"]: e for e in a["epochs"]}
     changes = [
         dict(epoch_id=e["id"], time_s=e["time_s"], previous=old.get(e["id"], {}).get("status"), status=e["status"])
         for e in b["epochs"]
         if old.get(e["id"]) != e
     ]
-    next_clock = min((s["support_s"] for k, s in b["deliveries"].items() if k not in a["deliveries"]), default=None)
-    if next_clock is not None and next_clock <= a["cutoff_s"]:
-        raise ValueError("Backdated delivery in a later issue")
     return _seal(
         dict(
             schema="oel.orbint.catalog_revision.v1",

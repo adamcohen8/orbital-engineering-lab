@@ -193,16 +193,9 @@ pub fn srp_acceleration(
     }
     let shadow = match shadow_model {
         0 => 1.0,
-        1 => {
-            let along = dot(position_km, sun_position_km) / sun_norm;
-            if r_norm <= earth_radius_km
-                || (along < 0.0 && dot(position_km, position_km) - along * along < earth_radius_km * earth_radius_km)
-            {
-                0.0
-            } else {
-                1.0
-            }
-        }
+        1 => crate::force_plan::cylindrical_shadow(
+            position_km, sun_position_km, r_norm, sun_norm, earth_radius_km,
+        ),
         _ => crate::force_plan::spherical_conical_shadow(
             position_km, rho, r_norm, rho_norm, earth_radius_km, sun_radius_km,
         ),

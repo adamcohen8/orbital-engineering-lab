@@ -81,6 +81,22 @@ def _normalize_environment_section(value: Any) -> dict[str, Any]:
     environment = _as_dict(value, "simulator.environment")
     _reject_unknown_fields(environment, "simulator.environment", _ENVIRONMENT_ALLOWED_FIELDS)
     normalized = dict(environment)
+    if "srp_shadow_model" in normalized:
+        raw_model = normalized["srp_shadow_model"]
+        model = raw_model.strip().lower() if isinstance(raw_model, str) else ""
+        if model not in {"conical", "conical_ellipsoid", "cylindrical", "cylinder", "none", "off", "disabled"}:
+            raise ValueError(f"simulator.environment.srp_shadow_model is unsupported: {raw_model!r}.")
+        normalized["srp_shadow_model"] = model
+    for key in ("srp_pressure_n_m2", "solar_irradiance_w_m2", "srp_distance_scale", "srp_shadow_factor"):
+        if key not in normalized or (key in ("srp_pressure_n_m2", "solar_irradiance_w_m2") and normalized[key] is None):
+            continue
+        path = f"simulator.environment.{key}"
+        number = _parse_float(normalized[key], path)
+        if number < 0.0:
+            raise ValueError(f"{path} must be >= 0.")
+        if key == "srp_shadow_factor" and number > 1.0:
+            raise ValueError(f"{path} must be <= 1.")
+        normalized[key] = number
     atmosphere_env = _as_dict(normalized.get("atmosphere_env"), "simulator.environment.atmosphere_env")
     _reject_unknown_fields(
         atmosphere_env,
@@ -460,8 +476,6 @@ def _parse_simulator_section(value: Any) -> SimulatorSection:
     _reject_unknown_fields(plugin_validation, "simulator.plugin_validation", {"strict", "strict_runtime"})
     termination_raw = dict(d.get("termination", {}) or {})
     termination_by_object_raw = termination_raw.pop("by_object", {})
-    termination = {"earth_impact_enabled": True, "earth_radius_km": 6378.137}
-    termination.update(termination_raw)
     plugin_validation["strict"] = _parse_bool(
         plugin_validation.get("strict", True), "simulator.plugin_validation.strict"
     )
@@ -469,7 +483,7 @@ def _parse_simulator_section(value: Any) -> SimulatorSection:
         plugin_validation.get("strict_runtime", False), "simulator.plugin_validation.strict_runtime"
     )
     termination = _normalize_simulator_termination_block(
-        termination,
+        termination_raw,
         "simulator.termination",
         fill_defaults=True,
     )
@@ -535,12 +549,22 @@ def _parse_simulator_section(value: Any) -> SimulatorSection:
 
         if start_jd is None or end_jd <= start_jd:
             raise ValueError("simulator.end_jd_utc requires an earlier simulator.initial_jd_utc.")
-        elapsed = (end_jd - start_jd) * 86400.0
+        # Earth histories use scalar UTC. Planetary ONP advances in TAI
+        # seconds, so a UTC stop includes any intervening leap seconds.
+        offset_change_s, minimum = 0, 0.0
+        if planetary is not None:
+            from .planetary import planetary_utc_window
+
+            offset_change_s, minimum = planetary_utc_window(start_jd, end_jd, planetary)
+        elapsed = max((end_jd - start_jd) * 86400.0 + offset_change_s, minimum)
         _planned_step_count(elapsed, dt_s)
         # A single JD rounds to about 40 microseconds at modern epochs. When
         # a grid point encodes the requested JD exactly, use its elapsed time.
         nearest = round(elapsed / dt_s) * dt_s
-        if nearest > 0.0 and start_jd + nearest / 86400.0 == end_jd:
+        if (
+            nearest > 0.0 and nearest >= minimum
+            and start_jd + (nearest - offset_change_s) / 86400.0 == end_jd
+        ):
             elapsed = nearest
         if "duration_s" in d and duration_s != elapsed:
             raise ValueError("simulator.duration_s conflicts with end_jd_utc; use one time window.")
@@ -641,6 +665,10 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
         selected = normalize_selection(orbit.pop("third_body_planets"))
         if selected:
             orbit["third_body_planets"] = selected
+    if orbit.get("drag_earth_rotation_rad_s") is not None:
+        orbit["drag_earth_rotation_rad_s"] = _parse_float(
+            orbit["drag_earth_rotation_rad_s"], "simulator.dynamics.orbit.drag_earth_rotation_rad_s"
+        )
     if "lift" in orbit:
         orbit["lift"] = _parse_bool(orbit["lift"], "simulator.dynamics.orbit.lift")
     if "schwarzschild" in orbit:
@@ -745,6 +773,18 @@ def _normalize_dynamics_section(value: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("simulator.dynamics.attitude.attitude_substep_s must be positive.")
     if "rocket" in dynamics:
         rocket = _as_dict(dynamics["rocket"], "simulator.dynamics.rocket")
+        if "tvc_pass_through_attitude" in rocket:
+            _parse_bool(rocket["tvc_pass_through_attitude"], "simulator.dynamics.rocket.tvc_pass_through_attitude")
+        for key in ("attitude_substep_s", "tvc_time_constant_s", "insertion_hold_time_s"):
+            if key not in rocket or (key == "attitude_substep_s" and rocket[key] is None):
+                continue
+            path = f"simulator.dynamics.rocket.{key}"
+            seconds = _parse_float(rocket[key], path)
+            if key == "insertion_hold_time_s":
+                if seconds < 0.0:
+                    raise ValueError(f"{path} must be non-negative.")
+            elif seconds <= 0.0:
+                raise ValueError(f"{path} must be positive.")
         if "numeric_backend" in rocket:
             rocket["numeric_backend"] = _normalize_numeric_backend(
                 rocket["numeric_backend"], "simulator.dynamics.rocket.numeric_backend",
@@ -849,6 +889,15 @@ def _parse_simulator_execution_section(value: Any) -> dict[str, Any]:
     object_parallelism = _as_dict(d.get("object_parallelism"), "simulator.execution.object_parallelism")
     runtime_profiler = _as_dict(d.get("runtime_profiler"), "simulator.execution.runtime_profiler")
     controller = _as_dict(d.get("controller"), "simulator.execution.controller")
+    _reject_unknown_fields(
+        object_parallelism,
+        "simulator.execution.object_parallelism",
+        {"enabled", "backend", "workers", "max_workers", "reserve_workers", "min_objects", "thread_scope"},
+    )
+    _reject_unknown_fields(runtime_profiler, "simulator.execution.runtime_profiler", {"enabled"})
+    _reject_unknown_fields(
+        controller, "simulator.execution.controller", {"orbit_budget_ms", "attitude_budget_ms", "deadline_policy"}
+    )
     backend = str(object_parallelism.get("backend", "serial") or "serial").strip().lower()
     if backend not in {"serial", "process_pool", "thread_pool"}:
         raise ValueError("simulator.execution.object_parallelism.backend must be one of: serial, process_pool, thread_pool.")

@@ -13,8 +13,8 @@ from sim.review.plotting import (
     ReviewPlotSpec,
     _adapt_thermal_recipe,
     _dry_run_from_result,
-    _finite_recipe_for_workspace,
     _normalize_style_alias,
+    _probe_recipe_series,
     _resolve_output_path,
     _save_review_plot_from_result,
     default_plot_spec,
@@ -106,10 +106,8 @@ def _spec_from_args(
                 f"Unknown evidence plot recipe '{args.recipe}'. "
                 f"Available recipes: {', '.join(sorted(EVIDENCE_PLOT_RECIPES))}."
             )
-        if "planetary_environment" in plotter.workspace.tables() and "planetary_state" not in recipe.required_tables:
-            raise ValueError(f"Recipe {args.recipe!r} cannot consume planetary evidence; select a planetary recipe or explicit neutral SQL")
         plotter._require_tables(recipe.required_tables, recipe_id=recipe.recipe_id)
-        recipe = _finite_recipe_for_workspace(
+        recipe, result = _probe_recipe_series(
             plotter.workspace,
             _adapt_thermal_recipe(plotter.workspace, recipe),
             max_rows=max(int(args.max_rows), 1),
@@ -139,7 +137,9 @@ def _spec_from_args(
             renderer_id=recipe.renderer_id,
             extra=recipe_extra,
         )
-        return spec, None
+        # Series selection only changes the y columns, never the SQL or
+        # row bound. Render or validate the same rows that were inspected.
+        return spec, result
     if args.sql:
         sql = args.sql
     elif args.table:
@@ -184,6 +184,7 @@ def _auto_spec(
     saved_query: str = "",
 ) -> tuple[ReviewPlotSpec, ReviewQueryResult]:
     title = args.title
+    query_options = {}
     if table:
         source_sql = f'SELECT * FROM "{table.replace(chr(34), chr(34) + chr(34))}"'
     elif saved_query:
@@ -192,11 +193,13 @@ def _auto_spec(
         saved = get_saved_review_query(saved_query)
         if saved is None:
             raise ValueError(f"Unknown saved review query '{saved_query}'.")
-        source_sql = saved.for_workspace(plotter.workspace).sql
+        saved = saved.for_workspace(plotter.workspace)
+        source_sql = saved.sql
+        query_options["max_vm_steps"] = saved.max_vm_steps
         title = title or saved.description
     else:
         source_sql = sql
-    result = plotter.workspace.query(source_sql, max_rows=max(int(args.max_rows), 1))
+    result = plotter.workspace.query(source_sql, max_rows=max(int(args.max_rows), 1), **query_options)
     spec = default_plot_spec(
         source_sql, result, x=args.x or "", y=args.y, artifact_id=args.artifact_id
     )

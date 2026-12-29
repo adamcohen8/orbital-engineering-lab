@@ -268,6 +268,8 @@ def main() -> None:
         parser.error("Choose one of --config, --quickstart, --campaign, or --controller-bench.")
     validate_only = args.validate_only or args.safe_validate
     if args.campaign or args.controller_bench:
+        if receipt_cli.requested(args, {}):
+            parser.error("Batch workflows do not support study authoring or standalone OD options.")
         # Structured workflows retain the same process-wide sealed policy as scenario runs.
         if args.sealed_mode:
             os.environ["OEL_SEALED_MODE"] = "1"

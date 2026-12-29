@@ -22,7 +22,7 @@ def _extension():
     except ImportError as exc:  # pragma: no cover - exercised by install smoke
         raise RuntimeError(
             "Rust coverage/link backend requested but oel_rust_orbit is unavailable; "
-            "install the optional oel_rust_orbit wheel first"
+            "install the compatible oel_rust_orbit wheel first"
         ) from exc
 
 
@@ -411,6 +411,26 @@ class SparseCoverageIntervals:
     end_sample_index_exclusive: np.ndarray
 
 
+def _compact_coverage_columns(
+    mask: np.ndarray, cells: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
+    """Pass one representative of identical all-false histories to Rust."""
+    # Avoid the gather and eight dense field expansions on small or dense tiles.
+    if mask.size < 262_144 or cells.size < 8:
+        return mask, cells, None
+    covered = np.any(mask, axis=0)
+    if (np.count_nonzero(covered) + 1) * 8 > cells.size:
+        return mask, cells, None
+    # Cell IDs affect only the sparse intervals. Empty histories emit none,
+    # so one native column supplies their exact boundary gaps and NaN bits.
+    empty = int(np.argmin(covered))
+    covered[empty] = True
+    keep = np.flatnonzero(covered)
+    restore = np.full(cells.size, np.searchsorted(keep, empty), dtype=np.intp)
+    restore[keep] = np.arange(keep.size)
+    return mask[:, keep], cells[keep], restore
+
+
 def summarize_sampled_mask(
     covered_by_sample: np.ndarray,
     times_s: np.ndarray,
@@ -423,6 +443,11 @@ def summarize_sampled_mask(
     native = _extension()
     byte_function = getattr(native, "coverage_summarize_mask_bytes", None)
     if byte_function is not None:
+        mask, cells, restore = _compact_coverage_columns(mask, cells)
+
+        def dense(values: np.ndarray) -> np.ndarray:
+            return values if restore is None else values[restore]
+
         raw = byte_function(
             _pack_f64(times),
             _pack_u8(mask),
@@ -431,14 +456,14 @@ def summarize_sampled_mask(
             None if cells is None else _pack_i64(cells),
         )
         return CoverageMetrics(
-            dwell_s=_unpack_f64(raw[0]),
-            interval_count=_unpack_i64(raw[1]),
-            observed_acquisition_count=_unpack_i64(raw[2]),
-            max_complete_revisit_gap_s=_unpack_f64(raw[3]),
-            prefix_boundary_gap_s=_unpack_f64(raw[4]),
-            suffix_boundary_gap_s=_unpack_f64(raw[5]),
-            start_censored=_unpack_flags(raw[6]),
-            end_censored=_unpack_flags(raw[7]),
+            dwell_s=dense(_unpack_f64(raw[0])),
+            interval_count=dense(_unpack_i64(raw[1])),
+            observed_acquisition_count=dense(_unpack_i64(raw[2])),
+            max_complete_revisit_gap_s=dense(_unpack_f64(raw[3])),
+            prefix_boundary_gap_s=dense(_unpack_f64(raw[4])),
+            suffix_boundary_gap_s=dense(_unpack_f64(raw[5])),
+            start_censored=dense(_unpack_flags(raw[6])),
+            end_censored=dense(_unpack_flags(raw[7])),
             intervals=SparseCoverageIntervals(
                 cell_index=_unpack_i64(raw[8]),
                 interval_offset=_unpack_i64(raw[9]),

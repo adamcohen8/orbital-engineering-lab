@@ -345,7 +345,7 @@ def _shared_propagator():
     propagator = OrbitPropagator(
         model="two_body",
         integrator="rk4",
-        numeric_backend="python",
+        numeric_backend="rust",
         plugins=[drag_plugin, srp_plugin],
     )
     env = {

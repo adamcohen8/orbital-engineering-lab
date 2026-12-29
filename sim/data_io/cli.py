@@ -74,6 +74,11 @@ def build_parser():
     fit.add_argument("--formats", nargs="+", default=["omm-kvn", "tle"])
     fit.add_argument("--max-nfev", type=int, default=120)
     fit.add_argument("--estimate-bstar", action="store_true")
+    fit.add_argument("--bstar-prior-sigma", type=float, help="Positive B* prior sigma in inverse Earth radii.")
+    from sim.numeric_capabilities import OGP_FIT_BACKENDS
+
+    fit.add_argument("--propagation-backend", choices=OGP_FIT_BACKENDS,
+                     help="Rust by default. Python selects the scalar reference. Encoded checks remain independent.")
     fit.add_argument("--options")
     sample = commands.add_parser("sample", help="Sample a prescribed PV arc with bounded Hermite interpolation.")
     sample.add_argument("source")
@@ -240,6 +245,10 @@ def main(argv=None):
             from .materialize import materialize_scenario
             from .time import parse_time
 
+            if "sample_index" in options and (type(options["sample_index"]) is not int or options["sample_index"] != 0):
+                raise DataIOError(
+                    "Materialize seeds the first sample only. Use oel io object import --sample-index to select another."
+                )
             identity = source_receipt(args.source)
             materialization_sources = (args.source,)
             materialization_identities = [identity]
@@ -252,7 +261,15 @@ def main(argv=None):
                 value = read_catalog(
                     args.source, format=args.format, provider_profile=options.get("provider_profile", "celestrak-gp")
                 )
+                if options.get("object_id") is not None and (
+                    len(value) != 1 or value[0].object_id != options["object_id"]
+                ):
+                    raise DataIOError(
+                        "Materialize uses the entire catalog. Use oel io object import --object-id for one object."
+                    )
             else:
+                if args.start_epoch is not None:
+                    raise DataIOError("The start epoch option is for catalogs only. Cartesian seeds use the sample epoch.")
                 from .objects.importers import import_object
 
                 imported = import_object(args.source, format=args.format, options=options)
@@ -290,6 +307,8 @@ def main(argv=None):
                 eop_series=_eop(options),
                 max_nfev=args.max_nfev,
                 estimate_bstar=args.estimate_bstar,
+                bstar_prior_sigma=args.bstar_prior_sigma,
+                **({"propagation_backend": args.propagation_backend} if args.propagation_backend else {}),
             )
         elif args.command == "sample":
             from .trajectory import TrajectorySampler

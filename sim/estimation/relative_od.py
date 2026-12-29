@@ -17,11 +17,13 @@ from sim.estimation.relative_hcw_ekf import (
     _measurement_innovation,
     _normalize_measurement_origin,
     hcw_measurement_dimension,
+    hcw_measurement_jacobian,
     hcw_measurement_vector,
     normalize_hcw_measurement_model,
 )
 from sim.estimation.relative_th_ekf import (
     _propagate_chief_state,
+    _state6,
     th_propagate_relative_state,
     th_variational_transition_matrix,
     ya_closed_form_propagate_relative_state_and_stm,
@@ -35,6 +37,7 @@ from sim.estimation.weighting import (
     whiten_residual_block,
     whiten_residual_with_factor,
 )
+from sim.numeric_backend import DEFAULT_RUST
 from sim.security.output_writes import mkdir_output, staged_output_file, write_output_text
 from sim.utils.io import write_json
 
@@ -129,26 +132,43 @@ def make_relative_od_arc(
                 covariance,
             )
         )
-    ordered_times = np.array([item.time_s for item in observations], dtype=float)
-    if not np.all(np.isfinite(ordered_times)):
+    arc = _rebase_relative_od_arc(
+        RelativeODArc(tuple(observations), model, str(measurement_origin or "chief"))
+    )
+    _validate_relative_od_times(np.array([item.time_s for item in arc.observations], dtype=float))
+    return arc
+
+
+def _validate_relative_od_times(times: np.ndarray) -> None:
+    # Validate elapsed seconds, since subtraction can overflow or collapse
+    # distinct absolute epochs to the same floating-point value.
+    if times.size < 2:
+        raise ValueError("relative OD requires at least two observations.")
+    if not np.all(np.isfinite(times)):
         raise ValueError("relative OD observation times must be finite.")
-    if np.any(np.diff(ordered_times) < 0.0):
+    if np.any(times[1:] < times[:-1]):
         raise ValueError("relative OD observation times must be ordered.")
-    if np.any(np.diff(ordered_times) == 0.0):
+    if np.any(times[1:] == times[:-1]):
         raise ValueError("relative OD observation times must be unique.")
-    t0 = observations[0].time_s
+
+
+def _rebase_relative_od_arc(arc: RelativeODArc) -> RelativeODArc:
+    """Align each measurement with the state at the first observation."""
+    if len(arc.observations) < 2:
+        raise ValueError("relative OD requires at least two observations.")
+    t0 = float(arc.observations[0].time_s)
+    if t0 == 0.0:
+        return arc
     shifted = tuple(
         RelativeODObservation(
-            time_s=float(obs.time_s - t0),
+            time_s=float(obs.time_s) - t0,
             vector=obs.vector,
             noise_diag=obs.noise_diag,
             covariance=obs.covariance,
         )
-        for obs in observations
+        for obs in arc.observations
     )
-    return RelativeODArc(
-        observations=shifted, measurement_model=model, measurement_origin=str(measurement_origin or "chief")
-    )
+    return RelativeODArc(shifted, arc.measurement_model, arc.measurement_origin)
 
 
 def sample_relative_od_observations(
@@ -175,7 +195,9 @@ def sample_relative_od_observations(
     rng = np.random.default_rng(rng_seed)
     dynamics = normalize_relative_od_dynamics(dynamics_model)
     requested_times = np.asarray(times_s, dtype=float).reshape(-1)
-    relative_times = requested_times - float(requested_times[0]) if requested_times.size else requested_times
+    with np.errstate(over="ignore", invalid="ignore"):
+        relative_times = requested_times - requested_times[:1]
+    _validate_relative_od_times(relative_times)
     transitions = _relative_transition_cache(
         dynamics,
         relative_times,
@@ -266,6 +288,97 @@ def propagate_relative_od_state(
     return propagated
 
 
+def _standard_factor_owners() -> bool:
+    from sim.estimation import weighting
+
+    return (
+        prepare_covariance_whitener is weighting.prepare_covariance_whitener
+        and covariance_from_sigmas is weighting.covariance_from_sigmas
+        and validate_covariance_block is weighting.validate_covariance_block
+    )
+
+
+def _observation_factors(observations: Sequence[RelativeODObservation]) -> tuple[np.ndarray, ...]:
+    # make_relative_od_arc copies the same variance vector to every row.
+    # Reuse its validated Cholesky factor only for consecutive bit-identical
+    # vectors and keep each row independent. No cache escapes the solve.
+    standard = _standard_factor_owners()
+    factors: list[np.ndarray] = []
+    previous = None
+    for obs in observations:
+        key = None
+        if (
+            standard
+            and type(obs) is RelativeODObservation
+            and type(obs.time_s) is float
+            and obs.covariance is None
+            and type(obs.noise_diag) is np.ndarray
+            and obs.noise_diag.dtype == float
+            and type(obs.vector) is np.ndarray
+            and obs.noise_diag.shape == (obs.vector.size,)
+        ):
+            key = obs.noise_diag.tobytes()
+        if key is not None and key == previous:
+            factors.append(factors[-1].copy())
+        else:
+            covariance = (
+                covariance_from_sigmas(np.sqrt(np.maximum(obs.noise_diag, 1.0e-18)))
+                if obs.covariance is None
+                else obs.covariance
+            )
+            factors.append(
+                prepare_covariance_whitener(
+                    covariance,
+                    dimension=obs.vector.size,
+                    field_name=f"relative observation at {obs.time_s:g} s covariance",
+                )
+            )
+        previous = key
+    return tuple(factors)
+
+
+def _range_residuals(
+    x0: np.ndarray,
+    transitions: np.ndarray,
+    observations: np.ndarray,
+    factors: tuple[np.ndarray, ...],
+    sign: float,
+) -> np.ndarray | None:
+    """Batch range-only dispatch. Replay exceptional rows through the original loop."""
+    # The scalar measurement owner also evaluates unreported directions.
+    # Preserve any caller-requested underflow diagnostics from those operations.
+    if np.geterr()["under"] != "ignore":
+        return None
+    try:
+        with np.errstate(all="raise"):
+            states = sign * (transitions @ np.asarray(x0, dtype=float))
+            # Keep norm's single-vector dot, including the BLAS accumulation
+            # order. A sum of squares over an axis can round differently.
+            squared = np.fromiter((r.dot(r) for r in states[:, :3]), dtype=float, count=len(states))
+            ranges = np.sqrt(squared)
+            innovation = observations - ranges[:, None]
+    except FloatingPointError:
+        return None
+    if not np.isfinite(states).all() or not np.isfinite(innovation).all():
+        return None
+
+    # Use exactly the single-RHS TRTRS call in scipy.linalg.solve_triangular.
+    # A direct division, reciprocal or multi-RHS solve can round differently.
+    try:
+        from scipy.linalg.lapack import get_lapack_funcs
+    except ImportError:
+        return None
+
+    trtrs = get_lapack_funcs("trtrs", (factors[0], innovation[0]))
+    result = np.empty(len(factors))
+    for i, (factor, row) in enumerate(zip(factors, innovation, strict=True)):
+        value, info = trtrs(factor, row, lower=True)
+        if info:
+            return None
+        result[i] = value[0]
+    return result
+
+
 def solve_batch_relative_od(
     arc: RelativeODArc | Mapping[str, Any],
     *,
@@ -289,7 +402,7 @@ def solve_batch_relative_od(
     maximum_ss_eccentricity: float = 0.01,
     integration_substep_s: float = 10.0,
     transition_evaluation_method: str = "direct",
-    numeric_backend: str = "rust",
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     arc_obj = _coerce_relative_od_arc(arc)
     model = normalize_relative_od_dynamics(dynamics_model)
@@ -303,12 +416,20 @@ def solve_batch_relative_od(
     holdout_duration = partition.holdout_duration_s
     fit_mask = partition.fit_mask
     holdout_mask = partition.holdout_mask
+    # Excluded epochs must neither consume propagation steps nor change
+    # eligibility for sequential transition composition.
+    evaluated_mask = fit_mask | holdout_mask
+    evaluated_times = times[evaluated_mask]
 
     parameters = build_relative_od_parameter_set(np.asarray(initial_guess_ric, dtype=float).reshape(6))
+    from sim.numeric_backend import normalize_numeric_backend, orbit_binary_identity, stage_receipt
+
+    requested_backend = numeric_backend
+    numeric_backend = normalize_numeric_backend(numeric_backend)
     transition_provenance: dict[str, Any] = {}
     transition_cache = _relative_transition_cache(
         model,
-        times,
+        evaluated_times,
         mean_motion_rad_s=mean_motion_rad_s,
         chief_initial_state_eci_km_s=chief_initial_state_eci_km_s,
         mu_km3_s2=mu_km3_s2,
@@ -320,16 +441,7 @@ def solve_batch_relative_od(
         numeric_backend=numeric_backend,
         provenance=transition_provenance,
     )
-    observation_factors = tuple(
-        prepare_covariance_whitener(
-            covariance_from_sigmas(np.sqrt(np.maximum(obs.noise_diag, 1.0e-18)))
-            if obs.covariance is None
-            else obs.covariance,
-            dimension=obs.vector.size,
-            field_name=f"relative observation at {obs.time_s:g} s covariance",
-        )
-        for obs in arc_obj.observations
-    )
+    observation_factors = _observation_factors(arc_obj.observations)
 
     def predict_state(x0: np.ndarray, t: float) -> np.ndarray:
         epoch = float(t)
@@ -355,18 +467,57 @@ def solve_batch_relative_od(
     state_residual_arrays = None
     if arc_obj.measurement_model == "relative_state":
         state_residual_arrays = (
-            np.stack([transition_cache[float(obs.time_s)] for obs in arc_obj.observations]),
+            np.stack([transition_cache[float(t)] for t in evaluated_times]),
             np.stack([obs.vector for obs in arc_obj.observations]),
             np.stack(observation_factors),
             1.0 if _normalize_measurement_origin(arc_obj.measurement_origin) == "chief" else -1.0,
         )
 
+    range_fit = None
+    if numeric_backend == "rust" and arc_obj.measurement_model == "relative_range":
+        from sim.estimation import relative_hcw_ekf, weighting
+
+        rows = [obs for obs, use in zip(arc_obj.observations, fit_mask) if use]
+        factors = tuple(f for f, use in zip(observation_factors, fit_mask) if use)
+        if (
+            _standard_factor_owners()
+            and hcw_measurement_vector is relative_hcw_ekf.hcw_measurement_vector
+            and _normalize_measurement_origin is relative_hcw_ekf._normalize_measurement_origin
+            and normalize_hcw_measurement_model is relative_hcw_ekf.normalize_hcw_measurement_model
+            and _measurement_innovation is relative_hcw_ekf._measurement_innovation
+            and whiten_residual_with_factor is weighting.whiten_residual_with_factor
+            and type(arc_obj.measurement_origin) is str
+            and arc_obj.measurement_origin in ("chief", "deputy")
+            and all(
+                type(obs) is RelativeODObservation
+                and type(obs.vector) is np.ndarray
+                and obs.vector.dtype == float
+                and obs.vector.shape == (1,)
+                for obs in rows
+            )
+            and all(
+                type(f) is np.ndarray and f.shape == (1, 1) and f.dtype == float and np.isfinite(f[0, 0])
+                for f in factors
+            )
+        ):
+            range_fit = (
+                np.stack([transition_cache[float(obs.time_s)] for obs in rows]),
+                np.stack([obs.vector for obs in rows]),
+                factors,
+                1.0 if _normalize_measurement_origin(arc_obj.measurement_origin) == "chief" else -1.0,
+            )
+
     def residual_for_mask(x0: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        if range_fit is not None and mask is fit_mask:
+            values = _range_residuals(x0, *range_fit)
+            if values is not None:
+                return values
         if state_residual_arrays is not None:
             transitions, observations, factors, sign = state_residual_arrays
             if not np.any(mask):
                 return np.zeros(0, dtype=float)
-            predicted = sign * (transitions[mask] @ np.asarray(x0, dtype=float))
+            # Only the transition stack is indexed in evaluated-epoch order.
+            predicted = sign * (transitions[mask[evaluated_mask]] @ np.asarray(x0, dtype=float))
             innovation = observations[mask] - predicted
             if not np.isfinite(innovation).all():
                 raise ValueError("residual block must be finite.")
@@ -393,11 +544,27 @@ def solve_batch_relative_od(
     def residual(x0: np.ndarray) -> np.ndarray:
         return residual_for_mask(x0, fit_mask)
 
+    def angles_jacobian(x0: np.ndarray) -> np.ndarray:
+        # Every supported STM is homogeneous. Positive scaling of x0
+        # leaves both angles unchanged, but finite differences can add
+        # a spurious sixth singular value in the scale direction.
+        rows = []
+        for obs, factor, include in zip(arc_obj.observations, observation_factors, fit_mask, strict=True):
+            if include:
+                phi = transition_cache[float(obs.time_s)]
+                h = hcw_measurement_jacobian(
+                    arc_obj.measurement_model, phi @ x0, measurement_origin=arc_obj.measurement_origin
+                )
+                rows.append(np.linalg.solve(factor, -h @ phi))
+        return np.vstack(rows)
+
+    measurement_model = normalize_hcw_measurement_model(arc_obj.measurement_model)
     initial_state = parameters.initial_native()
     prefit_fit_residual = residual(initial_state)
     solve = solve_batch_least_squares(
         parameters,
         residual,
+        jacobian_fn_native=angles_jacobian if measurement_model == "relative_angles" else None,
         max_nfev=max_nfev,
         robust_loss=robust_loss,
         robust_f_scale=robust_f_scale,
@@ -450,6 +617,8 @@ def solve_batch_relative_od(
         holdout_residual,
         fit_state_metrics,
         holdout_state_metrics,
+        measurement_model=measurement_model,
+        prior_enabled=prior_mean_native is not None,
     )
     quality_gates["state_metric_basis"] = state_metric_basis["kind"]
     quality_gates["model_mismatch_evaluated"] = False
@@ -477,6 +646,12 @@ def solve_batch_relative_od(
         ),
     ]
     result: dict[str, Any] = {
+        "numeric_stage": stage_receipt(
+            "relative." + model, requested_backend, numeric_backend,
+            [numeric_backend] if transition_cache else [],
+            binding=model + "_transition" if transition_cache else None,
+            binary=orbit_binary_identity() if transition_cache and numeric_backend == "rust" else None,
+        ),
         "method": "batch_relative_orbit_determination",
         "dynamics_model": model,
         "dynamics_metadata": _relative_od_dynamics_metadata(
@@ -504,7 +679,7 @@ def solve_batch_relative_od(
             "method": str(transition_provenance["epoch_evaluation_method"]),
             "transition_provenance": dict(transition_provenance),
             "interpolation_used": False,
-            "epoch_count": int(np.count_nonzero(fit_mask | holdout_mask)),
+            "epoch_count": int(evaluated_times.size),
         },
         "initial_guess_ric": _float_list(initial_state),
         "estimated_initial_state_ric": _float_list(solve.x_native),
@@ -588,7 +763,7 @@ def compare_relative_od_models(
     maximum_ss_eccentricity: float = 0.01,
     integration_substep_s: float = 10.0,
     transition_evaluation_method: str = "direct",
-    numeric_backend: str = "rust",
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     output_root = None if output_dir is None else Path(output_dir)
     if output_root is not None:
@@ -787,7 +962,10 @@ def _relative_transition_cache(
     if observed_method == "sequential_composition":
         if chief_initial_state_eci_km_s is None:
             raise ValueError("chief_initial_state_eci_km_s is required for TH and YA relative OD.")
-        chief = np.asarray(chief_initial_state_eci_km_s, dtype=float).reshape(6)
+        if model == "ya" and provenance is not None:
+            provenance["composition"] = "sequential_chief_steps_with_initial_epoch_ya_stm"
+        chief0 = np.asarray(chief_initial_state_eci_km_s, dtype=float).reshape(6)
+        chief = chief0
         cumulative = np.eye(6, dtype=float)
         previous_time = 0.0
         cache: dict[float, np.ndarray] = {}
@@ -809,19 +987,43 @@ def _relative_transition_cache(
                     max_step_s=integration_substep_s,
                     numeric_backend=numeric_backend,
                 )
+                cumulative = interval @ cumulative
             else:
-                interval = ya_closed_form_transition_matrix(
-                    step_s,
-                    chief,
+                # Compose the chief steps but keep one conic for the entire
+                # YA arc. Re-estimating periapsis and eccentricity at every
+                # interval injects RK4 drift into the product of STMs.
+                cumulative = ya_closed_form_transition_matrix(
+                    time_s,
+                    chief0,
                     chief_next,
                     mu_km3_s2=mu_km3_s2,
                     numeric_backend=numeric_backend,
                 )
-            cumulative = interval @ cumulative
             cache[time_s] = cumulative.copy()
             chief = chief_next
             previous_time = time_s
         return cache
+    if (
+        # The sampler forwards raw backend values. Leave non-strings and
+        # custom equality to the model owner's existing scalar validation.
+        type(numeric_backend) is str
+        and numeric_backend == "rust"
+        and model in {"th", "ya"}
+        and chief_initial_state_eci_km_s is not None
+        and unique_times.size > 1
+        and unique_times[0] >= 0.0
+    ):
+        from sim.rust_relative_backend import try_direct_relative_stms
+
+        matrices = try_direct_relative_stms(
+            model,
+            unique_times,
+            _state6(chief_initial_state_eci_km_s, "chief_state_eci_km_s"),
+            mu_km3_s2=float(mu_km3_s2),
+            max_step_s=float(integration_substep_s),
+        )
+        if matrices is not None:
+            return {float(t): matrix.copy() for t, matrix in zip(unique_times, matrices, strict=True)}
     return {
         float(time_s): _relative_transition_matrix_for_od(
             model,
@@ -945,7 +1147,7 @@ def _relative_transition_matrix_for_od(
 
 def _coerce_relative_od_arc(value: RelativeODArc | Mapping[str, Any]) -> RelativeODArc:
     if isinstance(value, RelativeODArc):
-        return value
+        return _rebase_relative_od_arc(value)
     data = dict(value)
     return make_relative_od_arc(
         times_s=data["times_s"],
@@ -1057,6 +1259,9 @@ def _relative_od_quality_gates(
     holdout_residual: np.ndarray,
     fit_state_metrics: Mapping[str, Any],
     holdout_state_metrics: Mapping[str, Any],
+    *,
+    measurement_model: str,
+    prior_enabled: bool,
 ) -> dict[str, Any]:
     prefit = _residual_metrics(prefit_residual)
     fit = _residual_metrics(fit_residual)
@@ -1065,6 +1270,8 @@ def _relative_od_quality_gates(
     fit_rms = _finite_or_none(fit.get("weighted_rms"))
     holdout_rms = _finite_or_none(holdout.get("weighted_rms"))
     warnings: list[str] = []
+    if not solve.success:
+        warnings.append("relative OD solver did not converge")
     fit_improved = prefit_rms is not None and fit_rms is not None and fit_rms < prefit_rms
     if not fit_improved:
         warnings.append("fit did not improve prefit weighted RMS")
@@ -1081,6 +1288,9 @@ def _relative_od_quality_gates(
     data_full_rank = bool(observability.get("data_full_rank", False))
     if not data_full_rank:
         warnings.append("relative OD data Jacobian is rank deficient")
+    # Homogeneous propagation preserves the x versus -x ambiguity even at full local rank.
+    if measurement_model in {"relative_range", "relative_range_rate"} and not prior_enabled:
+        warnings.append("Relative state sign is ambiguous from range and range rate without a prior.")
     return {
         "solver_success": bool(solve.success),
         "fit_improved_prefit_rms": bool(fit_improved),
@@ -1134,6 +1344,25 @@ def _comparison_row(model: str, report: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _residual_uncertainty_key(obs: RelativeODObservation, dimension: int) -> tuple[bool, bytes] | None:
+    if type(obs) is not RelativeODObservation or type(obs.time_s) is not float:
+        return None
+    diagonal = obs.covariance is None
+    source = obs.noise_diag if diagonal else obs.covariance
+    if type(source) is not np.ndarray or source.dtype != float:
+        return None
+    if diagonal:
+        if source.shape != (dimension,):
+            return None
+    elif (
+        source.shape != (dimension, dimension)
+        or np.geterr()["under"] != "ignore"
+        or not np.array_equal(source, source.T)
+    ):
+        return None
+    return diagonal, source.tobytes()
+
+
 def _write_residual_csv(
     path: Path,
     arc: RelativeODArc,
@@ -1158,11 +1387,14 @@ def _write_residual_csv(
         "sigma",
         "weighted_residual",
     ]
+    from sim.estimation import weighting
+
+    prepared = None
     mkdir_output(path.parent)
     with staged_output_file(path) as target:
         with target.open("w", encoding="utf-8", newline="") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames)
-            writer.writeheader()
+            writer = csv.writer(f)
+            writer.writerow(fieldnames)
             for observation_index, (obs, include) in enumerate(zip(arc.observations, mask)):
                 if not include:
                     continue
@@ -1172,33 +1404,57 @@ def _write_residual_csv(
                     measurement_origin=arc.measurement_origin,
                 )
                 residual = _measurement_innovation(arc.measurement_model, obs.vector, predicted)
-                covariance = (
-                    covariance_from_sigmas(np.sqrt(np.maximum(obs.noise_diag, 1.0e-18)))
-                    if obs.covariance is None
-                    else obs.covariance
-                )
-                weighted = whiten_residual_block(
-                    residual,
-                    covariance,
-                    field_name=f"relative observation at {obs.time_s:g} s covariance",
-                )
-                sigmas = np.sqrt(np.diag(covariance))
+                # Reuse one validated uncertainty block within this writer only.
+                # Key the current input after prediction so even in-place changes
+                # to an observation's array force fresh validation.
+                key = None
+                # The predictor may install a whitening hook even on a repeat.
+                if (
+                    type(residual) is np.ndarray
+                    and residual.dtype == float
+                    and _standard_factor_owners()
+                    and whiten_residual_block is weighting.whiten_residual_block
+                    and whiten_residual_with_factor is weighting.whiten_residual_with_factor
+                ):
+                    key = _residual_uncertainty_key(obs, residual.size)
+                if key is not None and prepared is not None and prepared[0] == key:
+                    _, factor, sigmas = prepared
+                    weighted = whiten_residual_with_factor(
+                        residual, factor, field_name=f"relative observation at {obs.time_s:g} s covariance",
+                    )
+                else:
+                    covariance = (
+                        covariance_from_sigmas(np.sqrt(np.maximum(obs.noise_diag, 1.0e-18)))
+                        if obs.covariance is None
+                        else obs.covariance
+                    )
+                    field_name = f"relative observation at {obs.time_s:g} s covariance"
+                    if key is None:
+                        weighted = whiten_residual_block(residual, covariance, field_name=field_name)
+                    else:
+                        factor = prepare_covariance_whitener(
+                            covariance, dimension=residual.size, field_name=field_name,
+                        )
+                        weighted = whiten_residual_with_factor(residual, factor, field_name=field_name)
+                    sigmas = np.sqrt(np.diag(covariance))
+                    prepared = None if key is None else (key, factor, sigmas)
+                observation_id = f"relative:observation:{observation_index:06d}"
                 for idx, (meas, pred, res, wr) in enumerate(zip(obs.vector, predicted, residual, weighted)):
                     writer.writerow(
-                        {
-                            "observation_id": f"relative:observation:{observation_index:06d}",
-                            "partition": partition,
-                            "residual_kind": "postfit" if partition == "fit" else "prediction",
-                            "frame": "RIC",
-                            "epoch_evaluation_method": str(epoch_evaluation_method),
-                            "time_s": float(obs.time_s),
-                            "component": int(idx),
-                            "measurement": float(meas),
-                            "predicted": float(pred),
-                            "residual": float(res),
-                            "sigma": float(sigmas[idx]),
-                            "weighted_residual": float(wr),
-                        }
+                        (
+                            observation_id,
+                            partition,
+                            "postfit" if partition == "fit" else "prediction",
+                            "RIC",
+                            str(epoch_evaluation_method),
+                            float(obs.time_s),
+                            int(idx),
+                            float(meas),
+                            float(pred),
+                            float(res),
+                            float(sigmas[idx]),
+                            float(wr),
+                        )
                     )
 
 

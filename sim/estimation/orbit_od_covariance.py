@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from sim.estimation.covariance import validate_covariance
+from sim.estimation.covariance import validate_central_steps, validate_covariance
 
 
 def propagate_joint_covariance(
@@ -84,6 +84,8 @@ def propagate_joint_covariance(
             raise ValueError("engine evaluation must return finite (epochs, 6) Cartesian states")
         return result
 
+    validate_central_steps(values, steps)
+    validate_central_steps(considers, csteps)
     nominal = state(values, considers)
     sensitivity = np.empty((len(times), 6, n + c))
     for index, step in enumerate(np.r_[steps, csteps]):
@@ -91,10 +93,14 @@ def propagate_joint_covariance(
         if index < n:
             xp[index] += step
             xm[index] -= step
+            width = float(xp[index]) - float(xm[index])
         else:
             cp[index - n] += step
             cm[index - n] -= step
-        sensitivity[:, :, index] = (state(xp, cp) - state(xm, cm)) / (2 * step)
+            width = float(cp[index - n]) - float(cm[index - n])
+        if not np.isfinite(width):
+            raise ValueError("Central difference span is not representable.")
+        sensitivity[:, :, index] = (state(xp, cp) - state(xm, cm)) / width
     q = (
         np.zeros((len(times), 6, 6))
         if process_noise_covariances is None

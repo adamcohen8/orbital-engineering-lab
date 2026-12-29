@@ -13,7 +13,7 @@ objects:
     specs:
       preset_stack: BASIC_TWO_STAGE_STACK
       payload_mass_kg: 150.0
-      numeric_backend: python
+      numeric_backend: rust
       aero:
         nose_radius_m: 0.5
         coefficient_table:
@@ -87,7 +87,7 @@ simulator:
   dynamics:
     orbit: {model: two_body, drag: false, j2: false, srp: false}
     rocket:
-      numeric_backend: python
+      numeric_backend: rust
       attitude_mode: dynamic
       atmosphere_model: ussa1976
       aero_model_enabled: true

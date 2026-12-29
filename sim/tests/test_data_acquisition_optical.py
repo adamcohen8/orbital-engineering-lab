@@ -149,6 +149,31 @@ def test_inventory_empty_and_pages(tmp_path):
     assert a.plan(DAY, "a" * 64)["generation"] == GEN
 
 
+@pytest.mark.parametrize("before, after", [
+    (DAY, "2025-01-02"),
+    (GEN, "B" * 64),
+    (GEN, GEN[:-1]),
+    ("manifest.json", "manifestXjson"),
+    ("manifest.json", "manifest.json/extra"),
+])
+def test_inventory_validates_path_even_when_url_agrees(tmp_path, before, after):
+    index = fixture()[0]
+    item = index["sessions"][0]
+    for field in ("manifest", "url"):
+        item[field] = item[field].replace(before, after)
+    (tmp_path / "index.json").write_bytes(canonical(index))
+    with pytest.raises(AcquisitionError, match="Unexpected generation URL"):
+        service(tmp_path).optical(tmp_path).inventory()
+
+
+def test_inventory_validates_manifest_pin(tmp_path):
+    index = fixture()[0]
+    index["sessions"][0]["manifest_sha256"] = "A" * 64
+    (tmp_path / "index.json").write_bytes(canonical(index))
+    with pytest.raises(AcquisitionError, match="Expected a SHA-256 pin"):
+        service(tmp_path).optical(tmp_path).inventory()
+
+
 def test_real_parquet_and_three_encodings_count_once(tmp_path):
     data = fixture(real_format=True)
     svc = service(tmp_path, FakeNetwork(data))

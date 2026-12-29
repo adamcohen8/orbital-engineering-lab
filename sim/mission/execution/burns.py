@@ -26,6 +26,7 @@ class PredictiveBurnExecution:
     nominal_mode_name: str = "nominal"
     _detumble_latched: bool = field(default=False, init=False, repr=False)
     _countdown_s: float = field(default=-1.0, init=False, repr=False)
+    _planned_fire_t_s: float = field(default=0.0, init=False, repr=False)
     _last_plan_t_s: float | None = field(default=None, init=False, repr=False)
     _planned_accel_eci_km_s2: np.ndarray = field(
         default_factory=lambda: np.zeros(3, dtype=float), init=False, repr=False
@@ -210,7 +211,7 @@ class PredictiveBurnExecution:
             self._countdown_s = -1.0
             self._planned_accel_eci_km_s2 = np.zeros(3, dtype=float)
             self._planned_attitude_quat_bn = np.array(truth.attitude_quat_bn, dtype=float)
-        elif self._countdown_s < 0.0 and plan_due:
+        elif self._countdown_s <= 0.0 and plan_due:
             b_pred = self._predict_orb_belief_for_controller(
                 orbit_controller=orbit_controller,
                 self_truth=truth,
@@ -239,6 +240,7 @@ class PredictiveBurnExecution:
                 q_req if q_req is not None else truth.attitude_quat_bn, dtype=float
             )
             self._countdown_s = lead_time_s
+            self._planned_fire_t_s = float(t_s) + lead_time_s
             self._last_plan_t_s = float(t_s)
             planned_this_step = True
 
@@ -264,7 +266,7 @@ class PredictiveBurnExecution:
         if planning_blocked_by_detumble:
             fire = False
         else:
-            if lead_time_s <= 0.0:
+            if self._countdown_s <= 0.0 and lead_time_s <= 0.0:
                 fire = bool(
                     align_ok
                     and float(np.linalg.norm(self._planned_accel_eci_km_s2))
@@ -278,14 +280,15 @@ class PredictiveBurnExecution:
                 fire = False
             elif self._countdown_s < 0.0:
                 fire = False
-            elif self._countdown_s <= float(max(dt_s, 1e-9)):
+            elif float(t_s) >= self._planned_fire_t_s - 1e-12:
                 if align_ok and float(np.linalg.norm(self._planned_accel_eci_km_s2)) > float(
                     max(self.min_burn_accel_km_s2, 0.0)
                 ):
                     fire = True
                 self._countdown_s = -1.0
             else:
-                self._countdown_s -= float(max(dt_s, 1e-9))
+                # The incoming dt describes the upcoming interval, not elapsed time.
+                self._countdown_s = self._planned_fire_t_s - float(t_s)
 
         out["mission_use_integrated_command"] = True
         out["torque_body_nm"] = np.array(c_att.torque_body_nm, dtype=float).reshape(3)

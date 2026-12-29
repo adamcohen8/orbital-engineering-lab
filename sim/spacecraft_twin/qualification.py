@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
+import importlib
 import math
+import sys
 
 import numpy as np
 
 from sim.dynamics.spacecraft_geometry import GeometryAreaProfile, fibonacci_sphere_directions, load_stl_triangles
 
-from . import geometry as geometry_builder
 from .contracts import contained, file_digest, physical_output_path, positive, rotation, vector
+
+# A fresh CLI process exposes the geometry service function under the same
+# package attribute. Resolve the implementation module regardless of import order.
+_package = sys.modules[__package__]
+_geometry_export = _package.geometry
+geometry_builder = importlib.import_module(".geometry", __package__)
+if callable(_geometry_export):
+    _package.geometry = _geometry_export
 
 _ERROR_KEYS = (
     "raster_error_normalized",
@@ -35,6 +44,11 @@ def verify_geometry_qualification(model, root, report, sources):
         geometry_builder.__file__
     ):
         raise ValueError("Geometry qualification implementation changed; regenerate its evidence.")
+    if identity.get("numeric_backend") == "rust":
+        from sim.numeric_backend import orbit_binary_identity
+
+        if identity.get("native_binary") != orbit_binary_identity():
+            raise ValueError("Geometry qualification native binary changed or is unknown. Regenerate evidence.")
     if identity.get("configuration") != geometry["configuration"]:
         raise ValueError("Geometry qualification configuration changed.")
     sample_count, resolution = identity.get("sample_count"), identity.get("resolution")
@@ -67,7 +81,7 @@ def verify_geometry_qualification(model, root, report, sources):
     triangles = (triangles * scale) @ transform.T + translation
     normalizer = max(float(profile.projected_area_m2.max()), 1e-12)
     mesh_extent = max(float(np.linalg.norm(np.ptp(triangles.reshape(-1, 3), axis=0))), 1e-12)
-    directions = fibonacci_sphere_directions(31, include_body_axes=False)
+    directions = geometry_builder._heldout_directions(sample_count)
     rows = report.get("heldout")
     if not isinstance(rows, list) or len(rows) != len(directions):
         raise ValueError("Geometry qualification lacks the held-out reference rows.")

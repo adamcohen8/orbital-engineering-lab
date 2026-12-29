@@ -8,6 +8,7 @@ from functools import lru_cache
 
 import numpy as np
 
+from sim.data_io.precise import _validate_sp3_flags
 from sim.data_io.time import parse_time
 from sim.slr_tracking import C_LIGHT_KM_S
 
@@ -123,6 +124,23 @@ class Broadcast:
         return Transmission(pos, f0 + dt * (f1 + dt * f2) + rel, rel, issue, f[22])
 
 
+def _paired_coefficients(coeff, derivative):
+    # The derivative has one fewer term. Padding with +0 preserves the
+    # leading Horner addition of 0 * dt, including its sign for negative dt.
+    packed = np.empty((9, 6))
+    packed[:, :3] = np.frombuffer(coeff, dtype=float).reshape(9, 3)
+    packed[:-1, 3:] = np.frombuffer(derivative, dtype=float).reshape(8, 3)
+    packed[-1, 3:] = 0.0
+    packed.flags.writeable = False
+    return packed
+
+
+def _finite_clock_pair(cv, k):
+    if type(cv) is np.ndarray and cv.ndim == 1 and cv.dtype.type is np.float64 and k + 1 < cv.size:
+        return math.isfinite(cv[k]) and math.isfinite(cv[k + 1])
+    return np.isfinite(cv[k : k + 2]).all()
+
+
 class Precise:
     """Retrospective SP3 positions and either matching CLK or embedded clocks."""
 
@@ -176,14 +194,18 @@ class Precise:
             else:
                 if sat not in clocks:
                     raise ProductGap(f"Missing precise clock {sat}")
-                ct, cv = np.asarray(clocks[sat], float).T
+                ct, cv = np.array(clocks[sat], dtype=float, copy=True).T
             if len(t) < 9 or len(ct) < 2 or not np.all(np.diff(t) > 0) or not np.all(np.diff(ct) > 0):
                 raise ValueError("Precise interpolation needs ordered orbit and clock support")
-            if len(meta["sp3_flags"]) != len(t) or len(ct) != len(cv):
+            _validate_sp3_flags(meta["sp3_flags"], len(t), meta.get("discontinuity_sample_indices", ()))
+            if np.any(np.all(tr.states[:, :3] == 0, axis=1)):
+                raise ValueError("Missing SP3 position cannot enter precise interpolation support")
+            if len(ct) != len(cv):
                 raise ValueError("SP3 orbit, event and clock sample counts disagree")
-            self.records[sat] = (t, tr.states[:, :3] * 1000, ct, cv, meta["sp3_flags"])
+            self.records[sat] = (t, tr.states[:, :3] * 1000, ct, cv, list(meta["sp3_flags"]))
 
         self._window = lru_cache(maxsize=1024)(self._window)
+        self._paired = lru_cache(maxsize=128)(_paired_coefficients)
 
     def _window(self, sat, j):
         t, pos, _, _, flags = self.records[sat]
@@ -201,19 +223,49 @@ class Precise:
         if sat not in self.records:
             raise ProductGap(f"No precise ephemeris for {sat}")
         t, _, ct, cv, _ = self.records[sat]
+        # Absolute GPS seconds may round an emission offset onto a boundary.
+        # Check the chosen clock bracket and nearest orbit node in local seconds.
         k = int(np.searchsorted(ct, tag + offset_s, side="right")) - 1
+        if k >= 0 and tag - ct[k] + offset_s < 0:
+            k -= 1
         if (
             k < 0
             or k + 1 >= len(ct)
             or ct[k + 1] - ct[k] > self.clock_step + 1e-6
-            or not np.isfinite(cv[k : k + 2]).all()
+            or not _finite_clock_pair(cv, k)
         ):
             raise ProductGap(f"Missing clock support for {sat}")
-        j = int(np.searchsorted(t, tag + offset_s - self.step / 2))
+        half = self.step / 2
+        j = int(np.searchsorted(t, tag + offset_s - half))
+        if j < len(t) and tag - t[j] - half + offset_s > 0:
+            j += 1
+        elif j > 0 and tag - t[j - 1] - half + offset_s <= 0:
+            j -= 1
         coeff, derivative = self._window(sat, j)
         dt = (tag - t[j] + offset_s) / self.step
-        p = np.polynomial.polynomial.polyval(dt, coeff)
-        v = np.polynomial.polynomial.polyval(dt, derivative) / self.step
+        pv = None
+        if (
+            type(dt) is np.float64
+            and math.isfinite(dt)
+            and coeff.dtype == derivative.dtype == np.float64
+            and coeff.shape == (9, 3)
+            and derivative.shape == (8, 3)
+        ):
+            # Reuse immutable window content. Both coordinates and derivatives
+            # are independent columns in one NumPy Horner pass.
+            packed = self._paired(coeff.tobytes(), derivative.tobytes())
+            try:
+                with np.errstate(all="raise"):
+                    pv = np.polynomial.polynomial.polyval(dt, packed)
+            except FloatingPointError:
+                # Replay exceptional inputs separately under the caller's error policy.
+                pass
+        if pv is None:
+            p = np.polynomial.polynomial.polyval(dt, coeff)
+            v = np.polynomial.polynomial.polyval(dt, derivative) / self.step
+        else:
+            p = pv[:3].copy()
+            v = pv[3:] / self.step
         rel = 0.0 if self.included else -2 * float(p @ v) / C**2
         clock = cv[k] + (cv[k + 1] - cv[k]) * (tag - ct[k] + offset_s) / (ct[k + 1] - ct[k])
         return Transmission(p, float(clock + rel), rel, None)

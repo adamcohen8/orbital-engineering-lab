@@ -107,12 +107,17 @@ _PATH_NAME_PARTS = (
     "artifact",
 )
 
+_PATH_NAME_RE = re.compile("|".join(map(re.escape, _PATH_NAME_PARTS)))
 _JSON_NAME_SUFFIXES = ("json", "config", "payload", "document", "metadata")
 _ABSOLUTE_PATH_RE = re.compile(r"^(?:/|[A-Za-z]:[\\/]|\\\\)")
 
 
 def _normal_name(value: Any) -> str:
-    return re.sub(r"[^a-z0-9]", "", str(value).casefold())
+    # Schema keys and columns are predominantly ASCII identifiers.
+    text = str(value).casefold().replace("_", "")
+    if text.isascii() and text.isalnum():
+        return text
+    return re.sub(r"[^a-z0-9]", "", text)
 
 
 def is_volatile_column(table: str, column: str) -> bool:
@@ -146,7 +151,7 @@ def is_path_column(column: str) -> bool:
     """Return whether a column's value is a locator rather than science."""
 
     normalized = _normal_name(column)
-    return any(part in normalized for part in _PATH_NAME_PARTS)
+    return _PATH_NAME_RE.search(normalized) is not None
 
 
 def normalize_path_text(value: str, output_dir: Path | None = None) -> str:
@@ -179,7 +184,8 @@ def normalize_path_text(value: str, output_dir: Path | None = None) -> str:
 
 
 def _json_key_is_volatile(key: str) -> bool:
-    return _normal_name(key) in _VOLATILE_NAMES or _normal_name(key) in {
+    normalized = _normal_name(key)
+    return normalized in _VOLATILE_NAMES or normalized in {
         "timestamp",
         "outputdir",
         "outputpath",
@@ -310,6 +316,35 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> list[dict[str,
     ]
 
 
+def _indexed_table_schema(schema: Mapping[str, Any], table: str) -> dict[str, Any]:
+    """Provide a lookup-only view without changing the signed sidecar."""
+
+    def indexed(columns):
+        if not isinstance(columns, list):
+            return columns
+        by_name = {}
+        for entry in columns:
+            if not isinstance(entry, Mapping):
+                continue
+            name = entry.get("name")
+            if type(name) is not str:
+                # Retain the original lazy str() matching on irregular inputs.
+                return columns
+            by_name.setdefault(name, entry)  # The first match wins.
+        return by_name
+
+    result = {}
+    columns = schema.get("columns")
+    if isinstance(columns, Mapping):
+        result["columns"] = {table: indexed(columns.get(table))}
+    tables = schema.get("tables")
+    if isinstance(tables, Mapping):
+        section = tables.get(table)
+        if isinstance(section, Mapping):
+            result["tables"] = {table: {"columns": indexed(section.get("columns"))}}
+    return result
+
+
 def _schema_column_metadata(schema_payload: Mapping[str, Any], table: str, column: str) -> dict[str, Any]:
     """Find units/frames/tolerances in either supported sidecar layout."""
 
@@ -422,8 +457,50 @@ def iter_normalized_rows(
     # a key SQLite's full-column order is deterministic for the supported
     # scalar values and keeps the common large-history path streaming.  Row
     # multiplicity is retained, including duplicate rows.
+    fields = None
+    plain_text = {}
     for row in _ordered_rows(connection, table, columns):
-        yield canonical_row(row, columns, table=table, output_dir=output_dir)
+        if fields is None:
+            # Plan from the actual result, including generated columns. Keep
+            # reading the requested descriptors on each iteration so reordered,
+            # repeated or missing fields retain canonical_row semantics.
+            fields = {
+                name: (key, is_volatile_column(table, name))
+                for name, key in _row_positions(connection, row).items()
+            }
+        if not fields:
+            yield canonical_row(row, columns, table=table, output_dir=output_dir)
+            continue
+        record = {}
+        for column in columns:
+            name = str(column["name"])
+            field = fields.get(name)
+            if field is None:
+                record[name] = canonical_cell(None, table=table, column=name, output_dir=output_dir)
+                continue
+            key, volatile = field
+            value = row[key]
+            # As in _fingerprint_rows, specialize only native SQLite scalars.
+            # Keep exceptional values, paths and JSON on the canonical path.
+            if volatile:
+                cell = {"volatile": True}
+            elif value is None:
+                cell = None
+            elif type(value) is int:
+                cell = {"int": str(value)}
+            elif type(value) is float and math.isfinite(value):
+                cell = {"float_hex": value.hex()}
+            elif type(value) is str:
+                if name not in plain_text:
+                    plain_text[name] = not is_path_column(name) and not _normal_name(name).endswith(_JSON_NAME_SUFFIXES)
+                if plain_text[name] and not _ABSOLUTE_PATH_RE.match(value):
+                    cell = {"text": value}
+                else:
+                    cell = canonical_cell(value, table=table, column=name, output_dir=output_dir)
+            else:
+                cell = canonical_cell(value, table=table, column=name, output_dir=output_dir)
+            record[name] = cell
+        yield record
 
 
 class _NumericAccumulator:
@@ -454,8 +531,10 @@ class _NumericAccumulator:
             self.first = value
         self.last = value
         self.finite_count += 1
-        self.minimum = value if self.minimum is None else min(self.minimum, value)
-        self.maximum = value if self.maximum is None else max(self.maximum, value)
+        if self.minimum is None or value < self.minimum:
+            self.minimum = value
+        if self.maximum is None or value > self.maximum:
+            self.maximum = value
         self.total += number
         self.square_total += number * number
 
@@ -479,6 +558,20 @@ class _NumericAccumulator:
         }
 
 
+def _row_positions(connection, row):
+    """Use actual SELECT * order, which may include generated columns."""
+    if type(connection) is not sqlite3.Connection or connection.row_factory is not sqlite3.Row:
+        return {}
+    if type(row) is not sqlite3.Row:
+        return {}
+    keys = row.keys()
+    # SQLite Row resolves ambiguous ASCII names to the first match. Keep
+    # named lookup for those layouts and for any missing requested field.
+    if len({key.lower() if key.isascii() else key for key in keys}) != len(keys):
+        return {}
+    return {key: index for index, key in enumerate(keys)}
+
+
 def _fingerprint_rows(connection, table, columns, output_dir):
     """Stream the two sorted canonical JSON objects for each SQLite row.
 
@@ -493,11 +586,16 @@ def _fingerprint_rows(connection, table, columns, output_dir):
         plain = not is_path_column(name) and not _normal_name(name).endswith(_JSON_NAME_SUFFIXES)
         fields.append((name, prefix, is_volatile_column(table, name), plain))
 
+    indexed_fields = None
     for row in _ordered_rows(connection, table, columns):
+        if indexed_fields is None:
+            positions = _row_positions(connection, row)
+            indexed_fields = [(positions.get(name, name), name, prefix, volatile, plain)
+                              for name, prefix, volatile, plain in fields]
         full = []
         discrete = []
-        for name, prefix, volatile, plain in fields:
-            value = row[name]
+        for key, name, prefix, volatile, plain in indexed_fields:
+            value = row[key]
             if volatile:
                 cell = '{"volatile":true}'
             elif value is None:
@@ -550,6 +648,7 @@ def semantic_snapshot(
             for column in columns
             if not is_volatile_column(table, str(column["name"])) and _numeric_type(str(column.get("type", "")))
         }
+        numeric_fields = None
         for raw_row, encoded, discrete_cells in _fingerprint_rows(connection, table, columns, output_dir):
             row_count += 1
             discrete.update(discrete_cells)
@@ -559,8 +658,12 @@ def semantic_snapshot(
             last_row_digest = digest
             row_hasher.update(digest.encode("ascii"))
             row_hasher.update(b"\n")
-            for name, accumulator in numeric_accumulators.items():
-                accumulator.update(raw_row[name])
+            if numeric_fields is None:
+                positions = _row_positions(connection, raw_row)
+                numeric_fields = [(positions.get(name, name), accumulator)
+                                  for name, accumulator in numeric_accumulators.items()]
+            for key, accumulator in numeric_fields:
+                accumulator.update(raw_row[key])
         table_record = {
             "name": table,
             "columns": descriptors,
@@ -582,12 +685,13 @@ def semantic_snapshot(
                 "kind": "discrete",
             }
         )
+        metadata_schema = _indexed_table_schema(schema, table) if numeric_accumulators else {}
         for column in columns:
             name = str(column["name"])
             if name not in numeric_accumulators:
                 continue
             summary = numeric_accumulators[name].finish()
-            metadata = _schema_column_metadata(schema, table, name)
+            metadata = _schema_column_metadata(metadata_schema, table, name)
             item: dict[str, Any] = {
                 "schema": CHECKPOINT_SCHEMA,
                 "metric": "numeric_summary",

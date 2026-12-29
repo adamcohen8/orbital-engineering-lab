@@ -14,6 +14,7 @@ from .codec import _bytes, _digest
 VERSION = "oel.scene.replay.v1"
 MAX_BYTES = 32_000_000
 MAX_RECORDS = 60_000
+_COMMAND_KEYS = ("object_id", "command_source_id", "command_boot_id", "command_sequence")
 
 
 def _time(t):
@@ -104,6 +105,8 @@ class Replay:
         self.layers = MappingProxyType(
             {n: tuple(sorted(rows, key=lambda r: r.available_s)) for n, rows in series.items()}
         )
+        self._recorded_layers = self.layers
+        self._command_lookup = None
         self._times = {n: tuple(r.available_s for r in rows) for n, rows in self.layers.items()}
         self._span = {
             n: max((r.end_s or r.available_s) - r.available_s for r in rows) for n, rows in self.layers.items()
@@ -174,15 +177,54 @@ class Replay:
             result[aid] = row
         return result
 
+    def _command_indexes(self):
+        if self._command_lookup is not None:
+            return self._command_lookup
+        # Index the immutable, availability-ordered layers once per replay.
+        indexes = {}
+        for layer in ("actuator_commands", "actuator_command_receipts"):
+            index = {}
+            for item in self._recorded_layers.get(layer, ()):
+                row = item.data
+                try:
+                    key = tuple(row[k] for k in _COMMAND_KEYS)
+                    index.setdefault(key, []).append(item)
+                except (KeyError, TypeError):
+                    # Nonstandard payloads require the original short-circuit
+                    # comparisons, including errors only for visible records.
+                    index = None
+                    break
+            indexes[layer] = index
+        self._command_lookup = indexes
+        return indexes
+
     def command_chain(self, record):
         """Join a realization to its own issued command and receipt, when retained."""
         r = record.data
-        keys = ("object_id", "command_source_id", "command_boot_id", "command_sequence")
-        if record.layer != "actuator_realization" or any(r.get(k) is None for k in keys):
+        if record.layer != "actuator_realization" or any(r.get(k) is None for k in _COMMAND_KEYS):
             return None, None
+        # Replacements and custom history readers may filter or reorder the visible rows.
+        use_index = (
+            type(self) is Replay
+            and type(record) is Record
+            and self.layers is self._recorded_layers
+            and Replay.history is _DEFAULT_HISTORY
+            and "history" not in vars(self)
+            and not any(isinstance(r[k], (list, dict)) for k in _COMMAND_KEYS)
+        )
+        if use_index:
+            self._check(record.available_s)
+            key = tuple(r[k] for k in _COMMAND_KEYS)
 
         def match(layer):
-            hits = [j for j in self.history(layer, record.available_s) if all(j.data[k] == r[k] for k in keys)]
+            index = self._command_indexes()[layer] if use_index else None
+            if index is None:
+                hits = [
+                    j for j in self.history(layer, record.available_s) if all(j.data[k] == r[k] for k in _COMMAND_KEYS)
+                ]
+            else:
+                # The second visible row already makes this identity ambiguous.
+                hits = [j for j in index.get(key, ())[:2] if j.available_s <= record.available_s]
             if len(hits) > 1:
                 raise ValueError("Ambiguous command chain")
             return hits[0] if hits else None
@@ -237,6 +279,9 @@ class Replay:
         if a.get("clock") != b.get("clock") or a.get("clock") != "UTC elapsed":
             raise ValueError("Use event alignment for different clock conventions")
         return 0.0, (_time(a["initial_jd_utc"]) - _time(b["initial_jd_utc"])) * 86400.0
+
+
+_DEFAULT_HISTORY = Replay.history
 
 
 def load_replay(path, sha256, *, selection=None):

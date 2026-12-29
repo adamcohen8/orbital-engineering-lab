@@ -1,4 +1,4 @@
-"""Optional native CR3BP binding; physical rotating barycentric km/km/s."""
+"""Primary Rust CR3BP binding; physical rotating barycentric km/km/s."""
 
 from __future__ import annotations
 

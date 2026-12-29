@@ -8,11 +8,12 @@ from pathlib import Path
 from sim.installation.paths import InstallationPaths
 from sim.security.sealed_mode import sealed_mode_enabled
 
+from .catalog_selection import select_catalog, study_ages
 from .compatibility import check, consumer_bytes, coverage_contains
 from .contracts import AcquisitionError, Request, canonical, digest, epoch, stamp, strict_json
 from .credentials import Connections
 from .files import headroom, publish, publish_json, read_snapshot
-from .inspection import inspect_bytes, provider_epoch, require_compatible
+from .inspection import inspect_bytes, provider_epoch
 from .providers import ATTRIBUTION, GRAVITY, HOSTS, route, validate_spacetrack_rows
 from .store import Store
 from .transport import Transport
@@ -84,13 +85,29 @@ class AcquisitionService:
         return missing, sorted(reused)
 
     def _history_views(self, ids, request, scope):
+        # Check all retained and downloaded sources before publishing any
+        # filtered view. Reusing a view must account for its original file too.
+        sources = {}
+        to_filter = set()
+        for artifact in ids:
+            value = self.store.get(artifact)[0]
+            if value.get("derived_query_view"):
+                for key, parent in value["source_receipts"].items():
+                    if not parent.get("derived_query_view"):
+                        sources[key] = parent["bytes"]
+            else:
+                sources[artifact] = value["bytes"]
+            if value["request"].get("published_before") != request.published_before:
+                to_filter.add(artifact)
+        self._byte_bounds(sum(sources.values()), request)
+
         result = []
         for artifact in ids:
-            value, raw = self.store.get(artifact)
-            source = value["request"]
-            if source.get("published_before") == request.published_before:
+            if artifact not in to_filter:
                 result.append(artifact)
                 continue
+            value, raw = self.store.get(artifact)
+            source = value["request"]
             selected = []
             for row in strict_json(raw):
                 if not row.get("CREATION_DATE"):
@@ -116,6 +133,11 @@ class AcquisitionService:
         if not (self.store.root / "index.sqlite").exists():
             return []
         receipts = self.store.lookup(request.key(scope))
+        if request.provider == "celestrak" and receipts:
+            # A later full feed may have been retrieved for a different interval.
+            # An expired exact request must not block product-level reuse.
+            if self.clock() - epoch(receipts[0]["retrieved_at"]).timestamp() >= 86400:
+                receipts = []
         if not receipts and request.provider in {"gravity", "celestrak"}:
             receipts = [r for r in reversed(self.store.receipts(scope)) if r.get("product") == request.product]
         if request.provider == "celestrak":
@@ -256,10 +278,13 @@ class AcquisitionService:
             finally:
                 transport.clear()
 
-    def _result_bounds(self, ids, request):
-        values = [self.store.get(i)[0] for i in ids]
-        if sum(v["bytes"] for v in values) > request.max_bytes:
+    @staticmethod
+    def _byte_bounds(size, request):
+        if size > request.max_bytes:
             raise AcquisitionError("SIZE_LIMIT", "Retained source artifacts exceed this request's aggregate byte budget; raise max_bytes or narrow the selection.")
+
+    def _result_bounds(self, ids, request):
+        self._byte_bounds(sum(self.store.get(i)[0]["bytes"] for i in ids), request)
         if request.provider == "spacetrack":
             records = set()
             for item in ids:
@@ -319,62 +344,9 @@ class AcquisitionService:
         self.store.pin(artifact, destination)
         return dict(result, path=str(destination), receipt_path=str(adjacent))
 
-    def select(self, artifacts, *, object_ids, at, policy="latest-before", max_age_s=86400, published_before=None):
-        import math
-
-        if not isinstance(artifacts, (list, tuple)) or not 1 <= len(artifacts) <= 64:
-            raise AcquisitionError("INVALID_SELECTION", "Select 1..64 retained source artifact IDs.")
-        if policy not in {"latest-before", "exact"} or type(max_age_s) not in (int, float) or not 0 <= max_age_s <= 180 * 86400:
-            raise AcquisitionError("INVALID_SELECTION", "Select exact or latest-before with bounded max_age_s.")
-        if not math.isfinite(max_age_s):
-            raise AcquisitionError("INVALID_SELECTION", "max_age_s must be finite.")
-        if not isinstance(object_ids, (list, tuple)) or not object_ids or len(set(object_ids)) != len(object_ids) or any(type(i) is not int or not 1 <= i <= 999_999_999 for i in object_ids):
-            raise AcquisitionError("INVALID_SELECTION", "Select distinct positive integer catalog IDs.")
-        when, cutoff = epoch(at), epoch(published_before) if published_before else None
-        rows = {oid: [] for oid in object_ids}
-        parents = []
-        scope = None
-        for artifact in artifacts:
-            value, raw = self.store.get(artifact)
-            if value["kind"] != "catalog" or value["format"] != "gp-json":
-                raise AcquisitionError("INVALID_SELECTION", "Record selection requires GP JSON sources.")
-            require_compatible(inspect_bytes(raw, kind=value["kind"], format=value["format"], provider=value["provider"]))
-            if scope is not None and value["scope"] != scope:
-                raise AcquisitionError("INVALID_SELECTION", "Selection cannot combine different connection scopes.")
-            scope = value["scope"]
-            parents.append({"artifact_id": artifact, "sha256": value["sha256"]})
-            for row in strict_json(raw):
-                oid = int(row["NORAD_CAT_ID"])
-                date = provider_epoch(row["EPOCH"])
-                if oid in rows and date <= when and (when - date).total_seconds() <= max_age_s:
-                    if cutoff and (not row.get("CREATION_DATE") or provider_epoch(row["CREATION_DATE"]) >= cutoff):
-                        continue
-                    if policy == "latest-before" or date == when:
-                        if row not in rows[oid]:
-                            rows[oid].append(row)
-        selected = []
-        for oid in object_ids:
-            candidates = sorted(rows[oid], key=lambda r: provider_epoch(r["EPOCH"]), reverse=True)
-            if not candidates:
-                raise AcquisitionError("SELECTION_MISSING", "No element set satisfies the object, epoch, age and publication selection.")
-            if len(candidates) > 1 and provider_epoch(candidates[0]["EPOCH"]) == provider_epoch(candidates[1]["EPOCH"]):
-                raise AcquisitionError("AMBIGUOUS_SELECTION", "Multiple different element sets share the selected epoch; narrow the source artifacts.")
-            # Explicit canonical context on the derived product; original provider bytes remain unchanged.
-            selected.append({"CENTER_NAME": "EARTH", "REF_FRAME": "TEME", "TIME_SYSTEM": "UTC", "MEAN_ELEMENT_THEORY": "SGP4", **candidates[0]})
-        raw = canonical(selected)
-        source_terms, source_receipts = [], {}
-        for parent in parents:
-            source = self.store.get(parent["artifact_id"])[0]
-            source_terms.append(source.get("terms", {}))
-            source_receipts.update(source.get("source_receipts", {}))
-            source_receipts[parent["artifact_id"]] = {k: v for k, v in source.items() if k != "source_receipts"}
-        result = self.store.put(raw, {"provider": "local", "kind": "catalog", "format": "gp-json", "parents": parents,
-            "source_receipts": source_receipts,
-            "selection": {"policy": policy, "at": stamp(when), "max_age_s": max_age_s, "published_before": published_before},
-            "inspection": inspect_bytes(raw, kind="catalog", format="gp-json"), "terms": {"redistribution": "inherits-all-source-restrictions", "sources": source_terms}}, scope=scope or "local")
-        for parent in parents:
-            self.store.pin(parent["artifact_id"], result["artifact_id"])
-        return result
+    def select(self, artifacts, *, object_ids, at, policy="latest-before", max_age_s=None, published_before=None):
+        return select_catalog(self.store, artifacts, object_ids=object_ids, at=at, policy=policy,
+                              max_age_s=max_age_s, published_before=published_before)
 
     def build_catalog_study(self, artifact, *, scenario_path, scenario_name, output_dir, start, duration_s, step_s):
         from sim.data_io.catalog import read_catalog
@@ -406,4 +378,5 @@ class AcquisitionService:
             start_epoch=parse_time(start), source_artifacts=(source,),
             expected_source_identities=[{"path": str(source.resolve()), "sha256": value["sha256"], "size_bytes": value["bytes"]}])
         self.store.pin(artifact, destination)
-        return {"scenario_path": str(destination), "data_io_receipt": result, "execution_authorized": False}
+        return {"scenario_path": str(destination), "data_io_receipt": result, "execution_authorized": False,
+                "freshness": study_ages(value["selection"], duration_s)}

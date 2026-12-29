@@ -27,6 +27,39 @@ def material_specs():
     return example()["objects"]["launch_vehicle"]["specs"]
 
 
+def test_native_material_balance_reports_terms_and_initial_slope():
+    native = pytest.importorskip("oel_rust_orbit")
+    if not hasattr(native, "resource_thermal_balance_bytes"):
+        pytest.skip("variable thermal balance kernel unavailable")
+    from sim.rust_spacecraft_backend import thermal_material_balance
+
+    previous = np.array([300.0, 290.0])
+    temperature = np.array([301.0, 291.0])
+    incoming = np.array([20.0, 0.0])
+    capacity = np.array([100.0, 200.0])
+    laplacian = np.array([[1.0, -1.0], [-1.0, 1.0]])
+    emission = np.zeros(2)
+    initial_capacity = np.array([90.0, 180.0])
+    initial_laplacian = 2.0 * laplacian
+    residual, conducted, radiated, stored, slope, total = thermal_material_balance(
+        previous,
+        temperature,
+        incoming,
+        capacity,
+        laplacian,
+        emission,
+        initial_capacity,
+        initial_laplacian,
+        10.0,
+    )
+    np.testing.assert_array_equal(residual, [0.0, 10.0])
+    np.testing.assert_array_equal(conducted, [-10.0, 10.0])
+    np.testing.assert_array_equal(radiated, [0.0, 0.0])
+    np.testing.assert_array_equal(stored, [10.0, 20.0])
+    np.testing.assert_array_equal(slope, [11.0, 20.0])
+    assert total == -10.0
+
+
 @pytest.mark.parametrize("backend", ["python", "rust"])
 def test_property_integral_and_short_pulse(backend):
     specs = material_specs()
@@ -137,7 +170,8 @@ def test_slab_transient_converges_to_insulated_fourier_mode():
             state = advance(model, state, 10 / steps)
         expected = 300 + initial * np.exp(-(np.pi**2) * conductivity * 10 / (density * specific_heat * length**2))
         actual = [state.resource_state[f"thermal_node.cell{i}.temperature_k"] for i in range(count)]
-        errors.append(max(abs(actual - expected)))
+        assert np.isfinite(actual).all(), actual
+        errors.append(np.max(abs(actual - expected)))
     assert errors[2] < 0.3 * errors[1] < 0.3**2 * errors[0]
     assert errors[2] < 0.04
 
@@ -248,7 +282,8 @@ def test_variable_conductivity_transient_against_independent_ode():
         row = state.resource_state
         observed = [row["thermal_node.housing.temperature_k"], row["thermal_node.spacer.temperature_k"]]
         assert abs(row["thermal_balance_residual_w"]) < 1e-7
-        errors.append(max(abs(observed - expected)))
+        assert np.isfinite(observed).all(), observed
+        errors.append(np.max(abs(observed - expected)))
     assert errors[-1] < 0.55 * errors[1] < 0.55**2 * errors[0]
 
 

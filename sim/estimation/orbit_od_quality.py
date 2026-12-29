@@ -50,7 +50,9 @@ def build_dynamics_od_quality_gates(
     if bounds:
         warnings.append("one or more estimated parameters are at optimizer bounds")
     holdout_evaluated = int(holdout_metrics.get("sample_count", 0) or 0) > 0
-    if holdout_degradation_ratio is not None and holdout_degradation_ratio > 10.0:
+    # The display ratio is undefined for zero or tiny fits. Keep the
+    # degradation gate active even when there is no finite ratio to report.
+    if np.isfinite(fit_rms) and np.isfinite(holdout_rms) and holdout_rms > 10.0 * fit_rms:
         warnings.append("holdout RMS is more than 10x the fit RMS")
     if not holdout_evaluated:
         warnings.append("holdout not evaluated")

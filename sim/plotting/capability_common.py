@@ -39,7 +39,10 @@ def _play_interactive_animation(
         elapsed_s = perf_counter() - t0
         target_i = min(int(elapsed_s / dt_s), frame_count - 1)
         if target_i < i:
-            target_i = i
+            # Let the GUI process events while waiting for the next sample.
+            # Keep the elapsed-time jump above for renderers running late.
+            plt.pause(min(0.05, max(0.001, i * dt_s - elapsed_s)))
+            continue
         update(target_i)
         fig.canvas.draw_idle()
         plt.pause(0.001)

@@ -24,7 +24,7 @@ from sim.analysis.global_coverage import GlobalCoverageConfig, GlobalCoverageRes
 from sim.analysis.healpix import cached_healpix_wgs84_centers
 from sim.analysis.observer_target_geometry import evaluate_surface_targets_ecef
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context, normalize_frame_model
-from sim.trajectory import REVIEW_IMPULSE_COLUMNS, TrajectoryEvent, hermite_state
+from sim.trajectory import REVIEW_IMPULSE_COLUMNS, TrajectoryEvent, hermite_state, review_uses_ogp
 from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM
 from sim.utils.quaternion import (
     _sign_continuous_quaternion_history,
@@ -121,7 +121,8 @@ class AnalysisHistory:
             raise ValueError("refinement_source must be a non-empty string.")
         object.__setattr__(self, "refinement_source", refinement_source)
         events = tuple(self.events or ())
-        seen_indices: set[int] = set()
+        first: dict[int, TrajectoryEvent] = {}
+        last: dict[int, TrajectoryEvent] = {}
         seen_ids: set[str] = set()
         for event in events:
             if not isinstance(event, TrajectoryEvent):
@@ -132,17 +133,31 @@ class AnalysisHistory:
                 raise ValueError("history event frame must be canonical ECI")
             if event.sample_index >= times.size:
                 raise ValueError("history event sample_index lies outside the retained history")
-            if event.sample_index in seen_indices or event.event_id in seen_ids:
-                raise ValueError("history event identifiers and sample indices must be unique")
+            if event.event_id in seen_ids:
+                raise ValueError("history event identifiers must be unique")
             if abs(event.time_s - float(times[event.sample_index])) > 1.0e-9:
                 raise ValueError("history event time_s does not match its retained sample")
+            # An engine impulse copies the preceding state exactly. Multiple
+            # burns at one knot must form a continuous, ordered velocity chain.
+            previous = last.get(event.sample_index)
+            if previous is not None and not (
+                previous.kind == event.kind == "impulsive_maneuver"
+                and any(previous.delta_v_eci_m_s or ()) and any(event.delta_v_eci_m_s or ())
+                and previous.time_s == event.time_s
+                and previous.post_state_eci == event.pre_state_eci
+                and previous.pre_state_eci[:3] == event.pre_state_eci[:3] == event.post_state_eci[:3]
+            ):
+                raise ValueError("history events at one sample must be a continuous chain of impulses")
+            first.setdefault(event.sample_index, event)
+            last[event.sample_index] = event
+            seen_ids.add(event.event_id)
+        for event in last.values():
             post = np.asarray(event.post_state_eci, dtype=float)
             if not np.allclose(post, np.concatenate((position[event.sample_index], velocity[event.sample_index])), rtol=0.0, atol=1.0e-9):
                 raise ValueError("history event post_state_eci does not match the retained post-event state")
-            seen_indices.add(event.sample_index)
-            seen_ids.add(event.event_id)
         object.__setattr__(self, "events", tuple(sorted(events, key=lambda event: event.sample_index)))
-        object.__setattr__(self, "_events_by_sample", {event.sample_index: event for event in self.events})
+        # Left limits and incoming arcs use the state before the first burn.
+        object.__setattr__(self, "_events_by_sample", first)
 
     def state_at(self, time_s: float, *, side: str = "right") -> AnalysisState:
         value = float(time_s)
@@ -174,12 +189,14 @@ class AnalysisHistory:
         dt = t1 - t0
         u = (value - t0) / dt
         event = self._events_by_sample.get(index + 1)
+        right_position = self.position_eci_km[index + 1]
         right_velocity = self.velocity_eci_km_s[index + 1]
         if event is not None:
-            right_velocity = np.asarray(event.pre_state_eci[3:], dtype=float)
+            pre = np.asarray(event.pre_state_eci, dtype=float)
+            right_position, right_velocity = pre[:3], pre[3:]
         position, velocity = hermite_state(
             self.position_eci_km[index], self.velocity_eci_km_s[index],
-            self.position_eci_km[index + 1], right_velocity, dt, u,
+            right_position, right_velocity, dt, u,
         )
         return AnalysisState(value, position, velocity, attitude)
 
@@ -230,6 +247,7 @@ class AnalysisHistory:
         return spacecraft_endpoint_history(
             asset_id=self.object_id,
             state_provider_id=self.state_provider_id,
+            initial_jd_utc=self.initial_jd_utc,
             times_s=self.times_s,
             positions_eci_km=self.position_eci_km,
             velocities_eci_km_s=self.velocity_eci_km_s,
@@ -354,8 +372,9 @@ def history_from_review_store(path: str | Path, *, object_id: str) -> AnalysisHi
         event_rows = []
         tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
         if "impulsive_maneuvers" in tables:
+            # The review writer inserts impulses in execution order, independent of their IDs.
             event_rows = conn.execute(
-                f"SELECT {', '.join(REVIEW_IMPULSE_COLUMNS)} FROM impulsive_maneuvers WHERE object_id = ? ORDER BY sample_index, maneuver_id",
+                f"SELECT {', '.join(REVIEW_IMPULSE_COLUMNS)} FROM impulsive_maneuvers WHERE object_id = ? ORDER BY sample_index, rowid",
                 (object_id,),
             ).fetchall()
     events = tuple(TrajectoryEvent.from_review_row(row) for row in event_rows)
@@ -390,6 +409,8 @@ def history_from_review_rows(*, object_id, state_frame, time_rows, rows, config,
     attitude_enabled = bool(attitude.get("enabled", True)) and str(
         object_config.get("runtime_profile", "") or ""
     ).strip().lower() != "trajectory_only"
+    if review_uses_ogp(config, object_id):
+        attitude_enabled = False
     frames = simulator.get("frames") or {}
     return history_from_single_run(
         frame_model=frames.get("model", frames.get("frame_model")),
@@ -455,6 +476,7 @@ def directed_link_refinement_evaluator(
         return spacecraft_endpoint_history(
             asset_id=history.object_id,
             state_provider_id=history.state_provider_id,
+            initial_jd_utc=history.initial_jd_utc,
             times_s=np.asarray([time_s]),
             positions_eci_km=np.asarray([state.position_eci_km]),
             velocities_eci_km_s=np.asarray([state.velocity_eci_km_s]),
@@ -483,6 +505,7 @@ def global_coverage_refinement_evaluator(
     quat_body_from_sensor: tuple[float, float, float, float],
     max_range_km: float | None,
     frame_context: FrameContext,
+    numeric_backend: str = "rust",
 ) -> Callable[[float, np.ndarray], tuple[np.ndarray, tuple[str, ...]]]:
     """Bind arbitrary-epoch history evidence to the authoritative coverage geometry kernel."""
 
@@ -516,6 +539,7 @@ def global_coverage_refinement_evaluator(
             max_range_km=max_range_km,
             angular_tolerance_rad=1.0e-12,
             range_tolerance_km=1.0e-9,
+            numeric_backend=numeric_backend,
         )
         available = np.asarray(geometry.available, dtype=bool)
         reasons = tuple("available" if value else "not_covered" for value in available)
@@ -550,6 +574,7 @@ def evaluate_history_global_coverage(
         quat_body_from_sensor=config.quat_body_from_sensor,
         max_range_km=config.max_range_km,
         frame_context=frame_context,
+        numeric_backend=config.numeric_backend,
     )
     return evaluate_global_coverage(
         config,

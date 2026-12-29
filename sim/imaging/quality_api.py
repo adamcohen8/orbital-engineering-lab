@@ -112,7 +112,7 @@ def _payload_definitions(parent):
         payload_mode = str(payload["mode"]).strip().lower()
         modes.add(payload_mode)
         if payload_mode in {"stripmap", "spotlight"}:
-            mode = _sar_mode(payload)
+            mode = _sar_mode(payload, request=parent)
             definitions.add((mode.resolution_criterion, mode.ground_resolution_convention))
         else:
             mode = EOPayload.from_mapping(_eo_payload_mapping(payload))

@@ -19,6 +19,7 @@ from sim.dynamics.orbit.sgp4 import (
     sgp4_propagate_teme_batch_reference,
 )
 from sim.dynamics.orbit.tle import TLEElements
+from sim.rust_ogp_backend import _validate_ogp_minutes
 
 OGP_DEEP_SPACE_PERIOD_THRESHOLD_MIN = SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN
 
@@ -37,6 +38,12 @@ def ogp_propagator_name_for_elements(elements: TLEElements) -> str:
 def ogp_propagate_teme(elements: TLEElements, tsince_min: float, *, backend: str = "rust") -> SGP4State:
     """Dispatch OGP propagation to the supported near/deep-space regime path."""
 
+    if backend not in ("rust", "python"):
+        raise ValueError("OGP backend must be python or rust.")
+    try:
+        _validate_ogp_minutes(tsince_min)
+    except ValueError as exc:
+        return SGP4State(np.zeros(3), np.zeros(3), str(exc))
     if backend == "rust":
         from sim.rust_ogp_backend import RustOGPContext
 
@@ -45,8 +52,6 @@ def ogp_propagate_teme(elements: TLEElements, tsince_min: float, *, backend: str
         except (RuntimeError, ValueError) as exc:
             return SGP4State(np.zeros(3), np.zeros(3), str(exc))
         return SGP4State(position, velocity)
-    if backend != "python":
-        raise ValueError("OGP backend must be python or rust.")
     if ogp_regime_for_elements(elements) == "sdp4":
         return sdp4_propagate_teme(elements, tsince_min)
     return sgp4_propagate_teme(elements, tsince_min)
@@ -204,6 +209,7 @@ def _coerce_ogp_batch_times(
     *,
     object_count: int,
 ) -> np.ndarray:
+    _validate_ogp_minutes(tsince_min)
     times = np.asarray(tsince_min, dtype=float)
     if times.ndim == 0:
         times = times.reshape(1)

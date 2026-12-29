@@ -10,6 +10,7 @@ from sim.core.models import Measurement, StateBelief
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.estimation.covariance import validate_covariance
+from sim.estimation.orbit_ekf import _condition_identity_measurement
 from sim.numeric_backend import normalize_numeric_backend
 
 rust_estimation_backend = None
@@ -28,6 +29,31 @@ def _load_rust_estimation_backend():
                 backend = loaded_backend
                 rust_estimation_backend = backend
     return backend
+
+
+def _symmetric_sigma_points(state: np.ndarray, displacements: np.ndarray) -> np.ndarray:
+    """Round each pair once on the coarser, outward side of the state."""
+    magnitude = np.abs(state)
+    steps = np.copysign((magnitude + np.abs(displacements)) - magnitude, displacements)
+    points = np.empty((2 * state.size + 1, state.size))
+    points[0] = state
+    points[1::2] = state + steps
+    points[2::2] = state - steps
+    return points
+
+
+def _recombine_sigma_points(points, wm, wc, noise, *, numeric_backend):
+    # Keep the host boundary centered too. Earlier native builds sum the
+    # input directly, so large signed weights lose small absolute shifts.
+    offsets = points - points[0]
+    if numeric_backend == "rust":
+        mean_offset, covariance = _load_rust_estimation_backend().ukf_recombine(offsets, wm, wc, noise)
+        return points[0] + mean_offset, covariance
+    mean_offset = np.sum(wm[:, None] * offsets, axis=0)
+    covariance = noise.copy()
+    for weight, delta in zip(wc, offsets - mean_offset, strict=True):
+        covariance += weight * np.outer(delta, delta)
+    return points[0] + mean_offset, 0.5 * (covariance + covariance.T)
 
 
 @dataclass
@@ -103,22 +129,12 @@ class OrbitUKFEstimator(Estimator):
 
         n = x_pred.size
         r = np.diag(self.meas_noise_diag)
-        # The standalone orbit measurement is the identity transform. Use the
-        # complete predicted covariance so additive process noise participates
-        # in both innovation covariance and state/measurement cross covariance.
-        z_pred = x_pred
-        s_mat = p_pred + r
-        pxz = p_pred
-
-        try:
-            k_gain = np.linalg.solve(s_mat.T, pxz.T).T
-        except np.linalg.LinAlgError:
-            k_gain = pxz @ np.linalg.pinv(s_mat)
-        innovation = z[:n] - z_pred
-        x_upd = x_pred + k_gain @ innovation
-        i_kh = np.eye(n) - k_gain
-        p_upd = i_kh @ p_pred @ i_kh.T + k_gain @ r @ k_gain.T
-        p_upd = 0.5 * (p_upd + p_upd.T)
+        # Direct state observations admit the same exact Gaussian update
+        # as the EKF, including when some coordinates have zero variance.
+        x_upd, p_upd, _ = _condition_identity_measurement(
+            x_pred, p_pred, z[:n], z[:n] - x_pred, p_pred + r,
+            identity=np.eye(n), noise=r, numeric_backend=self.numeric_backend,
+        )
         if meas_t_s < output_t_s:
             x_upd, p_upd, _, _, _ = self._predict(x_upd, p_upd, from_t_s=meas_t_s, to_t_s=output_t_s)
         return StateBelief(state=x_upd, covariance=p_upd, last_update_t_s=output_t_s)
@@ -146,6 +162,11 @@ class OrbitUKFEstimator(Estimator):
             # No flow or process noise. Recombining rounded sigma points
             # here would change uncertainty on each same-epoch observation.
             return state.copy(), covariance.copy(), sigma, wm, wc
+        # If every point rounded back to a coordinate of the mean, the
+        # transform would silently discard that coordinate's uncertainty.
+        # Deterministic axes and exact same-epoch updates remain valid.
+        if np.any((np.diag(covariance) > 0.0) & np.all(sigma == state, axis=0)):
+            raise ValueError("UKF sigma points cannot resolve this covariance; increase alpha.")
         sigma_pred = None
         if self.numeric_backend == "rust":
             from sim.rust_relative_backend import try_orbit_trial_batch
@@ -166,27 +187,12 @@ class OrbitUKFEstimator(Estimator):
                 ]
             )
 
-        # Center first. At the default alpha the mean weights are large
-        # and signed, so summing absolute orbital positions loses precision.
-        center = sigma_pred[0]
-        offsets = sigma_pred - center
         q_scale = dt_s / self.dt_s if self.dt_s > 0.0 else 1.0
         process_covariance = np.diag(self.process_noise_diag) * max(q_scale, 0.0)
-        if self.numeric_backend == "rust":
-            mean_offset, p_pred = _load_rust_estimation_backend().ukf_recombine(
-                offsets,
-                wm,
-                wc,
-                process_covariance,
-            )
-        else:
-            mean_offset = np.sum(wm[:, None] * offsets, axis=0)
-            p_pred = process_covariance
-            for i in range(2 * n + 1):
-                dx = offsets[i] - mean_offset
-                p_pred += wc[i] * np.outer(dx, dx)
-            p_pred = 0.5 * (p_pred + p_pred.T)
-        return center + mean_offset, p_pred, sigma_pred, wm, wc
+        mean, p_pred = _recombine_sigma_points(
+            sigma_pred, wm, wc, process_covariance, numeric_backend=self.numeric_backend
+        )
+        return mean, p_pred, sigma_pred, wm, wc
 
     def _sigma_points(self, x: np.ndarray, p: np.ndarray, lam: float) -> np.ndarray:
         n = x.size
@@ -226,10 +232,7 @@ class OrbitUKFEstimator(Estimator):
                 root[active] = np.linalg.cholesky(scaled[active])
             else:
                 root = np.linalg.cholesky(scaled)
-            points = np.empty((2 * n + 1, n))
-            points[0] = origin
-            points[1::2] = origin + root.T
-            points[2::2] = origin - root.T
+            points = _symmetric_sigma_points(origin, root.T)
         if singular:
-            return x + (points @ axes.T) * scales
+            return _symmetric_sigma_points(x, (points[1::2] @ axes.T) * scales)
         return points

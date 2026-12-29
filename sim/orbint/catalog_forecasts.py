@@ -7,7 +7,7 @@ from statistics import median
 
 import numpy as np
 
-from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_reference
+from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_rust
 
 from .catalog_history import HISTORY, elements, usable_rows
 from .delivery import _open, _seal
@@ -18,7 +18,7 @@ FORECASTS = "oel.orbint.catalog_forecasts.v1"
 
 
 def _positions(row, times):
-    result = ogp_propagate_teme_batch_reference([elements(row)], [(t - row["time_s"]) / 60 for t in times])
+    result = ogp_propagate_teme_batch_rust([elements(row)], [(t - row["time_s"]) / 60 for t in times])
     if not result.success.all():
         raise ValueError("Forecast outside OGP domain")
     return result.position_teme_km[0]

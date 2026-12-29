@@ -48,11 +48,12 @@ from sim.dynamics.orbit.spherical_harmonics import load_hpop_ggm03_terms
 from sim.estimation.augmented_dynamics import AugmentedONPDynamics
 from sim.estimation.forecast_verification import joint_innovation_covariance, score_correlated_innovations
 from sim.estimation.sequential_od import SequentialODConfig
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend, orbit_binary_identity, stage_receipt
 from sim.pro_slr_od import core as owner
 from sim.pro_slr_od.covariance_calibration import COMPONENT_NAMES, SlrPooledCovariance
 from sim.pro_slr_od.media import attach_slr_media_inputs
 from sim.pro_slr_od.timing import bind_precise_slr_epochs, require_single_utc_offset
-from sim.slr_tracking import C_LIGHT_KM_S, slr_station_rotation
+from sim.slr_tracking import C_LIGHT_KM_S, _normal_point_midnight, slr_station_rotation
 from sim.utils.io import SafeReadError, read_regular_file_nofollow
 
 if TYPE_CHECKING:
@@ -245,7 +246,7 @@ def _enforce_training_boundary(rows: Sequence[Mapping[str, Any]], calibration: S
     }
 
 
-def candidate_engine(root: Path, model: Mapping[str, Any], epoch_jd: float) -> tuple:
+def candidate_engine(root: Path, model: Mapping[str, Any], epoch_jd: float, *, numeric_backend: str = "rust") -> tuple:
     """Construct the pinned OEL numerical force environment.
 
     This is deliberately a small production owner of the force-model setup;
@@ -270,6 +271,7 @@ def candidate_engine(root: Path, model: Mapping[str, Any], epoch_jd: float) -> t
     }
     prop = OrbitPropagator(
         integrator=model["integrator"],
+        numeric_backend=normalize_numeric_backend(numeric_backend),
         plugins=[spherical_harmonics_plugin, third_body_moon_plugin, third_body_sun_plugin, srp_plugin],
     )
     context = OrbitContext(
@@ -326,6 +328,8 @@ def _equations(
     *,
     split_after: int | None = None,
     order: int | None = None,
+    numeric_backend: str = "rust",
+    observed: set[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Build the range model and optionally append the post-fit part of process covariance.
 
@@ -336,8 +340,9 @@ def _equations(
         raise ValueError("split_after must leave both fit and forecast epochs")
     model = dict(POOLED_MODEL, **properties, degree=int(degree),
                  order=int(degree if order is None else order), step_s=problem.propagation_step_s)
-    prop, context, _, environment = candidate_engine(resources, model, rows[0]["time_jd_utc"])
-    prop.numeric_backend = "python"
+    prop, context, _, environment = candidate_engine(
+        resources, model, rows[0]["time_jd_utc"], numeric_backend=numeric_backend
+    )
     environment["_parsed_spherical_harmonics_terms"] = load_hpop_ggm03_terms(
         resources / "gravity.txt", max_degree=int(degree), max_order=int(model["order"])
     )
@@ -369,6 +374,8 @@ def _equations(
     phi = np.eye(6)
     for row in rows:
         state, transition, process = orbit.predict(state, time_s, float(row["time_s"]) - time_s)
+        if observed is not None and orbit.last_numeric_path:
+            observed.add(orbit.last_numeric_path)
         time_s = float(row["time_s"])
         transitions.append(np.asarray(transition, dtype=float))
         process_covariances.append(np.asarray(process, dtype=float))
@@ -469,6 +476,8 @@ def _forecast(
     properties: Mapping[str, float],
     *,
     forecast_process_multiplier: float = 1.0,
+    numeric_backend: str = "rust",
+    observed: set[str] | None = None,
 ) -> dict[str, Any]:
     fit = _ranges(rows[:fit_count])
     pooled = np.asarray(scales, dtype=float)
@@ -481,10 +490,14 @@ def _forecast(
     for _ in range(8):
         correction_fields = {}
         if forecast_process_multiplier == 1.0:
-            nominal, design, components = _equations(problem, rows, current, resources, degree, extra, properties)
+            nominal, design, components = _equations(
+                problem, rows, current, resources, degree, extra, properties,
+                numeric_backend=numeric_backend, observed=observed,
+            )
         else:
             nominal, design, split = _equations(
-                problem, rows, current, resources, degree, extra, properties, split_after=fit_count
+                problem, rows, current, resources, degree, extra, properties, split_after=fit_count,
+                numeric_backend=numeric_backend, observed=observed,
             )
             components = split[:-1]
             future = pooled[1] * split[-1, fit_count:, fit_count:]
@@ -566,7 +579,7 @@ def _score(prediction: Mapping[str, Any], holdout: Sequence[Mapping[str, Any]]) 
 def _observations(problem: Any) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     with tempfile.TemporaryDirectory(prefix="oel-pooled-slr-crd-", dir=Path(tempfile.gettempdir()).resolve()) as temp:
         path = Path(temp) / "arc.crd"
-        path.write_text(problem.crd_text, encoding="utf-8")
+        path.write_bytes(problem.crd_text.encode("utf-8"))
         packet = owner.parse_ilrs_crd_v2_normal_points(path)
     if packet["source_sha256"] != problem.crd_sha256:
         raise PooledSlrOdError("SLR source changed while preparing pooled forecast")
@@ -584,6 +597,16 @@ def _observations(problem: Any) -> tuple[list[dict[str, Any]], list[dict[str, An
     except ValueError as exc:
         raise PooledSlrOdError(str(exc)) from exc
     rows = attach_slr_media_inputs(adapted["measurement_rows"], packet)
+    # The adapter orders scalar JD ties by station. Restore the exact source
+    # order before selecting a propagation origin, including across midnight.
+    if any(rows[i - 1]["time_jd_utc"] == rows[i]["time_jd_utc"] for i in range(1, len(rows))):
+        def source_epoch(row):
+            _, si, pi = row["measurement_id"].split(":")
+            session = packet["sessions"][int(si)]
+            seconds = float(session["normal_points"][int(pi)]["seconds_of_day"])
+            return _normal_point_midnight(seconds, session), seconds
+
+        rows.sort(key=source_epoch)
     rows, _ = bind_precise_slr_epochs(rows, [packet])
     for row in rows:
         row["kind"] = "slr"
@@ -640,7 +663,11 @@ def _materialize(
     gravity_sha256: str,
     eop_sha256: str,
     target_properties: Mapping[str, float] | None,
+    numeric_backend=DEFAULT_RUST,
+    legacy=False,
 ) -> dict[str, Any]:
+    selection = normalize_numeric_backend(numeric_backend)
+    observed = set()
     properties = _force_properties(problem, target_properties)
     rows, omitted = _observations(problem)
     training_boundary = _enforce_training_boundary(rows, calibration)
@@ -648,6 +675,11 @@ def _materialize(
     blind = _mask_reserved(fit, [*validation, *holdout])
     initial = _seed(problem, blind, root)
     aligned = _align_seed(initial, blind, root)
+    if legacy:
+        # Before the two-part station epoch, propagation used precise elapsed
+        # times but the station rotation saw just the rounded Julian date.
+        for row in blind:
+            row.pop("epoch_offset_s", None)
     prediction = _forecast(
         problem,
         blind,
@@ -658,6 +690,7 @@ def _materialize(
         calibration.scales,
         properties,
         forecast_process_multiplier=calibration.forecast_process_multiplier,
+        numeric_backend=selection, observed=observed,
     )
     prediction.update(
         model={
@@ -698,7 +731,12 @@ def _materialize(
                 "degree": int(degree),
                 "order": int(degree),
                 "step_s": float(problem.propagation_step_s),
-                "numeric_backend": "python",
+                "numeric_backend": selection,
+                **({} if legacy else {"numeric_stage": stage_receipt(
+                    "pooled_slr.orbit", None if numeric_backend is DEFAULT_RUST else numeric_backend,
+                    selection, observed, binding=sorted(observed) or None,
+                    binary=orbit_binary_identity() if selection == "rust" else None,
+                )}),
                 "gravity_asset": "gravity.txt",
                 "earth_orientation_asset": "earth_orientation.txt",
             },
@@ -707,6 +745,7 @@ def _materialize(
                 "slr_min_elevation_deg": 3.0,
                 "frame_model": "hpop_like",
                 "media_owner": "sim.pro_slr_od.media.attach_slr_media_inputs",
+                **({} if legacy else {"station_epoch": "jd_plus_seconds.v1"}),
                 "precise_epoch_owner": "sim.pro_slr_od.timing.bind_precise_slr_epochs",
             },
             "covariance": {
@@ -751,6 +790,7 @@ def run_pooled_slr_forecast(
     earth_orientation_path: str | Path,
     degree: int = 8,
     target_properties: Mapping[str, float] | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     """Run the exact pooled forecast into a new evidence directory.
 
@@ -784,6 +824,7 @@ def run_pooled_slr_forecast(
             frozen,
             temporary,
             degree=int(degree),
+            numeric_backend=numeric_backend,
             target_properties=target_properties,
             gravity_sha256=_sha256_bytes(gravity_bytes),
             eop_sha256=_sha256_bytes(eop_bytes),
@@ -817,6 +858,37 @@ def run_pooled_slr_forecast(
     }
 
 
+def _replay_backend(forecast):
+    mismatch = "pooled SLR numerical implementation differs from forecast"
+    equation = forecast.get("equation_model")
+    if not isinstance(equation, Mapping):
+        raise PooledSlrOdError(mismatch)
+    force, measurement = equation.get("force"), equation.get("measurement")
+    if not isinstance(force, Mapping) or not isinstance(measurement, Mapping):
+        raise PooledSlrOdError(mismatch)
+    selected = force.get("numeric_backend")
+    if "numeric_stage" not in force and "station_epoch" not in measurement and selected == "python":
+        return selected, True
+    stage = force.get("numeric_stage")
+    if (
+        not isinstance(stage, Mapping)
+        or selected not in ("rust", "python")
+        or measurement.get("station_epoch") != "jd_plus_seconds.v1"
+        or stage.get("stage") != "pooled_slr.orbit"
+        or stage.get("normalized") != selected
+        or "requested" not in stage
+        or stage.get("omitted") is not (stage["requested"] is None)
+        or (selected == "rust" and stage.get("binary") != orbit_binary_identity())
+    ):
+        raise PooledSlrOdError(mismatch)
+    requested = stage["requested"]
+    if requested is not None and not isinstance(requested, str):
+        raise PooledSlrOdError(mismatch)
+    if ("rust" if requested is None else requested.strip().lower()) != selected:
+        raise PooledSlrOdError(mismatch)
+    return (DEFAULT_RUST if stage["omitted"] else requested), False
+
+
 def replay_pooled_slr_forecast(output_dir: str | Path) -> dict[str, Any]:
     """Re-run a retained packet and require exact JSON forecast/score replay."""
     root = Path(output_dir).expanduser().absolute()
@@ -842,6 +914,7 @@ def replay_pooled_slr_forecast(output_dir: str | Path) -> dict[str, Any]:
         or forecast.get("covariance_application") != "joint_conditional_gls_v1"
     ):
         raise PooledSlrOdError("pooled SLR forecast is not an exact joint-covariance replay")
+    numeric_backend, legacy = _replay_backend(forecast)
     model = forecast.get("model")
     if (
         not isinstance(model, Mapping)
@@ -864,6 +937,7 @@ def replay_pooled_slr_forecast(output_dir: str | Path) -> dict[str, Any]:
             calibration,
             replay_root,
             degree=int(model["degree"]),
+            numeric_backend=numeric_backend, legacy=legacy,
             target_properties={key: model[key] for key in _PROPERTIES},
             gravity_sha256=_sha256_file(replay_root / "gravity.txt"),
             eop_sha256=_sha256_file(replay_root / "earth_orientation.txt"),

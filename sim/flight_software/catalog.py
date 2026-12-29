@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Set
 from dataclasses import dataclass
 from math import isclose, isfinite, sqrt
 
@@ -296,6 +297,32 @@ _TRANSLATION_PARAMS = _COMMON_PARAMS | {
 }
 
 
+def _device_vector(
+    raw: object, key: str, count: int, *, positive: bool = True, broadcast: bool = True
+) -> list[float]:
+    # Strings and mappings are iterable, but their characters or keys are
+    # not device channels. A one-element array is the broadcast form.
+    try:
+        if isinstance(raw, (str, bytes, Mapping, Set)):
+            raise TypeError
+        items = list(raw)  # type: ignore[arg-type]
+        if any(isinstance(item, bool) for item in items):
+            raise TypeError
+        values = [float(value) for value in items]
+    except (TypeError, ValueError, OverflowError) as exc:
+        kind = "positive finite" if positive else "finite"
+        raise ValueError(f"flight_software.params.{key} must be a {kind} array.") from exc
+    if broadcast and len(values) == 1:
+        values *= count
+    if len(values) != count or any(not isfinite(v) or (positive and v <= 0) for v in values):
+        if key in {"wheel_inertia_kg_m2", "wheel_max_speed_rad_s"}:
+            raise ValueError(f"flight_software.params.{key} must match wheel count and be positive finite.")
+        length = f"1 or {count}" if broadcast else str(count)
+        kind = "positive finite" if positive else "finite"
+        raise ValueError(f"flight_software.params.{key} must contain {length} {kind} values.")
+    return values
+
+
 def validate_stack_params(stack_id: str, params: dict[str, object]) -> None:
     """Reject misspelled or structurally invalid built-in stack settings."""
 
@@ -321,12 +348,20 @@ def validate_stack_params(stack_id: str, params: dict[str, object]) -> None:
         raise ValueError(f"flight_software.params has unsupported field(s) for {stack_id}: {', '.join(unknown)}.")
     if params.get("numeric_backend", "rust") not in ("python", "rust"):
         raise ValueError("flight_software.params.numeric_backend must be python or rust.")
+    wheel_count = 3
     if "wheel_axes_body" in params:
         try:
-            axes = [[float(component) for component in axis] for axis in params["wheel_axes_body"]]  # type: ignore[union-attr]
+            raw_axes = params["wheel_axes_body"]
+            if isinstance(raw_axes, (str, bytes, Mapping, Set)):
+                raise TypeError
+            axes = [
+                _device_vector(axis, "wheel_axes_body", 3, positive=False, broadcast=False)
+                for axis in raw_axes  # type: ignore[union-attr]
+            ]
+            wheel_count = len(axes)
         except (TypeError, ValueError) as exc:
             raise ValueError("flight_software.params.wheel_axes_body must contain finite 3-vectors.") from exc
-        if not axes or any(len(axis) != 3 or any(not isfinite(value) for value in axis) for axis in axes):
+        if not axes:
             raise ValueError("flight_software.params.wheel_axes_body must contain finite 3-vectors.")
         if any(
             not isclose(sqrt(sum(value * value for value in axis)), 1.0, rel_tol=1.0e-9, abs_tol=1.0e-9)
@@ -335,15 +370,33 @@ def validate_stack_params(stack_id: str, params: dict[str, object]) -> None:
             raise ValueError("flight_software.params.wheel_axes_body must contain unit vectors.")
     if ("wheel_inertia_kg_m2" in params) != ("wheel_max_speed_rad_s" in params):
         raise ValueError("wheel_inertia_kg_m2 and wheel_max_speed_rad_s must be supplied together.")
-    for key in ("wheel_inertia_kg_m2", "wheel_max_speed_rad_s"):
+    if params.get("attitude_hardware_profile") == "hardware.reaction_wheels.v1":
+        for key in ("wheel_axes_body", "wheel_max_torque_n_m", "wheel_max_momentum_n_m_s"):
+            if key not in params:
+                raise ValueError(f"flight_software.params.{key} is required for coupled reaction wheels.")
+    wheels = {
+        key: _device_vector(params[key], key, wheel_count, positive=key != "wheel_initial_momentum_n_m_s")
+        for key in (
+            "wheel_max_torque_n_m", "wheel_max_momentum_n_m_s", "wheel_initial_momentum_n_m_s",
+            "wheel_inertia_kg_m2", "wheel_max_speed_rad_s",
+        )
+        if key in params
+    }
+    if "wheel_initial_momentum_n_m_s" in wheels:
+        # Match the attitude factory's 1 N*m*s default and hardware speed cap.
+        capacity = wheels.get("wheel_max_momentum_n_m_s", [1.0] * wheel_count)
+        for i, initial in enumerate(wheels["wheel_initial_momentum_n_m_s"]):
+            limit = capacity[i]
+            if "wheel_inertia_kg_m2" in wheels:
+                limit = min(limit, wheels["wheel_inertia_kg_m2"][i] * wheels["wheel_max_speed_rad_s"][i])
+            if abs(initial) > limit:
+                raise ValueError(f"flight_software.params.wheel_initial_momentum_n_m_s exceeds wheel {i} capacity.")
+    for key in ("magnetic_field_body_t", "max_dipole_a_m2", "cmg_momentum_n_m_s", "max_gimbal_rate_rad_s"):
         if key in params:
-            try:
-                values = [float(value) for value in params[key]]
-            except (TypeError, ValueError) as exc:
-                raise ValueError(f"flight_software.params.{key} must be a positive finite array.") from exc
-            count = len(params.get("wheel_axes_body", ((1,0,0),(0,1,0),(0,0,1))))
-            if len(values) not in {1, count} or any(not isfinite(v) or v <= 0 for v in values):
-                raise ValueError(f"flight_software.params.{key} must match wheel count and be positive finite.")
+            _device_vector(
+                params[key], key, 3, positive=key != "magnetic_field_body_t",
+                broadcast=key in {"max_dipole_a_m2", "max_gimbal_rate_rad_s"},
+            )
     if params.get("attitude_hardware_profile") not in (None, "hardware.ideal_wrench.v1", "hardware.reaction_wheels.v1"):
         raise ValueError("Unsupported coupled attitude_hardware_profile.")
     if "attitude_hardware_profile" in params and params.get("attitude_reference_mode") in (None, "", "none"):

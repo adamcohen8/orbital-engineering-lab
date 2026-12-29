@@ -62,6 +62,16 @@ def _plain_config_data(value: Any) -> Any:
     cls = type(value)
     if value is None or cls is str or cls is float or cls is int or cls is bool:
         return value
+    # Plain containers cannot have dataclass fields. Leave subclass handling
+    # below the dataclass cases, and always build a fresh container per use.
+    if cls is dict:
+        if not value:
+            return {}
+        return {k if type(k) is str else _plain_config_data(k): _plain_config_data(v) for k, v in value.items()}
+    if cls is list or cls is tuple:
+        if not value:
+            return []
+        return [item if type(item) is float else _plain_config_data(item) for item in value]
     if isinstance(value, AlgorithmPointer) and value.builtin:
         return {
             "kind": str(value.kind),

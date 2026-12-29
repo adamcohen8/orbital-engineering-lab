@@ -263,7 +263,12 @@ def validate_controller_bench_config(
             case_summaries.append(case_summary)
             errors.extend(case_errors)
 
-    scheduled_runs = len(suite.cases) * len(selected)
+    if suite.optimization.enabled:
+        # Budget the full search, including the initial swarm and best-variant replay.
+        opt = suite.optimization
+        scheduled_runs = len(suite.cases) * (opt.particles * (opt.iterations + 1) + 1)
+    else:
+        scheduled_runs = len(suite.cases) * len(selected)
     semantic_findings = [
         finding
         for case_summary in case_summaries

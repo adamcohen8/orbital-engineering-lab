@@ -127,8 +127,11 @@ class SpacecraftTwinPackage:
 
     def assembled_object(self) -> dict[str, Any]:
         object_block = _load_yaml_mapping(self.object_path(), "spacecraft twin object")
-        if "objects" in object_block and self.object_id in dict(object_block.get("objects", {}) or {}):
-            object_block = dict(object_block["objects"][self.object_id])
+        if "objects" in object_block:
+            objects = object_block["objects"]
+            if not isinstance(objects, dict) or not isinstance(objects.get(self.object_id), dict):
+                raise ValueError(f"Spacecraft twin object file requires a mapping at objects.{self.object_id}.")
+            object_block = dict(objects[self.object_id])
         elif self.object_id in object_block and isinstance(object_block[self.object_id], dict):
             object_block = dict(object_block[self.object_id])
         else:
@@ -153,6 +156,20 @@ class SpacecraftTwinPackage:
             geometry = dict(specs.get("geometry", {}) or {})
             geometry["profile_path"] = str(geometry_profile)
             specs["geometry"] = geometry
+            # The runtime checks top-level aliases first, and scenario loading
+            # resolves even lower-priority aliases. Bind every existing reference
+            # to the profile the package actually validated.
+            if isinstance(specs.get("aero"), dict):
+                specs["aero"] = dict(specs["aero"])
+            for section, keys in (
+                (specs, ("geometry_profile_path", "area_profile_path", "attitude_area_profile_path")),
+                (geometry, ("area_profile_path", "attitude_area_profile_path")),
+                (specs.get("aero"), ("geometry_profile_path", "area_profile_path")),
+            ):
+                if isinstance(section, dict):
+                    for key in keys:
+                        if section.get(key) not in (None, ""):
+                            section[key] = str(geometry_profile)
         assembled["specs"] = specs
         return assembled
 

@@ -90,6 +90,88 @@ def test_od_layout_and_joint_layout_keep_sparse_blocks_and_shared_partials():
     assert transition.nnz == 13 + 6
 
 
+def test_joint_transition_respects_custom_spacecraft_and_shared_block_positions():
+    class ReversedLayout(JointStateLayout):
+        def block(self, name):
+            return super().block({"a": "b", "b": "a"}.get(name, name))
+
+        def shared_block(self, name):
+            return super().shared_block({"clock": "scale", "scale": "clock"}[name])
+
+    layout = ReversedLayout(("a", "b"), ("clock", "scale"))
+    clock = np.arange(6.0)
+    scale = -np.arange(6.0)
+    steps = {
+        "a": DynamicsStep(np.ones(6), 2 * np.eye(6), parameter_sensitivities={"clock": clock}),
+        "b": DynamicsStep(np.ones(6), 3 * np.eye(6), parameter_sensitivities={"scale": scale}),
+    }
+    expected = np.eye(14)
+    expected[:6, :6] *= 3
+    expected[6:12, 6:12] *= 2
+    expected[:6, 12] = scale
+    expected[6:12, 13] = clock
+    np.testing.assert_array_equal(layout.transition(steps).toarray(), expected)
+
+
+def test_joint_transition_preserves_sparse_structure_partial_order_and_signs():
+    from types import SimpleNamespace
+
+    from scipy import sparse
+
+    layout = JointStateLayout(("a", "b"), ("clock", "unused", "scale"))
+    phi = np.arange(36.0).reshape(6, 6).T
+    phi[0, 0] = -0.0
+    derivative = np.array([0.0, 2.0, -0.0, 3.0, -4.0, 5.0])
+    rows = {
+        "b": SimpleNamespace(stm=np.eye(6), partials={"scale": derivative[:, None]}),
+        "a": DynamicsStep(np.ones(6), phi, parameter_sensitivities={"scale": -derivative, "clock": derivative}),
+    }
+    expected = np.eye(15)
+    expected[:6, :6] = phi
+    expected[:6, 12] = derivative
+    expected[:6, 14] = -derivative
+    expected[6:12, 14] = derivative
+    reference = sparse.csr_matrix(expected)
+    actual = layout.transition(rows)
+    assert isinstance(actual, sparse.csr_matrix)
+    assert actual.has_canonical_format
+    for key in ("indptr", "indices", "data"):
+        assert getattr(actual, key).dtype == getattr(reference, key).dtype
+        assert getattr(actual, key).tobytes() == getattr(reference, key).tobytes()
+
+    empty = JointStateLayout(("a",)).transition({"a": SimpleNamespace(stm=np.zeros((6, 6)))})
+    assert empty.shape == (6, 6)
+    assert empty.nnz == 0
+
+    rows["b"].partials = {"missing": np.full(6, np.nan)}
+    with pytest.raises(ValueError, match="unknown shared parameter 'missing'"):
+        layout.transition(rows)
+    rows["b"].partials = {"scale": np.full(6, np.inf)}
+    with pytest.raises(ValueError, match="sensitivity must contain six finite values"):
+        layout.transition(rows)
+
+
+def test_joint_transition_validates_each_repeated_partial_and_keeps_last_assignment():
+    from types import SimpleNamespace
+
+    class Partials(dict):
+        def items(self):
+            yield "clock", self["first"]
+            yield "clock", self["last"]
+
+    layout = JointStateLayout(("a",), ("clock",))
+    partials = Partials(first=np.ones(6), last=np.zeros(6))
+    rows = {"a": SimpleNamespace(stm=np.eye(6), partials=partials)}
+    result = layout.transition(rows)
+    np.testing.assert_array_equal(result.toarray(), np.eye(7))
+    assert result.nnz == 7
+
+    for key in ("first", "last"):
+        with pytest.raises(ValueError, match="sensitivity must contain six finite values"):
+            rows["a"].partials = Partials(partials, **{key: np.full(6, np.inf)})
+            layout.transition(rows)
+
+
 def test_batch_ekf_ukf_and_smoother_share_joint_state_and_retain_clock_correlation():
     problem = _problem()
     batch = batch_estimate(problem, max_nfev=20)
@@ -104,6 +186,37 @@ def test_batch_ekf_ukf_and_smoother_share_joint_state_and_retain_clock_correlati
     np.testing.assert_allclose(ekf.filtered_state, ukf.filtered_state, atol=1.0e-3)
     assert ekf.smoothed_covariance.shape == (13, 13)
     assert np.trace(ekf.smoothed_covariance) <= np.trace(ekf.filtered_covariance) + 1.0e-8
+
+
+@pytest.mark.parametrize("estimator", ["ekf", "ukf"])
+@pytest.mark.parametrize("probe_only", [False, True])
+def test_joint_filter_rejects_invalid_measurement_predictions(estimator, probe_only):
+    def measurement(state, epoch, row):
+        # The nominal state can be valid while a difference or sigma point is outside the model domain.
+        return MeasurementPrediction(state[:1], valid=probe_only and state[0] >= 0.0)
+
+    row = ObservationRecord(0.0, [10.0], [[1.0]], measurement_id="range")
+    problem = JointODProblem(
+        0.0, np.zeros(6), np.eye(6), (row,), JointStateLayout(("a",)), _ConstantVelocity(), measurement, _frame()
+    )
+    with pytest.raises(ValueError, match="measurement range is not valid"):
+        filter_estimate(problem, estimator=estimator, smooth=False)
+
+
+@pytest.mark.parametrize("estimator", ["ekf", "ukf"])
+def test_joint_filter_checks_dimensions_before_stacking(estimator):
+    def measurement(state, epoch, row):
+        # Reversing the two row widths leaves the total dimension unchanged.
+        width = 3 - row.value.size
+        return MeasurementPrediction(state[:width], np.eye(6)[:width])
+
+    rows = (ObservationRecord(0.0, [10.0], [[1.0]]), ObservationRecord(0.0, [20.0, 30.0], np.eye(2)))
+    problem = JointODProblem(
+        0.0, np.zeros(6), np.eye(6), rows, JointStateLayout(("a",)), _ConstantVelocity(), measurement, _frame(),
+        observation_covariance_blocks=(ObservationCovarianceBlock((0, 1), np.eye(3)),),
+    )
+    with pytest.raises(ValueError, match="measurement prediction dimension"):
+        filter_estimate(problem, estimator=estimator, smooth=False)
 
 
 def test_correlated_same_epoch_observation_block_is_whitened_jointly():
@@ -364,3 +477,115 @@ def test_native_cr3bp_joint_adapter_flows_through_shared_filter():
     result = filter_estimate(problem, estimator="ekf")
     assert np.isfinite(result.filtered_state).all()
     assert result.records[-1].transition_from_previous.shape == (12, 12)
+
+
+@pytest.mark.parametrize("mode", ["ekf", "ukf"])
+def test_joint_rts_matches_reference_for_shared_clock(mode):
+    problem = _problem()
+    native = filter_estimate(problem, estimator=mode)
+    oracle = filter_estimate(problem, estimator=mode, smoothing_backend="python")
+    for a, b in zip(native.records, oracle.records, strict=True):
+        np.testing.assert_array_equal(a.filtered_state, b.filtered_state)
+        np.testing.assert_array_equal(a.filtered_covariance, b.filtered_covariance)
+    np.testing.assert_allclose(native.smoothed_states, oracle.smoothed_states, rtol=1e-11, atol=1e-12)
+    np.testing.assert_allclose(native.smoothed_covariances, oracle.smoothed_covariances, rtol=1e-11, atol=1e-12)
+    with pytest.raises(ValueError, match="smoothing_backend"):
+        filter_estimate(problem, smoothing_backend="invalid")
+
+
+@pytest.mark.parametrize("mode", ["ekf", "ukf"])
+def test_joint_forward_rust_matches_explicit_python_reference(mode):
+    problem = _problem()
+    native = filter_estimate(
+        problem,
+        estimator=mode,
+        numeric_backend="rust",
+        smoothing_backend="python",
+    )
+    reference = filter_estimate(
+        problem,
+        estimator=mode,
+        numeric_backend="python",
+        smoothing_backend="python",
+    )
+    for native_record, reference_record in zip(native.records, reference.records, strict=True):
+        np.testing.assert_allclose(
+            native_record.filtered_state,
+            reference_record.filtered_state,
+            rtol=1.0e-10,
+            atol=1.0e-12,
+        )
+        np.testing.assert_allclose(
+            native_record.filtered_covariance,
+            reference_record.filtered_covariance,
+            rtol=1.0e-10,
+            atol=1.0e-12,
+        )
+        if native_record.innovation is not None:
+            np.testing.assert_allclose(native_record.innovation, reference_record.innovation, rtol=1.0e-6, atol=1.0e-10)
+            np.testing.assert_allclose(
+                native_record.innovation_covariance,
+                reference_record.innovation_covariance,
+                rtol=1.0e-6,
+                atol=1.0e-10,
+            )
+    np.testing.assert_allclose(native.smoothed_states, reference.smoothed_states, rtol=1.0e-10, atol=1.0e-12)
+    np.testing.assert_allclose(
+        native.smoothed_covariances,
+        reference.smoothed_covariances,
+        rtol=1.0e-10,
+        atol=1.0e-12,
+    )
+
+
+def test_joint_batch_residual_rust_matches_explicit_python_reference():
+    problem = _problem()
+    native = batch_estimate(problem, max_nfev=20, numeric_backend="rust")
+    reference = batch_estimate(problem, max_nfev=20, numeric_backend="python")
+    np.testing.assert_allclose(native.state, reference.state, rtol=1.0e-7, atol=1.0e-8)
+    np.testing.assert_allclose(native.covariance, reference.covariance, rtol=1.0e-7, atol=1.0e-8)
+    assert native.diagnostics["numeric_backend"] == "rust"
+    assert reference.diagnostics["numeric_backend"] == "python"
+
+
+def test_multi_arc_residual_backend_is_explicit_and_parity_preserving():
+    layout = JointStateLayout(("a",))
+    truth = np.array([20.0, 1.0, 2.0, 0.2, 0.0, 0.0])
+    arcs = (
+        ArcDefinition("arc-1", 0.0, 2.0, truth + 1.0, np.eye(6), _ConstantVelocity()),
+        ArcDefinition("arc-2", 2.0, 4.0, truth + 2.0, np.eye(6), _ConstantVelocity()),
+    )
+
+    def measurement(state, _epoch, _observation, **_kwargs):
+        h = np.zeros((1, 6))
+        h[0, 0] = 1.0
+        return MeasurementPrediction([state[0]], h)
+
+    observations = (
+        ObservationRecord(1.0, [truth[0] + truth[3]], [[1.0e-3]], arc_id="arc-1"),
+        ObservationRecord(3.0, [truth[0] + 3.0 * truth[3]], [[1.0e-3]], arc_id="arc-2"),
+    )
+    native = multi_arc_batch_estimate(
+        arcs,
+        observations,
+        measurement,
+        frame=_frame(),
+        layout=layout,
+        continuity_covariance=np.eye(6),
+        max_nfev=20,
+        numeric_backend="rust",
+    )
+    reference = multi_arc_batch_estimate(
+        arcs,
+        observations,
+        measurement,
+        frame=_frame(),
+        layout=layout,
+        continuity_covariance=np.eye(6),
+        max_nfev=20,
+        numeric_backend="python",
+    )
+    np.testing.assert_allclose(native.state, reference.state, rtol=1.0e-6, atol=1.0e-8)
+    np.testing.assert_allclose(native.covariance, reference.covariance, rtol=1.0e-6, atol=1.0e-8)
+    assert native.diagnostics["numeric_backend"] == "rust"
+    assert reference.diagnostics["numeric_backend"] == "python"

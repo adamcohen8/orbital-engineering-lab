@@ -35,6 +35,61 @@ def test_numeric_assertions_compare_with_units_and_tolerance() -> None:
     assert result["units"] == "fraction"
 
 
+@pytest.mark.parametrize(
+    ("operator", "actual", "expected", "reason"),
+    [
+        ("not_equals", float("nan"), 1, "metric_not_finite"),
+        ("not_in", [float("inf")], [[1]], "metric_not_finite"),
+        ("less_than", -(10 ** 400), 1, "metric_not_finite"),
+        ("less_than", -1e308, 1e308, "margin_not_finite"),
+        ("not_in", None, [1, 2], "type_mismatch"),
+        ("not_in", True, [1], "type_mismatch"),
+        ("not_equals", [True], [1], "type_mismatch"),
+        ("not_in", [[None]], [[[1]]], "type_mismatch"),
+    ],
+)
+def test_invalid_metric_cannot_pass_comparison(operator, actual, expected, reason) -> None:
+    assertion = normalize_assertion(
+        {
+            "assertion_id": "range",
+            "evidence": {"step_id": "step", "json_pointer": "/range_km"},
+            "operator": operator, "expected": expected, "units": "km",
+        },
+        field="assertion", step_ids={"step"},
+    )
+    result = evaluate_assertion(assertion, {"step": {"range_km": actual}})
+    assert result["status"] == ("failed" if reason == "type_mismatch" else "error")
+    assert result["reason"] == reason
+    assert "margin" not in result
+    if reason == "metric_not_finite":
+        assert "actual" not in result
+
+
+def test_negative_membership_requires_a_comparable_candidate() -> None:
+    assertion = normalize_assertion(
+        {
+            "assertion_id": "range",
+            "evidence": {"step_id": "step", "json_pointer": "/range_km"},
+            "operator": "not_in", "expected": [None, 1], "units": "km",
+        },
+        field="assertion", step_ids={"step"},
+    )
+    assert evaluate_assertion(assertion, {"step": {"range_km": 2}})["status"] == "passed"
+    assert evaluate_assertion(assertion, {"step": {"range_km": 1}})["status"] == "failed"
+
+
+def test_out_of_range_numeric_assertion_is_reported_as_a_validation_error() -> None:
+    with pytest.raises(StudyAssertionError, match="finite number"):
+        normalize_assertion(
+            {
+                "assertion_id": "range",
+                "evidence": {"step_id": "step", "json_pointer": "/range_km"},
+                "operator": "equals", "expected": 10 ** 400, "units": "km",
+            },
+            field="assertion", step_ids={"step"},
+        )
+
+
 def test_numeric_limit_assertions_retain_signed_margin() -> None:
     assertion = normalize_assertion(
         {
@@ -81,6 +136,140 @@ def test_explicitly_unavailable_assertion_is_not_evaluated() -> None:
     )
     assert result["status"] == "not_evaluated"
     assert result["availability"] == "disabled"
+
+
+def test_measured_member_respects_inline_availability_without_hiding_metadata() -> None:
+    def evaluate(pointer, **checks):
+        assertion = normalize_assertion(
+            {"assertion_id": "flag", "evidence": {"step_id": "step", "json_pointer": pointer}, **checks},
+            field="assertion", step_ids={"step"},
+        )
+        return evaluate_assertion(assertion, {"step": packet})
+
+    metric = {"status": "disabled", "value": True, "reason": "model_off", "component": "thermal"}
+    packet = {"cases": [{"flag": metric}]}
+    for pointer in ("/cases/0/flag", "/cases/0/flag/value"):
+        result = evaluate(pointer, operator="is_true")
+        assert result["status"] == "not_evaluated"
+        assert result["reason"] == "model_off"
+        assert result["provenance"]["component"] == "thermal"
+    assert evaluate("/cases/0/flag/status", operator="equals", expected="disabled")["status"] == "passed"
+    metric["status"] = "evaluated"
+    assert evaluate("/cases/0/flag/value", operator="is_true")["status"] == "passed"
+
+    packet = {
+        "distance_km": {"availability": "disabled", "value": [0.0]},
+        "metric_availability": {"distance_km.value.0": {"status": "evaluated", "units": "km"}},
+    }
+    result = evaluate("/distance_km/value/0", operator="less_than", expected=1.0, units="km")
+    assert result["status"] == "not_evaluated" and result["availability"] == "disabled"
+
+
+@pytest.mark.parametrize("member", ["value", "value/0"])
+def test_measured_member_honors_metric_declaration_and_wrapper_units(member) -> None:
+    assertion = normalize_assertion(
+        {
+            "assertion_id": "range",
+            "evidence": {"step_id": "step", "json_pointer": f"/cases/0/range_km/{member}"},
+            "operator": "equals", "expected": 1, "units": "km",
+        },
+        field="assertion", step_ids={"step"},
+    )
+    wrapper = {"value": 1 if member == "value" else [1], "units": "km", "component": "sensor"}
+    declaration = {"status": "disabled", "reason": "sensor_off"}
+    case = {
+        "range_km": wrapper,
+        "metric_availability": {
+            "range_km": declaration,
+            f"/range_km/{member}": {"status": "evaluated", "units": "km"},
+        },
+    }
+    evidence = {"step": {"cases": [case]}}
+    result = evaluate_assertion(assertion, evidence)
+    assert result["status"] == "not_evaluated" and result["reason"] == "sensor_off"
+    declaration.update(status="evaluated", units="km")
+    wrapper["units"] = "m"
+    result = evaluate_assertion(assertion, evidence)
+    assert result["status"] == "unsupported" and result["reason"] == "units_incompatible"
+    wrapper["units"] = "km"
+    result = evaluate_assertion(assertion, evidence)
+    assert result["status"] == "passed" and result["provenance"]["component"] == "sensor"
+    wrapper["units"] = declaration["units"] = "m"
+    del case["metric_availability"][f"/range_km/{member}"]
+    result = evaluate_assertion({**assertion, "units": "m"}, evidence)
+    assert result["status"] == "unsupported" and result["reason"] == "units_incompatible"
+
+
+@pytest.mark.parametrize(
+    "availability",
+    [
+        {"range_km.value": "disabled"},
+        {"/range_km/value": {"status": "disabled"}},
+        {"range_km": {"value": {"status": "disabled"}}},
+        {"range_km.value.0": "disabled"},
+        {"range_km": {"value": [{"status": "disabled"}]}},
+    ],
+)
+def test_measured_array_element_honors_disabled_ancestors(availability) -> None:
+    assertion = normalize_assertion(
+        {
+            "assertion_id": "range",
+            "evidence": {"step_id": "step", "json_pointer": "/range_km/value/0/0"},
+            "operator": "equals", "expected": 1, "units": "km",
+        },
+        field="assertion", step_ids={"step"},
+    )
+    packet = {
+        "range_km": {"value": [[1]], "units": "km"},
+        "metric_availability": {**availability, "range_km.value.0.0": "evaluated"},
+    }
+    result = evaluate_assertion(assertion, {"step": packet})
+    assert result["status"] == "not_evaluated" and result["availability"] == "disabled"
+
+
+@pytest.mark.parametrize(
+    ("member", "value", "availability"),
+    [
+        ("value", 1, {"value": {"units": "K", "status": "evaluated"}}),
+        ("value/0", [1], {"value": [{"status": "evaluated"}]}),
+        ("value/0", [1], {"value": {"0": {"status": "evaluated"}}}),
+    ],
+)
+def test_measured_temperature_member_checks_selected_value_and_fidelity(member, value, availability) -> None:
+    assertion = normalize_assertion(
+        {
+            "assertion_id": "temperature",
+            "evidence": {"step_id": "step", "json_pointer": f"/temperature_k/{member}"},
+            "operator": "less_than", "expected": 5, "units": "K",
+        },
+        field="assertion", step_ids={"step"},
+    )
+    packet = {
+        "temperature_k": {"value": value, "units": "K"},
+        "metric_availability": {"temperature_k": availability},
+    }
+    assert evaluate_assertion(assertion, {"step": packet})["status"] == "passed"
+    packet["resources"] = {"fidelity": "screen"}
+    result = evaluate_assertion(assertion, {"step": packet})
+    assert result["status"] == "not_evaluated" and result["availability"] == "disabled"
+
+
+def test_measured_temperature_member_cannot_revive_screen_placeholder() -> None:
+    assertion = normalize_assertion(
+        {
+            "assertion_id": "temperature",
+            "evidence": {"step_id": "step", "json_pointer": "/summary/peak_temp_k/value"},
+            "operator": "less_than", "expected": 340, "units": "K",
+        },
+        field="assertion", step_ids={"step"},
+    )
+    packet = {
+        "summary": {"peak_temp_k": {"value": 0, "units": "K"}},
+        "resources": {"fidelity": "screen"},
+        "metric_availability": {"summary.peak_temp_k.value": {"units": "K"}},
+    }
+    result = evaluate_assertion(assertion, {"step": packet})
+    assert result["status"] == "not_evaluated" and result["availability"] == "disabled"
 
 
 def test_nested_comparison_assertion_honors_case_level_availability() -> None:
@@ -232,6 +421,7 @@ def test_contradicted_summary_is_not_a_passed_assertion() -> None:
     [
         ("/distance_km", "m", "units_incompatible"),
         ("/distance", "km", "units_unknown"),
+        ("/required_slew_rate_deg_s", "s", "units_incompatible"),
     ],
 )
 def test_numeric_assertions_reject_incompatible_or_unknown_units(pointer, units, reason) -> None:
@@ -247,7 +437,8 @@ def test_numeric_assertions_reject_incompatible_or_unknown_units(pointer, units,
         field="assertion",
         step_ids={"step"},
     )
-    result = evaluate_assertion(assertion, {"step": {"distance_km": 1.0, "distance": 1.0}})
+    evidence = {"distance_km": 1.0, "distance": 1.0, "required_slew_rate_deg_s": 1.0}
+    result = evaluate_assertion(assertion, {"step": evidence})
     assert result["status"] == "unsupported"
     assert result["reason"] == reason
 

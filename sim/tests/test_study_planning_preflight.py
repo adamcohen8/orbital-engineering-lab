@@ -209,6 +209,68 @@ def test_request_content_digest_overrides_untrusted_metadata_digest() -> None:
         )
 
 
+def test_validation_cannot_promise_a_receipt_without_a_scenario_input() -> None:
+    plan = _load("passive_plan.json")
+    plan["operations"].pop()
+    plan["operations"][0]["input_refs"] = []
+    plan["config_constraints"] = []
+    plan["evidence_requirements"][0].update(kind="validation_receipt", source_operation_ids=["validate"])
+    result = preflight_study_plan(_load("passive_request.json"), plan, catalog=discovery_capability_catalog())
+    assert result["status"] == "UNSUPPORTED"
+    assert "config.input_required" in {item["code"] for item in result["findings"]}
+
+
+def test_request_cannot_supply_unrelated_validated_scenario_alongside_validation() -> None:
+    receipt, normalized = validate_config_path(
+        "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
+    )
+    request = _load("passive_request.json")
+    plan = _load("passive_plan.json")
+    digest = "a" * 64
+    request["inputs"].append({
+        "input_id": "provided", "kind": "validated_scenario", "content_sha256": digest, "required": True,
+    })
+    plan["transfers"].append(dict(plan["transfers"][0], input_id="provided", content_sha256=digest))
+    plan["operations"][1]["input_refs"][0].update(ref_id="provided", metadata={"content_sha256": digest})
+    result = preflight_study_plan(
+        request, plan, catalog=discovery_capability_catalog(),
+        normalized_configs={"scenario_main": normalized}, config_receipts=[receipt],
+    )
+    assert result["status"] == "UNSUPPORTED"
+    assert "config.producer_reference_mismatch" in {item["code"] for item in result["findings"]}
+
+
+def test_consumer_cannot_substitute_a_different_validated_scenario() -> None:
+    path = ROOT / "configs" / "automation_smoke.yaml"
+    receipt, normalized = validate_config_path("scenario_main", path, workspace_root=ROOT)
+    other_receipt, other_config = validate_config_path(
+        "other", path, workspace_root=ROOT, content=path.read_bytes().replace(b"automation_smoke", b"other_smoke")
+    )
+    assert normalized is not None and other_config is not None and normalized != other_config
+    digest = other_receipt["source_sha256"]
+    request = _load("passive_request.json")
+    plan = _load("passive_plan.json")
+    request["inputs"].append(dict(request["inputs"][0], input_id="other_input", content_sha256=digest))
+    plan["transfers"].append(dict(plan["transfers"][0], input_id="other_input", content_sha256=digest))
+    validate, execute = plan["operations"]
+    other = deepcopy(validate)
+    other.update(operation_id="other_validation", config_ref="other")
+    other["input_refs"][0].update(ref_id="other_input", metadata={"content_sha256": digest})
+    for ref in other["output_refs"]:
+        ref["ref_id"] = "other." + ref["port_id"]
+        ref["metadata"]["producer_operation_id"] = "other_validation"
+    plan["operations"].insert(1, other)
+    execute["depends_on"].append("other_validation")
+    execute["input_refs"][0] = dict(other["output_refs"][1], port_id="input_validated_scenario")
+    result = preflight_study_plan(
+        request, plan, catalog=discovery_capability_catalog(),
+        normalized_configs={"scenario_main": normalized, "other": other_config},
+        config_receipts=[receipt, other_receipt],
+    )
+    assert result["status"] == "UNSUPPORTED"
+    assert {item["code"] for item in result["findings"]} == {"config.producer_reference_mismatch"}
+
+
 def test_validated_scenario_consumer_cannot_skip_config_receipt_binding() -> None:
     receipt, normalized = validate_config_path(
         "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
@@ -294,6 +356,27 @@ def test_preflight_rejects_an_operation_that_does_not_contribute_to_promised_evi
     )
     assert result["status"] == "UNSUPPORTED"
     assert finding["observed"]["operation_ids"] == ["unpromised_second_run"]
+
+
+@pytest.mark.parametrize("source, answer, code", [
+    ("user", "   ", "request.material_clarification_unanswered"),
+    ("host_default", "As configured", "request.material_choice_not_user_selected"),
+])
+def test_material_decisions_require_an_answer_and_user_selection(source, answer, code) -> None:
+    request = _load("passive_request.json")
+    request["required_choices"][0]["source"] = source
+    request["clarifications"] = [{
+        "clarification_id": "duration", "question": "What duration?", "answer": answer, "material": True,
+    }]
+    receipt, normalized = validate_config_path(
+        "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
+    )
+    result = preflight_study_plan(
+        request, _load("passive_plan.json"), catalog=discovery_capability_catalog(),
+        normalized_configs={"scenario_main": normalized}, config_receipts=[receipt],
+    )
+    assert result["status"] == "CLARIFICATION_REQUIRED"
+    assert code in {item["code"] for item in result["findings"]}
 
 
 def test_material_unanswered_question_returns_clarification_state() -> None:
@@ -385,6 +468,52 @@ def test_material_config_constraints_distinguish_booleans_from_numbers(
     assert ("config.intent_constraint_mismatch" in finding_codes) == (status == "UNSUPPORTED")
 
 
+@pytest.mark.parametrize(
+    ("capability_id", "parameters"),
+    [
+        ("oel.pro.campaign.monte_carlo.v1", {"samples": "unknown"}),
+        ("oel.pro.controller.benchmark.v1", {"controller_variants": 42}),
+    ],
+)
+def test_bad_case_parameters_return_findings_before_case_counting(capability_id, parameters) -> None:
+    plan = _load("passive_plan.json")
+    plan["operations"][1].update(capability_id=capability_id, parameters=parameters)
+    result = preflight_study_plan(_load("passive_request.json"), plan, catalog=discovery_capability_catalog())
+    assert "capability.parameters_invalid" in {item["code"] for item in result["findings"]}
+
+
+@pytest.mark.parametrize("bad_field", ["operations", "input_refs", "max_wall_time_s"])
+def test_invalid_structure_returns_a_contract_finding(bad_field) -> None:
+    plan = _load("passive_plan.json")
+    if bad_field == "operations":
+        plan["operations"] = None
+    elif bad_field == "input_refs":
+        plan["operations"][0]["input_refs"] = None
+    else:
+        plan["resource_envelope"]["max_wall_time_s"] = 10**1000
+    result = preflight_study_plan(_load("passive_request.json"), plan, catalog=discovery_capability_catalog())
+    assert "plan.contract_invalid" in {item["code"] for item in result["findings"]}
+
+
+def test_optional_scenario_without_digest_cannot_be_bound_by_transfer() -> None:
+    request = _load("passive_request.json")
+    request["inputs"][0].update(required=False)
+    request["inputs"][0].pop("content_sha256")
+    plan = _load("passive_plan.json")
+    plan["transfers"][0]["required"] = False
+    plan["operations"][0]["input_refs"][0]["metadata"] = {}
+    receipt, normalized = validate_config_path(
+        "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
+    )
+    result = preflight_study_plan(
+        request, plan, catalog=discovery_capability_catalog(),
+        normalized_configs={"scenario_main": normalized}, config_receipts=[receipt],
+    )
+    assert {"transfer.digest_mismatch", "config.source_digest_mismatch"} <= {
+        item["code"] for item in result["findings"]
+    }
+
+
 def test_refusal_feedback_is_a_local_sanitized_preview() -> None:
     receipt, normalized = validate_config_path(
         "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
@@ -464,6 +593,60 @@ def test_unbound_monte_carlo_descriptor_is_not_advertised_as_executable() -> Non
         "oel.config.validate.v1",
         "oel.pro.campaign.monte_carlo.v1",
     ]
+
+
+def test_edge_verifier_preserves_nested_request_metadata_types() -> None:
+    request = _load("passive_request.json")
+    operations = _load("passive_plan.json")["operations"]
+    request["inputs"][0]["metadata"] = {"source": {"summary_only": True}}
+    metadata = operations[0]["input_refs"][0]["metadata"]
+    metadata["source"] = {"summary_only": True}
+    catalog = discovery_capability_catalog()
+    verify_typed_operation_edges(operations, request_inputs=request["inputs"], catalog=catalog)
+    metadata["source"]["summary_only"] = 1
+    with pytest.raises(StudyEdgeCompilationError, match="edge.input_source_identity_mismatch"):
+        verify_typed_operation_edges(operations, request_inputs=request["inputs"], catalog=catalog)
+
+
+@pytest.mark.parametrize("size_key", ["retained_bytes", "retained_output_bytes"])
+def test_typed_preflight_accepts_bounded_retained_sizes_and_preserves_identity(size_key) -> None:
+    receipt, normalized = validate_config_path(
+        "scenario_main", ROOT / "configs" / "automation_smoke.yaml", workspace_root=ROOT
+    )
+    request = _load("passive_request.json")
+    plan = _load("passive_plan.json")
+    for operation in plan["operations"]:
+        operation["bounds"]["max_retained_output_bytes"] = len(operation["output_refs"])
+        for ref in operation["output_refs"]:
+            ref["metadata"][size_key] = 1
+    validate, execute = plan["operations"]
+    execute["input_refs"][0]["metadata"][size_key] = 1
+    plan["resource_envelope"]["max_retained_output_bytes"] = 7
+
+    def check():
+        return preflight_study_plan(
+            request, plan, catalog=discovery_capability_catalog(),
+            normalized_configs={"scenario_main": normalized}, config_receipts=[receipt],
+        )
+
+    result = check()
+    assert result["status"] == "PLAN_VALID"
+    assert result["resource_accounting"]["metrics"]["retained_output_bytes"]["value"] == 7
+    plan["resource_envelope"]["max_retained_output_bytes"] = 6
+    assert "resource.retained_output_bytes_accounted_exceeded" in {row["code"] for row in check()["findings"]}
+    plan["resource_envelope"]["max_retained_output_bytes"] = 7
+    for changed in (2, True):
+        execute["input_refs"][0]["metadata"][size_key] = changed
+        assert "edge.input_source_identity_mismatch" in {row["code"] for row in check()["findings"]}
+    execute["input_refs"][0]["metadata"][size_key] = 1
+    validate["output_refs"][0]["metadata"][size_key] = -1
+    with pytest.raises(StudyEdgeCompilationError, match="edge.output_metadata_mismatch"):
+        verify_typed_operation_edges(
+            plan["operations"], request_inputs=request["inputs"], catalog=discovery_capability_catalog()
+        )
+    validate["output_refs"][0]["metadata"][size_key] = 1
+    validate["output_refs"][0]["metadata"]["unknown"] = 0
+    assert "edge.output_metadata_mismatch" in {row["code"] for row in check()["findings"]}
 
 
 def test_completed_run_inspection_is_a_distinct_ready_operation_graph() -> None:

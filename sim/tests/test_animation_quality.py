@@ -98,7 +98,20 @@ def test_contact_sheet_selection_is_bounded_and_keeps_semantic_frames() -> None:
     assert len(selected) == 9
 
 
-def test_quality_save_writes_decodable_gif_receipt_and_contact_sheet(tmp_path: Path) -> None:
+def test_quality_save_writes_decodable_gif_receipt_and_contact_sheet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from sim.plotting import animation_quality
+
+    scans = []
+    original_scan = animation_quality._scan_animation_frames
+
+    def track_scan(*args, **kwargs):
+        result = original_scan(*args, **kwargs)
+        scans.append(bool(result["failed_frames"]))
+        return result
+
+    monkeypatch.setattr(animation_quality, "_scan_animation_frames", track_scan)
     target = tmp_path / "quality.gif"
     times = np.arange(4, dtype=float)
     metadata = artifact_metadata(scenario_name="quality_save", artifact_id="quality")
@@ -137,11 +150,41 @@ def test_quality_save_writes_decodable_gif_receipt_and_contact_sheet(tmp_path: P
     assert report.automated_status == "passed"
     assert report.encoding.decode_ok is True
     assert report.encoding.frame_count == 4
+    assert scans in ([False], [True, False])
     assert target.is_file()
     assert target.with_suffix(".contact-sheet.png").is_file()
     receipt = json.loads(target.with_suffix(".quality.json").read_text(encoding="utf-8"))
     assert receipt["visual_qa_status"] == "pending_agent_review"
     assert receipt["failed_checks"] == []
+
+
+def test_gif_stream_preserves_repeated_frames_and_palette_changes(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from sim.plotting.animation_quality import _encode_animation
+
+    target = tmp_path / "repeat.gif"
+    colors = ["red", "red", "blue", "green"]
+    fig = plt.figure(figsize=(1, 1), dpi=80)
+    tile = plt.Rectangle((0.25, 0.25), 0.5, 0.5, transform=fig.transFigure)
+    fig.add_artist(tile)
+
+    def update(index):
+        tile.set_facecolor(colors[index])
+        return [tile]
+
+    try:
+        movie = animation.FuncAnimation(fig, update, frames=len(colors), blit=False)
+        _encode_animation(movie, target, fps=5)
+    finally:
+        plt.close(fig)
+    with Image.open(target) as image:
+        assert image.n_frames == 4
+        assert image.info["loop"] == 0
+        for index, rgb in enumerate([(255, 0, 0), (255, 0, 0), (0, 0, 255), (0, 128, 0)]):
+            image.seek(index)
+            assert image.info["duration"] == 200
+            assert image.convert("RGB").getpixel((40, 40)) == rgb
 
 
 def test_quality_save_writes_decodable_portable_mp4(tmp_path: Path) -> None:
@@ -185,6 +228,20 @@ def test_quality_save_writes_decodable_portable_mp4(tmp_path: Path) -> None:
     assert report.encoding.frame_count == 3
     assert report.encoding.width_px == 400
     assert report.encoding.height_px == 300
+
+
+def test_odd_dpi_review_mp4_matches_planned_even_dimensions(tmp_path: Path) -> None:
+    _write_review_store(tmp_path, samples=2)
+    spec = ReviewAnimationSpec("relative_position_ric_2d", "odd_dpi", fps=5, dpi=77)
+    plan = plan_review_animation(tmp_path, spec)
+    artifact = render_review_animation(
+        tmp_path, spec, animation_plan_id=plan["animation_plan_id"],
+        path=tmp_path / "odd_dpi.mp4", record=False,
+    )
+    encoding = artifact.qa["encoding"]
+    assert encoding["decode_ok"] and encoding["frame_count"] == 2
+    assert encoding["width_px"] == plan["resource_estimate"]["width_px"] == 1156
+    assert encoding["height_px"] == plan["resource_estimate"]["height_px"] == 370
 
 
 def test_review_animation_plan_render_and_stale_plan_boundary(tmp_path: Path) -> None:
@@ -498,6 +555,30 @@ def test_pilot_ground_track_animation_emits_quality_bundle(tmp_path: Path) -> No
     assert target.with_suffix(".contact-sheet.png").is_file()
 
 
+def test_interactive_playback_waits_for_the_next_frame(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sim.plotting import capability_common
+
+    clock = [0.0]
+    seen = []
+
+    def pause(seconds):
+        clock[0] += seconds
+
+    fig = plt.figure()
+    monkeypatch.setattr(capability_common, "perf_counter", lambda: clock[0])
+    monkeypatch.setattr(plt, "pause", pause)
+    monkeypatch.setattr(plt, "show", lambda: None)
+    monkeypatch.setattr(fig, "show", lambda: None)
+    monkeypatch.setattr(fig.canvas, "draw_idle", lambda: None)
+    try:
+        capability_common._play_interactive_animation(
+            fig, update=lambda index: seen.append((index, clock[0])), frame_count=3, interval_ms=125,
+        )
+    finally:
+        plt.close(fig)
+    np.testing.assert_allclose(seen, [(0, 0.0), (1, 0.125), (2, 0.25)], atol=0.001)
+
+
 def test_pilot_ric_animation_uses_stable_follow_camera(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     target = tmp_path / "ric.gif"
     relative = np.array(
@@ -530,6 +611,26 @@ def test_pilot_ric_animation_uses_stable_follow_camera(monkeypatch: pytest.Monke
     assert receipt["camera_policy"] == "follow"
     camera_check = next(item for item in receipt["checks"] if item["check_id"] == "camera_policy_stable")
     assert camera_check["passed"] is True
+
+
+def test_prism_playback_uses_selected_sample_cadence(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sim.plotting import prism_animations
+
+    intervals = []
+    monkeypatch.setattr(plt, "show", lambda: None)
+    monkeypatch.setattr(
+        animation, "FuncAnimation", lambda *args, **kwargs: intervals.append((kwargs["frames"], kwargs["interval"])),
+    )
+    times = np.arange(7, dtype=float)
+    state = np.tile([7000.0, 0, 0, 0, 7.5, 0, 1, 0, 0, 0], (times.size, 1))
+    histories = {"target": state, "chaser": state.copy()}
+    for renderer in (
+        prism_animations.animate_multi_rectangular_prism_ric_curv,
+        prism_animations.animate_side_by_side_rectangular_prism_ric_attitude,
+    ):
+        renderer(times, histories, frame_stride=3, speed_multiple=2.0)
+
+    assert intervals == [(3, 1500.0), (3, 1500.0)]
 
 
 def test_mcp_animation_plan_and_render_are_content_bound(tmp_path: Path) -> None:
@@ -602,6 +703,24 @@ def _write_atmospheric_review_store(root: Path, *, samples: int = 5) -> None:
                              (index, time_s, name, value, units))
             conn.execute("INSERT INTO thrust VALUES (?, ?, 'vehicle', 0, 0, 0, ?, ?)",
                          (index, time_s, 0.01 if index == 1 else 0.0, int(index == 1)))
+
+
+@pytest.mark.parametrize("stride, omitted", [(1, False), (2, True)])
+def test_atmospheric_pass_warns_when_sampling_skips_a_burn(tmp_path: Path, stride: int, omitted: bool):
+    _write_atmospheric_review_store(tmp_path)
+    spec = ReviewAnimationSpec("atmospheric_pass_3d", "burn", fps=20, frame_stride=stride)
+    portable = tmp_path / "burn.json"
+    portable.write_text(json.dumps({
+        "schema_version": "oel.atmospheric_pass.v1",
+        "samples": [
+            {"time_s": i, "position_eci_km": [7000, i, 0], "velocity_eci_km_s": [0, 7.5, 0],
+             "burn_active": i == 1}
+            for i in range(5)
+        ],
+    }))
+    for plan in (plan_review_animation(tmp_path, spec), plan_portable_atmospheric_pass(portable, spec)):
+        assert plan["render_ready"]
+        assert any("omits an entire recorded burn" in message for message in plan["warnings"]) is omitted
 
 
 def test_atmospheric_pass_recipe_has_long_policy_and_bounded_external_loader(tmp_path: Path) -> None:
@@ -685,8 +804,23 @@ def test_mcp_atmospheric_pass_accepts_authorized_portable_evidence(tmp_path: Pat
     assert planned["result"]["evidence_path"] == str(evidence.resolve())
 
 
-def test_atmospheric_pass_review_animation_renders_with_plume_and_contact_sheet(tmp_path: Path) -> None:
+def test_atmospheric_pass_review_animation_renders_with_plume_and_contact_sheet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _write_atmospheric_review_store(tmp_path)
+    with sqlite3.connect(tmp_path / "review" / "run.sqlite") as conn:
+        for table in ("object_state", "thrust", "aerodynamic_heating"):
+            conn.execute(f"UPDATE {table} SET time_s = sample_index * 0.03125")
+    save_animation = animation_rendering.save_animation_with_quality
+    labels = []
+
+    def inspect_and_save(movie, fig, path, **kwargs):
+        for frame in kwargs["frame_values"]:
+            artists = kwargs["update"](frame)
+            labels.append(artists[-1].get_text().split(" s    ALT")[0])
+        return save_animation(movie, fig, path, **kwargs)
+
+    monkeypatch.setattr(animation_rendering, "save_animation_with_quality", inspect_and_save)
     spec = ReviewAnimationSpec(
         recipe_id="atmospheric_pass_3d", artifact_id="atmospheric_fixture", fps=2,
         file_format="gif", max_rows=20, dpi=72,
@@ -699,3 +833,21 @@ def test_atmospheric_pass_review_animation_renders_with_plume_and_contact_sheet(
     assert target.is_file()
     assert artifact.contact_sheet_path.is_file()
     assert artifact.quality_receipt_path.is_file()
+    assert labels == ["t + 0.00000", "t + 0.03125", "t + 0.06250", "t + 0.09375", "t + 0.12500"]
+
+
+@pytest.mark.parametrize("delays", [None, [100, 300], [200, 200]])
+def test_gif_verification_checks_each_frame_delay(tmp_path: Path, delays):
+    from PIL import Image
+
+    from sim.plotting.animation_quality import verify_animation_encoding
+
+    path = tmp_path / "timing.gif"
+    options = {} if delays is None else {"duration": delays}
+    first = Image.new("RGB", (2, 2), "red")
+    first.save(path, save_all=True, append_images=[Image.new("RGB", (2, 2), "blue")], **options)
+    report = verify_animation_encoding(path, expected_frames=2, expected_fps=5.0)
+    if delays == [200, 200]:
+        assert report.decode_ok and report.fps == 5.0
+    else:
+        assert not report.decode_ok and "delay" in report.error

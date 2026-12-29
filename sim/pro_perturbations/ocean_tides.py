@@ -60,10 +60,15 @@ def load_fes_coefficients(path, degree=6, order=6):
 
 def _parse_fes_coefficients(data, degree, order):
     text = data.decode("utf-8")
+    header = text[:600]
+    # Preserve the compact DelC+ marker, but never reinterpret a declared
+    # column permutation or incompatible normalization as the expected C/S.
+    columns = re.findall(r"\bDel[CS][+-]", header)
     if (
-        not re.search(r"\bnormalized\b", text[:600], re.IGNORECASE)
-        or "10^-11" not in text[:600]
-        or "DelC+" not in text[:600]
+        not re.search(r"\bnormalized\b", header, re.IGNORECASE)
+        or re.search(r"\b(?:non|not|un|semi|quasi|schmidt)[\s-]*(?:fully[\s-]*)?normalized\b", header, re.IGNORECASE)
+        or not re.search(r"\b10\^-11\b(?!\.\d)", header)
+        or columns not in (["DelC+"], ["DelC+", "DelS+", "DelC-", "DelS-"])
     ):
         raise ValueError("Expected normalized FES Cnm-Snm coefficients with units 10^-11.")
     waves, seen = {}, set()

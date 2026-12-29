@@ -63,6 +63,32 @@ def validated_times(value: Any) -> np.ndarray:
     return result
 
 
+def _check_covariance_block(matrices: np.ndarray) -> None:
+    scale = np.maximum(np.max(np.abs(matrices), axis=(-2, -1)), 1e-30)
+    tolerance = scale * 1e-12
+    if not np.allclose(matrices, matrices.swapaxes(-2, -1), atol=tolerance[..., None, None], rtol=1e-12):
+        raise DataIOError("Covariance must be symmetric.")
+    if np.any(np.linalg.eigvalsh(matrices).min(axis=-1) < -tolerance):
+        raise DataIOError("Covariance must be positive semidefinite.")
+
+
+def _validate_covariances(matrices: np.ndarray) -> None:
+    # Bound temporary arrays while dispatching the same 6x6 checks in batches.
+    for start in range(0, len(matrices), 1024):
+        block = matrices[start : start + 1024]
+        if len(block) > 1:
+            try:
+                with np.errstate(all="raise"):
+                    _check_covariance_block(block)
+                continue
+            except (DataIOError, FloatingPointError, np.linalg.LinAlgError):
+                # Replay in source order so a later symmetry failure cannot
+                # hide an earlier PSD error or change NumPy warning behavior.
+                pass
+        for matrix in block:
+            _check_covariance_block(matrix)
+
+
 @dataclass(frozen=True)
 class Trajectory:
     """One object's PV history; km, km/s, SI elapsed seconds from epoch.
@@ -97,12 +123,7 @@ class Trajectory:
         if self.covariances is not None:
             ct = validated_times(self.covariance_times_s)
             cv = finite_array(self.covariances, (len(ct), 6, 6), "Cartesian covariance")
-            for matrix in cv:
-                scale = max(float(np.max(np.abs(matrix))), 1e-30)
-                if not np.allclose(matrix, matrix.T, atol=scale * 1e-12, rtol=1e-12):
-                    raise DataIOError("Covariance must be symmetric.")
-                if float(np.linalg.eigvalsh(matrix).min()) < -scale * 1e-12:
-                    raise DataIOError("Covariance must be positive semidefinite.")
+            _validate_covariances(cv)
             if ct[0] < times[0] or ct[-1] > times[-1]:
                 raise DataIOError("Covariance epochs must lie within trajectory coverage.")
             object.__setattr__(self, "covariance_times_s", ct)

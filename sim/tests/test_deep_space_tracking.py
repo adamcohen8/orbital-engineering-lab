@@ -521,3 +521,17 @@ def test_ramped_count_geometric_derivative_at_moving_transmit_epochs():
     h = 1.0e-3
     fd = (run(2.0 + h).value_hz - run(2.0 - h).value_hz) / (2 * h)
     assert run(2.0, True).geometric_partials_hz == pytest.approx([fd], rel=1.0e-7)
+
+
+@pytest.mark.parametrize("offset", [-9e-13, 9e-13])
+@pytest.mark.parametrize("frequency_epoch", ["receive", "transmit"])
+def test_count_rejects_sub_picosecond_ramp_gaps_and_overlaps(offset, frequency_epoch):
+    path = [endpoint("tx", 0.0), endpoint("rx", 299792.458)]
+    with pytest.raises(ValueError, match="contiguous"):
+        integrate_deep_space_doppler(
+            path,
+            0.0,
+            2.0,
+            frequency_segments=((-2.0, 0.5, 8.4e9), (0.5 + offset, 3.0, 8.4e9)),
+            frequency_epoch=frequency_epoch,
+        )

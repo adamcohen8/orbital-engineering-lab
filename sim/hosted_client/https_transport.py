@@ -75,6 +75,10 @@ class HttpsJsonTransport:
             "action": action, "arguments": dict(arguments)})
 
     def call(self, action, arguments):
+        # Preparing a slice consumes job storage even though this transport
+        # cannot retrieve it. Reject before sending any preparation request.
+        if action in {"prepare_review_slice_transfer", "read_review_slice_file"}:
+            raise HostedServiceError("Review slices require the subprocess transport.")
         if action == "stage_input":
             from sim.hosted_client.upload_source import read_scenario
             payload = read_scenario(arguments["source_path"])

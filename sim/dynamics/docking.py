@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ulp
 from typing import Callable
 
 import numpy as np
@@ -10,6 +11,7 @@ from scipy.spatial.transform import Rotation
 
 from sim.dynamics.attitude.rigid_body import rigid_body_derivatives
 from sim.dynamics.orbit.integrators import rk4_step_state
+from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.quaternion import dcm_to_quaternion_bn, quaternion_to_dcm_bn
 
 # The mating pose aligns port X and reverses the outward Y and Z axes.
@@ -85,6 +87,16 @@ class DockingInterface:
         speed = delta_v + np.cross(omega[0], lever[0]) - np.cross(omega[1], lever[1])
         ring = self.ring_points_m @ axes[0].T
         in_receiver = (offset + ring) @ axes[1]
+        radius = self.ports[1].radius_m
+        distances = np.linalg.norm(in_receiver[:, :2], axis=1)
+        radial_clearance = distances - radius
+        # The disk includes its rim. Each stored ECI coordinate can be off
+        # by half an ulp before differencing. Project that uncertainty onto
+        # each site's radial direction, in addition to local rotation error.
+        position_error_m = 0.5 * 1000. * np.spacing(np.abs(pair[:, :3])).sum(axis=0)
+        radial_eci = in_receiver[:, :2] @ axes[1, :, :2].T
+        tolerance_m = 16 * ulp(radius) + (np.abs(radial_eci) @ position_error_m) / np.maximum(distances, radius)
+        radial_clearance[np.abs(radial_clearance) <= tolerance_m] = 0.
         normal = axes[1, :, 2]
         # Both lever arms refer to the same spatial point so the wrench is internal.
         contact = np.stack([lever[0] + ring, delta_m + lever[0] + ring])
@@ -92,7 +104,7 @@ class DockingInterface:
         return PortGeometry(
             body_axes, axes, lever, omega, axes[1].T @ offset, axes[1].T @ speed, contact,
             in_receiver[:, 2], relative_velocity @ normal,
-            np.linalg.norm(in_receiver[:, :2], axis=1) - self.ports[1].radius_m,
+            radial_clearance,
             bool(np.dot(axes[0, :, 2], normal) < 0.),
         )
 
@@ -148,7 +160,16 @@ class MatedAssembly:
     @classmethod
     def lock(
         cls, pair: np.ndarray, masses: np.ndarray, inertias: np.ndarray,
+        *, numeric_backend: str = "rust",
     ) -> tuple[MatedAssembly, np.ndarray]:
+        backend = normalize_numeric_backend(
+            numeric_backend, field_name="simulator.docking.numeric_backend",
+        )
+        if backend == "rust":
+            from sim.rust_docking_backend import mated_lock
+
+            offsets, body_axes, total_inertia, state = mated_lock(pair, masses, inertias)
+            return cls(offsets, body_axes, total_inertia, np.asarray(masses, dtype=float)), state
         total = float(np.sum(masses))
         relative_m = (pair[0, :3] - pair[1, :3]) * 1000.
         offsets_eci = np.stack([relative_m * (masses[1] / total), -relative_m * (masses[0] / total)])
@@ -183,7 +204,44 @@ class MatedAssembly:
         self, state: np.ndarray, time_s: float, width_s: float,
         gravity: Callable[[float, np.ndarray], np.ndarray],
         actuation: Callable[[np.ndarray], tuple[np.ndarray, np.ndarray]] | None = None,
+        *, numeric_backend: str = "rust", native_context=None,
+        mu_km3_s2: float | None = None,
     ) -> np.ndarray:
+        backend = normalize_numeric_backend(
+            numeric_backend, field_name="simulator.docking.numeric_backend",
+        )
+        if backend == "rust":
+            if native_context is None:
+                owner = getattr(gravity, "__self__", None)
+                native_context = getattr(owner, "_native_mated_context", None)
+            if native_context is None:
+                if mu_km3_s2 is None and owner is not None:
+                    dynamics = getattr(owner, "dynamics", ())
+                    if dynamics:
+                        mu_km3_s2 = float(dynamics[0].mu_km3_s2)
+                if mu_km3_s2 is None:
+                    raise ValueError(
+                        "Rust mated dynamics requires native_context or mu_km3_s2."
+                    )
+                from sim.rust_docking_backend import DockingMatedContext
+
+                native_context = DockingMatedContext(
+                    mu_km3_s2, self.masses_kg, self.offsets_m,
+                    self.body_axes, self.inertia_kg_m2,
+                )
+
+            def native_actuation(_time_s: float, stage: np.ndarray) -> np.ndarray:
+                if actuation is None:
+                    return np.zeros(12)
+                pair = self.pair_state(stage)
+                applied_acceleration, body_torques = actuation(pair)
+                return np.concatenate((
+                    np.asarray(applied_acceleration, dtype=float).reshape(2, 3),
+                    np.asarray(body_torques, dtype=float).reshape(2, 3),
+                )).reshape(-1)
+
+            return native_context.step(state, time_s, width_s, native_actuation)
+
         def derivative(t, stage):
             axes = quaternion_to_dcm_bn(stage[6:10]).T
             pair = self.pair_state(stage)
@@ -197,7 +255,7 @@ class MatedAssembly:
             if actuation is not None:
                 torque += np.einsum("ijk,ik->j", self.body_axes, body_torques)
             q_dot, w_dot = rigid_body_derivatives(
-                stage[6:10], stage[10:13], self.inertia_kg_m2, torque, numeric_backend="python",
+                stage[6:10], stage[10:13], self.inertia_kg_m2, torque, numeric_backend=backend,
             )
             return np.concatenate([stage[3:6], net_acceleration, q_dot, w_dot])
 

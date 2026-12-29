@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "orbital-engineering-lab"
-version = "1.8.0"
+version = "1.9.0"
 description = "Integrated spacecraft simulation and analysis platform for rendezvous, control, validation, and mission prototyping."
 readme = "README.md"
 requires-python = ">=3.10,<3.15"
@@ -28,7 +28,7 @@ classifiers = [
 ]
 dependencies = [
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.7,<0.19",
+  "oel-rust-orbit>=0.18.10,<0.19",
   "numpy>=2.1,<2.5",
   "jsonschema>=4.26,<5",
   "matplotlib>=3.8,<3.12",
@@ -41,12 +41,15 @@ dependencies = [
 ]
 
 [project.scripts]
+oel-docking = "examples.ril.launcher:launch"
 oel = "sim.installation.cli:main"
 oel-sim = "run_simulation:main"
 oel-mcp = "integrations.oel_mcp.public_server:main"
 oel-study-mcp = "integrations.oel_mcp.study_server:main"
 
 [project.optional-dependencies]
+# The local RIL worker needs only core dependencies and the standard library.
+ril = []
 blender = ["imageio-ffmpeg>=0.6,<1"]
 acquisition = [
   "keyring>=25,<26",
@@ -68,7 +71,7 @@ dev = [
 ]
 game = [
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.7,<0.19",
+  "oel-rust-orbit>=0.18.10,<0.19",
   "pygame>=2.5,<3; python_version < '3.14'",
   "pygame-ce>=2.5,<3; python_version >= '3.14'",
   "Pillow==12.3.0; python_version < '3.11'",
@@ -94,7 +97,7 @@ cross-platform = [
   "setuptools>=84.1,<85",
   "tomli>=2,<3; python_version < '3.11'",
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.7,<0.19",
+  "oel-rust-orbit>=0.18.10,<0.19",
   "pygame>=2.5,<3; python_version < '3.14'",
   "pygame-ce>=2.5,<3; python_version >= '3.14'",
   "Pillow==12.3.0; python_version < '3.11'",
@@ -114,7 +117,7 @@ full = [
   "setuptools>=84.1,<85",
   "tomli>=2,<3; python_version < '3.11'",
   "oel-rust-game>=0.5.1,<0.6",
-  "oel-rust-orbit>=0.18.7,<0.19",
+  "oel-rust-orbit>=0.18.10,<0.19",
   "pygame>=2.5,<3; python_version < '3.14'",
   "pygame-ce>=2.5,<3; python_version >= '3.14'",
   "Pillow==12.3.0; python_version < '3.11'",
@@ -148,6 +151,12 @@ py-modules = ["run_simulation", "run_game"]
   "agents/examples/public_agent_ogp_sgp4_propagation.yaml",
 ]
 "share/oel/examples/configs" = [
+  "examples/configs/public_ril_contact.yaml",
+  "examples/configs/public_optical_docking.yaml",
+  "examples/configs/public_docking_mate.yaml",
+  "examples/configs/public_docking_rebound.yaml",
+  "examples/configs/public_docking_pilot.yaml",
+  "examples/configs/public_docking_pilot_60hz.yaml",
   "examples/configs/public_attitude_hold_disturbance.yaml",
   "examples/configs/public_coverage_and_link_analysis.yaml",
   "examples/configs/public_sgp4_passive_propagation.yaml",
@@ -239,6 +248,23 @@ py-modules = ["run_simulation", "run_game"]
   "examples/tracking_od/visible_laser.py",
 ]
 "share/oel/docs/contracts/schemas" = ["docs/contracts/schemas/oel-od-workflow-v1.schema.json"]
+"share/oel/docs/ril" = [
+  "docs/ril/README.md",
+  "docs/ril/baseline.json",
+  "docs/ril/bench.md",
+  "docs/ril/blender.md",
+  "docs/ril/camera-input.md",
+  "docs/ril/camera.md",
+  "docs/ril/pacing.md",
+  "docs/ril/pilot-input.schema.json",
+  "docs/ril/pilot.md",
+  "docs/ril/recording.md",
+  "docs/ril/sdk.md",
+  "docs/ril/standalone.md",
+  "docs/ril/starters.md",
+  "docs/ril/update.schema.json",
+  "docs/ril/views.md",
+]
 "share/oel/docs" = [
   "docs/additional-gravity.md",
   "docs/agent-capability-routing.md",
@@ -382,6 +408,7 @@ py-modules = ["run_simulation", "run_game"]
 "share/oel/examples/workflows/planetary_encounters" = [
   "examples/workflows/planetary_encounters/powered_cruise.yaml",
   "examples/workflows/planetary_encounters/sun_rotation.json",
+  "examples/workflows/planetary_encounters/mars_rotation.json",
   "examples/workflows/planetary_encounters/earth_mars_2036_37.json",
 ]
 
@@ -393,7 +420,12 @@ py-modules = ["run_simulation", "run_game"]
   "configs/performance/zonal_rk4.yaml",
 ]
 [tool.setuptools.package-data]
+"examples.ril" = [
+  "telemetry.html", "bench.html", "recording.html", "sdk/*.json", "sdk/*.jsonl",
+  "sdk/web/*", "sdk/cpp/*", "sdk/unity/*", "sdk/unreal/*", "sdk/native/*", "sdk/godot/*",
+]
 sim = [
+  "knowledge_graph/catalog.json", "knowledge_graph/catalog.sha256", "knowledge_graph/explorer.html",
   "plotting/linked_viewer.html",
   "plotting/ensemble_viewer.html",
   "data_acquisition/schemas/*.json",
@@ -448,7 +480,7 @@ sim = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["sim*", "machine_learning*", "integrations.oel_mcp*", "integrations.cfs_sil*"]
+include = ["examples.ril", "sim*", "machine_learning*", "integrations.oel_mcp*", "integrations.cfs_sil*"]
 exclude = ["sim.tests", "sim.tests.*"]
 
 [tool.ruff]

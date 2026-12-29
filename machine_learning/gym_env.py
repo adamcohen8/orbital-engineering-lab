@@ -50,6 +50,8 @@ from sim.flight_software import (
     Quality,
 )
 from sim.flight_software.navigation_reporting import NAVIGATION_STATE_TOPIC
+from sim.flight_software.reference_stacks import PassiveFlightSoftwareStack
+from sim.runtime.satellites.flight_software_runtime import SatelliteFlightSoftwareRuntime
 from sim.runtime_support import (
     _apply_chaser_relative_init_from_target,
     _build_knowledge_base,
@@ -220,8 +222,20 @@ def _belief_snapshot(agents: dict[str, Any]) -> dict[str, Any]:
         state = runtime.onboard_state_vector()
         if state is None:
             continue
+        outputs = runtime.evidence.outputs
+        # Only the built-in measured passive stack owns immutable, status-only
+        # packets. A plugin can reuse a mutable telemetry buffer, leaving the
+        # topic index out of sync even when the output count has not changed.
+        if (
+            type(runtime) is SatelliteFlightSoftwareRuntime
+            and type(runtime.stack) is PassiveFlightSoftwareStack
+            and not runtime.stack.config.ideal_navigation
+            and "_step" not in vars(runtime.stack)
+            and not any(item.topic == NAVIGATION_STATE_TOPIC for item in runtime.latest_observations()[0])
+        ):
+            continue
         record = next(
-            (item for output in reversed(runtime.evidence.outputs) for item in output.telemetry
+            (item for output in reversed(outputs) for item in output.telemetry
              if item.topic == NAVIGATION_STATE_TOPIC),
             None,
         )

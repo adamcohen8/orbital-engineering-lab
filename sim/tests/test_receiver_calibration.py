@@ -48,6 +48,32 @@ def test_matured_proxy_uses_only_past_forecasts_and_preserves_target_error():
     assert sequence[3]["proxy"].shape == (9,)
 
 
+def test_default_matured_difference_rejects_cross_issue_broadcast():
+    records = [
+        {"issue_time_s": 0.0, "state": [1, 2, 3], "forecasts": {"1": [10, 12, 15]}},
+        {"issue_time_s": 86400.0, "state": [8], "forecasts": {}},
+    ]
+    with pytest.raises(ValueError, match="matching dimensions"):
+        build_matured_receiver_proxies(records, horizon_days=(1,))
+    rows = build_matured_receiver_proxies(
+        records, horizon_days=(np.int64(1),), transform=lambda forecast, state: forecast[:1] - state
+    )
+    np.testing.assert_array_equal(rows[0]["proxy"], [2.0])
+
+
+@pytest.mark.parametrize("horizon", [True, np.bool_(True), 1.5, np.inf])
+def test_receiver_horizon_is_exact_before_proxy_fit_or_model_load(horizon):
+    records = _records()
+    with pytest.raises(ValueError, match="horizon_days"):
+        build_matured_receiver_proxies(records, horizon_days=(horizon,))
+    rows = build_matured_receiver_proxies(records)
+    with pytest.raises(ValueError, match="horizon_days"):
+        fit_causal_receiver_calibration(rows, horizon_days=(horizon,))
+    model = fit_causal_receiver_calibration(rows).to_mapping(include_digest=False)
+    with pytest.raises(ValueError, match="horizon_days"):
+        CausalReceiverCalibrationModel.from_mapping(dict(model, horizon_days=[horizon]))
+
+
 def test_fit_predict_and_round_trip_reject_training_overlap():
     proxies = build_matured_receiver_proxies(_records())
     training = proxies[:40]
@@ -62,6 +88,28 @@ def test_fit_predict_and_round_trip_reject_training_overlap():
         model.predict(evaluation, source="different-source")
     with pytest.raises(ValueError, match="overlap"):
         model.predict([evaluation[0], training[-1]])
+
+
+def test_prediction_checks_matured_proxy_width_against_frozen_model():
+    from dataclasses import replace
+
+    rows = build_matured_receiver_proxies(_records())
+    model = fit_causal_receiver_calibration(rows[:40], minimum_records=20, source="synthetic")
+    startup = dict(rows[43], proxy=None)
+    valid = [startup, rows[44]]
+    result = predict_causal_receiver_calibration(model.to_mapping(), valid)
+    assert result == model.predict(valid)
+    assert [row["proxy_count"] for row in result["forecasts"]] == [0, 1]
+    with pytest.raises(ValueError, match="proxy dimension"):
+        model.predict([startup, dict(rows[44], proxy=[1.0])])
+    with pytest.raises(ValueError, match="proxy dimension"):
+        predict_causal_receiver_calibration(model.to_mapping(), [dict(rows[44], proxy=[1.0] * 10)])
+
+    narrow = replace(
+        model, proxy_mean=model.proxy_mean[:1], proxy_covariance=model.proxy_covariance[:1, :1], gain=model.gain[:, :1]
+    )
+    with pytest.raises(ValueError, match="proxy dimension"):
+        narrow.predict([rows[44]])
 
 
 def test_crossfit_and_purged_estimators_are_frozen_and_positive():

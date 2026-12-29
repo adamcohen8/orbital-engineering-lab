@@ -169,7 +169,7 @@ class SimulationConfig:
 
     def with_seed(self, seed: int) -> SimulationConfig:
         root = self._editable_study()
-        root.setdefault("metadata", {})["seed"] = int(seed)
+        root.setdefault("metadata", {})["seed"] = seed
         return SimulationConfig(
             scenario=scenario_config_from_dict(root, source_path=self.source_path, path_policy=self.path_policy),
             source_path=self.source_path,

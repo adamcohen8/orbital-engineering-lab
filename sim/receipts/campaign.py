@@ -55,6 +55,9 @@ def _plain(value: Any, *, depth: int = 0) -> Any:
 
     if depth > 80:
         raise ValueError("campaign receipt exceeds the maximum nesting depth")
+    kind = type(value)
+    if value is None or kind is str or kind is int or kind is bool:
+        return value
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for key, item in value.items():
@@ -202,6 +205,9 @@ def _path_field(path: tuple[str, ...], key: Any) -> bool:
 
 def _identity_without_paths(value: Any, *, path: tuple[str, ...] = ()) -> Any:
     """Remove relocatable file paths while preserving campaign bindings."""
+    kind = type(value)
+    if value is None or kind is str or kind is int or kind is bool or kind is float:
+        return value
 
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
@@ -302,6 +308,15 @@ def _campaign_definition(study: Mapping[str, Any], kind: str) -> dict[str, Any]:
         else:
             case_count = iterations
             seed_rule = "base_seed + logical_index"
+            if (
+                any(item.get("parameter_path") == "metadata.seed" for item in section.get("variations") or [])
+                or any(
+                    "metadata.seed" in (option.get("values") or {})
+                    for bundle in section.get("bundles") or [] for option in bundle.get("options") or []
+                )
+                or any("metadata.seed" in group.get("parameter_paths", []) for group in section.get("correlated_normals") or [])
+            ):
+                seed_rule = "sampled metadata.seed"
         return {
             "kind": kind,
             "iterations": iterations,
@@ -365,7 +380,9 @@ def _case_context(plan: Mapping[str, Any], index: int) -> dict[str, Any]:
     seed_rule = str(plan.get("seed_rule", "") or "")
     option_count = max(_integer(plan.get("option_count", 1), label="campaign option_count", minimum=1), 1)
     master_seed = _integer(plan.get("master_seed", 0), label="campaign master_seed")
-    if "logical_index // option_count" in seed_rule:
+    if seed_rule == "sampled metadata.seed":
+        seed = None
+    elif "logical_index // option_count" in seed_rule:
         seed = master_seed + idx // option_count
     elif "base_seed + logical_index" in seed_rule:
         seed = master_seed + idx
@@ -401,8 +418,10 @@ def case_id(study_or_plan: Mapping[str, Any], index: int) -> str:
 def case_seed(study_or_plan: Mapping[str, Any], index: int, *, attempt: int = 0) -> int | None:
     """Return the stable case seed or retry stream seed.
 
-    The primary seed mirrors the current execution owners' established
-    ``base_seed + iteration`` semantics.  Retry seeds are derived separately,
+    A sampled metadata.seed cannot be inferred from the index alone.
+    For these designs the primary seed is None until the case is prepared.
+    Read the generated case's seed or use regenerate_case with the full study.
+    Retry seeds are derived separately,
     so a selected case can be regenerated without depending on worker order.
     """
 
@@ -483,6 +502,15 @@ def prepare(study: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def execution_plan(root: dict[str, Any]) -> dict[str, Any] | None:
+    """Validate a frozen campaign against the effective design before assigning case IDs."""
+    frozen = _plan_from(root)
+    current = _plan_from(prepare(root))
+    if frozen is not None and frozen != current:
+        raise ValueError("Stale campaign_preparation metadata. Refresh the design with campaign.prepare.")
+    return current
+
+
 def _config_digest(config: Mapping[str, Any]) -> str:
     value = copy.deepcopy(dict(config))
     outputs = value.get("outputs")
@@ -521,7 +549,8 @@ def child_receipt(
     config_hash = raw_case.get("config_hash")
     if not config_hash and isinstance(config, Mapping):
         config_hash = _config_digest(config)
-    seed = raw_case.get("seed", context.get("seed"))
+    sampled = raw_case.get("sampled_parameters") or {}
+    seed = raw_case.get("seed", sampled.get("metadata.seed", context.get("seed")))
     if seed is not None:
         seed = _integer(seed, label="campaign case seed")
     status = raw_case.get("status")
@@ -744,9 +773,30 @@ def _case_rows(kind: str, payload: Mapping[str, Any], dataset: list[dict[str, An
     rows = [dict(item) for item in list(payload.get("runs", []) or []) if isinstance(item, Mapping)]
     if not rows:
         rows = [dict(item) for item in list(payload.get("run_details", []) or []) if isinstance(item, Mapping)]
-    if rows:
-        return rows
-    return dataset
+    if kind == "monte_carlo" and rows:
+        # The summary carries assessments on runs, with seed and retry
+        # information on analyst details. Join by logical iteration.
+        analyst = payload.get("analyst_pack")
+        run_details = analyst.get("run_details") if isinstance(analyst, Mapping) else []
+        details = {
+            item["iteration"]: item
+            for item in run_details or []
+            if isinstance(item, Mapping) and "iteration" in item
+        }
+        for row in rows:
+            detail = details.get(row.get("iteration"), {})
+            assessment = row.get("assessment") or {}
+            if "pass" not in row and "passed" not in row:
+                if "pass" in assessment:
+                    row["pass"] = assessment["pass"]
+                elif "pass" in detail:
+                    row["pass"] = detail["pass"]
+            for field in ("seed", "sampling_attempts"):
+                if field in detail:
+                    row.setdefault(field, detail[field])
+            if "metadata.seed" in (row.get("sampled_parameters") or {}):
+                row.setdefault("seed", row["sampled_parameters"]["metadata.seed"])
+    return rows or dataset
 
 
 def _row_status(kind: str, row: Mapping[str, Any]) -> str:
@@ -809,6 +859,9 @@ def retained_cases(output_dir: Path, plan: Mapping[str, Any], publish) -> dict[s
     kind, _, payload = selected or (plan["study_type"], None, {})
     rows = dataset or _case_rows(kind, payload, dataset)
     prefix = "mc_run" if kind == "monte_carlo" else "sensitivity_run"
+    if kind == "sensitivity":
+        method = (plan.get("campaign") or {}).get("method") or (payload.get("analysis") or {}).get("method")
+        prefix = {"lhs": "sensitivity_lhs_run", "two_parameter_grid": "sensitivity_grid_run"}.get(method, prefix)
     design = hashlib.sha256()
     retained = 0
     missing = 0
@@ -883,12 +936,8 @@ def evidence(output_dir: Path) -> dict[str, Any]:
     rows = _case_rows(kind, payload, dataset)
     status_counts = Counter(_row_status(kind, row) for row in rows)
     passed_count = sum(1 for row in rows if bool(row.get("pass", row.get("passed", False))))
-    seed_rows: list[Mapping[str, Any]] = list(rows)
-    analyst = payload.get("analyst_pack")
-    if isinstance(analyst, Mapping):
-        seed_rows.extend(item for item in list(analyst.get("run_details", []) or []) if isinstance(item, Mapping))
     seeds = [
-        int(row["seed"]) for row in seed_rows if row.get("seed") is not None and not isinstance(row.get("seed"), bool)
+        int(row["seed"]) for row in rows if row.get("seed") is not None and not isinstance(row.get("seed"), bool)
     ]
     master_seed = None
     section_key = "monte_carlo" if kind == "monte_carlo" else "analysis"
@@ -981,7 +1030,7 @@ def evidence(output_dir: Path) -> dict[str, Any]:
         },
         "status_counts": dict(sorted(status_counts.items())),
         "passed_count": int(passed_count),
-        "failed_acceptance_count": int(sum(1 for row in rows if row.get("pass", row.get("passed", True)) is False)),
+        "failed_acceptance_count": int(sum(1 for row in rows if row.get("pass", row.get("passed", True)) in (False, 0))),
         "seeds": {
             "count": int(len(seeds)),
             "unique_count": int(len(set(seeds))),

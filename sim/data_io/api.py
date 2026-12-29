@@ -409,6 +409,17 @@ def convert(source, output, *, input_format: str, output_format: str, options=No
     identities = [source_receipt(p) for p in sources]
     value = read_data(source, format=input_format, options=options)
     annotations = inherited_annotations(source)
+    if annotations:
+        from dataclasses import replace
+
+        # Apply sample metadata before writing a trajectory table or a selected
+        # OPM state. Copying it only to the next receipt loses native mass.
+        if input_format in {"oem-kvn", "oem-xml"} and (
+            output_format.startswith("trajectory-") or output_format in {"opm-kvn", "opm-xml"}
+        ):
+            value = as_trajectory(value, options=options)
+        if isinstance(value, Trajectory):
+            value = replace(value, metadata={**annotations, **value.metadata})
     if input_format in {"omm-kvn", "omm-xml"} and output_format in {"tle", "gp-json", "gp-csv"}:
         from .catalog import read_catalog
 

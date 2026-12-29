@@ -34,15 +34,14 @@ def render_control_outputs(context: PlotOutputContext) -> dict[str, str]:
     plot_control_commands = context.plot_fns["plot_control_commands"]
     plot_multi_control_commands = context.plot_fns["plot_multi_control_commands"]
     out: dict[str, str] = {}
-    satellite_dv_by_object = _compute_satellite_delta_v_remaining(
-        cfg=cfg,
-        truth_hist=truth_hist,
-        resolve_satellite_isp_s=resolve_satellite_isp_s,
-    )
-
     if "satellite_delta_v_remaining" in figure_ids:
         import matplotlib.pyplot as plt
 
+        satellite_dv_by_object = _compute_satellite_delta_v_remaining(
+            cfg=cfg,
+            truth_hist=truth_hist,
+            resolve_satellite_isp_s=resolve_satellite_isp_s,
+        )
         fig, ax = plt.subplots(figsize=cap_figsize(10, 5))
         plotted = False
         for oid in sorted(satellite_dv_by_object.keys()):

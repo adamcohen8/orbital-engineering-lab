@@ -11,6 +11,7 @@ import numpy as np
 from sim.analysis.history_adapters import AnalysisHistory
 from sim.dynamics.orbit.epoch import sun_position_eci_km_enhanced
 from sim.dynamics.orbit.frames import FrameContext, eci_to_ecef_rotation_context
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
 
 from .geometry import (
     EarthPoint,
@@ -57,6 +58,7 @@ IMAGING_REQUEST_FIELDS = frozenset(
         "max_windows_per_interval",
         "maximum_resolution_m",
         "maximum_sample_gap_s",
+        "numeric_backend",
         "maximum_slew_rate_rad_s",
         "minimum_cnr_db",
         "minimum_duration_s",
@@ -861,10 +863,14 @@ def _sensitivity(value: Any) -> TabulatedNESZ | PhysicsNESZ | float | None:
     raise ValueError(f"Unsupported sensitivity kind {kind!r}.")
 
 
-def _sar_mode(value: SARMode | Mapping[str, Any]) -> SARMode:
+def _sar_mode(
+    value: SARMode | Mapping[str, Any], *, request: Mapping[str, Any] | None = None,
+) -> SARMode:
     if isinstance(value, SARMode):
         return value
     data = dict(_mapping(value, "sar mode"))
+    if request is not None and "ground_resolution_convention" in request:
+        data.setdefault("ground_resolution_convention", request["ground_resolution_convention"])
     # Beam shape is an evaluator-owned geometry gate.  Keep it out of the
     # SARMode processing dataclass while still validating it at the request
     # boundary and applying it at every geometry epoch.
@@ -929,10 +935,29 @@ def _acquisitions(request: Mapping[str, Any]) -> list[Mapping[str, Any]]:
     return result
 
 
-def _aperture_angle(history, frame_context, point, pointing, start_s, end_s):
-    left = evaluate_point_geometry(history, frame_context, point, start_s, pointing)
-    right = evaluate_point_geometry(history, frame_context, point, end_s, pointing)
+def _aperture_angle(
+    history, frame_context, point, pointing, start_s, end_s,
+    *, numeric_backend: str = DEFAULT_RUST,
+):
+    left = evaluate_point_geometry(
+        history, frame_context, point, start_s, pointing,
+        numeric_backend=numeric_backend,
+    )
+    right = evaluate_point_geometry(
+        history, frame_context, point, end_s, pointing,
+        numeric_backend=numeric_backend,
+    )
     return max(float(np.arccos(np.clip(left.line_of_sight_ecef @ right.line_of_sight_ecef, -1.0, 1.0))), 1.0e-15)
+
+
+def _sar_aperture_times(history: AnalysisHistory, start_s: float, end_s: float) -> np.ndarray:
+    """Keep the ground response grid independent of radiometric gain sampling."""
+    times = np.asarray(history.times_s, dtype=float)
+    selected = times[(times >= start_s) & (times <= end_s)]
+    sample_times = np.unique(np.concatenate((selected, np.asarray([start_s, end_s]))))
+    if sample_times.size > 128:
+        sample_times = sample_times[np.linspace(0, sample_times.size - 1, 128, dtype=int)]
+    return sample_times
 
 
 def _sar_range_gain_history(
@@ -942,14 +967,18 @@ def _sar_range_gain_history(
     pointing: ImagingPointing,
     start_s: float,
     end_s: float,
-    payload: Mapping[str, Any],
+    request: Mapping[str, Any],
     acquisition: Mapping[str, Any],
+    *, numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[tuple[float, ...], tuple[float, ...], tuple[float, ...] | None]:
     """Sample completed-run range and an optional declared two-way gain trace."""
 
-    source = acquisition.get("two_way_gain_history", payload.get("two_way_gain_history"))
-    if source is None:
-        source = acquisition.get("two_way_gain_history_linear", payload.get("two_way_gain_history_linear"))
+    source = next(
+        (container[key] for container in (acquisition, request)
+         for key in ("two_way_gain_history", "two_way_gain_history_linear")
+         if container.get(key) is not None),
+        None,
+    )
     source_times = None
     source_gains = None
     if isinstance(source, Mapping):
@@ -961,7 +990,7 @@ def _sar_range_gain_history(
             source_gains = [item.get("gain_linear", item.get("value")) for item in source]
         else:
             source_gains = source
-    if source_times is not None or source_gains is not None:
+    if source is not None:
         if source_times is None or source_gains is None:
             raise ValueError("two-way gain history requires times_s and gain_linear values.")
         declared_times = np.asarray(source_times, dtype=float).reshape(-1)
@@ -974,13 +1003,19 @@ def _sar_range_gain_history(
             raise ValueError("two-way gain history values must be finite and positive.")
         if declared_times[0] > start_s or declared_times[-1] < end_s:
             raise ValueError("two-way gain history must cover the complete aperture interval.")
-    times = np.asarray(history.times_s, dtype=float)
-    selected = times[(times >= start_s) & (times <= end_s)]
-    sample_times = np.unique(np.concatenate((selected, np.asarray([start_s, end_s]))))
-    if sample_times.size > 128:
-        sample_times = sample_times[np.linspace(0, sample_times.size - 1, 128, dtype=int)]
+    sample_times = _sar_aperture_times(history, start_s, end_s)
+    if source_times is not None:
+        # Retain gain transitions even between trajectory samples. Apply
+        # trajectory thinning before adding the radiometric integration knots.
+        interior = declared_times[(declared_times > start_s) & (declared_times < end_s)]
+        sample_times = np.union1d(sample_times, interior)
     ranges = tuple(
-        float(evaluate_point_geometry(history, frame_context, point, float(time), pointing).range_km * 1000.0)
+        float(
+            evaluate_point_geometry(
+                history, frame_context, point, float(time), pointing,
+                numeric_backend=numeric_backend,
+            ).range_km * 1000.0
+        )
         for time in sample_times
     )
     if source_times is None:
@@ -995,6 +1030,7 @@ def _sar_ecef_aperture_history(
     point: EarthPoint,
     pointing: ImagingPointing,
     sample_times_s: Sequence[float],
+    *, numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[tuple[float, float, float], tuple[tuple[float, float, float], ...], tuple[tuple[float, float, float], ...]]:
     """Return target, observer, and LOS ECEF samples from retained history.
 
@@ -1007,7 +1043,10 @@ def _sar_ecef_aperture_history(
     observers: list[tuple[float, float, float]] = []
     lines_of_sight: list[tuple[float, float, float]] = []
     for time_s in sample_times_s:
-        geometry = evaluate_point_geometry(history, frame_context, point, float(time_s), pointing)
+        geometry = evaluate_point_geometry(
+            history, frame_context, point, float(time_s), pointing,
+            numeric_backend=numeric_backend,
+        )
         observers.append(tuple(float(value) for value in geometry.observer_ecef_km))
         lines_of_sight.append(tuple(float(value) for value in geometry.line_of_sight_ecef))
     return target, tuple(observers), tuple(lines_of_sight)
@@ -1083,7 +1122,7 @@ def validate_model_request(request: Mapping[str, Any]) -> dict[str, Any]:
         # review store. This keeps scenario safe-validation deterministic.
         _pointing(data["pointing"], EarthPoint.from_lat_lon(0.0, 0.0))
     if mode in {"stripmap", "spotlight"}:
-        _sar_mode(payload)
+        _sar_mode(payload, request=data)
         sar_fov = _sar_fov(payload, data, {}, require=False)
         if sar_fov is None and mode == "spotlight":
             acquisitions = data.get("acquisitions", ()) or ()
@@ -1109,6 +1148,7 @@ def validate_model_request(request: Mapping[str, Any]) -> dict[str, Any]:
             "range_resolution_factor",
             "azimuth_resolution_factor",
             "polarization",
+            "ground_resolution_convention",
             "fov",
             "pattern",
         }
@@ -1347,6 +1387,7 @@ def _pushbroom_line_support(
     payload: Any,
     fov: Mapping[str, Any],
     line_bin_count: int,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[bool, str, dict[str, Any]]:
     """Check one target against the instantaneous WGS84 detector line.
 
@@ -1383,6 +1424,7 @@ def _pushbroom_line_support(
             observer_ecef_km=geometry.observer_ecef_km,
             dcm_sensor_from_ecef=geometry.pointing.sensor_from_ecef,
             central_direction_sensor=central_direction_sensor,
+            numeric_backend=numeric_backend,
             cross_track_angular_pitch_rad=payload.detector_pitch_cross_m / payload.focal_length_m,
             along_track_angular_pitch_rad=payload.detector_pitch_along_m / payload.focal_length_m,
         )
@@ -1427,6 +1469,7 @@ def _pushbroom_surface_velocity(
     line_period_s: float,
     acquisition_start: float,
     acquisition_end: float,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[float, float]:
     """Return projected WGS84 scene speed in the instantaneous sensor axes."""
 
@@ -1438,6 +1481,7 @@ def _pushbroom_surface_velocity(
         intersection = intersect_rays_wgs84(
             np.asarray(item.observer_ecef_km, dtype=float),
             np.asarray(item.pointing.boresight_ecef, dtype=float).reshape(1, 3),
+            numeric_backend=numeric_backend,
         )
         if not bool(intersection.hit[0]):
             raise DetectorFootprintUnavailableError("pushbroom boresight does not intersect WGS84 at a line epoch.")
@@ -1447,8 +1491,14 @@ def _pushbroom_surface_velocity(
     after_time = min(float(history.times_s[-1]), float(acquisition_end), float(quality_time) + 0.5 * line_period_s)
     if after_time <= before_time:
         raise ValueError("pushbroom line has no positive scene-motion support interval.")
-    before = evaluate_point_geometry(history, frame_context, point, before_time, pointing)
-    after = evaluate_point_geometry(history, frame_context, point, after_time, pointing)
+    before = evaluate_point_geometry(
+        history, frame_context, point, before_time, pointing,
+        numeric_backend=numeric_backend,
+    )
+    after = evaluate_point_geometry(
+        history, frame_context, point, after_time, pointing,
+        numeric_backend=numeric_backend,
+    )
     displacement_sensor_m = geometry.pointing.sensor_from_ecef @ (
         (surface_point(after) - surface_point(before)) * 1000.0
     )
@@ -1495,7 +1545,10 @@ def _eo_quality_metrics(base_metrics: Mapping[str, Any], values: Mapping[str, An
     return metrics
 
 
-def _eo_quality(history, frame_context, point, pointing, interval, payload_data, acquisition, request):
+def _eo_quality(
+    history, frame_context, point, pointing, interval, payload_data, acquisition, request,
+    *, numeric_backend: str = DEFAULT_RUST,
+):
     from .electro_optical import (
         DetectorFootprintUnavailableError,
         EOPayload,
@@ -1626,7 +1679,10 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
         if timing.line_period_s != payload.line_period_s:
             payload = replace(payload, line_period_s=timing.line_period_s, line_exposure_s=timing.exposure_s)
 
-    geometry = evaluate_point_geometry(history, frame_context, point, quality_time, pointing)
+    geometry = evaluate_point_geometry(
+        history, frame_context, point, quality_time, pointing,
+        numeric_backend=numeric_backend,
+    )
     # ``EOAcquisitionTiming.start_s/end_s`` describe the whole pushbroom
     # acquisition.  Review selectors, however, need the exact line exposure
     # that produced this point row.  Keep the complete timing ledger for
@@ -1663,7 +1719,10 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
         enforce_sar_angles=False,
     )
     for support_time in support_times:
-        support_geometry = evaluate_point_geometry(history, frame_context, point, support_time, pointing)
+        support_geometry = evaluate_point_geometry(
+            history, frame_context, point, support_time, pointing,
+            numeric_backend=numeric_backend,
+        )
         if not fov_predicate(support_geometry):
             return {
                 **timing_values,
@@ -1678,6 +1737,7 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
             payload=payload,
             fov=fov,
             line_bin_count=_pushbroom_line_bin_count(payload, acquisition),
+            numeric_backend=numeric_backend,
         )
         if not line_ok:
             return {**timing_values, **line_evidence, "disposition": line_reason, "reason": line_reason}
@@ -1694,6 +1754,7 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
                 line_period_s=float(timing.line_period_s),
                 acquisition_start=acquisition_start,
                 acquisition_end=acquisition_end,
+                numeric_backend=numeric_backend,
             )
         except DetectorFootprintUnavailableError as exc:
             return {
@@ -1723,6 +1784,7 @@ def _eo_quality(history, frame_context, point, pointing, interval, payload_data,
             jitter_cross_rad=_number(jitter_cross, "jitter_cross_rad", minimum=0.0),
             jitter_along_rad=_number(jitter_along, "jitter_along_rad", minimum=0.0),
             response=payload.response,
+            numeric_backend=numeric_backend,
         )
     except DetectorFootprintUnavailableError as exc:
         return {
@@ -1853,6 +1915,7 @@ def _uncensor_default_acquisition_boundary(
     segment_end: float,
     maximum_sample_gap_s: float | None,
     explicit_segments: bool,
+    numeric_backend: str = DEFAULT_RUST,
 ):
     """Use neighboring completed-run evidence at ordinary acquisition bounds.
 
@@ -1874,7 +1937,10 @@ def _uncensor_default_acquisition_boundary(
         if before.size:
             prior = float(before[-1])
             if (maximum_sample_gap_s is None or segment_start - prior <= maximum_sample_gap_s + _EPS) and predicate(
-                evaluate_point_geometry(history, frame_context, point, prior, pointing)
+                evaluate_point_geometry(
+                    history, frame_context, point, prior, pointing,
+                    numeric_backend=numeric_backend,
+                )
             ):
                 start_censored = False
     if end_censored and abs(float(candidate.end_s) - segment_end) <= _EPS:
@@ -1882,7 +1948,10 @@ def _uncensor_default_acquisition_boundary(
         if after.size:
             following = float(after[0])
             if (maximum_sample_gap_s is None or following - segment_end <= maximum_sample_gap_s + _EPS) and predicate(
-                evaluate_point_geometry(history, frame_context, point, following, pointing)
+                evaluate_point_geometry(
+                    history, frame_context, point, following, pointing,
+                    numeric_backend=numeric_backend,
+                )
             ):
                 end_censored = False
     return replace(candidate, start_censored=start_censored, end_censored=end_censored)
@@ -1927,6 +1996,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
     request = _mapping(request, "request")
     earth_point = _point(point)
     validate_model_request(request)
+    backend = normalize_numeric_backend(request.get("numeric_backend", DEFAULT_RUST))
     payload = _mapping(request.get("payload", request), "payload")
     mode_name = str(payload.get("mode", request.get("mode", "sar"))).strip().lower()
     kind = "sar" if mode_name in {"stripmap", "spotlight"} else "eo"
@@ -2031,7 +2101,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
         sun_min, sun_max = _sun_bounds(acquisition, request)
         maximum_slew = _pointing_constraint(acquisition, request, "maximum_slew_rate_rad_s")
         if kind == "sar":
-            mode = _sar_mode(acquisition.get("payload", payload))
+            mode = _sar_mode(acquisition.get("payload", payload), request=request)
             sar_payload = acquisition.get("payload", payload)
             sar_fov = _sar_fov(
                 sar_payload,
@@ -2108,6 +2178,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                     maximum_sample_gap_s=max_gap,
                     discovery_cadence_s=sampling["discovery_cadence_s"],
                     time_bounds_s=(supported_start, supported_end),
+                    numeric_backend=backend,
                 )
                 intervals.extend(
                     _uncensor_default_acquisition_boundary(
@@ -2121,6 +2192,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                         segment_end=supported_end,
                         maximum_sample_gap_s=max_gap,
                         explicit_segments=explicit_segments,
+                        numeric_backend=backend,
                     )
                     for candidate in segment_intervals
                 )
@@ -2163,7 +2235,10 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
             continue
         for interval_index, interval in enumerate(clipped):
             midpoint = 0.5 * (interval.start_s + interval.end_s)
-            geometry = evaluate_point_geometry(history, frame_context, earth_point, midpoint, pointing)
+            geometry = evaluate_point_geometry(
+                history, frame_context, earth_point, midpoint, pointing,
+                numeric_backend=backend,
+            )
             metrics: dict[str, Any] = {
                 **_geometry_metrics(geometry),
                 "aperture_duration_s": interval.duration_s,
@@ -2174,7 +2249,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
             base_metrics = dict(metrics)
             line_candidates: list[int] | None = None
             if kind == "sar":
-                mode = _sar_mode(acquisition.get("payload", payload))
+                mode = _sar_mode(acquisition.get("payload", payload), request=request)
                 sar_interval = interval
                 if interval.start_censored or interval.end_censored:
                     # A censored support interval may still contain a complete
@@ -2194,7 +2269,6 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                             end_censored=False,
                         )
                 try:
-                    sar_payload = acquisition.get("payload", payload)
                     sample_times, range_history, gain_history = _sar_range_gain_history(
                         history,
                         frame_context,
@@ -2202,8 +2276,9 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                         pointing,
                         sar_interval.start_s,
                         sar_interval.end_s,
-                        sar_payload,
+                        request,
                         acquisition,
+                        numeric_backend=backend,
                     )
                     sar_geometry = SARPointGeometry(
                         slant_range_m=geometry.range_km * 1000.0,
@@ -2213,7 +2288,9 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                         aperture_start_s=sar_interval.start_s,
                         aperture_end_s=sar_interval.end_s,
                         aperture_angle_span_rad=_aperture_angle(
-                            history, frame_context, earth_point, pointing, sar_interval.start_s, sar_interval.end_s
+                            history, frame_context, earth_point, pointing,
+                            sar_interval.start_s, sar_interval.end_s,
+                            numeric_backend=backend,
                         ),
                         beam_supported=True,
                         complete_aperture=not (sar_interval.start_censored or sar_interval.end_censored),
@@ -2231,15 +2308,17 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                             effective_aperture_angle = min(effective_aperture_angle, beamwidth)
                         slant_azimuth_width = mode.azimuth_resolution_m(effective_aperture_angle)
                         try:
+                            response_times = _sar_aperture_times(history, sar_interval.start_s, sar_interval.end_s)
                             target_ecef, observer_history, line_history = _sar_ecef_aperture_history(
-                                history, frame_context, earth_point, pointing, sample_times
+                                history, frame_context, earth_point, pointing, response_times,
+                                numeric_backend=backend,
                             )
                             ground_response = derive_sar_ground_response(
                                 convention=mode.ground_resolution_convention,
                                 target_ecef_km=target_ecef,
                                 observer_ecef_history_km=observer_history,
                                 line_of_sight_ecef_history=line_history,
-                                aperture_sample_times_s=sample_times,
+                                aperture_sample_times_s=response_times,
                                 slant_range_resolution_m=mode.slant_range_resolution_m,
                                 slant_azimuth_resolution_m=slant_azimuth_width,
                                 resolution_criterion=mode.resolution_criterion,
@@ -2285,6 +2364,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                         minimum_scr_db=_threshold(acquisition, request, "minimum_scr_db"),
                         maximum_resolution_m=_threshold(acquisition, request, "maximum_resolution_m"),
                         ground_response=ground_response,
+                        numeric_backend=backend,
                     )
                     quality_values = quality.to_dict()
                     # Keep the full SAR quality ledger (including response-cell
@@ -2348,6 +2428,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                     payload_data,
                     working_acquisition,
                     request,
+                    numeric_backend=backend,
                 )
                 metrics = _eo_quality_metrics(base_metrics, values)
                 disposition, reason = str(values.get("disposition", "qualifying")), values.get("reason")
@@ -2486,6 +2567,7 @@ def _evaluate_resolved_point(history, frame_context, point, request, refined_sup
                         payload_data,
                         candidate_acquisition,
                         request,
+                        numeric_backend=backend,
                     )
                     extra_metrics = _eo_quality_metrics(base_metrics, values)
                     extra_disposition = str(values.get("disposition", "qualifying"))

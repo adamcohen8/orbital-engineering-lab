@@ -7,6 +7,8 @@ from typing import Any
 
 import numpy as np
 
+from sim.numeric_backend import normalize_numeric_backend
+
 from .models import SimulationScenarioConfig
 from .primitives import _as_dict, _parse_bool, _parse_float, _reject_unknown_fields
 
@@ -38,13 +40,18 @@ def normalize_docking(value: Any) -> dict[str, Any]:
     _reject_unknown_fields(raw, _PATH, {
         "enabled", "probe", "receiver", "max_step_s", "contact_stiffness_n_m",
         "contact_damping_n_s_m", "max_compression_m", "latch", "hard_mate", "commanded",
+        "numeric_backend",
     })
     if not _parse_bool(raw.get("enabled", False), f"{_PATH}.enabled"):
         if set(raw) - {"enabled"}:
             raise ValueError(f"{_PATH} parameters require enabled: true.")
         return {}
 
-    normalized = {"enabled": True, **_positive_fields(
+    numeric_backend = normalize_numeric_backend(
+        raw.get("numeric_backend", "rust"),
+        field_name=f"{_PATH}.numeric_backend",
+    )
+    normalized = {"enabled": True, "numeric_backend": numeric_backend, **_positive_fields(
         raw, _PATH, ("max_step_s", "contact_stiffness_n_m", "max_compression_m"),
     )}
     if _parse_bool(raw.get("commanded", False), f"{_PATH}.commanded"):
@@ -96,6 +103,22 @@ def validate_docking_scenario(cfg: SimulationScenarioConfig) -> None:
     docking = cfg.simulator.docking
     if not docking:
         return
+    if docking.get("numeric_backend", "rust") == "rust":
+        try:
+            import oel_rust_orbit as native
+        except ImportError as exc:
+            raise ValueError(
+                f"{_PATH}.numeric_backend=rust requires the oel_rust_orbit wheel."
+            ) from exc
+        missing = [
+            name for name in ("DockingPairContext", "DockingMatedContext", "docking_mated_lock")
+            if not callable(getattr(native, name, None))
+        ]
+        if missing:
+            raise ValueError(
+                f"{_PATH}.numeric_backend=rust requires an updated oel_rust_orbit wheel; "
+                f"missing kernels: {', '.join(missing)}."
+            )
     simulator = cfg.simulator
     dynamics = simulator.dynamics
     orbit = dynamics.orbit

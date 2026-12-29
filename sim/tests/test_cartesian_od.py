@@ -194,3 +194,245 @@ def test_physical_ephemeris_origin_is_distinct_from_barycenter():
         np.testing.assert_allclose(probe.at(et) - center.at(et), model.propagate(x, 0.0, t), rtol=0, atol=3e-7)
     with pytest.raises(ValueError):
         planetary_endpoint("probe", model, initial, replace(center, name="NAIF:4"))
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_earth_transition_uses_represented_state_and_gm_spans(backend):
+    model = EarthONP(UTC, 120, numeric_backend=backend)
+    state = np.array([7000., 5000., 6000., -5., 4.5, 6.])
+    nominal = np.r_[state, model.context.mu_km3_s2]
+    spacing = np.spacing(np.abs(nominal))
+    offsets = np.r_[np.ones(6), 1024.]
+    # Both requested offsets round to the same endpoints in all seven coordinates.
+    for sign in (-1, 1):
+        np.testing.assert_array_equal(
+            nominal + sign * offsets * spacing, nominal + sign * (offsets + 0.375) * spacing
+        )
+
+    def trial(delta):
+        steps = (offsets + delta) * spacing
+        return model.transition(
+            state, 0, 60, steps=steps[:6],
+            parameters={"mu_km3_s2": steps[6]},
+        )
+
+    exact, rounded = trial(0.), trial(0.375)
+    np.testing.assert_array_equal(rounded.stm, exact.stm)
+    assert np.any(exact.partials["mu_km3_s2"])
+    np.testing.assert_array_equal(rounded.partials["mu_km3_s2"], exact.partials["mu_km3_s2"])
+    with pytest.raises(ValueError, match="not representable"):
+        model.transition(state, 0, 60, parameters={"mu_km3_s2": 1e-24})
+
+
+def test_transition_checks_the_parameter_stored_by_each_perturbed_model(monkeypatch):
+    model = EarthONP(UTC, 120)
+    perturb = model._perturb
+
+    def rounded_model(name, offset):
+        return perturb(name, round(offset))
+
+    monkeypatch.setattr(model, "_perturb", rounded_model)
+    with pytest.raises(ValueError, match="not representable"):
+        model.transition(EARTH, 0, 60, parameters={"mu_km3_s2": 0.25})
+
+
+def test_earth_native_batch_fractional_epoch_and_gm_selection(monkeypatch):
+    from sim import rust_relative_backend
+
+    reference = EarthONP(UTC, 120, step_s=7, numeric_backend="python")
+    expected = reference.transition(EARTH, 1.25, 103.625, parameters={"mu_km3_s2": 0.5})
+    model = EarthONP(UTC, 120, step_s=7)
+    assert model.metadata()["numeric_stage"]["kind"] == "unknown"
+    actual = model.transition(EARTH, 1.25, 103.625, parameters={"mu_km3_s2": 0.5})
+    stage = model.metadata()["numeric_stage"]
+    assert stage["omitted"] and stage["observed"] == ["rust_native_orbit_trial_batch"]
+    assert reference.metadata()["numeric_stage"]["observed"] == ["python"]
+    assert reference._perturb("mu_km3_s2", 0.5).engine.numeric_backend == "python"
+    np.testing.assert_allclose(actual.state, expected.state, rtol=0, atol=2e-9)
+    np.testing.assert_allclose(actual.stm, expected.stm, rtol=1e-7, atol=1e-7)
+    np.testing.assert_allclose(actual.partials["mu_km3_s2"], expected.partials["mu_km3_s2"], rtol=0, atol=2e-9)
+    monkeypatch.setattr(rust_relative_backend, "try_orbit_trial_batch", lambda *a: None)
+    with pytest.raises(RuntimeError, match="orbit_trial_batch_bytes"):
+        model.transition(EARTH, 0, 12)
+    with pytest.raises(ValueError, match="numeric_backend"):
+        EarthONP(UTC, 120, numeric_backend="auto")
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+@pytest.mark.parametrize(
+    "start,step,offsets,sources",
+    [
+        (1.25, 2.5, (0, 5, 7.25, 10, 10, 15, 20), (0, 0, 0, 5, 10, 10, 15)),
+        (0, 0.1, (0.4, 0.8, 1.6), (0, 0, 0)),
+    ],
+)
+def test_batch_earth_reuses_only_exact_prefixes(monkeypatch, backend, start, step, offsets, sources):
+    class IndependentEarth(EarthONP):
+        """Custom dynamics retain the original independent propagation per row."""
+
+    model = EarthONP(UTC, 120, step_s=step, numeric_backend=backend)
+    reference = IndependentEarth(UTC, 120, step_s=step, numeric_backend=backend)
+    prior = CartesianEstimate(model.frame(start), EARTH + np.sqrt(P.diagonal()), P)
+    rows = [
+        CartesianEstimate(model.frame(start + dt), model.propagate(EARTH, start, start + dt), P / 100)
+        for dt in offsets
+    ]
+    calls = []
+    propagate = EarthONP.propagate
+
+    def counted(self, state, start_s, end_s):
+        calls.append((start_s, end_s))
+        return propagate(self, state, start_s, end_s)
+
+    monkeypatch.setattr(EarthONP, "propagate", counted)
+    expected, solution = fit_cartesian(reference, prior, rows)
+    trials = len(calls) // len(rows)
+    assert trials and calls == [(start, start + dt) for dt in offsets] * trials
+    calls.clear()
+    actual, evidence = fit_cartesian(model, prior, rows)
+    assert calls == [(start + t, start + dt) for t, dt in zip(sources, offsets, strict=True)] * trials
+    assert model.metadata() == reference.metadata()
+    assert actual.frame == expected.frame
+    for x, y in ((actual.state, expected.state), (actual.covariance, expected.covariance)):
+        assert x.tobytes() == y.tobytes()
+    for field, value in vars(solution).items():
+        result = getattr(evidence, field)
+        if isinstance(value, np.ndarray):
+            assert result.shape == value.shape and result.dtype == value.dtype
+            assert result.tobytes() == value.tobytes()
+        else:
+            assert result == value
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+@pytest.mark.parametrize("step", [2.5, 0.1])
+def test_fit_earth_fractional_prefix_trials(backend, step):
+    import cProfile
+    import pickle
+
+    class IndependentEarth(EarthONP):
+        pass
+
+    start = 3.25
+    model = EarthONP(UTC, 120, step_s=step, numeric_backend=backend)
+    reference = IndependentEarth(UTC, 120, step_s=step, numeric_backend=backend)
+    prior = CartesianEstimate(model.frame(start), EARTH + np.sqrt(P.diagonal()), P)
+    offsets = (0, 5, 5.25, 5.25, 7.75, 10, 11.2, 15, 20.125)
+    rows = [
+        CartesianEstimate(model.frame(start + dt), model.propagate(EARTH, start, start + dt), P / 100)
+        for dt in offsets
+    ]
+    # Count actual RK4 dispatches without installing a custom engine hook.
+    def measured(dynamics):
+        profiler = cProfile.Profile()
+        result = profiler.runcall(fit_cartesian, dynamics, prior, rows)
+        count = next(s.callcount for s in profiler.getstats() if s.code is OrbitPropagator.propagate.__code__)
+        return result, count
+
+    model = EarthONP(UTC, 120, step_s=step, numeric_backend=backend)
+    assert not model.metadata()["numeric_stage"]["observed"]
+    expected, independent = measured(reference)
+    actual, shared = measured(model)
+    assert 0 < shared < independent // 2
+    assert model.metadata() == reference.metadata()
+    assert pickle.dumps(actual, protocol=5) == pickle.dumps(expected, protocol=5)
+
+
+@pytest.mark.parametrize("hook", ["propagate", "_advance", "_propagate"])
+def test_fractional_earth_fit_preserves_hooks(monkeypatch, hook):
+    from sim.estimation import od_dynamics
+
+    model = EarthONP(UTC, 120, step_s=5)
+    prior = CartesianEstimate(model.frame(0), EARTH, P)
+    times = [13.5, 20.7]
+    rows = [CartesianEstimate(model.frame(t), model.propagate(EARTH, 0, t), P) for t in times]
+    owner = {"propagate": od_dynamics.CartesianDynamics, "_advance": EarthONP, "_propagate": od_dynamics}[hook]
+    original = getattr(owner, hook)
+    calls = []
+
+    def wrapped(*args):
+        calls.append(args)
+        return original(*args)
+
+    monkeypatch.setattr(owner, hook, wrapped)
+    fit_cartesian(model, prior, rows)
+    assert calls and len(calls) % len(rows) == 0
+
+
+@pytest.mark.parametrize("hook", ["propagate", "_propagate"])
+def test_fractional_fit_retains_custom_engine_call_sequence(monkeypatch, hook):
+    model = EarthONP(UTC, 120, step_s=5)
+    prior = CartesianEstimate(model.frame(0), EARTH, P)
+    times = (5, 13.5, 20.7)
+    rows = [CartesianEstimate(model.frame(t), model.propagate(EARTH, 0, t), P) for t in times]
+    original = getattr(OrbitPropagator, hook)
+    calls = []
+
+    def wrapped(self, *args, **kwargs):
+        calls.append(kwargs["t_s"] if "t_s" in kwargs else args[2])
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(OrbitPropagator, hook, wrapped)
+    fit_cartesian(model, prior, rows)
+    trial = [0, 0, 5, 10, 0, 5, 10, 15, 20]
+    assert calls and calls == trial * (len(calls) // len(trial))
+
+
+def test_fractional_earth_fit_checks_only_sampled_radius():
+    model = EarthONP(UTC, 60, step_s=10)
+    # The unsampled 10 s substep lies inside the radius. Both requested
+    # endpoints are outside, so continuing from that step must be allowed.
+    state = np.array([model.radius - 0.55, -100.0, 0.0, 0.098, 10.0, 0.0])
+    predict = model._fit_predictor(state, 0)
+    for t in (18.5, 28.5):
+        assert predict(t).tobytes() == model.propagate(state, 0, t).tobytes()
+    with pytest.raises(ValueError, match="at or inside central body"):
+        model._fit_predictor(state, 0)(10)
+
+
+def test_joint_layout_batched_columns_preserve_sparse_structure():
+    from sim.estimation.od_dynamics import ODTransition
+
+    class SlicedLayout(ODLayout):
+        pass
+
+    model = EarthONP(UTC, 120)
+    layout = ODLayout(("c", "a", "b"), ("mu", "scale", "bias"))
+    sliced = SlicedLayout(layout.spacecraft, layout.shared)
+    columns = np.array([-0.0, 2.0, 0.0, -3.0, 7.0, 0.0])
+    columns.flags.writeable = False
+    row = ODTransition(model.frame(0), model.frame(60), EARTH, np.eye(6), (), {})
+    rows = {
+        "a": replace(row, partials={"bias": columns[::-1], "mu": columns}),
+        "b": replace(row, partials={"mu": np.zeros(6)}),
+        "c": row,
+    }
+    expected = sliced.transition(rows)
+    actual = layout.transition(rows)
+    assert type(actual) is type(expected) and actual.shape == expected.shape
+    for field in ("indices", "indptr", "data"):
+        left, right = getattr(actual, field), getattr(expected, field)
+        assert left.dtype == right.dtype and left.tobytes() == right.tobytes()
+
+    # A length-one column still broadcasts via the original sparse assignment.
+    rows["c"] = replace(row, partials={"scale": np.array([4.0])})
+    np.testing.assert_array_equal(layout.transition(rows).toarray(), sliced.transition(rows).toarray())
+    rows["b"] = replace(row, partials={"unknown": columns})
+    with pytest.raises(ValueError, match="Missing shared parameter"):
+        layout.transition(rows)
+
+
+def test_joint_layout_preserves_custom_block_hooks(monkeypatch):
+    from sim.estimation.od_dynamics import ODTransition
+
+    model = EarthONP(UTC, 120)
+    layout = ODLayout(("a",), ("mu", "clock"))
+    row = ODTransition(model.frame(0), model.frame(60), EARTH, np.eye(6), (), {"mu": np.ones(6)})
+    original = ODLayout.block
+
+    def redirect(self, name):
+        return original(self, "clock" if name == "mu" else name)
+
+    monkeypatch.setattr(ODLayout, "block", redirect)
+    matrix = layout.transition({"a": row})
+    assert matrix[0, 6] == 0 and matrix[0, 7] == 1

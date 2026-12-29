@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
@@ -18,6 +20,7 @@ from sim.rust_tracking_backend import (
     relative_measurement,
     relative_measurement_and_jacobian,
     relative_measurement_and_jacobian_batch,
+    relative_measurement_batch,
 )
 
 native = pytest.importorskip("oel_rust_orbit")
@@ -68,6 +71,20 @@ def test_native_measurement_and_fused_fd_jacobian_match_python(model: str) -> No
     native_pair_measurement, native_jacobian = relative_measurement_and_jacobian(target, observer, model)
     np.testing.assert_allclose(native_pair_measurement, python_measurement, rtol=0.0, atol=2.0e-14)
     np.testing.assert_allclose(native_jacobian, python_jacobian, rtol=0.0, atol=2.0e-12)
+
+
+@pytest.mark.parametrize("model", MODELS)
+def test_native_same_model_batch_matches_python_for_strided_states(model: str) -> None:
+    target, observer = _states()
+    targets = np.stack((target, observer, observer))[::-1]
+    observers = np.stack((observer, target, observer))[::-1]
+    expected = np.stack([
+        _relative_measurement_vector(model, x, obs, numeric_backend="python")
+        for x, obs in zip(targets, observers, strict=True)
+    ])
+    actual = relative_measurement_batch(targets, observers, model)
+    assert actual.shape == expected.shape
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-14)
 
 
 def test_native_zero_range_preserves_reference_degenerate_geometry() -> None:
@@ -209,7 +226,14 @@ def test_knowledge_forwards_configured_backend_to_estimator(backend: str, estima
     assert track.estimator.numeric_backend == backend
 
 
-def test_rust_owner_tracking_preserves_seeded_detection_noise_and_belief() -> None:
+def test_rust_owner_tracking_preserves_seeded_detection_noise_and_belief(monkeypatch) -> None:
+    measurement = Mock(wraps=native.tracking_measurement)
+    fused_name = "tracking_measurement_and_jacobian"
+    if hasattr(native, fused_name + "_bytes"):
+        fused_name += "_bytes"
+    fused = Mock(wraps=getattr(native, fused_name))
+    monkeypatch.setattr(native, "tracking_measurement", measurement)
+    monkeypatch.setattr(native, fused_name, fused)
     observer = _truth(np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]))
     target = _truth(np.array([7001.25, 2.5, -0.75]), np.array([0.012, 7.48, -0.018]))
     python_knowledge = _knowledge("python")
@@ -219,7 +243,9 @@ def test_rust_owner_tracking_preserves_seeded_detection_noise_and_belief() -> No
     python_beliefs: list[np.ndarray | None] = []
     rust_beliefs: list[np.ndarray | None] = []
     for t_s in range(8):
+        before = measurement.call_count, fused.call_count
         python_result = python_knowledge.update(observer, {"target": target}, float(t_s)).get("target")
+        assert (measurement.call_count, fused.call_count) == before
         rust_result = rust_knowledge.update(observer, {"target": target}, float(t_s)).get("target")
         python_snapshot = python_knowledge.measurement_snapshot()
         rust_snapshot = rust_knowledge.measurement_snapshot()
@@ -228,6 +254,7 @@ def test_rust_owner_tracking_preserves_seeded_detection_noise_and_belief() -> No
         python_beliefs.append(None if python_result is None else python_result.state.copy())
         rust_beliefs.append(None if rust_result is None else rust_result.state.copy())
 
+    assert measurement.called and fused.called
     assert python_knowledge.detection_summary() == rust_knowledge.detection_summary()
     assert python_knowledge.consistency_summary()["target"]["measurement_count"] == rust_knowledge.consistency_summary()["target"]["measurement_count"]
     for python_value, rust_value in zip(python_measurements, rust_measurements):
@@ -276,7 +303,9 @@ def test_well_conditioned_relative_ekf_uses_native_joseph_update(monkeypatch) ->
 
     monkeypatch.setattr(estimation_backend, "ekf_update_innovation", counted)
     for index in range(50):
+        before = len(calls)
         expected = python.update(observer, {"target": target}, float(index))["target"]
+        assert len(calls) == before
         actual = rust.update(observer, {"target": target}, float(index))["target"]
         if index < 8:
             np.testing.assert_allclose(actual.state, expected.state, rtol=0.0, atol=3.0e-12)
@@ -286,12 +315,19 @@ def test_well_conditioned_relative_ekf_uses_native_joseph_update(monkeypatch) ->
     assert np.max(np.abs(actual.covariance - expected.covariance)) / np.max(np.diag(expected.covariance)) < 1.0e-4
     assert calls
 
+    calls.clear()
+
     def singular(*_args):
+        calls.append(True)
         raise ValueError("matrix must be positive definite")
 
     monkeypatch.setattr(estimation_backend, "ekf_update_innovation", singular)
     python, rust = knowledge("python"), knowledge("rust")
     for index in range(2):
+        before = len(calls)
         expected = python.update(observer, {"target": target}, float(index))["target"]
+        assert len(calls) == before
         actual = rust.update(observer, {"target": target}, float(index))["target"]
+    assert calls
     np.testing.assert_array_equal(actual.state, expected.state)
+    np.testing.assert_array_equal(actual.covariance, expected.covariance)

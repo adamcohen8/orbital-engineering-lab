@@ -1,6 +1,7 @@
 """Ground knowledge and a separate simulation-to-measurement adapter."""
 
 import heapq
+import math
 from copy import deepcopy
 from dataclasses import asdict
 
@@ -48,6 +49,7 @@ class GroundSegment:
             for oid, p in self.config["priors"].items()
         }
         self.predicted = {}
+        self._prediction_checkpoints = {}
         self.last_tracking = {}
         self.tracking = {}
         self.last_assimilated = {}
@@ -115,6 +117,7 @@ class GroundSegment:
         # Updates replace beliefs and packet rows, so only copy the maps.
         posterior = self.posterior.copy()
         predicted = self.predicted.copy()
+        checkpoints = self._prediction_checkpoints.copy()
         last_tracking = self.last_tracking.copy()
         last_assimilated = self.last_assimilated.copy()
         tracking_by_object = {oid: rows.copy() for oid, rows in self.tracking.items()}
@@ -135,7 +138,16 @@ class GroundSegment:
                 elif epoch < belief.last_update_t_s:
                     status = "older_than_posterior"
                 else:
+                    # A long outage can exceed the prediction budget even though
+                    # we advanced through it. Never seed a delayed update from a
+                    # later prediction or one made before the last update.
+                    if oid in predicted and not self.estimator.within_prediction_budget(belief, epoch):
+                        for saved in reversed((*checkpoints.get(oid, ()), predicted[oid])):
+                            if self.estimator.within_prediction_budget(saved, epoch):
+                                belief = saved
+                                break
                     posterior[oid] = self.estimator.update(belief, p["data"], self.stations[p["station_id"]])
+                    checkpoints.pop(oid, None)
                     predicted.pop(oid, None)
                     last_assimilated[oid] = {
                         "measurement_time_s": epoch,
@@ -170,7 +182,14 @@ class GroundSegment:
         for oid in sorted(self.objects):
             orbit = None
             if oid in posterior:
-                b = self.estimator.predict(predicted.get(oid, posterior[oid]), now)
+                previous = predicted.get(oid, posterior[oid])
+                b = self.estimator.predict(previous, now)
+                # Save the last reachable prediction before each budget crossing.
+                # Keep the previous crossing for delayed packets that predate
+                # the newest checkpoint, independent of display history.
+                saved = checkpoints.get(oid, ())
+                if not self.estimator.within_prediction_budget(saved[-1] if saved else posterior[oid], now):
+                    checkpoints[oid] = (*saved[-1:], previous)
                 predicted[oid] = b
                 epoch = posterior[oid].last_update_t_s
                 orbit = {
@@ -204,6 +223,7 @@ class GroundSegment:
             states[oid] = {"orbit": orbit, "telemetry": telemetry, "tracking": tracking}
         snapshot = {"time_s": now, "contacts": deepcopy(contacts or {}), "objects": states, "packets": audits}
         self.posterior, self.predicted = posterior, predicted
+        self._prediction_checkpoints = checkpoints
         self.last_tracking, self.last_assimilated = last_tracking, last_assimilated
         self.tracking, self.telemetry = tracking_by_object, telemetry_by_object
         self.time_s = now
@@ -227,6 +247,20 @@ class GroundSegment:
 
     def retain_from(self, time_s):
         self.history = [r for r in self.history if r["time_s"] >= time_s]
+
+
+def _outages_by_station(outages):
+    """Group normalized rows for this epoch, retaining the original order per site."""
+    if type(outages) is not list or not outages:
+        return None
+    grouped = {}
+    for row in outages:
+        # Direct callers may supply nonstandard IDs. Preserve the sequential
+        # equality check in that case, including for unhashable values.
+        if type(row) is not dict or type(row.get("station_id")) is not str:
+            return None
+        grouped.setdefault(row["station_id"], []).append(row)
+    return grouped
 
 
 class SimulatedGroundSegment:
@@ -291,9 +325,17 @@ class SimulatedGroundSegment:
         )
         contacts = {}
         tracking_stations = []
+        # The receiver calendar is mutable between steps. Build an ephemeral
+        # index once per network epoch instead of scanning it for every site.
+        grouped = None
+        if len(self.ground.stations) > 1:
+            grouped = _outages_by_station(self.ground.config.get("outages"))
         for station in self.stations:
             disabled = set()
-            for outage in self.ground.config["outages"]:
+            outages = self.ground.config["outages"]
+            if grouped is not None and type(station.id) is str:
+                outages = grouped.get(station.id, ())
+            for outage in outages:
                 if outage["station_id"] == station.id and outage["start_s"] <= time_s < outage["end_s"]:
                     disabled.update(outage["services"])
             targets = {}
@@ -339,6 +381,11 @@ class SimulatedGroundSegment:
                             self._queue(sid, oid, "telemetry", time_s, data)
             self.last_telemetry = time_s
         packets = []
-        while self.pending and self.pending[0][0] <= time_s:
-            packets.append(heapq.heappop(self.pending)[2])
+        # A grid time plus latency can round one ULP above the independently
+        # computed arrival sample (e.g. 12 * 0.1 + 0.1 versus 13 * 0.1).
+        latest = math.nextafter(time_s, math.inf)
+        while self.pending and self.pending[0][0] <= latest:
+            packet = heapq.heappop(self.pending)[2]
+            packet["received_time_s"] = min(packet["received_time_s"], time_s)
+            packets.append(packet)
         return self.ground.advance(time_s, packets=packets, contacts=contacts)

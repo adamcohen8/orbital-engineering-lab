@@ -19,6 +19,7 @@ from sim.analysis.mission_scheduling import (
     MissionSchedulingResult,
     ObservationDelivery,
     ScheduledActivity,
+    _parse_json_bytes,
     replay_mission_schedule,
     solve_mission_schedule,
     verify_mission_scheduling_artifacts,
@@ -72,8 +73,8 @@ __all__ = [
 
 def _read_json_object(path: Path) -> dict[str, Any]:
     try:
-        value = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+        value = _parse_json_bytes(path.read_bytes(), str(path))
+    except OSError as exc:
         raise MissionSchedulingError(f"Could not read JSON object {path}: {exc}") from exc
     if not isinstance(value, dict):
         raise MissionSchedulingError(f"Expected a JSON object in {path}.")

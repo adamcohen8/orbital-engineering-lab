@@ -149,7 +149,7 @@ def project_relative_state(chief, deputy, joint_covariance, *, frame="RIC"):
             chief_rv = x[:6]
             if np.linalg.norm(np.cross(chief_rv[:3], chief_rv[3:6])) < 1e-12:
                 raise ValueError("Undefined chief orbit normal")
-            return eci_relative_to_ric_rect(x[6:], chief_rv, numeric_backend="python")
+            return eci_relative_to_ric_rect(x[6:], chief_rv)
 
         value = transform(state)
         # Position and velocity use different scales.  The steps are large

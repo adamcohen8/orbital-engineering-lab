@@ -103,3 +103,16 @@ def test_stage_profile_samples_onp_times(monkeypatch):
     )
     PropertyArc(m, [0.0, 10.0]).predict(0.1, 0.1)
     np.testing.assert_allclose(received, [(0.0, 1e-11), (5.0, 2e-11), (5.0, 2e-11), (10.0, 3e-11)], rtol=1e-10, atol=0)
+
+
+@pytest.mark.parametrize("changing", [False, True])
+def test_property_arc_stage_and_reference_parity(changing):
+    model = _model()
+    if changing:
+        model["density_profile"] = [dict(time_s=0., multiplier=1.), dict(time_s=31., multiplier=2.)]
+    native = PropertyArc(model, [0., 30., 100.])
+    reference = PropertyArc(model, [0., 30., 100.], numeric_backend="python")
+    assert native.numeric_stage()["kind"] == "unknown"
+    np.testing.assert_allclose(native.predict(.01, .01), reference.predict(.01, .01), rtol=0., atol=2.e-9)
+    assert native.numeric_stage()["kind"] == ("mixed" if changing else "rust")
+    assert reference.numeric_stage()["kind"] == "reference"

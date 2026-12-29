@@ -4,7 +4,7 @@
 boundary for stochastic force and tracking-state models. It does not replace
 the OEL propagator or filter. `ProcessNoiseModel.discrete_covariance` delegates
 continuous-to-discrete integration to the maintained
-`AugmentedONPDynamics.discrete_noise` Van Loan owner.
+`sim.estimation.augmented_dynamics.discrete_noise` function.
 
 ## Physical sources
 
@@ -19,7 +19,8 @@ spectral-density model and units. Supported kinds are:
 Each component may be white, random-walk or first-order Gauss–Markov. A
 `ProcessNoiseModel` assembles all component blocks and named full cross terms,
 validates the continuous spectral density, and returns the discrete covariance
-from the maintained Van Loan implementation. The state and channel names are
+from the Rust integration of the local covariance equation. Use
+`numeric_backend="python"` for the independent SciPy Van Loan calculation. The state and channel names are
 explicit; an unknown center, state ordering or force owner is rejected.
 
 ## Calibration protocol

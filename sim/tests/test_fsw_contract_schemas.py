@@ -12,8 +12,12 @@ from sim.flight_software.contracts import (
     FrameId,
     GyroMeasurement,
     IdealWrenchCommand,
+    InputEvent,
+    InputKind,
     PacketId,
+    Quality,
     ReactionWheelTorqueCommand,
+    StarTrackerMeasurement,
     ValidityInterval,
 )
 
@@ -31,6 +35,41 @@ def test_contracts_enforce_units_shapes_ranges_and_identity() -> None:
         ReactionWheelTorqueCommand(())
     with pytest.raises(ValueError, match="unsigned 64-bit"):
         PacketId("sensor", "boot", 2**64)
+
+
+def test_vector_validation_preserves_coercion_and_error_order() -> None:
+    class InvalidSample(float):
+        def __float__(self) -> float:
+            return float("nan")
+
+    with pytest.raises(ValueError, match=r"^angular_rate_rad_s\[1\] must be finite$"):
+        GyroMeasurement((0.0, InvalidSample(1.0), 2.0))
+    # Component conversion still precedes the shape check for malformed commands.
+    with pytest.raises(ValueError, match=r"^torque_n_m\[1\] must be finite$"):
+        IdealWrenchCommand((1.0, 0.0, 0.0), (0.0, float("inf")))  # type: ignore[arg-type]
+    with pytest.raises(ValueError, match=r"^quat_sensor_from_inertial must be scalar-first and normalized"):
+        StarTrackerMeasurement((1.0, 1.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize(("kind", "expected"), [
+    (InputKind.MEASUREMENT, "MeasurementEvent"),
+    (InputKind.PILOT_INPUT, "PilotInputPayload"),
+    (InputKind.GROUND_COMMAND, "GroundCommandPayload"),
+    (InputKind.ACTUATOR_RECEIPT, "ActuatorCommandReceipt"),
+    (InputKind.ACTUATOR_TELEMETRY, "ActuatorTelemetryPayload"),
+    (InputKind.MODELED_FAULT_INDICATION, "ModeledFaultIndicationPayload"),
+])
+def test_input_event_rejects_mismatched_payload(kind: InputKind, expected: str) -> None:
+    with pytest.raises(TypeError, match=f"^{kind.value} event payload must be {expected}$"):
+        InputEvent(PacketId("sensor", "boot", 0), kind, _time(), _time(), Quality(), object())
+
+
+def test_input_event_allows_open_payloads_but_requires_enum_kind() -> None:
+    packet = PacketId("link", "boot", 0)
+    event = InputEvent(packet, InputKind.CROSSLINK, _time(), _time(), Quality(), b"message")
+    assert event.payload == b"message"
+    with pytest.raises(TypeError, match="^kind must be InputKind$"):
+        InputEvent(packet, "crosslink", _time(), _time(), Quality(), b"message")  # type: ignore[arg-type]
 
 
 def test_covariance_must_be_symmetric_positive_semidefinite() -> None:

@@ -365,7 +365,7 @@ def _next_steps(*, failed: list[dict[str, Any]], warnings: list[dict[str, Any]])
     if any(row["check_id"] == "bounded_operation_ledger" for row in warnings):
         steps.append("Configure a host-private OEL_MCP_OPERATION_LEDGER_ROOT outside authorized data roots for bounded effects.")
     if any(row["check_id"] == "pro_entitlements" for row in warnings):
-        steps.append("Install and validate the required offline Pro license before using entitled tools.")
+        steps.append("Check the active deployment profile and operator permissions for the requested tools.")
     return steps
 
 

@@ -218,12 +218,18 @@ def render_summary_outputs(context: PlotOutputContext) -> dict[str, str]:
             out["estimation_error_components"] = str(p)
 
     if "knowledge_filtering" in figure_ids:
+        from sim.reporting.single_run_payload import knowledge_measurement_models
+
+        models = knowledge_measurement_models(cfg, knowledge_measurement_hist or {})
         p = outdir / "knowledge_filtering.png"
         plot_knowledge_filtering(
             t_s=t_s,
             truth_by_object=truth_hist,
             knowledge_by_observer=knowledge_hist,
-            knowledge_measurements_by_observer=knowledge_measurement_hist or {},
+            knowledge_measurements_by_observer={
+                obs: by_target for obs, by_target in (knowledge_measurement_hist or {}).items()
+                if models.get(obs) == "state"
+            },
             out_path=p if save_enabled else None,
             show=show,
             close=close,
@@ -238,6 +244,7 @@ def render_summary_outputs(context: PlotOutputContext) -> dict[str, str]:
             t_s=t_s,
             truth_by_object=truth_hist,
             knowledge_by_observer=knowledge_hist,
+            knowledge_measurements_by_observer=knowledge_measurement_hist,
             out_path=p if save_enabled else None,
             show=show,
             close=close,

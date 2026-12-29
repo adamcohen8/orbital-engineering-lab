@@ -392,6 +392,9 @@ class ProConstellationOptimizationProblem:
                 "Exhaustive search requires max_evaluations to cover every valid generated candidate."
             )
         public_problem = _validated_public_problem(result, selected[0])
+        # Multiplicity and work bounds depend on the individual design.
+        for spec in selected[1:]:
+            _validated_public_problem(result, spec)
         # Canonicalize the optional selection without changing older public
         # evaluation payload spelling or normalized default evidence.
         propagation = result.public_evaluation["propagation"]
@@ -727,10 +730,9 @@ def validate_problem(
 ) -> ProConstellationOptimizationProblem:
     """Normalize and resource-check a problem without requiring an entitlement."""
 
-    return (
-        value
-        if isinstance(value, ProConstellationOptimizationProblem)
-        else ProConstellationOptimizationProblem.from_mapping(value)
+    # Frozen problem instances still contain mutable nested mappings.
+    return ProConstellationOptimizationProblem.from_mapping(
+        value.to_dict() if isinstance(value, ProConstellationOptimizationProblem) else value
     )
 
 

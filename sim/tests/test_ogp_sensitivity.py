@@ -129,6 +129,17 @@ def test_transport_preserves_joint_information(context):
     assert context.transport(zero, 0)["rank"] == 0
 
 
+def test_transport_keeps_fixed_axes_deterministic(context):
+    jac = np.vstack([context.sample(t)["jacobian"] for t in (0, 60)])
+    for fixed in range(7):
+        cov = COV * 2.0**-24
+        cov[fixed, :] = cov[:, fixed] = 0.0
+        packet = context.covariance_input(cov, source_id="fixed-axis")
+        joint = context.transport(packet, 0, 60)
+        assert joint["rank"] <= joint["input_rank"] == 6
+        np.testing.assert_allclose(joint["joint"], jac @ cov @ jac.T, rtol=1e-10, atol=1e-30)
+
+
 def test_refuse_covariance_and_basis_mismatches(context):
     packet = context.covariance_input(COV, source_id="fixture")
     for k, bad in [

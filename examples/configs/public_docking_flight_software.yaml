@@ -22,7 +22,7 @@ objects:
       attitude_quat_bn: [1, 0, 0, 0]
       angular_rate_body_rad_s: [0.006, 0.004, 0.0]
     knowledge:
-      numeric_backend: python
+      numeric_backend: rust
     flight_software:
       module: sim.flight_software.docking_example
       class_name: CooperativeDockingStack
@@ -46,7 +46,7 @@ objects:
       velocity_eci_km_s: [0, 7.5, 0]
       attitude_quat_bn: [0.04997916927067833, 0.9987502603949663, 0, 0]
     knowledge:
-      numeric_backend: python
+      numeric_backend: rust
     flight_software:
       module: sim.flight_software.docking_example
       class_name: CooperativeDockingStack
@@ -62,16 +62,17 @@ simulator:
     orbit:
       model: two_body
       integrator: rk4
-      numeric_backend: python
+      numeric_backend: rust
     attitude:
       enabled: true
-      numeric_backend: python
+      numeric_backend: rust
     rocket:
-      numeric_backend: python
+      numeric_backend: rust
     reentry:
-      numeric_backend: python
+      numeric_backend: rust
   docking:
     enabled: true
+    numeric_backend: rust
     probe:
       object_id: chaser
       offset_body_m: [0, 0, 0.5]

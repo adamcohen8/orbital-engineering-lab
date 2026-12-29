@@ -36,6 +36,31 @@ def test_invalid_geometry_fails(state, sun, c):
         ecom2_acceleration(state, sun, c)
 
 
+def test_ecom2_shadow_axis_needs_no_transverse_direction_only_in_full_umbra():
+    sun = np.array([149597870.7, 0.0, 0.0])
+    force = ECOM2Radiation((-1.2e-10, 2e-12, -3e-12, 4e-12, 5e-12, -6e-12, 7e-12))
+    ctx = OrbitContext(398600.4418, 1.0)
+    prop = OrbitPropagator(plugins=[force], numeric_backend="rust")
+    state = np.array([-28000.0, 0.0, 0.0, 0.0, -3.8, 0.0])
+    env = {"sun_pos_eci_km": sun}
+    *_, stage, context = make_plan(prop, state, 0.0, env, ctx)
+
+    def native(x):
+        return context.acceleration(x.tolist(), stage(0.0, x), [0.0] * 3)
+
+    np.testing.assert_array_equal(force(0.0, state, env, ctx), np.zeros(3))
+    central = [ctx.mu_km3_s2 / 28000.0**2, 0.0, 0.0]
+    np.testing.assert_allclose(native(state), central, atol=2e-19, rtol=0)
+
+    # Daylight and an annular eclipse still require the missing Y axis.
+    for x in (28000.0, -2000000.0):
+        state[0] = x
+        with pytest.raises(ValueError, match="singular"):
+            force(0.0, state, env, ctx)
+        with pytest.raises(ValueError, match="singular"):
+            native(state)
+
+
 def test_sun_only_resolution_ignores_unneeded_moon_history():
     state = np.array([26000.0, 1000.0, 1000.0, 0.0, 2.7, 2.4])
     sun = np.array([1.4e8, 2e7, -1e7])

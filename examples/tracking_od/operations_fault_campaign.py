@@ -82,7 +82,7 @@ def _drag_model_problem() -> dict[str, Any]:
     scene["simulator"].update(duration_s=360.0, initial_jd_utc=2459580.5)
     scene["simulator"]["dynamics"]["attitude"]["enabled"] = False
     scene["simulator"]["dynamics"]["orbit"].update(
-        numeric_backend="python", drag=True, drag_frame_model="simple"
+        numeric_backend="rust", drag=True, drag_frame_model="simple"
     )
     # A fixed density keeps the case deterministic while still exercising the
     # maintained drag plugin and the full ONP force-input path.

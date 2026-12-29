@@ -7,13 +7,14 @@ estimated state.  They deliberately do not inspect simulator truth.
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from math import isfinite
 
 import numpy as np
 
-from sim.control.orbit.hcw_transfer import propagate_hcw_relative_state, solve_hcw_position_rendezvous
+from sim.control.orbit.hcw_transfer import _solve_hcw_waypoint_transfer, propagate_hcw_relative_state
 from sim.flight_software.contracts import (
     ActuatorCommandReceipt,
     ActuatorTelemetryPayload,
@@ -119,9 +120,15 @@ class StackHealthManager:
         self._seen_packet_ids: set[PacketId] = set()
         self._seen_packet_order: deque[PacketId] = deque()
 
-    def update(self, now: ClockTag, events: tuple[InputEvent, ...]) -> HealthAssessment:
+    def update(
+        self,
+        now: ClockTag,
+        events: tuple[InputEvent, ...],
+        *,
+        navigation_faults: tuple[tuple[str, str], ...] = (),
+    ) -> HealthAssessment:
         for event in events:
-            if event.packet_id in self._seen_packet_ids:
+            if event.has_invalid_envelope or event.packet_id in self._seen_packet_ids:
                 continue
             self._seen_packet_ids.add(event.packet_id)
             self._seen_packet_order.append(event.packet_id)
@@ -164,6 +171,12 @@ class StackHealthManager:
                     self._saturations[payload.actuator_id] = 0
                     if self._faults.get(payload.actuator_id) == "persistent_saturation":
                         self._clear_started.setdefault(payload.actuator_id, now)
+        # A late clear rejected by navigation, or telemetry ending a
+        # saturation episode, cannot clear a still-asserted modeled fault.
+        # Require a fresh clear dwell before selecting the primary again.
+        for component, code in navigation_faults:
+            self._faults[component] = code
+            self._clear_started.pop(component, None)
         for component, started in tuple(self._clear_started.items()):
             if elapsed_seconds(started, now) < self.config.clear_dwell_s:
                 continue
@@ -413,11 +426,26 @@ class ResourceMonitor:
         return _same_clock_domain(previous, sample_time) and sample_time.ticks >= previous.ticks
 
 
+def _indexable_command_clock(tag: ClockTag | None) -> bool:
+    # Use integer ordering only for plain frozen clock records. The product
+    # in elapsed_seconds cannot overflow for these ticks and periods. Keep
+    # unusual numeric types and arbitrary-precision clocks on the scalar path.
+    return (
+        type(tag) is ClockTag
+        and type(tag.clock_id) is str
+        and type(tag.reset_counter) is int
+        and type(tag.ticks) is int and 0 <= tag.ticks < 2**64
+        and type(tag.tick_period_ns) is int and 0 < tag.tick_period_ns < 2**64
+    )
+
+
 class OnboardCommandService:
     """Stored-command service with deterministic due-time release and deduplication."""
 
     def __init__(self) -> None:
         self._pending: dict[str, GroundCommandPayload] = {}
+        # Derived only from a validated single-domain queue, earliest last.
+        self._release_order: list[tuple[ClockTag, str]] = []
         self._completed: set[str] = set()
         self._rejected: set[str] = set()
 
@@ -427,6 +455,8 @@ class OnboardCommandService:
         due: list[GroundCommandPayload] = []
         for event in events:
             if event.kind is not InputKind.GROUND_COMMAND or not isinstance(event.payload, GroundCommandPayload):
+                continue
+            if event.has_invalid_envelope:
                 continue
             command = event.payload
             if (
@@ -444,7 +474,24 @@ class OnboardCommandService:
                 due.append(command)
                 self._completed.add(command.command_id)
             else:
+                self._release_order.clear()
                 self._pending[command.command_id] = command
+
+        if not self._pending:
+            return tuple(due)
+        order = self._release_order
+        if order and _indexable_command_clock(now) and _same_clock_domain(now, order[-1][0]):
+            # Immediate events precede stored commands. Even after a skipped
+            # invocation, release ALL overdue commands in command-ID order.
+            ready = []
+            while order and order[-1][0].ticks <= now.ticks:
+                ready.append(order.pop()[1])
+            for command_id in sorted(ready):
+                due.append(self._pending.pop(command_id))
+                self._completed.add(command_id)
+            return tuple(due)
+
+        order.clear()
         for command_id, command in sorted(tuple(self._pending.items())):
             if command.execute_at is not None and (
                 command.execute_at.validity is TimeValidity.INVALID or not _same_clock_domain(now, command.execute_at)
@@ -455,6 +502,21 @@ class OnboardCommandService:
                 due.append(command)
                 self._completed.add(command_id)
                 del self._pending[command_id]
+
+        if self._pending and _indexable_command_clock(now):
+            # Preserve the insertion-order winner for equal-time release
+            # requests (the clock tags can have different validity flags).
+            schedule = []
+            for command_id, command in self._pending.items():
+                if type(command_id) is not str or type(command) is not GroundCommandPayload:
+                    break
+                tag = command.execute_at
+                if tag is None or not _indexable_command_clock(tag):
+                    break
+                schedule.append((tag, command_id))
+            else:
+                schedule.sort(key=lambda item: item[0].ticks)
+                order.extend(reversed(schedule))
         return tuple(due)
 
     @property
@@ -465,6 +527,8 @@ class OnboardCommandService:
     def next_release_at(self) -> ClockTag | None:
         """Return the earliest exact execution boundary for stored commands."""
 
+        if self._release_order:
+            return self._release_order[-1][0]
         pending = [command.execute_at for command in self._pending.values() if command.execute_at is not None]
         if not pending:
             return None
@@ -488,6 +552,7 @@ class OnboardCommandService:
         from sim.flight_software.schemas import from_primitive
         pending = [from_primitive(GroundCommandPayload, value) for value in list(state.get("pending", []))]
         self._pending = {command.command_id: command for command in pending}
+        self._release_order = []
         self._completed = {str(value) for value in list(state.get("completed", []))}
         self._rejected = {str(value) for value in list(state.get("rejected", []))}
 
@@ -520,7 +585,7 @@ class AdcsModeConfig:
 @dataclass(frozen=True, slots=True)
 class MomentumUnloadConfig:
     wheel_actuator_id: str = "attitude"
-    torquer_actuator_id: str = "momentum_dump"
+    torquer_actuator_id: str | None = "momentum_dump"  # None monitors storage without unloading.
     start_fraction: float = 0.8
     stop_fraction: float = 0.55
     wheel_max_momentum_n_m_s: tuple[float, ...] = (1.0, 1.0, 1.0)
@@ -580,7 +645,7 @@ class AdcsModeManager:
             for event in events:
                 if event.kind is not InputKind.ACTUATOR_TELEMETRY or not isinstance(
                     event.payload, ActuatorTelemetryPayload
-                ) or event.payload.actuator_id != self.config.wheel_actuator_id:
+                ) or event.payload.actuator_id != self.config.wheel_actuator_id or event.has_invalid_envelope:
                     continue
                 fields = {field.name: field.value for field in event.payload.fields}
                 values = []
@@ -606,7 +671,11 @@ class AdcsModeManager:
             self.mode = AdcsOperationalMode.DEGRADED
         elif not navigation_valid:
             self.mode = AdcsOperationalMode.COARSE_SUN
-        elif self.config is not None and self._wheel_momentum is not None:
+        elif (
+            self.config is not None
+            and self.config.torquer_actuator_id is not None
+            and self._wheel_momentum is not None
+        ):
             fraction = self.momentum_fraction
             if fraction >= self.config.start_fraction or (
                 self.mode is AdcsOperationalMode.MOMENTUM_UNLOAD and fraction > self.config.stop_fraction
@@ -629,6 +698,7 @@ class AdcsModeManager:
         if (
             self.mode is not AdcsOperationalMode.MOMENTUM_UNLOAD
             or self.config is None
+            or self.config.torquer_actuator_id is None
             or self._wheel_momentum is None
             or magnetic_field_body_t is None
         ):
@@ -770,6 +840,18 @@ class ConjunctionAvoidancePlanner:
         *,
         completed_plan_ids: frozenset[str] = frozenset(),
     ) -> ManeuverPlan | None:
+        return self._assess_tracks(
+            now, solution, lambda _: mean_motion_rad_s, completed_plan_ids=completed_plan_ids
+        )
+
+    def _assess_tracks(
+        self,
+        now: ClockTag,
+        solution: OrbitNavigationSolution,
+        mean_motion_for_track: Callable[[RelativeStateEstimateSI], float],
+        *,
+        completed_plan_ids: frozenset[str],
+    ) -> ManeuverPlan | None:
         if not self.config.enabled:
             self.active_plan = None
             return None
@@ -778,7 +860,7 @@ class ConjunctionAvoidancePlanner:
             state = np.concatenate((np.asarray(track.position_m), np.asarray(track.velocity_m_s))) / 1000.0
             tca, closest_state = _closest_hcw_approach(
                 state,
-                mean_motion_rad_s,
+                mean_motion_for_track(track),
                 self.config.prediction_horizon_s,
             )
             closest = closest_state[:3] * 1000.0
@@ -880,15 +962,22 @@ class HcwManeuverPlanner:
     ) -> ManeuverPlan | None:
         if not self.config.enabled:
             return None
+        plan = self._solve(now, track, mean_motion_rad_s, f"hcw-{self._sequence}", now)
+        self._sequence += 1
+        return plan
+
+    def _solve(
+        self,
+        now: ClockTag,
+        track: RelativeStateEstimateSI,
+        mean_motion_rad_s: float,
+        plan_id: str,
+        created_at: ClockTag,
+    ) -> ManeuverPlan:
         state_km = np.concatenate((np.asarray(track.position_m), np.asarray(track.velocity_m_s))) / 1000.0
-        # Shift the origin to the requested terminal waypoint, preserving the
-        # target-frame velocity convention.
-        state_km[:3] -= np.asarray(self.config.target_position_ric_m) / 1000.0
-        solution = solve_hcw_position_rendezvous(
-            state_km,
-            np.zeros(3),
-            mean_motion_rad_s,
-            self.config.transfer_time_s,
+        waypoint_km = np.asarray(self.config.target_position_ric_m) / 1000.0
+        solution = _solve_hcw_waypoint_transfer(
+            state_km, mean_motion_rad_s, self.config.transfer_time_s, waypoint_km,
         )
         delta_v = solution.required_delta_v_ric_km_s * 1000.0
         magnitude = float(np.linalg.norm(delta_v))
@@ -901,18 +990,16 @@ class HcwManeuverPlanner:
             mean_motion_rad_s,
             self.config.transfer_time_s,
         )
-        plan = ManeuverPlan(
-            f"hcw-{self._sequence}",
+        return ManeuverPlan(
+            plan_id,
             track.target_id,
-            now,
+            created_at,
             now,
             tuple(float(value) for value in delta_v),
-            float(np.linalg.norm(bounded_terminal[:3]) * 1000.0),
+            float(np.linalg.norm(bounded_terminal[:3] - waypoint_km) * 1000.0),
             self.config.transfer_time_s,
             "autonomous_hcw_waypoint",
         )
-        self._sequence += 1
-        return plan
 
 
 def resource_telemetry(state: ResourceState) -> tuple[TelemetryField, ...]:

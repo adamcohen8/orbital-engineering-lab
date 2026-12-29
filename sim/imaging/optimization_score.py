@@ -24,6 +24,7 @@ from functools import reduce
 from typing import Any
 
 from sim.analysis.healpix import wgs84_points_to_healpix_nested
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
 
 FLEET_SCORE_CONTRACT = "oel.imaging.optimization-score.v1"
 _TIME_EPS = 0.0
@@ -346,6 +347,7 @@ def _weighted_sweep(
     *,
     domain_start: float,
     domain_end: float,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[int, int, int, list[dict[str, Any]], list[dict[str, Any]]]:
     """Sweep weighted coverage at exact interval endpoints.
 
@@ -356,6 +358,7 @@ def _weighted_sweep(
     """
 
     weights, total = _integer_weights(tuple(float(cells[cell_id]["weight"]) for cell_id in selected_ids))
+    backend = normalize_numeric_backend(numeric_backend)
     weight_by_cell = dict(zip(selected_ids, weights))
     known_events: dict[float, list[int]] = {}
     possible_events: dict[float, list[int]] = {}
@@ -363,7 +366,11 @@ def _weighted_sweep(
     for cell_id in selected_ids:
         weight = weight_by_cell[cell_id]
         for key, target in (("known", known_events), ("possible", possible_events)):
-            for left, right in coverage[cell_id][key]:
+            # Coverage ledgers are normally already normalized by
+            # ``_cell_coverage``.  Normalize again at this numeric boundary so
+            # callers supplying a hand-built ledger cannot count overlapping
+            # possible spans twice for the same cell.
+            for left, right in _merge_intervals(coverage[cell_id][key]):
                 left = max(domain_start, left)
                 right = min(domain_end, right)
                 if right < left - _TIME_EPS:
@@ -428,6 +435,46 @@ def _weighted_sweep(
         for row in rows
         if row["_lower_num"] == lower or row["_upper_num"] == upper
     ]
+    if backend == "rust":
+        from importlib import import_module
+
+        native = getattr(import_module("oel_rust_orbit"), "imaging_weighted_sweep", None)
+        if native is None:
+            raise RuntimeError(
+                "Rust imaging kernel imaging_weighted_sweep is unavailable; "
+                "install a wheel that includes imaging kernels"
+            )
+        known_rows = [
+            [
+                float(value)
+                for interval in _merge_intervals(coverage[cell_id]["known"])
+                for value in interval
+            ]
+            for cell_id in selected_ids
+        ]
+        possible_rows = [
+            [
+                float(value)
+                for interval in _merge_intervals(coverage[cell_id]["possible"])
+                for value in interval
+            ]
+            for cell_id in selected_ids
+        ]
+        native_values = native(
+            [str(value) for value in weights],
+            known_rows,
+            possible_rows,
+            float(domain_start),
+            float(domain_end),
+        )
+        if len(native_values) != 3:
+            raise FleetScoreError("Rust weighted sweep returned an unexpected numerator count")
+        native_result = tuple(int(value) for value in native_values)
+        if native_result != (lower, upper, total):
+            raise FleetScoreError(
+                "Rust weighted sweep disagreed with the independent interval witness sweep"
+            )
+        lower, upper, total = native_result
     return lower, upper, total, rows, limiting
 
 
@@ -590,6 +637,7 @@ def score_fleet(
     required_fraction: float,
     selector: str = "same_cells",
     cell_ids: Sequence[str] | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     """Score a fleet against an exact continuous rolling-window objective.
 
@@ -599,6 +647,7 @@ def score_fleet(
     those bounds straddle the requested fraction.
     """
 
+    backend = normalize_numeric_backend(numeric_backend)
     raw_members = _sequence(members, "members")
     if not raw_members:
         raise FleetScoreError("members must contain at least one member.")
@@ -758,6 +807,7 @@ def score_fleet(
         selected_ids,
         domain_start=domain_start,
         domain_end=domain_end,
+        numeric_backend=backend,
     )
     every_lower = _ratio_float(every_lower_num, every_total)
     every_upper = _ratio_float(every_upper_num, every_total)
@@ -820,6 +870,7 @@ def score_fleet_point(
     window_s: float,
     required_fraction: float = 1.0,
     selector: str = "same_cells",
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     """Score the exact common grid cell containing a latitude/longitude.
 
@@ -885,7 +936,14 @@ def score_fleet_point(
             "lower_fraction": None,
             "upper_fraction": None,
         }
-    result = score_fleet(members, window_s=window_s, required_fraction=required_fraction, selector=selector, cell_ids=[selected_id])
+    result = score_fleet(
+        members,
+        window_s=window_s,
+        required_fraction=required_fraction,
+        selector=selector,
+        cell_ids=[selected_id],
+        numeric_backend=numeric_backend,
+    )
     result["query"] = {
         "latitude_deg": lat,
         "longitude_deg": lon,
@@ -902,10 +960,17 @@ def score_fleet_map(
     window_s: float,
     required_fraction: float,
     selector: str = "same_cells",
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     """Return the full-cell score used by a map renderer."""
 
-    return score_fleet(members, window_s=window_s, required_fraction=required_fraction, selector=selector)
+    return score_fleet(
+        members,
+        window_s=window_s,
+        required_fraction=required_fraction,
+        selector=selector,
+        numeric_backend=numeric_backend,
+    )
 
 
 __all__ = [

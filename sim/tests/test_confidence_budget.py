@@ -139,6 +139,35 @@ def test_replicated_paired_effect_has_confidence_interval_and_convergence():
     assert sampled["factors"]["x"]["total_effect_ci95"] is not None
 
 
+def test_interleaved_replicates_preserve_partial_and_constant_samples():
+    plan = make_budget_plan(
+        "replicates on a fixed model slice",
+        [
+            dict(id="x", units="1", source="fixture", levels=[0, 1]),
+            dict(id="model", kind="model", units="1", source="fixture", levels=[0, 1]),
+        ],
+        [dict(id="metric", units="m")],
+        replicates=5,
+    )
+    # Replicate 0 has only off-baseline evidence. Replicates 2 and 4
+    # contribute to pooled variance but cannot supply effect estimates.
+    samples = [
+        (3, 1, 0, 6), (1, 0, 0, 1), (2, 0, 0, 4), (4, 1, 0, 7),
+        (0, 0, 1, 100), (3, 0, 0, 3), (1, 1, 0, 3), (2, 1, 0, 4),
+    ]
+    rows = [
+        dict(case_id=f"case-{i}", replicate=r, inputs=dict(x=x, model=m), outputs=dict(metric=v))
+        for i, (r, x, m, v) in enumerate(samples)
+    ]
+    sampled = evaluate_budget(plan, rows)["outputs"]["metric"]["sampled_variance"]
+    assert sampled["case_count"] == 7
+    assert sampled["replicate_count"] == 4
+    assert sampled["total_variance"] == 24 / 7
+    assert sampled["factors"]["x"]["replicate_estimates"] == 2
+    assert sampled["factors"]["x"]["first_order_ci95"] == [1.0, 1.0]
+    assert sampled["factors"]["x"]["total_effect_ci95"] == [1.0, 1.0]
+
+
 def test_declared_correlation_is_reported_and_not_pooled():
     plan = make_budget_plan(
         "correlated budget",

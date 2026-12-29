@@ -14,6 +14,7 @@ from typing import Any, Callable, Mapping
 from integrations.oel_mcp.contracts import ToolContract, object_schema
 from integrations.oel_mcp.pro_registry_types import PRO_EXECUTION_PROFILES, PRO_M5_HANDLING_SCHEMA
 from integrations.oel_mcp.public_registry import APPROVAL_SCHEMA
+from sim.numeric_capabilities import OGP_FIT_BACKENDS
 from sim.pro_features import FEATURE_SCALE_ANALYTICS
 
 OD_TOOL_IDS = (
@@ -253,7 +254,7 @@ def od_contracts(
         "holdout_duration_s": _NONNEGATIVE_SECONDS,
         "dt_s": _POSITIVE_SECONDS,
         "dynamics_model": {"type": "string", "enum": ["two_body", "j2"]},
-        "numeric_backend": {"type": "string", "enum": ["python", "rust"]},
+        "numeric_backend": {"type": "string", "enum": ["python", "rust"], "default": "rust"},
         "exclude_station_ids": {"type": "array", "items": _ID, "maxItems": 64},
         "holdout_station_ids": {"type": "array", "items": _ID, "maxItems": 64},
         "scenario_name": {"type": "string", "minLength": 1, "maxLength": 160},
@@ -287,7 +288,7 @@ def od_contracts(
                 "items": {"type": "array", "minItems": 6, "maxItems": 6, "items": {"type": "number"}},
             },
         },
-        "propagation_backend": {"type": "string", "enum": ["scalar_reference", "accelerated"]},
+        "propagation_backend": {"type": "string", "enum": list(OGP_FIT_BACKENDS), "default": "rust"},
         **common_numeric,
     }
     sequential_properties = {
@@ -296,6 +297,7 @@ def od_contracts(
         "initial_state_eci_km_s": _STATE6,
         "initial_covariance": _COVARIANCE6,
         "estimator": {"type": "string", "enum": ["ekf", "ukf"]},
+        "numeric_backend": {"type": "string", "enum": ["python", "rust"], "default": "rust"},
         "process_noise_model": {"type": "string", "enum": ["white_acceleration", "state_random_walk"]},
         "process_noise_spectral_density": {
             "type": "array",
@@ -333,7 +335,7 @@ def od_contracts(
             "type": "string",
             "enum": ["direct", "sequential_composition"],
         },
-        "numeric_backend": {"type": "string", "enum": ["python", "rust"]},
+        "numeric_backend": {"type": "string", "enum": ["python", "rust"], "default": "rust"},
         **common_numeric,
     }
     inspect_properties = {

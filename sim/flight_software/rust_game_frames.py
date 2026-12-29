@@ -31,6 +31,7 @@ def training_frame_sample(target, chaser, reference, thrust):
 
 def relative_ric_state(deputy, chief):
     if frames._frame_acceleration_enabled():
-        return frames.eci_relative_to_ric_rect(deputy, chief)
+        # The configured acceleration bundle lives on the Python dispatch path.
+        return frames.eci_relative_to_ric_rect(deputy, chief, numeric_backend="python")
     values = frame_converter().relative_state(deputy.tolist(), chief.tolist())
     return np.asarray(values, dtype=float)

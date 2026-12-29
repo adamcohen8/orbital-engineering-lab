@@ -6,6 +6,8 @@ from sim.rust_orbit_backend import _extension
 
 
 def search(problem, candidates, transition_required, *, epsilon: float) -> tuple[int | None, int]:
+    from sim.analysis.mission_scheduling import _transition_shortfall_s
+
     native = getattr(_extension(), "mission_schedule_search", None)
     if native is None:
         raise RuntimeError("Rust mission schedule backend requires mission_schedule_search")
@@ -39,13 +41,13 @@ def search(problem, candidates, transition_required, *, epsilon: float) -> tuple
         first = candidates[first_index]
         for second_index in chronological[first_offset + 1 :]:
             second = candidates[second_index]
-            overlap = second.start_s < first.end_s - epsilon
+            overlap = first.end_s - second.start_s > epsilon
             if overlap and first.kind == second.kind == "downlink" and first.station_id == second.station_id:
                 station_conflicts[first_index] |= 1 << second_index
             if first.asset_id != second.asset_id:
                 continue
             asset = assets[asset_index[first.asset_id]]
-            if overlap or second.start_s - first.end_s + epsilon < transition_required(first, second, asset):
+            if overlap or _transition_shortfall_s(first, second, transition_required(first, second, asset)) > epsilon:
                 transition_conflicts[first_index] |= 1 << second_index
     # A larger minimum is equally infeasible and need not fit a Rust usize.
     minimum_observations = min(problem.minimum_selected_observations, len(candidates) + 1)

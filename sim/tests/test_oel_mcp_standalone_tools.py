@@ -100,6 +100,15 @@ def test_effectful_standalone_contracts_require_operator_approval() -> None:
             assert "approval" not in required
 
 
+def test_standalone_input_defaults_satisfy_their_field_schemas() -> None:
+    from jsonschema import Draft202012Validator
+
+    for contract in STANDALONE_TOOL_CONTRACTS:
+        for name, field in contract.input_schema["properties"].items():
+            if "default" in field:
+                assert Draft202012Validator(field).is_valid(field["default"]), (contract.tool_id, name)
+
+
 def test_standalone_result_schemas_retain_status() -> None:
     for contract in STANDALONE_TOOL_CONTRACTS:
         assert "status" in contract.result_schema["required"]

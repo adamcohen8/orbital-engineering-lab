@@ -203,7 +203,7 @@ def _discovery_assessment(message: TdmMessage, problem: TrackingOdProblem, root:
 def _propagate_states(initial_state: list[float], times_s: tuple[float, ...]) -> list[list[float]]:
     """Propagate only the future trajectory through the maintained ONP owner."""
 
-    propagator = OrbitPropagator(model="two_body", numeric_backend="python", integrator="rk4")
+    propagator = OrbitPropagator(model="two_body", numeric_backend="rust", integrator="rk4")
     context = OrbitContext(EARTH_MU_KM3_S2, 100.0)
     state = np.asarray(initial_state, dtype=float)
     result = []

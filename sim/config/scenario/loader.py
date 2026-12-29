@@ -28,6 +28,7 @@ from sim.config.scenario.primitives import (
     _as_dict,
     _enforce_strict_booleans,
     _load_unique_yaml,
+    _parse_int,
     _reject_unknown_fields,
     _reject_unsupported_aliases,
 )
@@ -114,8 +115,10 @@ def scenario_config_from_dict(
         chaser = _parse_agent_section(None, role="chaser", object_id="chaser", default_kind="satellite")
     target = objects.get("target")
     if target is None:
+        # The implicit target is a real satellite when no objects were
+        # supplied. Parse it like an explicit empty object to select passive FSW.
         target = _parse_agent_section(
-            None,
+            None if objects else {},
             role="target",
             object_id="target",
             default_kind="satellite",
@@ -124,6 +127,12 @@ def scenario_config_from_dict(
     if not objects and target.enabled:
         objects = {"target": target}
     from sim.ground_segment.config import normalize_config, validate_scenario
+
+    metadata = dict(root.get("metadata", {}) or {})
+    if "seed" in metadata:
+        metadata["seed"] = _parse_int(metadata["seed"], "metadata.seed")
+        if metadata["seed"] < 0:
+            raise ValueError("metadata.seed must be nonnegative.")
 
     cfg = SimulationScenarioConfig(
         schema_version=schema_version,
@@ -139,7 +148,7 @@ def scenario_config_from_dict(
         outputs=_parse_outputs_section(root.get("outputs"), path_policy=path_policy),
         monte_carlo=normalized_mc,
         analysis=analysis,
-        metadata=dict(root.get("metadata", {}) or {}),
+        metadata=metadata,
     )
     if source_path is not None:
         object.__setattr__(cfg, "source_path", Path(source_path).expanduser().resolve())

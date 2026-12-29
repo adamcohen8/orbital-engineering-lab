@@ -43,20 +43,22 @@ evidence = solve_trajectory_target(problem)
 assert evidence["authoritative_repropagation"]["status"] == "verified"
 ```
 
-Python callers can select `solve_trajectory_target(problem, numeric_backend="rust")`
-with wheel 0.13.0 or newer for RK4 finite-difference trials using two-body
-and ordered built-in J2/J3/J4 forces. Fixed-duration trials use one native
-batch. Event coasts prepare bounded native coarse samples while Python retains
-crossing detection, angular unwrapping, refinement decisions, failure receipts,
-and propagation accounting. Direct `execute_trajectory` callers may select
-`numeric_backend="rust"` for the same fixed-step RK4 envelope. Direct Rust
-trajectory execution and Rust targeting Jacobians reject `rkf78`, `dopri5`,
-and the `adaptive` alias before native probing or trajectory work; they do not
-fall back automatically. Select `numeric_backend="python"` to execute those
-explicit adaptive/non-RK4 paths. The solver retains Python iteration, line
-search, terminal constraints, and independent authoritative repropagation. The
-default is `numeric_backend="rust"`; select `numeric_backend="python"` for the
-independent Python reference implementation.
+The Python APIs `solve_trajectory_target`, `execute_trajectory`, and
+`finite_difference_jacobian` default to `numeric_backend="rust"`. Select
+`numeric_backend="python"` for the independent Python reference.
+
+With `rk4`, Rust batches fixed-duration finite-difference trials for two-body
+propagation and ordered built-in J2/J3/J4 forces. Event coasts use bounded
+batches of coarse samples. With `dopri5`, `rkf78`, or `adaptive` (an alias for
+`rkf78`), the nominal trajectory and each perturbed trial use the selected
+adaptive ONP integrator, including during event bracketing and refinement.
+Adaptive Rust requests fail before propagation if the installed orbit wheel
+lacks the required symbols.
+
+Python handles crossing detection, angular unwrapping, refinement decisions,
+failure receipts, propagation accounting, solver iteration, line search,
+terminal constraints, and authoritative repropagation through the selected
+backend.
 
 ## Problem Contract
 

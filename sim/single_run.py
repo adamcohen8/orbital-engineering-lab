@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, Callable
 import numpy as np
 
 from sim.acceleration.settings import acceleration_context_from_config, acceleration_settings_from_config
-from sim.aero import resolve_vehicle_aero_properties
+from sim.aero import AeroState, resolve_vehicle_aero_properties
 from sim.config import (
     SimulationScenarioConfig,
     configured_objects,
@@ -21,6 +21,7 @@ from sim.config import (
     relative_reference_for_object,
     scenario_config_from_dict,
 )
+from sim.config.plugin_validation import _uses_sampled_rocket_guidance
 from sim.core.models import Command, StateBelief, StateTruth
 from sim.dynamics.attitude.rigid_body import (
     activate_attitude_guardrail_stats,
@@ -28,7 +29,12 @@ from sim.dynamics.attitude.rigid_body import (
 )
 from sim.dynamics.orbit.atmosphere import altitude_km_from_eci
 from sim.dynamics.orbit.epoch import TIME_DEPENDENT_ENV_CACHE_KEY
-from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping
+from sim.dynamics.orbit.frames import (
+    FRAME_MODEL_SIMPLE_GMST,
+    FrameContext,
+    frame_context_from_mapping,
+    normalize_frame_model,
+)
 from sim.dynamics.orbit.spherical_harmonics import configure_spherical_harmonics_env
 from sim.dynamics.orbit.tle import tle_block_initialization_metadata
 from sim.dynamics.reentry import (
@@ -86,9 +92,11 @@ from sim.single_run_support import (
     _DecisionContextBuilder,
     _KnowledgeSynchronizer,
     _RocketStepper,
+    _RocketStepResult,
     _SatelliteStepper,
     _TerminationMonitor,
 )
+from sim.utils.quaternion import quaternion_to_dcm_bn
 
 if TYPE_CHECKING:
     from sim.dynamics.orbit.sgp4 import SGP4EphemerisProvider
@@ -118,6 +126,17 @@ _RESOURCE_RECORD_KEYS = frozenset(
         "load_id", "source_node_id", "target_node_id", "link_id",
     }
 )
+
+
+def _stable_resource_key(field: str, item: dict) -> bool:
+    # Record copies are shallow. A custom mutable ID or metric can change
+    # its string/hash between calls and must take the original rescan path.
+    fields = ("object_id", "event_id") if field == "resource_events" else (
+        "object_id", "time_s", "limit_id", "metric",
+    )
+    return type(item) is dict and all(
+        type(item.get(key)) in (str, int, float, bool, type(None)) for key in fields
+    )
 
 
 class _StepInputError(ValueError):
@@ -213,6 +232,12 @@ def _apply_frame_context_to_environment(
     out["ddpsi_rad"] = float(frame_context.ddpsi_rad)
     out["ddeps_rad"] = float(frame_context.ddeps_rad)
 
+    # Both DE440 paths can be authored under dynamics.orbit. Keep explicit
+    # environment choices authoritative before applying frame defaults.
+    for key in ("de440_coeff_path", "de440_eop_path"):
+        if out.get(key) in (None, "") and orbit_cfg.get(key) not in (None, ""):
+            out[key] = orbit_cfg[key]
+
     legacy_model = frame_context.legacy_frame_model
     if "drag_frame_model" not in out and orbit_cfg.get("drag_frame_model") is None:
         out["drag_frame_model"] = legacy_model
@@ -225,8 +250,23 @@ def _apply_frame_context_to_environment(
             out["density_eop_path"] = str(out.get("drag_eop_path", frame_context.eop_path))
         if "spherical_harmonics_eop_path" not in out:
             out["spherical_harmonics_eop_path"] = frame_context.eop_path
-    if "spherical_harmonics_frame_model" not in out:
+    # File loaders set standalone defaults before the scenario frame is
+    # available. Only explicit per-force selections override that frame.
+    sh = orbit_cfg.get("spherical_harmonics") or {}
+    if "spherical_harmonics_frame_model" not in out or (
+        sh.get("enabled") and sh.get("frame_model") is None
+    ):
         out["spherical_harmonics_frame_model"] = legacy_model
+    source = str(sh.get("source") or sh.get("model") or "").strip().lower()
+    if sh.get("enabled") and source in {"hpop", "hpop_ggm03", "ggm03"} and not sh.get("eop_path"):
+        # The GGM03 loader fallback path must not mask the scenario's
+        # table or manual Earth orientation, or be required for simple GMST.
+        if frame_context.eop_path:
+            out["spherical_harmonics_eop_path"] = frame_context.eop_path
+        elif frame_context.has_manual_eop or (
+            normalize_frame_model(out["spherical_harmonics_frame_model"]) == FRAME_MODEL_SIMPLE_GMST
+        ):
+            out.pop("spherical_harmonics_eop_path", None)
     return out
 
 
@@ -242,6 +282,31 @@ def _write_state_truth(row: np.ndarray, truth: StateTruth) -> None:
 def _onboard_belief_vector(agent: AgentRuntime) -> np.ndarray | None:
     runtime = agent.flight_software_runtime
     return None if runtime is None else runtime.onboard_state_vector()
+
+
+def _relative_initialization_order(
+    pending: Mapping[str, tuple[AgentRuntime, dict[str, Any], str]],
+) -> Iterator[str]:
+    """Release dependents in sorted rounds, preserving reference and error order."""
+    # Each relative state has one reference. Index its dependents once so a
+    # long chain does not rescan all unresolved objects for each generation.
+    remaining = len(pending)
+    dependents: dict[str, list[str]] = {}
+    ready = []
+    for aid, (_agent, _state, reference_id) in pending.items():
+        if reference_id in pending:
+            dependents.setdefault(reference_id, []).append(aid)
+        else:
+            ready.append(aid)
+    while ready:
+        following = []
+        for aid in sorted(ready):
+            yield aid
+            remaining -= 1
+            following.extend(dependents.get(aid, ()))
+        ready = following
+    if remaining:
+        raise ValueError("Relative initial-state references contain an unresolved cycle.")
 
 
 class _SingleRunEngine:
@@ -267,8 +332,11 @@ class _SingleRunEngine:
         self.cfg = cfg
         self.active_step_callback = step_callback
         self.history_mode = str(history_mode or "full").strip().lower()
+        self.live_history = self.history_mode == "live"
+        if self.live_history:
+            self.history_mode = "dynamic"
         if self.history_mode not in {"full", "dynamic"}:
-            raise ValueError("history_mode must be 'full' or 'dynamic'.")
+            raise ValueError("history_mode must be 'full', 'dynamic' or 'live'.")
         self._object_worker_compact_buffers = False
         self.dt = float(cfg.simulator.dt_s)
         controller_execution = dict(dict(getattr(cfg.simulator, "execution", {}) or {}).get("controller", {}) or {})
@@ -283,7 +351,9 @@ class _SingleRunEngine:
         # the same completion tolerance used by ``done`` so roundoff at an
         # exact boundary does not invent an extra sample.
         duration_s = float(cfg.simulator.duration_s)
-        self.timeline = SimulationTimeline(duration_s=duration_s, dt_s=self.dt)
+        self.timeline = SimulationTimeline(
+            duration_s=duration_s, dt_s=self.dt, sampled_guidance=_uses_sampled_rocket_guidance(cfg),
+        )
         planned_steps = _planned_step_count(duration_s, self.dt)
         self.planned_samples = planned_steps + 1
         self.sample_offset = 0
@@ -431,7 +501,11 @@ class _SingleRunEngine:
                 agent.belief.state[:6] = np.hstack((agent.truth.position_eci_km, agent.truth.velocity_eci_km_s))
                 agent.belief.last_update_t_s = 0.0
 
-        self.rocket = self.agents.get("rocket") or next((a for a in self.agents.values() if a.kind == "rocket"), None)
+        # Keep the primary rocket consistent for deployment, insertion
+        # and the single rocket metrics series, regardless of worker order.
+        self.rocket = self.agents.get("rocket")
+        if self.rocket is None or self.rocket.kind != "rocket":
+            self.rocket = next((a for a in self.agents.values() if a.kind == "rocket"), None)
         self.chaser = self.agents.get("chaser")
         self.target = self.agents.get("target")
         execution_cfg = dict(getattr(cfg.simulator, "execution", {}) or {})
@@ -445,11 +519,18 @@ class _SingleRunEngine:
         self.reentry_object_ids = self._resolve_reentry_object_ids()
         self.reentry_active_by_object = {aid: False for aid in self.reentry_object_ids}
 
+        # Resolve separation at epoch zero before relative initialization,
+        # sensor release and the first snapshot can observe a placeholder.
+        if self.rocket is not None:
+            for agent in self.agents.values():
+                if agent.deploy_source == "rocket_deployment" and agent.deploy_time_s == 0.0:
+                    _deploy_from_rocket(agent, self.rocket, 0.0)
+
         relative_forms = {
             "relative_to_target_ric", "relative_ric_rect", "relative_ric_curv",
             "relative_to_target_cislunar", "relative_cislunar",
         }
-        pending_relative: dict[str, tuple[Any, dict[str, Any], str]] = {}
+        pending_relative: dict[str, tuple[AgentRuntime, dict[str, Any], str]] = {}
         for aid, agent in self.agents.items():
             if agent.kind != "satellite" or agent.deploy_source in {"rocket_deployment", "rocket_insertion"}:
                 continue
@@ -461,24 +542,17 @@ class _SingleRunEngine:
                 continue
             reference_id = str(relative_reference_for_object(cfg, aid) or "").strip()
             pending_relative[aid] = (agent, initial_state, reference_id)
-        while pending_relative:
-            ready = sorted(
-                aid for aid, (_agent, _state, reference_id) in pending_relative.items()
-                if reference_id not in pending_relative
+        for aid in _relative_initialization_order(pending_relative):
+            agent, initial_state, reference_id = pending_relative.pop(aid)
+            reference = self.agents.get(reference_id)
+            if reference is None or not reference.active:
+                raise ValueError(f"Relative initial-state reference {reference_id!r} is unavailable.")
+            _apply_relative_init_from_reference(agent=agent, reference=reference, initial_state=initial_state)
+            _apply_relative_cislunar_init_from_reference(
+                agent=agent,
+                reference=reference,
+                initial_state=initial_state,
             )
-            if not ready:
-                raise ValueError("Relative initial-state references contain an unresolved cycle.")
-            for aid in ready:
-                agent, initial_state, reference_id = pending_relative.pop(aid)
-                reference = self.agents.get(reference_id)
-                if reference is None:
-                    raise ValueError(f"Relative initial-state reference {reference_id!r} is unavailable.")
-                _apply_relative_init_from_reference(agent=agent, reference=reference, initial_state=initial_state)
-                _apply_relative_cislunar_init_from_reference(
-                    agent=agent,
-                    reference=reference,
-                    initial_state=initial_state,
-                )
 
         target_reference_id = default_reference_object_id(cfg, available_ids=self.agents.keys()) or "target"
         target_reference_section = self.object_configs.get(target_reference_id)
@@ -626,6 +700,7 @@ class _SingleRunEngine:
         self.termination_reason: str | None = None
         self.rocket_touchdown: dict[str, Any] | None = None
         self.rocket_terminal_state: dict[str, Any] | None = None
+        self.rocket_terminal_step: _RocketStepResult | None = None
         self.termination_time_s: float | None = None
         self.termination_object_id: str | None = None
         self.rocket_inserted = False
@@ -660,7 +735,7 @@ class _SingleRunEngine:
                 if onboard is not None:
                     self._ensure_belief_hist_width(aid, onboard.size)
                     self.belief_hist[aid][0, : onboard.size] = onboard
-            if agent.kind == "rocket" and agent.rocket_state is not None and self.rocket_stage_hist is not None:
+            if agent is self.rocket and agent.rocket_state is not None and self.rocket_stage_hist is not None:
                 self.rocket_stage_hist[0] = float(agent.rocket_state.active_stage_index)
                 if self.rocket_q_dyn_hist is not None:
                     self.rocket_q_dyn_hist[0] = float(getattr(agent.rocket_state, "_last_step_q_dyn_pa", 0.0))
@@ -770,7 +845,9 @@ class _SingleRunEngine:
             return [aid for aid in configured if aid in self.agents]
         return [aid for aid, agent in self.agents.items() if agent.kind == "satellite"]
 
-    def _reentry_properties_for_agent(self, aid: str, agent: AgentRuntime, truth: StateTruth) -> ReentryObjectProperties:
+    def _reentry_properties_for_agent(
+        self, aid: str, agent: AgentRuntime, truth: StateTruth, *, flow: AeroState | None = None,
+    ) -> ReentryObjectProperties:
         agent_cfg = self.object_configs.get(aid)
         specs = dict(getattr(agent_cfg, "specs", {}) or {}) if agent_cfg is not None else {}
         dynamics = getattr(agent, "dynamics", None)
@@ -785,6 +862,11 @@ class _SingleRunEngine:
         drag_area_m2 = getattr(dynamics, "drag_area_m2", None)
         if drag_area_m2 is None:
             drag_area_m2 = aero.drag_area_m2 if aero.drag_area_m2 is not None else area_m2
+        profile = getattr(dynamics, "geometry_area_profile", None)
+        if profile is not None and flow is not None:
+            # Match the ONP force stage before resolving the default lift area.
+            body_velocity = quaternion_to_dcm_bn(truth.attitude_quat_bn) @ flow.relative_velocity_eci_km_s
+            drag_area_m2 = profile.projected_area_for_direction_m2(-body_velocity)
         cd = float(getattr(dynamics, "cd", aero.cd) or aero.cd)
         lift_area_m2 = getattr(dynamics, "lift_area_m2", None)
         if lift_area_m2 is None:
@@ -830,7 +912,10 @@ class _SingleRunEngine:
             self.reentry_active_by_object[aid] |= entry_active
         record_atmospheric_sample(
             altitude_km=altitude, entry_active=entry_active, flow=flow, cfg=self.reentry_cfg,
-            props=self._reentry_properties_for_agent(aid, agent, truth), dt_s=dt_s, index=sample_index,
+            props=self._reentry_properties_for_agent(
+                aid, agent, truth, flow=flow if entry_active and table is None else None,
+            ),
+            dt_s=dt_s, index=sample_index,
             entry=entry, heating=heating,
             table_loads=table.evaluate_flow(truth, flow, flow.sound_speed_m_s) if entry_active and table is not None else None,
         )
@@ -952,21 +1037,30 @@ class _SingleRunEngine:
             if field == "resource_link_flows":
                 linked_record_batch = True
             ledger = self.resource_records.setdefault(field, [])
-            # Loads, activities and link flows are append-only batches. Only
-            # the two deduplicated record types need to read previous rows.
-            seen_events = {
-                (str(item.get("object_id", "")), str(item.get("event_id")))
-                for item in ledger
-                if item.get("event_id") is not None
-            } if field == "resource_events" else set()
-            seen_limits = {
-                (
-                    str(item.get("object_id", "")), item.get("time_s"),
-                    item.get("limit_id"), item.get("metric"),
-                )
-                for item in ledger
-                if item.get("limit_id") is not None
-            } if field == "resource_limits" else set()
+            # The owner only appends detached rows between compactions.
+            # Check out a set for this batch and publish it after success.
+            # An exception after a partial append forces a fresh scan.
+            cache = None
+            seen: set[tuple] = set()
+            if field in ("resource_events", "resource_limits"):
+                cache = getattr(getattr(self, "history_store", None), "resource_keys", None)
+                prior = cache.pop(field, None) if cache is not None else None
+                if prior is not None and prior[0] is ledger and prior[1] == len(ledger):
+                    seen = prior[2]
+                else:
+                    if field == "resource_events":
+                        seen = {
+                            (str(item.get("object_id", "")), str(item.get("event_id")))
+                            for item in ledger if item.get("event_id") is not None
+                        }
+                    else:
+                        seen = {
+                            (str(item.get("object_id", "")), item.get("time_s"),
+                             item.get("limit_id"), item.get("metric"))
+                            for item in ledger if item.get("limit_id") is not None
+                        }
+                    if cache is not None and not all(_stable_resource_key(field, row_item) for row_item in ledger):
+                        cache = None
             for item in items:
                 if not item.get("object_id"):
                     item["object_id"] = str(object_id)
@@ -979,22 +1073,26 @@ class _SingleRunEngine:
                 # copy even when several output rows follow the same trip.
                 event_id = item.get("event_id")
                 event_key = (str(item.get("object_id", "")), str(event_id))
-                if field == "resource_events" and event_id is not None and event_key in seen_events:
+                if field == "resource_events" and event_id is not None and event_key in seen:
                     continue
                 if field == "resource_limits":
                     limit_key = (
                         str(item.get("object_id", "")), item.get("time_s"),
                         item.get("limit_id"), item.get("metric"),
                     )
-                    if item.get("limit_id") is not None and limit_key in seen_limits:
+                    if item.get("limit_id") is not None and limit_key in seen:
                         continue
                 if index is not None:
                     index.observe_record(field, ledger, item)
                 ledger.append(item)
                 if field == "resource_events" and event_id is not None:
-                    seen_events.add(event_key)
+                    seen.add(event_key)
                 if field == "resource_limits" and item.get("limit_id") is not None:
-                    seen_limits.add(limit_key)
+                    seen.add(limit_key)
+                if cache is not None and not _stable_resource_key(field, item):
+                    cache = None
+            if cache is not None:
+                cache[field] = (ledger, len(ledger), seen)
         if linked_record_batch:
             # Link metadata is represented by the sparse ledger, not by the
             # legacy scalar resource row.
@@ -1048,24 +1146,30 @@ class _SingleRunEngine:
                 f"step_index {step_index} is outside retained steps "
                 f"{self.retained_start_step}..{self.retained_end_step}."
             )
-        contact_parts = (
-            self._build_payload_parts()
-            if idx == self.current_index and self.rocket_touchdown is not None else None
-        )
-        time_s = float(self.t_s[idx] if contact_parts is None else contact_parts.t_s[idx])
-        truth_hist = self.truth_hist if contact_parts is None else contact_parts.truth_hist
-        belief_hist = self.belief_hist if contact_parts is None else contact_parts.belief_hist
+        # A localized event can precede the trial endpoint. Use the same
+        # terminal state as the report for step(), repeated reads and replay.
+        terminal_parts = None
+        if idx == self.current_index and (
+            self.rocket_touchdown is not None
+            or (self.terminated_early and self.termination_time_s is not None
+                and self.termination_time_s < self.t_s[idx])
+        ):
+            terminal_parts = self._build_payload_parts()
+        time_s = float(self.t_s[idx] if terminal_parts is None else terminal_parts.t_s[idx])
+        truth_hist = self.truth_hist if terminal_parts is None else terminal_parts.truth_hist
+        belief_hist = self.belief_hist if terminal_parts is None else terminal_parts.belief_hist
+        thrust_hist = self.thrust_hist if terminal_parts is None else terminal_parts.thrust_hist
+        torque_hist = self.torque_hist if terminal_parts is None else terminal_parts.torque_hist
         truth = {oid: np.array(hist[idx], dtype=float) for oid, hist in truth_hist.items()}
         target_reference_hist = (
-            self.target_reference_orbit_hist if contact_parts is None else contact_parts.target_reference_orbit_truth
+            self.target_reference_orbit_hist if terminal_parts is None else terminal_parts.target_reference_orbit_truth
         )
         if target_reference_hist is not None:
             ref_state = np.array(target_reference_hist[idx], dtype=float).reshape(-1)
             if ref_state.size >= 6 and np.all(np.isfinite(ref_state[:6])):
-                target_mass_kg = 0.0
-                target_truth = truth.get("target")
-                if target_truth is not None and np.array(target_truth).reshape(-1).size >= 14:
-                    target_mass_kg = float(np.array(target_truth, dtype=float).reshape(-1)[13])
+                # The uncommanded reference retains its own mass. Its
+                # source object may have any ID and may burn propellant.
+                target_mass_kg = float(self.target_reference_truth.mass_kg)
                 truth["target_reference"] = np.hstack(
                     (
                         ref_state[:6],
@@ -1085,8 +1189,8 @@ class _SingleRunEngine:
             "time_s": time_s,
             "truth": truth,
             "belief": {oid: np.array(hist[idx], dtype=float) for oid, hist in belief_hist.items()},
-            "applied_thrust": {oid: np.array(hist[idx], dtype=float) for oid, hist in self.thrust_hist.items()},
-            "applied_torque": {oid: np.array(hist[idx], dtype=float) for oid, hist in self.torque_hist.items()},
+            "applied_thrust": {oid: np.array(hist[idx], dtype=float) for oid, hist in thrust_hist.items()},
+            "applied_torque": {oid: np.array(hist[idx], dtype=float) for oid, hist in torque_hist.items()},
             "flight_software": flight_software,
             **({"state_metadata": {"central_body": self.planetary_environment.body.body_id,
                "origin_center_id": self.planetary_environment.body.center_id, "inertial_axes": "J2000",
@@ -1356,9 +1460,9 @@ class _SingleRunEngine:
             )
         k = int(sample_index)
 
-        if result.stage == "rocket_step":
-            if aid in self.throttle_hist and result.throttle is not None:
-                self.throttle_hist[aid][k] = float(result.throttle)
+        if result.stage == "rocket_step" and aid in self.throttle_hist and result.throttle is not None:
+            self.throttle_hist[aid][k] = float(result.throttle)
+        if result.stage == "rocket_step" and agent is self.rocket:
             if self.rocket_stage_hist is not None and result.stage_index is not None:
                 self.rocket_stage_hist[k + 1] = float(result.stage_index)
             if self.rocket_q_dyn_hist is not None and result.q_dyn_pa is not None:
@@ -1412,7 +1516,7 @@ class _SingleRunEngine:
             self.runtime_profiler.record_stage("bridge_step", float(result.bridge_elapsed_s))
 
     def _refresh_agent_role_pointers(self, aid: str, agent: AgentRuntime) -> None:
-        if aid == "rocket" or agent.kind == "rocket":
+        if self.rocket is not None and aid == self.rocket.object_id:
             self.rocket = agent
         if aid == "chaser":
             self.chaser = agent
@@ -1696,6 +1800,8 @@ class _SingleRunEngine:
 
         step_wall_t0 = perf_counter()
         compact_t0 = perf_counter()
+        if self.live_history:
+            self.history_store.retire_live_history(int(round(t * 1.0e9)))
         self._compact_dynamic_history_if_needed()
         self.runtime_profiler.record_stage("dynamic_history_compaction", perf_counter() - compact_t0)
         # Compaction retains the latest sample but reindexes it within the
@@ -1727,7 +1833,7 @@ class _SingleRunEngine:
         if self.rocket is not None:
             for agent in self.agents.values():
                 if agent.kind == "satellite" and not agent.active and agent.deploy_source == "rocket_deployment":
-                    if agent.deploy_time_s is not None and float(agent.deploy_time_s) <= t + boundary_eps:
+                    if agent.deploy_time_s is not None and float(agent.deploy_time_s) <= t:
                         _deploy_from_rocket(agent, self.rocket, t)
                         if agent.active and agent.truth is not None:
                             _write_state_truth(self.truth_hist[agent.object_id][k, :], agent.truth)
@@ -1811,6 +1917,21 @@ class _SingleRunEngine:
             self.runtime_profiler.record_stage("step_wall", perf_counter() - step_wall_t0)
             return self.snapshot(include_flight_software=False) if return_snapshot else {}
         self._validate_object_step_results(object_inputs, object_results)
+        had_collision = self.collision_stepper is not None and bool(self.collision_stepper.last_events)
+        if had_collision:
+            t_next = self.termination_monitor.resolve_collision_step(
+                object_results, self.collision_stepper.last_events, end_s=t_next,
+            )
+            if t_next == t:
+                # An immediate impulse can trip an atmospheric limit. Keep
+                # the post-event state without duplicating the initial epoch.
+                self.collision_events.extend(self.collision_stepper.last_events)
+                for result in object_results:
+                    self.agents[result.object_id].truth = result.truth
+                    _write_state_truth(self.truth_hist[result.object_id][k], result.truth)
+                return self.snapshot(include_flight_software=False) if return_snapshot else {}
+            self.t_s[k + 1] = t_next
+            step_dt = t_next - t
         touchdown_result = min(
             (result for result in object_results if result.rocket_touchdown is not None),
             key=lambda result: (result.rocket_touchdown.state.t_s, result.object_id),
@@ -1890,23 +2011,23 @@ class _SingleRunEngine:
                 if onboard is not None:
                     self._ensure_belief_hist_width(aid, onboard.size)
                     self.belief_hist[aid][k + 1, : onboard.size] = onboard
-            self._record_reentry_metrics(aid=aid, truth=truth, sample_index=k + 1, dt_s=step_dt)
+            if not had_collision:
+                self._record_reentry_metrics(aid=aid, truth=truth, sample_index=k + 1, dt_s=step_dt)
         self.runtime_profiler.record_stage("history_write", perf_counter() - history_t0)
 
         self.current_index = k + 1
         self._advance_ground_segment(self.current_index)
-        if touchdown_result is None:
-            self._emit_step_callback(self.current_index)
 
         termination_check_t0 = perf_counter()
         if touchdown_result is not None:
             self.termination_monitor.check_rocket_touchdown(
                 t_s=t_next, object_id=touchdown_result.object_id, contact=touchdown_result.rocket_touchdown,
             )
-            self._emit_step_callback(self.current_index)
-        else:
+        elif not had_collision:
             _check_reentry_or_impact(self.termination_monitor, t_s=t_next)
         self.runtime_profiler.record_stage("termination_check", perf_counter() - termination_check_t0)
+        # Reentrant snapshot readers must see the selected terminal boundary.
+        self._emit_step_callback(self.current_index)
         self.runtime_profiler.record_stage("step_wall", perf_counter() - step_wall_t0)
         return self.snapshot(include_flight_software=False) if return_snapshot else {}
 
@@ -1936,14 +2057,28 @@ class _SingleRunEngine:
             finally:
                 self.object_step_executor.shutdown()
 
-    def _shutdown_flight_software(self) -> None:
+    def _release_session_owners(self) -> None:
+        """Break collaborator cycles only after the session discards this engine.
+
+        Completion alone is too early. The caller can still inspect a snapshot
+        or assemble a full result. Leave any returned arrays and payloads intact.
+        """
+        with self._owner_state_lock:
+            del self.rocket_stepper, self.satellite_stepper, self.termination_monitor
+            del self.knowledge_sync, self.history_store, self.collision_stepper
+            del self.object_step_executor
+
+    def _shutdown_flight_software(self, *, reason: str = "simulation_complete") -> None:
         shutdown_time_ns = int(round(float(self.t_s[self.current_index]) * 1.0e9))
         for agent in self.agents.values():
             runtime = agent.flight_software_runtime
             if runtime is None:
                 continue
             aligned_time_ns = shutdown_time_ns - shutdown_time_ns % runtime.tick_period_ns
-            runtime.shutdown(time_ns=aligned_time_ns)
+            if reason == "simulation_complete":
+                runtime.shutdown(time_ns=aligned_time_ns)
+            else:
+                runtime.shutdown(time_ns=aligned_time_ns, reason=reason)
 
     def _build_payload_parts(self) -> _SingleRunPayloadParts:
         return SingleRunPayloadAssembler(

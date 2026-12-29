@@ -124,6 +124,16 @@ def test_ch02_omm_tle_restart(tmp_path):
     assert {r["native_epoch"] for r in v["references"]} == {"24001.00000000", "2024-01-01T00:00:00"}
 
 
+def test_native_tle_tick_cannot_pass_a_premature_delivery_cutoff(tmp_path):
+    raw = "\n".join(
+        with_tle_checksum(line) for line in TLE.replace("24001.00000000", "24001.00000001").splitlines()
+    )
+    assert parse_catalog(raw, format="tle")[0].fields["EPOCH"] == "2024-01-01T00:00:00.000864Z"
+    path = manifest(tmp_path, delivery(tmp_path, "tle", raw.encode(), 0.000863, "tle"))
+    with pytest.raises(ValueError, match="postdates"):
+        reconstruct(path, cutoff_s=0.000863)
+
+
 def test_ch03_conventions_and_conflicts(tmp_path):
     a = delivery(tmp_path, "a", gp())
     b = delivery(tmp_path, "b", gp(MEAN_ANOMALY=33))
@@ -196,6 +206,21 @@ def test_ch05_relocation_and_actions(tmp_path, capsys):
     assert execute("catalog_samples", inputs=dict(trends=t, **pin(t)), read_only=True, full=True)["result"] == samples
 
 
+@pytest.mark.parametrize("field", ["EPOCH", "CREATION_DATE"])
+def test_reconstruction_includes_exact_catalog_delivery_boundary(tmp_path, field):
+    available = 0.100001
+    record = gp(**{field: "2024-01-01T00:00:00.100001Z"})
+    path = manifest(tmp_path, delivery(tmp_path, "gp", record, available))
+    history = catalog_history([path], cutoff_s=available)
+    rec = reconstruct(path, cutoff_s=available)
+    assert rec["data"]["rows"][0]["time_s"] == history["data"]["epochs"][0]["time_s"]
+
+    record[field] = "2024-01-01T00:00:00.100002Z"
+    path = manifest(tmp_path, delivery(tmp_path, "gp", record, available))
+    with pytest.raises(ValueError, match="delivery"):
+        reconstruct(path, cutoff_s=available)
+
+
 def test_ch06_opaque_future(tmp_path):
     a = delivery(tmp_path, "a", [gp(), gp(1)], STEP)
 
@@ -247,6 +272,63 @@ def test_ch07_statistics():
     assert claim(s, "rate", 1000, "m/week")["status"] == "contradicted"
     assert claim(s, "sign", 1, "sign")["violating_ids"] == ["0"]
     assert claim(s, "all", 1, "km", "lt", end_s=2 * DAY, right_closed=False)["status"] == "supported"
+
+
+def test_batched_claims_match_single_reviews_with_ties_and_open_bounds():
+    rows = [
+        dict(id=str(i), value=None if i == 3 else i, group="g", time_s=t, available_s=4)
+        for i, t in enumerate([-1, 0, 0.0, 1, 2, 2.0, 4])
+    ]
+    packet = evidence_series(
+        rows[::-1], unit="m", quantity="sample", frame="local", epoch_utc=EPOCH, revision="r1", cutoff_s=4
+    )
+    claims = [
+        dict(
+            id=str(i),
+            stat="max",
+            op="eq",
+            value=5,
+            unit="m",
+            start_s=start,
+            end_s=end,
+            left_closed=left,
+            right_closed=right,
+            ids=ids,
+        )
+        for i, (start, end, left, right, ids) in enumerate(
+            [
+                (0.0, 2, True, True, None),
+                (0, 2, False, True, ["5", "4", "3"]),
+                (0, 2, True, False, ["2", "1", "3"]),
+                (0, 2, False, False, None),
+                (2, 2.0, True, True, None),
+                (2, 2, True, False, None),
+                (2.5, 3, True, True, None),
+                (0, 4, True, True, ["6", "missing"]),
+            ]
+        )
+    ]
+    expected = [check_claims(packet, [c], **pin(packet))["data"]["results"][0] for c in claims]
+    assert check_claims(packet, claims, **pin(packet))["data"]["results"] == expected
+
+
+def test_batched_claims_keep_unsorted_evidence_order_and_id_errors():
+    from sim.orbint.delivery import _seal
+
+    data = series([0, 1, 2, 3])["data"]
+    data["rows"].reverse()
+    claims = [
+        dict(id="a", stat="max", op="eq", value=2, unit="m", start_s=DAY, end_s=2 * DAY),
+        dict(id="b", stat="max", op="eq", value=1, unit="m", start_s=0, end_s=DAY, ids=["1"]),
+    ]
+    packet = _seal(data)
+    results = check_claims(packet, claims, **pin(packet))["data"]["results"]
+    assert [r["selected_ids"] for r in results] == [["2", "1"], ["1"]]
+    data["rows"].reverse()
+    del data["rows"][-1]["id"]
+    packet = _seal(data)
+    with pytest.raises(KeyError, match="id"):
+        check_claims(packet, claims, **pin(packet))
 
 
 def test_ch08_engineering_units_coverage():
@@ -316,6 +398,62 @@ def test_pair_parity_and_held_epochs(tmp_path, capsys):
     )
 
 
+@pytest.mark.parametrize(
+    "start,end,hours,steps",
+    [
+        (994.1, 4594.1, 1, 120),
+        (496.4, 4096.4, 1, 120),
+        (0.3 - 0.2, 3600.1, 1, 120),
+        (0.1 + 0.2, 3600.3, 1, 120),
+        (994.1, 4594.100001, 2, 121),
+    ],
+)
+def test_pair_fractional_hour_boundaries(tmp_path, start, end, hours, steps):
+    from sim.orbint.catalog_pair import catalog_pair
+
+    a, b = [pair_source(tmp_path, n) for n in (90001, 90002)]
+    data = catalog_pair(a, b, start_s=start, end_s=end, cutoff_s=DAY, screen_age_s=DAY, within_km=10)["data"]
+    assert len(data["grid_s"]) == hours
+    assert data["grid_s"][-1] < end
+    assert data["summary"]["persistence"]["longest_consecutive_samples"] == hours
+    assert data["summary"]["screen"]["requested"] == steps
+
+
+def test_pair_reuses_only_same_request_hourly_fit_states(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from sim.orbint import catalog_pair
+
+    a, b = [pair_source(tmp_path, n, later=30 + i) for i, n in enumerate((90001, 90002))]
+    calls = Counter()
+    original = catalog_pair.states
+
+    def observed(row, times):
+        (t,) = times
+        calls[row["id"], t] += 1
+        return original(row, times)
+
+    monkeypatch.setattr(catalog_pair, "states", observed)
+    args = dict(start_s=3600.25, end_s=2 * STEP, cutoff_s=DAY)
+    packet = catalog_pair.catalog_pair(a, b, **args)
+    data = packet["data"]
+    expected = {
+        (fit, sample["time_s"])
+        for group in data["samples"].values()
+        for sample in group
+        for fit in sample["ids"]
+    }
+    forecast = data["forecast"]
+    assert forecast["samples"]
+    for sample in forecast["samples"]:
+        for fit in forecast["initial_ids"] + sample["ids"]:
+            expected.add((fit, sample["time_s"]))
+    assert calls == Counter(expected)
+    calls.clear()
+    assert catalog_pair.catalog_pair(a, b, **args) == packet
+    assert calls == Counter(expected)
+
+
 def test_pair_missing_coverage_and_identity(tmp_path):
     from sim.orbint.catalog_pair import catalog_pair
 
@@ -336,6 +474,14 @@ def test_pair_missing_coverage_and_identity(tmp_path):
         catalog_pair(a, b, **args)
 
 
+def test_pair_rejects_same_norad_number_with_different_padding(tmp_path):
+    from sim.orbint.catalog_pair import catalog_pair
+
+    a, b = [pair_source(tmp_path, n) for n in (5, "00005")]
+    with pytest.raises(ValueError, match="distinct"):
+        catalog_pair(a, b, start_s=3600, end_s=STEP, cutoff_s=DAY, within_km=10)
+
+
 def test_pair_late_conflict_does_not_change_issue(tmp_path):
     from sim.orbint.catalog_pair import catalog_pair
 
@@ -349,6 +495,31 @@ def test_pair_late_conflict_does_not_change_issue(tmp_path):
     assert after["data"]["summary"]["conflicts"] == [1, 0]
     assert after["data"]["forecast"]["status"] == "no_common_later_support"
     assert after["data"]["samples"]["prior"][0] is None
+
+
+@pytest.mark.parametrize("replacement", ["object", "fit"])
+def test_pair_rejects_changed_issue_during_manifest_refresh(tmp_path, monkeypatch, replacement):
+    from sim.orbint import catalog_pair
+
+    a, b = [pair_source(tmp_path, n) for n in (90001, 90002)]
+    original = catalog_pair._issued
+
+    def refresh(paths, cutoff, clock):
+        packets = original(paths, cutoff, clock)
+        if cutoff == 3600:
+            if replacement == "object":
+                a.write_text(pair_source(tmp_path, 90003).read_text())
+            else:
+                doc = json.loads(a.read_text())
+                doc["sources"][0] = delivery(
+                    tmp_path, "sat90001e0", gp(NORAD_CAT_ID=90001, MEAN_ANOMALY=50), 2, native_id="90001"
+                )
+                a.write_text(json.dumps(doc))
+        return packets
+
+    monkeypatch.setattr(catalog_pair, "_issued", refresh)
+    with pytest.raises(ValueError, match="successive issues|issued delivery changed"):
+        catalog_pair.catalog_pair(a, b, start_s=3600, end_s=STEP * 2, cutoff_s=DAY)
 
 
 def test_readonly_catalog_import_without_temp_directory():
@@ -372,6 +543,85 @@ with patch("tempfile.gettempdir",side_effect=FileNotFoundError("read-only")):
     )
 
 
+def test_hourly_fit_choice_bounds_epoch_reads_and_matches_full_scan():
+    from sim.orbint.catalog_pair import MODES, _choice, select
+
+    reads = 0
+
+    class Fit(dict):
+        def __getitem__(self, key):
+            nonlocal reads
+            reads += 1
+            return super().__getitem__(key)
+
+    rows = [Fit(time_s=i * 60) for i in range(256)]
+    for mode in MODES:
+        for t in (-60, 0, 30, 9001, 15300, 15360, 15361):
+            try:
+                expected = select(rows, t, mode)
+            except ValueError:
+                expected = None
+            if expected is not None and abs(t - expected["time_s"]) > 60:
+                expected = None
+            reads = 0
+            assert _choice(rows, t, mode, 60) is expected
+            assert reads <= len(rows).bit_length() + 8
+
+
+def test_pair_fractional_fit_midpoint_uses_earlier_epoch():
+    import numpy as np
+
+    from sim.orbint.catalog_pair import _choice, select
+    from sim.orbint.catalog_screen import _indices
+
+    rows = [dict(id="early", time_s=0.1), dict(id="late", time_s=7199.9)]
+    grid = np.array([3599.999999, 3600.0, 3600.000001])
+    for mode, expected in (("nearest", [0, 0, 1]), ("prior", [0, 0, 0]), ("following", [1, 1, 1])):
+        assert _indices(rows, grid, mode, DAY).tolist() == expected
+        for t, i in zip(grid, expected, strict=True):
+            assert select(rows, t, mode)["id"] == rows[i]["id"]
+            assert _choice(rows, t, mode, DAY)["id"] == rows[i]["id"]
+
+    for limit, index in ((3599.9, 0), (3599.899999, -1)):
+        assert _indices(rows, grid[1:2], "nearest", limit).tolist() == [index]
+        assert _choice(rows, 3600.0, "nearest", limit) is (rows[0] if index == 0 else None)
+
+    # A genuinely later off-grid request must not be rounded back onto the tie.
+    later = np.nextafter(3600.0, np.inf)
+    assert select(rows, later, "nearest")["id"] == "late"
+    assert _indices(rows, np.array([later]), "nearest", DAY).tolist() == [1]
+
+    # The earlier fit also wins when its binary age rounds just above the limit.
+    rows = [dict(time_s=0.1), dict(time_s=0.7)]
+    assert _choice(rows, 0.4, "nearest", 0.3) is rows[0]
+    assert _indices(rows, np.array([0.4]), "nearest", 0.3).tolist() == [0]
+
+    # Odd microsecond separations have an exact half-microsecond midpoint.
+    rows = [dict(time_s=0.100019), dict(time_s=0.7)]
+    midpoint, bound = 0.4000095, 0.2999905
+    for limit, index in ((bound, 0), (np.nextafter(bound, 0.0), -1)):
+        assert _choice(rows, midpoint, "nearest", limit) is (rows[0] if index == 0 else None)
+        assert _indices(rows, np.array([midpoint]), "nearest", limit).tolist() == [index]
+    later = np.nextafter(midpoint, np.inf)
+    assert _choice(rows, later, "prior", bound) is None
+    assert _indices(rows, np.array([later]), "prior", bound).tolist() == [-1]
+
+
+def test_pair_midpoint_far_from_archive_origin_matches_screen():
+    import numpy as np
+
+    from sim.orbint.catalog_pair import _choice, select
+    from sim.orbint.catalog_screen import _indices
+
+    rows = [dict(time_s=1_350_000_000.0), dict(time_s=1_350_007_200.000039)]
+    midpoint = 1_350_003_600.0000195
+    grid = np.array([np.nextafter(midpoint, -np.inf), midpoint, np.nextafter(midpoint, np.inf)])
+    assert _indices(rows, grid, "nearest", DAY).tolist() == [0, 0, 1]
+    for t, expected in zip(grid, (rows[0], rows[0], rows[1]), strict=True):
+        assert select(rows, float(t), "nearest") is expected
+        assert _choice(rows, float(t), "nearest", DAY) is expected
+
+
 def test_pair_screen_selection_parity():
     import numpy as np
 
@@ -388,6 +638,42 @@ def test_pair_screen_selection_parity():
                 assert i == -1
             else:
                 assert i == (rows.index(r) if abs(t - r["time_s"]) <= 60 else -1)
+
+
+def test_pair_screen_groups_contiguous_views_across_switches_and_gaps(tmp_path, monkeypatch):
+    import numpy as np
+
+    from sim.data_io.time import parse_time
+    from sim.orbint import catalog_screen
+    from sim.orbint.catalog_history import usable_rows
+
+    rows = []
+    for switch in (120, 60):
+        source = delivery(tmp_path, "series", [gp(t / STEP) for t in (0, switch, 300)], available=300)
+        rows.append(usable_rows(catalog_history([manifest(tmp_path, source)], cutoff_s=300)["data"]))
+    grid = np.arange(0, 360, 30, dtype=float)
+    original = catalog_screen.states
+    batches = []
+    proposals = []
+
+    def observed(row, times):
+        if isinstance(times, np.ndarray):
+            assert np.shares_memory(times, grid)
+            batches.append(times.tolist())
+        else:
+            proposals.append(times)
+        return original(row, times)
+
+    monkeypatch.setattr(catalog_screen, "states", observed)
+    anchor = parse_time(EPOCH)
+    empty = catalog_screen._screen(rows, grid[:0], "prior", 90, anchor, 90)
+    assert empty == dict(supported=0, candidate=None)
+    result = catalog_screen._screen(rows, grid, "prior", 90, anchor, 90)
+    assert batches == [block for block in ([0, 30], [60, 90], [120, 150], [300, 330]) for _ in rows]
+    assert len(proposals) == len(batches)
+    assert result["supported"] == 8
+    assert result["candidate"]["time_s"] == 0
+    assert result["candidate"]["edge"]
 
 
 def test_pair_screen_flyby_and_age_gate(monkeypatch):
@@ -419,6 +705,26 @@ def test_pair_screen_flyby_and_age_gate(monkeypatch):
     assert a["beyond_review_age"] and not a["edge"]
     rows[0].append(dict(time_s=100, moving=True))
     assert catalog_screen.screen(rows, 0, 300, 1500, anchor, 900)["prior"]["candidate"]["edge"]
+
+
+@pytest.mark.parametrize(
+    "epoch, start, sample, bound",
+    [(29.999, 0.577, 30.577, 0.578), (0.100019, 0.4000095, 0.4000095, 0.2999905)],
+)
+def test_pair_screen_review_age_includes_fractional_boundary(monkeypatch, epoch, start, sample, bound):
+    import numpy as np
+
+    from sim.data_io.time import parse_time
+    from sim.orbint import catalog_screen
+
+    # Each case has exactly one supported sample in the one-second screen.
+    monkeypatch.setattr(catalog_screen, "states", lambda row, times: np.zeros((len(times), 6)))
+    rows = [[dict(time_s=epoch)] for _ in range(2)]
+    for limit, beyond in ((bound, False), (float(np.nextafter(bound, 0.0)), True)):
+        result = catalog_screen.screen(rows, start, start + 3600, 1.0, parse_time(EPOCH), limit)
+        candidate = result["prior"]["candidate"]
+        assert candidate["time_s"] == sample
+        assert candidate["beyond_review_age"] is beyond
 
 
 def test_pair_screen_separate_age(tmp_path):

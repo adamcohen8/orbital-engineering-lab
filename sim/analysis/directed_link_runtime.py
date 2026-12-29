@@ -8,7 +8,7 @@ from typing import Callable
 
 import numpy as np
 
-from sim.analysis.directed_link import LINK_REASON_NAMES
+from sim.analysis.directed_link import _MARGIN_TOLERANCE_DB, LINK_REASON_NAMES
 
 RUNTIME_LINK_MONITOR_CONTRACT_VERSION = "oel.directed-link-runtime-monitor.v0.2"
 
@@ -64,6 +64,8 @@ class RuntimeLinkEvaluation:
             raise ValueError("primary_reason must be a Directed Link Analysis reason.")
         if self.available != (reason == "available"):
             raise ValueError("available and primary_reason are inconsistent.")
+        if reason in {"available", "negative_margin"} and self.available != (margin >= -_MARGIN_TOLERANCE_DB):
+            raise ValueError("margin_db and primary_reason are inconsistent.")
         if len(config_digest) != 64 or any(
             character not in "0123456789abcdef" for character in config_digest
         ):

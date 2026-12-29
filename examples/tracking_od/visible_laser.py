@@ -41,7 +41,7 @@ def visible_problem(path=ROOT / "synthetic_visible.np2"):
     simulator = scenario["simulator"]
     simulator.update(initial_jd_utc=epoch, duration_s=1400.0)
     simulator["dynamics"]["attitude"]["enabled"] = False
-    simulator["dynamics"]["orbit"].update(numeric_backend="python", j2=True)
+    simulator["dynamics"]["orbit"].update(numeric_backend="rust", j2=True)
     return dict(
         schema=SCHEMA,
         object_id=config["object_id"],

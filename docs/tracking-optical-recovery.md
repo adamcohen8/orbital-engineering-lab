@@ -18,9 +18,12 @@ independent scalar RA/Dec conversion.  The fit invokes
 `run_angles_only_iod`, whose candidates are ranked from fit rows and physical
 checks only.  Held-out rows are scored after the fit and are not assimilated.
 
-For each retained candidate the result records fit and holdout angular RMS,
-future RA/Dec predictions, a finite-difference information covariance, and a
-95 percent local sky ellipse.  Pairwise candidate separation is reported by
+For each retained candidate the result records fit and holdout angular RMS
+and future RA/Dec predictions. A full-rank whitened and scaled fit design
+also yields a finite-difference information covariance and a 95 percent
+local RA/Dec ellipse. A rank-deficient design yields
+`covariance_status=rank_deficient_fit`, a null covariance and no ellipses.
+Pairwise candidate separation is reported by
 held-out epoch.  Half the largest retained separation is a field-radius lower
 bound only.  It does not establish that a finite field encloses the complete
 nonlinear admissible set, and a local covariance is not a validated enclosure.

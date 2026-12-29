@@ -9,6 +9,7 @@ from sim.estimation.cislunar_od import (
     CislunarObservation,
     CislunarSensor,
     analyze_cislunar_observability,
+    apply_cislunar_link_controls,
     filter_cislunar_joint_od,
     fit_cislunar_joint_od,
     generate_cislunar_observations,
@@ -87,6 +88,52 @@ def test_cr3bp_joint_transition_matches_independent_state_propagation():
     np.testing.assert_allclose(transition[:12, :12] @ direction, (plus - minus)[:12] / 2.0e-3, rtol=2.0e-5, atol=2.0e-5)
 
 
+@pytest.mark.parametrize(
+    "clocks, names, tail, expected",
+    [
+        (False, ("range",), [1.0], 337001.0),
+        (True, ("range",), [0.0, 0.0, 1.0e-6, 0.0, 1.0], 337001.299792458),
+        (False, ("a", "b", "c", "range"), [2.0, 3.0, 4.0, 1.0], 337001.0),
+    ],
+)
+def test_generated_range_uses_truth_clock_and_bias_layout(clocks, names, tail, expected):
+    model = CislunarCR3BP(3600.0)
+    truth = np.zeros(12 + len(tail))
+    truth[[0, 6]] = [30000.0, 367000.0]
+    truth[12:] = tail
+    sensor = CislunarSensor("inter_range", sigma=0.1, bias_name="range")
+    packet = generate_cislunar_observations(
+        model, truth, [0.0], [sensor], add_noise=False, estimate_clocks=clocks, bias_names=names
+    )
+    (row,) = packet.observations
+    assert row.bias_name == "range"
+    assert row.value[0] == pytest.approx(expected, abs=1.0e-9)
+
+
+@pytest.mark.parametrize(
+    "size, names, error",
+    [
+        (12, ("range",), "truth_state has 12 elements"),
+        (14, ("range",), "truth_state has 14 elements"),
+        (14, ("range", "range"), "bias_names must be unique"),
+        (13, ("other",), "unestimated bias 'range'"),
+    ],
+)
+def test_generated_range_rejects_invalid_bias_layout_before_sampling(size, names, error):
+    model = CislunarCR3BP(3600.0)
+    sensor = CislunarSensor("inter_range", bias_name="range")
+    with pytest.raises(ValueError, match=error):
+        generate_cislunar_observations(model, np.zeros(size), [], [sensor], bias_names=names)
+
+
+@pytest.mark.parametrize("kind", ["inter_bearing", "station_bearing", "body_bearing", "state_position"])
+def test_generated_observations_reject_unsupported_additive_bias(kind):
+    model = CislunarCR3BP(3600.0)
+    sensor = CislunarSensor(kind, bias_name="offset")
+    with pytest.raises(ValueError, match="does not support an additive sensor bias"):
+        generate_cislunar_observations(model, np.zeros(13), [], [sensor], bias_names=("offset",))
+
+
 def test_clocks_outages_visibility_and_measurement_units_are_retained():
     model, truth, sensors = _fixture(clocks=True)
     observations = generate_cislunar_observations(
@@ -108,6 +155,21 @@ def test_clocks_outages_visibility_and_measurement_units_are_retained():
     assert observations.by_kind("station_bearing")[0].value.size == 2
 
 
+@pytest.mark.parametrize("body", ["earth", "moon"])
+def test_station_negative_elevation_mask_does_not_allow_a_path_through_the_primary(body):
+    model, truth, _ = _fixture()
+    sensor = CislunarSensor("station_range", station_body=body, minimum_elevation_deg=-10.0)
+    station = model.station_state(sensor)[:3]
+    # Both endpoints are on or outside the body, but this chord dips inside.
+    truth[6:9] = station + [-100.0, 2000.0, 0.0]
+    packet = generate_cislunar_observations(model, truth, [0.0], [sensor], add_noise=False)
+    assert packet.omitted_count == 1
+    assert "primary_occultation" in packet.omission_reasons[0]
+    # A tangent only touches the surface at the station.
+    truth[6:9] = station + [0.0, 2000.0, 0.0]
+    assert model.visibility(truth, sensor, 0.0) == (True, "visible")
+
+
 def test_joint_batch_preserves_crosslink_only_ambiguity_and_reports_rank():
     model, truth, _ = _fixture()
     sensors = (CislunarSensor("inter_range", sigma=0.1, name="crosslink"),)
@@ -121,6 +183,30 @@ def test_joint_batch_preserves_crosslink_only_ambiguity_and_reports_rank():
     assert result.data_rank < 12
     assert result.ambiguity_status == "prior_dominated_or_ambiguous"
     assert result.batch.diagnostics["failure_classification"] == "non_observability"
+
+
+@pytest.mark.parametrize("clocks, count", [(False, 2), (False, 4), (True, 2)])
+def test_ekf_bias_derivative_and_update_follow_the_named_layout(clocks, count):
+    from sim.estimation.cislunar_od import _measurement_jacobian
+
+    model = CislunarCR3BP(3600.0)
+    offset = 16 if clocks else 12
+    state = np.zeros(offset + count)
+    state[[0, 6]] = [30000.0, 367000.0]
+    covariance = np.diag([1.0e-6] * offset + [1.0] * count)
+    row = CislunarObservation(0.0, "inter_range", 337001.0, 0.02, clocked=False, bias_name="range")
+    names = ("range", "other", "third", "fourth")[:count]
+    results = []
+    for order in (names, names[::-1]):
+        _, jacobian = _measurement_jacobian(model, state, row, order, clocks)
+        assert jacobian[0, offset + order.index("range")] == pytest.approx(1.0, abs=5.0e-8)
+        record = filter_cislunar_joint_od(
+            model, state, covariance, [row], estimator="ekf", estimate_clocks=clocks, bias_names=order
+        ).records[0]
+        indices = list(range(offset)) + [offset + order.index(name) for name in names]
+        results.append((record.filtered_state[indices], record.filtered_covariance[np.ix_(indices, indices)]))
+    np.testing.assert_array_equal(results[0][0], results[1][0])
+    np.testing.assert_array_equal(results[0][1], results[1][1])
 
 
 def test_filter_and_smoother_support_both_joint_estimators():
@@ -170,12 +256,36 @@ def test_filter_rejects_arrival_order_that_would_leak_a_late_measurement():
         )
 
 
+def test_link_controls_preserve_late_arrivals_and_add_delay_only_to_crosslinks():
+    model, truth, _ = _fixture()
+    rows = (
+        CislunarObservation(0.0, "state_position", truth[:3], 1.0, target="a", arrival_time_s=20.0),
+        CislunarObservation(10.0, "inter_range", 10000.0, 0.02, arrival_time_s=12.0),
+    )
+    packet = apply_cislunar_link_controls(rows)
+    assert [row.arrival_time_s for row in packet.observations] == [20.0, 12.0]
+    delayed = apply_cislunar_link_controls(packet, link_delay_s=3.0)
+    assert [row.arrival_time_s for row in delayed.observations] == [20.0, 15.0]
+    with pytest.raises(ValueError, match="out-of-sequence"):
+        filter_cislunar_joint_od(model, truth, np.eye(12), delayed)
+
+
 def test_observability_helper_does_not_turn_nullspace_into_certainty():
     names = joint_state_parameter_names(estimate_clocks=False)
     report = analyze_cislunar_observability(np.eye(4, 12), names, weak_count=2)
     assert report["data_rank"] == 4
     assert not report["data_full_rank"]
     assert len(report["weak_directions"]) == 2
+    for weak in report["weak_directions"]:
+        np.testing.assert_allclose(np.eye(4, 12) @ weak["direction"], 0.0, atol=1e-14)
+
+
+def test_cislunar_weak_directions_are_mapped_back_to_native_coordinates():
+    jacobian = np.ones((2, 2))
+    report = analyze_cislunar_observability(jacobian, ("a", "b"), scales=[1.0, 2.0], weak_count=1)
+    direction = report["weak_directions"][0]["direction"]
+    assert np.linalg.norm(direction) == pytest.approx(1.0)
+    np.testing.assert_allclose(jacobian @ direction, 0.0, atol=1e-14)
 
 
 def test_pair_study_keeps_shared_prior_and_holdout_controls_explicit():
@@ -203,3 +313,17 @@ def test_pair_study_keeps_shared_prior_and_holdout_controls_explicit():
     assert study.controls["link_drop_count"] == 1
     assert study.controls["link_delay_s"] == 2.0
     assert study.distributed_a.disposition in {"conditioned_on_shared_prior", "locally_observable_conditioned_solution"}
+
+
+@pytest.mark.parametrize("body", ["earth", "moon"])
+def test_fixed_rotating_station_range_rate_matches_range_derivative(body):
+    model, truth, _ = _fixture()
+    options = dict(station_body=body, station_longitude_rad=0.4, target="b", clocked=False)
+
+    def predict(kind, seconds):
+        sensor = CislunarSensor(kind, **options)
+        state = model.state_at(truth, seconds)
+        return predict_cislunar_observation(model, state, sensor, time_s=seconds)[0]
+
+    difference = (predict("station_range", 11.0) - predict("station_range", 9.0)) / 2.0
+    assert predict("station_range_rate", 10.0) == pytest.approx(difference, abs=1e-9, rel=0.0)

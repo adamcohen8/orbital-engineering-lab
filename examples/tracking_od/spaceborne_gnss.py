@@ -33,7 +33,7 @@ def rotation(t):
 
 def fixture(systems=("G", "E"), *, clock_step=False, loss=False):
     orbit = AugmentedONPDynamics(
-        propagator=OrbitPropagator(numeric_backend="python"),
+        propagator=OrbitPropagator(numeric_backend="rust"),
         context=OrbitContext(EARTH_MU_KM3_S2, 100.0),
         environment={},
         parameters=(),

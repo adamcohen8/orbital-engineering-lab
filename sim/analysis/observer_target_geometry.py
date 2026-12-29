@@ -151,9 +151,17 @@ def evaluate_surface_targets_ecef(
     horizon_clearance = np.einsum("ij,ij->i", normals, observer - targets)
     cosine_off_axis = (delta @ boresight) / ranges
     visible = horizon_clearance > range_tolerance
-    inside_pattern = cosine_off_axis >= float(
-        np.cos(half_angle + angular_tolerance)
-    )
+    angular_limit = half_angle + angular_tolerance
+    pattern_cosine = float(np.cos(angular_limit))
+    inside_pattern = cosine_off_axis >= pattern_cosine
+    # Allow for the accepted 1e-10 boresight norm error and rounding. Near
+    # the cutoff, distinct small angles can have the same rounded cosine.
+    near_boundary = np.abs(cosine_off_axis - pattern_cosine) <= 2.0e-10
+    if np.any(near_boundary):
+        rays = delta[near_boundary]
+        inside_pattern[near_boundary] = np.arctan2(
+            np.linalg.norm(np.cross(rays, boresight), axis=1), rays @ boresight
+        ) <= angular_limit
     if maximum_range is None:
         inside_range = np.ones(ranges.shape, dtype=bool)
     else:

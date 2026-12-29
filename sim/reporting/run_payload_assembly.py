@@ -198,8 +198,27 @@ class SingleRunPayloadAssembler:
                 }
                 for observer, by_target in knowledge_measurements_out.items()
             }
+            contact = getattr(engine, "rocket_terminal_state", None)
+            terminal = getattr(engine, "rocket_terminal_step", None)
+            terminal_metrics = {}
+            if contact is not None and terminal is not None:
+                aid = contact["object_id"]
+                thrust_out[aid] = thrust_out[aid].copy()
+                torque_out[aid] = torque_out[aid].copy()
+                thrust_out[aid][-1] = terminal.thrust_eci_km_s2
+                torque_out[aid][-1] = terminal.torque_body_nm
+                if engine.rocket is not None and aid == rocket_object_id:
+                    # Throttle commands are stored at interval starts. Only
+                    # replace the endpoint metrics of the primary rocket.
+                    terminal_metrics = {
+                        **terminal.metrics, "stage_index": terminal.stage_index,
+                        "q_dyn_pa": terminal.q_dyn_pa, "mach": terminal.mach,
+                    }
             for key, hist in rocket_metrics_out.items():
-                if key in {"stage_index", "guidance_phase_code"}:
+                if key in terminal_metrics:
+                    rocket_metrics_out[key] = hist.copy()
+                    rocket_metrics_out[key][-1] = terminal_metrics[key]
+                elif key in {"stage_index", "guidance_phase_code"}:
                     # The samples do not tell us when a code changed within
                     # the interval. A numeric blend can invent another phase.
                     values = np.array(hist, dtype=float, copy=True)
@@ -442,21 +461,22 @@ class SingleRunPayloadAssembler:
                     bounded_records[key] = deepcopy(value)
             payload["spacecraft_resource_records"] = bounded_records
         payload["impulsive_maneuvers"] = list(engine.impulsive_maneuvers)
-        payload["collision_events"] = list(engine.collision_events)
+        payload["collision_events"] = self._events_through_termination(list(engine.collision_events))
         if getattr(engine, "docking_stepper", None) is not None:
             payload["docking"] = engine.docking_stepper.evidence()
             payload["summary"]["docking"] = payload["docking"]["summary"]
-        if engine.collision_events:
-            payload["summary"]["collisions"] = {"count": len(engine.collision_events)}
+        if payload["collision_events"]:
+            payload["summary"]["collisions"] = {"count": len(payload["collision_events"])}
         if engine.impulsive_maneuvers:
+            # Group references once, keeping the original summation order within each object.
+            by_object: dict[str, list[dict[str, Any]]] = {}
+            for row in engine.impulsive_maneuvers:
+                by_object.setdefault(row["object_id"], []).append(row)
             payload["summary"]["impulsive_maneuvers"] = {
                 "count": len(engine.impulsive_maneuvers),
                 "total_delta_v_m_s_by_object": {
-                    object_id: float(sum(
-                        np.linalg.norm(row["delta_v_eci_m_s"])
-                        for row in engine.impulsive_maneuvers if row["object_id"] == object_id
-                    ))
-                    for object_id in sorted({row["object_id"] for row in engine.impulsive_maneuvers})
+                    object_id: float(sum(np.linalg.norm(row["delta_v_eci_m_s"]) for row in by_object[object_id]))
+                    for object_id in sorted(by_object)
                 },
             }
         return payload
@@ -469,6 +489,8 @@ class SingleRunPayloadAssembler:
         return engine.throttle_hist.get(rocket_object_id, np.array([]))
 
     def ensure_full_history_allowed(self) -> None:
+        if getattr(self.engine, "live_history", False):
+            raise _DynamicHistoryModeError("Live history is step-driven. Use full history for simulation reports.")
         if self.engine.history_mode == "dynamic":
             raise _DynamicHistoryModeError("Dynamic history mode is only supported for step-driven game sessions.")
 
@@ -493,6 +515,7 @@ class SingleRunPayloadAssembler:
                 knowledge_hist=parts.knowledge_hist,
                 knowledge_measurement_hist=parts.knowledge_measurement_hist,
                 rocket_metrics=parts.rocket_metrics,
+                rocket_launch_time_s=getattr(getattr(engine.rocket, "rocket_state", None), "launch_time_s", None),
                 reentry_metrics=parts.reentry_metrics,
                 heating_metrics=parts.heating_metrics,
                 bridge_hist={
@@ -501,6 +524,7 @@ class SingleRunPayloadAssembler:
                 object_state_frames=dict(payload.get("object_state_frames", {}) or {}),
                 object_propagation=dict(payload.get("object_propagation", {}) or {}),
                 extra_artifacts=dict(payload.get("extra_artifacts", {}) or {}),
+                impulsive_maneuvers=tuple(payload.get("impulsive_maneuvers") or ()),
             ),
         )
 

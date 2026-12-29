@@ -103,6 +103,7 @@ class GamePilotInputAdapter:
         self._last_live_control_signature: tuple[tuple[ControlAxisSample, ...], bool] | None = None
         self.timeline: list[GameInputTimelineEntry] = []
         self.control_mode = profile.mode.value
+        self.aerodynamic_control_active = False
         self._physical_runtime: object | None = None
         self.ballistic_coefficient_min_kg_m2 = 40.0
         self.ballistic_coefficient_max_kg_m2 = 200.0
@@ -154,15 +155,24 @@ class GamePilotInputAdapter:
         hardware = getattr(runtime, "hardware", {}).get(actuator_id) if runtime is not None else None
         return float(getattr(hardware, "position", default))
 
+    def _sample_axes(self, command_state: object) -> tuple[ControlAxisSample, ...]:
+        if self.profile.mode is GamePilotMode.AERODYNAMIC:
+            # A released bank key may still publish a nonzero held position.
+            self.aerodynamic_control_active = any(
+                abs(float(getattr(command_state, source, 0.0))) > 1.0e-9
+                for _, source in self.aerodynamic_axis_sources
+            )
+        return self._axes(command_state)
+
     def sample(self, command_state: object, *, at: ClockTag) -> InputEvent:
-        axes = self._axes(command_state)
+        axes = self._sample_axes(command_state)
         firing = bool(getattr(command_state, "firing", False))
         return self._emit_sample(axes, firing=firing, at=at)
 
     def sample_if_changed(self, command_state: object, *, at: ClockTag) -> InputEvent | None:
         """Publish the initial control state and subsequent input transitions."""
 
-        axes = self._axes(command_state)
+        axes = self._sample_axes(command_state)
         firing = bool(getattr(command_state, "firing", False))
         return self._emit_if_changed(axes, firing=firing, at=at)
 

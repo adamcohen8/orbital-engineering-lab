@@ -1,6 +1,6 @@
 //! Near-Earth and deep-space partials in the numeric OGP contract. No TLE rounding or
 //! epoch differentiation. A derivative is available only for a smooth row.
-use super::Elements;
+use super::{Elements, XPDOTP};
 use sgp4::{
     differential::{DeepSpace, Dual, NearEarth},
     Orbit, WGS72,
@@ -35,7 +35,7 @@ pub(super) fn seeded(p: Elements) -> Result<(Orbit<Seed>, Seed), String> {
         std::array::from_fn(|k| Seed::basis(values[k], k).unwrap());
     let radians = 1.0_f64.to_radians();
     let inclination = i * radians;
-    let mean_motion = sgp4::differential::recovered_motion(&WGS72, inclination, e, n * PI / 720.)
+    let mean_motion = sgp4::differential::recovered_motion(&WGS72, inclination, e, n / XPDOTP)
         .ok_or("Invalid OGP mean-motion derivative")?;
     Ok((
         Orbit {

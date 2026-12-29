@@ -5,8 +5,10 @@ resource owner evaluates the policy at deterministic control ticks and applies
 the resulting load to the next accepted interval. A control decision never
 rewrites energy already served.
 
-The feature is available through the Python resource backend. Existing power
-and thermal specifications remain unchanged when `controlled_loads` is absent.
+Controlled loads run on the default Rust resource backend. Set
+`numeric_backend: python` in the resource specification to use the Python
+reference implementation. Existing power and thermal specifications remain
+unchanged when `controlled_loads` is absent.
 
 ```yaml
 power:
@@ -34,6 +36,12 @@ be supplied as `load_schedule` with `{time_s, load_w}` entries. Its nominal
 load is multiplied by the active control fraction before power allocation.
 `heat_node_id` selects the thermal-network node that receives the load's
 served heat. It defaults to the network's declared `load_node`.
+
+Housekeeping receives power first. The remaining power goes to higher
+integer priorities first. The baseline has priority zero. A controlled
+load defaults to zero and its heater inherits its priority. At equal
+priority, the baseline comes first, then loads in declaration order,
+then heaters in the same order.
 
 The response can be one of the following.
 

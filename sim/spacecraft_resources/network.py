@@ -3,11 +3,20 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 
 import numpy as np
 
 from sim.spacecraft_resources.fields import _mapping, _normal_body, _number
-from sim.spacecraft_resources.materials import MaterialResponse, validate_materials, validate_node_material
+from sim.spacecraft_resources.materials import (
+    MaterialResponse,
+    _capacity_probes,
+    _constant_heat_capacity,
+    _laplacian_probes,
+    _private_laplacian,
+    validate_materials,
+    validate_node_material,
+)
 
 SIGMA = 5.670374419e-8
 NODE_PREFIX = "thermal_node."
@@ -129,8 +138,11 @@ def validate_network(value, path, powered):
 
 
 class ThermalNetwork:
-    def __init__(self, spec, *, coupled=False):
+    def __init__(self, spec, *, coupled=False, numeric_backend="rust"):
         self.thermal_spec = spec
+        if numeric_backend not in {"python", "rust"}:
+            raise ValueError("spacecraft resource numeric_backend must be python or rust")
+        self.numeric_backend = numeric_backend
         nodes = spec["nodes"]
         names = [n["id"] for n in nodes]
         self.prefixes = [f"{NODE_PREFIX}{name}." for name in names]
@@ -144,6 +156,14 @@ class ThermalNetwork:
         self.internal = np.array([n["internal_heat_w"] for n in nodes])
         self.load = names.index(spec["load_node"]) if "load_node" in spec else None
         self.loss = names.index(spec["loss_node"]) if "loss_node" in spec else None
+        # Node names can contain "__". Only disambiguate colliding pairs,
+        # using a separator outside the node identifier alphabet.
+        link_ids = [str(link.get("id", f"{link['from']}__{link['to']}")) for link in spec["links"]]
+        counts = Counter(link_ids)
+        self.link_ids = [
+            name if counts[name] == 1 else f"{link['from']}:{link['to']}"
+            for name, link in zip(link_ids, spec["links"])
+        ]
         self.laplacian = np.zeros((len(nodes), len(nodes)))
         for link in spec["links"]:
             if "conductance_w_k" not in link:
@@ -169,6 +189,9 @@ class ThermalNetwork:
             for face in faces
             if face.get("id") is not None
         }
+        self.face_normal_by_id = {
+            str(face["id"]): face["normal_body"] for face in faces if face.get("id") is not None
+        }
         self.face_node_by_id = {
             str(face["id"]): int(names.index(face["node"]))
             for face in faces
@@ -182,6 +205,7 @@ class ThermalNetwork:
         self.shortwave_area = np.array([f["area_m2"] * f["solar_absorptivity"] for f in faces])
         self.longwave_area = np.array([f["area_m2"] * f["infrared_emissivity"] for f in faces])
         self.emission = self._sum_by_node(self.longwave_area) * SIGMA
+        self._last_native_terms = None
 
     def _sum_by_node(self, values):
         return np.bincount(self.face_nodes, weights=values, minlength=len(self.capacity))
@@ -229,6 +253,15 @@ class ThermalNetwork:
 
     def _advance_temperatures(self, previous, incoming, h, time_s):
         if self.materials is None or not self.materials.variable:
+            if self.numeric_backend == "rust":
+                from sim.rust_spacecraft_backend import thermal_network_step
+
+                temperature, conducted, radiated, stored, residual = thermal_network_step(
+                    previous, incoming, self.capacity, self.laplacian, self.emission, h,
+                )
+                self._last_native_terms = (conducted, radiated, stored, residual)
+                return temperature, self.capacity, self.laplacian
+            self._last_native_terms = None
             temperature = self._solve(previous, incoming, h, self.capacity, self.laplacian)
             return temperature, self.capacity, self.laplacian
         # Conservative storage uses the interval-mean heat capacity. Conductive
@@ -238,17 +271,72 @@ class ThermalNetwork:
         # Finite-difference probes change one node at a time. Keep only the
         # last exact pair of temperatures per node for this nonlinear solve.
         capacities = {}
+        self._last_native_terms = None
+        initial_capacity = self.materials.capacity(self.capacity, previous, previous, cache=capacities)
+        # Variable conductivity alone still enters this nonlinear branch.
+        fixed_capacity = initial_capacity.copy() if _constant_heat_capacity(self.materials) else None
+        private_matrix = _private_laplacian(self.materials, self.laplacian)
+        evaluate_laplacian = _laplacian_probes(self.materials, self.laplacian)
+        initial_laplacian = evaluate_laplacian(previous)
+        evaluate_capacity = None
+        if fixed_capacity is None:
+            evaluate_capacity = _capacity_probes(self.materials, previous, initial_capacity, capacities)
+
+        # Scale by the initial W/K slope so that a small node is resolved
+        # even when its neighbor has a much larger thermal mass.
+        native_terms = None
+        if self.numeric_backend == "rust":
+            from sim.rust_spacecraft_backend import _thermal_material_probes
+
+            initial_terms, evaluate_terms = _thermal_material_probes(
+                previous, incoming, self.emission, initial_capacity, initial_laplacian, h,
+                private_matrix=private_matrix,
+            )
+
+            def native_terms(temperature, capacity, laplacian):
+                return evaluate_terms(temperature, capacity, laplacian, self.emission)
+
+            slope = initial_terms[4]
+            last_key = (previous.dtype, previous.tobytes())
+            last_probe = (initial_capacity, initial_laplacian, initial_terms)
+        else:
+            slope = initial_capacity / h
+            slope += initial_laplacian.diagonal() + 4 * self.emission * previous**3
+
+        def probe(temperature):
+            # MINPACK can repeat the initial probe and the accepted endpoint.
+            # The solver reuses its array, so retain its exact bytes, never a
+            # mutable reference. Only this solve has the same load and history.
+            nonlocal last_key, last_probe
+            if native_terms is not None:
+                key = (temperature.dtype, temperature.tobytes())
+                if key == last_key:
+                    return last_probe
+            if (
+                fixed_capacity is not None
+                and type(temperature) is np.ndarray
+                and temperature.dtype == np.float64
+                and temperature.shape == fixed_capacity.shape
+            ):
+                capacity = fixed_capacity.copy()
+            elif evaluate_capacity is not None:
+                capacity = evaluate_capacity(self.materials, self.capacity, previous, temperature)
+            else:
+                capacity = self.materials.capacity(self.capacity, previous, temperature, cache=capacities)
+            laplacian = evaluate_laplacian(temperature)
+            if native_terms is None:
+                return capacity, laplacian, None
+            last_probe = (capacity, laplacian, native_terms(temperature, capacity, laplacian))
+            last_key = key
+            return last_probe
 
         def balance(temperature):
-            capacity = self.materials.capacity(self.capacity, previous, temperature, cache=capacities)
-            laplacian = self.materials.laplacian(self.laplacian, temperature)
+            capacity, laplacian, terms = probe(temperature)
+            if terms is not None:
+                return terms[0]
             storage = capacity * (temperature - previous) / h
             return storage + laplacian @ temperature + self.emission * temperature**4 - incoming
 
-        # Scale each balance by its initial W/K slope so that a small node is
-        # resolved even when its neighbor has a much larger thermal mass.
-        slope = self.materials.capacity(self.capacity, previous, previous, cache=capacities) / h
-        slope += self.materials.laplacian(self.laplacian, previous).diagonal() + 4 * self.emission * previous**3
         solution = root(lambda temperature: balance(temperature) / slope, previous, tol=1e-12)
         temperature = solution.x
         if not (
@@ -258,8 +346,10 @@ class ThermalNetwork:
         ):
             raise ArithmeticError(f"material thermal network solve failed at t={time_s:g} s")
         self.materials.check_range(temperature, time_s)
-        capacity = self.materials.capacity(self.capacity, previous, temperature, cache=capacities)
-        laplacian = self.materials.laplacian(self.laplacian, temperature)
+        capacity, laplacian, terms = probe(temperature)
+        if terms is not None:
+            _, conducted, radiated, stored, _, residual = terms
+            self._last_native_terms = (conducted, radiated, stored, residual)
         return temperature, capacity, laplacian
 
     def face_area(self, face_id):
@@ -389,9 +479,14 @@ class ThermalNetwork:
             result["applied_heat_w"] = float(sum(applied))
             result["applied_heat_energy_j"] = old.get("applied_heat_energy_j", 0.0) + h * result["applied_heat_w"]
         temperature, capacity, laplacian = self._advance_temperatures(previous, incoming, h, result["time_s"])
-        radiated = self.emission * temperature**4
-        conducted = -(laplacian @ temperature)
-        node_storage = capacity * (temperature - previous) / h
+        native_terms = self._last_native_terms
+        if native_terms is None:
+            radiated = self.emission * temperature**4
+            conducted = -(laplacian @ temperature)
+            node_storage = capacity * (temperature - previous) / h
+            thermal_residual = float(sum(incoming - radiated) + sum(conducted) - sum(node_storage))
+        else:
+            conducted, radiated, node_storage, thermal_residual = native_terms
         stored = capacity @ (temperature - previous) / h
         # Retain signed per-link conduction for review and activity coupling.
         # A positive value flows from the declared ``from`` node to ``to``.
@@ -405,7 +500,7 @@ class ThermalNetwork:
             flow = conductance * (temperature[source_index] - temperature[target_index])
             prefix = f"thermal_link.link_{index}."
             result.update({
-                prefix + "link_id": str(link.get("id", f"{source}__{target}")),
+                prefix + "link_id": self.link_ids[index],
                 prefix + "source_node_id": source,
                 prefix + "target_node_id": target,
                 prefix + "heat_w": float(flow),
@@ -441,5 +536,5 @@ class ThermalNetwork:
             internal_heat_w=float(sum(internal)),
             radiated_heat_w=float(sum(radiated)),
             stored_heat_w=float(stored),
-            thermal_balance_residual_w=float(sum(incoming - radiated) - stored),
+            thermal_balance_residual_w=float(thermal_residual),
         )

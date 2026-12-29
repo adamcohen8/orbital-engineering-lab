@@ -97,7 +97,7 @@ def run_serial_monte_carlo_runs(
             continue
         if checkpoint:
             cached = _load_mc_checkpoint(outdir, iteration, str(item.get("config_hash", "")))
-            if cached is not None:
+            if _mc_checkpoint_can_resume(cached):
                 completed[iteration] = cached
                 if relative_range_writer is not None:
                     marker = getattr(relative_range_writer, "mark_checkpoint_omitted", None)
@@ -250,7 +250,7 @@ def run_monte_carlo_runs(
             iteration = int(item["iteration"])
             if checkpoint:
                 cached = _load_mc_checkpoint(outdir, iteration, str(item.get("config_hash", "")))
-                if cached is not None:
+                if _mc_checkpoint_can_resume(cached):
                     completed[iteration] = cached
                     if relative_range_writer is not None:
                         marker = getattr(relative_range_writer, "mark_checkpoint_omitted", None)
@@ -348,7 +348,7 @@ def run_monte_carlo_runs(
                 iteration = int(item["iteration"])
                 if checkpoint:
                     cached = _load_mc_checkpoint(outdir, iteration, str(item.get("config_hash", "")))
-                    if cached is not None:
+                    if _mc_checkpoint_can_resume(cached):
                         completed[iteration] = cached
                         if relative_range_writer is not None:
                             marker = getattr(relative_range_writer, "mark_checkpoint_omitted", None)

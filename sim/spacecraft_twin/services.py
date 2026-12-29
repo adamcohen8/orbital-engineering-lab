@@ -284,6 +284,34 @@ def diff(left_path, right_path):
     }
 
 
+def _record_sensor_noise(binding, knowledge, sensor):
+    """Report which twin uncertainties the selected knowledge product uses."""
+    from sim.knowledge.object_tracking import resolve_knowledge_models
+    from sim.reporting.runtime_telemetry import MEASUREMENT_COMPONENTS
+
+    estimation = knowledge.get("estimation") or {}
+    if not isinstance(estimation, dict):
+        raise ValueError("knowledge.estimation must be a mapping.")
+    _, model = resolve_knowledge_models(
+        estimation.get("type", "ekf"), estimation.get("measurement_model", "state")
+    )
+    sigma_for = {
+        "azimuth": "angle_sigma_rad",
+        "elevation": "angle_sigma_rad",
+        "range": "range_sigma_km",
+        "range_rate": "range_rate_sigma_km_s",
+    }
+    used = {sigma_for[name] for name, _ in MEASUREMENT_COMPONENTS.get(model, ())}
+    inactive = sorted(set(sensor["sensor_error"]) - used)
+    binding["tracking_sensor_measurement_model"] = model
+    binding["tracking_sensor_inactive_noise_parameters"] = inactive
+    if inactive:
+        binding["note"] += (
+            f" The {model} measurement model ignores these mounted sensor parameters"
+            f" ({', '.join(inactive)}). A compatible EKF with relative_angles_range_rate uses all three."
+        )
+
+
 @entitled
 def materialize(receipt_path, template_path, output_dir, *, expected_receipt_sha256):
     receipt = Path(receipt_path).resolve()
@@ -292,7 +320,10 @@ def materialize(receipt_path, template_path, output_dir, *, expected_receipt_sha
     report = assess(model, receipt.parent, identity["purpose"])
     template = load(template_path)
     dynamics = template.get("simulator", {}).get("dynamics", {})
-    if dynamics.get("orbit", {}).get("drag") or dynamics.get("orbit", {}).get("srp"):
+    orbit = dynamics.get("orbit") or {}
+    attitude = dynamics.get("attitude") or {}
+    torques = (attitude.get("disturbance_torques") or {}) if attitude.get("enabled", True) else {}
+    if any(orbit.get(key) or torques.get(key) for key in ("drag", "srp")):
         environment_report = assess(model, receipt.parent, "environment")
         if not environment_report["ready"]:
             raise ValueError("Requested drag/SRP scenario requires a twin qualified for environment studies.")
@@ -315,7 +346,9 @@ def materialize(receipt_path, template_path, output_dir, *, expected_receipt_sha
     flight_software, hardware_binding = bind(existing, report["compiled"])
     knowledge, sensor_active = bind_sensor(existing, report["compiled"])
     hardware_binding["tracking_sensor_active"] = sensor_active
-    if not sensor_active:
+    if sensor_active:
+        _record_sensor_noise(hardware_binding, knowledge, report["compiled"]["hardware_parameters"]["tracking_sensor"])
+    else:
         for placement in report["compiled"]["placements"]:
             if (
                 placement["kind"] == "tracking_sensor"

@@ -143,22 +143,75 @@ def test_targeting_rejects_booleans_before_numeric_conversion() -> None:
 
 
 @pytest.mark.parametrize("integrator", ["rkf78", "dopri5", "adaptive"])
-def test_rust_direct_execution_rejects_non_rk4_before_native_probe(
-    monkeypatch: pytest.MonkeyPatch, integrator: str
-) -> None:
-    import sim.rust_targeting_backend as native_targeting
-
-    def fail_if_native_is_requested() -> None:
-        pytest.fail("unsupported Rust targeting execution probed the native extension")
-
-    monkeypatch.setattr(native_targeting, "_extension", fail_if_native_is_requested)
+def test_rust_direct_execution_uses_native_adaptive_integrator(integrator: str) -> None:
     problem = problem_from_dict({"propagation": {"step_s": 10.0, "integrator": integrator}})
 
-    with pytest.raises(
-        TrajectoryTargetingError,
-        match=r"Rust direct trajectory execution supports only.*numeric_backend='python'",
-    ):
+    rust = execute_trajectory(problem, numeric_backend="rust")
+    python = execute_trajectory(problem, numeric_backend="python")
+
+    assert rust["status"] == python["status"] == "completed"
+    assert rust["numeric_backend"] == "rust"
+    np.testing.assert_allclose(
+        rust["final_state_eci_km_km_s"], python["final_state_eci_km_km_s"], rtol=0.0, atol=1.0e-11
+    )
+
+
+def test_rust_adaptive_missing_symbol_is_rejected_before_materialization(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sim.rust_orbit_backend as native_orbit
+
+    class IncompleteNative:
+        adaptive_callback_eci = staticmethod(lambda *args, **kwargs: None)
+
+    monkeypatch.setattr(native_orbit, "_extension", lambda: IncompleteNative())
+    problem = problem_from_dict({"propagation": {"step_s": 10.0, "integrator": "rkf78"}})
+
+    with pytest.raises(TrajectoryTargetingError, match="rkf78_zonal_step_eci"):
         execute_trajectory(problem, numeric_backend="rust")
+
+
+@pytest.mark.parametrize("integrator", ["rkf78", "dopri5", "adaptive"])
+def test_rust_adaptive_event_bracketing_matches_python(integrator: str) -> None:
+    initial = circular_state()
+    initial[4] += 0.25
+    problem = problem_from_dict(
+        {
+            "initial_state_eci_km_km_s": initial,
+            "propagation": {"step_s": 120.0, "integrator": integrator},
+            "segments": [
+                {
+                    "type": "coast",
+                    "name": "to_apoapsis",
+                    "stop": {
+                        "quantity": "radial_velocity_km_s",
+                        "target": 0.0,
+                        "direction": "decreasing",
+                        "minimum_elapsed_s": 60.0,
+                        "max_duration_s": 4000.0,
+                    },
+                }
+            ],
+            "constraints": [
+                {
+                    "name": "apoapsis_radial_velocity",
+                    "quantity": "radial_velocity_km_s",
+                    "target": 0.0,
+                    "tolerance": 1.0e-7,
+                }
+            ],
+        }
+    )
+    python = execute_trajectory(problem, numeric_backend="python")
+    rust = execute_trajectory(problem, numeric_backend="rust")
+    python_event = python["segments"][0]["stop_event"]
+    rust_event = rust["segments"][0]["stop_event"]
+
+    assert rust_event["status"] == python_event["status"] == "found"
+    assert rust_event["elapsed_in_segment_s"] == pytest.approx(python_event["elapsed_in_segment_s"], abs=1.0e-8)
+    np.testing.assert_allclose(
+        rust["final_state_eci_km_km_s"], python["final_state_eci_km_km_s"], rtol=0.0, atol=1.0e-10
+    )
 
 
 def test_python_backend_retains_explicit_adaptive_execution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -423,6 +476,42 @@ def test_cartesian_velocity_target_and_jacobian_have_expected_units() -> None:
     assert evidence["decision_values"] == pytest.approx([10.0], abs=1.0e-9)
 
 
+@pytest.mark.parametrize("integrator", ["rkf78", "dopri5", "adaptive"])
+def test_adaptive_rust_jacobian_uses_adaptive_execution_not_rk4_rollouts(
+    monkeypatch: pytest.MonkeyPatch, integrator: str
+) -> None:
+    import sim.rust_targeting_backend as native_targeting
+
+    monkeypatch.setattr(
+        native_targeting,
+        "fixed_duration_rollouts",
+        lambda *args, **kwargs: pytest.fail("adaptive Jacobian used the RK4 rollout ABI"),
+    )
+    problem = problem_from_dict(
+        {
+            "propagation": {"step_s": 30.0, "integrator": integrator},
+            "segments": [{"type": "coast", "name": "coast", "duration_s": 100.0}],
+            "variables": [
+                {
+                    "name": "duration",
+                    "segment": "coast",
+                    "field": "duration_s",
+                    "initial": 100.0,
+                    "perturbation": 0.1,
+                }
+            ],
+            "constraints": [
+                {"name": "radius", "quantity": "radius_km", "target": 7000.0, "tolerance": 0.1}
+            ],
+        }
+    )
+    native, native_resources = finite_difference_jacobian(problem, [100.0], numeric_backend="rust")
+    reference, reference_resources = finite_difference_jacobian(problem, [100.0], numeric_backend="python")
+
+    np.testing.assert_allclose(native, reference, rtol=0.0, atol=1.0e-11)
+    assert native_resources == reference_resources
+
+
 def test_two_body_coast_conserves_energy_and_angular_momentum_and_is_reversible() -> None:
     period_s = 2.0 * math.pi * math.sqrt(7000.0**3 / EARTH_MU_KM3_S2)
     forward = problem_from_dict(
@@ -576,6 +665,64 @@ def test_event_search_never_refines_before_minimum_elapsed_boundary() -> None:
         "jacobian_evaluations": 0,
         "propagation_steps": 3,
     }
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+@pytest.mark.parametrize("minimum", [3.0, 10.0])
+def test_event_at_positive_search_minimum_honors_direction(backend, minimum):
+    stop = {
+        "quantity": "elapsed_time_s", "target": 11.0, "direction": "increasing",
+        "minimum_elapsed_s": minimum, "max_duration_s": 20.0,
+    }
+    segments = [
+        {"type": "coast", "name": "start", "duration_s": 11.0 - minimum},
+        {"type": "coast", "name": "event", "stop": stop},
+    ]
+    problem = problem_from_dict({"segments": segments})
+    execution = execute_trajectory(problem, numeric_backend=backend)
+    event = execution["segments"][-1]["stop_event"]
+    assert event["time_s"] == event["bracket_start_s"] == event["bracket_end_s"] == 11.0
+    assert event["elapsed_in_segment_s"] == minimum
+    assert event["refinement_propagation_steps"] == 0
+    fixed = problem_from_dict({
+        "segments": [segments[0], {"type": "coast", "name": "fixed", "duration_s": minimum}],
+    })
+    reference = execute_trajectory(fixed, numeric_backend=backend)
+    assert execution["final_state_eci_km_km_s"] == reference["final_state_eci_km_km_s"]
+    stop["direction"] = "decreasing"
+    wrong = problem_from_dict({"segments": segments})
+    assert solve_trajectory_target(wrong, numeric_backend=backend)["status"] == "missed_event"
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+@pytest.mark.parametrize("budget", [1, 80])
+def test_event_on_coast_sample_keeps_exact_state_and_time(backend, budget):
+    problem = problem_from_dict(
+        {
+            "propagation": {"step_s": 10.0, "event_max_iterations": budget},
+            "segments": [
+                {
+                    "type": "coast",
+                    "name": "exact_event",
+                    "stop": {
+                        "quantity": "elapsed_time_s",
+                        "target": 10.0,
+                        "direction": "increasing",
+                        "max_duration_s": 20.0,
+                    },
+                }
+            ],
+        }
+    )
+    evidence = solve_trajectory_target(problem, numeric_backend=backend)
+    assert evidence["converged"]
+    assert evidence["resources"]["propagation_steps"] == 2  # One per pass
+    execution = evidence["solution_execution"]
+    event = execution["segments"][0]["stop_event"]
+    assert event["time_s"] == 10.0 and event["residual"] == 0.0
+    assert event["refinement_propagation_steps"] == 0
+    fixed = execute_trajectory(problem_from_dict({}), numeric_backend=backend)
+    assert execution["final_state_eci_km_km_s"] == fixed["final_state_eci_km_km_s"]
 
 
 def test_event_refinement_iteration_limit_fails_structurally() -> None:

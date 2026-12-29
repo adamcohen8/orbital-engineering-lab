@@ -84,6 +84,28 @@ def test_review_schema_reports_compound_physical_units() -> None:
     assert _review_column_metadata("xp_arcsec")["unit"] == "arcsec"
 
 
+def test_planetary_review_keeps_elapsed_tai_through_a_leap_second(tmp_path: Path) -> None:
+    from sim.data_io.review import read_review
+    from sim.data_io.time import at, format_time
+
+    run = tmp_path / "planetary-leap"
+    payload, context = _planetary_inputs(run)
+    context.cfg.to_dict = lambda: {
+        "outputs": {"output_dir": str(run)},
+        "simulator": {"initial_jd_utc": 2457753.5, "central_body": "mars"},
+    }
+    context.t_s[:] = [0, 86400, 86401]
+    write_single_run_review_store(payload=payload, context=context, artifacts={})
+
+    history = read_review(run).trajectory
+    np.testing.assert_array_equal(history.times_s, context.t_s)
+    assert [format_time(at(history.epoch, t)) for t in history.times_s] == [
+        "2016-12-31T00:00:00", "2016-12-31T23:59:60", "2017-01-01T00:00:00",
+    ]
+    final = read_review(run, start_s=86401).trajectory
+    assert final.times_s.tolist() == [86401]
+
+
 def test_planetary_review_exposes_native_final_state_and_burn_evidence(tmp_path: Path) -> None:
     payload, context = _planetary_inputs(tmp_path / "planetary")
     outputs = write_single_run_review_store(payload=payload, context=context, artifacts={})
@@ -262,3 +284,36 @@ def test_legacy_sidecar_preserves_nonproducer_unit_conflicts(tmp_path: Path) -> 
         assert column["unit"] == "furlong"
         assert column["unit_corrected"] is False
         assert column["stored_unit"] == "furlong"
+
+
+def test_planetary_rerun_retires_disabled_outputs_and_preserves_unowned_files(tmp_path: Path) -> None:
+    from sim.reporting.planetary import write_artifacts
+
+    payload, context = _planetary_inputs(tmp_path)
+    context.extra_artifacts = {}
+    context.cfg.outputs.stats = {
+        "save_json": True, "save_full_log": True, "save_csv": True,
+        "save_history_npz": True, "print_summary": False,
+    }
+    payload["summary"]["origin_center_id"] = 499
+    payload["summary"]["planetary_environment"] = payload["planetary_environment"]
+    payload["state_columns"] = ["x", "y", "z", "vx", "vy", "vz", "mass"]
+    write_artifacts(payload, context)
+    previous = {
+        "master_run_summary.json", "master_run_log.json", "master_run_history.csv",
+        "master_run_history.npz", "review/run.sqlite", "review/schema.json",
+    }
+    assert all((tmp_path / name).is_file() for name in previous)
+    notes = tmp_path / "notes.txt"
+    notes.write_text("keep", encoding="utf-8")
+
+    payload, context = _planetary_inputs(tmp_path)
+    context.extra_artifacts = {}
+    context.cfg.outputs.stats = {"save_json": False, "print_summary": False}
+    context.cfg.outputs.review.enabled = False
+    write_artifacts(payload, context)
+
+    assert not any((tmp_path / name).exists() for name in previous)
+    assert notes.read_text(encoding="utf-8") == "keep"
+    inventory = json.loads((tmp_path / ".oel_run_artifacts.json").read_text(encoding="utf-8"))
+    assert {row["path"] for row in inventory["paths"]} == {"effective_config.json", "index.md"}

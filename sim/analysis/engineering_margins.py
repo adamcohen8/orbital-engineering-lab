@@ -42,7 +42,7 @@ _KNOWN_UNITS = {
     "unitless", "fraction", "count", "s", "m/s^2", "km/s^2", "km", "m", "km/s", "m/s", "deg", "rad", "kg", "K",
     "W", "Wh", "N", "N m", "Pa", "J", "J/m^2", "W/m^2", "J/kg/K", "W/m/K", "J/K",
     "km^2", "m^2", "km^2/s", "m^2/s", "km^2/s^2", "m^2/s^2", "kg/m^3", "Hz", "dB",
-    "bytes", "bits", "bytes/s", "bits/s",
+    "bytes", "bits", "bytes/s", "bits/s", "deg/s", "rad/s", "kg/s",
 }
 _AVAILABILITY_FIELDS = frozenset({
     "availability", "status", "reason", "source", "units", "component", "time_s", "time_utc",
@@ -136,6 +136,7 @@ def inferred_units(pointer: str) -> str | None:
         ("_deg", "deg"), ("_rad", "rad"), ("_kg", "kg"),
         ("_j", "J"), ("_pa", "Pa"), ("_hz", "Hz"),
         ("_bytes_s", "bytes/s"), ("_bits_s", "bits/s"),
+        ("_deg_s", "deg/s"), ("_rad_s", "rad/s"), ("_kg_s", "kg/s"),
         ("_bytes", "bytes"), ("_bits", "bits"),
     ):
         if leaf.endswith(suffix):
@@ -454,8 +455,11 @@ def metric_availability(
     # Domain packets commonly keep the summary under ``summary`` while the
     # availability map sits beside it.  Resolve both shapes without requiring
     # callers to copy or flatten retained evidence.
+    resolved_quantity = quantity
     if not found and isinstance(evidence.get("summary"), Mapping):
         found, raw = resolve_metric(evidence["summary"], quantity)
+        if found:
+            resolved_quantity = f"summary.{quantity}"
     declaration = _lookup_availability_declaration(evidence, quantity)
     if declaration is not None and not isinstance(declaration, (str, Mapping)):
         return {"status": "invalid", "reason": "availability declaration must be an object or string"}
@@ -478,7 +482,7 @@ def metric_availability(
     # A screen run may retain a numeric diagnostic field at zero while the
     # physical quantity was never integrated.  Apply this to both old packets
     # (resources/config metadata) and newer callers that pass a candidate.
-    disabled, disabled_reason = _legacy_thermal_disabled(evidence, quantity, candidate)
+    disabled, disabled_reason = _legacy_thermal_disabled(evidence, resolved_quantity, candidate)
     if status == "evaluated" and disabled:
         state["status"] = "disabled"
         state["reason"] = disabled_reason or "thermal_model_not_integrated"
@@ -624,15 +628,18 @@ def evaluate_requirement(
         state = metric_availability(source, req.metric, candidate=candidate)
     if availability is not None and not isinstance(availability, Mapping):
         raise EngineeringMarginError("availability must be an object.")
+    restriction_unit = None
     if availability is not None and req.metric in availability:
-        # A caller may narrow applicability, but may never supply a new measured value.
-        annotated = dict(source, metric_availability=availability)
-        restriction = metric_availability(annotated, req.metric, candidate=candidate)
-        if restriction["status"] != "evaluated":
+        # Restrict the selected measurement. A second lookup by the short name
+        # could miss a bound case or select an unrelated measurement.
+        restriction = _normalize_availability_declaration(availability[req.metric])
+        restriction_unit = restriction.get("units")
+        if restriction["status"] != "evaluated" and state["status"] != "invalid":
+            restriction.setdefault("reason", restriction["status"])
             state = restriction
+    # The path lookup already considers applicable packet and case declarations.
+    # Looking up the short name again could borrow an unrelated root wrapper.
     declaration = _lookup_availability_declaration(source, pointer)
-    if declaration is None:
-        declaration = _lookup_availability_declaration(source, req.metric)
     declared_unit = declaration.get("units") if isinstance(declaration, Mapping) else None
     implied_unit = inferred_units(pointer)
     result: dict[str, Any] = {
@@ -661,7 +668,7 @@ def evaluate_requirement(
     if not implied_unit and not declared_unit:
         result.update(status="unsupported", reason="units_unknown")
         return result
-    if any(canonical_unit(unit) != req.units for unit in (declared_unit, implied_unit) if unit):
+    if any(canonical_unit(unit) != req.units for unit in (declared_unit, implied_unit, restriction_unit) if unit):
         result.update(status="unsupported", reason="units_incompatible")
         return result
     actual = state["value"]

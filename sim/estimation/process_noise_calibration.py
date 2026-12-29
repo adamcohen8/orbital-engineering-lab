@@ -3,7 +3,7 @@
 This module owns the statistical calibration boundary, not a second orbit
 propagator.  ``ProcessNoiseModel.discrete_covariance`` delegates continuous to
 discrete covariance integration to the maintained
-``AugmentedONPDynamics.discrete_noise`` Van Loan owner.  A caller that wants a
+``augmented_dynamics.discrete_noise`` integration owner.  A caller that wants a
 filter-based calibration supplies an evaluator which constructs the existing
 OEL augmented/sequential dynamics and returns innovation records.
 
@@ -23,6 +23,8 @@ from typing import Any
 
 import numpy as np
 from scipy.optimize import minimize
+
+from sim.numeric_backend import normalize_numeric_backend
 
 from .augmented_dynamics import discrete_noise
 from .covariance import validate_covariance
@@ -55,8 +57,8 @@ def _validate_psd(value: Any, dimension: int, name: str, *, positive: bool = Fal
     result = np.asarray(value, dtype=float)
     if result.shape != (dimension, dimension) or not np.all(np.isfinite(result)):
         raise ValueError(f"{name} must be a finite ({dimension}, {dimension}) matrix")
-    result = 0.5 * (result + result.T)
     validate_covariance(result, dimension, name=name)
+    result = 0.5 * (result + result.T)
     if positive:
         try:
             np.linalg.cholesky(result)
@@ -250,8 +252,11 @@ class ProcessNoiseModel:
         epoch_s: float = 0.0,
         context: Any = None,
         dynamics_jacobian: np.ndarray | None = None,
+        numeric_backend: str = "rust",
     ) -> np.ndarray:
-        """Discretize process noise through the maintained Van Loan owner."""
+        """Integrate the active process channels on the frozen dynamics."""
+
+        backend = normalize_numeric_backend(numeric_backend)
 
         dt = _finite(dt_s, "dt_s")
         if dt < 0.0:
@@ -271,7 +276,7 @@ class ProcessNoiseModel:
         result = np.zeros_like(spectral)
         if np.any(active):
             block = np.ix_(active, active)
-            result[block] = discrete_noise(generator[block], spectral[block], dt)
+            result[block] = discrete_noise(generator[block], spectral[block], dt, numeric_backend=backend)
         return validate_covariance(result, self.dimension, name="discrete process noise")
 
     def with_scales(self, scales: Mapping[str, float]) -> ProcessNoiseModel:
@@ -338,12 +343,14 @@ class CalibrationArc:
             _validate_psd(covariance, dimension, "baseline covariance", positive=True)
         components: dict[str, np.ndarray] = {}
         for name, values in self.component_covariances.items():
-            matrix = np.asarray(values, dtype=float)
+            matrix = np.array(values, dtype=float, copy=True)
             if matrix.shape != baseline.shape:
                 raise ValueError(f"component covariance {name!r} shape must match baseline_covariances")
-            for covariance in matrix:
-                _validate_psd(covariance, dimension, f"component covariance {name}")
-            components[str(name)] = matrix.copy()
+            # Keep the symmetric block used by the likelihood. Even accepted
+            # roundoff in its skew part can add a spurious design direction.
+            for index, covariance in enumerate(matrix):
+                matrix[index] = _validate_psd(covariance, dimension, f"component covariance {name}")
+            components[str(name)] = matrix
         cross: dict[tuple[str, str], np.ndarray] = {}
         for pair, values in self.cross_covariances.items():
             if len(pair) != 2 or pair[0] == pair[1]:
@@ -388,6 +395,9 @@ def _validate_split(
         missing = set(components) - set(arc.component_covariances)
         if missing:
             raise ValueError(f"arc {arc.arc_id!r} is missing process-noise contributions {sorted(missing)}")
+        unknown = set(arc.component_covariances) - set(components)
+        if unknown:
+            raise ValueError(f"arc {arc.arc_id!r} has unknown process-noise contributions {sorted(unknown)}")
 
 
 def _covariance_for(arc: CalibrationArc, scales: Mapping[str, float], components: Sequence[str]) -> np.ndarray:

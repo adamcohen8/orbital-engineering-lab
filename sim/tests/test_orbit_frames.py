@@ -119,6 +119,39 @@ def test_eop_dat_step_fails_closed_for_interpolation_and_elapsed_time(tmp_path: 
         )
 
 
+def test_eop_elapsed_bracket_rejects_samples_rounded_onto_dat_knots(tmp_path: Path) -> None:
+    from sim.dynamics.orbit.frames import FrameContext, _eop_rotation_batch
+
+    path = tmp_path / "eop.txt"
+    _write_eop_with_dat_step(path)
+    left = FrameContext(model="iau76_80_eop", jd_utc_start=2460310.5, eop_path=str(path))
+    right = FrameContext(model="iau76_80_eop", jd_utc_start=2460311.5, eop_path=str(path))
+    assert left.at(0.0).dat_s == 36
+    assert right.at(0.0).dat_s == 37
+    assert right.at(1e-5).dat_s == 37
+    for ctx, elapsed in ((left, 1e-5), (left, 86400.0 - 1e-5), (right, -1e-7)):
+        with pytest.raises(ValueError, match="DAT"):
+            ctx.at(elapsed)
+        with pytest.raises(ValueError, match="DAT"):
+            eci_to_ecef_rotation_context(elapsed, ctx)
+        assert _eop_rotation_batch(ctx, np.array([elapsed])) is None
+
+
+def test_rounded_epoch_guard_only_checks_interpolated_dat(tmp_path: Path) -> None:
+    path = tmp_path / "eop.txt"
+    _write_eop_with_dat_step(path)
+    start = 2460310.5
+    frame_only = {"jd_utc_start": start, "spherical_harmonics_frame_model": "iau76_80_eop",
+                  "spherical_harmonics_eop_path": str(path)}
+    de440 = {"jd_utc_start": start, "ephemeris_mode": "de440", "de440_eop_path": str(path)}
+    for env in (frame_only, dict(de440, de440_tai_utc_s=36.0)):
+        assert resolved_jd_utc(env, 1e-5) == start
+        with pytest.raises(ValueError, match="crosses a DAT"):
+            resolved_jd_utc(env, 86400.0)
+    with pytest.raises(ValueError, match="DAT changes"):
+        resolved_jd_utc(de440, 1e-5)
+
+
 def test_onp_compiled_rotation_honors_eop_hold_policy(tmp_path: Path) -> None:
     eop_path = tmp_path / "EOP-All.txt"
     _write_minimal_eop(eop_path)

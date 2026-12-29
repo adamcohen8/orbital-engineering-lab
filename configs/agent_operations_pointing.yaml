@@ -55,6 +55,7 @@ simulator:
   dynamics:
     orbit:
       model: two_body
+      numeric_backend: rust
       orbit_substep_s: 1.0
     attitude:
       enabled: true

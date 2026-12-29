@@ -63,6 +63,7 @@ def run_onp_refinement_materialization(
             object_ids=selected_ids,
             limit=cfg.hpop_handoff_limit,
             materialization_signature=onp_materialization_signature(
+                backend=cfg.propagation_backend,
                 refinement_step_s=cfg.refinement_step_s,
             ),
         )
@@ -125,6 +126,7 @@ def materialize_onp_refinement_case(
     )
     state_digest_map = {state.object_id: state.input_digest for state in state_rows}
     materialization_signature = onp_materialization_signature(
+        backend=cfg.propagation_backend,
         refinement_step_s=cfg.refinement_step_s,
     )
     input_digest = _digest(
@@ -154,6 +156,7 @@ def materialize_onp_refinement_case(
         state_rows,
         target_jd_utc=packet.case_start_jd_utc,
         backend=cfg.propagation_backend,
+        workers=cfg.propagation_workers,
     )
     scenario = _build_scenario(
         cfg,
@@ -211,7 +214,8 @@ def _derive_initial_states(
     states: list[CurrentTLEState],
     *,
     target_jd_utc: float,
-    backend: str = "scalar",
+    backend: str = "rust",
+    workers: int = 0,
 ) -> tuple[dict[str, list[float]], dict[str, Any]]:
     elements = [current_ogp_elements(state) for state in states]
     time_grid = np.array(
@@ -220,6 +224,7 @@ def _derive_initial_states(
     )
     batch = ogp_propagate_teme_batch_accelerated(
         elements, time_grid, backend="rust" if backend == "rust" else "auto",
+        **({"workers": workers} if backend == "rust" else {}),
     )
     initial_states: dict[str, list[float]] = {}
     provenance: dict[str, Any] = {}

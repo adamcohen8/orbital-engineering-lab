@@ -43,6 +43,18 @@ def _belief(position_eci_km: list[float]) -> StateBelief:
 
 
 class MissionExecutiveTests(unittest.TestCase):
+    def test_relative_fallback_respects_zero_and_positive_acceleration_limits(self) -> None:
+        from sim.mission.modules import InspectMissionStrategy, StationKeepMissionStrategy
+
+        for strategy in (StationKeepMissionStrategy, InspectMissionStrategy):
+            for limit in (0.0, 1e-7):
+                with self.subTest(strategy=strategy.__name__, limit=limit):
+                    intent = strategy(target_id="target", max_accel_km_s2=limit).update(
+                        truth=_truth([7001.0, 0.0, 0.0]),
+                        own_knowledge={"target": _belief([7000.0, 0.0, 0.0])},
+                    )
+                    self.assertAlmostEqual(np.linalg.norm(intent["fallback_thrust_eci_km_s2"]), limit, places=15)
+
     def test_invalid_mode_and_transition_references_fail_at_construction(self) -> None:
         with self.assertRaisesRegex(ValueError, "initial_mode"):
             MissionExecutiveStrategy(initial_mode="missing", modes=[_mode("hold")])
@@ -67,6 +79,38 @@ class MissionExecutiveTests(unittest.TestCase):
         self.assertEqual(before["mission_mode"]["executive_mode"], "hold")
         self.assertEqual(after["mission_mode"]["executive_mode"], "high")
         self.assertEqual(after["mission_mode"]["executive_transition"]["priority"], 10)
+
+    def test_live_sources_and_wildcards_interleave_with_mode_priority(self) -> None:
+        sources = ["other"]
+        executive = MissionExecutiveStrategy(
+            initial_mode="hold",
+            modes=[_mode(name) for name in ("hold", "other", "safe", "next")],
+            transitions=[
+                dict(from_mode="other", to_mode="hold", trigger="time_gte", threshold_s=0, priority=9),
+                dict(from_mode=sources, to_mode="safe", trigger="time_gte", threshold_s=0, priority=5),
+                dict(from_mode="  hold  ", to_mode="next", trigger="time_gte", threshold_s=1, priority=5),
+                dict(from_mode="*", to_mode="other", trigger="time_gte", threshold_s=1, priority=4),
+            ],
+        )
+        self.assertEqual(list(executive._transition_indices("hold")), [1, 2, 3])
+        args = dict(truth=_truth([7000, 0, 0]), own_knowledge={})
+        self.assertEqual(executive.update(**args, t_s=0)["mission_mode"]["executive_mode"], "hold")
+        sources.append("hold")
+        self.assertEqual(executive.update(**args, t_s=1)["mission_mode"]["executive_mode"], "safe")
+        self.assertEqual(executive.update(**args, t_s=2)["mission_mode"]["executive_mode"], "other")
+        self.assertEqual(executive.update(**args, t_s=3)["mission_mode"]["executive_mode"], "hold")
+        sources.clear()
+        self.assertEqual(executive.update(**args, t_s=4)["mission_mode"]["executive_mode"], "next")
+
+    def test_mode_filter_override_can_select_another_source(self) -> None:
+        executive = MissionExecutiveStrategy(
+            initial_mode="hold",
+            modes=[_mode("hold"), _mode("other")],
+            transitions=[dict(from_mode="other", to_mode="other", trigger="time_gte", threshold_s=0)],
+        )
+        executive._transition_applies_to_mode = lambda transition, mode: True
+        result = executive.update(truth=_truth([7000, 0, 0]), own_knowledge={}, t_s=0)
+        self.assertEqual(result["mission_mode"]["executive_mode"], "other")
 
     def test_targeting_does_not_fallback_without_knowledge(self) -> None:
         strategy = PursuitMissionStrategy(target_id="target", use_knowledge_for_targeting=False, max_accel_km_s2=1e-6)
@@ -112,6 +156,28 @@ class MissionExecutiveTests(unittest.TestCase):
             truth=_truth([7000.0, 0.0, 0.0], t_s=5.0), own_knowledge=own_knowledge, t_s=5.0
         )
         self.assertEqual(out2["mission_mode"]["executive_mode"], "defend")
+
+    def test_range_hysteresis_rearms_on_the_sample_that_switches_back(self) -> None:
+        for priority in (1, -1):
+            executive = MissionExecutiveStrategy(
+                initial_mode="hold",
+                modes=[_mode("hold"), _mode("defend")],
+                transitions=[
+                    dict(from_mode="hold", to_mode="defend", trigger="range_lt", target_id="target",
+                         threshold_km=10.0, reset_threshold_km=15.0, priority=priority),
+                    dict(from_mode="defend", to_mode="hold", trigger="range_gt", target_id="target",
+                         threshold_km=15.0, reset_threshold_km=10.0),
+                ],
+            )
+            modes = []
+            for t_s, distance in enumerate((8.0, 16.0, 8.0, 16.0)):
+                output = executive.update(
+                    truth=_truth([7000.0, 0.0, 0.0], t_s=t_s),
+                    own_knowledge={"target": _belief([7000.0 + distance, 0.0, 0.0])},
+                    t_s=t_s,
+                )
+                modes.append(output["mission_mode"]["executive_mode"])
+            self.assertEqual(modes, ["defend", "hold", "defend", "hold"])
 
     def test_range_hysteresis_requires_reset_threshold_to_rearm(self) -> None:
         executive = MissionExecutiveStrategy(

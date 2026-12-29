@@ -269,6 +269,55 @@ def test_provider_neutral_reference_client_accepts_and_wakes(tmp_path: Path) -> 
     assert records[1]["result"]["outcome"] == "terminal"
 
 
+def test_lifecycle_status_commands_do_not_load_foreground_runner(tmp_path: Path) -> None:
+    from sim.tests.test_run_lifecycle import _complete, _create, _store
+
+    with _store(tmp_path) as store:
+        run_id, _ = _create(store)
+        _complete(store, run_id)
+
+    # A clean interpreter is required because this test module imports the runner.
+    script = """
+import sys
+from sim.execution.run_lifecycle import cli
+
+for command in ("inspect", "await", "events", "reconcile"):
+    args = [command, *sys.argv[1:]]
+    if command == "await":
+        args.extend(["--timeout", "0"])
+    if cli.main(args) != 0:
+        raise RuntimeError(command)
+if "sim.execution.run_lifecycle.runner" in sys.modules:
+    raise RuntimeError("Observer loaded foreground runner")
+"""
+    result = subprocess.run(
+        [
+            sys.executable, "-c", script, run_id,
+            "--output-root", str(tmp_path / "outputs"),
+            "--state-root", str(tmp_path / "state"),
+        ],
+        cwd=ROOT,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    inspection, awaited, events, reconciliation = map(json.loads, result.stdout.splitlines())
+    assert inspection["outcome"] == "found"
+    assert awaited["outcome"] == "terminal"
+    assert len(events["events"]) == 5
+    assert reconciliation["outcome"] == "already_terminal"
+
+
+def test_lifecycle_foreground_exports_retain_identity() -> None:
+    from sim.execution import run_lifecycle
+
+    for name in ("PreparedLifecycleRun", "prepare_foreground_run", "run_foreground"):
+        assert name in run_lifecycle.__all__
+        assert name in dir(run_lifecycle)
+        assert getattr(run_lifecycle, name) is getattr(run_lifecycle.runner, name)
+
+
 def test_lifecycle_core_has_no_model_provider_or_transport_dependency() -> None:
     prohibited = {"anthropic", "openai", "mcp", "grok", "subprocess"}
     imported: set[str] = set()

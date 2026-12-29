@@ -104,7 +104,7 @@ def _pillow_spec(version: tuple[int, int]) -> DependencySpec:
 
 CORE_SPECS = (
     DependencySpec("oel-rust-game", "0.5.1", "0.6"),
-    DependencySpec("oel-rust-orbit", "0.18.7", "0.19"),
+    DependencySpec("oel-rust-orbit", "0.18.10", "0.19"),
     DependencySpec("numpy", "2.1", "2.5"),
     DependencySpec("jsonschema", "4.26", "5"),
     DependencySpec("matplotlib", "3.8", "3.12"),
@@ -285,7 +285,10 @@ def _platform_is_supported(system: str, machine: str) -> tuple[bool, str]:
     if system_key == "windows":
         version_numbers = [int(item) for item in re.findall(r"\d+", platform.version())]
         build = version_numbers[2] if len(version_numbers) >= 3 else 0
-        windows_11 = build >= 22000
+        # Client and server editions share build numbers. Only workstation
+        # builds can qualify as Windows 11, even on newer server releases.
+        get_version = getattr(sys, "getwindowsversion", None)
+        windows_11 = build >= 22000 and get_version is not None and get_version().product_type == 1
         windows_server_2022 = build == 20348
         ok = machine_key in x64 and (windows_11 or windows_server_2022)
         expected = "Windows 11 x64 or Windows Server 2022 x64 automation"
@@ -720,6 +723,7 @@ def print_doctor_report(*, source_root: str | Path | None = None) -> bool:
     overall_ok = (
         python_ok
         and runtime_platform_ok
+        and disposition_ok
         and core_ok
         and pip_ok
         and (version_status.ok or not version_status.required)

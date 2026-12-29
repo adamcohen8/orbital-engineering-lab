@@ -28,6 +28,7 @@ from sim.estimation.tracking_measurements import TrackingMeasurementModel
 from sim.observations import ObservationPacket
 from sim.pro_tracking_od.batch import acquire_slr, validate_slr_acquisition
 from sim.rust_orbit_backend import native_extension_path
+from sim.slr_tracking import _require_single_slr_target
 from sim.utils.io import sha256_regular_file_nofollow
 
 SCHEMA = "oel.tracking_od_continuous.v1"
@@ -189,6 +190,7 @@ def normalize_rows(rows):
                 raise ValueError("conflicting duplicate measurement_id")
             duplicates += 1
         by_id[key] = row
+    _require_single_slr_target([row for row in by_id.values() if row.get("kind") == "slr"])
     return sorted(by_id.values(), key=lambda r: (r["time_s"], r["measurement_id"])), duplicates
 
 

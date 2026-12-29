@@ -480,3 +480,184 @@ def test_ogp_batch_retains_exact_history_and_sample_callbacks(tmp_path, deep_spa
     assert callbacks == list(range(batched.current_index + 1))
     assert batched.satellite_stepper.passive_history.preparation_count == 1
     assert batched.satellite_stepper.passive_history.consumed_samples == batched.current_index
+
+
+@pytest.mark.parametrize("kernel", ["zonal", "force_plan"])
+@pytest.mark.parametrize("method", ["rkf78", "dopri5"])
+def test_adaptive_history_matches_scalar_on_nested_epoch_rounding(kernel, method):
+    from sim.dynamics.model import OrbitalAttitudeDynamics
+
+    initial = [7000.0, 0.0, 0.0, 0.0, 7.5, 1.0]
+    ctx = OrbitContext(398600.4418, 100.0)
+    prop = OrbitPropagator(numeric_backend="rust", integrator=method)
+    widths = OrbitalAttitudeDynamics._substep_sequence(600.0, 120.1)
+    times, expected_info, expected_states = [], [], [initial]
+    state = initial
+    for start in (86400.0, 87000.0):
+        clock = start
+        for width in widths:
+            times.append(clock)
+            state = prop.propagate(state, width, clock, np.zeros(3), {}, ctx)
+            info = prop.last_adaptive_step_info
+            expected_info.append([
+                info.accepted_steps, info.rejected_steps, info.attempted_steps,
+                info.min_step_s, info.max_step_s, info.final_step_s,
+                info.suggested_next_step_s, info.max_error_ratio,
+            ])
+            clock += width
+        expected_states.append(state)
+    # The last inner step ends at 87000.00000000003 on the first pass.
+    assert times[len(widths) - 1] + widths[-1] > 87000.0 + 1e-12
+    times_raw = np.asarray(times, dtype="<f8").tobytes()
+    widths_raw = np.asarray(2 * widths, dtype="<f8").tobytes()
+    ends = [len(widths), 2 * len(widths)]
+    if kernel == "zonal":
+        if not hasattr(native, "propagate_adaptive_sampled_eci_bytes"):
+            pytest.skip("requires adaptive sampled history kernel")
+        states, diagnostics = native.propagate_adaptive_sampled_eci_bytes(
+            initial, times_raw, widths_raw, ends, ctx.mu_km3_s2, [],
+            prop.adaptive_atol, prop.adaptive_rtol, None, int(method == "dopri5"),
+        )
+    else:
+        if not hasattr(getattr(native, "ONPForceContext", object), "sampled_adaptive_history"):
+            pytest.skip("requires a sampled adaptive force-plan wheel")
+        context = native.ONPForceContext([], [ctx.mu_km3_s2] + [0.0] * 14, 0, (0, 0), [])
+        states, diagnostics = context.sampled_adaptive_history(
+            initial, times_raw, widths_raw, ends, [0.0] * 3,
+            prop.adaptive_atol, prop.adaptive_rtol, None, method, lambda *_: [0.0] * 19,
+        )
+    np.testing.assert_array_equal(np.frombuffer(states, dtype="<f8").reshape(-1, 6), expected_states)
+    np.testing.assert_array_equal(np.frombuffer(diagnostics, dtype="<f8").reshape(-1, 8), expected_info)
+
+
+def test_adaptive_block_info_preserves_first_extrema_and_last_suggestions():
+    from sim.execution.passive_history import _adaptive_block_info
+
+    rows = np.tile([2., 1., 3., 1., 10., 2., 3., -0.], (23, 1))
+    rows[3, 3] = -0.
+    rows[6, 3] = 0.
+    rows[7, 4] = 12.
+    rows[10, 7] = 0.
+    rows[-1, 5:7] = [0.125, 0.25]
+    info = _adaptive_block_info("rkf78", rows)
+    assert info.method == "rkf78"
+    assert (info.accepted_steps, info.rejected_steps, info.attempted_steps) == (46, 23, 69)
+    assert info.min_step_s == 0. and np.signbit(info.min_step_s)
+    assert info.max_step_s == 12.
+    assert info.max_error_ratio == 0. and np.signbit(info.max_error_ratio)
+    assert (info.final_step_s, info.suggested_next_step_s) == (0.125, 0.25)
+
+
+@pytest.mark.parametrize(("column", "value"), [(2, 0.), (3, np.nan), (7, np.inf), (0, 1e30)])
+def test_adaptive_block_info_defers_irregular_rows_to_scalar_path(column, value):
+    from sim.execution.passive_history import _adaptive_block_info
+
+    rows = np.ones((23, 8))
+    rows[11, column] = value
+    assert _adaptive_block_info("dopri5", rows) is None
+
+
+@pytest.mark.parametrize("helper", ["_trajectory_only_interval_widths", "_orbit_substep_schedule"])
+def test_serial_schedule_reuse_keeps_lists_private_and_binds_clocks(monkeypatch, helper):
+    from types import SimpleNamespace
+
+    import sim.execution.passive_history as history
+    from sim.core.models import StateTruth
+    from sim.execution.passive_history import PassiveHistoryCache
+
+    cache = PassiveHistoryCache(SimpleNamespace(agents={"first": None, "second": None}))
+    definition = (None,) * 4 + (0.7, 0.1, 0.03, 21.0)
+
+    def schedule(owner, clock=0., params=definition, stop=0.7):
+        state = StateTruth(np.zeros(3), np.zeros(3), np.zeros(4), np.zeros(3), 100., clock)
+        return owner._schedule(params, state, 0., stop)
+
+    first = schedule(cache)
+    saved = cache._last_schedule
+    second = schedule(cache)
+    assert saved is not None and saved is cache._last_schedule
+    assert first == second
+    for field in ("widths", "times", "ends", "intervals", "truth_times"):
+        getattr(first, field).clear()
+    assert schedule(cache) == second == schedule(PassiveHistoryCache(cache.engine))
+    negative_zero = schedule(cache, -0.)
+    assert np.signbit(negative_zero.truth_times[0]) and np.signbit(negative_zero.times[0])
+
+    for params in (
+        dict(clock=86400.),
+        dict(params=definition[:5] + (0.2, 0.03, 21.0)),
+        dict(params=definition[:6] + (0.05, 21.0)),
+        dict(params=definition[:7] + (2.35,)),
+        dict(stop=0.25),
+    ):
+        schedule(cache)
+        assert schedule(cache, **params) == schedule(PassiveHistoryCache(cache.engine), **params)
+    cache.max_steps = 60
+    bounded = schedule(cache)
+    assert bounded == schedule(cache) and 0 < len(bounded.ends) < len(second.ends)
+    assert len(bounded.intervals) == len(bounded.ends)
+    cache.max_steps = 1
+    assert schedule(cache) is None
+
+    def reject(*_args):
+        raise RuntimeError("patched split")
+
+    cache.max_steps = 60
+    monkeypatch.setattr(history, helper, reject)
+    with pytest.raises(RuntimeError, match="patched split"):
+        schedule(cache)
+
+
+@pytest.mark.parametrize("override", ["instance", "class"])
+def test_custom_outer_intervals_can_mutate_and_reuse_rows(monkeypatch, override):
+    from types import SimpleNamespace
+
+    from sim.core.models import StateTruth
+    from sim.execution.passive_history import PassiveHistoryCache
+
+    cache = PassiveHistoryCache(SimpleNamespace(agents={"first": None, "second": None}))
+    state = StateTruth(np.zeros(3), np.zeros(3), np.zeros(4), np.zeros(3), 100., 0.)
+    definition = (None,) * 4 + (1., 1., 1., 1.)
+    intervals = [[0., 1.]]
+    target = cache if override == "instance" else PassiveHistoryCache
+    monkeypatch.setattr(target, "_outer_intervals", lambda *_args: intervals)
+    first = cache._schedule(definition, state, 0., 1.)
+    intervals[0][1] = 0.5
+    second = cache._schedule(definition, state, 0., 1.)
+    assert first.widths == [1.] and second.widths == [0.5]
+    assert second.truth_times == [0., 0.5]
+    assert first.intervals is second.intervals is intervals
+
+
+def test_shared_passive_splits_match_individual_histories_across_cadence_changes(tmp_path):
+    if not hasattr(native, "propagate_adaptive_sampled_eci_bytes"):
+        pytest.skip("requires adaptive sampled history kernel")
+    raw = _raw(tmp_path, j2=True, dt=0.6, substep=0.03, duration=6.)
+    raw["objects"]["other"] = deepcopy(raw["objects"]["satellite"])
+    raw["objects"]["other"]["initial_state"]["position_eci_km"][0] += 12.
+    fleet = _engine(raw)
+    separate = {
+        aid: _engine({**raw, "objects": {aid: obj}})
+        for aid, obj in raw["objects"].items()
+    }
+    for engine in (fleet, *separate.values()):
+        engine.sim_substep_s = 0.1
+        if "other" in engine.agents:
+            engine.agents["other"].dynamics.orbit_propagator.integrator = "dopri5"
+    for cadence in (0.6, 0.6, 0.25, 0.25, 0.6):
+        fleet.step(dt_s=cadence)
+        for aid, engine in separate.items():
+            engine.step(dt_s=cadence)
+            assert (
+                fleet.truth_hist[aid][fleet.current_index].tobytes()
+                == engine.truth_hist[aid][engine.current_index].tobytes()
+            )
+            actual = fleet.agents[aid].dynamics.orbit_propagator
+            expected = engine.agents[aid].dynamics.orbit_propagator
+            # Speculative adaptive preparation can defer to ordinary stepping
+            # at a cadence change. Match the independent dispatch at every step.
+            assert actual.last_numeric_path == expected.last_numeric_path
+            if fleet.current_index == 1:
+                assert actual.last_numeric_path == "rust_native_passive_history"
+            assert actual.adaptive_step_info == expected.adaptive_step_info
+            assert actual._rkf78_h_next == expected._rkf78_h_next

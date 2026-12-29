@@ -16,12 +16,16 @@ class GroundOrbitEstimator:
         self.jd = jd_utc_start
         self.frames = frame_context
 
+    def within_prediction_budget(self, belief, epoch):
+        elapsed = epoch - belief.last_update_t_s
+        return elapsed >= 0.0 and elapsed / self.step <= MAX_PREDICTION_STEPS
+
     def predict(self, belief, epoch):
         if epoch < belief.last_update_t_s:
             raise ValueError("ground prediction cannot run backwards")
         if not np.isfinite(self.step) or self.step <= 0 or not np.isfinite(epoch):
             raise ValueError("ground prediction requires a finite epoch and positive step")
-        if (epoch - belief.last_update_t_s) / self.step > MAX_PREDICTION_STEPS:
+        if not self.within_prediction_budget(belief, epoch):
             raise ValueError("ground prediction exceeds the bounded step count")
         result = StateBelief(
             np.array(belief.state, copy=True), np.array(belief.covariance, copy=True), belief.last_update_t_s

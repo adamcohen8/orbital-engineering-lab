@@ -16,6 +16,7 @@ from sim.estimation.parameters import EstimatedParameter, ParameterSet
 from sim.estimation.partitioning import validate_selected_observations
 from sim.estimation.receiver_quality import GNSSSignalQualityModel, normalize_gnss_signal_quality_model
 from sim.estimation.sequential_od import SequentialODConfig, run_sequential_orbit_od
+from sim.numeric_backend import normalize_numeric_backend
 from sim.observations import ObservationPacket
 
 
@@ -93,6 +94,9 @@ class ReceiverModel:
         self.dynamics = dynamics
         self.mode = mode
         self.signal_quality_model = normalize_gnss_signal_quality_model(signal_quality_model)
+        orbit = getattr(dynamics, "orbit", None)
+        propagator = getattr(orbit, "propagator", None)
+        self.numeric_backend = normalize_numeric_backend(getattr(propagator, "numeric_backend", "rust"))
 
     def _accepted(self, signal):
         model = self.signal_quality_model
@@ -124,7 +128,14 @@ class ReceiverModel:
                 covariance=np.array(sol["covariance"])[:3, :3],
             ), []
         mixed = self.dynamics.mixed
-        values, _ = code_block(row, self.product, position, state[6], isb=state[8] if mixed else 0.0)
+        values, _ = code_block(
+            row,
+            self.product,
+            position,
+            state[6],
+            isb=state[8] if mixed else 0.0,
+            numeric_backend=self.numeric_backend,
+        )
         observed, predicted, design, variance, records = [], [], [], [], []
         if self.signal_quality_model is not None:
             retained = []
@@ -301,6 +312,8 @@ def recover(
     if product.mode == "broadcast" and product.cutoff > fit[-1]["tag"]:
         raise ValueError("Broadcast availability cutoff is later than forecast origin")
     for i, row in enumerate(rows):
+        if type(row["receiver_clock_applied"]) is not bool:
+            raise ValueError("receiver_clock_applied must be a boolean")
         row["time_s"] = row["tag"] - rows[0]["tag"]
         if (
             row["source"] != rows[0]["source"]
@@ -318,7 +331,13 @@ def recover(
             raise ValueError("Invalid ECI to terrestrial rotation")
         row["eci_to_fixed"] = R.tolist()
         if i < fit_count:
-            sol = acquire(row, product, systems=systems, signal_quality_model=quality_model)
+            sol = acquire(
+                row,
+                product,
+                systems=systems,
+                signal_quality_model=quality_model,
+                numeric_backend=getattr(orbit.propagator, "numeric_backend", "rust"),
+            )
             row["excluded"].extend(sol["excluded"])
             row["signals"] = [m for m in row["signals"] if m["sv"] in sol["used"]]
             row["solution"] = sol

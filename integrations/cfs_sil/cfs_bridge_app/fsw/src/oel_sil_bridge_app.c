@@ -173,9 +173,17 @@ static int32 OEL_SIL_BRIDGE_DecodeInputBatch(const OEL_SIL_V2_PacketView_t *view
         OEL_SIL_BRIDGE_Count(json, "\"invocation_id\":") != 1U ||
         strstr(json, "\"contract_version\":\"1.0\"") == NULL ||
         strstr(json, "\"events\":[{\"delivery_time\":") == NULL ||
+        /* Every canonical event has one delivery_time and input_event
+         * schema. Check cardinality before extracting any sensor fields. */
+        OEL_SIL_BRIDGE_Count(json, "\"delivery_time\":") != 1U ||
+        OEL_SIL_BRIDGE_Count(json, "\"schema\":\"oel.flight_software.input_event.v1\"") != 1U ||
         strstr(json, "\"kind\":\"measurement\"") == NULL ||
+        strstr(json, "\"schema\":\"oel.flight_software.measurement_event.v1\"") == NULL ||
+        strstr(json, "\"schema\":\"ideal_own_state.v1\"") == NULL ||
         strstr(json, "\"measurement_type\":\"ideal_own_state.v1\"") == NULL ||
-        strstr(json, "\"quality\":{\"status_codes\":[],\"validity\":\"valid\"}") == NULL ||
+        /* Quality and source, delivery, sample and invocation clocks. */
+        strstr(json, "\"quality\":{\"status_codes\":[") == NULL ||
+        OEL_SIL_BRIDGE_Count(json, "\"validity\":\"valid\"") != 5U ||
         strstr(json, "}],\"invocation_id\":") == NULL ||
         OEL_SIL_BRIDGE_ReadJsonVector(json, "\"attitude_quat_body_from_inertial\":[", sensor->QuatBn, 4U) != 0 ||
         OEL_SIL_BRIDGE_ReadJsonVector(json, "\"angular_rate_body_rad_s\":[", sensor->OmegaBodyRadS, 3U) != 0)

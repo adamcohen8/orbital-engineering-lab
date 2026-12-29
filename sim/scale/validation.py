@@ -21,7 +21,7 @@ from sim.evidence import artifact_reference, build_workflow_evidence, write_work
 from sim.platform_compat import max_rss_mb
 from sim.resource_limits import current_resource_snapshot
 from sim.scale.planner import (
-    _expected_propagation_windows,
+    _planned_propagation_windows,
     load_scale_planner_config,
     resolve_selected_object_ids,
 )
@@ -222,7 +222,7 @@ def _brute_force_reference(cfg: Any) -> dict[str, Any]:
     products = load_matching_current_propagation_products(
         cfg.store_path,
         object_ids=resolve_selected_object_ids(cfg),
-        windows=_expected_propagation_windows(cfg),
+        windows=_planned_propagation_windows(cfg),
         model=cfg.propagation_model,
         backend=cfg.propagation_backend,
         output_frame=cfg.output_frame,

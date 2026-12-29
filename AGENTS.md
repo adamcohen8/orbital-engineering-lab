@@ -27,6 +27,24 @@ read `docs/agent-capability-routing.md`. For repeatable recipe execution,
 completed-run inspection, comparison packets, and standard review plots, read
 `docs/agent-task-runner.md`.
 
+Select tools for the actual question. Use `oel knowledge search "…"` to
+discover individual capabilities. Compare relevant IDs together with
+`oel knowledge compose cap:onp cap:ground_access`. Inspect conditions,
+open inputs and evidence, then validate with the owning interfaces.
+Examples never prescribe an execution sequence.
+
+Rust owns new shared engineering calculations. Reuse native owners and
+bindings. Python handles orchestration, independent references and editable
+flight software templates. Verify actual dispatch in stage receipts.
+
+Before proposing or building a feature, use `oel knowledge preflight "…"`
+when available. In a trusted source checkout
+use `python -m sim.knowledge_graph` with the same arguments. Follow the
+sources, check `coverage` for gaps and use `impact` on the owner before
+editing it. A missing match cannot establish that a feature is absent.
+See [offline discovery](docs/knowledge-graph.md). Confirm actual availability
+with the current installation and session.
+
 For code navigation after the God-file decomposition, use the stable façade
 first, then follow the public implementation maps in
 `docs/config-api-architecture.md`, `docs/runtime-architecture.md`, and
@@ -136,7 +154,7 @@ that guide.
   `PLAN_VALID` as a reviewable proposal only: it is not execution approval,
   payment authorization, entitlement, scientific qualification, or permission
   for an agent to approve its own plan. Public-local plans keep a zero OEL
-  execution amount; unavailable Pro descriptors remain non-executable.
+  execution amount; descriptors without an executor binding remain non-executable.
 - Use `python -m sim.agent_task` when a bundled recipe, comparison,
   standard plot, or portable `agent_evidence_packet.json` would make the
   workflow more reproducible.
@@ -214,6 +232,16 @@ Do not force a standalone analysis into scenario YAML, and do not invent an
 MCP execution surface when the documented CLI or Python API is the supported
 interface. For MCP-connected discovery, read `oel://analysis/workflows/v1`;
 resource discovery is not execution authority.
+
+## Numerical ownership
+
+Rust is the primary numerical engine. Implement new shared engineering
+calculations in Rust and expose them through the existing bindings. Keep
+Python for configuration, orchestration, evidence, explicitly selected
+references and user-editable flight software templates. Trace the engine
+called by a template separately. Preserve independent acceptance checks.
+Review the stage contract in `sim/numeric_capabilities.py`, verify the
+effective path and test omitted, explicit and unsupported selections.
 
 ## Code Navigation And Refactoring
 

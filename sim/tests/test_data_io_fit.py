@@ -38,7 +38,20 @@ def test_fit_review_invokes_existing_estimator_and_checks_encoded_tle_on_holdout
     assert evidence["source"]["source_run_id"] == "io-test-run"
     assert evidence["encoded_product_metrics"]["tle"]["holdout"]["samples"] == 6
     assert evidence["estimator"]["holdout_sample_count"] == 6
+    stage = evidence["estimator"]["numeric_stage"]
+    assert stage["omitted"] and stage["kind"] == "rust"
+    assert stage["observed"] == ["ogp_rust"] and len(stage["binary"]["sha256"]) == 64
+    assert evidence["encoded_product_backend"] == "ogp_scalar_reference"
     assert len(result["outputs"]) == 5
+    reference = fit_review_catalog(
+        run, template=prior, output_dir=tmp_path / "reference", fit_until_s=840,
+        max_position_rms_m=20, max_velocity_rms_m_s=0.02, propagation_backend="python",
+    )
+    comparison = json.loads(Path(reference["evidence_path"]).read_text())
+    assert comparison["status"] == evidence["status"]
+    assert comparison["estimator"]["numeric_stage"]["kind"] == "reference"
+    for key in ("fit_sample_count", "holdout_sample_count", "quality_gates"):
+        assert comparison["estimator"][key] == evidence["estimator"][key]
 
 
 def test_encoded_catalog_rejection_retains_evidence_without_promoting_files(tmp_path, monkeypatch):
@@ -122,3 +135,28 @@ def test_real_onp_run_is_fitted_only_after_review_completion(tmp_path):
     report = json.loads(Path(result["evidence_path"]).read_text())
     assert report["source"]["interpretation"].startswith("completed simulated truth")
     assert report["encoded_product_metrics"]["tle"]["holdout"]["samples"] == 12
+
+
+def test_review_fit_requires_requested_bstar_and_forwards_prior(tmp_path):
+    from dataclasses import replace
+
+    from sim.data_io.cli import main
+
+    prior = template()
+    truth = replace(prior, elements=replace(prior.elements, bstar=8e-4))
+    history = propagate_catalog(truth, start_epoch="2024-01-01T00:00:00", duration_s=3 * 86400, step_s=10800)
+    inertial = transform_trajectory(history, "EME2000")
+    run = make_review(tmp_path / "run", times=inertial.times_s, states=inertial.states)
+    options = [
+        "--template", str(ROOT / "sim/interchange/examples/oel_sgp4_mean_elements_v3.omm"),
+        "--fit-until-s", "172800", "--max-position-rms-m", "100000",
+        "--max-velocity-rms-m-s", "1000", "--formats", "omm-kvn", "--estimate-bstar",
+    ]
+    missing = tmp_path / "missing"
+    assert main(["fit-review", str(run), str(missing), *options]) == 1
+    assert not (missing / "fitted.omm").exists()
+    output = tmp_path / "fit"
+    assert main(["fit-review", str(run), str(output), *options, "--bstar-prior-sigma", "0.01"]) == 0
+    report = json.loads((output / "fit-evidence.json").read_text())["estimator"]
+    assert report["optional_parameter_decisions"]["bstar"]["estimated"]
+    assert report["estimated_elements"]["bstar"] == pytest.approx(truth.elements.bstar, abs=1e-7)

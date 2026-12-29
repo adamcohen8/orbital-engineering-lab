@@ -15,6 +15,7 @@ from sim.study_planning import (
     contract_schema,
     discovery_capability_catalog,
     preflight_study_plan,
+    validate_document,
     verify_bound_plan,
 )
 from sim.study_planning.cli import _load_object
@@ -128,6 +129,23 @@ def test_plan_review_rejects_request_edited_after_preflight(tmp_path: Path, caps
     assert "canonical request content" in json.loads(capsys.readouterr().err)["error"]
 
 
+def test_boolean_policy_constants_are_not_numeric_flags() -> None:
+    plan = _load("passive_plan.json")
+    plan["operations"][1]["parameters"]["approval_required"] = 1
+    result = preflight_study_plan(_load("passive_request.json"), plan, catalog=discovery_capability_catalog())
+    assert "capability.parameters_invalid" in {item["code"] for item in result["findings"]}
+
+    result = _valid_result()
+    result["commercial_status"]["payment_authorized"] = 0
+    with pytest.raises(StudyContractError, match="payment_authorized"):
+        build_plan_review(result)
+
+    result = _valid_result()
+    result["commercial_status"]["oel_execution_amount"] = False
+    with pytest.raises(StudyContractError, match="oel_execution_amount"):
+        build_plan_review(result)
+
+
 def test_closed_contract_rejects_unknown_fields_and_dependency_cycles() -> None:
     request = bind_study_request(_load("passive_request.json"))
     plan = _load("passive_plan.json")
@@ -174,8 +192,19 @@ def test_manifest_digest_binds_access_policy_and_executor_bindings() -> None:
 
     tampered = deepcopy(manifest)
     tampered["access"]["pro_execution_tools_exposed"] = True
+    issues = {(issue.path, issue.code) for issue in validate_document(tampered).issues}
+    assert ("$.access.pro_execution_tools_exposed", "schema.invalid") in issues
+    assert ("$.manifest_sha256", "identity.capability_manifest_digest_mismatch") in issues
     with pytest.raises(StudyContractError, match="manifest digest"):
         require_valid_document(tampered, expected_schema="oel.hosted_study_capability_manifest.v2")
+
+
+def test_manifest_digest_check_does_not_traverse_malformed_capabilities() -> None:
+    manifest = build_capability_manifest(discovery_capability_catalog())
+    manifest["capabilities"] = None
+    issues = {(issue.path, issue.code) for issue in validate_document(manifest).issues}
+    assert ("$.capabilities", "schema.invalid") in issues
+    assert ("$.manifest_sha256", "identity.capability_manifest_digest_mismatch") in issues
 
 
 def test_required_request_input_requires_a_digest() -> None:

@@ -55,9 +55,16 @@ objects:
 
 Strict plugin validation checks preset names, actuator block shape, vector
 lengths, nonnegative limits, duty-cycle ranges, RCS thruster definitions, and
-fault/degradation fields before the run starts. Fields documented as
-scalar-or-vector, such as magnetorquer dipole limits and reaction-wheel torque
-limits, may be written as one scalar value or as a three-element vector.
+fault/degradation fields before the run starts. Magnetorquer dipole limits
+accept a scalar or a three-element vector.
+
+For standalone `attitude.reaction_wheels`, the number of entries in
+`max_torque_nm` sets the wheel count. Use `max_torque_nm: [0.05, 0.05, 0.05]`
+for three wheels along the default body axes. A scalar such as
+`max_torque_nm: 0.05` selects one wheel. Supply `wheel_axes_body` for any
+count other than three, for example `wheel_axes_body: [[1, 0, 0]]` for one
+wheel along the body x-axis. Set `max_momentum_nms` to a shared scalar
+or one value per wheel.
 
 
 ## Orbital And Translation Actuators
@@ -199,7 +206,7 @@ simulation gate for closed-loop momentum unloading by the attitude reference
 stack.
 
 
-## Optional Rust pipeline for built-in v2 stacks
+## Rust pipeline for built-in v2 stacks
 
 This experimental native pipeline uses compatible `oel-rust-orbit` and
 `oel-rust-game` wheels in the simulation's Python environment. See

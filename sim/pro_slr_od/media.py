@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from decimal import Decimal
 from typing import Any, Callable
 
 import numpy as np
@@ -17,8 +18,10 @@ import numpy as np
 from sim.slr_tracking import slr_station_rotation
 from sim.utils.geodesy import ecef_to_enu_rotation, ecef_to_geodetic_deg_km
 
+# FCULa a21 follows Mendes et al. (2002) Table 1 and IERS Table 9.1.
+# Orekit's tabulation differs in this one coefficient.
 _MAPPING = np.array([[12100.8e-7, 1729.5e-9, 319.1e-7, -1847.8e-11],
-                     [30496.5e-7, 234.4e-8, -103.5e-6, -185.6e-10],
+                     [30496.5e-7, 234.6e-8, -103.5e-6, -185.6e-10],
                      [6877.7e-5, 197.2e-7, -345.8e-5, 106.0e-9]])
 
 
@@ -62,12 +65,13 @@ def attach_slr_media_inputs(rows: Sequence[Mapping[str, Any]], packet: Mapping[s
     """Bind each normal point to its own session/configuration and measured weather.
 
     Linear interpolation inside the session weather span, nearest boundary
-    outside it, with an explicit one-hour age limit. No standard atmosphere
+    outside it, with a one-hour default age limit. No standard atmosphere
     or cross-session weather substitution. Midnight wrapping uses the day
     nearest the normal point, including weather before session start.
     """
     if not math.isfinite(maximum_weather_age_s) or maximum_weather_age_s <= 0.0:
         raise ValueError("Weather age limit must be finite and positive.")
+    age_label = str(float(maximum_weather_age_s)).removesuffix(".0")
     result = []
     for source in rows:
         row = dict(source)
@@ -75,6 +79,8 @@ def attach_slr_media_inputs(rows: Sequence[Mapping[str, Any]], packet: Mapping[s
             row["slr_media"] = {"already_applied": True}
             result.append(row)
             continue
+        if row.get("source_sha256") != packet.get("source_sha256"):
+            raise ValueError("SLR media source differs from the observation.")
         _, session_index, point_index = str(row["measurement_id"]).split(":")
         session = packet["sessions"][int(session_index)]
         point = session["normal_points"][int(point_index)]
@@ -88,23 +94,33 @@ def attach_slr_media_inputs(rows: Sequence[Mapping[str, Any]], packet: Mapping[s
         if len(wavelengths) != 1 or not session["meteorology"]:
             raise ValueError("Uncorrected SLR observation requires unique configuration wavelength and measured meteorology.")
         jd = float(row["time_jd_utc"])
+        # CRD 11 and 20 both provide seconds of day. Subtract them before
+        # day wrapping to avoid losing tens of microseconds in scalar JDs.
+        # Older input packets may supply just the normal point's JD.
         midnight = math.floor(jd - 0.5) + 0.5
+        # Decimal subtraction keeps an exact age limit inclusive, even for
+        # timestamps whose binary64 difference rounds above the limit.
+        point_time = point.get("seconds_of_day", (jd - midnight) * 86400.0)
+        seconds = Decimal(str(point.get("seconds_of_day_decimal", point_time)))
+        if not seconds.is_finite() or not 0 <= seconds < 86400:
+            raise ValueError("SLR normal point requires ordinary UTC seconds-of-day.")
         weather = []
         for measurement in session["meteorology"]:
-            met_jd = midnight + float(measurement["seconds_of_day"]) / 86400.0
-            met_jd += round(jd - met_jd)
-            weather.append(((met_jd - jd) * 86400.0, measurement))
+            met_seconds = Decimal(str(measurement.get("seconds_of_day_decimal", measurement["seconds_of_day"])))
+            if not met_seconds.is_finite() or not 0 <= met_seconds < 86400:
+                raise ValueError("SLR meteorology requires ordinary UTC seconds-of-day.")
+            weather.append(((met_seconds - seconds).remainder_near(86400), measurement))
         weather.sort(key=lambda item: item[0])
-        offsets = np.array([item[0] for item in weather])
-        if np.min(np.abs(offsets)) > maximum_weather_age_s:
+        if min(abs(item[0]) for item in weather) > Decimal(age_label):
             raise ValueError("SLR observation has no sufficiently fresh session meteorology.")
+        offsets = np.array([float(item[0]) for item in weather])
         if np.any(np.diff(offsets) <= 0.0):
             raise ValueError("SLR session meteorology epochs must be distinct.")
         conditions = {key: float(np.interp(0.0, offsets, [item[1][key] for item in weather]))
                       for key in ("pressure_mbar", "temperature_k", "relative_humidity_percent")}
         row["slr_media"] = {**conditions, "wavelength_nm": wavelengths.pop(),
                             "nearest_weather_age_s": float(np.min(np.abs(offsets))),
-                            "weather_policy": "session_linear_interpolation_boundary_hold_maximum_age_3600s"}
+                            "weather_policy": f"session_linear_interpolation_boundary_hold_maximum_age_{age_label}s"}
         result.append(row)
     return result
 

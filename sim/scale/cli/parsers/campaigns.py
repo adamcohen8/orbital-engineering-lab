@@ -126,7 +126,7 @@ def register_campaigns_parsers(sub: argparse._SubParsersAction) -> None:
     mc_serial_parser.add_argument(
         "--sgp4-batch-backend",
         default="",
-        choices=["", "scalar_reference", "numba"],
+        choices=["", "rust", "scalar_reference", "numba"],
         help="Optional batched SGP4 parity backend to run after per-trial propagation.",
     )
     mc_serial_parser.add_argument(
@@ -172,7 +172,7 @@ def register_campaigns_parsers(sub: argparse._SubParsersAction) -> None:
     mc_parallel_parser.add_argument(
         "--sgp4-batch-backend",
         default="",
-        choices=["", "scalar_reference", "numba"],
+        choices=["", "rust", "scalar_reference", "numba"],
         help="Optional batched SGP4 parity backend to run after per-trial propagation.",
     )
     mc_parallel_parser.add_argument(

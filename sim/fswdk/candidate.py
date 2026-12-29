@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -18,6 +19,7 @@ import yaml
 from jsonschema import Draft202012Validator
 
 from sim.config import load_simulation_yaml, validate_scenario_plugins
+from sim.fsw_authoring.candidate import require_python_smoke_binding
 
 from .contracts import (
     CANDIDATE_SCHEMA_ID,
@@ -92,6 +94,41 @@ def _candidate_path(value: Any, *, candidate_root: Path, workspace_root: Path, l
     if path.is_symlink():
         raise CandidateValidationError([FSWDKIssue("symlink_input", f"{label} may not be a symbolic link.", str(path))])
     return _inside(path, workspace_root, label=label)
+
+
+def _bench_suite_sha256(verification: CandidateVerification, workspace_root: Path) -> str:
+    """Bind the declared base cases without importing plugins or expanding envelopes."""
+    suite = verification.bench_suite
+    if suite is None:
+        return ""
+    try:
+        content = suite.read_bytes()
+        raw = yaml.safe_load(content.decode("utf-8"))
+        cases = raw.get("cases") if isinstance(raw, dict) else None
+        if not isinstance(cases, list) or not cases:
+            raise ValueError("Controller Bench suite must declare non-empty cases.")
+        independent = []
+        for index, case in enumerate(cases):
+            label = f"Controller Bench cases[{index}].config_path"
+            path = _candidate_path(
+                case.get("config_path") if isinstance(case, dict) else None,
+                candidate_root=suite.parent,
+                workspace_root=workspace_root,
+                label=label,
+            )
+            if path is None or not path.is_file():
+                raise ValueError(f"{label} must name a scenario file.")
+            if path != verification.smoke_case:
+                independent.append({"index": index, "sha256": sha256_file(path)})
+    except CandidateValidationError:
+        raise
+    except (OSError, ValueError, yaml.YAMLError) as exc:
+        raise CandidateValidationError([FSWDKIssue("bench_config_invalid", str(exc), str(suite))]) from exc
+
+    # Generated suites normally reuse the separately hashed smoke scenario.
+    # Keep their existing verification identities when there are no other inputs.
+    digest = hashlib.sha256(content).hexdigest()
+    return sha256_value({"suite": digest, "cases": independent}) if independent else digest
 
 
 def _entrypoint_source_path(module: str, *, workspace_root: Path) -> Path:
@@ -312,6 +349,7 @@ def load_candidate(
         )
     normalized = json.loads(canonical_json(raw))
     manifest_sha256 = sha256_value(normalized)
+    bench_suite_sha256 = _bench_suite_sha256(verification, workspace)
     try:
         source_sha256 = (
             sha256_tree(source_root)
@@ -322,7 +360,7 @@ def load_candidate(
             {
                 "component_suite": sha256_tree(verification.component_suite) if verification.component_suite else "",
                 "smoke_case": sha256_tree(verification.smoke_case) if verification.smoke_case else "",
-                "bench_suite": sha256_tree(verification.bench_suite) if verification.bench_suite else "",
+                "bench_suite": bench_suite_sha256,
                 "qualification_spec": sha256_tree(verification.qualification_spec)
                 if verification.qualification_spec
                 else "",
@@ -443,6 +481,8 @@ def validate_candidate(
     if smoke is not None:
         try:
             cfg = load_simulation_yaml(smoke)
+            if candidate.kind == "python_stack":
+                require_python_smoke_binding(cfg, candidate)
             checks["smoke_config"] = "schema_valid"
             if trusted_import:
                 with _workspace_import_path(candidate.workspace_root):
@@ -484,6 +524,13 @@ def validate_candidate(
             unknown = sorted(referenced - requirement_ids)
             if unknown:
                 raise ValueError("Qualification gates reference unknown requirements: " + ", ".join(unknown))
+            uncovered = sorted(requirement_ids - referenced)
+            if uncovered:
+                raise ValueError("Qualification requirements have no gate: " + ", ".join(uncovered))
+            if len(requirement_ids) != len(raw["requirements"]):
+                raise ValueError("Qualification requirement IDs must be unique.")
+            if len({gate["id"] for gate in raw["gates"]}) != len(raw["gates"]):
+                raise ValueError("Qualification gate IDs must be unique.")
             if str(raw["candidate_id"]) != candidate.candidate_id:
                 raise ValueError("Qualification candidate_id does not match the candidate manifest.")
             declared_envelope = candidate.declared_envelope

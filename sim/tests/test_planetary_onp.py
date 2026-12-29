@@ -70,6 +70,27 @@ def prepared(raw):
     return cfg, env, plan
 
 
+def test_planetary_qualification_checks_reference_even_in_optimized_python(tmp_path, monkeypatch):
+    import sys
+    from pathlib import Path
+    from types import ModuleType
+
+    root = Path(__file__).resolve().parents[2]
+    script = root / "rust/oel-orbit/benchmarks/qualify_planetary.py"
+    monkeypatch.chdir(root)
+    # A kernel mismatch must stop before SPICE or any simulation is needed.
+    monkeypatch.setitem(sys.modules, "spiceypy", ModuleType("spiceypy"))
+    namespace = {"__name__": "qualification_test"}
+    exec(compile(script.read_bytes(), str(script), "exec", optimize=1), namespace)
+    namespace["load_simulation_yaml"] = lambda *_: pytest.fail("Accepted wrong kernel")
+    wrong = tmp_path / "wrong.tpc"
+    wrong.write_text("wrong kernel")
+    output = tmp_path / "qualification.json"
+    with pytest.raises(ValueError, match="kernel hash mismatch"):
+        namespace["qualify"](wrong, wrong, output)
+    assert not output.exists()
+
+
 def test_body_constants_match_original_naif_sources():
     from sim.dynamics.planetary.definitions import BODIES
     from sim.dynamics.planetary.resources import DATA_ROOT
@@ -198,6 +219,54 @@ def test_lunar_limit_does_not_expand_other_pds_models(body):
             "model": "pds_sha_static", "max_degree": 21, "max_order": 21,
             "coeff_path": "gravity.sha", "label_path": "gravity.lbl", "frame_id": "FIXED",
         }}))
+
+
+def test_pds_repeated_loads_isolate_arrays_and_validate_current_bytes(tmp_path):
+    import csv
+
+    from sim.dynamics.planetary.gravity import load_pds_sha
+
+    coeff = tmp_path / "moon.sha"
+    label = tmp_path / "moon.lbl"
+    label.write_text('TARGET_NAME = "MOON"\n')
+    rows = "1737.4,4902.8,0,2,2,1,0,0\n2,0,0.25,0,0,0\n2,1,0,-0.0,0,0\n2,2,0,0,0,0\n"
+    coeff.write_text(rows)
+
+    def load(order=2, **kwargs):
+        return load_pds_sha(
+            coeff, label, body_id="moon", frame_id="FIXED", degree=2, order=order, **kwargs
+        )
+
+    first = load()
+    first.compiled.c_nm.setflags(write=True)
+    first.compiled.c_nm[2, 0] = 9.0
+    second = load()
+    assert second.metadata() == first.metadata()
+    assert second.compiled.terms[0] is not first.compiled.terms[0]
+    assert not second.compiled.c_nm.flags.writeable
+    assert second.compiled.c_nm[2, 0] == 0.25
+    assert np.signbit(second.compiled.s_nm[2, 1])
+    previous_limit = csv.field_size_limit(3)
+    try:
+        with pytest.raises(csv.Error, match="field larger"):
+            load()
+    finally:
+        csv.field_size_limit(previous_limit)
+    assert load(order=0).compiled.m_max == 0
+    with pytest.raises(ValueError, match="harmonic degree limit"):
+        load(harmonic_limit=1)
+
+    coeff.write_text(rows.replace("0.25", "0.75"))
+    with pytest.raises(ValueError, match="SHA256 mismatch"):
+        load(expected_sha256=first.receipts[0].sha256)
+    assert load().compiled.c_nm[2, 0] == 0.75
+    label.write_text('TARGET_NAME = "MARS"\n')
+    with pytest.raises(ValueError, match="target/body mismatch"):
+        load()
+    label.write_text('TARGET_NAME = "MOON"\n')
+    coeff.write_text(rows + "2,2,0,0,0,0\n")
+    with pytest.raises(ValueError, match="duplicate PDS SHA"):
+        load(order=0)
 
 
 def test_large_field_receipt_preserves_digest_and_file_limit(tmp_path):

@@ -1,8 +1,7 @@
-"""Optional Rust attitude and disturbance kernels.
+"""Rust attitude and disturbance kernels.
 
-The Python attitude implementation remains the reference path.  This module
-only crosses into Rust after a caller explicitly selects ``numeric_backend=
-"rust"``; custom disturbance models and unsupported geometry still use their
+Rust is the primary numerical path. Python supplies reference calculations
+and hosts custom disturbance models. Unsupported geometries retain their
 existing Python implementations.
 """
 
@@ -23,6 +22,17 @@ def _fixed(value: np.ndarray | list[float], shape: tuple[int, ...], name: str) -
     return np.ascontiguousarray(array)
 
 
+_LITTLE_F64 = np.dtype("<f8")
+
+
+def _fixed_bytes(value: np.ndarray | list[float], shape: tuple[int, ...], name: str) -> bytes:
+    # ndarray.tobytes() already writes C order for strided and Fortran views.
+    # Retain the original conversion and shape checks for other input types.
+    if type(value) is np.ndarray and value.dtype == _LITTLE_F64 and value.shape == shape:
+        return value.tobytes()
+    return _fixed(value, shape, name).astype("<f8", copy=False).tobytes()
+
+
 def _flat(value: np.ndarray | list[float], shape: tuple[int, ...], name: str) -> list[float]:
     return _fixed(value, shape, name).reshape(-1).tolist()
 
@@ -32,6 +42,47 @@ def _native_counts(values: list[int] | np.ndarray) -> np.ndarray:
     if counts.size != 6:
         raise RuntimeError("Rust attitude kernel returned invalid guardrail counts")
     return counts.copy()
+
+
+def quaternion_history_sign_continuous(
+    attitudes: np.ndarray,
+    *,
+    copy: bool = True,
+) -> np.ndarray:
+    """Apply the established quaternion-history sign rule in Rust.
+
+    The native kernel evaluates adjacent dots on the original rows and uses a
+    cumulative sign, including the published strict-negative and NaN/tie
+    behavior.  ``copy=False`` retains the legacy in-place behavior for a
+    writable float array.
+    """
+
+    values = np.array(attitudes, dtype=float, copy=copy)
+    if values.ndim != 2 or values.shape[1] != 4:
+        raise ValueError("attitude history must have shape (samples, 4).")
+    native = getattr(_extension(), "attitude_quaternion_history_sign_continuous_bytes", None)
+    if native is None:
+        raise RuntimeError(
+            "Rust attitude backend requires an oel_rust_orbit wheel with quaternion history kernels"
+        )
+    raw = native(np.ascontiguousarray(values, dtype="<f8").tobytes())
+    values[...] = np.frombuffer(raw, dtype="<f8").reshape(values.shape)
+    return values
+
+
+def quaternion_to_dcm_bn_batch(q_bn: np.ndarray) -> np.ndarray:
+    """Convert a finite quaternion history to body-from-navigation DCM rows."""
+
+    values = np.asarray(q_bn, dtype=float)
+    if values.ndim != 2 or values.shape[1] != 4 or not np.all(np.isfinite(values)):
+        raise ValueError("q_bn must be a finite array with shape (samples, 4).")
+    native = getattr(_extension(), "attitude_quaternion_to_dcm_bn_batch_bytes", None)
+    if native is None:
+        raise RuntimeError(
+            "Rust attitude backend requires an oel_rust_orbit wheel with quaternion history kernels"
+        )
+    raw = native(np.ascontiguousarray(values, dtype="<f8").tobytes())
+    return np.frombuffer(raw, dtype="<f8").reshape(len(values), 3, 3).astype(float, copy=True)
 
 
 def propagate_attitude_exponential_map(
@@ -49,10 +100,10 @@ def propagate_attitude_exponential_map(
     packed = getattr(native, "attitude_step_packed", None)
     if packed is not None:
         data = b"".join((
-            _fixed(quat_bn, (4,), "quaternion").astype("<f8", copy=False).tobytes(),
-            _fixed(omega_body_rad_s, (3,), "body rate").astype("<f8", copy=False).tobytes(),
-            _fixed(inertia_kg_m2, (3, 3), "inertia").astype("<f8", copy=False).tobytes(),
-            _fixed(torque_body_nm, (3,), "torque").astype("<f8", copy=False).tobytes(),
+            _fixed_bytes(quat_bn, (4,), "quaternion"),
+            _fixed_bytes(omega_body_rad_s, (3,), "body rate"),
+            _fixed_bytes(inertia_kg_m2, (3, 3), "inertia"),
+            _fixed_bytes(torque_body_nm, (3,), "torque"),
         ))
         result, counts = packed(data, float(dt_s))
         values = np.frombuffer(result, dtype="<f8").copy()
@@ -86,10 +137,10 @@ def rigid_body_derivatives(
     packed = getattr(native, "attitude_step_packed", None)
     if packed is not None:
         data = b"".join((
-            _fixed(quat_bn, (4,), "quaternion").astype("<f8", copy=False).tobytes(),
-            _fixed(omega_body_rad_s, (3,), "body rate").astype("<f8", copy=False).tobytes(),
-            _fixed(inertia_kg_m2, (3, 3), "inertia").astype("<f8", copy=False).tobytes(),
-            _fixed(torque_body_nm, (3,), "torque").astype("<f8", copy=False).tobytes(),
+            _fixed_bytes(quat_bn, (4,), "quaternion"),
+            _fixed_bytes(omega_body_rad_s, (3,), "body rate"),
+            _fixed_bytes(inertia_kg_m2, (3, 3), "inertia"),
+            _fixed_bytes(torque_body_nm, (3,), "torque"),
         ))
         result, counts = packed(data, None)
         values = np.frombuffer(result, dtype="<f8").copy()
@@ -269,15 +320,15 @@ def propagate_builtin_disturbances(
 
     if prepared_context is not None:
         data = b"".join((
-            _fixed(quat_bn, (4,), "quaternion").astype("<f8", copy=False).tobytes(),
-            _fixed(omega_body_rad_s, (3,), "body rate").astype("<f8", copy=False).tobytes(),
-            _fixed(command_torque_body_nm, (3,), "command torque").astype("<f8", copy=False).tobytes(),
-            _fixed(position_eci_km, (3,), "position").astype("<f8", copy=False).tobytes(),
-            _fixed(magnetic_field_eci_t, (3,), "magnetic field").astype("<f8", copy=False).tobytes(),
+            _fixed_bytes(quat_bn, (4,), "quaternion"),
+            _fixed_bytes(omega_body_rad_s, (3,), "body rate"),
+            _fixed_bytes(command_torque_body_nm, (3,), "command torque"),
+            _fixed_bytes(position_eci_km, (3,), "position"),
+            _fixed_bytes(magnetic_field_eci_t, (3,), "magnetic field"),
             struct.pack("<dd", bool(magnetic_field_provided), float(density_kg_m3)),
-            _fixed(drag_v_rel_eci_m_s, (3,), "drag velocity").astype("<f8", copy=False).tobytes(),
+            _fixed_bytes(drag_v_rel_eci_m_s, (3,), "drag velocity"),
             struct.pack("<d", float(drag_v_rel_norm_m_s)),
-            _fixed(sun_dir_eci_unit, (3,), "sun direction").astype("<f8", copy=False).tobytes(),
+            _fixed_bytes(sun_dir_eci_unit, (3,), "sun direction"),
             struct.pack("<d", float(srp_pressure_scaled_n_m2)),
         ))
         raw, counts = prepared_context.step(data, np.asarray(substeps_s, dtype="<f8").reshape(-1).tobytes())
@@ -298,18 +349,18 @@ def propagate_builtin_disturbances(
             return value.tobytes() if np.little_endian else value.astype("<f8", copy=False).tobytes()
 
         data = b"".join((
-            buffer(_fixed(quat_bn, (4,), "quaternion")), buffer(_fixed(omega_body_rad_s, (3,), "body rate")),
-            buffer(_fixed(inertia_kg_m2, (3, 3), "inertia")), buffer(_fixed(command_torque_body_nm, (3,), "command torque")),
-            buffer(_fixed(position_eci_km, (3,), "position")), struct.pack("<d", float(mu_km3_s2)),
-            buffer(enabled_array.astype(np.float64)), buffer(_fixed(magnetic_dipole_body_a_m2, (3,), "magnetic dipole")),
-            buffer(_fixed(magnetic_field_eci_t, (3,), "magnetic field")),
+            _fixed_bytes(quat_bn, (4,), "quaternion"), _fixed_bytes(omega_body_rad_s, (3,), "body rate"),
+            _fixed_bytes(inertia_kg_m2, (3, 3), "inertia"), _fixed_bytes(command_torque_body_nm, (3,), "command torque"),
+            _fixed_bytes(position_eci_km, (3,), "position"), struct.pack("<d", float(mu_km3_s2)),
+            buffer(enabled_array.astype(np.float64)), _fixed_bytes(magnetic_dipole_body_a_m2, (3,), "magnetic dipole"),
+            _fixed_bytes(magnetic_field_eci_t, (3,), "magnetic field"),
             struct.pack("<dd", bool(magnetic_field_provided), float(density_kg_m3)),
-            buffer(_fixed(drag_v_rel_eci_m_s, (3,), "drag velocity")),
+            _fixed_bytes(drag_v_rel_eci_m_s, (3,), "drag velocity"),
             struct.pack("<dddd", float(drag_v_rel_norm_m_s), int(drag_mode), float(drag_area_m2), float(drag_cd)),
-            buffer(_fixed(drag_cp_offset_body_m, (3,), "drag center of pressure")),
-            buffer(_fixed(sun_dir_eci_unit, (3,), "sun direction")),
+            _fixed_bytes(drag_cp_offset_body_m, (3,), "drag center of pressure"),
+            _fixed_bytes(sun_dir_eci_unit, (3,), "sun direction"),
             struct.pack("<ddd", float(srp_pressure_scaled_n_m2), int(srp_mode), float(srp_area_m2)),
-            buffer(_fixed(srp_cp_offset_body_m, (3,), "SRP center of pressure")),
+            _fixed_bytes(srp_cp_offset_body_m, (3,), "SRP center of pressure"),
             *(buffer(value) for value in drag), buffer(srp[0]), buffer(srp[1]), buffer(srp[3]),
         ))
         raw, counts = packed(data, np.asarray(substeps, dtype="<f8").tobytes(), int(drag[1].size), int(srp[1].size))

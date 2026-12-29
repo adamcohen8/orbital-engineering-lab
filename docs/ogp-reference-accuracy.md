@@ -197,8 +197,11 @@ clipping. Numerical stencil options are exclusive with this callback.
 B* requires eight or more fit samples, at least two days and a positive
 prior sigma. B* and epoch adjustment cannot be estimated together. If an
 optional parameter fails the data check, the fitter rebuilds the problem
-without it. In analytic OGP-SDP4 fits, a nonzero drag column can still
-give data-only B* uncertainty larger than the entire allowed interval.
+without it. In OGP-SDP4 fits, numerical derivatives for active B* use
+central differences where bounds permit, scaling the B* step by the
+allowed interval to reduce cancellation. In every derivative mode, a
+nonzero drag column can still give data-only B* uncertainty larger than
+the entire allowed interval.
 The fitter reports `data_only_sigma` and `allowed_span` and drops B* if
 the formal data-only standard deviation reaches the span or is unavailable.
 Inspect each entry in `fit_derivatives` for the two opt-in modes.

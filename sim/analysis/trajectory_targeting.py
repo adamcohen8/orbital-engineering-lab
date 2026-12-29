@@ -663,7 +663,12 @@ def _propagate_duration(
     settings: PropagationSettings,
     numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, int]:
-    if numeric_backend == "rust":
+    # The batched targeting history ABI is deliberately RK4-only: it accepts
+    # an explicit width schedule and returns only states.  Adaptive methods
+    # must retain the Rust adaptive controller's restart state and diagnostics,
+    # so run the same outer segment cadence through OrbitPropagator instead of
+    # silently reducing RKF78/DOPRI5 to RK4.
+    if numeric_backend == "rust" and settings.integrator == "rk4":
         from sim.rust_targeting_backend import zonal_coast_history
 
         widths = []
@@ -712,8 +717,20 @@ def _crossing_target_value(
     target: float,
     direction: str,
     tolerance: float,
+    include_left: bool = False,
 ) -> float | None:
     """Return the continuous target branch crossed by one propagation step."""
+
+    # A positive search minimum is eligible even though the preceding arc
+    # was skipped. Use the first unwrapped step to check the direction.
+    if include_left and (
+        direction == "any"
+        or (direction == "increasing" and right_value > left_value)
+        or (direction == "decreasing" and right_value < left_value)
+    ):
+        level = _unwrap_angle_near(target, left_value) if quantity in _ANGULAR_QUANTITIES else target
+        if abs(left_value - level) <= tolerance:
+            return level
 
     if quantity not in _ANGULAR_QUANTITIES:
         return target if _crossed(left_value - target, right_value - target, direction, tolerance) else None
@@ -746,6 +763,12 @@ def _refine_event(
     settings: PropagationSettings,
     numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, float, int, tuple[float, float], int]:
+    # A coarse sample can already satisfy the event. Bisecting away from
+    # that sample can lose an exact hit or exhaust the refinement budget.
+    if abs(left_value - continuous_target) <= settings.event_value_tolerance:
+        return left_state.copy(), left_time_s, 0, (left_time_s, left_time_s), 0
+    if abs(right_value - continuous_target) <= settings.event_value_tolerance:
+        return right_state.copy(), right_time_s, 0, (right_time_s, right_time_s), 0
     lower_state = np.asarray(left_state, dtype=float).copy()
     lower_time = float(left_time_s)
     upper_time = float(right_time_s)
@@ -849,12 +872,14 @@ def _propagate_to_event(
         elapsed = minimum_elapsed
         steps += minimum_steps
     current_value = _quantity_value(quantity, current, current_time, settings)
-    armed = abs(_signed_residual(quantity, current_value, target)) > settings.event_value_tolerance
     forecast_rows = None
     forecast_index = 0
     while elapsed < max_duration:
         step = min(settings.step_s, max_duration - elapsed)
-        if numeric_backend == "rust":
+        # Forecast batching is valid only for the fixed-step RK4 history ABI.
+        # Adaptive methods need each bracket sample to be an owned restart so
+        # event refinement cannot reuse a speculative adaptive step sequence.
+        if numeric_backend == "rust" and settings.integrator == "rk4":
             if forecast_rows is None or forecast_index == len(forecast_rows):
                 from sim.rust_targeting_backend import zonal_coast_history
 
@@ -895,19 +920,15 @@ def _propagate_to_event(
         if quantity in _ANGULAR_QUANTITIES:
             next_value = _unwrap_angle_near(next_value, current_value)
         steps += duration_steps
-        if not armed and abs(_signed_residual(quantity, next_value, target)) > settings.event_value_tolerance:
-            armed = True
-        continuous_target = (
-            _crossing_target_value(
-                quantity=quantity,
-                left_value=current_value,
-                right_value=next_value,
-                target=target,
-                direction=direction,
-                tolerance=settings.event_value_tolerance,
-            )
-            if armed
-            else None
+        continuous_target = _crossing_target_value(
+            quantity=quantity,
+            left_value=current_value,
+            right_value=next_value,
+            target=target,
+            direction=direction,
+            tolerance=settings.event_value_tolerance,
+            # Keep skipping an initial apsis at the segment epoch.
+            include_left=minimum_elapsed > 0.0 and elapsed == minimum_elapsed,
         )
         if continuous_target is not None:
             try:
@@ -1132,7 +1153,10 @@ def finite_difference_jacobian(
         raise TrajectoryTargetingError("numeric_backend must be python or rust.")
     if backend == "rust":
         _validate_native_jacobian_envelope(parsed)
-    batch_fixed = backend == "rust" and all(
+    # The rollout ABI is a fixed-step RK4 kernel.  Do not use it for an
+    # adaptive targeter: Jacobian perturbations must traverse the same
+    # RKF78/DOPRI5 event and terminal path as the nominal execution.
+    batch_fixed = backend == "rust" and parsed.propagation.integrator == "rk4" and all(
         segment["type"] == "impulsive_burn" or "duration_s" in segment for segment in parsed.segments
     )
     jacobian = np.empty((len(parsed.constraints), len(parsed.variables)), dtype=float)
@@ -1222,13 +1246,37 @@ def finite_difference_jacobian(
 
 
 def _validate_native_rust_integrator(problem: TrajectoryTargetingProblem, *, operation: str) -> None:
-    """Reject unsupported targeting integrators before native selection or execution."""
+    """Admit only integrators whose targeting-native ABI is present.
+
+    RK4 uses the targeting history kernel.  RKF78/DOPRI5 use the shared Rust
+    orbit adaptive callback; event bracketing and refinement remain owned by
+    this module.  Probe symbols before materializing segments or allocating
+    solver work so a strict native request fails closed.
+    """
 
     integrator = problem.propagation.integrator
-    if integrator != "rk4":
+    if integrator == "rk4":
+        return
+    if integrator not in {"rkf78", "dopri5", "adaptive"}:
         raise TrajectoryTargetingError(
-            f"Rust {operation} supports only RK4 (propagation.integrator='rk4'); received {integrator!r}. "
-            "Use numeric_backend='python' for explicit RKF78, DOPRI5, or adaptive propagation."
+            f"Rust {operation} does not support propagation.integrator={integrator!r}; "
+            "supported native integrators are RK4, RKF78, DOPRI5, and adaptive."
+        )
+    try:
+        from sim.rust_orbit_backend import _extension
+
+        native = _extension()
+    except (ImportError, RuntimeError) as exc:
+        raise TrajectoryTargetingError(
+            f"Rust {operation} requires the adaptive orbit extension for integrator {integrator!r}."
+        ) from exc
+    required = {"adaptive_callback_eci", "rkf78_force_plan_eci", "dopri5_force_plan_eci"}
+    if integrator in {"rkf78", "adaptive"}:
+        required.add("rkf78_zonal_step_eci")
+    missing = sorted(name for name in required if not callable(getattr(native, name, None)))
+    if missing:
+        raise TrajectoryTargetingError(
+            f"Rust {operation} requires native adaptive symbol(s): {', '.join(missing)}."
         )
 
 

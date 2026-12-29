@@ -98,6 +98,7 @@ def test_public_mcp_lifecycle_start_await_inspect_and_events(monkeypatch, tmp_pa
     inspected = dispatch(handler, handler.contracts["oel.inspect_execution.v1"], identity)
     assert inspected is not None
     assert inspected["result"]["outcome"] == "found"
+    assert inspected["evidence"] == {"complete": True, "empty": False, "truncated": False}
     assert inspected["result"]["state"]["state"] == "completed"
 
     events = dispatch(
@@ -106,6 +107,14 @@ def test_public_mcp_lifecycle_start_await_inspect_and_events(monkeypatch, tmp_pa
         {**identity, "after_sequence": 0, "limit": 100},
     )
     assert events is not None
+    for after, expected_event, truncated in ((0, "accepted", True), (4, "completed", False)):
+        page = dispatch(
+            handler,
+            handler.contracts["oel.run_events.v1"],
+            {**identity, "after_sequence": after, "limit": 1},
+        )
+        assert [row["event"] for row in page["result"]["events"]] == [expected_event]
+        assert page["evidence"] == {"complete": not truncated, "empty": False, "truncated": truncated}
     assert [item["event"] for item in events["result"]["events"]] == [
         "accepted", "starting", "running", "finalizing", "completed"
     ]
@@ -271,6 +280,7 @@ def test_public_mcp_lifecycle_requires_private_state_and_binds_identity(monkeypa
     )
     assert mismatch is not None
     assert mismatch["result"]["outcome"] == "identity_mismatch"
+    assert mismatch["evidence"] == {"complete": False, "empty": True, "truncated": False}
     event_mismatch = dispatch(
         handler,
         handler.contracts["oel.run_events.v1"],
@@ -429,3 +439,61 @@ def test_start_operation_ledger_replays_acceptance_without_restarting(monkeypatc
     replay = dispatch(handler, contract, args)
     assert replay["status"] == "accepted"
     assert replay["result"]["handle"] == accepted["handle"]
+
+
+@pytest.mark.parametrize("ordering", ["owner_error", "observer_error", "timeout", "preaccept_error"])
+def test_start_publishes_exactly_one_outcome(monkeypatch, tmp_path: Path, ordering: str) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    handler = _handler(monkeypatch, tmp_path)
+    output = tmp_path / "outputs" / "publication"
+    store = Mock()
+    handle = Mock()
+    handle.identity = SimpleNamespace(
+        run_id="opaque", manifest_ref="oel-run-ref:test",
+        normalized_config_sha256="a" * 64, source_config_sha256="b" * 64,
+    )
+    handle.to_dict.return_value = {"run_id": "opaque"}
+    observed = SimpleNamespace(
+        outcome="observer_error" if ordering == "observer_error" else "found",
+        state={"state": "accepted"},
+    )
+    executed = Mock()
+
+    def foreground(prepared, *, on_handle, **kwargs):
+        if ordering == "preaccept_error":
+            raise ValueError("owner failed before accepting")
+        on_handle(handle)
+        executed()
+        raise OSError("owner lost after publication")
+
+    # Run the worker deterministically before the caller resumes or after timeout.
+    threads = Mock(wraps=lifecycle_tools.threading)
+    threads.Thread = Mock()
+    if ordering == "timeout":
+        threads.Event = Mock()
+        threads.Event.return_value.wait.return_value = False
+    else:
+        threads.Thread.return_value.start.side_effect = lambda: threads.Thread.call_args.kwargs["target"]()
+    prepared = SimpleNamespace(output_dir=output, resource_plan={})
+    monkeypatch.setattr(lifecycle_tools, "threading", threads)
+    monkeypatch.setattr(lifecycle_tools, "prepare_foreground_run", lambda **kw: prepared)
+    monkeypatch.setattr(lifecycle_tools, "_lifecycle_store", lambda handler: store)
+    monkeypatch.setattr(lifecycle_tools, "run_foreground", foreground)
+    monkeypatch.setattr(lifecycle_tools, "inspect_run", lambda *args: observed)
+
+    result = dispatch(handler, handler.contracts["oel.start_run.v1"], _start_arguments(output))
+    if ordering == "timeout":
+        threads.Thread.call_args.kwargs["target"]()
+    store.close.assert_called_once()
+    if ordering == "owner_error":
+        executed.assert_called_once()
+        assert result["status"] == "accepted"
+        assert result["result"]["handle"] == {"run_id": "opaque"}
+        assert result["result"]["state"] == observed.state
+        assert not result["evidence"]["complete"]
+    else:
+        assert result["status"] == "failed"
+        assert result["error"]["type"] == ("ValueError" if ordering == "preaccept_error" else "RuntimeError")
+        executed.assert_not_called()

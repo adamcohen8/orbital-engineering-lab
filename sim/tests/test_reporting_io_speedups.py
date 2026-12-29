@@ -179,6 +179,21 @@ def test_batched_orbital_elements_leave_edge_cases_for_scalar_fallback() -> None
     assert _batched_orbital_elements(states) == [None, None, None]
 
 
+def test_review_store_handles_equatorial_and_inclined_escape_states() -> None:
+    from sim.orbital_calculator import escape_velocity_at_radius
+
+    radius = 6578.137
+    speed = escape_velocity_at_radius(radius).escape_velocity_km_s
+    states = np.array([[radius, 0, 0, 0, speed, 0], [radius, 0, 0, 0, 0, speed]])
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        _insert_object_orbital_elements(
+            conn, t_s=np.arange(2.0), truth_hist={"probe": states}, object_state_frames={}
+        )
+        rows = conn.execute("SELECT a_km, conversion_status FROM object_orbital_elements").fetchall()
+    assert rows == [(None, "unsupported:ValueError")] * 2
+
+
 def test_object_state_insertion_keeps_conversion_batches_bounded() -> None:
     class TrackingConnection(sqlite3.Connection):
         def __init__(self, *args, **kwargs):
@@ -200,6 +215,84 @@ def test_object_state_insertion_keeps_conversion_batches_bounded() -> None:
         _insert_object_state(conn, t_s=time_s, truth_hist={"a": history, "b": history.copy()})
         assert conn.executemany_sizes == [8_192, 3, 8_192, 3]
         assert conn.execute("SELECT COUNT(*) FROM object_state").fetchone()[0] == samples * 2
+
+
+def test_review_history_conversion_buffers_are_bounded_across_objects(monkeypatch) -> None:
+    import sim.reporting.review_store as store
+
+    class TrackingConnection(sqlite3.Connection):
+        def executemany(self, sql, parameters=()):
+            rows = list(parameters)
+            assert len(rows) <= 3, sql
+            return super().executemany(sql, rows)
+
+    def check_conversion(states):
+        assert len(states) <= 3
+        return _batched_orbital_elements(states)
+
+    monkeypatch.setattr(store, "_HISTORY_BATCH_SIZE", 3, raising=False)
+    monkeypatch.setattr(store, "_batched_orbital_elements", check_conversion)
+    times = np.arange(7, dtype=float)
+    hist = np.tile([7000.0, 0.0, 0.0, 0.0, 7.5, 1.0], (7, 1))
+    hist[2, 0] = np.nan
+    cfg = SimpleNamespace(objects={name: SimpleNamespace(enabled=True) for name in ("chaser", "target")})
+    with sqlite3.connect(":memory:", factory=TrackingConnection) as conn:
+        _create_schema(conn)
+        store._insert_time_samples(conn, t_s=times)
+        store._insert_object_orbital_elements(conn, t_s=times, truth_hist={"target": hist}, object_state_frames={})
+        store._insert_relative_state(
+            conn, t_s=times, truth_hist={"chaser": hist, "target": hist}, cfg=cfg, summary={},
+        )
+        store._insert_thrust(conn, t_s=times, thrust_hist={"target": hist[:, :3], "chaser": np.zeros((7, 3))})
+        for table in ("time_samples", "object_orbital_elements", "relative_state", "thrust"):
+            rows = conn.execute(f"SELECT sample_index, time_s FROM {table} ORDER BY rowid").fetchall()
+            assert rows == list(enumerate(times)) * (2 if table == "thrust" else 1)
+        assert conn.execute(
+            "SELECT range_km FROM relative_state WHERE sample_index IN (2, 3) ORDER BY rowid"
+        ).fetchall() == [(None,), (0.0,)]
+
+        truth = np.zeros((7, 14))
+        truth[:, 6] = 1.0
+        desired = truth[:, 6:10].tolist()
+        telemetry = [{
+            "invocation_id": i,
+            "telemetry": [{
+                "generated_at": {"ticks": i, "tick_period_ns": 1_000_000_000},
+                "fields": [{"name": "attitude_error_rad", "value": 0.0}, {"name": "mode", "value": "hold"}],
+            }],
+        } for i in range(7)]
+        evidence = {"outputs": telemetry, "invocations": [{"invocation_id": i} for i in range(7)]}
+        station = {
+            "access": [True, True, True, True, False, True, True],
+            "range_km": [80.0, None, 40.0, 60.0, 5.0],
+            "elevation_deg": [2.0, np.nan, 5.0, 12.0, 15.0, 7.0],
+        }
+        payload = {
+            "desired_attitude_by_object": {"target": desired, "other": desired},
+            "flight_software_evidence_by_object": {"target": evidence, "chaser": evidence},
+            "ground_station_access": {"site": {"targets": {"target": station, "chaser": station}}},
+        }
+        histories = {key: truth for key in ("target", "other", "chaser")}
+        store._insert_attitude_error(conn, t_s=times, truth_hist=histories, payload=payload)
+        store._insert_flight_software_evidence(conn, t_s=times, truth_hist=histories, payload=payload)
+        store._insert_ground_access(conn, t_s=times, payload=payload)
+        # No duplicate FSW fallback for an object whose desired rows have already flushed.
+        assert conn.execute("SELECT object_id, sample_index FROM attitude_error ORDER BY rowid").fetchall() == [
+            (key, i) for key in ("target", "other", "chaser") for i in range(7)
+        ]
+        assert conn.execute(
+            "SELECT object_id, invocation_id, field_index FROM fsw_diagnostic_fields ORDER BY rowid"
+        ).fetchall() == [(key, i, j) for key in ("chaser", "target") for i in range(7) for j in range(2)]
+        assert conn.execute(
+            "SELECT object_id, sample_index FROM ground_access ORDER BY rowid"
+        ).fetchall() == [(key, i) for key in ("target", "chaser") for i in range(7)]
+        assert conn.execute(
+            "SELECT object_id, window_index, start_s, end_s, credited_duration_s, minimum_range_km, "
+            "maximum_elevation_deg, start_censored, end_censored FROM ground_access_windows ORDER BY rowid"
+        ).fetchall() == [
+            (key, *row) for key in ("target", "chaser")
+            for row in [(0, 0.0, 3.0, 4.0, 40.0, 12.0, 1, 0), (1, 5.0, 6.0, 1.0, None, 7.0, 0, 1)]
+        ]
 
 
 def test_object_element_insertion_keeps_conversion_batches_bounded() -> None:
@@ -355,3 +448,20 @@ def test_summary_plot_reuses_payload_ground_access(tmp_path: Path, monkeypatch) 
 
     assert captured["ground_station_access"] is access
     assert outputs == {"ground_station_access": str(tmp_path / "ground_station_access.png")}
+
+
+def test_artifact_ownership_uses_same_root_as_resolved_run_paths(tmp_path: Path) -> None:
+    from sim.reporting.single_run_artifacts import (
+        _artifact_file_paths,
+        _write_owned_artifact_inventory,
+    )
+
+    (tmp_path / "nested").mkdir()
+    outdir = tmp_path / "nested" / ".."
+    fixed = outdir / "master_run_log.json"
+    dynamic = outdir / "master_run_history.csv"
+    fixed.write_bytes(b"{}")
+    dynamic.write_bytes(b"history")
+    paths = _artifact_file_paths([fixed, dynamic])
+    _write_owned_artifact_inventory(outdir, paths)
+    assert _previous_owned_artifacts(outdir) == paths

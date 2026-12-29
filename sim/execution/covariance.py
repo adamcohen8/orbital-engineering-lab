@@ -7,6 +7,7 @@ import math
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ import numpy as np
 
 from sim.acceleration.settings import acceleration_context_from_config
 from sim.config import SimulationScenarioConfig
+from sim.dynamics.model import _orbit_substep_schedule
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.numeric_backend import normalize_numeric_backend
 from sim.plotting.style import OELArtifactMetadata, get_oel_version, role_color, show_save_close_oel
@@ -250,6 +252,8 @@ def _propagate_object_covariance(
         or not np.all(np.isfinite(truth_hist[:, :6]))
     ):
         raise ValueError(f"Covariance for {object_id} requires finite nominal position and velocity at every sample.")
+    from sim.execution.passive_history import _trajectory_only_interval_widths
+
     n = int(truth_hist.shape[0])
     cov_hist = np.full((n, 6, 6), np.nan)
     cov_hist[0] = _sym_psd(initial_covariance)
@@ -258,7 +262,13 @@ def _propagate_object_covariance(
     # The retained endpoint can precede the final integration boundary when
     # termination is interpolated inside a step. The STM and Q share that clock.
     times = engine.t_s if sample_times_s is None else sample_times_s
+    from sim.estimation.covariance import validate_central_steps
+
     fd_cfg = cfg.analysis.covariance.finite_difference
+    validate_central_steps(
+        truth_hist[:-1, :6],
+        np.array([fd_cfg.position_step_km] * 3 + [fd_cfg.velocity_step_km_s] * 3, dtype=float),
+    )
     q_cfg = cfg.analysis.covariance.process_noise
     agent = engine.agents[object_id]
     dynamics = agent.dynamics
@@ -269,6 +279,16 @@ def _propagate_object_covariance(
     for i in range(n - 1):
         x_nom = np.asarray(truth_hist[i, :6], dtype=float).reshape(6)
         dt_s = float(times[i + 1] - times[i])
+        # The simulator can split an output interval more finely than the
+        # orbit integrator (e.g. for attitude). Reuse the owner boundaries
+        # in all twelve trials. Discrete Q still belongs to the full interval.
+        orbit_widths = None
+        if getattr(engine, "sim_substep_s", None) is not None:
+            orbit_widths = tuple(
+                width
+                for h in _trajectory_only_interval_widths(float(times[i]), float(times[i + 1]), engine.sim_substep_s)
+                for width in dynamics._substep_sequence(h, dynamics._effective_substep(dynamics.orbit_substep_s, h))
+            )
         # Applied commands are sampled at the interval end: row i+1 records
         # the command used to propagate truth from i to i+1.
         u = (
@@ -286,6 +306,7 @@ def _propagate_object_covariance(
                 env=engine.base_environment,
                 t_s=float(times[i]),
                 dt_s=dt_s,
+                orbit_widths=orbit_widths,
                 position_step_km=float(fd_cfg.position_step_km),
                 velocity_step_km_s=float(fd_cfg.velocity_step_km_s),
             )
@@ -300,6 +321,7 @@ def _propagate_object_covariance(
                 env=engine.base_environment,
                 t_s=float(times[i]),
                 dt_s=dt_s,
+                orbit_widths=orbit_widths,
                 position_step_km=float(fd_cfg.position_step_km),
                 velocity_step_km_s=float(fd_cfg.velocity_step_km_s),
                 numeric_backend="python",
@@ -340,6 +362,7 @@ def _finite_difference_samples(
     dt_s: float,
     position_step_km: float,
     velocity_step_km_s: float,
+    orbit_widths: tuple[float, ...] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Collect authoritative plus/minus flow outputs for one interval."""
 
@@ -355,11 +378,13 @@ def _finite_difference_samples(
     ):
         from sim.rust_relative_backend import try_covariance_orbit_trials
 
-        orbit_dt = dynamics._effective_substep(getattr(dynamics, "orbit_substep_s", None), dt_s)
+        if orbit_widths is None:
+            orbit_dt = dynamics._effective_substep(getattr(dynamics, "orbit_substep_s", None), dt_s)
+            orbit_widths = tuple(dynamics._substep_sequence(dt_s, orbit_dt))
         native = try_covariance_orbit_trials(
             x_nom,
             steps,
-            np.asarray(tuple(dynamics._substep_sequence(dt_s, orbit_dt)), dtype=float),
+            np.asarray(orbit_widths, dtype=float),
             mu_km3_s2=float(dynamics.mu_km3_s2),
             include_j2=bool(propagator.plugins),
             command_accel_eci_km_s2=command_accel_eci_km_s2,
@@ -378,6 +403,7 @@ def _finite_difference_samples(
             env=env,
             t_s=t_s,
             dt_s=dt_s,
+            orbit_widths=orbit_widths,
         )
         f_minus = _propagate_orbit_once(
             dynamics=dynamics,
@@ -387,6 +413,7 @@ def _finite_difference_samples(
             env=env,
             t_s=t_s,
             dt_s=dt_s,
+            orbit_widths=orbit_widths,
         )
         plus_minus[j, :6] = f_plus
         plus_minus[j, 6:] = f_minus
@@ -404,6 +431,7 @@ def _finite_difference_stm(
     dt_s: float,
     position_step_km: float,
     velocity_step_km_s: float,
+    orbit_widths: tuple[float, ...] | None = None,
     numeric_backend: str = "rust",
 ) -> np.ndarray:
     phi = np.zeros((6, 6), dtype=float)
@@ -420,6 +448,7 @@ def _finite_difference_stm(
             env=env,
             t_s=t_s,
             dt_s=dt_s,
+            orbit_widths=orbit_widths,
         )
         f_minus = _propagate_orbit_once(
             dynamics=dynamics,
@@ -429,6 +458,7 @@ def _finite_difference_stm(
             env=env,
             t_s=t_s,
             dt_s=dt_s,
+            orbit_widths=orbit_widths,
         )
         plus_minus[j, :6] = f_plus
         plus_minus[j, 6:] = f_minus
@@ -450,6 +480,7 @@ def _propagate_orbit_once(
     env: dict[str, Any],
     t_s: float,
     dt_s: float,
+    orbit_widths: tuple[float, ...] | None = None,
 ) -> np.ndarray:
     env_local = dict(env)
     if getattr(dynamics, "drag_area_m2", None) is not None:
@@ -475,10 +506,11 @@ def _propagate_orbit_once(
         cr=float(dynamics.cr),
     )
     propagator = copy.deepcopy(dynamics.orbit_propagator)
-    orbit_dt = dynamics._effective_substep(getattr(dynamics, "orbit_substep_s", None), dt_s)
+    if orbit_widths is None:
+        orbit_dt = dynamics._effective_substep(getattr(dynamics, "orbit_substep_s", None), dt_s)
+        orbit_widths = tuple(dynamics._substep_sequence(dt_s, orbit_dt))
     out = np.asarray(x_eci, dtype=float).reshape(6).copy()
-    t_local = float(t_s)
-    for h in dynamics._substep_sequence(dt_s, orbit_dt):
+    for t_local, h in _orbit_substep_schedule(t_s, dt_s, orbit_widths):
         out = propagator.propagate(
             x_eci=out,
             dt_s=float(h),
@@ -487,18 +519,34 @@ def _propagate_orbit_once(
             env=env_local,
             ctx=orbit_ctx,
         )
-        t_local += float(h)
     return np.asarray(out, dtype=float).reshape(6)
 
 
 def _initial_covariance_matrix(object_cfg: Any) -> np.ndarray:
-    if object_cfg.covariance:
-        matrix = np.asarray(object_cfg.covariance, dtype=float).reshape(6, 6)
-    elif object_cfg.diagonal:
-        matrix = np.diag(np.asarray(object_cfg.diagonal, dtype=float).reshape(6))
+    from sim.config.scenario_yaml import _parse_covariance_object_section
+
+    # Direct Python callers can bypass scenario loading. Apply the same
+    # frame and input checks before emitting any ECI covariance evidence.
+    fields = {
+        key: getattr(object_cfg, key)
+        for key in ("frame", "covariance", "diagonal", "position_sigma_km", "velocity_sigma_km_s")
+        if hasattr(object_cfg, key)
+    }
+    path = "analysis.covariance.objects"
+    try:
+        section = _parse_covariance_object_section(fields, path)
+    except ValueError as exc:
+        # Preserve the execution API's diagnostic for invalid full matrices.
+        if str(exc).startswith(f"{path}.covariance"):
+            raise ValueError(f"Covariance matrix must be positive semidefinite. {exc}") from exc
+        raise
+    if section.covariance:
+        matrix = np.asarray(section.covariance, dtype=float)
+    elif section.diagonal:
+        matrix = np.diag(section.diagonal)
     else:
-        pos_sigma = 0.0 if object_cfg.position_sigma_km is None else float(object_cfg.position_sigma_km)
-        vel_sigma = 0.0 if object_cfg.velocity_sigma_km_s is None else float(object_cfg.velocity_sigma_km_s)
+        pos_sigma = section.position_sigma_km or 0.0
+        vel_sigma = section.velocity_sigma_km_s or 0.0
         matrix = np.diag([pos_sigma**2] * 3 + [vel_sigma**2] * 3)
     return _sym_psd(matrix)
 
@@ -524,6 +572,19 @@ def _sym_psd(matrix: np.ndarray) -> np.ndarray:
     return p
 
 
+def _covariance_spectrum(matrix: np.ndarray) -> np.ndarray:
+    """Resolve small plane variances before admission, flooring and reporting."""
+    eigvals = np.linalg.eigvalsh(matrix)
+    if matrix.shape == (2, 2):
+        high = float(eigvals[1])
+        if math.isfinite(high) and high > 0.0 and abs(eigvals[0]) <= 1e-6 * high:
+            # The small eigenvalue from a general solver can move the PSD
+            # decision or cause a second floor on the already reported plane.
+            a, b, d = (Fraction(float(t)) for t in (matrix[0, 0], matrix[0, 1], matrix[1, 1]))
+            eigvals[0] = float((a * d - b * b) / Fraction(high))
+    return eigvals
+
+
 def _sym_square(matrix: np.ndarray) -> np.ndarray:
     p = np.asarray(matrix, dtype=float)
     if p.ndim != 2 or p.shape[0] != p.shape[1]:
@@ -531,7 +592,7 @@ def _sym_square(matrix: np.ndarray) -> np.ndarray:
     p = 0.5 * (p + p.T)
     if not np.all(np.isfinite(p)):
         raise ValueError("Covariance matrix contains non-finite values.")
-    eigvals = np.linalg.eigvalsh(p)
+    eigvals = _covariance_spectrum(p)
     if not np.all(np.isfinite(eigvals)) or float(np.min(eigvals)) < -_psd_eigenvalue_tolerance(eigvals):
         raise ValueError("Covariance matrix must be positive semidefinite.")
     return p
@@ -545,7 +606,7 @@ def _psd_eigenvalue_tolerance(eigvals: np.ndarray) -> float:
 
 def _regularized_2d_covariance(matrix: np.ndarray) -> np.ndarray:
     p = _sym_square(np.asarray(matrix, dtype=float).reshape(2, 2))
-    eigvals = np.linalg.eigvalsh(p)
+    eigvals = _covariance_spectrum(p)
     floor = max(float(np.max(eigvals)) * 1e-12, 1e-18)
     if float(np.min(eigvals)) < floor:
         p = p + (floor - float(np.min(eigvals))) * np.eye(2)
@@ -687,20 +748,26 @@ def _conjunction_screening_row(
     rel_vel = np.asarray(ca["relative_velocity_eci_km_s"], dtype=float).reshape(3)
     basis = _encounter_plane_basis(rel_pos=rel_pos, rel_vel=rel_vel)
     label = "small-hard-body encounter-plane screening"
-    if basis is None:
-        label += " unavailable (zero or negligible relative speed)"
+    # Projecting a clamped endpoint onto the encounter plane would
+    # silently extrapolate the trajectory beyond this segment.
+    if basis is None or not ca["stationary_in_segment"]:
+        reason = "zero or negligible relative speed" if basis is None else "closest approach outside segment"
+        label += f" unavailable ({reason})"
         pc = mahalanobis_plane = mean_plane = cov_plane = eig = None
     else:
         e = np.vstack((basis[0], basis[1]))
         mean_plane = e @ rel_pos
-        cov_plane = _regularized_2d_covariance(e @ p_rel_eci @ e.T)
+        # Both screening backends apply the floor themselves. Sending
+        # the rounded reporting matrix can shift a diagonal a second time.
+        projected = e @ p_rel_eci @ e.T
+        cov_plane = _regularized_2d_covariance(projected)
         pc = _small_object_collision_probability(
             mean_plane,
-            cov_plane,
+            projected,
             float(hard_body_radius_km),
             numeric_backend=numeric_backend,
         )
-        eig = np.linalg.eigvalsh(cov_plane)
+        eig = _covariance_spectrum(cov_plane)
         mahalanobis_plane = _mahalanobis(mean_plane, cov_plane)
     return {
         "deputy_id": deputy_id,
@@ -728,6 +795,25 @@ def _conjunction_screening_row(
     }
 
 
+def _segment_range_slopes(r0: np.ndarray, r1: np.ndarray, delta: np.ndarray) -> tuple[float, float]:
+    """Endpoint derivatives of squared range, up to a common positive scale."""
+    start = float(r0 @ delta)
+    end = float(r1 @ delta)
+    # Bound roundoff from the subtraction and three-term dot products.
+    # This is a trigger for exact evaluation, never a tangency tolerance.
+    bound = 8.0 * np.finfo(float).eps * np.abs(delta)
+    if abs(start) > np.abs(r0) @ bound and abs(end) > np.abs(r1) @ bound:
+        return start, end
+
+    # Binary floats share a power-of-two denominator. Recompute the
+    # displacement too, since it can already have lost a low bit.
+    ratios = [float(x).as_integer_ratio() for x in (*r0, *r1)]
+    scale = max(denominator for _, denominator in ratios)
+    values = [n * (scale // d) for n, d in ratios]
+    steps = [values[i + 3] - values[i] for i in range(3)]
+    return sum(values[i] * steps[i] for i in range(3)), sum(values[i + 3] * steps[i] for i in range(3))
+
+
 def _closest_approach(
     *,
     t_s: np.ndarray,
@@ -744,25 +830,45 @@ def _closest_approach(
         t0 = float(t_s[i0])
         dt = max(float(t_s[i1] - t_s[i0]), 0.0)
         r0 = np.asarray(deputy_hist[i0, :3], dtype=float) - np.asarray(chief_hist[i0, :3], dtype=float)
+        alpha = 0.0
+        stationary = False
+        rel_pos = r0
         if i1 != i0 and dt > 0.0:
             r1 = np.asarray(deputy_hist[i1, :3], dtype=float) - np.asarray(chief_hist[i1, :3], dtype=float)
-            v_rel = (r1 - r0) / dt
+            delta = r1 - r0
+            v_rel = delta / dt
+            # Check the signs of the range-squared slopes at the actual
+            # endpoints. Solving in seconds can put an exact endpoint TCA
+            # one ulp outside the interval and suppress its screening result.
+            start_slope, end_slope = _segment_range_slopes(r0, r1, delta)
+            stationary = start_slope <= 0.0 <= end_slope
+            if start_slope < 0.0:
+                if end_slope <= 0.0:
+                    alpha = 1.0
+                    rel_pos = r1
+                else:
+                    alpha = -start_slope / (end_slope - start_slope)
+                    rel_pos = r0 + alpha * delta
         else:
             v_rel = np.asarray(deputy_hist[i0, 3:6], dtype=float) - np.asarray(chief_hist[i0, 3:6], dtype=float)
         speed2 = float(v_rel @ v_rel)
-        tau = 0.0 if speed2 <= 0.0 or dt <= 0.0 else min(max(-float(r0 @ v_rel) / speed2, 0.0), dt)
-        rel_pos = r0 + v_rel * tau
         miss = float(np.linalg.norm(rel_pos))
         candidate = {
             "sample_index": i0,
-            "interval_fraction": 0.0 if dt <= 0.0 else tau / dt,
-            "time_s": t0 + tau,
+            "interval_fraction": alpha,
+            "stationary_in_segment": stationary,
+            "time_s": float(t_s[i1]) if alpha == 1.0 else t0 + alpha * dt,
             "miss_distance_km": miss,
             "relative_position_eci_km": rel_pos,
             "relative_velocity_eci_km_s": v_rel,
             "relative_speed_km_s": float(math.sqrt(max(speed2, 0.0))),
         }
-        if best is None or miss < float(best["miss_distance_km"]):
+        # At a shared vertex the incoming segment may be clipped while
+        # the outgoing segment has a valid perpendicular encounter.
+        if best is None or miss < best["miss_distance_km"] or (
+            miss == best["miss_distance_km"] and candidate["time_s"] == best["time_s"]
+            and stationary and not best["stationary_in_segment"]
+        ):
             best = candidate
     assert best is not None
     return best
@@ -805,16 +911,22 @@ def _small_object_collision_probability(
             float(hard_body_radius_km),
         )
     cov = _regularized_2d_covariance(covariance_plane_km2)
+    # This is the independent Python reference. Compute the quadratic
+    # form exactly on the binary input values to avoid cancellation in
+    # either the determinant or the displacement along a correlated axis.
+    a, b, d = (Fraction(float(t)) for t in (cov[0, 0], cov[0, 1], cov[1, 1]))
+    x, y = (Fraction(float(t)) for t in mean_plane_km)
+    exact_det = a * d - b * b
+    if exact_det <= 0:
+        return None
     try:
-        det = float(np.linalg.det(cov))
-        inv = np.linalg.inv(cov)
-    except np.linalg.LinAlgError:
+        det = float(exact_det)
+    except OverflowError:
         return None
-    if det <= 0.0 or not math.isfinite(det):
-        return None
-    exponent = -0.5 * float(mean_plane_km.T @ inv @ mean_plane_km)
-    if exponent < -745.0:
+    squared_distance = (d * x * x - 2 * b * x * y + a * y * y) / exact_det
+    if squared_distance > 1490:  # exp(-distance²/2) underflows before float conversion
         return 0.0
+    exponent = -0.5 * float(squared_distance)
     density_at_origin = math.exp(exponent) / (2.0 * math.pi * math.sqrt(det))
     pc = math.pi * float(hard_body_radius_km) ** 2 * density_at_origin
     if not math.isfinite(pc):
@@ -1018,7 +1130,10 @@ def _plot_relative_covariance(
         t = [float(row.get("time_s", 0.0)) for row in rows]
         ranges = [float(row.get("range_km", 0.0)) for row in rows]
         sigma_rel = [float(row.get("sigma_rel_pos_3d_km", 0.0)) for row in rows]
-        mahal = [float(row.get("mahalanobis_distance_pos", 0.0) or 0.0) for row in rows]
+        mahal = [
+            np.nan if row.get("mahalanobis_distance_pos") is None else float(row["mahalanobis_distance_pos"])
+            for row in rows
+        ]
         axes[0].plot(t, ranges, label=f"{pair_id} range", color=role_color("actual", style_name=style_name))
         axes[0].plot(t, sigma_rel, label=f"{pair_id} relative position sigma", color=role_color("warning", style_name=style_name))
         axes[1].plot(t, mahal, label=f"{pair_id} Mahalanobis position distance", color=role_color("safety_zone", style_name=style_name))
@@ -1181,10 +1296,11 @@ def _covariance_report(summary: dict[str, Any]) -> str:
     for pair_id, row in dict(summary.get("final_by_pair", {}) or {}).items():
         sigma = row.get("sigma_rel_pos_3d_km")
         mahal = row.get("mahalanobis_distance_pos")
+        mahal_text = "unavailable" if mahal is None else f"{float(mahal):.6g}"
         lines.append(
             f"- `{pair_id}`: range={float(row.get('range_km', 0.0)):.6g} km, "
             f"sigma_rel_pos_3d={float(sigma or 0.0):.6g} km, "
-            f"mahalanobis_pos={float(mahal or 0.0):.6g}"
+            f"mahalanobis_pos={mahal_text}"
         )
     screens = dict(summary.get("final_by_conjunction_screen", {}) or {})
     if screens:
@@ -1196,7 +1312,11 @@ def _covariance_report(summary: dict[str, Any]) -> str:
         lines.append("")
         for pair_id, row in screens.items():
             pc = row.get("pc_screening")
-            pc_text = f"{float(pc):.6g}" if pc is not None else "unavailable (zero or negligible relative speed)"
+            pc_text = f"{float(pc):.6g}" if pc is not None else "unavailable"
+            if pc is None:
+                # Preserve the screen's reason, including clipped encounters.
+                _, _, reason = str(row.get("screening_label", "")).partition(" unavailable")
+                pc_text += reason
             lines.append(
                 f"- `{pair_id}`: tca={float(row.get('time_of_closest_approach_s', 0.0)):.6g} s, "
                 f"miss={float(row.get('miss_distance_km', 0.0)):.6g} km, "
@@ -1374,8 +1494,12 @@ def _mahalanobis(x: np.ndarray, covariance: np.ndarray) -> float | None:
     if not np.all(np.isfinite(covariance)):
         return None
     try:
-        value = float(np.sqrt(max(float(x.T @ np.linalg.pinv(covariance) @ x), 0.0)))
-    except np.linalg.LinAlgError:
+        # A pseudoinverse discards low-variance displacement components
+        # and can report zero distance for an impossible separation.
+        from sim.estimation.weighting import whiten_residual_block
+
+        value = float(np.linalg.norm(whiten_residual_block(x, covariance)))
+    except (ValueError, np.linalg.LinAlgError):
         return None
     return value if math.isfinite(value) else None
 

@@ -205,11 +205,12 @@ def _truth_model(
     estimator: bool,
     step_s: float,
     mass_kg: float,
+    numeric_backend: str,
     acceleration_density=(0.0, 0.0, 0.0),
 ):
     model_name = case.force_estimator_model if estimator else case.force_truth_model
     plugins = [j2_plugin] if model_name == "j2" else []
-    propagator = OrbitPropagator(integrator="rk4", plugins=plugins, numeric_backend="python")
+    propagator = OrbitPropagator(integrator="rk4", plugins=plugins, numeric_backend=numeric_backend)
     context = OrbitContext(mu_km3_s2=EARTH_MU_KM3_S2, mass_kg=mass_kg)
     if case.maneuver_time_s is None:
         return propagator, context, None
@@ -452,10 +453,14 @@ def run_covariance_degradation(
     velocity_sigma_km_s: float = 5.0e-6,
     process_noise: SequentialProcessNoise | None = None,
     seed: int = 0,
+    numeric_backend: str = "rust",
     output_dir: str | Path | None = None,
 ) -> CovarianceDegradationResult:
     """Run one real OEL propagation/filter/smoother/degradation case."""
 
+    from sim.numeric_backend import normalize_numeric_backend
+
+    numeric_backend = normalize_numeric_backend(numeric_backend)
     state0 = np.asarray(initial_state_eci_km_s, dtype=float).reshape(-1)
     if state0.shape != (6,) or not np.all(np.isfinite(state0)):
         raise CovarianceDegradationError("initial_state_eci_km_s must be finite six-state data.")
@@ -485,14 +490,17 @@ def run_covariance_degradation(
         raise CovarianceDegradationError("measurement sigmas must be positive.")
     process = process_noise or SequentialProcessNoise(spectral_density=(1.0e-14,) * 3)
     step_s = min(10.0, float(np.min(np.diff(times))))
-    truth_prop, truth_context, truth_model = _truth_model(case, estimator=False, step_s=step_s, mass_kg=100.0)
+    truth_prop, truth_context, truth_model = _truth_model(
+        case, estimator=False, step_s=step_s, mass_kg=100.0, numeric_backend=numeric_backend
+    )
     if case.maneuver_time_s is not None:
         if process.model != "white_acceleration":
             raise CovarianceDegradationError("augmented maneuver transport requires white_acceleration process noise")
         if not times[0] < case.maneuver_time_s <= holdout[-1]:
             raise CovarianceDegradationError("maneuver must fall inside the propagated arc")
     est_prop, est_context, est_model = _truth_model(
-        case, estimator=True, step_s=step_s, mass_kg=100.0, acceleration_density=process.spectral_density
+        case, estimator=True, step_s=step_s, mass_kg=100.0, acceleration_density=process.spectral_density,
+        numeric_backend=numeric_backend,
     )
     truth_initial = state0 if truth_model is None else np.hstack((state0, np.zeros(3)))
     if truth_model is not None:
@@ -530,7 +538,7 @@ def run_covariance_degradation(
         estimator="ekf",
         process_noise=process,
         reinitialize_after_maneuver=False,
-        numeric_backend="python",
+        numeric_backend=numeric_backend,
         maneuver_confirmation_count=2,
         maneuver_window=3,
     )

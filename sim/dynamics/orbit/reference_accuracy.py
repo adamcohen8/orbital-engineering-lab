@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
+import shutil
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +19,9 @@ from sim.dynamics.orbit.ogp import (
 from sim.dynamics.orbit.tle import parse_tle_lines
 from sim.utils.io import write_json
 
+_ERRORS_CSV = "ogp_reference_errors.csv"
+_DETAIL_REPORT = "ogp_reference_validation_report.json"
+
 
 def _as_vector(row: dict[str, Any], key: str) -> np.ndarray:
     value = row.get(key)
@@ -27,8 +33,9 @@ def _as_vector(row: dict[str, Any], key: str) -> np.ndarray:
     return vector
 
 
-def _load_reference(path: Path) -> dict[str, Any]:
-    raw = json.loads(path.read_text(encoding="utf-8"))
+def _load_reference(path: Path) -> tuple[dict[str, Any], str]:
+    content = path.read_bytes()
+    raw = json.loads(content.decode("utf-8"))
     if not isinstance(raw, dict):
         raise ValueError(f"OGP reference file must contain a JSON object: {path}")
     tle = raw.get("tle")
@@ -39,7 +46,7 @@ def _load_reference(path: Path) -> dict[str, Any]:
         raise ValueError("OGP reference file requires at least one sample.")
     if str(raw.get("reference_frame", "") or "").strip().lower() != "teme":
         raise ValueError("OGP reference file must explicitly declare reference_frame='teme'.")
-    return raw
+    return raw, hashlib.sha256(content).hexdigest()
 
 
 def _runtime_status(rows: list[dict[str, Any]]) -> str:
@@ -70,7 +77,7 @@ def run_ogp_reference_vector_validation(
     outdir = Path(output_dir).expanduser().resolve()
     outdir.mkdir(parents=True, exist_ok=True)
 
-    reference = _load_reference(ref_path)
+    reference, fixture_sha256 = _load_reference(ref_path)
     tle = dict(reference["tle"])
     elements = parse_tle_lines(str(tle.get("line1", "")), str(tle.get("line2", "")))
     ogp_regime = ogp_regime_for_elements(elements)
@@ -80,12 +87,16 @@ def run_ogp_reference_vector_validation(
     pos_err_m: list[float] = []
     vel_err_mm_s: list[float] = []
     dispatch = {} if backend is None else {"backend": backend}
+    seen_epochs: set[float] = set()
     for sample in reference["samples"]:
         if not isinstance(sample, dict):
             raise ValueError("OGP reference samples must be objects.")
         tsince_min = float(sample.get("tsince_min"))
         if not math.isfinite(tsince_min):
             raise ValueError("OGP reference sample tsince_min must be finite.")
+        if tsince_min in seen_epochs:
+            raise ValueError(f"Duplicate OGP reference epoch at {tsince_min} min.")
+        seen_epochs.add(tsince_min)
         expected_pos = _as_vector(sample, "position_teme_km")
         expected_vel = _as_vector(sample, "velocity_teme_km_s")
         actual = ogp_propagate_teme(elements, tsince_min, **dispatch)
@@ -134,7 +145,7 @@ def run_ogp_reference_vector_validation(
             }
         )
 
-    csv_path = outdir / "ogp_reference_errors.csv"
+    csv_path = outdir / _ERRORS_CSV
     with csv_path.open("w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
@@ -150,6 +161,7 @@ def run_ogp_reference_vector_validation(
         "ogp_regime": ogp_regime,
         "expected_propagator_name": propagator_name,
         "reference_path": str(ref_path),
+        "fixture_sha256": fixture_sha256,
         "reference_frame": str(reference["reference_frame"]),
         "source": dict(reference.get("source", {})) if isinstance(reference.get("source"), dict) else {},
         "sample_count": int(len(rows)),
@@ -173,7 +185,7 @@ def run_ogp_reference_vector_validation(
                 "vel_err_max_mm_s": float(np.max(vel_arr)),
             }
         )
-    write_json(str(outdir / "ogp_reference_validation_report.json"), result)
+    write_json(str(outdir / _DETAIL_REPORT), result)
     return result
 
 
@@ -189,21 +201,68 @@ def compare_backends(reference_path: Path, output_dir: Path, *,
         "reference": str(reference_path), "default_backend": signature(ogp_propagate_teme).parameters["backend"].default,
         "position_limit_m": position_limit_m, "velocity_limit_mm_s": velocity_limit_mm_s, "backends": {},
     }
-    for backend in ("python", "rust"):
-        report = run_ogp_reference_vector_validation(reference_path=reference_path,
-                                                      output_dir=output_dir / backend, backend=backend)
-        position = report.get("pos_err_max_m")
-        velocity = report.get("vel_err_max_mm_s")
-        complete = report["matched_sample_count"] == report["sample_count"]
-        summary["backends"][backend] = {
-            "model": report["expected_propagator_name"], "epochs": report["sample_count"],
-            "compared_epochs": report["matched_sample_count"], "runtime_status": report["runtime_status"],
-            "max_position_error_m": position, "max_velocity_error_mm_s": velocity,
-            "passed": complete and position <= position_limit_m and velocity <= velocity_limit_mm_s,
-            "errors_csv": report["errors_csv"],
-        }
-    write_json(str(output_dir / "backend_accuracy.json"), summary)
+    output_dir = output_dir.expanduser().resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir, prefix=".ogp-staging-") as temp:
+        staged = Path(temp)
+        artifacts = []
+        for backend in ("python", "rust"):
+            report = run_ogp_reference_vector_validation(
+                reference_path=reference_path, output_dir=staged / backend, backend=backend,
+            )
+            if summary.setdefault("fixture_sha256", report["fixture_sha256"]) != report["fixture_sha256"]:
+                raise ValueError("OGP reference fixture changed between backend comparisons.")
+            csv = Path(backend) / _ERRORS_CSV
+            detail = Path(backend) / _DETAIL_REPORT
+            report["errors_csv"] = str(output_dir / csv)
+            write_json(str(staged / detail), report)
+            artifacts.extend((csv, detail))
+            position = report.get("pos_err_max_m")
+            velocity = report.get("vel_err_max_mm_s")
+            complete = report["matched_sample_count"] == report["sample_count"]
+            summary["backends"][backend] = {
+                "model": report["expected_propagator_name"], "epochs": report["sample_count"],
+                "compared_epochs": report["matched_sample_count"], "runtime_status": report["runtime_status"],
+                "max_position_error_m": position, "max_velocity_error_mm_s": velocity,
+                "passed": complete and position <= position_limit_m and velocity <= velocity_limit_mm_s,
+                "errors_csv": report["errors_csv"],
+            }
+        verdict = Path("backend_accuracy.json")
+        write_json(str(staged / verdict), summary)
+        _publish_comparison(output_dir, staged, artifacts + [verdict])
     return summary
+
+
+def _publish_comparison(output_dir: Path, staged: Path, files: list[Path]) -> None:
+    """Withdraw the old verdict first, restore it last if publication fails."""
+    previous = Path(tempfile.mkdtemp(dir=output_dir, prefix=".ogp-previous-"))
+    saved = []
+    published = []
+    try:
+        for name in reversed(files):
+            target = output_dir / name
+            if target.parent.is_symlink():
+                raise ValueError(f"OGP backend output directory must not be a symlink: {target.parent}")
+            target.parent.mkdir(exist_ok=True)
+            if target.exists() or target.is_symlink():
+                if not target.is_file() or target.is_symlink():
+                    raise ValueError(f"Expected a regular OGP output file: {target}")
+                backup = previous / name
+                backup.parent.mkdir(exist_ok=True)
+                target.replace(backup)
+                saved.append(name)
+        for name in files:
+            (staged / name).replace(output_dir / name)
+            published.append(name)
+    except BaseException:
+        # If rollback itself fails, leave any remaining backups for recovery.
+        for name in reversed(published):
+            (output_dir / name).replace(staged / name)
+        for name in reversed(saved):
+            (previous / name).replace(output_dir / name)
+        shutil.rmtree(previous)
+        raise
+    shutil.rmtree(previous)
 
 
 def main() -> int:

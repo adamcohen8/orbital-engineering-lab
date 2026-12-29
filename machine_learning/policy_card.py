@@ -13,6 +13,7 @@ from machine_learning.gym_env import (
     GymEnvConfig,
     MultiAgentEnvConfig,
     ObservationField,
+    _path_tokens,
     default_observation_fields_for_agent,
 )
 from sim.config import SimulationScenarioConfig
@@ -47,8 +48,13 @@ def _field_dict(field: ObservationField) -> dict[str, Any]:
     return {"path": str(field.path), "scale": float(field.scale)}
 
 
-def _field_source(path: str) -> str:
-    root = str(path).split(".", 1)[0].strip().lower()
+def _field_source(path: str, observer_id: str | None = None) -> str:
+    # Use the Gym resolver's path semantics, including empty dot segments.
+    tokens = _path_tokens(path)
+    root = str(tokens[0]).strip().lower() if tokens else ""
+    if root in {"belief", "knowledge"} and observer_id is not None:
+        if len(tokens) < 2 or tokens[1] != observer_id:
+            return "other_agent_estimate"
     if root == "truth":
         return "oracle_truth"
     if root == "belief":
@@ -63,12 +69,22 @@ def _field_source(path: str) -> str:
 
 
 def classify_observation_fields(fields: tuple[ObservationField, ...]) -> dict[str, Any]:
-    rows = [{"path": str(field.path), "source": _field_source(field.path), "scale": float(field.scale)} for field in fields]
+    return _classify_observation_fields(fields, observer_id=None)
+
+
+def _classify_observation_fields(
+    fields: tuple[ObservationField, ...], *, observer_id: str | None,
+) -> dict[str, Any]:
+    rows = [
+        {"path": str(field.path), "source": _field_source(field.path, observer_id), "scale": float(field.scale)}
+        for field in fields
+    ]
     sources = sorted({str(row["source"]) for row in rows})
     truth_paths = [str(row["path"]) for row in rows if row["source"] == "oracle_truth"]
     simulator_metric_paths = [str(row["path"]) for row in rows if row["source"] == "simulator_metric"]
-    privileged_paths = [*truth_paths, *simulator_metric_paths]
-    if truth_paths:
+    other_agent_paths = [str(row["path"]) for row in rows if row["source"] == "other_agent_estimate"]
+    privileged_paths = [*truth_paths, *simulator_metric_paths, *other_agent_paths]
+    if truth_paths or other_agent_paths:
         policy_label = "oracle_baseline"
     elif simulator_metric_paths:
         policy_label = "simulator_metric_baseline"
@@ -182,7 +198,10 @@ def build_policy_card(
         variations = list(env_cfg.episode_variations or ())
         controlled_agents = [str(agent_id) for agent_id in env_cfg.controlled_agent_ids]
 
-    observation_by_agent = {agent_id: classify_observation_fields(fields) for agent_id, fields in fields_by_agent.items()}
+    observation_by_agent = {
+        agent_id: _classify_observation_fields(fields, observer_id=agent_id)
+        for agent_id, fields in fields_by_agent.items()
+    }
     privileged_paths = {
         agent_id: list(summary.get("privileged_paths", []) or []) for agent_id, summary in observation_by_agent.items()
     }

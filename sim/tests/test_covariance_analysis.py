@@ -171,6 +171,28 @@ def test_covariance_uses_command_applied_over_each_interval(monkeypatch) -> None
     np.testing.assert_allclose(captured, [np.array([1e-5, 2e-5, 3e-5])])
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_covariance_rejects_steps_that_collapse_at_orbital_scale(backend):
+    from sim.dynamics.model import OrbitalAttitudeDynamics
+    from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
+
+    options = SimpleNamespace(
+        finite_difference=SimpleNamespace(position_step_km=1e-16, velocity_step_km_s=1e-6),
+        process_noise=SimpleNamespace(enabled=False),
+    )
+    cfg = SimpleNamespace(analysis=SimpleNamespace(covariance=options))
+    dynamics = OrbitalAttitudeDynamics(mu_km3_s2=EARTH_MU_KM3_S2, inertia_kg_m2=np.eye(3))
+    engine = SimpleNamespace(
+        t_s=np.arange(3.0), agents={"sat": SimpleNamespace(dynamics=dynamics)}, base_environment={},
+    )
+    truth = np.tile([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0], (3, 1))
+    with pytest.raises(ValueError, match="not representable"):
+        covariance_module._propagate_object_covariance(
+            cfg=cfg, engine=engine, object_id="sat", truth_hist=truth, thrust_hist=np.zeros((3, 3)),
+            initial_covariance=np.eye(6), numeric_backend=backend,
+        )
+
+
 def test_jacobian_covariance_rejects_floating_point_overflow() -> None:
     # Both singular values are above the numerical rank threshold, but the
     # inverse square of the weak direction cannot be represented in float64.
@@ -227,7 +249,8 @@ def test_covariance_analysis_writes_artifacts_and_review_tables(tmp_path: Path) 
     assert rel_count == 3
     assert conjunction_count == 1
     assert final_sigma > 0.0
-    assert pc >= 0.0
+    # The two-second fixture is still closing at the final sample.
+    assert pc is None
 
     from sim.review import ReviewWorkspace, get_saved_review_query
 

@@ -81,6 +81,11 @@ def heating_object_ids(dynamics: dict, available_ids: Collection[str]) -> tuple[
     if not config.get("enabled", False):
         return ()
     selected = config.get("object_ids") or available_ids
+    # Validated selections are lists of strings. Index them once, keeping
+    # available-object order and the original membership rules for other inputs.
+    if type(selected) is list and all(type(oid) is str for oid in selected):
+        selected_ids = set(selected)
+        return tuple(oid for oid in available_ids if oid in (selected_ids if type(oid) is str else selected))
     return tuple(oid for oid in available_ids if oid in selected)
 
 
@@ -390,6 +395,7 @@ def atmospheric_metrics_for_flow(
             speed_m_s=speed_m_s,
             nose_radius_m=nose_radius_m,
             coefficient=float(cfg.heat_rate_coefficient),
+            numeric_backend=cfg.numeric_backend,
         )
         heat_load_j_m2 = integrated_heat_load(prev_heat, previous_rate, heat_rate_w_m2, dt_s)
         g_load = float(np.hypot(drag_decel_m_s2, lift_accel_m_s2)) / G0_M_S2

@@ -1,0 +1,94 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'">
+<title>OEL · Docking replay</title>
+<style>
+*{box-sizing:border-box}body{background:#06131f;color:#eff6ff;font:16px system-ui,sans-serif;margin:0;font-variant-numeric:tabular-nums}
+main{max-width:1080px;margin:auto;padding:4vw}header,.row,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{padding-bottom:18px;border-bottom:1px solid #21435b}b{font-size:12px;letter-spacing:.16em;color:#65dfc0}
+h1{font-size:clamp(27px,4vw,42px);letter-spacing:-.05em;font-weight:550;margin:20px 0}
+section{background:#0c2031;border:1px solid #223c50;border-radius:14px;margin-bottom:16px;padding:20px}
+.grid{display:grid;grid-template-columns:45% auto;gap:16px}.column{display:grid;align-content:space-evenly;gap:14px}
+.metrics{display:grid;grid-template-columns:1fr 1fr;gap:18px}
+strong{display:block;font:500 clamp(18px,2.3vw,26px) ui-monospace,monospace;margin-top:5px}
+small,footer{font-size:13px;color:#aec5da}svg{display:block;width:100%;font:11px system-ui;fill:#9eb8d0;overflow:visible}
+button{cursor:pointer;color:#e1efff;background:#17354a;border:1px solid #31526b;padding:10px 15px;border-radius:6px;font:inherit;font-size:14px}
+#play{background:#67e3c5;color:#071b2d;font-weight:650;min-width:78px}#phase{font-size:19px;color:#ffd088}
+#events{justify-content:flex-start;margin-top:16px}input{flex:1;min-width:110px;accent-color:#6ae4c9}
+#command{font-size:17px;min-height:25px;color:#83dbff}#chart{margin-top:12px}#point{fill:#ffd282;stroke:#06131f;stroke-width:1.6}
+@media(max-width:690px){.grid{grid-template-columns:1fr;gap:0}section{padding:15px}.column{gap:18px}#scope{max-width:290px;margin:auto}}
+</style></head>
+<body><main>
+<header><b>OEL &nbsp; / &nbsp; DOCKING LAB</b><small>Offline replay &nbsp; · &nbsp; Read only</small></header>
+<div class="row"><h1>Final approach</h1><strong id="phase"></strong></div>
+<div class="grid">
+<section>
+<div class="row"><b>PORT ALIGNMENT</b><small>Receiver plane</small></div>
+<svg id="scope" viewBox="-108 -108 216 216" aria-label="Probe offset in the receiver plane, with 10 millimeter rings">
+<g fill="none" stroke="#28475d"><circle r="25"/><circle r="50"/><circle r="75"/><circle r="95"/>
+<path d="M-95 0H95M0 -95V95M-67 -67L67 67M-67 67L67 -67"/></g>
+<g fill="#9eb8d0"><text x="5" y="-78">30</text><text x="5" y="-53">20</text><text x="5" y="-28">10</text><text x="82" y="-6">+X</text></g>
+<polyline id="trail" fill="none" stroke="#7aceff" stroke-width="1.5"/><circle id="point" r="4.5"/>
+</svg><small>Gold marks the probe center. Rings are 10 mm apart.</small>
+</section>
+<section class="column">
+<div class="metrics">
+<div><small>Axial gap</small><strong id="gap"></strong></div><div><small>Lateral offset</small><strong id="offset"></strong></div>
+<div><small>Closing speed</small><strong id="speed"></strong></div><div><small>Simulation time</small><strong id="time"></strong></div>
+</div>
+<div><small>Last interval · flight software output</small><strong id="command"></strong></div>
+<div><b>AXIAL GAP &nbsp; / &nbsp; mm</b>
+<svg id="chart" viewBox="0 0 370 122" aria-label="Recorded gap versus simulation time">
+<g id="grid"></g><polyline id="line" fill="none" stroke="#75caff" stroke-width="2"/>
+<path id="cursor" stroke="#ffd282"/><circle id="active" fill="#ffd282" r="4"/>
+</svg></div></section>
+</div>
+<section>
+<div class="row"><button id="play">Play</button><input id="seek" type="range" min="0" aria-label="Recorded tick"><span id="tick"></span></div>
+<div id="events" class="row"></div>
+</section><footer>Recorded OEL states · Time in seconds · No live connection</footer>
+</main>
+<script>
+"use strict";
+const samples=/*SAMPLES*/;
+const el=id=>document.getElementById(id),set=(id,t)=>el(id).textContent=t,last=samples.length-1;
+const seek=el("seek"),play=el("play"),topGap=Math.max(1,...samples.map(v=>v.gap*1000)),low=Math.min(0,...samples.map(v=>v.gap*1000));
+const x=v=>38+316*v.time/samples[last].time,y=g=>94-86*(g-low)/(topGap-low),xy=v=>[x(v),y(v.gap*1000)];
+const scope=v=>[2500*v.offset[0],-2500*v.offset[1]];
+function label(a,b,s){
+ const t=document.createElementNS("http://www.w3.org/2000/svg","text");
+ t.setAttribute("x",a);t.setAttribute("y",b);t.setAttribute("text-anchor","middle");t.textContent=s;el("grid").append(t);
+}
+for(let i=0;i<=4;i++)label(38+316*i/4,115,+(i*samples[last].time/4).toFixed(2)+" s");
+for(const v of [low,(topGap+low)/2,topGap]){
+ const line=document.createElementNS("http://www.w3.org/2000/svg","path");
+ line.setAttribute("d","M38 "+y(v)+"h316");line.setAttribute("stroke","#29475c");el("grid").append(line);
+ label(14,y(v)+4,Math.round(v));
+}
+el("line").setAttribute("points",samples.map(xy).join(" "));
+const nameOf=s=>s.replaceAll("_"," ").replace(/^./,c=>c.toUpperCase());
+function marker(id,[a,b]){el(id).setAttribute("cx",a);el(id).setAttribute("cy",b)}
+function show(i){
+ const v=samples[i],r=v.release;
+ seek.value=i;set("tick","Tick "+v.tick+" / "+samples[last].tick);set("phase",nameOf(v.phase));
+ set("gap",(v.gap*1000).toFixed(2)+" mm");set("offset",(Math.hypot(...v.offset)*1000).toFixed(2)+" mm");
+ set("speed",(v.closing*1000).toFixed(2)+" mm/s");set("time",v.time.toFixed(3)+" s");
+ set("command",!r?"No pilot release":r.hard_mate_requested?"Request hard mate":r.capture_armed?"Arm capture":"Body X  "+r.x.toFixed(1)+" N");
+ el("trail").setAttribute("points",samples.slice(0,i+1).map(scope).join(" "));
+ marker("point",scope(v));marker("active",xy(v));el("cursor").setAttribute("d","M"+x(v)+" 3V98");
+}
+let timer;
+function stop(){clearTimeout(timer);timer=null;play.textContent="Play"}
+function advance(i){
+ show(i);if(i===last)return stop();
+ timer=setTimeout(()=>advance(i+1),1000*(samples[i+1].time-samples[i].time));
+}
+play.onclick=()=>{if(timer)return stop();play.textContent="Pause";advance(+seek.value===last?0:+seek.value)};
+seek.max=last;seek.oninput=()=>{stop();show(+seek.value)};
+function button(text,i){const b=document.createElement("button");b.textContent=text;b.onclick=()=>{stop();show(i)};el("events").append(b)}
+for(const [i,row] of samples.entries())for(const e of row.events){
+ if(e.event==="first_contact")button("Before contact",Math.max(0,i-1));
+ button(nameOf(e.event)+" · "+e.time_s.toFixed(4)+" s",i);
+}
+show(0);
+</script></body></html>

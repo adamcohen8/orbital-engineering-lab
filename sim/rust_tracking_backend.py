@@ -1,4 +1,4 @@
-"""Optional Rust kernels for onboard relative tracking measurements.
+"""Rust kernels for onboard relative tracking measurements.
 
 The Python knowledge layer remains responsible for access gates, sensor pose,
 noise/bias generation, RNG ordering, and estimator state.  This adapter only

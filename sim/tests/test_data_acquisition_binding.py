@@ -246,3 +246,94 @@ def test_cli_binds_an_incomplete_gravity_draft_then_safely_validates_it(tmp_path
 def test_credentials_cannot_be_passed_noninteractively(capsys):
     assert main(["connections", "add", "spacetrack", "--name", "test"]) == 2
     assert json.loads(capsys.readouterr().out)["error"] == "INTERACTIVE_SETUP_REQUIRED"
+
+
+def test_default_age_advisory_preserves_requested_epoch_and_projection(tmp_path):
+    svc = service(tmp_path)
+    src = tmp_path / "two.json"
+    src.write_bytes(canonical([gp(day=10), gp(oid=20, day=11), gp(day=12)]))
+    artifact = svc.register(src, kind="catalog", format="gp-json")["artifact_id"]
+    at = "2024-01-11T10:00:00Z"
+    selected = svc.select([artifact], object_ids=[123456789, 20], at=at)
+    info = selected["selection"]
+    assert info["at"] == at and info["max_age_s"] is None
+    old, recent = info["freshness"]
+    assert old["age_s"] == 34 * 3600 and "advisory" in old
+    assert recent["age_s"] == 10 * 3600 and "advisory" not in recent
+    path = tmp_path / "study.yaml"
+    result = svc.build_catalog_study(selected["artifact_id"], scenario_path=path, scenario_name="age",
+        output_dir=tmp_path / "run", start=at, duration_s=86400, step_s=60)
+    assert result["freshness"][0]["end_age_s"] == 58 * 3600
+    config = yaml.safe_load(path.read_text())
+    assert config["simulator"]["initial_jd_utc"] == pytest.approx(2460320.5 + 10 / 24, abs=1e-8)
+    assert verify_bindings(config)[0]["artifact_id"] == selected["artifact_id"]
+
+
+def test_age_boundary_explicit_limits_and_cli_default(tmp_path):
+    from sim.data_acquisition.cli import dispatch, parser
+
+    svc, source, _ = selected_catalog(tmp_path)
+    args = ["select", source["artifact_id"], "--object-ids", "123456789", "--at", "2024-01-12T00:00:00Z"]
+    info = dispatch(parser().parse_args(args), svc)["selection"]
+    assert info["max_age_s"] is None and "advisory" not in info["freshness"][0]
+    args[-1] = "2024-01-12T00:00:00.000001Z"
+    assert "advisory" in dispatch(parser().parse_args(args), svc)["selection"]["freshness"][0]
+    with pytest.raises(AcquisitionError) as exc:
+        dispatch(parser().parse_args(args + ["--max-age-s", "86400"]), svc)
+    error = exc.value.result()
+    assert error["error"] == "SELECTION_MISSING"
+    assert error["details"]["age_s"] == 86400.000001 and error["details"]["max_age_s"] == 86400
+    assert error["details"]["epoch"] == "2024-01-11T00:00:00Z"
+    args[-1] = "2024-01-11T00:00:00Z"
+    assert dispatch(parser().parse_args(args + ["--max-age-s", "0"]), svc)["selection"]["max_age_s"] == 0
+    for invalid in (-1, True, float("inf"), float("nan"), 180 * 86400 + 1):
+        with pytest.raises(AcquisitionError):
+            svc.select([source["artifact_id"]], object_ids=[123456789], at=args[-1], max_age_s=invalid)
+
+
+def test_advisory_never_relaxes_epoch_cutoff_or_conflicts(tmp_path):
+    svc, source, _ = selected_catalog(tmp_path)
+    def select(at, **kwargs):
+        return svc.select([source["artifact_id"]], object_ids=[123456789], at=at, **kwargs)["selection"]
+    for at, options in [
+        ("2024-01-08T00:00:00Z", {}),
+        ("2024-01-12T10:00:00Z", {"policy": "exact"}),
+        ("2024-01-12T10:00:00Z", {"published_before": "2024-01-09T01:00:00Z"}),
+    ]:
+        with pytest.raises(AcquisitionError) as exc:
+            select(at, **options)
+        assert exc.value.result()["details"]["reason"] == "no_match"
+    cutoff = "2024-01-10T01:00:00Z"
+    info = select("2024-01-11T10:00:00Z", published_before=cutoff)
+    assert info["freshness"][0]["age_s"] == 58 * 3600
+    with pytest.raises(AcquisitionError) as exc:
+        select("2024-01-11T10:00:00Z", published_before=cutoff, max_age_s=86400)
+    assert exc.value.result()["details"]["age_s"] == 58 * 3600
+
+
+@pytest.mark.parametrize("consumer", ["nrlmsise00", "msis86"])
+def test_bound_nested_weather_cannot_be_shadowed_by_a_top_level_path(tmp_path, consumer):
+    from datetime import datetime, timezone
+
+    from sim.dynamics.orbit.epoch import datetime_to_julian_date
+    from sim.tests.data_acquisition_helpers import weather
+    from sim.tests.test_data_acquisition_environment import environmental_requirements, registered
+
+    svc, source = registered(tmp_path, weather(), "space-weather", "celestrak-weather-csv")
+    path = tmp_path / "weather.txt"
+    svc.materialize(source["artifact_id"], path, requirements=environmental_requirements(consumer))
+    key = f"{consumer}_sw_path"
+    config = {"simulator": {
+        "environment": {"atmosphere_model": consumer},
+        "initial_jd_utc": datetime_to_julian_date(datetime(2024, 1, 10, tzinfo=timezone.utc)),
+        "duration_s": 10,
+    }}
+    bound = bind_file(config, path=path, field=f"simulator.environment.atmosphere_env.{key}")
+    environment = bound["simulator"]["environment"]
+    environment[key] = str(path)
+    assert verify_bindings(bound)
+    other = tmp_path / "other.txt"
+    other.write_bytes(path.read_bytes().replace(b" 153 ", b" 253 "))
+    environment[key] = str(other)
+    with pytest.raises(AcquisitionError, match="overrides"):
+        verify_bindings(bound)

@@ -6,6 +6,7 @@ import csv
 import io
 import re
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -72,6 +73,63 @@ def load_pds_sha(
         r'TARGET_NAME\s*=\s*"?' + re.escape(body_id.upper()) + r'"?(?=\s|$)', label_text
     ):
         raise ValueError("PDS gravity label target/body mismatch")
+    # Keep the historical GMM-2B 80x80 envelope by default. Higher-fidelity
+    # bundled products pass their explicitly admitted limit below. A custom
+    # Moon PDS SHA field may opt into the bounded native degree-1200 path. All
+    # other primary bodies retain the established 20x20 envelope.
+    if harmonic_limit is None:
+        harmonic_limit = (
+            MAX_MOON_PDS_SHA_DEGREE
+            if normalized_body == "moon"
+            else 80
+            if normalized_body == "mars"
+            else 20
+        )
+
+    def make_term(n, m, c, s):
+        return SphericalHarmonicTerm(n, m, c, s, normalized=True)
+
+    # Cache only small fields and selections. A large lunar archive still
+    # streams straight into the requested terms without an extra row copy.
+    if (
+        len(content) <= 1024 * 1024
+        and type(degree) is int
+        and degree <= 120
+        and type(order) is int
+        and type(harmonic_limit) is int
+    ):
+        radius, mu, rows = _cached_pds_rows(
+            content, degree, order, harmonic_limit, csv.field_size_limit()
+        )
+        terms = [make_term(*row) for row in rows]
+    else:
+        radius, mu, terms = _parse_pds_sha(content, degree, order, harmonic_limit, make_term)
+    compiled = compile_spherical_harmonic_terms(terms)
+    for value in vars(compiled).values():
+        if isinstance(value, np.ndarray):
+            value.setflags(write=False)
+    return PreparedGravity(
+        model_id,
+        body_id,
+        mu,
+        radius,
+        frame_id,
+        compiled,
+        (receipt, label_receipt),
+    )
+
+
+@lru_cache(maxsize=4)
+def _cached_pds_rows(content, degree, order, harmonic_limit, field_size_limit):
+    # Exact bytes and the CSV parser limit are part of the key. Receipts,
+    # label checks, term objects and compilation stay local to each load.
+    radius, mu, rows = _parse_pds_sha(
+        content, degree, order, harmonic_limit, lambda n, m, c, s: (n, m, c, s)
+    )
+    return radius, mu, tuple(rows)
+
+
+def _parse_pds_sha(content, degree, order, harmonic_limit, make_term):
     # Large fields can have hundreds of thousands of records beyond the
     # requested degree. Validate the whole archive without retaining text rows.
     rows = csv.reader(io.TextIOWrapper(io.BytesIO(content), encoding="ascii", newline=""))
@@ -89,18 +147,6 @@ def load_pds_sha(
     if normalization != 1 or lon0 != 0 or lat0 != 0:
         raise ValueError(
             "PDS SHA requires fully normalized coefficients and zero reference offsets"
-        )
-    # Keep the historical GMM-2B 80x80 envelope by default. Higher-fidelity
-    # bundled products pass their explicitly admitted limit below. A custom
-    # Moon PDS SHA field may opt into the bounded native degree-1200 path. All
-    # other primary bodies retain the established 20x20 envelope.
-    if harmonic_limit is None:
-        harmonic_limit = (
-            MAX_MOON_PDS_SHA_DEGREE
-            if normalized_body == "moon"
-            else 80
-            if normalized_body == "mars"
-            else 20
         )
     if not isinstance(harmonic_limit, int) or harmonic_limit < 2:
         raise ValueError("Invalid planetary harmonic degree limit")
@@ -135,23 +181,11 @@ def load_pds_sha(
         if n == 1 and (vals[2] != 0 or vals[3] != 0):
             raise ValueError("Planetary gravity requires center-of-mass degree one")
         if 2 <= n <= degree and m <= order:
-            terms.append(SphericalHarmonicTerm(n, m, vals[2], vals[3], normalized=True))
+            terms.append(make_term(n, m, vals[2], vals[3]))
     required = {(n, m) for n in range(2, degree + 1) for m in range(min(n, order) + 1)}
     if not required.issubset(seen):
         raise ValueError("PDS SHA is missing requested coefficients")
-    compiled = compile_spherical_harmonic_terms(terms)
-    for value in vars(compiled).values():
-        if isinstance(value, np.ndarray):
-            value.setflags(write=False)
-    return PreparedGravity(
-        model_id,
-        body_id,
-        mu,
-        radius,
-        frame_id,
-        compiled,
-        (receipt, label_receipt),
-    )
+    return radius, mu, terms
 
 
 def prepare_gravity(body, config):

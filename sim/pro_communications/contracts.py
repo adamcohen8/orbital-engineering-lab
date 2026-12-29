@@ -495,11 +495,11 @@ class LinkBudgetProfile:
             ):
                 raise ValueError(f"carrier_frequency_hz is outside the {endpoint_name} applicability envelope.")
         if self.transmitter.maximum_eirp_dbw is not None:
-            peak_eirp = (
-                10.0 * np.log10(self.transmitter.power_w)
-                - self.transmitter.line_loss_db
-                + self.transmitter.antenna.peak_gain_dbi
-            )
+            antenna = self.transmitter.antenna
+            # The tabulated boresight gain can be below an off-axis lobe.
+            # Linear interpolation reaches its maximum at a table knot.
+            peak_gain = max(antenna.gain_dbi) if antenna.kind == "tabulated_axisymmetric" else antenna.peak_gain_dbi
+            peak_eirp = 10.0 * np.log10(self.transmitter.power_w) - self.transmitter.line_loss_db + peak_gain
             if peak_eirp > self.transmitter.maximum_eirp_dbw + 1.0e-10:
                 raise ValueError("The configured transmitter operating point exceeds maximum_eirp_dbw.")
         named_total = 0.0

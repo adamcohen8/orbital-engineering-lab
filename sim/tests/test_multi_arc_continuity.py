@@ -170,3 +170,42 @@ def test_no_false_replay_or_restart():
         replace(base, nodes=(first, replace(last, measurement_ids=first.measurement_ids))).resume()
     with pytest.raises(ContinuationRejected, match="model change"):
         replace(base, nodes=(replace(first, force_plan_digest="stale"), last)).resume()
+
+
+def test_replay_cannot_move_an_existing_measurement_to_the_late_epoch():
+    first = _node(0)
+    last = _node(10, predicted=_joint(), transition=np.eye(7), process=np.eye(7) * 0.02)
+    base = MultiArcCheckpoint(
+        "first", (first, last), measurement_ids=("m-0", "m-10"), force_plan_digest="force-a", ephemeris_digest="eph-a"
+    )
+
+    def retimed(nodes, epoch, mid):
+        inserted = replace(nodes[-1], epoch_tai_s=epoch, measurement_ids=(mid, "m-10"))
+        return nodes[0], inserted, replace(nodes[-1], measurement_ids=())
+
+    with pytest.raises(ContinuationRejected, match="measurement epoch"):
+        replay_with_late_observation(base, 5, "late", recompute=retimed)
+
+
+def test_native_handoff_cross_blocks_and_singular_policy():
+    from sim.interchange.estimate_handoff import EstimateHandoffError
+
+    transition = np.eye(7)
+    transition[0, 3], transition[1, 6] = 7., .25
+    p = _joint()
+    predicted = replace(p, covariance=transition @ p.covariance @ transition.T + np.eye(7))
+    nodes = [_node(0.)] + [_node(float(i), i * .2, predicted, transition, np.eye(7)) for i in (1, 2, 3)]
+    native = fixed_interval_smooth(nodes)
+    oracle = fixed_interval_smooth(nodes, numeric_backend="python")
+    for a, b in zip(native, oracle, strict=True):
+        assert a.events == b.events and a.filtered.parameter_ids == b.filtered.parameter_ids
+        np.testing.assert_allclose(a.filtered.vector, b.filtered.vector, rtol=1e-13, atol=1e-14)
+        np.testing.assert_allclose(a.filtered.covariance, b.filtered.covariance, rtol=1e-13, atol=1e-14)
+    key = "cross_time_covariance_to_next"
+    for a, b in zip(native[:-1], oracle[:-1], strict=True):
+        np.testing.assert_allclose(a.filtered.metadata[key], b.filtered.metadata[key], rtol=1e-13, atol=1e-14)
+    assert key not in native[-1].filtered.metadata
+    singular = replace(predicted, covariance=np.zeros((7, 7)))
+    for backend in ("rust", "python"):
+        with pytest.raises(EstimateHandoffError, match="singular"):
+            fixed_interval_smooth([nodes[0], replace(nodes[1], predicted=singular)], numeric_backend=backend)

@@ -29,6 +29,7 @@ from sim.dynamics.reentry import (
     atmospheric_metrics_for_flow,
     reentry_config_from_dynamics,
 )
+from sim.dynamics.spacecraft_geometry import _profile_ray_areas
 from sim.spacecraft_resources.controls import ResourceControlSet, _clock_tolerance, validate_controlled_loads
 from sim.spacecraft_resources.fields import _mapping, _normal_body, _number
 from sim.spacecraft_resources.network import SIGMA, ThermalNetwork, validate_network
@@ -139,11 +140,6 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
         _number(thermal, "earth_albedo", p, 0.3, high=1.0)
         _number(thermal, "earth_ir_w_m2", p, 237.0)
         _validate_atmospheric_heating(thermal, p, network=thermal.get("network"))
-        if thermal.get("atmospheric_heating", {}).get("enabled", False) and numeric_backend != "python":
-            raise ValueError(
-                f"{p}.atmospheric_heating currently requires numeric_backend=python; "
-                "the native resource ABI has no external heat port."
-            )
         order = thermal.setdefault("earth_quadrature_order", 8)
         if isinstance(order, bool) or not isinstance(order, int) or not 4 <= order <= 64:
             raise ValueError(f"{p}.earth_quadrature_order must be an integer in [4, 64]")
@@ -170,11 +166,6 @@ def validate_resource_specs(specs: dict, path="specs") -> tuple[dict, dict]:
                 points.append(point)
             power["load_schedule"] = points
         validate_controlled_loads(power, p, thermal=thermal)
-        if power.get("controlled_loads") and numeric_backend != "python":
-            raise ValueError(
-                f"{p}.controlled_loads currently requires numeric_backend=python; "
-                "the native resource ABI has no thermal operating-limit control port."
-            )
         _number(power, "battery_capacity_wh", p, positive=True)
         if "housekeeping_reserve_wh" in power:
             _number(power, "housekeeping_reserve_wh", p, high=power["battery_capacity_wh"])
@@ -309,6 +300,12 @@ def _validate_atmospheric_heating(thermal: dict, path: str, *, network: dict | N
             raise ValueError(f"{path}.atmospheric_heating.regime_factors has unknown regime {regime!r}")
         if isinstance(factor, bool) or not isinstance(factor, (int, float)) or not math.isfinite(float(factor)) or float(factor) < 0:
             raise ValueError(f"{path}.atmospheric_heating.regime_factors.{regime} must be finite and nonnegative")
+    # Scalar capture uses only area and absorption. A normalized scalar
+    # configuration may already contain the default angle exponent.
+    if network is None and (
+        mode != "uniform" or raw["angle_exponent"] != 1.0 or factors or "reference_area_m2" in raw
+    ):
+        raise ValueError(f"{path}.atmospheric_heating distribution and regime settings require a thermal network")
 
 
 @lru_cache(maxsize=16)
@@ -407,6 +404,16 @@ class SpacecraftResources:
 
     def coupling_graph(self) -> CouplingGraph:
         """Return the explicit resource coupling contract for this vehicle."""
+        solver_owner = None
+        if self.network is not None:
+            if self.network.materials is not None and self.network.materials.variable:
+                # Both backends use the host nonlinear solve. Rust evaluates
+                # the material balance at each distinct probe when selected.
+                solver_owner = "sim.spacecraft_resources.network.ThermalNetwork._advance_temperatures"
+            elif self.network.numeric_backend == "rust":
+                solver_owner = "sim.rust_spacecraft_backend.thermal_network_step"
+            else:
+                solver_owner = "sim.spacecraft_resources.network.ThermalNetwork._solve"
         resources = CouplingModel(
             "spacecraft_resources",
             "sim.spacecraft_resources.model.SpacecraftResources",
@@ -417,7 +424,7 @@ class SpacecraftResources:
                 CouplingPort("spacecraft_resources", "battery_energy", "output", "Wh"),
             ),
             max_step_s=float(self.max_step_s),
-            solver_owner=("sim.spacecraft_resources.network.ThermalNetwork._solve" if self.network is not None else None),
+            solver_owner=solver_owner,
         )
         graph = CouplingGraph()
         graph.add_model(resources)
@@ -442,7 +449,15 @@ class SpacecraftResources:
     @cached_property
     def network(self):
         spec = self.thermal.get("network")
-        return ThermalNetwork(spec, coupled=self.atmospheric_heating_enabled) if spec is not None else None
+        return (
+            ThermalNetwork(
+                spec,
+                coupled=self.atmospheric_heating_enabled,
+                numeric_backend=self.numeric_backend,
+            )
+            if spec is not None
+            else None
+        )
 
     @cached_property
     def control_set(self):
@@ -550,6 +565,9 @@ class SpacecraftResources:
     def _area(self, directions_body):
         if self.thermal.get("area_mode") != "geometry":
             return np.full(len(directions_body), self.thermal["projected_area_m2"])
+        areas = _profile_ray_areas(self.geometry, directions_body)
+        if areas is not None:
+            return areas
         method = getattr(self.geometry, "projected_area_for_direction_m2", None)
         if method is None:
             method = self.geometry.projected_area_m2
@@ -571,7 +589,8 @@ class SpacecraftResources:
         times = self.change_times
         first = bisect_right(times, start.t_s)
         last = bisect_left(times, end.t_s)
-        boundaries = set(times[first:last])
+        scheduled = set(times[first:last])
+        boundaries = scheduled.copy()
         boundaries.update(self.control_set.tick_boundaries(
             start.t_s,
             end.t_s,
@@ -582,16 +601,46 @@ class SpacecraftResources:
         # its final half's power as the rate for the entire interval.
         coupled = self.atmospheric_heating_enabled
         needs_steps = subdivide or coupled or self.control_set.has_thermal_controls
-        if needs_steps and dt_s > self.max_step_s and (
-            dt_s - self.max_step_s > clock_resolution or self.max_step_s < clock_resolution
-        ):
+        regular_spacing = math.inf
+        # CouplingCoordinator cannot allow endpoint rounding when its
+        # two-ULP allowance per endpoint would cover a whole step. In that
+        # case fit only whole clock ticks and retain each generated split.
+        coarse_clock = needs_steps and self.max_step_s <= 4 * clock_resolution
+        if coarse_clock:
+            # At a power of two the spacing just inside the interval
+            # can be smaller than the ULP of the endpoint itself.
+            first_tick = math.nextafter(start.t_s, end.t_s) - start.t_s
+            last_tick = end.t_s - math.nextafter(end.t_s, start.t_s)
+            tick_s = max(first_tick, last_tick)
+            # Bound both the recorded span and the duration actually
+            # integrated after rescaling rounded timestamps below.
+            ticks = math.floor(self.max_step_s / tick_s)
+            scale = dt_s / endpoint_span
+            while ticks and ticks * tick_s * scale > self.max_step_s:
+                ticks -= 1
+            if ticks == 0:
+                raise ValueError("thermal max_step_s is too small to advance the current clock")
+            spacing = ticks * tick_s
+            ratio = endpoint_span / spacing
+        elif needs_steps and dt_s - self.max_step_s > clock_resolution:
             ratio = dt_s / self.max_step_s
+        else:
+            ratio = 1.0
+        if ratio > 1.0:
             if not math.isfinite(ratio) or start.t_s + self.max_step_s <= start.t_s:
                 raise ValueError("thermal max_step_s is too small for this interval")
             count = math.ceil(ratio)
+            regular_spacing = endpoint_span / count
             if start.t_s + endpoint_span * ((count - 1) / count) >= end.t_s:
                 raise ValueError("thermal max_step_s is too small to advance the current clock")
-            regular_steps = (start.t_s + endpoint_span * (i / count) for i in range(1, count))
+            if coarse_clock and first_tick != last_tick:
+                # A rounded split on either side of a spacing change can
+                # stretch the crossing interval. Anchor whole steps at the
+                # coarser endpoint and leave the remainder on the finer grid.
+                origin, stride = (end.t_s, -spacing) if last_tick > first_tick else (start.t_s, spacing)
+                regular_steps = (origin + i * stride for i in range(1, count))
+            else:
+                regular_steps = (start.t_s + endpoint_span * (i / count) for i in range(1, count))
             boundaries.update(regular_steps)
         elif not boundaries:
             return self._finish_interval_records(
@@ -604,17 +653,19 @@ class SpacecraftResources:
         ordered_boundaries = []
         group_start = None
         for boundary in sorted(boundaries):
-            # The controller's absolute tick tolerance can exceed the
-            # coupled solver's step allowance. Limit an entire group to
-            # one clock ULP so chained changes cannot move a required split.
-            tolerance = math.ulp(boundary) if coupled else _clock_tolerance(start.t_s, end.t_s, boundary)
-            if group_start is not None and boundary - group_start <= tolerance:
-                # Right-continuous schedules must see every coalesced change.
-                # An earlier regular substep would leave a later change unapplied.
-                ordered_boundaries[-1] = boundary
-                if not coupled:
-                    group_start = boundary
-                continue
+            # A group must be narrower than adjacent regular splits, even
+            # after clock rounding. Keep the coupled solver's one-ULP limit.
+            tolerance = math.ulp(boundary) if coupled or math.isfinite(regular_spacing) else _clock_tolerance(start.t_s, end.t_s, boundary)
+            if not coarse_clock and group_start is not None and boundary - group_start <= tolerance and (
+                boundary - group_start < regular_spacing - clock_resolution
+            ):
+                # Prefer an exact schedule time to a nearby generated split.
+                # Two distinct schedule times can delimit a real heat pulse.
+                if ordered_boundaries[-1] not in scheduled:
+                    ordered_boundaries[-1] = boundary
+                    continue
+                if boundary not in scheduled:
+                    continue
             ordered_boundaries.append(boundary)
             group_start = boundary
         boundaries = tuple(ordered_boundaries)
@@ -678,11 +729,6 @@ class SpacecraftResources:
 
     def _advance_interval(self, start, end, environment, dt_s, flow_at=None):
         if self.atmospheric_heating_enabled:
-            if self.numeric_backend != "python":
-                raise ValueError(
-                    "Trajectory atmospheric heating requires numeric_backend=python; "
-                    "the native resource ABI has no external heat port."
-                )
             # The trajectory supplies a midpoint flux. Only the resource owner
             # converts it to absorbed power and commits the thermal state.
             next_state = {}
@@ -694,7 +740,7 @@ class SpacecraftResources:
                 return {"heat_rate": flux}
 
             def resources(t0, t1, inputs):
-                next_state.update(self._advance_python(
+                next_state.update(self._advance_selected(
                     start, end, environment, dt_s, heat_flux=inputs["thermal_heat_flux"], flow=flow,
                 ))
                 return {"temperature": next_state["temperature_k"]}
@@ -703,18 +749,21 @@ class SpacecraftResources:
                 "trajectory_atmosphere": atmosphere, "spacecraft_resources": resources,
             })
             return next_state
+        return self._advance_selected(start, end, environment, dt_s)
+
+    def _advance_selected(self, start, end, environment, dt_s, *, heat_flux=0.0, flow=None):
         if self.numeric_backend == "rust":
             from sim.rust_spacecraft_backend import advance as rust_advance
 
-            result = rust_advance(self, start, end, environment, dt_s)
-            if self.network is not None and self.network.thermal_spec["links"]:
+            result = rust_advance(self, start, end, environment, dt_s, heat_flux=heat_flux, flow=flow)
+            if self.control_set.loads or (self.network is not None and self.network.thermal_spec["links"]):
                 # Native arithmetic shares the network solve. Retain every
                 # accepted link transfer just as for the Python backend.
                 self._record_interval_records(
                     start.resource_state or {}, result, float(start.t_s), float(end.t_s), float(dt_s),
                 )
             return result
-        return self._advance_python(start, end, environment, dt_s)
+        return self._advance_python(start, end, environment, dt_s, heat_flux=heat_flux, flow=flow)
 
     def _advance_python(self, start, end, environment, dt_s, *, heat_flux=0.0, flow=None):
         """Advance owned states with midpoint forcing and implicit radiative cooling.
@@ -894,16 +943,7 @@ class SpacecraftResources:
                 stored_heat_w=stored,
                 thermal_balance_residual_w=incoming - radiation - stored,
             )
-        if self.atmospheric_heating_enabled:
-            result.update(
-                atmospheric_heat_rate_w_m2=float(atmospheric["heat_rate_w_m2"]),
-                atmospheric_heat_w=float(atmospheric["heat_w"]),
-                atmospheric_heat_energy_j=old.get("atmospheric_heat_energy_j", 0.0)
-                + h * float(atmospheric["heat_w"]),
-                atmospheric_heat_load_j_m2=float(atmospheric["heat_load_j_m2"]),
-            )
-            result["atmospheric_heat_capture_fraction"] = float(atmospheric.get("capture_fraction", 1.0))
-            result["atmospheric_heat_regime"] = atmospheric.get("regime", "unknown")
+        self._record_heating(result, old, h, atmospheric)
         result = self.control_set.observe(
             result,
             old,
@@ -916,6 +956,18 @@ class SpacecraftResources:
                 result[key + "_energy_j"] = old.get(key + "_energy_j", 0.0) + h * result[rate]
         self._record_interval_records(previous_control_state, result, float(start.t_s), float(end.t_s), h)
         return result
+
+    def _record_heating(self, result, old, h, atmospheric):
+        if self.atmospheric_heating_enabled:
+            result.update(
+                atmospheric_heat_rate_w_m2=float(atmospheric["heat_rate_w_m2"]),
+                atmospheric_heat_w=float(atmospheric["heat_w"]),
+                atmospheric_heat_energy_j=old.get("atmospheric_heat_energy_j", 0.0)
+                + h * float(atmospheric["heat_w"]),
+                atmospheric_heat_load_j_m2=float(atmospheric["heat_load_j_m2"]),
+            )
+            result["atmospheric_heat_capture_fraction"] = float(atmospheric.get("capture_fraction", 1.0))
+            result["atmospheric_heat_regime"] = atmospheric.get("regime", "unknown")
 
     def _record_interval_records(self, old, result, start_s: float, end_s: float, duration_s: float) -> None:
         """Record accepted loads, transitions, limits and link flows."""
@@ -1056,7 +1108,7 @@ class SpacecraftResources:
         )
         return float(metrics["heat_rate_w_m2"]), flow
 
-    def _atmospheric_receiver_powers(self, flux, start, end, environment, flow, c_bn):
+    def _heating_inputs(self, start, end, environment, flow, c_bn):
         """Distribute a stagnation heat flux across declared TPS receivers.
 
         The source diagnostic is a reference stagnation flux.  Receiver powers
@@ -1079,12 +1131,6 @@ class SpacecraftResources:
         # stagnation point.  In the vehicle body frame that is +v_rel, matching
         # the aerodynamic lift/drag convention used by the dynamics owner.
         incoming_body = c_bn @ (flow.relative_velocity_eci_km_s * 1000.0)
-        speed = float(np.linalg.norm(incoming_body))
-        incoming_body = incoming_body / speed if speed > 0.0 else np.zeros(3)
-        model = str(config.get("distribution_model", "uniform"))
-        exponent = float(config.get("angle_exponent", 1.0))
-        # A compact Mach regime is enough for selecting declared empirical
-        # multipliers.  It is intentionally recorded as a validity tag.
         sound = getattr(flow, "sound_speed_m_s", None)
         if sound is None:
             # A prescribed density may omit the thermodynamic state.
@@ -1095,34 +1141,62 @@ class SpacecraftResources:
                 env=environment,
             )
             sound = float(atmosphere.get("sound_speed_m_s", 300.0))
+        patches = []
+        for receiver in receivers:
+            if receiver.get("face_id") is not None:
+                face_id = str(receiver["face_id"])
+                area = self.network.face_area(face_id)
+                normal = self.network.face_normal_by_id[face_id]
+            else:
+                area = float(receiver["area_m2"])
+                normal = np.zeros(3)
+            patches.append([area, float(receiver.get("weight", 1.0)),
+                            float(receiver.get("absorption_fraction", 1.0)), *normal])
+        return receivers, patches, incoming_body, sound
+
+    def _atmospheric_receiver_powers(self, flux, start, end, environment, flow, c_bn):
+        config = self.thermal["atmospheric_heating"]
+        receivers, patches, incoming_body, sound = self._heating_inputs(start, end, environment, flow, c_bn)
+        speed = float(np.linalg.norm(incoming_body))
+        incoming_body = incoming_body / speed if speed > 0.0 else np.zeros(3)
+        model = str(config.get("distribution_model", "uniform"))
+        exponent = float(config.get("angle_exponent", 1.0))
+        # A compact Mach regime is enough for selecting declared empirical
+        # multipliers.  It is intentionally recorded as a validity tag.
         mach = speed / max(sound, 1e-6)
         regime = "hypersonic" if mach >= 5.0 else "supersonic" if mach >= 1.2 else "transonic" if mach >= 0.8 else "subsonic"
         regime_factor = float(config.get("regime_factors", {}).get(regime, 1.0))
         capacities = []
         base_areas = []
-        for receiver in receivers:
-            if receiver.get("face_id") is not None:
-                face = next((f for f in self.network.thermal_spec["surfaces"] if str(f.get("id")) == str(receiver["face_id"])), None) if self.network is not None else None
-                if face is None:
-                    area = self.network.face_area(str(receiver["face_id"]))
-                    normal = np.zeros(3)
-                else:
-                    area = float(face["area_m2"])
-                    normal = np.asarray(face["normal_body"], dtype=float)
-            else:
-                area = float(receiver["area_m2"])
-                normal = np.zeros(3)
+        for area, weight, absorption, *normal in patches:
             incidence = 1.0
             if model == "normal_incidence" and np.any(normal):
-                incidence = max(0.0, float(np.dot(normal, incoming_body))) ** exponent
-            weight = float(receiver.get("weight", 1.0))
+                cosine = float(np.dot(normal, incoming_body))
+                # Match the native cancellation bound near grazing incidence.
+                # Scale it by the dot terms so a tiny positive component alone
+                # still exposes the face.
+                if 0.0 < cosine <= 8.0 * math.ulp(1.0):
+                    scale = sum(abs(n * v) for n, v in zip(normal, incoming_body))
+                    if cosine <= 8.0 * math.ulp(1.0) * scale:
+                        cosine = 0.0
+                incidence = cosine ** exponent if cosine > 0.0 else 0.0
             base_areas.append(area * weight)
-            capacities.append(area * weight * incidence * regime_factor * float(receiver.get("absorption_fraction", 1.0)))
+            capacities.append(area * weight * incidence * regime_factor * absorption)
         capacities = np.asarray(capacities, dtype=float)
         base_area = float(sum(base_areas))
         reference_area = float(config.get("reference_area_m2", base_area))
         scale = reference_area / base_area if base_area > 0.0 else 0.0
         powers = max(0.0, float(flux)) * scale * capacities * float(config.get("absorption_fraction", 1.0))
+        face_powers, node_powers = self._receiver_totals(receivers, powers)
+        total = sum(face_powers.values()) + sum(node_powers.values())
+        incident_reference = max(0.0, float(flux)) * reference_area
+        capture = total / incident_reference if incident_reference > 0.0 else 0.0
+        return {"faces": face_powers, "nodes": node_powers}, {
+            "heat_w": total, "capture_fraction": capture, "regime": regime,
+        }
+
+    @staticmethod
+    def _receiver_totals(receivers, powers):
         # Retain zero rates when heating stops. Multiple declared patches
         # can share a node, so accumulate instead of overwriting its input.
         face_powers, node_powers = {}, {}
@@ -1133,12 +1207,7 @@ class SpacecraftResources:
                 target, key = node_powers, receiver["node_id"]
             key = str(key)
             target[key] = target.get(key, 0.0) + float(power)
-        total = sum(face_powers.values()) + sum(node_powers.values())
-        incident_reference = max(0.0, float(flux)) * reference_area
-        capture = total / incident_reference if incident_reference > 0.0 else 0.0
-        return {"faces": face_powers, "nodes": node_powers}, {
-            "heat_w": total, "capture_fraction": capture, "regime": regime,
-        }
+        return face_powers, node_powers
 
     def _absorbed_heating(self, flux, h, old, start, end, environment, flow, c_bn):
         if not self.atmospheric_heating_enabled:

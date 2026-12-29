@@ -20,7 +20,7 @@ import re
 import sys
 import threading
 from collections.abc import Mapping
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -71,9 +71,59 @@ _PRIVATE_SOURCE_PREFIXES = (
 )
 
 
+_DEFAULT_VERSION = importlib.metadata.version
+_PATH_DISTRIBUTION = type(importlib.metadata.Distribution.at(Path()))
+
+
+class _MetadataSnapshot(importlib.metadata.Distribution):
+    """Let the installed Python version parse a single already-read METADATA file."""
+
+    def __init__(self, text: str | None, fallback=None):
+        self._text, self._fallback = text, fallback
+
+    def read_text(self, filename: str) -> str | None:
+        if filename == "METADATA":
+            return self._text
+        return None if self._fallback is None else self._fallback.read_text(filename)
+
+    @cached_property
+    def metadata(self):
+        return super().metadata
+
+    def locate_file(self, path):
+        raise NotImplementedError
+
+
+@lru_cache(maxsize=16)
+def _parsed_metadata(text: str) -> _MetadataSnapshot:
+    return _MetadataSnapshot(text)
+
+
+def _current_version(name: str) -> str:
+    # Short OD sessions can capture the environment hundreds of times. Always
+    # rediscover the selected distribution and read its current file. Only
+    # reuse the stdlib parser's result for identical, bounded metadata text.
+    metadata = importlib.metadata
+    if (
+        metadata.version is not _DEFAULT_VERSION
+        or getattr(metadata.version, "__module__", None) != metadata.__name__
+    ):
+        return metadata.version(name)
+    dist = metadata.distribution(name)
+    if type(dist) is not _PATH_DISTRIBUTION:
+        return dist.version
+    text = dist.read_text("METADATA")
+    if type(text) is not str or not 0 < len(text) <= 131072:
+        return _MetadataSnapshot(text, dist).version
+    # Keep the stdlib header lookup on every call. Some supported Pythons
+    # warn on a missing Version header, even after a successful parse.
+    value = _parsed_metadata(text).version
+    return (" " + value)[1:] if type(value) is str else value
+
+
 def _distribution_version(name: str) -> str | None:
     try:
-        value = importlib.metadata.version(name)
+        value = _current_version(name)
     except (
         importlib.metadata.PackageNotFoundError,
         TypeError,

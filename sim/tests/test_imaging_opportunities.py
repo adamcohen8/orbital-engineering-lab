@@ -150,6 +150,31 @@ def test_opportunity_budget_reports_partial_search() -> None:
     assert len(result.candidates) == 2
 
 
+def test_request_ground_convention_reaches_sar_quality_and_interval_defaults() -> None:
+    from sim.imaging.quality_api import _payload_definitions
+
+    history = _history((0., 1., 2., 3., 4., 5.))
+    point = EarthPoint(0., 5., point_id="scene")
+    request = {
+        "view_kind": "collection_opportunities",
+        "payload": {
+            "mode": "spotlight", "wavelength_m": 0.031, "range_bandwidth_hz": 200e6,
+            "maximum_squint_rad": 0.9, "azimuth_beamwidth_rad": 0.1,
+            "fov": {"kind": "axisymmetric_hard_cone", "half_angle_rad": 1.2},
+        },
+        "pointing": {"mode": "spotlight_center"},
+        "acquisitions": [{"start_s": 0., "end_s": 5.}],
+    }
+    request["ground_resolution_convention"] = "directional_half_power"
+    request["payload"]["resolution_criterion"] = "three_db_width"
+    row = evaluate_point(history, FrameContext(), point, request)[0]
+    assert row["quality"]["ground_resolution_convention"] == "directional_half_power"
+    assert _payload_definitions(request)[0] == {("three_db_width", "directional_half_power")}
+    request["ground_resolution_convention"] = "invalid"
+    with pytest.raises(ValueError, match="ground_resolution_convention"):
+        evaluate_point(history, FrameContext(), point, request)
+
+
 def test_steered_spotlight_keeps_track_squint_separate_from_beam_angle() -> None:
     point = EarthPoint(0.0, 5.0, point_id="scene")
     result = search_opportunities(
@@ -278,3 +303,48 @@ def test_declared_acquisition_bounds_preserve_alternative_opportunity_ledgers() 
             assert candidate.start_s >= 0.0 and candidate.end_s <= 2.0
         else:
             assert candidate.start_s >= 3.0 and candidate.end_s <= 5.0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("field", ["two_way_gain_history", "two_way_gain_history_linear"])
+def test_sar_request_gain_history_replaces_scalar_gain_until_overridden(field, backend) -> None:
+    history = _history((0., 1., 2., 3., 4., 5.))
+    point = EarthPoint(0., 5., point_id="scene")
+    request = {
+        "view_kind": "collection_opportunities",
+        "payload": {
+            "mode": "spotlight", "wavelength_m": 0.031, "range_bandwidth_hz": 200e6,
+            "maximum_squint_rad": 0.9, "azimuth_beamwidth_rad": 0.1,
+            "fov": {"kind": "axisymmetric_hard_cone", "half_angle_rad": 1.2},
+        },
+        "pointing": {"mode": "spotlight_center"},
+        "acquisitions": [{"start_s": 0., "end_s": 5.}],
+    }
+    request["sensitivity"] = {
+        "kind": "physics", "transmit_power_w": 1000., "tx_gain_linear": 100.,
+        "rx_gain_linear": 100., "wavelength_m": 0.031, "slant_range_m": 700000.,
+        "system_noise_temperature_k": 400., "noise_bandwidth_hz": 1e6,
+        "resolution_cell_area_m2": 100.,
+    }
+
+    def evaluate():
+        return evaluate_point(history, FrameContext(), point, request)[0]
+
+    request["numeric_backend"] = backend
+    original = evaluate()["quality"]
+    baseline = original["nesz_db"]
+    # The triangular gain excursion falls entirely between retained epochs.
+    request[field] = {"times_s": [0., 2., 2.5, 3., 5.], "gain_linear": [1e4, 1e4, 1e8, 1e4, 1e4]}
+    pulsed = evaluate()["quality"]
+    assert pulsed["integration_sample_count"] == original["integration_sample_count"] + 1
+    assert pulsed["nesz_db"] < baseline - 30.
+    assert pulsed["resolution_cell_area_m2"] == original["resolution_cell_area_m2"]
+
+    request[field] = {"times_s": [0., 5.], "gain_linear": [1e6, 1e6]}
+    assert evaluate()["quality"]["nesz_db"] == pytest.approx(baseline - 20.)
+    request["acquisitions"][0]["two_way_gain_history_linear"] = {
+        "times_s": [0., 5.], "gain_linear": [1e5, 1e5],
+    }
+    assert evaluate()["quality"]["nesz_db"] == pytest.approx(baseline - 10.)
+    request["acquisitions"][0]["two_way_gain_history_linear"] = {}
+    assert evaluate()["disposition"] == "geometry_unsupported"

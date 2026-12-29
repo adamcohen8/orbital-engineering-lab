@@ -86,14 +86,10 @@ impl HarmonicTerms {
         let distance = distance_squared.sqrt();
         let xy_squared = x * x + y * y;
         let xy = xy_squared.sqrt();
-        // Near the poles asin loses the transverse component, even
-        // though the angular derivative is divided by it below.
-        let (sin_lat, cos_lat) = if xy_squared < 1.0e-8 * distance_squared {
-            (z / distance, xy / distance)
-        } else {
-            let latitude_gc = (z / distance).asin();
-            (latitude_gc.sin(), latitude_gc.cos())
-        };
+        // The longitude gradient divides by xy. Recovering the cosine via
+        // asin(z / distance) amplifies roundoff even short of the poles.
+        let sin_lat = z / distance;
+        let cos_lat = xy / distance;
         // The degree-major recurrence needs only the preceding two rows. The
         // row for degree n-2 is overwritten in increasing order as each value
         // is consumed, so a third row is unnecessary. Arithmetic and

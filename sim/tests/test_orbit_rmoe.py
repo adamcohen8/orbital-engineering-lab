@@ -4,6 +4,7 @@ import numpy as np
 
 from sim.control.orbit import RMOEIfThenController, estimate_rmoes_from_rect_ric
 from sim.core.models import StateBelief
+from sim.dynamics.orbit.relative_linear import RelativeLinearDynamics
 
 
 def _belief(relative_curv_state: list[float]) -> StateBelief:
@@ -20,9 +21,21 @@ class TestRMOEIfThenController(unittest.TestCase):
             mean_motion_rad_s=1.0e-3,
         )
 
-        self.assertAlmostEqual(rmoes["radial_center_km"], 1.0)
-        self.assertAlmostEqual(rmoes["in_track_drift_rate_km_s"], -3.0e-3)
+        self.assertAlmostEqual(rmoes["radial_center_km"], -2.0)
+        self.assertAlmostEqual(rmoes["in_track_drift_rate_km_s"], 3.0e-3)
         self.assertAlmostEqual(rmoes["cross_track_amplitude_km"], 0.0)
+
+    def test_rmoe_estimate_matches_unforced_hcw_one_period(self):
+        n = 1.0e-3
+        period = 2.0 * np.pi / n
+        dynamics = RelativeLinearDynamics.hcw(n)
+        initial = np.array([1.0, 0.2, 0.0, 0.0, -1.5e-3, 0.0])
+        half = dynamics.propagate(initial, period / 2.0)
+        final = dynamics.propagate(initial, period)
+        estimate = estimate_rmoes_from_rect_ric(initial, n)
+        self.assertAlmostEqual(estimate["radial_center_km"], (initial[0] + half[0]) / 2.0)
+        self.assertAlmostEqual(estimate["radial_amplitude_km"], 0.0)
+        self.assertAlmostEqual(estimate["in_track_drift_rate_km_s"], (final[1] - initial[1]) / period)
 
     def test_ahead_of_target_raises_radial_center_for_negative_drift(self):
         ctrl = RMOEIfThenController(
@@ -37,7 +50,7 @@ class TestRMOEIfThenController(unittest.TestCase):
 
         self.assertEqual(cmd.mode_flags["rmoe_mode"], "shape_drift")
         self.assertLess(cmd.mode_flags["desired_drift_rate_km_s"], 0.0)
-        self.assertLess(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
+        self.assertGreater(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
 
     def test_behind_target_lowers_radial_center_for_positive_drift(self):
         ctrl = RMOEIfThenController(
@@ -52,7 +65,7 @@ class TestRMOEIfThenController(unittest.TestCase):
 
         self.assertEqual(cmd.mode_flags["rmoe_mode"], "shape_drift")
         self.assertGreater(cmd.mode_flags["desired_drift_rate_km_s"], 0.0)
-        self.assertGreater(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
+        self.assertLess(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
 
     def test_close_zone_limits_existing_drift_before_other_trims(self):
         ctrl = RMOEIfThenController(
@@ -70,6 +83,14 @@ class TestRMOEIfThenController(unittest.TestCase):
         self.assertLess(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
         self.assertEqual(cmd.mode_flags["accel_ric_km_s2"][2], 0.0)
 
+    def test_nonzero_cross_track_amplitude_can_start_from_coplanar_rest(self):
+        ctrl = RMOEIfThenController(
+            mean_motion_rad_s=1e-3, max_accel_km_s2=1.0, target={"cross_track_amplitude_km": 1.0},
+        )
+        cmd = ctrl.act(_belief([0.0] * 6), t_s=0.0, budget_ms=1.0)
+        self.assertEqual(cmd.mode_flags["rmoe_mode"], "trim_cross_track_amplitude")
+        self.assertGreater(cmd.mode_flags["accel_ric_km_s2"][2], 0.0)
+
     def test_close_zone_tapers_drift_instead_of_stopping_behind_target(self):
         ctrl = RMOEIfThenController(
             mean_motion_rad_s=1.0e-3,
@@ -84,7 +105,7 @@ class TestRMOEIfThenController(unittest.TestCase):
 
         self.assertEqual(cmd.mode_flags["rmoe_mode"], "shape_drift")
         self.assertAlmostEqual(cmd.mode_flags["desired_drift_rate_km_s"], 2.0e-5)
-        self.assertGreater(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
+        self.assertLess(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
 
     def test_radial_center_trim_increases_in_track_velocity_when_target_is_higher(self):
         ctrl = RMOEIfThenController(
@@ -98,7 +119,7 @@ class TestRMOEIfThenController(unittest.TestCase):
         cmd = ctrl.act(_belief([0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), t_s=0.0, budget_ms=1.0)
 
         self.assertEqual(cmd.mode_flags["rmoe_mode"], "trim_radial_center")
-        self.assertLess(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
+        self.assertGreater(cmd.mode_flags["accel_ric_km_s2"][1], 0.0)
 
     def test_cross_track_amplitude_burn_waits_for_c_zero_gate(self):
         ctrl = RMOEIfThenController(
@@ -115,6 +136,13 @@ class TestRMOEIfThenController(unittest.TestCase):
         self.assertNotEqual(away.mode_flags["rmoe_mode"], "trim_cross_track_amplitude")
         self.assertEqual(at_gate.mode_flags["rmoe_mode"], "trim_cross_track_amplitude")
         self.assertGreater(at_gate.mode_flags["accel_ric_km_s2"][2], 0.0)
+
+    def test_disabled_close_zone_does_not_add_drift_at_target(self):
+        ctrl = RMOEIfThenController(mean_motion_rad_s=1e-3, max_accel_km_s2=1.0, close_zone_m=0.0)
+        cmd = ctrl.act(_belief([0.0] * 6), t_s=0.0, budget_ms=1.0)
+        self.assertEqual(cmd.mode_flags["desired_drift_rate_km_s"], 0.0)
+        self.assertEqual(cmd.mode_flags["rmoe_mode"], "coast")
+        np.testing.assert_array_equal(cmd.thrust_eci_km_s2, np.zeros(3))
 
     def test_zero_max_accel_commands_zero_thrust(self):
         ctrl = RMOEIfThenController(mean_motion_rad_s=1.0e-3, max_accel_km_s2=0.0, target={})

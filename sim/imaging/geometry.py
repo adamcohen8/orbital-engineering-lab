@@ -27,6 +27,7 @@ from sim.dynamics.orbit.frames import (
     transform_state,
 )
 from sim.imaging.sar_ground_response import wgs84_geodetic_normal_ecef
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
 from sim.utils.geodesy import (
     WGS84_B_KM,
     ecef_to_geodetic_deg_km,
@@ -150,12 +151,12 @@ class InstrumentPointingReplay:
             return False
         if self.maximum_interpolation_gap_s is None:
             return True
-        gaps = np.diff(self.times_s)
-        for index, gap in enumerate(gaps):
-            left, right = float(self.times_s[index]), float(self.times_s[index + 1])
-            if right > start + 1.0e-12 and left < end - 1.0e-12 and gap > self.maximum_interpolation_gap_s + 1.0e-12:
-                return False
-        return True
+        # Only reject gaps that overlap the exposure. Compare each gap
+        # against its own right and left epochs with the same strict bounds.
+        unsupported = np.diff(self.times_s) > self.maximum_interpolation_gap_s + 1.0e-12
+        unsupported &= self.times_s[1:] > start + 1.0e-12
+        unsupported &= self.times_s[:-1] < end - 1.0e-12
+        return not np.any(unsupported)
 
     def quaternion_at(self, time_s: float) -> np.ndarray:
         """Return the interpolated mount quaternion inside the replay bounds."""
@@ -423,15 +424,16 @@ def _frame_with_boresight(
     fallback_reference_eci: np.ndarray | None = None,
 ) -> np.ndarray:
     z_axis = _unit(boresight_eci, "boresight_eci")
-    x_projected = np.asarray(reference_x_eci, dtype=float) - float(np.asarray(reference_x_eci) @ z_axis) * z_axis
-    if float(np.linalg.norm(x_projected)) <= 1.0e-12:
+    # The double cross projects the reference without subtracting nearly
+    # parallel vectors, preserving orthogonality for grazing mount angles.
+    normal = _cross3(z_axis, np.asarray(reference_x_eci, dtype=float))
+    if float(np.linalg.norm(normal)) <= 1.0e-12:
         if fallback_reference_eci is None:
             raise ValueError("Reference axis is parallel to the declared boresight.")
-        fallback = np.asarray(fallback_reference_eci, dtype=float)
-        x_projected = fallback - float(fallback @ z_axis) * z_axis
-        if float(np.linalg.norm(x_projected)) <= 1.0e-12:
+        normal = _cross3(z_axis, np.asarray(fallback_reference_eci, dtype=float))
+        if float(np.linalg.norm(normal)) <= 1.0e-12:
             raise ValueError("Both pointing reference axes are parallel to the declared boresight.")
-    x_axis = _unit(x_projected, "pointing cross-track axis")
+    x_axis = _unit(_cross3(normal, z_axis), "pointing cross-track axis")
     y_axis = _unit(_cross3(z_axis, x_axis), "pointing along-track axis")
     # Rows map ECI vectors to sensor axes. x cross y equals z by construction.
     return np.vstack((x_axis, y_axis, z_axis))
@@ -444,6 +446,20 @@ def _cross3(a: np.ndarray, b: np.ndarray) -> np.ndarray:
         a[2] * b[0] - a[0] * b[2],
         a[0] * b[1] - a[1] * b[0],
     ))
+
+
+def _separation_rad(a: np.ndarray, b: np.ndarray) -> float:
+    """Angle between two nonzero directions, including near-parallel rays."""
+    return math.atan2(np.linalg.norm(_cross3(a, b)), a @ b)
+
+
+def _doppler_axis_ecef(velocity_ecef_km_s: Sequence[float]) -> np.ndarray:
+    """Unit normal to the zero-Doppler plane for a stationary Earth target.
+
+    Range rate depends on the full Earth-relative velocity. Its horizontal
+    projection defines the local along-track bearing only.
+    """
+    return _unit(velocity_ecef_km_s, "Earth-relative velocity")
 
 
 def _local_nadir_frame_sensor_from_ecef(
@@ -518,7 +534,9 @@ def _pointing_from_state(
         boresight_eci = sensor_from_eci.T @ np.array([0.0, 0.0, 1.0], dtype=float)
         if observer_normal is None:
             observer_normal = _normal_ecef(position_ecef)
-        gimbal = float(np.arccos(np.clip((-observer_normal) @ (rotation_eci_to_ecef @ boresight_eci), -1.0, 1.0)))
+        boresight_ecef = rotation_eci_to_ecef @ boresight_eci
+        sensor_from_ecef = sensor_from_eci @ rotation_eci_to_ecef.T
+        gimbal = _separation_rad(-observer_normal, boresight_ecef)
         target_id = None
     elif pointing.mode == "nadir":
         sensor_from_ecef = local_sensor_from_ecef
@@ -550,14 +568,9 @@ def _pointing_from_state(
         )
         if observer_normal is None:
             observer_normal = _normal_ecef(position_ecef)
-        gimbal = float(
-            np.arccos(np.clip((-observer_normal) @ boresight_ecef, -1.0, 1.0))
-        )
+        gimbal = _separation_rad(-observer_normal, boresight_ecef)
         source_kind = "analytic_ideal"
         target_id = pointing.target.point_id
-    if pointing.mode == "attitude":
-        sensor_from_ecef = sensor_from_eci @ rotation_eci_to_ecef.T
-        boresight_ecef = rotation_eci_to_ecef @ boresight_eci
     sensor_from_ecef = _proper_rotation(sensor_from_ecef, "sensor_from_ecef")
     return PointingResult(
         time_s=time,
@@ -619,6 +632,7 @@ def evaluate_point_geometry(
     pointing: ImagingPointing,
     *,
     horizon_tolerance_km: float = 1.0e-9,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> PointGeometry:
     """Evaluate one literal WGS84 point using the shared imaging conventions."""
 
@@ -627,6 +641,7 @@ def evaluate_point_geometry(
     tolerance = _finite(horizon_tolerance_km, "horizon_tolerance_km")
     if tolerance < 0.0:
         raise ValueError("horizon_tolerance_km must be nonnegative.")
+    backend = normalize_numeric_backend(numeric_backend)
     state = history.state_at(float(time_s))
     time = float(state.time_s)
     observer, velocity_ecef = _earth_relative_state(state, frame_context)
@@ -637,21 +652,71 @@ def evaluate_point_geometry(
         raise ValueError("Observer and imaging point must have positive finite separation.")
     los_ecef = delta_ecef / distance
     normal = point.outward_normal_ecef
-    visible = bool(float(normal @ (observer - target)) > tolerance)
     observer_normal = _normal_ecef(observer)
-    target_off_nadir = float(np.arccos(np.clip(los_ecef @ (-observer_normal), -1.0, 1.0)))
-    incidence = float(np.arccos(np.clip(normal @ (-los_ecef), -1.0, 1.0)))
+    target_off_nadir = _separation_rad(los_ecef, -observer_normal)
+    incidence = _separation_rad(normal, -los_ecef)
     result = _pointing_from_state(
         history, frame_context, state, pointing, observer, velocity_ecef,
         observer_normal=observer_normal, tracked_position=target if pointing.target is point else None,
     )
+    if backend == "rust":
+        # The native surface kernel is the authoritative range/horizon gate.
+        # A nearly hemispherical cone keeps the pointing boresight out of the
+        # visibility decision while still exercising the same validated Rust
+        # target contract.  FOV/pointing gates remain the caller's policy.
+        # ``surface_targets_ecef`` deliberately rejects nonzero-height
+        # calibration targets at its Python policy boundary.  EarthPoint also
+        # supports positive-height surveyed targets, however, and the Rust
+        # numeric kernel itself computes the same range/horizon arithmetic for
+        # those targets.  Keep that arithmetic native while retaining the
+        # surface-only admission check for ordinary coverage points.
+        if point.altitude_km > tolerance:
+            from importlib import import_module
+
+            native_function = getattr(
+                import_module("oel_rust_orbit"), "coverage_surface_targets_ecef", None
+            )
+            if native_function is None:
+                raise RuntimeError(
+                    "Rust coverage surface kernel is unavailable; install a wheel "
+                    "that includes coverage geometry"
+                )
+            native_values = native_function(
+                observer.tolist(),
+                target.tolist(),
+                normal.tolist(),
+                result.boresight_ecef.tolist(),
+                math.nextafter(0.5 * math.pi, 0.0),
+                None,
+                0.0,
+                tolerance,
+            )
+            distance = float(native_values[0][0])
+            visible = bool(native_values[3][0])
+        else:
+            from sim.rust_coverage_backend import surface_targets_ecef
+
+            native = surface_targets_ecef(
+                observer,
+                target[None, :],
+                normal[None, :],
+                result.boresight_ecef,
+                math.nextafter(0.5 * math.pi, 0.0),
+                None,
+                angular_tolerance_rad=0.0,
+                range_tolerance_km=tolerance,
+            )
+            distance = float(native.range_km[0])
+            visible = bool(native.visible[0])
+        los_ecef = delta_ecef / distance
+    else:
+        visible = bool(float(normal @ (observer - target)) > tolerance)
     target_sensor = result.sensor_from_ecef @ los_ecef
     horizontal = float(np.arctan2(target_sensor[0], target_sensor[2]))
     vertical = float(np.arctan2(target_sensor[1], target_sensor[2]))
     off_axis = float(np.arctan2(np.hypot(target_sensor[0], target_sensor[1]), target_sensor[2]))
     local_coordinates = result.local_nadir_sensor_from_ecef @ los_ecef
     cross_track = float(local_coordinates[0])
-    along_track = float(local_coordinates[1])
     sign_tolerance = 1.0e-12
     if abs(cross_track) <= sign_tolerance:
         look_side = "nadir"
@@ -659,11 +724,9 @@ def evaluate_point_geometry(
         look_side = "left"
     else:
         look_side = "right"
-    # SAR squint is the signed LOS departure from the zero-Doppler broadside
-    # plane.  The Earth-relative along-track axis is the Doppler axis; using
-    # atan2(along, cross) here would instead report a bearing and spuriously
-    # approach +/-pi/2 for an arbitrarily small near-nadir along component.
-    signed_squint = float(np.arcsin(np.clip(along_track, -1.0, 1.0)))
+    # Positive squint points ahead along the Earth-relative velocity.
+    doppler_cosine = float(_doppler_axis_ecef(velocity_ecef) @ los_ecef)
+    signed_squint = float(np.arcsin(np.clip(doppler_cosine, -1.0, 1.0)))
     return PointGeometry(
         time_s=time,
         point=point,
@@ -708,6 +771,7 @@ def _bisect_transition(
     *,
     left_value: bool,
     tolerance_s: float,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> float:
     """Refine a false/true or true/false transition and return true boundary."""
 
@@ -718,7 +782,14 @@ def _bisect_transition(
         middle = 0.5 * (left + right)
         if not left < middle < right:
             break  # No representable epoch remains strictly inside the bracket.
-        middle_is_true = bool(predicate(evaluate_point_geometry(history, frame_context, point, middle, pointing)))
+        middle_is_true = bool(
+            predicate(
+                evaluate_point_geometry(
+                    history, frame_context, point, middle, pointing,
+                    numeric_backend=numeric_backend,
+                )
+            )
+        )
         if middle_is_true == left_is_true:
             left = middle
         else:
@@ -739,6 +810,7 @@ def find_continuous_intervals(
     maximum_sample_gap_s: float | None = None,
     discovery_cadence_s: float | None = None,
     time_bounds_s: tuple[float, float] | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[CollectionInterval, ...]:
     """Find continuous qualifying intervals for one literal Earth point.
 
@@ -751,6 +823,7 @@ def find_continuous_intervals(
     that contain a gap larger than the trusted interpolation span.
     """
 
+    backend = normalize_numeric_backend(numeric_backend)
     predicate = predicate or (lambda geometry: geometry.visible)
     minimum_duration = _finite(minimum_duration_s, "minimum_duration_s")
     tolerance = _finite(transition_tolerance_s, "transition_tolerance_s")
@@ -814,7 +887,13 @@ def find_continuous_intervals(
     times = times[(times >= requested_start) & (times <= requested_end)]
     if times.size == 0:
         return tuple()
-    geometries = [evaluate_point_geometry(history, frame_context, point, float(time), pointing) for time in times]
+    geometries = [
+        evaluate_point_geometry(
+            history, frame_context, point, float(time), pointing,
+            numeric_backend=backend,
+        )
+        for time in times
+    ]
     values = np.asarray([bool(predicate(item)) for item in geometries], dtype=bool)
     intervals: list[CollectionInterval] = []
     index = 0
@@ -840,7 +919,7 @@ def find_continuous_intervals(
             start = _bisect_transition(
                 history, frame_context, point, pointing, predicate,
                 float(times[start_index - 1]), float(times[start_index]),
-                left_value=False, tolerance_s=tolerance,
+                left_value=False, tolerance_s=tolerance, numeric_backend=backend,
             )
         if end_censored:
             end = float(times[end_index])
@@ -848,7 +927,7 @@ def find_continuous_intervals(
             end = _bisect_transition(
                 history, frame_context, point, pointing, predicate,
                 float(times[end_index]), float(times[end_index + 1]),
-                left_value=True, tolerance_s=tolerance,
+                left_value=True, tolerance_s=tolerance, numeric_backend=backend,
             )
         duration = max(0.0, end - start)
         if duration >= minimum_duration:

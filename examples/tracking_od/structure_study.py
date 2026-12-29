@@ -21,7 +21,7 @@ def example(domain, *, feedback=False, branch="L1_N", phase=0.17, offset=32.0, s
         n = 0.001
         times = np.arange(0.0, 10801.0, 300.0)
         initial = np.array([0.5, -0.3, 1.0, -0.0001, -0.001, -0.0002])
-        dynamics = RelativeLinearDynamics.hcw(n, numeric_backend="python")
+        dynamics = RelativeLinearDynamics.hcw(n, numeric_backend="rust")
         states = np.array([dynamics.propagate(initial, t) for t in times])
         policy = dict(target_ric=[0.0, -1.0, 0.0, 0.0, 0.0, 0.0], max_accel_km_s2=1e-6, navigation_bias=[0.0] * 6)
         settings = dict(mean_motion_rad_s=n, policy=policy)

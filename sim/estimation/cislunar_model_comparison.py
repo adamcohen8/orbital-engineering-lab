@@ -102,8 +102,17 @@ class CislunarEphemeris:
         low, high = self.coverage_s
         if not low <= t <= high:
             raise ValueError(f"Ephemeris time {t:g} s is outside [{low:g}, {high:g}] s")
-        moon = np.array([np.interp(t, self.times_s, self.moon_states_km_s[:, i]) for i in range(6)])
-        sun = np.array([np.interp(t, self.times_s, self.sun_states_km_s[:, i]) for i in range(6)])
+        # Each strided component would otherwise be copied in full by
+        # np.interp. The validated grid is strictly increasing and covers t.
+        right = int(self.times_s.searchsorted(t))
+        if self.times_s[right] == t:
+            # Match np.interp at a knot, including signed zero. Callers own
+            # fresh writable vectors even when no interpolation is needed.
+            return self.moon_states_km_s[right].copy(), self.sun_states_km_s[right].copy()
+        bracket = slice(right - 1, right + 1)
+        times = self.times_s[bracket]
+        moon = np.array([np.interp(t, times, self.moon_states_km_s[bracket, i]) for i in range(6)])
+        sun = np.array([np.interp(t, times, self.sun_states_km_s[bracket, i]) for i in range(6)])
         return moon, sun
 
     @classmethod
@@ -149,7 +158,7 @@ class CislunarEphemerisONP:
         *,
         include_solar: bool = True,
         integrator: str = "dopri5",
-        numeric_backend: str = "python",
+        numeric_backend: str = "rust",
         adaptive_atol: float = 1.0e-9,
         adaptive_rtol: float = 1.0e-7,
     ):
@@ -223,6 +232,12 @@ class CislunarEphemerisONP:
         if h.shape != (6,) or np.any(h <= 0) or not np.isfinite(h).all():
             raise ValueError("transition steps must be six positive finite values")
         y = self.propagate(x, start_s, end_s)
+        if self.propagator.numeric_backend == "rust":
+            from sim.rust_relative_backend import finite_difference_stm
+
+            samples = np.array([self.propagate(x + sign * dx, start_s, end_s)
+                                for dx in np.diag(h) for sign in (1, -1)])
+            return y, finite_difference_stm(samples.reshape(6, 12), h)
         phi = np.column_stack(
             [
                 (
@@ -256,7 +271,7 @@ class FrozenCircularAlignment:
         if (
             basis.shape != (3, 3)
             or not np.isfinite(basis).all()
-            or not np.allclose(basis.T @ basis, np.eye(3), atol=1e-10)
+            or not np.allclose(basis.T @ basis, np.eye(3), atol=1e-10, rtol=0.0)
         ):
             raise ValueError("basis_eci_from_rotating must be an orthonormal finite 3x3 matrix")
         if np.linalg.det(basis) <= 0:
@@ -386,7 +401,7 @@ def cislunar_ephemeris_fit_model(
     *,
     duration_s: float | None = None,
     integrator: str = "dopri5",
-    numeric_backend: str = "python",
+    numeric_backend: str = "rust",
     adaptive_atol: float = 1.0e-9,
     adaptive_rtol: float = 1.0e-7,
 ) -> CislunarEphemerisFitModel:
@@ -1016,7 +1031,7 @@ def run_cislunar_model_matrix(
     sigma_range_km: float = 0.01,
     sigma_range_rate_km_s: float = 1e-5,
     physical_integrator: str = "dopri5",
-    physical_numeric_backend: str = "python",
+    physical_numeric_backend: str = "rust",
 ) -> dict:
     """Run matched and mismatched physical/CR3BP forecast cases.
 

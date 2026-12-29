@@ -124,11 +124,10 @@ impl ForcePlan {
         let mut precision_index = 0;
         let r = [state[0], state[1], state[2]];
         let norm2 = dot(r, r);
-        let scale = if norm2 == 0.0 {
-            0.0
-        } else {
-            -self.scalars[0] / (norm2.sqrt() * norm2)
-        };
+        if norm2 == 0.0 {
+            return Err("two-body gravity is undefined at zero radius".into());
+        }
+        let scale = -self.scalars[0] / (norm2.sqrt() * norm2);
         let mut total = [
             scale * r[0] + command[0],
             scale * r[1] + command[1],
@@ -158,8 +157,8 @@ impl ForcePlan {
                     mass_kg,
                     stage.rotation,
                 ),
-                SUN => third_body(r, stage.sun_eci_km, self.scalars[12]),
-                MOON => third_body(r, stage.moon_eci_km, self.scalars[13]),
+                SUN => third_body(r, stage.sun_eci_km, self.scalars[12])?,
+                MOON => third_body(r, stage.moon_eci_km, self.scalars[13])?,
                 // Zonal terms belong to the central-body field.  Slot 14 is
                 // reserved for a harmonic model's coefficient-set mu and
                 // may intentionally differ from the central mu in slot 0.
@@ -230,16 +229,19 @@ fn dot(a: [f64; 3], b: [f64; 3]) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn third_body(r: [f64; 3], body: [f64; 3], mu: f64) -> [f64; 3] {
+fn third_body(r: [f64; 3], body: [f64; 3], mu: f64) -> Result<[f64; 3], String> {
     let delta = [body[0] - r[0], body[1] - r[1], body[2] - r[2]];
     let d2 = dot(delta, delta);
     let b2 = dot(body, body);
     if d2 == 0.0 || b2 == 0.0 {
-        return [0.0; 3];
+        if mu > 0.0 && (body == r || body == [0.0; 3]) {
+            return Err("singular third-body gravity geometry".into());
+        }
+        return Ok([0.0; 3]);
     }
     let d3 = d2.sqrt().powi(3);
     let b3 = b2.sqrt().powi(3);
-    std::array::from_fn(|i| mu * (delta[i] / d3 - body[i] / b3))
+    Ok(std::array::from_fn(|i| mu * (delta[i] / d3 - body[i] / b3)))
 }
 
 fn drag(stage: &StageInputs, mass: f64, cd: f64, area: f64) -> [f64; 3] {
@@ -269,20 +271,53 @@ fn illumination(alpha: f64, beta: f64, gamma: f64) -> f64 {
             (1.0 - alpha * alpha / (beta * beta)).max(0.0)
         };
     }
-    let e = ((gamma * gamma + alpha * alpha - beta * beta) / (2.0 * gamma * alpha))
-        .clamp(-1.0, 1.0)
-        .acos();
-    let s = ((gamma * gamma + beta * beta - alpha * alpha) / (2.0 * gamma * beta))
-        .clamp(-1.0, 1.0)
-        .acos();
-    let product = ((-gamma + alpha + beta)
-        * (gamma + alpha - beta)
-        * (gamma - alpha + beta)
-        * (gamma + alpha + beta))
-        .max(0.0);
-    (1.0 - (alpha * alpha * e + beta * beta * s - 0.5 * product.sqrt())
-        / (std::f64::consts::PI * beta * beta))
+    // Four times the area of the triangle of centers and a limb intersection.
+    // atan2 retains the small angles lost by acos near either contact. The
+    // visible crescent is the solar segment minus the terrestrial segment.
+    let sum = alpha + beta;
+    let diff = alpha - beta;
+    let area4 = ((sum - gamma) * (sum + gamma) * (gamma - diff) * (gamma + diff)).sqrt();
+    let solar = area4.atan2(diff * sum - gamma * gamma);
+    let earth = area4.atan2(diff * sum + gamma * gamma);
+    let segment = |angle: f64| angle - 0.5 * (2.0 * angle).sin();
+    ((segment(solar) - (alpha / beta).powi(2) * segment(earth)) / std::f64::consts::PI)
         .clamp(0.0, 1.0)
+}
+
+fn cross_norm_squared(r: [f64; 3], rho: [f64; 3]) -> f64 {
+    let cross = [
+        r[1] * rho[2] - r[2] * rho[1],
+        r[2] * rho[0] - r[0] * rho[2],
+        r[0] * rho[1] - r[1] * rho[0],
+    ];
+    dot(cross, cross)
+}
+
+fn disc_separation(r: [f64; 3], rho: [f64; 3]) -> f64 {
+    // At the umbra apex the normalized dot can round to one for distinct rays.
+    cross_norm_squared(r, rho).sqrt().atan2(-dot(r, rho))
+}
+
+pub(crate) fn cylindrical_shadow(
+    r: [f64; 3],
+    sun: [f64; 3],
+    r_norm: f64,
+    sun_norm: f64,
+    radius: f64,
+) -> f64 {
+    if r_norm <= radius {
+        return 0.0;
+    }
+    if sun_norm <= 0.0 || dot(r, sun) >= 0.0 {
+        return 1.0;
+    }
+    // The difference of squared ranges loses the limb offset far down the cylinder.
+    let axis = sun.map(|x| x / sun_norm);
+    if cross_norm_squared(r, axis) < radius * radius {
+        0.0
+    } else {
+        1.0
+    }
 }
 
 const WGS84_FLATTENING: f64 = 1.0 / 298.257223563;
@@ -379,14 +414,7 @@ fn srp(r: [f64; 3], sun: [f64; 3], s: &[f64; 15], shadow_model: u8, mass_kg: f64
     }
     let shadow = match shadow_model {
         0 => 1.0,
-        1 => {
-            let along = dot(r, sun) / sun_norm;
-            if r_norm <= s[10] || (along < 0.0 && dot(r, r) - along * along < s[10] * s[10]) {
-                0.0
-            } else {
-                1.0
-            }
-        }
+        1 => cylindrical_shadow(r, sun, r_norm, sun_norm, s[10]),
         3 => oblate_shadow(r, sun, rho, r_norm, sun_norm, rho_norm, s, rotation),
         _ => spherical_conical_shadow(r, rho, r_norm, rho_norm, s[10], s[11]),
     };
@@ -417,7 +445,7 @@ pub(crate) fn spherical_conical_shadow(
     }
     let alpha = earth_ratio.clamp(-1.0, 1.0).asin();
     let beta = sun_ratio.clamp(-1.0, 1.0).asin();
-    illumination(alpha, beta, cos_gamma.clamp(-1.0, 1.0).acos())
+    illumination(alpha, beta, disc_separation(r, rho))
 }
 
 fn oblate_shadow(
@@ -459,5 +487,5 @@ fn oblate_shadow(
     }
     let alpha = ellipsoid_limb_angle(fixed.unwrap_or_else(|| rotate(r)), rotate(sun), radius);
     let beta = sun_ratio.clamp(-1.0, 1.0).asin();
-    illumination(alpha, beta, cos_gamma.clamp(-1.0, 1.0).acos())
+    illumination(alpha, beta, disc_separation(r, rho))
 }

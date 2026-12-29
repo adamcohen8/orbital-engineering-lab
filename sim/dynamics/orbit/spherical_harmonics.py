@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import math
 import os
+import sys
+from collections import OrderedDict
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -98,6 +100,13 @@ class CompiledSphericalHarmonics:
     legendre_dpnm_scratch: np.ndarray
 
 
+def _record_harmonic_index(term: SphericalHarmonicTerm, index: int, seen: set[tuple[int, int]]) -> None:
+    key = (int(term.n), int(term.m))
+    if key in seen:
+        raise ValueError(f"Duplicate spherical harmonic coefficient for (n, m)={key} at term index {index}.")
+    seen.add(key)
+
+
 def compile_spherical_harmonic_terms(terms: list[SphericalHarmonicTerm]) -> CompiledSphericalHarmonics | None:
     if not terms:
         return None
@@ -107,9 +116,13 @@ def compile_spherical_harmonic_terms(terms: list[SphericalHarmonicTerm]) -> Comp
     c_nm = np.zeros((n_max + 1, m_max + 1), dtype=float)
     s_nm = np.zeros((n_max + 1, m_max + 1), dtype=float)
     c_nm[0, 0] = 1.0
-    for term in term_tuple:
+    # Both dense tables and the mixed-normalization sum require unique indices.
+    seen: set[tuple[int, int]] = set()
+    for index, term in enumerate(term_tuple):
+        _record_harmonic_index(term, index, seen)
         c_nm[term.n, term.m] = float(term.c_nm)
         s_nm[term.n, term.m] = float(term.s_nm)
+    del seen
     diag_scale = np.zeros(n_max + 1, dtype=float)
     for i in range(2, n_max + 1):
         diag_scale[i] = math.sqrt((2.0 * i + 1.0) / (2.0 * i))
@@ -157,7 +170,10 @@ def _double_factorial(k: int) -> float:
     return out
 
 
-def _associated_legendre_unnormalized(n: int, m: int, x: float, *, cos_phi: float | None = None) -> float:
+def _associated_legendre_unnormalized(
+    n: int, m: int, x: float, *, cos_phi: float | None = None, column: list[float] | None = None,
+) -> float:
+    """Evaluate P_n^m, optionally retaining degrees m through n in order."""
     if m < 0 or m > n:
         return 0.0
     x = float(np.clip(x, -1.0, 1.0))
@@ -166,10 +182,14 @@ def _associated_legendre_unnormalized(n: int, m: int, x: float, *, cos_phi: floa
     if cos_phi is None:
         cos_phi = math.sqrt(max(0.0, 1.0 - x * x))
     p_mm = _double_factorial(2 * m - 1) * cos_phi**m
+    if column is not None:
+        column.append(p_mm)
     if n == m:
         return p_mm
     # P_{m+1}^m
     p_m1m = x * (2 * m + 1) * p_mm
+    if column is not None:
+        column.append(p_m1m)
     if n == m + 1:
         return p_m1m
     p_nm2 = p_mm
@@ -177,9 +197,28 @@ def _associated_legendre_unnormalized(n: int, m: int, x: float, *, cos_phi: floa
     p_nm = p_nm1
     for ell in range(m + 2, n + 1):
         p_nm = ((2 * ell - 1) * x * p_nm1 - (ell + m - 1) * p_nm2) / (ell - m)
+        if column is not None:
+            column.append(p_nm)
         p_nm2 = p_nm1
         p_nm1 = p_nm
     return p_nm
+
+
+class _PotentialPoint:
+    """Geometry and recurrence scratch belonging to one displaced position."""
+
+    def __init__(self, position: np.ndarray, max_degree: dict[int, int]):
+        x, y, self.z = np.array(position, dtype=float)
+        self.radius = float(np.linalg.norm(position))
+        if self.radius <= 0.0:
+            return
+        self.sin_phi = self.z / self.radius
+        self.lon = float(np.arctan2(y, x))
+        self.transverse = math.hypot(x, y)
+        self.cos_phi = self.transverse / self.radius
+        self.max_degree = max_degree
+        self.columns: dict[int, list[float]] = {}
+        self.phases: dict[int, tuple[float, float]] = {}
 
 
 def _term_potential_ecef_km2_s2(
@@ -189,23 +228,37 @@ def _term_potential_ecef_km2_s2(
     term: SphericalHarmonicTerm,
     *,
     normalized_pnm: np.ndarray | None = None,
+    point: _PotentialPoint | None = None,
 ) -> float:
-    x, y, z = np.array(r_ecef_km, dtype=float)
-    r = float(np.linalg.norm(r_ecef_km))
+    if point is None:
+        point = _PotentialPoint(r_ecef_km, {})
+    r = point.radius
     if r <= 0.0:
         return 0.0
-    sin_phi = z / r
-    lon = float(np.arctan2(y, x))
+    m = term.m
     if term.normalized:
         if normalized_pnm is None:
-            transverse = math.hypot(x, y)
             normalized_pnm, _ = _legendre_normalized_hpop(
-                term.n, term.m, math.atan2(z, transverse), sin_cos=(sin_phi, transverse / r)
+                term.n, m, math.atan2(point.z, point.transverse), sin_cos=(point.sin_phi, point.cos_phi)
             )
-        p_nm = normalized_pnm[term.n, term.m]
+        p_nm = normalized_pnm[term.n, m]
+    elif point.max_degree:
+        column = point.columns.get(m)
+        if column is None:
+            column = []
+            _associated_legendre_unnormalized(
+                point.max_degree[m], m, point.sin_phi, cos_phi=point.cos_phi, column=column,
+            )
+            point.columns[m] = column
+        p_nm = column[term.n - m]
     else:
-        p_nm = _associated_legendre_unnormalized(term.n, term.m, sin_phi, cos_phi=math.hypot(x, y) / r)
-    amp = term.c_nm * np.cos(term.m * lon) + term.s_nm * np.sin(term.m * lon)
+        p_nm = _associated_legendre_unnormalized(term.n, m, point.sin_phi, cos_phi=point.cos_phi)
+    phase = point.phases.get(m) if point.max_degree else None
+    if phase is None:
+        phase = np.cos(m * point.lon), np.sin(m * point.lon)
+        if point.max_degree:
+            point.phases[m] = phase
+    amp = term.c_nm * phase[0] + term.s_nm * phase[1]
     return float(mu_km3_s2 / r * (re_km / r) ** term.n * p_nm * amp)
 
 
@@ -366,18 +419,16 @@ def _analytic_harmonic_accel_hpop_eci_km_s2(
         return np.zeros(3, dtype=float)
     r2xy = float(r_bf[0] * r_bf[0] + r_bf[1] * r_bf[1])
     sqrt_r2xy = math.sqrt(r2xy)
-    # Near a pole asin loses the small cosine used in the longitude
-    # derivative. Preserve the original arithmetic away from that limit.
+    # Preserve the transverse component used by the longitude gradient.
     sin_lat = float(r_bf[2]) / d
-    polar = r2xy < 1.0e-8 * d * d
-    lat_gc = math.atan2(float(r_bf[2]), sqrt_r2xy) if polar else math.asin(sin_lat)
+    lat_gc = math.atan2(float(r_bf[2]), sqrt_r2xy)
     lon = 0.0 if r2xy == 0.0 else math.atan2(float(r_bf[1]), float(r_bf[0]))
     pnm, dpnm = _legendre_normalized_hpop(
         n_max=n_max,
         m_max=m_max,
         lat_gc_rad=lat_gc,
         compiled=compiled_terms,
-        sin_cos=(sin_lat, sqrt_r2xy / d) if polar else None,
+        sin_cos=(sin_lat, sqrt_r2xy / d),
     )
     cos_mlon = tuple(math.cos(m * lon) for m in range(m_max + 1))
     sin_mlon = tuple(math.sin(m * lon) for m in range(m_max + 1))
@@ -567,7 +618,26 @@ def accel_spherical_harmonics_terms(
     if not math.isfinite(fd_step_km) or fd_step_km <= 0.0:
         raise ValueError("fd_step_km must be positive.")
 
+    # At degree 150 even mu/r times P_m^m can overflow before the
+    # (possibly subnormal) coefficient is applied. Re-express those terms
+    # before taking longitude combinations or evaluating the polynomial.
+    # Keep the original compiled representation and force dispatch intact.
+    if compiled_terms.n_max >= 150:
+        terms = [
+            _normalized_fd_term(term) if term.n >= 150 and not term.normalized else term
+            for term in terms if term.c_nm != 0.0 or term.s_nm != 0.0
+        ]
     has_normalized = any(term.normalized for term in terms)
+    # Each unnormalized recurrence already visits every lower degree
+    # of its order. Retain those values for reuse, even for unsorted inputs.
+    max_degree: dict[int, int] = {}
+    # A NumPy integer can have different scalar arithmetic even when it
+    # compares equal to a Python integer. Keep such inputs independent.
+    share = len(terms) > 1 and all(type(t.m) is int and type(t.n) is int for t in terms)
+    if share:
+        for term in terms:
+            if not term.normalized:
+                max_degree[term.m] = max(max_degree.get(term.m, 0), term.n)
 
     def _u_at(pos_ecef_km: np.ndarray) -> float:
         # In mixed fields, normalizing after evaluating P_m^m would already
@@ -584,10 +654,11 @@ def accel_spherical_harmonics_terms(
                 compiled_terms.n_max, compiled_terms.m_max, math.atan2(z, transverse),
                 compiled_terms, sin_cos=(z / radius, transverse / radius),
             )
+        point = _PotentialPoint(pos_ecef_km, max_degree) if share else None
         u = 0.0
         for term in terms:
             u += _term_potential_ecef_km2_s2(
-                pos_ecef_km, mu_km3_s2, re_km, term, normalized_pnm=normalized_pnm
+                pos_ecef_km, mu_km3_s2, re_km, term, normalized_pnm=normalized_pnm, point=point
             )
         return float(u)
 
@@ -648,6 +719,13 @@ def configure_spherical_harmonics_env(base_env: dict | None, orbit_cfg: dict | N
         return env
 
     raw_terms = sh.get("terms")
+    if raw_terms and "normalized" in sh:
+        # The section flag also carries --spherical-harmonics-normalized
+        # from the OD CLI. Preserve explicit per-term conventions in mixed fields.
+        raw_terms = [
+            {"normalized": sh["normalized"], **term} if isinstance(term, dict) else term
+            for term in raw_terms
+        ]
     parsed_terms = parse_spherical_harmonic_terms(raw_terms) if raw_terms not in (None, "") else []
     inferred_degree = max((term.n for term in parsed_terms), default=0)
     inferred_order = max((term.m for term in parsed_terms), default=0)
@@ -675,12 +753,16 @@ def configure_spherical_harmonics_env(base_env: dict | None, orbit_cfg: dict | N
                 "Provide spherical_harmonics.coeff_path/source_path, or use explicit "
                 "spherical_harmonics.terms for public-core scenarios."
             )
-        terms = load_hpop_ggm03_terms(
+        terms = _read_hpop_ggm03_terms(
             coeff_path=coeff_path,
+            strict=True,
             max_degree=degree,
             max_order=order,
             normalized=bool(sh.get("normalized", True)),
         )
+        # Preserve raw GGM03 rows for inspection, but require a unique
+        # coefficient per index before selecting an evaluation path.
+        terms = parse_spherical_harmonic_terms(terms)
         env["spherical_harmonics_terms"] = terms
         env["_parsed_spherical_harmonics_terms"] = terms
         compiled = compile_spherical_harmonic_terms(terms)
@@ -702,6 +784,7 @@ def configure_spherical_harmonics_env(base_env: dict | None, orbit_cfg: dict | N
         if not terms:
             raise ValueError(f"No inline spherical harmonic terms remain within degree {degree} and order {order}.")
         env["spherical_harmonics_terms"] = terms
+        env["_inline_harmonics_cached"] = True
         env["_parsed_spherical_harmonics_terms"] = terms
         compiled = compile_spherical_harmonic_terms(terms)
         if compiled is not None:
@@ -754,6 +837,12 @@ def configure_spherical_harmonics_env(base_env: dict | None, orbit_cfg: dict | N
             if not coeff_path.is_absolute():
                 coeff_path = Path(__file__).resolve().parents[3] / coeff_path
             model = _load_icgem_gfc_model(coeff_path, max_degree=degree, max_order=order)
+            # Bind the coefficients to the same read as the radius and GM.
+            # Worker environments must not reopen a possibly replaced file.
+            terms = list(model.terms)
+            env["spherical_harmonics_terms"] = terms
+            env["_parsed_spherical_harmonics_terms"] = terms
+            env["_compiled_spherical_harmonics_terms"] = compile_spherical_harmonic_terms(terms)
             if model.reference_radius_km is not None:
                 model_reference_radius_km = model.reference_radius_km
             if model.gravity_constant_km3_s2 is not None:
@@ -791,11 +880,32 @@ def configure_spherical_harmonics_env(base_env: dict | None, orbit_cfg: dict | N
     return env
 
 
-def _fully_normalized_legendre_scale(n: int, m: int) -> float:
+def _icgem_coefficient(token: str, path: Path, n: int, m: int, component: str) -> float:
+    text = token.replace("D", "E").replace("d", "e")
+    value = float(text)
+    # An unnormalized high-order coefficient can matter after scaling even
+    # when its text rounds to zero. Exponent digits do not make a zero nonzero.
+    if value == 0.0 and any(ch.isdecimal() and int(ch) for ch in text.lower().partition("e")[0]):
+        raise ValueError(f"ICGEM {component} coefficient (n, m)={(n, m)} underflows to zero in {path}.")
+    return value
+
+
+def _fully_normalized_legendre_scale(n: int, m: int, *, square_root: bool = False) -> float:
     # sqrt((2-delta_0m)*(2n+1)*(n-m)!/(n+m)!)
     delta = 1.0 if m == 0 else 0.0
     log_scale = math.log((2.0 - delta) * (2.0 * n + 1.0)) + math.lgamma(n - m + 1.0) - math.lgamma(n + m + 1.0)
-    return float(math.exp(0.5 * log_scale))
+    return math.exp((0.25 if square_root else 0.5) * log_scale)
+
+
+def _normalized_fd_term(term: SphericalHarmonicTerm) -> SphericalHarmonicTerm:
+    # Splitting the division avoids underflow of the normalization factor
+    # even when the final normalized coefficient is representable.
+    root = _fully_normalized_legendre_scale(term.n, term.m, square_root=True)
+    if root == 0.0:
+        raise ValueError("Unnormalized gravity coefficient exceeds floating-point range after normalization.")
+    return SphericalHarmonicTerm(
+        term.n, term.m, float(term.c_nm) / root / root, float(term.s_nm) / root / root, normalized=True
+    )
 
 
 def parse_spherical_harmonic_terms(raw_terms: list[dict | SphericalHarmonicTerm] | None) -> list[SphericalHarmonicTerm]:
@@ -815,12 +925,25 @@ def parse_spherical_harmonic_terms(raw_terms: list[dict | SphericalHarmonicTerm]
             s_nm = float(item.get("s_nm", item.get("s", 0.0)))
             normalized = bool(item.get("normalized", False))
             term = SphericalHarmonicTerm(n=n, m=m, c_nm=c_nm, s_nm=s_nm, normalized=normalized)
-        key = (int(term.n), int(term.m))
-        if key in seen:
-            raise ValueError(f"Duplicate spherical harmonic coefficient for (n, m)={key} at term index {i}.")
-        seen.add(key)
+        _record_harmonic_index(term, i, seen)
         out.append(term)
     return out
+
+
+# Keep only validated numeric models, never the source text or caller-owned
+# terms. Four selections within the native 70x70 envelope bound the cache
+# to 10,212 coefficient pairs even for very large input files.
+_ICGEM_MODELS: OrderedDict[tuple, _ICGEMGravityModel] = OrderedDict()
+_ICGEM_LOCK = RLock()
+
+
+def _copy_icgem_model(model: _ICGEMGravityModel) -> _ICGEMGravityModel:
+    return _ICGEMGravityModel(
+        terms=tuple(SphericalHarmonicTerm(t.n, t.m, t.c_nm, t.s_nm, t.normalized) for t in model.terms),
+        reference_radius_km=model.reference_radius_km,
+        gravity_constant_km3_s2=model.gravity_constant_km3_s2,
+        normalization=model.normalization,
+    )
 
 
 def _load_icgem_gfc_model(
@@ -839,17 +962,54 @@ def _load_icgem_gfc_model(
     if m_max < 0:
         raise ValueError("max_order must be >= 0.")
 
-    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    data = path.read_bytes()
+    cache_key = None
+    if n_max <= 70 and m_max <= 70:
+        # The same snapshot supplies both the digest and the parser. Always
+        # read it, even after a same-size replacement with a restored mtime.
+        digit_limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else None
+        cache_key = hashlib.sha256(data).digest(), n_max, m_max, digit_limit
+        with _ICGEM_LOCK:
+            model = _ICGEM_MODELS.get(cache_key)
+            if model is not None:
+                _ICGEM_MODELS.move_to_end(cache_key)
+        if model is not None:
+            return _copy_icgem_model(model)
+
+    text = data.decode("utf-8", errors="ignore")
+    del data
+    lines = text.splitlines()
+    del text
+    # GFZ ICGEM-Format-2023, pp. 1–2. The optional begin_of_head
+    # separator makes *all* preceding lines comments, even if they start
+    # with a recognized header or coefficient keyword.
+    for index, line in enumerate(lines):
+        fields = line.split(maxsplit=1)
+        if fields and fields[0].lower() == "begin_of_head":
+            del lines[:index + 1]
+            break
     norm_kind = "unknown"
     reference_radius_km = None
     gravity_constant_km3_s2 = None
+    headers: set[str] = set()
     for line in lines:
-        parts = line.strip().split()
-        if len(parts) < 2:
+        parts = line.split()
+        if not parts:
             continue
         key = parts[0].lower()
+        if key in {"gfct", "trnd", "dot", "asin", "acos"}:
+            # Some fields have static high degrees but time-dependent low
+            # degrees. Reading only their gfc rows can even discard C20.
+            raise ValueError(f"Earth spherical harmonics require a static ICGEM model, found {key} in {path}.")
+        if key not in {"norm", "radius", "earth_gravity_constant"}:
+            continue
+        if len(parts) < 2 or key in headers:
+            raise ValueError(f"Invalid or duplicate ICGEM {key} header in {path}.")
+        headers.add(key)
         if key == "norm":
-            norm_kind = parts[1].strip().lower()
+            norm_kind = parts[1].lower()
+            if norm_kind not in {"fully_normalized", "unnormalized"}:
+                raise ValueError(f"Unsupported ICGEM normalization {norm_kind!r} in {path}.")
         elif key == "radius":
             reference_radius_km = float(parts[1].replace("D", "E").replace("d", "e")) / 1000.0
         elif key == "earth_gravity_constant":
@@ -863,37 +1023,52 @@ def _load_icgem_gfc_model(
             raise ValueError(f"ICGEM {label} must be finite and positive in {path}.")
 
     out: list[SphericalHarmonicTerm] = []
+    seen: set[tuple[int, int]] = set()
     for line in lines:
-        s = line.strip()
-        if not s or s.startswith("#"):
+        parts = line.split()
+        if not parts or parts[0].lower() != "gfc":
             continue
-        parts = s.split()
-        if parts[0].lower() != "gfc" or len(parts) < 5:
-            continue
+        if len(parts) < 5:
+            raise ValueError(f"Incomplete ICGEM coefficient record in {path}.")
         n = int(parts[1])
         m = int(parts[2])
-        if n < 2 or n > n_max or m < 0 or m > min(n, m_max):
+        if not 0 <= m <= n:
+            raise ValueError(f"Invalid ICGEM coefficient (n, m)={(n, m)} in {path}.")
+        if n < 2 or n > n_max or m > m_max:
             continue
-        c_nm = float(parts[3].replace("D", "E").replace("d", "e"))
-        s_nm = float(parts[4].replace("D", "E").replace("d", "e"))
+        if (n, m) in seen:
+            raise ValueError(f"Invalid duplicate ICGEM coefficient (n, m)={(n, m)} in {path}.")
+        seen.add((n, m))
+        c_nm = _icgem_coefficient(parts[3], path, n, m, "C")
+        s_nm = _icgem_coefficient(parts[4], path, n, m, "S")
         out.append(
             SphericalHarmonicTerm(
                 n=n,
                 m=m,
                 c_nm=c_nm,
                 s_nm=s_nm,
-                normalized=("unnormalized" not in norm_kind),
+                normalized=(norm_kind != "unnormalized"),
             )
         )
 
     if not out:
         raise ValueError(f"No usable spherical harmonic terms found in {path} for n<= {n_max}, m<= {m_max}.")
-    return _ICGEMGravityModel(
+    model = _ICGEMGravityModel(
         terms=tuple(out),
         reference_radius_km=reference_radius_km,
         gravity_constant_km3_s2=gravity_constant_km3_s2,
         normalization=norm_kind,
     )
+    if cache_key is not None:
+        # Concurrent misses may parse independently. Publish only after all
+        # header, static-field, degree/order and coefficient checks passed.
+        snapshot = _copy_icgem_model(model)
+        with _ICGEM_LOCK:
+            _ICGEM_MODELS[cache_key] = snapshot
+            _ICGEM_MODELS.move_to_end(cache_key)
+            if len(_ICGEM_MODELS) > 4:
+                _ICGEM_MODELS.popitem(last=False)
+    return model
 
 
 def load_icgem_gfc_terms(
@@ -906,7 +1081,9 @@ def load_icgem_gfc_terms(
 
     The parser supports coefficients on `gfc` lines:
       gfc n m Cnm Snm ...
-    and respects the `norm` header when present. Configuration-backed loading
+    and accepts fully_normalized or unnormalized coefficients. A missing
+    `norm` retains the legacy fully normalized default. Time-dependent
+    records cannot be evaluated by this static loader. Configuration-backed loading
     additionally applies the file's reference radius and gravity constant.
     """
 
@@ -924,7 +1101,21 @@ def load_hpop_ggm03_terms(
 
     Expected row format:
       n  m  Cnm  Snm  sigmaC  sigmaS
+
+    This API skips short rows and conversion errors. Configured forces instead
+    require both coefficients for every retained degree/order pair.
     """
+    return _read_hpop_ggm03_terms(coeff_path, max_degree, max_order, normalized, strict=False)
+
+
+def _read_hpop_ggm03_terms(
+    coeff_path: str | Path,
+    max_degree: int,
+    max_order: int | None,
+    normalized: bool,
+    *,
+    strict: bool,
+) -> list[SphericalHarmonicTerm]:
     path = Path(coeff_path).expanduser().resolve()
     if not path.exists():
         raise FileNotFoundError(f"HPOP gravity coefficient file not found: {path}")
@@ -937,13 +1128,13 @@ def load_hpop_ggm03_terms(
         raise ValueError("max_order must be >= 0.")
 
     out: list[SphericalHarmonicTerm] = []
-    with path.open("r", encoding="utf-8", errors="ignore") as f:
-        for line in f:
+    with path.open("r", encoding="utf-8", errors="replace" if strict else "ignore") as f:
+        for line_number, line in enumerate(f, start=1):
             # Real models contain many more degrees than most simulations
             # request. Keep scanning unsorted files, but parse coefficients
             # only for retained rows. The remaining columns are uncertainties.
             parts = line.split(maxsplit=4)
-            if len(parts) < 4:
+            if len(parts) < 2:
                 continue
             try:
                 n = int(parts[0])
@@ -952,9 +1143,17 @@ def load_hpop_ggm03_terms(
                 m = int(parts[1])
                 if m < 0 or m > min(n, m_max):
                     continue
+            except ValueError:
+                continue
+            try:
                 c_nm = float(parts[2])
                 s_nm = float(parts[3])
-            except ValueError:
+            except (IndexError, ValueError) as exc:
+                if strict:
+                    raise ValueError(
+                        f"Invalid GGM03 coefficient (n, m)={(n, m)} at {path}:{line_number}. "
+                        "Expected numeric Cnm and Snm."
+                    ) from exc
                 continue
             out.append(
                 SphericalHarmonicTerm(

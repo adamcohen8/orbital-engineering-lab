@@ -7,12 +7,20 @@ import platform
 import subprocess
 import sys
 import time
+from bisect import bisect_left
 from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
 from sim.acceleration.settings import acceleration_settings_from_config
 from sim.config import default_reference_object_id, iter_object_sections
+from sim.resource_forecast import (
+    CampaignClocks,
+    available_output_mb,
+    campaign_clocks,
+    flight_software_releases,
+    forecast_outputs,
+)
 
 
 class SimulationMemoryBudgetError(MemoryError):
@@ -89,7 +97,8 @@ def _planned_step_count(duration_s: float, dt_s: float) -> int:
         )
 
     completion_tol_s = _simulation_completion_tolerance_s(duration)
-    adjusted_ratio = max((duration - completion_tol_s) / dt, 0.0)
+    cutoff = duration - completion_tol_s
+    adjusted_ratio = max(cutoff / dt, 0.0)
     if not math.isfinite(adjusted_ratio):
         raise ValueError(
             "simulation duration_s/dt_s ratio is not representable for history allocation; "
@@ -99,6 +108,13 @@ def _planned_step_count(duration_s: float, dt_s: float) -> int:
     # when duration/dt underflows to zero (for example, a subnormal duration
     # paired with an intentionally very large requested timestep).
     planned_steps = max(1, int(math.ceil(adjusted_ratio)))
+    # Division may round across an integer boundary in either direction.
+    # Compare the nominal grid products used by SimulationTimeline against
+    # the same completion cutoff as the owner. Search only on a mismatch.
+    if not (planned_steps - 1) * dt < cutoff <= planned_steps * dt:
+        planned_steps = 1 + bisect_left(
+            range(1, _MAX_PLANNED_STEPS + 1), cutoff, key=lambda tick: tick * dt
+        )
     if planned_steps > _MAX_PLANNED_STEPS:
         raise ValueError(
             "simulation duration_s/dt_s ratio exceeds the platform's representable "
@@ -166,6 +182,13 @@ class ResourceEstimate:
     notes: tuple[str, ...] = ()
     hierarchical_processes: int = 1
     object_workers_per_run: int = 0
+    estimated_runtime_s: float = 0.0
+    estimated_runtime_range_s: tuple[float, float] = (0.0, 0.0)
+    estimated_output_mb: float = 0.0
+    estimated_review_mb: float = 0.0
+    current_free_disk_mb: float | None = None
+    projected_free_disk_mb: float | None = None
+    forecast_notes: tuple[str, ...] = ()
 
     @property
     def action(self) -> str:
@@ -281,10 +304,82 @@ def enforce_history_memory_budget(estimate: HistoryMemoryEstimate) -> None:
     )
 
 
+def _config_item_count(values: Any) -> int:
+    # Avoid copying each axis of a sweep or each observer's target list.
+    # For custom iterables (including subclasses), keep list conversion's
+    # iteration, length-hint and error behavior.
+    if type(values) is list or type(values) is tuple:
+        return len(values)
+    return len(list(values or ()))
+
+
+def _resource_record_bytes(
+    specs: dict[str, Any], simulator: Any, samples: int, *, is_rocket: bool, variable_step: bool = False,
+) -> int:
+    """Budget endpoint control fields and detached records without enumerating steps."""
+    power = specs.get("power") or {}
+    thermal = specs.get("thermal") or {}
+    network = thermal.get("network") or {}
+    loads = power.get("controlled_loads") or power.get("loads") or ()
+    links = network.get("links", ())
+    if not (loads or links) or not samples:
+        return 0
+
+    # Endpoint rows retain load rates and energy totals plus controller state.
+    controls = [load["thermal_control"] for load in loads if load.get("thermal_control")]
+    endpoint_bytes = samples * 2048 * (len(loads) + len(controls))
+    if samples == 1:
+        return endpoint_bytes
+
+    # Both backends emit one record per load and conductive link for every
+    # accepted resource interval, including those between output samples.
+    duration = float(simulator.duration_s)
+    width = min(float(simulator.dt_s), duration)
+    span = min(duration, (samples - 1) * width)
+    if not is_rocket:
+        # Satellite dynamics already split the output interval before the
+        # resource model subdivides each segment. Every segment retains rows.
+        dynamics = getattr(simulator, "dynamics", {}) or {}
+        orbit = dynamics.get("orbit") or {}
+        attitude = dynamics.get("attitude") or {}
+        physical_step = float(orbit.get("orbit_substep_s") or width)
+        if attitude.get("enabled", True):
+            physical_step = min(physical_step, float(attitude.get("attitude_substep_s") or width))
+        width = min(width, max(1.0e-9, physical_step))
+    max_step = min(float(d.get("max_step_s", 1.0)) for d in (thermal, power) if d.get("enabled"))
+    spacing = width / _planned_step_count(width, max_step)
+    clocks = {float(control.get("tick_s", 1.0)) for control in controls}
+    if variable_step:
+        # A step just above k * max_step produces k + 1 records. Bound
+        # all interior choices using ceil(w / max_step) / w <=
+        # 1 / max_step + 1 / min_width, without assuming aligned clocks.
+        intervals = _planned_step_count(span, width) + _planned_step_count(span, max_step)
+        fastest = None
+    else:
+        clocks.add(spacing)
+        fastest = min(clocks)
+        intervals = _planned_step_count(span, fastest)
+    # Aligned slower clocks already fall on the fastest grid. Allow extra
+    # splits for other clocks and distinct changes in the declared schedules.
+    for clock in clocks:
+        if fastest is None or not (clock / fastest).is_integer():
+            intervals += _planned_step_count(span, clock) - 1
+    schedules = [power.get("load_schedule", ())]
+    schedules.extend(load.get("load_schedule") or load.get("schedule") or () for load in loads)
+    schedules.extend(face.get("applied_flux_schedule", ()) for face in network.get("surfaces", ()))
+    intervals += len({
+        point["time_s"] for schedule in schedules for point in schedule
+        if 0 < point["time_s"] < duration and (fastest is None or not (point["time_s"] / fastest).is_integer())
+    })
+    # Rounded dictionary, value and list storage before the peak multiplier.
+    return endpoint_bytes + intervals * (1024 * len(loads) + 768 * len(links))
+
+
 def estimate_history_memory_from_config(
     cfg: Any,
     *,
     samples: int | None = None,
+    clocks: CampaignClocks | None = None,
 ) -> HistoryMemoryEstimate:
     """Estimate retained single-run history using the engine's allocation contract.
 
@@ -313,6 +408,7 @@ def estimate_history_memory_from_config(
 
     knowledge_pairs = 0
     retained_python_bytes_per_sample = 0
+    retained_resource_bytes = 0
     rocket_count = 0
     satellite_ids: list[str] = []
     controller_debug_enabled = bool(getattr(getattr(cfg.outputs, "stats", None), "controller_debug", False))
@@ -342,6 +438,10 @@ def estimate_history_memory_from_config(
         specs = dict(getattr(section, "specs", {}) or {})
         if any(dict(specs.get(name, {}) or {}).get("enabled", False) for name in ("thermal", "power")):
             retained_python_bytes_per_sample += 4096  # resource row dict, values, cumulative ledgers
+            retained_resource_bytes += _resource_record_bytes(
+                specs, cfg.simulator, sample_count, is_rocket=is_rocket,
+                variable_step=clocks is not None and clocks.coarse_case is not None,
+            )
             atmospheric_heating = dict(dict(specs.get("thermal", {}) or {}).get("atmospheric_heating", {}) or {})
             if atmospheric_heating.get("enabled", False):
                 # Coupling retains four aggregate heat quantities and, when a
@@ -357,9 +457,9 @@ def estimate_history_memory_from_config(
                 # Each scheduled face retains area, flux, power and cumulative energy.
                 retained_python_bytes_per_sample += 512 * node_count + 672 * scheduled_faces
         knowledge = dict(getattr(section, "knowledge", {}) or {})
-        targets = list(knowledge.get("targets", []) or [])
-        knowledge_pairs += len(targets)
-        float_columns += 12 * len(targets)  # estimated state and raw measurement histories
+        target_count = _config_item_count(knowledge.get("targets", ()))
+        knowledge_pairs += target_count
+        float_columns += 12 * target_count  # estimated state and raw measurement histories
 
         bridge = getattr(section, "bridge", None)
         if bridge is not None and bool(getattr(bridge, "enabled", False)):
@@ -392,7 +492,16 @@ def estimate_history_memory_from_config(
     array_bytes = int(sample_count * float_columns * itemsize) + int(
         sample_count * retained_python_bytes_per_sample
     )
-    estimated_peak_bytes = int(array_bytes * 2)
+    array_bytes += retained_resource_bytes
+    # Packet lists are separate from sampled arrays and do not enlarge
+    # NPZ files. A passive flight stack retained about 6 KiB per invocation
+    # across 20 s runs with 21–2001 releases. Budget 8 KiB even with review
+    # and full logs disabled. Dynamic allocations cover their current span.
+    releases = 0
+    if sample_count:
+        span_s = min(cfg.simulator.duration_s, (sample_count - 1) * cfg.simulator.dt_s)
+        releases = flight_software_releases(cfg, 0, clocks.periods if clocks else {}, span_s=span_s)
+    estimated_peak_bytes = 2 * array_bytes + 8192 * releases
     return HistoryMemoryEstimate(
         samples=sample_count,
         active_objects=max(active_objects, 1),
@@ -814,27 +923,29 @@ class ResourceGovernor:
         if not self.enabled:
             return snapshot
         started = time.monotonic()
-        warned = False
+        waited = False
         while True:
             reasons = self.pressure_reasons(snapshot, include_load=include_load)
             if not reasons:
-                if warned:
+                if waited:
                     waited_s = max(time.monotonic() - started, 0.0)
                     self.wait_event_count += 1
                     self.total_wait_s += waited_s
                     if self.emit is not None:
                         self.emit(f"Resuming {context} after {waited_s:.1f}s of resource waiting.")
                 return snapshot
-            if time.monotonic() - started >= self.max_wait_s:
+            remaining_s = self.max_wait_s - (time.monotonic() - started)
+            if remaining_s <= 0.0:
                 raise ResourcePressureError(
                     f"Resource pressure remained high before {context}: " + "; ".join(reasons)
                 )
-            if self.emit is not None and not warned:
+            delay_s = min(self.pause_seconds, remaining_s)
+            if self.emit is not None and not waited:
                 self.emit(
-                    f"Throttling {context}: " + "; ".join(reasons) + f"; waiting {self.pause_seconds:.0f}s."
+                    f"Throttling {context}: " + "; ".join(reasons) + f"; waiting {delay_s:g}s."
                 )
-                warned = True
-            time.sleep(max(float(self.pause_seconds), 0.1))
+            waited = True
+            time.sleep(delay_s)
             snapshot = self.assert_safe_to_start()
 
     def telemetry(self) -> dict[str, Any]:
@@ -879,8 +990,10 @@ def _sensitivity_run_count(cfg: Any) -> int:
     if method == "lhs":
         return max(int(getattr(sensitivity, "samples", 0) or 0), 0)
     if method == "two_parameter_grid" and len(params) == 2:
-        return int(len(list(getattr(params[0], "values", []) or [])) * len(list(getattr(params[1], "values", []) or [])))
-    return int(sum(len(list(getattr(param, "values", []) or [])) for param in params))
+        rows = _config_item_count(getattr(params[0], "values", ()))
+        columns = _config_item_count(getattr(params[1], "values", ()))
+        return rows * columns
+    return sum(_config_item_count(getattr(param, "values", ())) for param in params)
 
 
 def _incremental_memory_mb(
@@ -927,6 +1040,16 @@ def _retained_payload_run_count(cfg: Any, *, study_type: str, runs: int) -> int:
     if study_type != "sensitivity":
         return 0
     retained_runs = max(int(runs), 0)
+    retention = getattr(cfg.outputs, "campaign_retention", None)
+    if retention and retention.get("mode", "stats") == "stats":
+        from sim.execution.metrics import normalize_study_metric_specs
+
+        # Stats reduce the review rows, then compact_iteration_result removes
+        # the history. Keep the conservative allowance for arbitrary cached
+        # paths that can point directly to an array, and for fields mode.
+        specs = normalize_study_metric_specs(cfg.analysis.metrics)
+        if all(spec["path"].startswith(("summary.", "derived.")) for spec in specs):
+            retained_runs = 0
     baseline = getattr(getattr(cfg, "analysis", None), "baseline", None)
     baseline_mode = str(getattr(baseline, "mode", "none") or "none").strip().lower()
     if baseline_mode == "run" or (baseline_mode == "none" and bool(getattr(baseline, "enabled", False))):
@@ -939,23 +1062,63 @@ def _raise_risk(current: str, candidate: str) -> str:
     return candidate if order[candidate] > order[current] else current
 
 
+def _study_run_count(cfg: Any, study_type: str) -> int:
+    if study_type == "monte_carlo":
+        return int(getattr(cfg.monte_carlo, "iterations", 1))
+    if study_type == "sensitivity":
+        return max(_sensitivity_run_count(cfg), 1)
+    return 1
+
+
+def estimate_output_mb(cfg: Any) -> float:
+    """Check output requirements before the CLI creates or archives evidence."""
+    study_type = _study_type(cfg)
+    clocks = campaign_clocks(cfg, study_type)
+    return forecast_outputs(
+        cfg,
+        clocks=clocks,
+        history=estimate_history_memory_from_config(clocks.case, clocks=clocks),
+        runs=_study_run_count(cfg, study_type),
+        workers=1,
+        batch=study_type != "single_run",
+    ).total_mb
+
+
+def _campaign_has_fixed_object_limits(cfg: Any, study_type: str) -> bool:
+    """Only narrow the forecast when all draws leave membership and execution policy fixed."""
+    if study_type == "sensitivity":
+        paths = [param.parameter_path for param in cfg.analysis.sensitivity.parameters]
+    else:
+        mc = cfg.monte_carlo
+        paths = [variation.parameter_path for variation in getattr(mc, "variations", ())]
+        paths.extend(path for group in getattr(mc, "correlated_normals", ()) for path in group.parameter_paths)
+        paths.extend(path for bundle in getattr(mc, "bundles", ()) for option in bundle.options for path in option.values)
+    for path in paths:
+        # Both objects.<id>.<field> and <id>.<field> can address an object.
+        # Keep the original reservation for whole-object or non-object draws.
+        parts = str(path).removeprefix("objects.").split(".")
+        if (
+            len(parts) < 2 or parts[0] == "simulator" or parts[0] not in getattr(cfg, "objects", {})
+            or parts[1] == "enabled"
+        ):
+            return False
+    return True
+
+
 def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
     study_type = _study_type(cfg)
-    steps = _planned_step_count(
-        float(getattr(cfg.simulator, "duration_s", 0.0)),
-        float(getattr(cfg.simulator, "dt_s", 1.0)),
-    )
+    runs = _study_run_count(cfg, study_type)
+    clocks = campaign_clocks(cfg, study_type)
+    history_estimate = estimate_history_memory_from_config(clocks.case, clocks=clocks)
+    steps = history_estimate.samples - 1
     if study_type == "monte_carlo":
-        runs = int(getattr(cfg.monte_carlo, "iterations", 1))
         parallel_enabled = bool(getattr(cfg.monte_carlo, "parallel_enabled", False))
         requested_workers = int(getattr(cfg.monte_carlo, "parallel_workers", 0) or 0) if parallel_enabled else 1
     elif study_type == "sensitivity":
-        runs = max(_sensitivity_run_count(cfg), 1)
         execution = getattr(getattr(cfg, "analysis", None), "execution", None)
         parallel_enabled = bool(getattr(execution, "parallel_enabled", False))
         requested_workers = int(getattr(execution, "parallel_workers", 0) or 0) if parallel_enabled else 1
     else:
-        runs = 1
         parallel_enabled = False
         requested_workers = 1
     if parallel_enabled and requested_workers <= 0:
@@ -970,6 +1133,7 @@ def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
     active_objects = _active_object_count(cfg)
     hierarchical_processes = effective_workers
     object_workers_per_run = 0
+    fixed_object_limits = study_type == "single_run"
     prepared_config_memory_mb = 0.0
     if study_type in {"monte_carlo", "sensitivity"} and runs > 0:
         try:
@@ -996,16 +1160,49 @@ def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
             )
             effective_workers = int(hierarchy.campaign_workers)
             object_workers_per_run = int(hierarchy.object_workers_per_run)
+            if object_workers_per_run and _campaign_has_fixed_object_limits(cfg, study_type):
+                from sim.execution.worker_budget import object_worker_limit
+
+                fixed_object_limits = True
+                execution = dict(getattr(cfg.simulator, "execution", {}) or {})
+                objects = dict(execution.get("object_parallelism", {}) or {})
+                slots, _ = object_worker_limit(
+                    objects, active_objects, profile.max_parallel_workers, cpu_count=os.cpu_count,
+                )
+                if active_objects < int(objects.get("min_objects", 3)) or slots <= 1:
+                    object_workers_per_run = 0
+                else:
+                    object_workers_per_run = min(object_workers_per_run, slots)
             hierarchical_processes = effective_workers * (1 + object_workers_per_run)
-    history_estimate = estimate_history_memory_from_config(cfg)
+    if study_type == "single_run" and not profile.force_serial:
+        execution = dict(getattr(cfg.simulator, "execution", {}) or {})
+        objects = dict(execution.get("object_parallelism", {}) or {})
+        if (
+            objects.get("enabled") and objects.get("backend") == "process_pool"
+            and active_objects >= int(objects.get("min_objects", 3))
+        ):
+            from sim.execution.worker_budget import object_worker_limit
+
+            slots, _ = object_worker_limit(
+                objects, active_objects, profile.max_parallel_workers, cpu_count=os.cpu_count,
+            )
+            if slots > 1:
+                object_workers_per_run = slots
+                hierarchical_processes = 1 + slots
     estimated_history_mb_per_run = history_estimate.estimated_peak_mb
-    estimated_parallel_history_mb = estimated_history_mb_per_run * hierarchical_processes
+    # An object worker gets a bounded snapshot. Only its run owner retains
+    # full history. Keep the conservative estimate for variable campaigns.
+    history_workers = effective_workers if fixed_object_limits else hierarchical_processes
+    estimated_parallel_history_mb = estimated_history_mb_per_run * history_workers
     plots_enabled = bool(getattr(getattr(cfg, "outputs", None), "plots", {}).get("enabled", True))
     estimated_incremental_memory_mb = _incremental_memory_mb(
         history_mb_per_run=estimated_history_mb_per_run,
-        effective_workers=hierarchical_processes,
+        effective_workers=history_workers,
         plots_enabled=plots_enabled,
     )
+    estimated_incremental_memory_mb += (
+        hierarchical_processes - history_workers
+    ) * DEFAULT_PARALLEL_WORKER_OVERHEAD_MB
     estimated_incremental_memory_mb += prepared_config_memory_mb
     retained_payload_runs = _retained_payload_run_count(cfg, study_type=study_type, runs=runs)
     if retained_payload_runs:
@@ -1028,13 +1225,44 @@ def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
     risk = "safe"
     if retained_payload_runs:
         notes.append(f"full run payloads retained for {retained_payload_runs} batch runs")
-    if runs >= 5 or steps >= 10000:
+    forecast = forecast_outputs(
+        cfg,
+        clocks=clocks,
+        history=history_estimate,
+        runs=runs,
+        workers=min(effective_workers, max(1, snapshot.cpu_count)),
+        batch=study_type != "single_run",
+    )
+    disk_mb = available_output_mb(cfg.outputs.output_dir)
+    remaining_disk_mb = None if disk_mb is None else disk_mb - forecast.total_mb
+    # A second copy of the same footprint is a useful margin for an approximate
+    # forecast. Do not use elapsed time or raw step counts as admission limits.
+    if history_estimate.estimated_peak_bytes > history_estimate.limit_bytes:
+        risk = "unsafe"
+        notes.append("per-run history exceeds the configured memory budget")
+    if projected_available_memory_mb is not None:
+        if projected_available_memory_mb <= 0:
+            risk = "unsafe"
+            notes.append("estimated memory demand exhausts available memory")
+        elif projected_available_memory_mb < estimated_incremental_memory_mb:
+            risk = _raise_risk(risk, "moderate")
+            notes.append("estimated allocation uses over half of available memory")
+    if remaining_disk_mb is not None:
+        if remaining_disk_mb <= 0:
+            risk = "unsafe"
+            notes.append("estimated writes exceed free disk space on the output volume")
+        elif remaining_disk_mb < forecast.total_mb:
+            risk = _raise_risk(risk, "moderate")
+            notes.append("estimated writes use over half of free output volume space")
+    if snapshot.cpu_count > 0 and hierarchical_processes > snapshot.cpu_count:
         risk = _raise_risk(risk, "moderate")
-        notes.append("long campaign envelope")
-    if hierarchical_processes >= 3:
-        risk = _raise_risk(risk, "heavy")
-        notes.append("three or more concurrent workers")
-    if object_workers_per_run:
+        notes.append("parallel workers exceed available logical CPUs")
+    if object_workers_per_run and study_type == "single_run":
+        notes.append(
+            f"budgeted up to {object_workers_per_run} object processes plus the owner, "
+            "subject to runtime eligibility and policy"
+        )
+    elif object_workers_per_run:
         notes.append(
             f"hierarchical execution may launch {effective_workers} campaign workers plus "
             f"{object_workers_per_run} object workers per active run "
@@ -1055,7 +1283,10 @@ def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
         risk = _raise_risk(risk, "heavy")
         notes.append("macOS reports elevated memory pressure")
     if (
-        (min_available_mb is not None or hard_min_available_mb is not None)
+        # Only an isolated host with a separate memory guard may delegate
+        # missing telemetry. Never let delegation clear an unrelated refusal.
+        risk != "unsafe"
+        and (min_available_mb is not None or hard_min_available_mb is not None)
         and snapshot.available_memory_mb is None
         and snapshot.memory_pressure_free_percent is None
     ):
@@ -1086,7 +1317,9 @@ def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
         effective_workers=effective_workers,
         active_objects=active_objects,
         plots_enabled=plots_enabled,
-        checkpoint_enabled=checkpoint_enabled(cfg),
+        checkpoint_enabled=checkpoint_enabled(
+            cfg, getattr(cfg.outputs, "monte_carlo", None) if study_type == "monte_carlo" else None,
+        ),
         estimated_history_mb_per_run=estimated_history_mb_per_run,
         estimated_parallel_history_mb=estimated_parallel_history_mb,
         estimated_incremental_memory_mb=estimated_incremental_memory_mb,
@@ -1100,4 +1333,11 @@ def estimate_resource_requirements(cfg: Any) -> ResourceEstimate:
         notes=tuple(notes),
         hierarchical_processes=hierarchical_processes,
         object_workers_per_run=object_workers_per_run,
+        estimated_runtime_s=sum(forecast.runtime_range_s) / 2,
+        estimated_runtime_range_s=forecast.runtime_range_s,
+        estimated_output_mb=forecast.total_mb,
+        estimated_review_mb=forecast.review_mb,
+        current_free_disk_mb=disk_mb,
+        projected_free_disk_mb=remaining_disk_mb,
+        forecast_notes=forecast.notes + (("Output volume free space unavailable.",) if disk_mb is None else ()),
     )

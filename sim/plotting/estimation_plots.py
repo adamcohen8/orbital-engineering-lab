@@ -128,7 +128,13 @@ def plot_knowledge_filtering(
 ) -> plt.Figure:
     if payload is not None:
         t_s, truth_by_object, _, _, knowledge_by_observer, _ = _payload_arrays(payload)
-        knowledge_measurements_by_observer = _nested_array_map(payload.get("knowledge_measurements_by_observer", {}))
+        raw = _nested_array_map(payload.get("knowledge_measurements_by_observer", {}))
+        # The published belief is ECI even when the sensor measures RIC or angles.
+        # Legacy six-column arrays can hold any of these models.
+        models = payload.get("knowledge_measurement_models_by_observer") or {}
+        knowledge_measurements_by_observer = {
+            obs: by_target for obs, by_target in raw.items() if models.get(obs) == "state"
+        }
     t = np.array([] if t_s is None else t_s, dtype=float).reshape(-1)
     truth = dict(truth_by_object or {})
     estimates = dict(knowledge_by_observer or {})
@@ -307,6 +313,7 @@ def plot_sensor_access(
     t_s: np.ndarray | None = None,
     truth_by_object: ArrayMap | None = None,
     knowledge_by_observer: NestedArrayMap | None = None,
+    knowledge_measurements_by_observer: NestedArrayMap | None = None,
     out_path: str | Path | None = None,
     show: bool = False,
     close: bool = False,
@@ -314,6 +321,8 @@ def plot_sensor_access(
 ) -> plt.Figure:
     if payload is not None:
         t_s, truth_by_object, _, _, knowledge_by_observer, _ = _payload_arrays(payload)
+        knowledge_measurements_by_observer = _nested_array_map(payload.get("knowledge_measurements_by_observer", {}))
+    measurements = knowledge_measurements_by_observer or {}
     t = np.array([] if t_s is None else t_s, dtype=float).reshape(-1)
     truth = dict(truth_by_object or {})
     knowledge = dict(knowledge_by_observer or {})
@@ -334,9 +343,12 @@ def plot_sensor_access(
     y_ticks = []
     y_labels = []
     for row, (obs, target, hist) in enumerate(pairs):
-        n = min(hist.shape[0], t.size)
-        known = np.any(np.isfinite(hist[:n, :]), axis=1).astype(float)
-        axes[0].step(t[:n], known + row * 1.25, where="post", linewidth=1.4)
+        # Retained or predicted beliefs can outlive the last sensor sample.
+        samples = measurements.get(obs, {}).get(target) if measurements else hist
+        if samples is not None:
+            n = min(samples.shape[0], t.size)
+            present = np.any(np.isfinite(samples[:n, :]), axis=1).astype(float)
+            axes[0].plot(t[:n], present + row * 1.25, marker=".", linestyle="none")
         y_ticks.append(row * 1.25 + 0.5)
         y_labels.append(f"{obs}->{target}")
 
@@ -360,8 +372,8 @@ def plot_sensor_access(
             pos_err[finite] = np.linalg.norm(err[finite, :3], axis=1)
             axes[2].plot(t[:ne], pos_err, label=f"{obs}->{target}")
 
-    axes[0].set_title("Sensor / Knowledge Access Timeline")
-    axes[0].set_ylabel("access")
+    axes[0].set_title("Sensor Measurement Availability" if measurements else "Knowledge Availability")
+    axes[0].set_ylabel("measured" if measurements else "known")
     axes[0].set_yticks(y_ticks)
     axes[0].set_yticklabels(y_labels)
     axes[0].grid(True, alpha=0.3)

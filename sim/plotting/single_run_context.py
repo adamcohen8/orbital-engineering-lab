@@ -66,6 +66,16 @@ def _reentry_metric_map(value: Any) -> NestedArrayMap:
     return _nested_array_map(value)
 
 
+def _require_eci_payload(payload: dict[str, Any], object_id: str | None = None) -> None:
+    """Keep explicitly non-ECI states out of Earth-only transforms and labels."""
+    frames = payload.get("object_state_frames") or {}
+    truth = payload.get("truth_by_object") or {}
+    for oid in ([object_id] if object_id and object_id in truth else truth):
+        frame = str(frames.get(oid, "eci") or "eci").strip().lower()
+        if frame != "eci":
+            raise ValueError(f"This plot requires ECI history. Object {oid!r} uses {frame!r}.")
+
+
 def _payload_arrays(
     payload: dict[str, Any],
 ) -> tuple[np.ndarray, ArrayMap, ArrayMap, ArrayMap, NestedArrayMap, np.ndarray | None]:
@@ -123,6 +133,8 @@ def _choose_subject(
     truth_by_object: ArrayMap, reference_id: str | None, object_id: str | None = None
 ) -> tuple[str, np.ndarray] | tuple[None, None]:
     if object_id and object_id in truth_by_object:
+        if object_id == reference_id:
+            return None, None
         return object_id, truth_by_object[object_id]
     preferred = [k for k in ("chaser", "target", "rocket") if k in truth_by_object and k != reference_id]
     if preferred:
@@ -131,9 +143,6 @@ def _choose_subject(
     for key in sorted(truth_by_object.keys()):
         if key != reference_id:
             return key, truth_by_object[key]
-    if truth_by_object:
-        key = sorted(truth_by_object.keys())[0]
-        return key, truth_by_object[key]
     return None, None
 
 

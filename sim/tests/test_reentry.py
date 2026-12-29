@@ -64,6 +64,30 @@ def _reentry_config(tmp_path: Path) -> dict:
     }
 
 
+def test_telemetry_only_monitor_honors_new_object_override() -> None:
+    cfg = ReentryConfig(enabled=True)
+    engine = SimpleNamespace(
+        reentry_cfg=cfg,
+        current_index=1,
+        t_s=np.array([1.0, 2.0]),
+        agents={"capsule": SimpleNamespace(active=True)},
+        reentry_metric_hists={
+            "capsule": {"active": np.ones(2), "dynamic_pressure_pa": np.array([50.0, 150.0])}
+        },
+        terminated_early=False,
+    )
+    monitor = _TerminationMonitor(engine)
+    with patch("sim.single_run_support.evaluate_reentry_termination", return_value=None) as evaluate:
+        assert not monitor.check_reentry(t_s=2.0)
+        evaluate.assert_not_called()
+    assert engine.terminated_early is False
+    cfg.termination_by_object["capsule"] = ReentryTerminationConfig(enabled=True, max_dynamic_pressure_pa=100.0)
+    assert monitor.check_reentry(t_s=2.0)
+    assert engine.termination_reason == "reentry_dynamic_pressure"
+    assert engine.termination_object_id == "capsule"
+    assert engine.termination_time_s == 1.5
+
+
 def test_reentry_threshold_crossing_is_localized_inside_segment() -> None:
     cfg = ReentryConfig(
         enabled=True,
@@ -130,8 +154,14 @@ def test_earliest_localized_termination_wins_when_both_checks_trigger(
         metrics["dynamic_pressure_pa"][sample_index] = 40.0 + pressure_rate * truth.t_s
 
     monkeypatch.setattr(_SingleRunEngine, "_record_reentry_metrics", record_test_metrics)
-    result = _SingleRunEngine(scenario_config_from_dict(raw)).run()
+    engine = _SingleRunEngine(scenario_config_from_dict(raw))
+    observed = []
+    engine.active_step_callback = lambda step, total: observed.append(
+        (step, engine.done, engine.termination_reason, engine.termination_time_s)
+    )
+    result = engine.run()
 
+    assert observed == [(1, True, reason, result["time_s"][-1])]
     assert result["summary"]["termination_reason"] == reason
     assert result["summary"]["termination_object_id"] == "capsule"
     assert result["summary"]["termination_time_s"] == pytest.approx(
@@ -171,6 +201,22 @@ def test_reentry_rejects_atmosphere_model_mismatch(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="reentry.atmosphere_model must match"):
         scenario_config_from_dict(raw)
+
+
+def test_heating_selection_preserves_available_order_and_live_selection() -> None:
+    from sim.dynamics.reentry import heating_object_ids
+
+    available = ("bus", "probe", "stage", "bus")
+    selection = ["stage", "bus", "stage", "absent"]
+    heating = {"enabled": True, "object_ids": selection}
+    dynamics = {"aerodynamic_heating": heating}
+    assert heating_object_ids(dynamics, available) == ("bus", "stage", "bus")
+    selection[:] = ["probe"]
+    assert heating_object_ids(dynamics, available) == ("probe",)
+    selection.clear()
+    assert heating_object_ids(dynamics, available) == available
+    heating["enabled"] = False
+    assert heating_object_ids(dynamics, available) == ()
 
 
 def test_reentry_relative_speed_uses_configured_drag_frame() -> None:

@@ -62,8 +62,9 @@ ut1 = format_epoch(epoch, "UT1", dut1_s=0.0087572)
 `load_iers_eop()` reads local IERS finals2000A fixed-column data, a bounded
 C04-style CSV, or CelesTrak EOP CSV with explicit `source_format="celestrak-csv"`.
 It records the file's SHA-256 identity and refuses extrapolation. Interpolation
-is linear within coverage. The DUT1 interpolator unwraps near-one-second steps
-between source rows and restores the step at its recorded epoch. For finals2000A,
+is linear within coverage. For intervals covered by the packaged leap-second
+table, the DUT1 interpolator removes UTC steps before interpolation and
+restores each step at its effective midnight. For finals2000A,
 OEL uses Bulletin B
 celestial pole offsets when available and falls back to Bulletin A for each
 missing offset. Date-only placeholders do not extend coverage. See the

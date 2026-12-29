@@ -382,7 +382,7 @@ def inspect_output(
             )
             review.update(
                 {
-                    "db_path": str(workspace.db_path),
+                    "db_path": str(workspace.logical_db_path),
                     "tables": workspace.tables(),
                     "schema": workspace.schema(),
                     "saved_views": workspace.saved_views(),
@@ -542,13 +542,15 @@ def create_plot(
         # the approved logical output root.  Keep the physical descriptors
         # from ``open`` and replace only the public workspace identity.
         workspace = replace(workspace, output_dir=_lexical_path(logical_output_dir))
-    spec = review_plot_spec(
-        recipe,
-        style_name=style_name,
-        file_format=file_format,
-        artifact_id=artifact_id or recipe.artifact_id,
-    )
-    artifact = save_review_plot(workspace, spec, path=path, record=record)
+    with workspace:
+        spec = review_plot_spec(
+            recipe,
+            style_name=style_name,
+            file_format=file_format,
+            artifact_id=artifact_id or recipe.artifact_id,
+            workspace=workspace,
+        )
+        artifact = save_review_plot(workspace, spec, path=path, record=record)
     return _plot_artifact_dict(artifact, recipe=recipe)
 
 
@@ -1076,7 +1078,7 @@ def _extract_metric_values(inspection: dict[str, Any], metric_names: tuple[str, 
                 final_row = max(rows, key=lambda row: float(row.get("time_s", 0.0) or 0.0))
                 values["final_semi_major_axis_km"] = final_row.get("a_km")
         if query_name == "burn_command_summary" and "total_delta_v_m_s" in wanted:
-            realized = [row.get("realized_delta_v_m_s") for row in rows]
+            realized = [row.get("total_delta_v_m_s", row.get("realized_delta_v_m_s")) for row in rows]
             if realized and all(value is not None for value in realized):
                 values["total_delta_v_m_s"] = sum(float(value) for value in realized)
     return values
@@ -1493,3 +1495,13 @@ def _repo_root() -> Path:
 
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+# Keep original references for lazy package and command-line imports.
+_FACADE_EXPORTS = {
+    "compare_configs": compare_configs,
+    "compare_outputs": compare_outputs,
+    "create_plot": create_plot,
+    "inspect_output": inspect_output,
+    "run_recipe": run_recipe,
+}

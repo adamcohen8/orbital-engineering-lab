@@ -10,7 +10,7 @@ from sim.core.models import Command, StateBelief
 from sim.utils.frames import ric_curv_to_rect, ric_dcm_ir_from_rv
 
 EARTH_MU_KM3_S2 = 398600.4418
-_RADIAL_CENTER_TO_DRIFT_FACTOR = 3.0
+_RADIAL_CENTER_TO_DRIFT_FACTOR = 1.5
 
 
 def _finite_float(value: Any, name: str) -> float:
@@ -76,7 +76,10 @@ def estimate_rmoes_from_rect_ric(relative_ric_rect: np.ndarray, mean_motion_rad_
         raise ValueError("mean_motion_rad_s must be non-zero.")
 
     radial, in_track, cross_track, radial_rate, in_track_rate, cross_track_rate = rel
-    radial_center = -(in_track_rate + 2.0 * n * radial) / n
+    # HCW conserves h = I_dot + 2 n R. The radial equation becomes
+    # R_ddot + n^2 R = 2 n h, so the mean radius offset is 2h/n and
+    # the mean in-track rate is h - 2 n (2h/n) = -3h.
+    radial_center = 2.0 * (in_track_rate + 2.0 * n * radial) / n
     in_track_drift_rate = -_RADIAL_CENTER_TO_DRIFT_FACTOR * n * radial_center
     radial_osc = radial - radial_center
     radial_amplitude = float(np.sqrt(radial_osc * radial_osc + (radial_rate / n) ** 2))
@@ -204,7 +207,7 @@ class RMOEIfThenController(Controller):
             reason = "drift_rate_error"
             active_modes.append(mode)
         elif abs(radial_center_error) > tol["radial_center_km"]:
-            accel_ric_pre_limit[1] = -gain["radial_center"] * radial_center_error
+            accel_ric_pre_limit[1] = gain["radial_center"] * radial_center_error
             mode = "trim_radial_center"
             reason = "radial_center_error"
             active_modes.append(mode)
@@ -216,7 +219,8 @@ class RMOEIfThenController(Controller):
         ):
             cross_rate_sign = _sign_or_zero(float(x_rect[5]))
             if cross_rate_sign == 0.0:
-                cross_rate_sign = -_sign_or_zero(float(x_rect[2]))
+                # At zero amplitude there is no phase. Seed the +C crossing.
+                cross_rate_sign = -_sign_or_zero(float(x_rect[2])) or 1.0
             accel_ric_pre_limit[2] = gain["cross_track_amplitude"] * cross_amp_error * cross_rate_sign
             active_modes.append("trim_cross_track_amplitude")
             if mode == "coast":
@@ -300,6 +304,8 @@ class RMOEIfThenController(Controller):
 
     def _desired_drift_rate(self, x_rect: np.ndarray, target: dict[str, float]) -> float:
         in_track_error = float(x_rect[1]) - target["in_track_center_km"]
+        if in_track_error == 0.0:
+            return target["in_track_drift_rate_km_s"]
         close_zone = float(self.close_zone_km)
         if close_zone > 0.0 and abs(in_track_error) <= close_zone:
             scale = float(np.clip(in_track_error / close_zone, -1.0, 1.0))
@@ -319,7 +325,8 @@ class RMOEIfThenController(Controller):
             _RADIAL_CENTER_TO_DRIFT_FACTOR * max(float(mean_motion_rad_s), 1.0e-12)
         )
         radial_center_error = desired_radial_center - float(rmoes["radial_center_km"])
-        return -gain["drift"] * radial_center_error
+        # A prograde impulse increases radial center by 2 delta-v / n.
+        return 0.5 * gain["drift"] * radial_center_error
 
     def _at_cross_track_burn_gate(self, x_rect: np.ndarray) -> bool:
         return abs(float(x_rect[2])) <= float(self.cross_track_burn_gate_km)

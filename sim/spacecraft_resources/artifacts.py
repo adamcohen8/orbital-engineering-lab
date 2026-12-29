@@ -191,7 +191,14 @@ def _records_from_histories(histories):
         if wrapper and histories.get(field) is not None
     }
     owners = {name: {str(row.get("object_id", "")) for row in detached[name]} for name in declared}
+    # Plain thermal histories cannot contribute nested records or legacy
+    # controls. Recheck their keys each call, then keep the same detached
+    # row copies without parsing every node field for three sparse tables.
+    scalar_only = _scalar_only_histories(objects)
     for oid, raw_rows in objects.items():
+        if scalar_only:
+            normalized[oid] = [row.copy() for row in raw_rows]
+            continue
         rows = raw_rows if isinstance(raw_rows, Sequence) and not isinstance(raw_rows, (str, bytes, bytearray)) else ()
         explicit_categories = set()
         for raw in rows:
@@ -354,6 +361,19 @@ def _record_value(row, field):
     return value
 
 
+def _review_record_rows(rows, columns):
+    for index, row in enumerate(rows):
+        # Native link records contain only scalar strings and floats. Keep
+        # nested metadata and unusual types on the existing JSON path.
+        if type(row) is dict and all(
+            type(value) is float or type(value) is str or value is None
+            for value in row.values()
+        ):
+            yield (index, *map(row.get, columns))
+        else:
+            yield (index, *(_record_value(row, field) for field in columns))
+
+
 def _write_record_table(conn, table, rows):
     columns = _RECORD_COLUMNS[table]
     conn.execute(
@@ -365,7 +385,7 @@ def _write_record_table(conn, table, rows):
     if rows:
         conn.executemany(
             f'INSERT INTO "{table}" (record_index, ' + ",".join(f'"{field}"' for field in columns) + ") VALUES (" + ",".join("?" for _ in range(len(columns) + 1)) + ")",
-            ((index, *(_record_value(row, field) for field in columns)) for index, row in enumerate(rows)),
+            _review_record_rows(rows, columns),
         )
 
 
@@ -442,6 +462,83 @@ def _node_ids(rows):
     return tuple(sorted(identities))
 
 
+def _flat_record_tables(records, *, for_batch):
+    # Normalization owns each row dict but only shallow-copies its values.
+    # Keep the original encodings for nested/custom details, empty rows and
+    # nonfinite values (including the indented encoder's error messages).
+    for rows in records.values():
+        for row in rows:
+            if for_batch and not row:
+                return False
+            for key, value in row.items():
+                if type(key) is not str:
+                    return False
+                if type(value) is float:
+                    if for_batch and not math.isfinite(value):
+                        return False
+                elif type(value) is int:
+                    # 2048 bits need at most 617 decimal digits, below even
+                    # Python's minimum configurable conversion limit (640).
+                    if for_batch and value.bit_length() > 2048:
+                        return False
+                elif type(value) is not str and type(value) is not bool and value is not None:
+                    return False
+    return True
+
+
+def _encoded_flat_table(rows):
+    if not rows:
+        return "[]"
+    # With indent omitted, Python 3.10-3.12 can use the C encoder. Each
+    # row is a nonempty flat dict. A literal newline cannot occur in a
+    # JSON string, so only record boundaries match between [{ and }].
+    separator = ",\n        "
+    raw = json.dumps(rows, separators=(separator, ": "), allow_nan=False)
+    body = raw[2:-2].replace("}" + separator + "{", "\n      },\n      {\n        ")
+    return "[\n      {\n        " + body + "\n      }\n    ]"
+
+
+def _encoded_resource_json(payload):
+    """Return the combined JSON and any reusable top-level records member."""
+    records = payload.get("records")
+    if records and _flat_record_tables(records, for_batch=True):
+        # Only detached, built-in scalars are attempted here. Leave objects
+        # (which may contain custom mappings) untouched until this succeeds.
+        try:
+            tables = ",\n".join(
+                "    " + json.dumps(name) + ": " + _encoded_flat_table(rows)
+                for name, rows in records.items()
+            )
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            # Fall through outside the handler. The full encoder determines
+            # error order and attaches the original path notes and context.
+            pass
+        else:
+            prefix = json.dumps({**payload, "records": {}}, indent=2, allow_nan=False).removesuffix(
+                '\n  "records": {}\n}'
+            )
+            suffix = '\n  "records": {\n' + tables + "\n  }\n}\n"
+            return prefix + suffix, suffix
+    return json.dumps(payload, indent=2, allow_nan=False) + "\n", None
+
+
+def _csv_layout_histories(objects):
+    """Use the union of plain telemetry keys for column discovery."""
+    if not _scalar_only_histories(objects):
+        return objects
+    merged = {}
+    for rows in objects.values():
+        for row in rows:
+            merged.update(row)
+    # Every standard scalar, node or face column is selected by key only.
+    # An extra column depends on its value type in *any* row, so keep the
+    # full history when extras or nonstandard fields could be present.
+    known = set(COLUMNS)
+    if any(key not in known and not key.startswith((NODE_PREFIX, "thermal_face.")) for key in merged):
+        return objects
+    return {"": (merged,)}
+
+
 def write_resource_artifacts(outdir, histories):
     root = Path(outdir)
     objects, records = _records_from_histories(histories)
@@ -450,20 +547,31 @@ def write_resource_artifacts(outdir, histories):
     if any(records.values()):
         payload["schema_version"] = 2
         payload["records"] = records
-    json_path.write_text(
-        json.dumps(payload, indent=2, allow_nan=False)
-        + "\n"
-    )
+    combined, suffix = _encoded_resource_json(payload)
+    json_path.write_text(combined)
+    if suffix is None and "records" in payload and _flat_record_tables(records, for_batch=False):
+        # Successful full encodings of immutable rows can still share the
+        # original top-level member, including large but valid integers.
+        start = combined.find('\n  "records": ')
+        if start >= 0:
+            suffix = combined[start:]
+    del combined
     csv_path = root / "spacecraft_resources.csv"
     with csv_path.open("w", newline="") as stream:
-        node_ids = sorted({node for rows in objects.values() for node in _node_ids(rows)})
-        fields = _node_fields(objects)
+        layout = _csv_layout_histories(objects)
+        node_ids = sorted({node for rows in layout.values() for node in _node_ids(rows)})
+        fields = _node_fields(layout)
         node_columns = [f"{NODE_PREFIX}{node}.{field}" for node in node_ids for field in fields]
-        faces = sorted({face for rows in objects.values() for face in _face_ids(rows)})
+        faces = sorted({face for rows in layout.values() for face in _face_ids(rows)})
         face_columns = [f"thermal_face.{face}.{field}" for face in faces for field in FACE_FIELDS]
-        writer = csv.DictWriter(stream, fieldnames=("object_id", *_columns(objects), *node_columns, *face_columns))
+        writer = csv.DictWriter(stream, fieldnames=("object_id", *_columns(layout), *node_columns, *face_columns))
         writer.writeheader()
         for oid, rows in objects.items():
+            if layout is not objects:
+                # Plain layouts have no raw link keys. Keep DictWriter's
+                # original strict field checks and scalar formatting.
+                writer.writerows({"object_id": oid, **row} for row in rows)
+                continue
             # Raw link fields are indexed by the separate link-flow ledger.
             # Keep the scalar CSV strict so unrelated new fields cannot vanish.
             writer.writerows(
@@ -473,12 +581,49 @@ def write_resource_artifacts(outdir, histories):
     result = {"spacecraft_resources_json": str(json_path), "spacecraft_resources_csv": str(csv_path)}
     if any(records.values()):
         records_path = root / "spacecraft_resource_records.json"
-        records_path.write_text(
-            json.dumps({"schema_version": 1, "semantics": "simulation_truth", "records": records}, indent=2, allow_nan=False)
-            + "\n"
-        )
+        header = {"schema_version": 1, "semantics": "simulation_truth"}
+        if suffix is None:
+            standalone = json.dumps({**header, "records": records}, indent=2, allow_nan=False) + "\n"
+        else:
+            prefix = json.dumps(header, indent=2, allow_nan=False).removesuffix("\n}")
+            standalone = prefix + "," + suffix
+        records_path.write_text(standalone)
         result["spacecraft_resource_records_json"] = str(records_path)
     return result
+
+
+def _thermal_key_rows(rows):
+    # Node and face discovery only needs the union of field names. Include
+    # fields appearing after initialization and preserve custom key behavior.
+    if len(rows) < 2:
+        return rows
+    keys = set()
+    for row in rows:
+        if not all(type(key) is str for key in row):
+            return rows
+        keys.update(row)
+    return (keys,)
+
+
+def _thermal_review_rows(objects, layouts, names, prefix, fields):
+    for oid, rows in objects.items():
+        # Only preformat the exact-string layouts built by _thermal_key_rows.
+        # A custom key can return an identifier with a user-defined __format__.
+        # Look up time_s first, then format each name as its row is consumed.
+        if layouts[oid] is rows:
+            for row in rows:
+                for name in names[oid]:
+                    yield (oid, row["time_s"], name, *(row.get(f"{prefix}{name}.{field}") for field in fields))
+            continue
+        # Construct each lookup string once per object. Missing values in
+        # earlier samples still bind as NULL in the complete rectangular table.
+        lookups = [
+            (name, tuple(f"{prefix}{name}.{field}" for field in fields))
+            for name in names[oid]
+        ]
+        for row in rows:
+            for name, keys in lookups:
+                yield (oid, row["time_s"], name, *map(row.get, keys))
 
 
 def insert_resource_review(conn, histories):
@@ -497,11 +642,12 @@ def insert_resource_review(conn, histories):
             ((oid, *map(row.get, columns)) for oid, rows in objects.items() for row in rows),
         )
 
+    layouts = {oid: _thermal_key_rows(rows) for oid, rows in objects.items()}
     for table, key, prefix, fields, identities in (
-        ("spacecraft_thermal_nodes", "node_id", NODE_PREFIX, _node_fields(objects), _node_ids),
+        ("spacecraft_thermal_nodes", "node_id", NODE_PREFIX, _node_fields(layouts), _node_ids),
         ("spacecraft_thermal_faces", "face_id", "thermal_face.", FACE_FIELDS, _face_ids),
     ):
-        names = {oid: identities(rows) for oid, rows in objects.items()}
+        names = {oid: identities(rows) for oid, rows in layouts.items()}
         if not any(names.values()):
             continue
         conn.execute(
@@ -511,8 +657,7 @@ def insert_resource_review(conn, histories):
         )
         conn.executemany(
             f"INSERT INTO {table} VALUES (" + ",".join("?" for _ in range(3 + len(fields))) + ")",
-            ((oid, row["time_s"], name, *(row.get(f"{prefix}{name}.{field}") for field in fields))
-             for oid, rows in objects.items() for row in rows for name in names[oid]),
+            _thermal_review_rows(objects, layouts, names, prefix, fields),
         )
     if any(records.values()):
         # Keep the additive family discoverable as one contract.  Empty
@@ -547,6 +692,32 @@ def resource_snapshot(histories, time_s):
     return result
 
 
+def _scalar_only_histories(objects):
+    """Check the live payload for any possible sparse record source."""
+    if type(objects) is not dict:
+        return False
+    from operator import is_
+
+    # Keep these prefixes in sync with _derive_resource_records. The
+    # retained scalar histories are mutable, so check every row on every
+    # call. Identical key objects can reuse the previous layout check.
+    prefixes = ("resource_load.", "resource_control.", "thermal_link.", "resource_link.")
+    layout = ()
+    for oid, rows in objects.items():
+        if type(oid) is not str or type(rows) not in (list, tuple):
+            return False
+        for row in rows:
+            if type(row) is not dict:
+                return False
+            if len(layout) != len(row) or not all(map(is_, layout, row)):
+                layout = tuple(row)
+                if any(type(key) is not str or key in _RECORD_FIELDS or key.startswith(prefixes) for key in layout):
+                    return False
+            if type(row.get("time_s")) is not float:
+                return False
+    return True
+
+
 def resource_records_snapshot(records, time_s, *, tolerance=1e-9):
     """Return sparse records associated with one exact simulation snapshot.
 
@@ -558,6 +729,14 @@ def resource_records_snapshot(records, time_s, *, tolerance=1e-9):
     if not isinstance(records, Mapping):
         return {}
     target = float(time_s)
+    # Completed runs pass a mutable wrapper even with no detached records.
+    # Recheck every row for nested records and legacy controls on each call,
+    # without copying and expanding an entire scalar history to return {}.
+    if (
+        type(records) is dict and len(records) == 1 and type(next(iter(records))) is str
+        and _scalar_only_histories(records.get("objects"))
+    ):
+        return {}
 
     def matching(rows):
         return [
@@ -590,13 +769,27 @@ class ResourceRecordIndex:
 
     def __init__(self):
         self.unordered = set()
+        self._recent = {}
         self.explicit = set()
         self.scalar = set()
         self.nested = False
 
     def observe_record(self, field, ledger, item):
-        if ledger and _finite_time(ledger[-1]["time_s"]) > _finite_time(item["time_s"]):
-            self.unordered.add(field)
+        if ledger:
+            previous = _finite_time(ledger[-1]["time_s"])
+            current = _finite_time(item["time_s"])
+            if previous > current:
+                self.unordered.add(field)
+            if field in self.unordered:
+                # Subintervals from a second vehicle can precede the first
+                # vehicle's endpoint. Track the suffix since the last new
+                # maximum. At the first inversion the prefix was ordered.
+                peak, earlier, count = self._recent.get(field, (previous, previous, 0))
+                if current > peak:
+                    peak, earlier, count = current, peak, 0
+                self._recent[field] = peak, earlier, count + 1
+        elif field in self.unordered:
+            self._recent.pop(field, None)
         self.explicit.add((str(item["object_id"]), field))
 
     def observe_scalars(self, object_id, row):
@@ -621,6 +814,13 @@ class ResourceRecordIndex:
                 first = bisect_left(rows, math.nextafter(time_s - tolerance, -math.inf), key=_record_time)
                 last = bisect_left(rows, math.nextafter(time_s + tolerance, math.inf), key=_record_time)
                 rows = rows[first:last]
+            elif name in self._recent and type(time_s) is float and type(tolerance) is float:
+                # Everything before this suffix is at or below earlier.
+                # Retention may delete rows, so count can only overestimate
+                # the remaining suffix. Older queries still scan all rows.
+                _, earlier, count = self._recent[name]
+                if time_s > earlier and abs(earlier - time_s) > tolerance:
+                    rows = rows[-count:]
             hits = [row for row in rows if abs(_record_time(row) - time_s) <= tolerance]
             if hits:
                 selected[name] = hits

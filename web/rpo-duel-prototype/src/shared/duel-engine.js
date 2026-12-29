@@ -60,7 +60,7 @@ export function createDuelRound({ pairSeed, rules = DUEL_PROTOTYPE_RULES } = {})
     const rel = relativeRicState(sim.target, sim.chaser);
     const rangeKm = norm([rel.r_km, rel.i_km, rel.c_km]);
     closestRangeKm = Math.min(closestRangeKm, rangeKm);
-    if (force || sim.tick % cfg.history_stride_ticks === 0) {
+    if ((force || sim.tick % cfg.history_stride_ticks === 0) && history.at(-1)?.tick !== sim.tick) {
       history.push({
         tick: sim.tick,
         time_s: metric(sim.time_s),

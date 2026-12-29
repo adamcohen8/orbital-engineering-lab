@@ -59,6 +59,29 @@ def test_rollout_collectors_stop_before_post_terminal_steps():
     assert batch_multi.truncated_by_agent["agent"][-1]
 
 
+def test_sparse_rollout_info_preserves_terminal_step_indices():
+    class AutoReset(_ShortVectorEnv):
+        auto_reset = True
+
+        def step(self, actions):
+            *values, info = super().step(actions)
+            if self.steps == 2:
+                info["final_observation"] = [23]
+            return (*values, info)
+
+    class Episode(_ShortMultiAgentEnv):
+        def step(self, actions):
+            *values, info = super().step(actions)
+            if self.steps == 2:
+                info["agent"]["termination_reason"] = "timeout"
+            return (*values, info)
+
+    batch = collect_vector_rollout(AutoReset(), policy_fn=np.zeros_like, horizon=3)
+    assert batch.infos["final_observation"] == [[None], [23], [None]]
+    multi = collect_multi_agent_rollout(Episode(), policy_fns_by_agent={"agent": np.zeros_like}, horizon=3)
+    assert multi.infos_by_agent["agent"]["termination_reason"] == [None, "timeout"]
+
+
 class _FixedMutationPolicy(LinearPolicy):
     direction: float = 1.0
 

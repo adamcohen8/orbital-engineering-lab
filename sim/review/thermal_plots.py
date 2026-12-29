@@ -9,6 +9,7 @@ retained review rows or an explicitly supplied, synthetic face-layout fixture.
 from __future__ import annotations
 
 import json
+from bisect import bisect_left
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -408,7 +409,26 @@ def _nearest_temperature(histories: Mapping[str, list[tuple[float, float]]], com
     values = histories.get(component) or []
     if not values:
         return None
-    return min(values, key=lambda item: abs(item[0] - time_s))[1]
+    # The renderer stably sorts finite samples by time. The first sample
+    # on the right wins only if strictly nearer than every earlier sample.
+    right = bisect_left(values, (time_s,))
+    if right == 0:
+        return values[0][1]
+    left = right - 1
+    distance = abs(values[left][0] - time_s)
+    if right < len(values) and abs(values[right][0] - time_s) < distance:
+        return values[right][1]
+
+    # Distances decrease toward the query on the left. Find the first
+    # minimum, including duplicates and ties from rounded subtraction.
+    lo = 0
+    while lo < left:
+        mid = (lo + left) // 2
+        if abs(values[mid][0] - time_s) > distance:
+            lo = mid + 1
+        else:
+            left = mid
+    return values[lo][1]
 
 
 def draw_thermal_temperature_activity(plt: Any, result: Any, spec: Any) -> Any:

@@ -112,11 +112,16 @@ def _validate(name, value, products):
                 _text(x)
     elif name in ("trials", "experiments"):
         _ids(value)
+        concept_ids = None
         for r in value:
             fields = "id state seed cost reason"
             if name == "trials":
                 fields += " concept"
-                if r["concept"] not in _ids(products["concepts"]):
+                concept = r["concept"]
+                # Every trial in this product refers to the same revision of the concepts.
+                if concept_ids is None:
+                    concept_ids = _ids(products["concepts"])
+                if concept not in concept_ids:
                     raise ValueError("Unknown concept")
             _exact(r, fields)
             if r["state"] not in ("planned", "failed", "abandoned", "complete", "interrupted"):

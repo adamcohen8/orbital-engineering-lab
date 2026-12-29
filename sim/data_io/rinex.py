@@ -55,6 +55,7 @@ def parse_rinex(raw: str) -> RinexDocument:
         raise DataIOError("Missing or oversized RINEX header.")
     header = tuple(lines[: end + 1])
     types, counts, time_scale = {}, {}, None
+    pending_system = None
     for line in header:
         label = line[60:].strip()
         if label == "SYS / # / OBS TYPES":
@@ -64,10 +65,18 @@ def parse_rinex(raw: str) -> RinexDocument:
                     raise DataIOError("Duplicate RINEX observation-type declaration.")
                 counts[system] = int(line[3:6])
                 types[system] = []
-            if system not in types:
+                pending_system = system
+            elif system == " ":
+                # Continuation rows can leave the system and count columns blank.
+                system = pending_system
+            if not system or system != pending_system:
                 raise DataIOError("Observation-type continuation without declaration.")
             types[system].extend(line[i : i + 3] for i in range(7, 59, 4) if line[i : i + 3].strip())
+            if len(types[system]) >= counts[system]:
+                pending_system = None
         if label == "TIME OF FIRST OBS" and line[48:51].strip():
+            if time_scale is not None and time_scale != line[48:51].strip():
+                raise DataIOError("Conflicting RINEX observation time systems.")
             time_scale = line[48:51].strip()
     if any(len(types[s]) != n or len(set(types[s])) != n for s, n in counts.items()):
         raise DataIOError("RINEX observation type counts disagree.")

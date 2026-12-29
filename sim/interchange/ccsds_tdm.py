@@ -7,15 +7,19 @@ import math
 import re
 import tempfile
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Mapping
 
+from sim.data_io.common import join_kvn_lines
+from sim.data_io.contracts import DataIOError
 from sim.frame_time import TimeScale, parse_epoch
 from sim.utils.io import SafeReadError, SafeReadLimitError, read_regular_file_nofollow
 
 CCSDS_TDM_PROFILE = "oel.ccsds-tdm-kvn.v0.1"
 MAX_TDM_BYTES = 16 * 1024 * 1024
 MAX_TDM_LINES = 250_000
+_MAX_LINE_LENGTH = 254
 MAX_TDM_SEGMENTS = 10_000
 MAX_TDM_RECORDS = 1_000_000
 
@@ -148,6 +152,25 @@ def _epoch_tai_seconds(text: str, *, field: str) -> float:
         raise CcsdsTdmError(f"{field} must be a valid UTC calendar or ordinal epoch.") from exc
 
 
+def _exact_number(token: str, *, field: str) -> Decimal:
+    try:
+        return Decimal(token)
+    except InvalidOperation as exc:
+        raise CcsdsTdmError(f"{field} is outside the supported numeric range.") from exc
+
+
+def _check_measurement_rounding(key: str, token: str, numeric: float, *, field: str, azel: bool) -> None:
+    # Check source digits before either TDM reader loses them to binary64.
+    if numeric == 0.0 and not _exact_number(token, field=field).is_zero():
+        raise CcsdsTdmError(f"{field} measurement underflows to zero.")
+    if not azel:
+        return
+    if key == "ANGLE_1" and numeric == -180.0 and _exact_number(token, field=field) < -180:
+        raise CcsdsTdmError(f"{field} must lie within [-180, 360) deg.")
+    if key == "ANGLE_2" and abs(numeric) == 90.0 and not -90 <= _exact_number(token, field=field) <= 90:
+        raise CcsdsTdmError(f"{field} must lie within [-90, 90] deg.")
+
+
 def _validate_segment(
     metadata: Mapping[str, str],
     observations: tuple[TdmObservation, ...],
@@ -219,11 +242,10 @@ def _validate_segment(
             raise CcsdsTdmError(f"segment {segment_index}: range records require explicit RANGE_UNITS = km.")
         if metadata.get("RANGE_MODE", "").upper() != "ONE_WAY":
             raise CcsdsTdmError(f"segment {segment_index}: range records require RANGE_MODE = ONE_WAY.")
-        try:
-            modulus = float(metadata.get("RANGE_MODULUS", "nan"))
-        except ValueError as exc:
-            raise CcsdsTdmError(f"segment {segment_index}: RANGE_MODULUS must be numeric.") from exc
-        if not math.isfinite(modulus) or modulus != 0.0:
+        modulus = metadata.get("RANGE_MODULUS")
+        if modulus is not None and not _NUMBER.fullmatch(modulus):
+            raise CcsdsTdmError(f"segment {segment_index}: RANGE_MODULUS must be numeric.")
+        if modulus is None or not _exact_number(modulus, field=f"segment {segment_index} RANGE_MODULUS").is_zero():
             raise CcsdsTdmError(
                 f"segment {segment_index}: ambiguous range is unsupported; RANGE_MODULUS must be 0."
             )
@@ -269,6 +291,26 @@ def _validate_segment(
             raise CcsdsTdmError(f"segment {segment_index}: RANGE must be nonnegative.")
 
 
+def _validate_tdm_lines(lines: list[str]) -> None:
+    if len(lines) > MAX_TDM_LINES:
+        raise CcsdsTdmError(f"TDM KVN input exceeds the {MAX_TDM_LINES}-line limit.")
+    for line_number, raw_line in enumerate(lines, start=1):
+        raw_line = raw_line.rstrip("\r\n")
+        if not raw_line.isascii():
+            # ``str.isascii`` avoids allocating an encoded copy for every
+            # valid line.  Keep the exception chain for the rejecting path so
+            # callers still receive the same bounded-profile failure.
+            try:
+                raw_line.encode("ascii")
+            except UnicodeEncodeError as exc:
+                raise CcsdsTdmError(f"line {line_number}: TDM KVN requires printable ASCII text.") from exc
+            raise AssertionError("non-ASCII text unexpectedly encoded as ASCII")
+        if "\t" in raw_line or len(raw_line) > _MAX_LINE_LENGTH:
+            raise CcsdsTdmError(f"line {line_number}: TDM lines must be tab-free and at most {_MAX_LINE_LENGTH} characters.")
+        if not raw_line.isprintable():
+            raise CcsdsTdmError(f"line {line_number}: TDM KVN requires printable ASCII text.")
+
+
 def parse_tdm_kvn(text: str, *, source_sha256: str | None = None) -> TdmMessage:
     """Parse strict CCSDS TDM 2.0 KVN into OEL's bounded public profile."""
 
@@ -280,21 +322,10 @@ def parse_tdm_kvn(text: str, *, source_sha256: str | None = None) -> TdmMessage:
     computed_source_sha256 = hashlib.sha256(encoded).hexdigest()
     if source_sha256 is not None and source_sha256 != computed_source_sha256:
         raise CcsdsTdmError("Supplied source_sha256 does not match the TDM KVN text.")
-    lines = text.splitlines()
-    if len(lines) > MAX_TDM_LINES:
-        raise CcsdsTdmError(f"TDM KVN input exceeds the {MAX_TDM_LINES}-line limit.")
-    for line_number, raw_line in enumerate(lines, start=1):
-        if not raw_line.isascii():
-            # ``str.isascii`` avoids allocating an encoded copy for every
-            # valid line.  Keep the exception chain for the rejecting path so
-            # callers still receive the same bounded-profile failure.
-            try:
-                raw_line.encode("ascii")
-            except UnicodeEncodeError as exc:
-                raise CcsdsTdmError(f"line {line_number}: TDM KVN requires printable ASCII text.") from exc
-            raise AssertionError("non-ASCII text unexpectedly encoded as ASCII")
-        if "\t" in raw_line or len(raw_line) > 254:
-            raise CcsdsTdmError(f"line {line_number}: TDM lines must be tab-free and at most 254 characters.")
+    # Keep separators until validated. splitlines() also recognizes controls
+    # and Unicode separators that can turn comment text into observations.
+    lines = text.splitlines(keepends=True)
+    _validate_tdm_lines(lines)
 
     header_values: dict[str, str] = {}
     header_comments: list[str] = []
@@ -402,6 +433,7 @@ def parse_tdm_kvn(text: str, *, source_sha256: str | None = None) -> TdmMessage:
             numeric = float(parts[1])
             if not math.isfinite(numeric):
                 raise CcsdsTdmError(f"line {line_number}: measurement must be finite.")
+            _check_measurement_rounding(key, parts[1], numeric, field=f"line {line_number}: {key}", azel=True)
             epoch_tai_seconds = _epoch_tai_seconds(parts[0], field=f"line {line_number} timetag")
             observations.append(TdmObservation(key, parts[0], numeric, epoch_tai_seconds))
             record_count += 1
@@ -458,7 +490,16 @@ def read_tdm_kvn(path: str | Path, *, max_bytes: int = MAX_TDM_BYTES) -> TdmMess
 
 
 def _format_number(value: float) -> str:
-    return format(float(value), ".16g")
+    # Preserve existing canonical identities where 16 digits suffice.
+    number = float(value)
+    text = format(number, ".16g")
+    return text if float(text) == number else format(number, ".17g")
+
+
+def _format_tdm_assignment(key: str, value: str) -> str:
+    # Keep canonical spaces unless they would make a valid record too long.
+    line = f"{key} = {value}"
+    return line if len(line) <= _MAX_LINE_LENGTH else f"{key}={value}"
 
 
 def serialize_tdm_kvn(message: TdmMessage) -> str:
@@ -468,18 +509,18 @@ def serialize_tdm_kvn(message: TdmMessage) -> str:
     lines.extend(
         (
             f"CREATION_DATE = {message.header.creation_date}",
-            f"ORIGINATOR = {message.header.originator}",
+            _format_tdm_assignment("ORIGINATOR", message.header.originator),
         )
     )
     if message.header.message_id is not None:
-        lines.append(f"MESSAGE_ID = {message.header.message_id}")
+        lines.append(_format_tdm_assignment("MESSAGE_ID", message.header.message_id))
     for segment in message.segments:
         lines.extend(("", "META_START"))
         lines.extend("COMMENT" if not item else f"COMMENT {item}" for item in segment.metadata_comments)
         values = dict(segment.metadata.values)
         for key in _METADATA_ORDER:
             if key in values:
-                lines.append(f"{key} = {values.pop(key)}")
+                lines.append(_format_tdm_assignment(key, values.pop(key)))
         if values:
             raise CcsdsTdmError(f"Cannot serialize unsupported metadata keys {sorted(values)}.")
         lines.extend(("META_STOP", "DATA_START"))
@@ -487,7 +528,15 @@ def serialize_tdm_kvn(message: TdmMessage) -> str:
         for observation in segment.observations:
             lines.append(f"{observation.keyword} = {observation.epoch_utc} {_format_number(observation.value)}")
         lines.append("DATA_STOP")
-    return "\n".join(lines) + "\n"
+    try:
+        text = join_kvn_lines(lines)
+    except DataIOError as exc:
+        raise CcsdsTdmError(str(exc)) from exc
+    _validate_tdm_lines(lines)
+    # After printable ASCII validation the character and byte counts agree.
+    if len(text) > MAX_TDM_BYTES:
+        raise CcsdsTdmError(f"TDM KVN output exceeds the {MAX_TDM_BYTES}-byte limit.")
+    return text
 
 
 def validate_tdm(message: TdmMessage) -> None:
@@ -496,10 +545,16 @@ def validate_tdm(message: TdmMessage) -> None:
     _epoch_tai_seconds(message.header.creation_date, field="CREATION_DATE")
     if not message.header.originator.strip():
         raise CcsdsTdmError("ORIGINATOR must be non-empty.")
+    if message.header.message_id is not None and not message.header.message_id.strip():
+        raise CcsdsTdmError("MESSAGE_ID must be non-empty when supplied.")
     if not message.segments:
         raise CcsdsTdmError("TDM requires at least one segment.")
+    if len(message.segments) > MAX_TDM_SEGMENTS:
+        raise CcsdsTdmError(f"TDM exceeds the {MAX_TDM_SEGMENTS}-segment limit.")
     seen_observations: set[tuple[str, str, str, float]] = set()
     for index, segment in enumerate(message.segments):
+        if any(not str(value).strip() for value in segment.metadata.values.values()):
+            raise CcsdsTdmError(f"segment {index}: TDM metadata values must be non-empty.")
         _validate_segment(dict(segment.metadata.values), segment.observations, segment_index=index)
         for observation in segment.observations:
             # Parsing already cached this epoch, and _validate_segment above

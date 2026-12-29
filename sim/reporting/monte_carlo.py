@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,6 +14,45 @@ from sim.analysis.orbital_delivery import aggregate_orbital_delivery_runs
 from sim.config import SimulationScenarioConfig
 from sim.execution.metrics import normalize_study_metric_specs
 from sim.utils.io import write_json
+
+
+def _metric_gate_summary(run_details: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    from sim.execution.monte_carlo_support import quantile_stats, safe_float
+
+    metric_gate_summary: dict[str, dict[str, Any]] = {}
+    metric_gate_names = sorted(
+        {
+            str(result.get("name"))
+            for detail in run_details
+            for result in list(detail.get("metric_gate_results", []) or [])
+            if str(result.get("name", "") or "")
+        }
+    )
+    if not metric_gate_names:
+        return metric_gate_summary
+
+    # Discover names as before, then index results once in run and gate order.
+    # Repeated names contribute separate samples, with metadata from the first.
+    grouped: dict[str, list[dict[str, Any]]] = {name: [] for name in metric_gate_names}
+    for detail in run_details:
+        for raw in list(detail.get("metric_gate_results", []) or []):
+            result = raw if type(raw) is dict else dict(raw or {})
+            group = grouped.get(str(result.get("name")))
+            if group is not None:
+                group.append(result)
+
+    for name, results in grouped.items():
+        actual_values = [safe_float(result.get("actual")) for result in results]
+        metric_gate_summary[name] = {
+            "metric": str(results[0].get("metric", "")) if results else "",
+            "op": str(results[0].get("op", "")) if results else "",
+            "value": results[0].get("value") if results else None,
+            "pass_rate": float(np.mean([1.0 if bool(result.get("pass", False)) else 0.0 for result in results]))
+            if results
+            else float("nan"),
+            "actual_stats": quantile_stats(actual_values, (50.0, 90.0, 95.0, 99.0)),
+        }
+    return metric_gate_summary
 
 
 def _study_metric_summary(run_details: list[dict[str, Any]], specs: list[dict[str, str]]) -> dict[str, dict[str, Any]]:
@@ -39,7 +79,7 @@ def _study_metric_summary(run_details: list[dict[str, Any]], specs: list[dict[st
                 category = str(value).lower()
             elif isinstance(value, (int, float, np.integer, np.floating)):
                 number = float(value)
-                if not np.isfinite(number):
+                if not math.isfinite(number):
                     continue
                 numeric.append(number)
                 available += 1
@@ -91,10 +131,22 @@ def _comparison_summary(
         return None
     bundle = next(bundle for bundle in cfg.monte_carlo.bundles if bundle.name == comparison.bundle)
     labels = [option.label for option in bundle.options]
-    grouped = {
-        label: [detail for detail in run_details if dict(detail.get("comparison", {}) or {}).get("option") == label]
-        for label in labels
-    }
+    # Campaign rows have plain string labels. Keep the configured order and
+    # empty options while assigning rows in their original order in one pass.
+    grouped: dict[str, list[dict[str, Any]]] = {label: [] for label in labels}
+    for detail in run_details:
+        row = detail.get("comparison") if type(detail) is dict else None
+        if type(row) is not dict or type(row.get("option")) is not str:
+            # Other callers may supply mapping-like rows or even unhashable
+            # options. Preserve dict conversion and equality matching for them.
+            grouped = {
+                label: [d for d in run_details if dict(d.get("comparison", {}) or {}).get("option") == label]
+                for label in labels
+            }
+            break
+        group = grouped.get(row["option"])
+        if group is not None:
+            group.append(detail)
     options = {
         label: {
             "run_count": len(group),
@@ -197,7 +249,7 @@ def build_monte_carlo_report_payload(
         thrust_stats = dict(summary.get("thrust_stats", {}) or {})
         for oid, thrust in thrust_stats.items():
             thrust_dict = dict(thrust or {})
-            dv_by_object.setdefault(str(oid), []).append(float(thrust_dict.get("total_dv_m_s", 0.0)))
+            dv_by_object.setdefault(str(oid), []).append(safe_float(thrust_dict.get("total_dv_m_s")))
             burn_samples_by_object.setdefault(str(oid), []).append(float(thrust_dict.get("burn_samples", 0.0)))
         actuator_summary = dict(summary.get("actuator_diagnostics_summary", {}) or {})
         for oid, raw_diag in actuator_summary.items():
@@ -363,32 +415,7 @@ def build_monte_carlo_report_payload(
     aggregate_stats["p_catastrophic_outcome"] = p_catastrophic_outcome
     aggregate_stats["p_exceed_dv_budget"] = p_exceed_dv_budget
     aggregate_stats["p_exceed_time_budget"] = p_exceed_time_budget
-    metric_gate_summary: dict[str, dict[str, Any]] = {}
-    metric_gate_names = sorted(
-        {
-            str(result.get("name"))
-            for detail in run_details
-            for result in list(detail.get("metric_gate_results", []) or [])
-            if str(result.get("name", "") or "")
-        }
-    )
-    for name in metric_gate_names:
-        results = [
-            dict(result or {})
-            for detail in run_details
-            for result in list(detail.get("metric_gate_results", []) or [])
-            if str(dict(result or {}).get("name")) == name
-        ]
-        actual_values = [safe_float(result.get("actual")) for result in results]
-        metric_gate_summary[name] = {
-            "metric": str(results[0].get("metric", "")) if results else "",
-            "op": str(results[0].get("op", "")) if results else "",
-            "value": results[0].get("value") if results else None,
-            "pass_rate": float(np.mean([1.0 if bool(result.get("pass", False)) else 0.0 for result in results]))
-            if results
-            else float("nan"),
-            "actual_stats": quantile_stats(actual_values, (50.0, 90.0, 95.0, 99.0)),
-        }
+    metric_gate_summary = _metric_gate_summary(run_details)
     if metric_gate_summary:
         aggregate_stats["metric_gate_summary"] = metric_gate_summary
     metric_specs = normalize_study_metric_specs(cfg.analysis.metrics)
@@ -409,11 +436,15 @@ def build_monte_carlo_report_payload(
             )
 
     cfg_json = json.dumps(root, sort_keys=True, separators=(",", ":"))
+    # Linked bundle options can own the run seed as well as standalone variations.
+    varies_metadata_seed = varies_metadata_seed or any(
+        "metadata.seed" in (detail.get("sampled_parameters") or {}) for detail in run_details
+    )
     seed_semantics = {
         "base_seed": int(cfg.monte_carlo.base_seed),
         "metadata_seed_varied": bool(varies_metadata_seed),
         "per_run_seed_rule": (
-            "metadata.seed is sampled by the configured monte_carlo variation."
+            "metadata.seed is sampled by the configured Monte Carlo design."
             if varies_metadata_seed
             else (
                 "metadata.seed = monte_carlo.base_seed + paired replicate; model options share the seed."
@@ -447,7 +478,7 @@ def build_monte_carlo_report_payload(
         }
         for row in sensitivity_rankings[:5]
     ]
-    unique_seeds = len(set(int(safe_float(d.get("seed"), default=-1)) for d in run_details))
+    unique_seeds = len({int(d["seed"]) for d in run_details if d.get("seed") is not None})
     finite_ca_rate = float(np.mean(np.isfinite(ca_arr_full))) if ca_arr_full.size else float("nan")
     analysis_confidence = {
         "runs_executed": int(len(run_details)),
@@ -628,8 +659,24 @@ def write_monte_carlo_report_artifacts(
         metrics_path = outdir / "master_monte_carlo_study_metrics.csv"
         names = list(dict.fromkeys(str(spec["name"]) for spec in metric_specs))
         comparison_columns = ["comparison_bundle", "comparison_option", "replicate", "paired"] if cfg.monte_carlo.comparison else []
+        metadata = ["iteration", "pass", "sampled_parameters", *comparison_columns]
+        # Reserve every declared name before assigning aliases so a later
+        # metric named e.g. "metric.pass" keeps its original column.
+        columns = {name: name for name in names}
+        reserved = set(metadata).union(names)
+        for name in metadata:
+            if name in columns:
+                column = f"metric.{name}"
+                suffix = 2
+                while column in reserved:
+                    column = f"metric.{name}.{suffix}"
+                    suffix += 1
+                columns[name] = column
+                reserved.add(column)
+        if any(name != column for name, column in columns.items()):
+            agg.setdefault("study_metrics", {})["csv_columns"] = columns
         with metrics_path.open("w", encoding="utf-8", newline="") as stream:
-            writer = csv.DictWriter(stream, fieldnames=["iteration", "pass", "sampled_parameters", *comparison_columns, *names])
+            writer = csv.DictWriter(stream, fieldnames=[*metadata, *columns.values()])
             writer.writeheader()
             for detail in run_details:
                 row: dict[str, Any] = {
@@ -645,11 +692,12 @@ def write_monte_carlo_report_artifacts(
                         "replicate": comparison.get("replicate"),
                         "paired": comparison.get("paired"),
                     })
-                for name in names:
-                    value = dict(detail.get("metrics", {}) or {}).get(name)
+                metrics = dict(detail.get("metrics", {}) or {})
+                for name, column in columns.items():
+                    value = metrics.get(name)
                     if isinstance(value, (float, np.floating)) and not np.isfinite(float(value)):
                         value = None
-                    row[name] = (
+                    row[column] = (
                         json.dumps(value, sort_keys=True) if isinstance(value, (dict, list, tuple)) else value
                     )
                 writer.writerow(row)

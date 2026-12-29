@@ -82,6 +82,41 @@ def test_validate_pooled_requires_target_properties_for_lageos2(tmp_path: Path) 
         )
 
 
+@pytest.mark.parametrize("file_source", [False, True])
+def test_precision_center_of_mass_has_independent_source(tmp_path, monkeypatch, file_source):
+    import hashlib
+
+    from sim.pro_slr_od import precision_fit
+
+    problem = SimpleNamespace(object_id="LAGEOS-1", crd_sha256="a" * 64)
+    sources = {
+        "problem": _source(tmp_path, "problem.json", {}),
+        "earth_orientation": _source(tmp_path, "eop.txt", "eop"),
+        "gravity": _source(tmp_path, "gravity.txt", "gravity"),
+    }
+    settings = {"problem": "problem", "precision": {"apply_station_tides": False}}
+    row = {"station_id": "ABCD", "time_jd_utc": 2460000.5, "correction_flags": {}}
+    monkeypatch.setattr(od_laser, "_load_slr_problem", lambda *_: problem)
+    monkeypatch.setattr(precision_fit.pooled, "_observations", lambda _: ([dict(row)], []))
+    monkeypatch.setattr(precision_fit, "fit_precision_slr_gls", lambda _, **kw: {"rows": kw["rows"]})
+    monkeypatch.setattr(precision_fit, "write_precision_fit", lambda _, path: path)
+    for index, offset in enumerate((-2.5e-7, 1.5e-7)):
+        offsets = {"ABCD": offset}
+        if file_source:
+            source = _source(tmp_path, "offsets.json", {"offsets_km": offsets, "version": 1})
+            sources["center_of_mass"] = source
+            expected = hashlib.sha256(source.read_bytes()).hexdigest()
+        else:
+            settings["center_of_mass_offsets_km"] = offsets
+            expected = od_laser._digest_mapping(offsets)
+        result, _ = od_laser._run_slr("slr_precision", settings, sources, tmp_path / str(index))
+        corrections = result["rows"][0]["corrections"]
+        assert corrections["center_of_mass"]["source_sha256"] == expected
+        assert corrections["center_of_mass"]["one_way_equivalent_km"] == offset
+        assert corrections["troposphere"]["source_sha256"] == problem.crd_sha256
+        assert result["precision_rows_policy"]["crd_sha256"] == problem.crd_sha256
+
+
 def test_validate_precision_binds_resources_and_rejects_free_settings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

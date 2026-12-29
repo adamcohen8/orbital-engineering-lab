@@ -209,7 +209,7 @@ def workflow_routes(tool_ids: Iterable[str]) -> dict:
                         "Discover exact profiles and optional dependencies with oel io formats.",
                         "Object import and materialization do not execute scenarios or replay source histories.",
                         "Export uses saved review evidence; serializers do not propagate or fit an orbit.",
-                        "Review-to-OGP/TLE fitting is a separate Pro tracking_od operation.",
+                        "Use oel io fit-review for a separate local OGP fit from saved review data. Supply a template, a fit cutoff, holdout samples and RMS limits.",
                     ],
                 },
                 {
@@ -224,7 +224,7 @@ def workflow_routes(tool_ids: Iterable[str]) -> dict:
                     "boundaries": [
                         "Disabled by default; requires full-state observations and positive-definite covariance.",
                         "Use ordinary scenario validation/run and review-query routes when registered and authorized.",
-                        "This is separate from flight-software navigation and Pro sequential/continuous tracking OD.",
+                        "This is separate from flight-software navigation and sequential/continuous tracking OD.",
                     ],
                 },
             ],

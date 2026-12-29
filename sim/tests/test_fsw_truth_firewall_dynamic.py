@@ -220,6 +220,32 @@ def test_runtime_checks_publicly_enqueued_open_kind_at_point_of_use() -> None:
         runtime.prepare_interval(truth, start_time_ns=0)
 
 
+def test_gyro_only_navigation_preserves_body_rate_in_belief_without_quaternion() -> None:
+    inertial = FrameId("OEL/ECI/J2000", "frames-v1")
+    runtime = SatelliteFlightSoftwareRuntime(
+        satellite_id="satellite",
+        stack=PassiveFlightSoftwareStack(
+            PassiveStackConfig("satellite", ideal_navigation=True, inertial_frame=inertial, body_frame=BODY_FRAME)
+        ),
+        devices=(),
+        hardware={},
+        inertial_frame=inertial,
+        body_frame=BODY_FRAME,
+        task_period_ns=1_000_000_000,
+    )
+    truth = StateTruth(
+        np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]),
+        np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3), 100.0, 0.0,
+    )
+    rates = (0.1, -0.2, 0.3)
+    runtime.enqueue(runtime._measurement_input("gyro", GyroMeasurement(rates), runtime.clock_tag(0), BODY_FRAME))
+    runtime._invoke(truth, 0, world_truth=None, sample_sensors=False, release_reasons=("task",))
+    belief = runtime.onboard_state_vector()
+    assert belief is not None and belief.shape == (13,)
+    assert np.isnan(belief[:10]).all()
+    np.testing.assert_allclose(belief[10:], rates)
+
+
 def test_zero_error_measured_sensor_fast_path_preserves_packets_and_queue() -> None:
     truth = StateTruth(
         np.array([7000.0, 12.0, -4.0]),
@@ -247,6 +273,14 @@ def test_zero_error_measured_sensor_fast_path_preserves_packets_and_queue() -> N
             sensor_error=sensor_error,
         )
 
+    runtime = make_runtime()
+    coincident = runtime._relative_observation_event("target", truth, truth.copy(), runtime.clock_tag(0)).payload.payload
+    assert coincident.target_track_id == "target"
+    assert coincident.range_m == 0.0
+    assert coincident.los_unit is None
+    assert coincident.range_rate_m_s is None
+    assert coincident.angular_rate_rad_s is None
+
     optimized = make_runtime()
     reference = make_runtime(
         {
@@ -264,3 +298,34 @@ def test_zero_error_measured_sensor_fast_path_preserves_packets_and_queue() -> N
         reference.inputs.snapshot_state()
     )
     assert optimized._sensor_rng.bit_generator.state == reference._sensor_rng.bit_generator.state
+
+
+def test_target_dropout_uses_separate_reproducible_random_stream() -> None:
+    from sim.knowledge.object_tracking import KnowledgeConditionConfig
+
+    inertial = FrameId("OEL/ECI/J2000", "frames-v1")
+    body = FrameId("OEL/BODY/satellite", "frames-v1")
+
+    def make_runtime() -> SatelliteFlightSoftwareRuntime:
+        return SatelliteFlightSoftwareRuntime(
+            satellite_id="satellite",
+            stack=PassiveFlightSoftwareStack(
+                PassiveStackConfig(satellite_id="satellite", inertial_frame=inertial, body_frame=body)
+            ),
+            devices=(),
+            hardware={},
+            inertial_frame=inertial,
+            body_frame=body,
+            task_period_ns=1_000_000_000,
+            ideal_navigation=False,
+            sensor_seed=2501,
+            sensor_conditions=KnowledgeConditionConfig(dropout_prob=0.5),
+        )
+
+    runtime = make_runtime()
+    replay = make_runtime()
+    noise = runtime._sensor_rng.random(8)
+    drops = runtime._target_access.rng.random(8)
+    np.testing.assert_array_equal(noise, np.random.default_rng(2501).random(8))
+    np.testing.assert_array_equal(drops, replay._target_access.rng.random(8))
+    assert not np.array_equal(noise, drops)

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from math import exp, expm1, log1p
 
 import numpy as np
 
@@ -52,6 +53,23 @@ def _validate_nonnegative_config_values(
         raise ValueError(f"{name} must contain non-negative values.")
 
 
+def _wheel_speed_after_drag(
+    speed: float, motor: float, dry: float, viscous: float, inertia: float, dt: float
+) -> float:
+    """Reference solution for a held motor torque, splitting at a dry-friction stop."""
+    drive = motor - dry
+    if dry != 0.0 and speed * drive < 0.0:
+        stop = -inertia * speed / drive if viscous == 0.0 else log1p(-viscous * speed / drive) / viscous * inertia
+        if stop <= dt:
+            dt -= stop
+            speed = 0.0
+            drive = motor - min(max(motor, -abs(dry)), abs(dry))
+    if viscous == 0.0:
+        return speed + dt * (drive / inertia)
+    exponent = -viscous * dt / inertia
+    return speed * exp(exponent) - drive * (expm1(exponent) / viscous)
+
+
 @dataclass(frozen=True)
 class ReactionWheelLimits:
     max_torque_nm: np.ndarray
@@ -93,8 +111,8 @@ class ThrusterPulseLimits:
     pulse_quantum_s: float = 0.02
 
     def __post_init__(self) -> None:
-        _validate_config_values(self.max_torque_nm, "max_torque_nm", allow_positive_inf=True)
-        _validate_config_values(self.pulse_quantum_s, "pulse_quantum_s")
+        _validate_nonnegative_config_values(self.max_torque_nm, "max_torque_nm", allow_positive_inf=True)
+        _validate_nonnegative_config_values(self.pulse_quantum_s, "pulse_quantum_s")
 
 
 @dataclass(frozen=True)
@@ -364,7 +382,7 @@ class AttitudeActuator(Actuator):
             self.wheel_momentum_wheels_nms = h_next
         else:
             # First-order wheel motor torque lag.
-            if dt_s <= 0.0 or torque_tau_s <= 0.0:
+            if torque_tau_s <= 0.0:
                 tau_motor = tau_cmd
             else:
                 alpha = float(np.clip(dt_s / torque_tau_s, 0.0, 1.0))
@@ -374,7 +392,8 @@ class AttitudeActuator(Actuator):
 
             # Friction torque opposes wheel spin and reduces achievable wheel acceleration.
             omega = np.array(self.wheel_speed_rad_s, dtype=float)
-            tau_fric = viscous_nms * omega + coulomb_nm * np.sign(omega)
+            dry = np.where(omega == 0.0, np.clip(tau_motor_eff, -coulomb_nm, coulomb_nm), coulomb_nm * np.sign(omega))
+            tau_fric = viscous_nms * omega + dry
             tau_net = tau_motor_eff - tau_fric
 
             # Block outward torque only at an existing limit. An unsaturated
@@ -385,7 +404,12 @@ class AttitudeActuator(Actuator):
             saturated = sat_hi | sat_lo
             tau_net[saturated] = 0.0
             tau_motor_eff[saturated] = tau_fric[saturated]
-            omega_next = omega + dt_s * (tau_net / j_kg_m2)
+            omega_next = omega.copy()
+            if dt_s > 0.0:
+                for i in np.flatnonzero(tau_net):
+                    omega_next[i] = _wheel_speed_after_drag(
+                        omega[i], tau_motor_eff[i], dry[i], viscous_nms[i], j_kg_m2[i], dt_s
+                    )
             omega_next = np.clip(omega_next, -max_speed_rad_s, max_speed_rad_s)
             h_next = np.clip(j_kg_m2 * omega_next, -max_momentum_nms, max_momentum_nms)
             omega_next = h_next / j_kg_m2
@@ -415,7 +439,7 @@ class AttitudeActuator(Actuator):
             "rw_momentum_body_nms": self.wheel_momentum_nms.tolist(),
         }
         if backend == "rust":
-            diag["rw_numeric_backend"] = backend
+            diag["rw_numeric_backend"] = "rust" if native_result is not None else "python"
         return torque_body_nm, diag
 
     def _apply_magnetorquers(self, torque_body_cmd_nm: np.ndarray, mode_flags: dict) -> tuple[np.ndarray, dict]:
@@ -432,8 +456,14 @@ class AttitudeActuator(Actuator):
         if b_body is None and mode_flags.get("magnetic_field_eci_t") is not None:
             q = mode_flags.get("current_attitude_quat_bn")
             if q is not None:
-                c_bn = quaternion_to_dcm_bn(np.array(q, dtype=float).reshape(4))
-                b_body = c_bn @ np.array(mode_flags["magnetic_field_eci_t"], dtype=float).reshape(3)
+                attitude = np.asarray(q, dtype=float).reshape(4)
+                # The quaternion helper's identity fallback cannot establish
+                # a body-frame field when the supplied attitude is unusable.
+                with np.errstate(over="ignore", under="ignore"):
+                    norm_squared = np.dot(attitude, attitude)
+                if np.isfinite(norm_squared) and np.any(attitude):
+                    c_bn = quaternion_to_dcm_bn(attitude)
+                    b_body = c_bn @ np.array(mode_flags["magnetic_field_eci_t"], dtype=float).reshape(3)
         if b_body is None:
             return np.zeros(3, dtype=float), {
                 "magnetorquer_mode": "no_b_field_zero_torque",
@@ -475,7 +505,7 @@ class AttitudeActuator(Actuator):
         cap = np.minimum(np.abs(max_torque), gimbal_torque_cap)
         target = np.clip(np.array(torque_body_cmd_nm, dtype=float).reshape(3), -cap, cap)
         tau_s = float(max(cmg.torque_time_constant_s, 0.0))
-        if dt_s > 0.0 and tau_s > 0.0:
+        if tau_s > 0.0:
             alpha = float(np.clip(dt_s / tau_s, 0.0, 1.0))
             target = self.cmg_torque_nm + alpha * (target - self.cmg_torque_nm)
             target = np.clip(target, -cap, cap)

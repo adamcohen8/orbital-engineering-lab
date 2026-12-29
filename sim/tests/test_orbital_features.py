@@ -135,3 +135,17 @@ def test_crossing_is_a_bracketed_event_and_never_interpolated_in_a_gap():
     assert packet["ascending_crossing_times_s"] == [None] * 4
     assert packet["features"]["ground_track_repeat_error_deg"] == [None] * 4
     assert packet["sample_altitude_km"]["median"] == pytest.approx(np.median(packet["features"]["altitude_km"]))
+
+
+@pytest.mark.parametrize("inc,reference_inc,longitude", [(0.0, 1e-5, 47.0), (180.0, 179.99999, 23.0)])
+def test_eccentric_equatorial_periapsis_uses_longitude_without_node(inc, reference_inc, longitude):
+    request = _request(inclination=inc)
+    request["reference_states"] = _request(inclination=reference_inc)["states"]
+    result = orbital_features(request)
+    features = result["features"]
+    assert features["argument_of_periapsis_deg"] == [None] * 4
+    assert features["longitude_of_periapsis_deg"] == pytest.approx([longitude] * 4)
+    assert features["true_anomaly_deg"] == pytest.approx([48.0] * 4)
+    departures = result["reference_signed_departures"]
+    assert departures["argument_of_periapsis_deg"] == [None] * 4
+    assert departures["longitude_of_periapsis_deg"] == pytest.approx([0.0] * 4, abs=1e-9)

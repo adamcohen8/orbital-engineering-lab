@@ -3,8 +3,10 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
+import math
 import re
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -17,9 +19,8 @@ from sim.execution.metrics import (
     pearson_correlation,
 )
 from sim.plotting.style import artifact_metadata, save_oel_figure
-from sim.reporting.output_index import write_output_index
+from sim.reporting.output_index import _write_campaign_reports_before_review
 from sim.review import write_workflow_review
-from sim.utils.io import write_json
 
 
 def _safe_float(value: Any, default: float = float("nan")) -> float:
@@ -77,7 +78,8 @@ def extract_analysis_metrics(run_payload: dict[str, Any], metric_specs: list[Any
 
 def _serialize_analysis_value(value: Any) -> str:
     if isinstance(value, float):
-        return f"{value:.12g}"
+        short = f"{value:.12g}"
+        return short if float(short) == value else repr(float(value))
     if isinstance(value, (int, bool)):
         return str(value)
     if value is None:
@@ -95,7 +97,8 @@ def _artifact_cell(value: Any) -> str:
             return "inf"
         if np.isneginf(value):
             return "-inf"
-        return f"{value:.12g}"
+        short = f"{value:.12g}"
+        return short if float(short) == value else repr(float(value))
     if isinstance(value, (int, bool)):
         return str(value)
     if isinstance(value, (dict, list, tuple)):
@@ -209,6 +212,27 @@ def build_lhs_parameter_summaries(
     return summaries, rankings
 
 
+def _response_metric_stats(values: list[Any]) -> tuple[float, float, float] | None:
+    """Return mean and extrema of the finite, non-boolean response values."""
+    # A sweep often has a single float per coordinate. Preserve the NumPy
+    # reductions for zeros (including the sign of mean(-0.0)) and repeats.
+    if len(values) == 1 and type(values[0]) is float:
+        value = values[0]
+        if math.isfinite(value) and value != 0.0:
+            # Match the independent Python floats produced by the three reductions.
+            scalar = np.float64(value)
+            return float(scalar), float(scalar), float(scalar)
+    numeric = [
+        float(v)
+        for v in values
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(float(v))
+    ]
+    if not numeric:
+        return None
+    data = np.array(numeric, dtype=float)
+    return float(np.mean(data)), float(np.min(data)), float(np.max(data))
+
+
 def aggregate_sensitivity_parameter_runs(
     *,
     parameter_path: str,
@@ -234,42 +258,43 @@ def aggregate_sensitivity_parameter_runs(
         )
         bucket["runs"].append(detail)
 
+    # Each metric reuses its baseline and each coordinate is shared by
+    # many metrics. Retain NumPy's exact scalar tolerance within this call.
+    @lru_cache(maxsize=256)
+    def near_zero(value: float) -> bool:
+        return bool(np.isclose(value, 0.0))
+
     for bucket in grouped.values():
         parameter_value = bucket.get("parameter_value")
         metric_summary: dict[str, Any] = {}
         for metric_path in metric_paths:
             values = [run["metrics"].get(metric_path) for run in bucket["runs"]]
-            numeric = np.array(
-                [
-                    float(v)
-                    for v in values
-                    if isinstance(v, (int, float)) and not isinstance(v, bool) and np.isfinite(float(v))
-                ],
-                dtype=float,
-            )
-            entry: dict[str, Any] = {"sample_count": int(len(values))}
-            if numeric.size:
-                mean_value = float(np.mean(numeric))
+            stats = _response_metric_stats(values)
+            entry: dict[str, Any] = {"sample_count": len(values)}
+            if stats is not None:
+                mean_value, low, high = stats
                 entry["mean"] = mean_value
-                entry["min"] = float(np.min(numeric))
-                entry["max"] = float(np.max(numeric))
+                entry["min"] = low
+                entry["max"] = high
                 baseline_value = baseline_metrics.get(metric_path)
                 if (
                     isinstance(baseline_value, (int, float))
                     and not isinstance(baseline_value, bool)
-                    and np.isfinite(float(baseline_value))
+                    and math.isfinite(float(baseline_value))
                 ):
                     baseline_float = float(baseline_value)
                     delta = float(mean_value - baseline_float)
                     entry["baseline"] = baseline_float
                     entry["delta_from_baseline"] = delta
-                    if not np.isclose(baseline_float, 0.0):
+                    baseline_zero = near_zero(baseline_float)
+                    if not baseline_zero:
                         entry["percent_change_from_baseline"] = float(100.0 * delta / abs(baseline_float))
                     if isinstance(parameter_value, (int, float)) and not isinstance(parameter_value, bool):
                         param_float = float(parameter_value)
-                        if not np.isclose(param_float, 0.0):
+                        param_zero = near_zero(param_float) if math.isfinite(param_float) else np.isclose(param_float, 0.0)
+                        if not param_zero:
                             entry["delta_per_parameter_unit"] = float(delta / param_float)
-                            if not np.isclose(baseline_float, 0.0):
+                            if not baseline_zero:
                                 entry["elasticity_vs_zero"] = float((delta / baseline_float) / param_float)
             else:
                 non_null = [v for v in values if v is not None]
@@ -286,16 +311,16 @@ def aggregate_sensitivity_parameter_runs(
     max_abs_percent_change = 0.0
     max_abs_delta_per_unit = 0.0
     for bucket in response_curve:
-        for metric_entry in dict(bucket.get("metrics", {}) or {}).values():
+        for metric_entry in bucket["metrics"].values():
             delta = metric_entry.get("delta_from_baseline")
-            if isinstance(delta, (int, float)) and np.isfinite(float(delta)):
-                max_abs_delta = max(max_abs_delta, abs(float(delta)))
+            if delta is not None and math.isfinite(delta):
+                max_abs_delta = max(max_abs_delta, abs(delta))
             percent_change = metric_entry.get("percent_change_from_baseline")
-            if isinstance(percent_change, (int, float)) and np.isfinite(float(percent_change)):
-                max_abs_percent_change = max(max_abs_percent_change, abs(float(percent_change)))
+            if percent_change is not None and math.isfinite(percent_change):
+                max_abs_percent_change = max(max_abs_percent_change, abs(percent_change))
             delta_per_unit = metric_entry.get("delta_per_parameter_unit")
-            if isinstance(delta_per_unit, (int, float)) and np.isfinite(float(delta_per_unit)):
-                max_abs_delta_per_unit = max(max_abs_delta_per_unit, abs(float(delta_per_unit)))
+            if delta_per_unit is not None and math.isfinite(delta_per_unit):
+                max_abs_delta_per_unit = max(max_abs_delta_per_unit, abs(delta_per_unit))
     return {
         "parameter_path": parameter_path,
         "value_count": int(len(response_curve)),
@@ -329,12 +354,17 @@ def build_two_parameter_grid_summaries(
         for run in run_details:
             if str(run.get("status", "completed")) != "completed":
                 continue
-            sampled = dict(run.get("sampled_parameters", {}) or {})
-            try:
-                i = x_values.index(sampled.get(x_path))
-                j = y_values.index(sampled.get(y_path))
-            except ValueError:
-                continue
+            if "grid_indices" in run:
+                # Repeated axis values still represent distinct Cartesian cells.
+                i, j = run["grid_indices"]
+            else:
+                # Older run details only carry the sampled values.
+                sampled = dict(run.get("sampled_parameters", {}) or {})
+                try:
+                    i = x_values.index(sampled.get(x_path))
+                    j = y_values.index(sampled.get(y_path))
+                except ValueError:
+                    continue
             value = dict(run.get("metrics", {}) or {}).get(metric_path)
             if isinstance(value, bool) or not isinstance(value, (int, float, np.integer, np.floating)):
                 continue
@@ -426,6 +456,7 @@ def build_sensitivity_report_payload(
                 "parameter_path": prepared_run.get("parameter_path"),
                 "parameter_value": prepared_run.get("parameter_value"),
                 "value_index": int(prepared_run["value_index"]),
+                **({"grid_indices": list(prepared_run["grid_indices"])} if "grid_indices" in prepared_run else {}),
                 "sampled_parameters": dict(prepared_run.get("sampled_parameters", {}) or {}),
                 "summary": dict(completed_run.get("summary", payload.get("summary", {})) or {}),
                 "closest_approach_km": _safe_float(completed_run.get("closest_approach_km")),
@@ -794,10 +825,10 @@ def write_sensitivity_plot_artifacts(
             summary_dict = dict(summary or {})
             x_path = str(summary_dict.get("x_parameter_path", "") or "")
             y_path = str(summary_dict.get("y_parameter_path", "") or "")
-            x_values = list(summary_dict.get("x_values", []) or [])
-            y_values = list(summary_dict.get("y_values", []) or [])
             for surface in list(summary_dict.get("metric_surfaces", []) or []):
                 surface_dict = dict(surface or {})
+                x_values = list(surface_dict.get("x_values", summary_dict.get("x_values")) or [])
+                y_values = list(surface_dict.get("y_values", summary_dict.get("y_values")) or [])
                 metric_path = str(surface_dict.get("metric_path", "") or "")
                 z = np.array(surface_dict.get("z_grid", []), dtype=float)
                 if not x_path or not y_path or not metric_path or z.size == 0:
@@ -928,17 +959,12 @@ def write_sensitivity_summary_artifact(
     artifacts["report_md"] = str(report_md_path)
 
     payload["artifacts"] = artifacts
-    index_path = write_output_index(
-        outdir=outdir,
-        workflow="sensitivity",
-        title=str(payload.get("scenario_name", "sensitivity")),
-        payload=payload,
-        artifacts=artifacts,
+    review_artifacts = _write_campaign_reports_before_review(
+        outdir=outdir, workflow="sensitivity", title=str(payload.get("scenario_name", "sensitivity")), payload=payload,
     )
-    artifacts["output_index_md"] = str(index_path)
-    payload["artifacts"] = artifacts
-    write_json(str(summary_path), payload)
-    review_outputs = write_workflow_review(
+    # Keep the optional plotting diagnostic in the reports, outside the file inventory.
+    review_artifacts.pop("sensitivity_plot_error", None)
+    write_workflow_review(
         output_dir=outdir,
         workflow_type="sensitivity",
         title=str(payload.get("scenario_name", "sensitivity")),
@@ -951,7 +977,7 @@ def write_sensitivity_summary_artifact(
             "failed_run_count": dict(payload.get("analysis", {}) or {}).get("failed_run_count"),
             "parameter_count": dict(payload.get("analysis", {}) or {}).get("parameter_count"),
         },
-        artifacts=artifacts,
+        artifacts=review_artifacts,
         recommended_queries=[
             {
                 "name": "workflow_metadata",
@@ -981,18 +1007,6 @@ def write_sensitivity_summary_artifact(
             "sensitivity_rankings": _sensitivity_review_ranking_rows(payload),
         },
     )
-    artifacts.update(review_outputs)
-    payload["artifacts"] = artifacts
-    index_path = write_output_index(
-        outdir=outdir,
-        workflow="sensitivity",
-        title=str(payload.get("scenario_name", "sensitivity")),
-        payload=payload,
-        artifacts=artifacts,
-    )
-    artifacts["output_index_md"] = str(index_path)
-    payload["artifacts"] = artifacts
-    write_json(str(summary_path), payload)
     return payload
 
 

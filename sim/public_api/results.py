@@ -4,6 +4,7 @@ from bisect import bisect_left, insort
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from math import sqrt, ulp
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +70,40 @@ def _as_array_map(value: Any) -> dict[str, np.ndarray]:
     return out
 
 
+def _history_ids(value: Any) -> list[str]:
+    """Match the converted history keys without retaining the converted arrays."""
+    if type(value) is not dict or any(type(key) is not str for key in value):
+        return sorted(_as_array_map(value))
+    names = []
+    for key, history in value.items():
+        # The payload is mutable. Recheck convertibility on every lookup,
+        # dropping each temporary before reading the next object's rows.
+        if type(history) is not np.ndarray or history.dtype != np.dtype(float):
+            try:
+                np.array(history, dtype=float)
+            except (TypeError, ValueError):
+                continue
+        names.append(key)
+    return sorted(names)
+
+
+def _selected_history(value: Any, oid: str) -> np.ndarray:
+    """Convert one history while retaining legacy malformed-payload diagnostics."""
+    if type(value) is dict and all(type(key) is str for key in value):
+        if oid not in value:
+            raise KeyError(f"Unknown object_id {oid!r}. Available objects: {_history_ids(value)}")
+        try:
+            return np.array(value[oid], dtype=float)
+        except (TypeError, ValueError):
+            pass
+    # Legacy keys can collide after str() conversion. The complete map also
+    # determines which histories are valid for the unknown-object error.
+    histories = _as_array_map(value)
+    if oid not in histories:
+        raise KeyError(f"Unknown object_id {oid!r}. Available objects: {sorted(histories.keys())}")
+    return histories[oid]
+
+
 def _as_nested_array_map(value: Any) -> dict[str, dict[str, np.ndarray]]:
     if not isinstance(value, dict):
         return {}
@@ -81,7 +116,10 @@ def _as_nested_array_map(value: Any) -> dict[str, dict[str, np.ndarray]]:
 
 
 def _as_2d_state_history(value: Any, *, width: int = 6) -> np.ndarray:
-    arr = np.array(value, dtype=float)
+    return _validate_state_history_shape(np.array(value, dtype=float), width=width)
+
+
+def _validate_state_history_shape(arr: np.ndarray, *, width: int) -> np.ndarray:
     if arr.size == 0:
         return np.empty((0, width), dtype=float)
     if arr.ndim == 1:
@@ -195,14 +233,41 @@ def _validate_event_radius_km(radius_km: float) -> float:
     return radius
 
 
+def _exact_closest_position(start: np.ndarray, end: np.ndarray) -> np.ndarray:
+    """Round once after projecting onto the segment in exact input coordinates."""
+    from fractions import Fraction
+
+    a = [Fraction(float(x)) for x in start]
+    d = [Fraction(float(x)) - y for x, y in zip(end, a, strict=True)]
+    denom = sum(x * x for x in d)
+    if not denom:
+        return start
+    fraction = min(1, max(0, -sum(x * y for x, y in zip(a, d, strict=True)) / denom))
+    return np.array([float(x + fraction * y) for x, y in zip(a, d, strict=True)])
+
+
+def _projected_range(
+    start: np.ndarray, end: np.ndarray, delta: np.ndarray,
+    denom: float, fraction: float, radius_km: float | None,
+) -> float:
+    miss = float(np.linalg.norm(start + fraction * delta))
+    if radius_km is not None and 0.0 < fraction < 1.0:
+        # The rounded fraction can spoil a tangent even on the original
+        # segment. Re-evaluate ambiguous projections, never widen the radius.
+        if abs(miss - radius_km) <= 16.0 * ulp(max(radius_km, sqrt(denom))):
+            return float(np.linalg.norm(_exact_closest_position(start, end)))
+    return miss
+
+
 def _segment_minimum_range(
     start: np.ndarray,
     end: np.ndarray,
+    radius_km: float | None = None,
 ) -> tuple[float, float]:
     delta = end - start
     denom = float(np.dot(delta, delta))
     fraction = 0.0 if denom <= 0.0 else float(np.clip(-np.dot(start, delta) / denom, 0.0, 1.0))
-    return float(np.linalg.norm(start + fraction * delta)), fraction
+    return _projected_range(start, end, delta, denom, fraction, radius_km), fraction
 
 
 def _segment_sphere_entry_fraction(start: np.ndarray, end: np.ndarray, radius_km: float) -> float | None:
@@ -218,7 +283,7 @@ def _segment_sphere_entry_fraction(start: np.ndarray, end: np.ndarray, radius_km
     center = -float(np.dot(start, delta)) / a
     if center <= 0.0 or (center > 1.0 and float(np.linalg.norm(end)) > radius_km):
         return None
-    miss = float(np.linalg.norm(start + center * delta))
+    miss = _projected_range(start, end, delta, a, center, radius_km)
     if miss > radius_km:
         return None
     half_width = float(np.sqrt((radius_km - miss) * (radius_km + miss) / a))
@@ -447,9 +512,17 @@ class SimulationResult:
     def output_dir(self) -> Path:
         return Path(self.config.scenario.outputs.output_dir)
 
-    def review(self) -> Any:
-        from sim.review import ReviewWorkspace
+    def _review_lookup_allowed(self) -> bool:
+        # A failed replacement can leave a previous run at the same path.
+        # Legacy summaries without a publication status still use discovery.
+        status = str(self.summary.get("review_store_status") or "").strip().lower()
+        return status not in {"missing", "failed"} and not status.startswith("failed:")
 
+    def review(self) -> Any:
+        from sim.review import ReviewStoreNotFoundError, ReviewWorkspace
+
+        if not self._review_lookup_allowed():
+            raise ReviewStoreNotFoundError("This simulation result did not publish a review store.")
         return ReviewWorkspace.open(self.output_dir)
 
     def evidence_manifest(self) -> dict[str, Any]:
@@ -462,7 +535,9 @@ class SimulationResult:
         review_saved_views = output_dir / "review" / "saved_views.json"
         review_compressed = output_dir / "review" / "run.sqlite.gz"
         review_capsule = output_dir / "review" / "evidence_capsule.json"
-        review_evidence_exists = evidence_file_exists(review_db)
+        lookup_review = self._review_lookup_allowed()
+        review_db_exists = lookup_review and review_db.is_file()
+        review_evidence_exists = lookup_review and evidence_file_exists(review_db)
         return {
             "schema_version": 1,
             "scenario_name": self.config.scenario_name,
@@ -482,24 +557,24 @@ class SimulationResult:
                 "enabled": bool(self.config.scenario.outputs.review.enabled),
                 "detail": str(self.config.scenario.outputs.review.detail),
                 "db_path": str(review_db),
-                "db_exists": review_db.is_file(),
+                "db_exists": review_db_exists,
                 "evidence_exists": review_evidence_exists,
                 "storage": (
                     "sqlite"
-                    if review_db.is_file()
+                    if review_db_exists
                     else "sqlite_gzip_capsule"
                     if review_evidence_exists
                     else "missing"
                 ),
                 "logical_sha256": evidence_file_sha256(review_db) if review_evidence_exists else None,
                 "compressed_path": str(review_compressed),
-                "compressed_exists": review_compressed.is_file(),
+                "compressed_exists": lookup_review and review_compressed.is_file(),
                 "capsule_manifest_path": str(review_capsule),
-                "capsule_manifest_exists": review_capsule.is_file(),
+                "capsule_manifest_exists": lookup_review and review_capsule.is_file(),
                 "schema_path": str(review_schema),
-                "schema_exists": review_schema.is_file(),
+                "schema_exists": lookup_review and review_schema.is_file(),
                 "saved_views_path": str(review_saved_views),
-                "saved_views_exists": review_saved_views.is_file(),
+                "saved_views_exists": lookup_review and review_saved_views.is_file(),
             },
         }
 
@@ -525,7 +600,9 @@ class SimulationResult:
 
     @property
     def object_ids(self) -> tuple[str, ...]:
-        return tuple(sorted(self.truth.keys()))
+        if type(self) is not SimulationResult:
+            return tuple(sorted(self.truth.keys()))
+        return tuple(_history_ids(self.payload.get("truth_by_object")))
 
     @property
     def reference_object_id(self) -> str | None:
@@ -541,10 +618,11 @@ class SimulationResult:
             b = str(raw[1])
             if a and b and a != b:
                 return a, b
-        if "chaser" in self.truth and "target" in self.truth:
+        ids = self.object_ids
+        if "chaser" in ids and "target" in ids:
             return "chaser", "target"
-        pairs = self.pairs()
-        return pairs[0] if pairs else None
+        # pairs() is lexicographic. The first pair needs only two IDs.
+        return (ids[0], ids[1]) if len(ids) >= 2 else None
 
     def pairs(self) -> list[tuple[str, str]]:
         ids = list(self.object_ids)
@@ -593,10 +671,8 @@ class SimulationResult:
         oid = str(object_id)
         if oid == "target_reference":
             return self.target_reference_orbit
-        histories = self.truth
-        if oid not in histories:
-            raise KeyError(f"Unknown object_id {oid!r}. Available objects: {sorted(histories.keys())}")
-        return _as_2d_state_history(histories[oid], width=6)
+        history = _selected_history(self.payload.get("truth_by_object"), oid)
+        return _validate_state_history_shape(history, width=6)
 
     def _state_history_for_query(self, object_id: str) -> np.ndarray:
         """Return a validated live history without converting every object."""
@@ -644,13 +720,30 @@ class SimulationResult:
         if frame_key in {"eci", "inertial"}:
             rel = dep[indices] - ref[indices]
         elif frame_key in {"ric", "ric_rect", "rect", "rectangular"}:
-            from sim.utils.frames import eci_relative_to_ric_rect
+            from sim.utils.frames import _BUILTIN_ECI_RELATIVE_TO_RIC_RECT, eci_relative_to_ric_rect
 
-            rel = (
-                np.vstack([eci_relative_to_ric_rect(dep[k, :6], ref[k, :6]) for k in indices])
-                if indices.size
-                else np.empty((0, 6), dtype=float)
-            )
+            if not indices.size:
+                return np.empty((0, 6), dtype=float)
+            if indices.size == 1 or eci_relative_to_ric_rect is not _BUILTIN_ECI_RELATIVE_TO_RIC_RECT:
+                rows = [eci_relative_to_ric_rect(dep[k], ref[k]) for k in indices]
+                return np.array(np.vstack(rows), dtype=float)
+
+            from sim.rust_relative_backend import eci_relative_to_ric_batch
+
+            rel = np.empty((indices.size, 6), dtype=float)
+            batch_size = 8_192
+            for start in range(0, indices.size, batch_size):
+                selected = indices[start : start + batch_size]
+                deputies = dep[selected]
+                chiefs = ref[selected]
+                if np.isfinite(deputies).all() and np.isfinite(chiefs).all():
+                    rel[start : start + selected.size] = eci_relative_to_ric_batch(deputies, chiefs)
+                else:
+                    # Rust checks the entire batch for nonfinite inputs before
+                    # frame geometry. Preserve the first error in sample order.
+                    for i, k in enumerate(selected, start):
+                        rel[i] = eci_relative_to_ric_rect(dep[k], ref[k])
+            return rel
         elif frame_key in {"ric_curv", "curv", "curvilinear"}:
             from sim.utils.frames import eci_relative_to_ric_rect, ric_rect_to_curv
 
@@ -709,6 +802,66 @@ class SimulationResult:
         local = int(finite_idx[int(np.argmin(ranges[finite_idx]))])
         return float(times[local])
 
+    def _pair_event_window(
+        self, a: str, b: str, start_s: float | None, end_s: float | None,
+    ) -> tuple[np.ndarray, np.ndarray, bool, dict[int, tuple[float, float, np.ndarray, np.ndarray]]]:
+        """Clip the existing linear position segments, including partial edge segments."""
+        frame = "inertial" if self.summary.get("central_body", "earth") != "earth" else "eci"
+        times = self.time_s
+        start = float(start_s) if start_s is not None else -np.inf
+        end = float(end_s) if end_s is not None else np.inf
+        if (not times.size or (start_s is None and end_s is None) or not start <= end
+                or not np.all(np.isfinite(times)) or np.any(times[1:] <= times[:-1])):
+            # Preserve sample selection for nonchronological caller-supplied payloads.
+            positions = self.relative_state(a, b, frame=frame, start_s=start_s, end_s=end_s)
+            selected = times[self.time_window_mask(start_s, end_s)]
+            return selected[:len(positions)], positions[:, :3], False, {}
+
+        # Include at most one neighbor on each side, even for long histories.
+        first = max(0, int(np.searchsorted(times, start, side="right")) - 1)
+        last = min(times.size - 1, int(np.searchsorted(times, end)))
+        positions = self.relative_state(a, b, frame=frame, start_s=times[first], end_s=times[last])[:, :3]
+        times = times[first:first + len(positions)]
+
+        def edge(bound: float, index: int) -> np.ndarray:
+            # Use only the immediately adjacent rows. A missing position
+            # remains a gap even if a later sample is finite.
+            segment = slice(index - 1, index + 1)
+            if start == end and np.isfinite(positions[segment]).all():
+                # A singleton query has no segment loop to recover a tangent.
+                a_pos, b_pos = positions[segment]
+                _, fraction = _segment_minimum_range(a_pos, b_pos)
+                if bound == times[index - 1] + fraction * (times[index] - times[index - 1]):
+                    return _exact_closest_position(a_pos, b_pos)
+            return np.array([np.interp(bound, times[segment], axis) for axis in positions[segment].T])
+
+        left = int(np.searchsorted(times, start))
+        right = int(np.searchsorted(times, end, side="right"))
+        window = times[left:right]
+        rows = positions[left:right]
+        if 0 < left < times.size and times[left] > start:
+            window = np.append(start, window)
+            rows = np.vstack((edge(start, left), rows))
+        clipped_end = start < end and 0 < right < times.size and times[right - 1] < end
+        if clipped_end:
+            window = np.append(window, end)
+            rows = np.vstack((rows, edge(end, right)))
+        # Refitting a shorter segment through rounded edge positions can turn
+        # an exact tangency into a miss. Retain the original segment when its
+        # closest point is in the window, including contact at zero radius.
+        originals = {}
+        if window.size >= 2:
+            for i in {0, window.size - 2}:
+                if window[i] == times[i] and window[i + 1] == times[i + 1]:
+                    continue
+                a_pos, b_pos = positions[i], positions[i + 1]
+                if not (np.isfinite(a_pos).all() and np.isfinite(b_pos).all()):
+                    continue
+                _, fraction = _segment_minimum_range(a_pos, b_pos)
+                if start <= times[i] + fraction * (times[i + 1] - times[i]) <= end:
+                    originals[i] = (times[i], times[i + 1], a_pos.copy(), b_pos.copy())
+        return window, rows, bool(clipped_end), originals
+
     def collision_event(
         self,
         a: str,
@@ -719,9 +872,8 @@ class SimulationResult:
         end_s: float | None = None,
     ) -> dict[str, Any]:
         radius = _validate_event_radius_km(radius_km)
-        rel = self.relative_state(a, b, frame="inertial" if self.summary.get("central_body", "earth") != "earth" else "eci", start_s=start_s, end_s=end_s)
-        times = self.time_s[self.time_window_mask(start_s=start_s, end_s=end_s)]
-        n = int(min(rel.shape[0], times.size))
+        times, rel, _, originals = self._pair_event_window(a, b, start_s, end_s)
+        n = times.size
         min_range_km = float("nan")
         event_time_s: float | None = None
         if n > 0:
@@ -738,10 +890,13 @@ class SimulationResult:
                 end = np.asarray(rel[idx + 1, :3], dtype=float)
                 if not bool(np.all(np.isfinite(start))) or not bool(np.all(np.isfinite(end))):
                     continue
-                candidate, fraction = _segment_minimum_range(start, end)
+                t0, t1 = times[idx], times[idx + 1]
+                if idx in originals:
+                    t0, t1, start, end = originals[idx]
+                candidate, fraction = _segment_minimum_range(start, end, radius)
                 if not np.isfinite(min_range_km) or candidate < min_range_km:
                     min_range_km = candidate
-                    event_time_s = float(times[idx] + fraction * (times[idx + 1] - times[idx]))
+                    event_time_s = float(t0 + fraction * (t1 - t0))
         hit = bool(np.isfinite(min_range_km) and min_range_km <= radius)
         return {
             "event": hit,
@@ -760,11 +915,12 @@ class SimulationResult:
         end_s: float | None = None,
     ) -> list[dict[str, float]]:
         radius = _validate_event_radius_km(radius_km)
-        rel = self.relative_state(a, b, frame="inertial" if self.summary.get("central_body", "earth") != "earth" else "eci", start_s=start_s, end_s=end_s)
-        times = self.time_s[self.time_window_mask(start_s=start_s, end_s=end_s)]
-        n = int(min(rel.shape[0], times.size))
+        times, rel, clipped_end, originals = self._pair_event_window(a, b, start_s, end_s)
+        n = times.size
         violations: list[dict[str, float]] = []
-        for idx in range(n):
+        # A window opening inside the sphere is already a violation. An
+        # interpolated closing boundary only limits the final entry search.
+        for idx in range(n - int(clipped_end)):
             pos = np.asarray(rel[idx, :3], dtype=float)
             if bool(np.all(np.isfinite(pos))):
                 sample_range = float(np.linalg.norm(pos))
@@ -781,10 +937,21 @@ class SimulationResult:
             end = np.asarray(rel[idx + 1, :3], dtype=float)
             if not bool(np.all(np.isfinite(start))) or not bool(np.all(np.isfinite(end))):
                 continue
+            t0, t1 = times[idx], times[idx + 1]
+            if idx in originals:
+                # The clipped opening may already be a sampled violation.
+                # A straight segment cannot exit and then enter again.
+                if float(np.linalg.norm(start)) <= radius:
+                    continue
+                t0, t1, start, end = originals[idx]
             fraction = _segment_sphere_entry_fraction(start, end, radius)
             if fraction is None or fraction <= 0.0:
                 continue
-            crossing_time = float(times[idx] + fraction * (times[idx + 1] - times[idx]))
+            crossing_time = float(t0 + fraction * (t1 - t0))
+            if idx in originals:
+                # The closest point is inside the window. If rounding moves
+                # a tangent root outside, keep the event at the clipped edge.
+                crossing_time = min(max(crossing_time, float(times[idx])), float(times[idx + 1]))
             if (_contains_event_time(sample_times, crossing_time)
                     or _contains_event_time(crossing_times, crossing_time)):
                 continue
@@ -831,11 +998,8 @@ class SimulationResult:
         kind_name = aliases.get(key, key)
         if kind_name not in {"truth", "belief", "applied_thrust", "applied_torque"}:
             raise ValueError("kind must be one of 'truth', 'belief', 'applied_thrust', or 'applied_torque'.")
-        data = getattr(self, kind_name)
         oid = str(object_id)
-        if oid not in data:
-            raise KeyError(f"Unknown object_id {oid!r}. Available objects: {sorted(data.keys())}")
-        arr = data[oid]
+        arr = _selected_history(self.payload.get(f"{kind_name}_by_object"), oid)
         if arr.ndim != 2:
             return []
         if key in {"applied_thrust", "thrust"}:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Callable
 
@@ -58,6 +59,31 @@ def _validated_samples(
     return times, mask, reason_tuple
 
 
+def _validated_evaluator(provider: AvailabilityEvaluator) -> AvailabilityEvaluator:
+    """Give both backends the same normalized pair before native tuple extraction."""
+
+    def evaluate(time_s: float) -> tuple[bool, str]:
+        result = provider(time_s)
+        if (
+            not isinstance(result, (tuple, list))
+            or len(result) != 2
+            or not isinstance(result[0], (bool, np.bool_))
+            or not isinstance(result[1], str)
+            or not result[1].strip()
+        ):
+            raise ValueError(
+                "evaluator_at_time must return a (bool, str) pair with a non-empty reason."
+            )
+        return bool(result[0]), result[1].strip()
+
+    return evaluate
+
+
+def _midpoint(left: float, right: float) -> float:
+    total = left + right
+    return 0.5 * total if math.isfinite(total) else left * 0.5 + right * 0.5
+
+
 def refine_availability_transitions(
     times_s: np.ndarray,
     available: np.ndarray,
@@ -87,6 +113,7 @@ def refine_availability_transitions(
             or int(max_iterations) <= 0
         ):
             raise ValueError("max_iterations must be a positive integer for refinement.")
+        evaluator_at_time = _validated_evaluator(evaluator_at_time)
     if backend == "rust":
         from sim.rust_coverage_backend import (
             refine_availability_transitions as rust_refine_availability_transitions,
@@ -133,21 +160,12 @@ def refine_availability_transitions(
         while right_time - left_time > float(time_tolerance_s) and iterations < int(
             max_iterations
         ):
-            midpoint = 0.5 * (left_time + right_time)
+            midpoint = _midpoint(left_time, right_time)
+            # Probing an endpoint cannot refine an adjacent-float bracket.
+            if not left_time < midpoint < right_time:
+                break
             try:
-                midpoint_result = evaluator_at_time(midpoint)
-                if (
-                    not isinstance(midpoint_result, (tuple, list))
-                    or len(midpoint_result) != 2
-                    or not isinstance(midpoint_result[0], (bool, np.bool_))
-                    or not isinstance(midpoint_result[1], str)
-                    or not midpoint_result[1].strip()
-                ):
-                    raise ValueError(
-                        "evaluator_at_time must return a (bool, str) pair with a non-empty reason."
-                    )
-                midpoint_available = bool(midpoint_result[0])
-                midpoint_reason = midpoint_result[1].strip()
+                midpoint_available, midpoint_reason = evaluator_at_time(midpoint)
             except Exception:
                 # Arbitrary-epoch evaluation is an optional precision upgrade.
                 # A provider that cannot service the requested epoch must not
@@ -176,7 +194,7 @@ def refine_availability_transitions(
         transitions.append(
             RefinedTransition(
                 transition_kind=kind,
-                time_s=right_time if provider_unavailable else 0.5 * (left_time + right_time),
+                time_s=right_time if provider_unavailable else _midpoint(left_time, right_time),
                 bracket_start_s=left_time,
                 bracket_end_s=right_time,
                 disposition=(

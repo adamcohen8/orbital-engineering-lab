@@ -57,6 +57,87 @@ def test_direct_odm_rejects_incomplete_state(fixture, field, key) -> None:
         serialize_odm_kvn(replace(message, **{field: values}))
 
 
+@pytest.mark.parametrize("fixture", [OPM, OMM])
+def test_odm_rejects_covariance_frame_without_matrix(fixture: Path) -> None:
+    prefix = fixture.read_text(encoding="utf-8").split("COV_REF_FRAME")[0].split("USER_DEFINED_")[0]
+    assert parse_odm_kvn(prefix).covariance is None
+    with pytest.raises(CcsdsOdmError, match="COV_REF_FRAME"):
+        parse_odm_kvn(prefix + "COV_REF_FRAME = RTN\n")
+
+
+@pytest.mark.parametrize("fixture", [OPM, OMM])
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_direct_odm_comment_cannot_create_a_message_id(fixture: Path, separator: str) -> None:
+    original = read_odm_kvn(fixture)
+    note = "MESSAGE_ID = unintended"
+    message = replace(original, header=replace(original.header, message_id=None), comments=(note,))
+    recovered = parse_odm_kvn(serialize_odm_kvn(message))
+    assert recovered.header.message_id is None
+    assert recovered.comments == (note,)
+
+    with pytest.raises(CcsdsOdmError, match="Multiline"):
+        serialize_odm_kvn(replace(message, comments=(f"note{separator}{note}",)))
+
+
+@pytest.mark.parametrize("fixture", [OPM, OMM])
+@pytest.mark.parametrize(
+    ("comment", "error"),
+    [("", "COMMENT requires text"), ("   ", "COMMENT requires text"), ("bad\x00comment", "NUL-free"), ("\ud800", "UTF-8")],
+)
+def test_direct_odm_rejects_unreadable_comments(fixture: Path, comment: str, error: str) -> None:
+    with pytest.raises(CcsdsOdmError, match=error):
+        serialize_odm_kvn(replace(read_odm_kvn(fixture), comments=(comment,)))
+
+
+@pytest.mark.parametrize("fixture", [OPM, OMM])
+def test_direct_odm_preserves_unicode_and_rejects_blank_assignments(fixture: Path) -> None:
+    message = replace(read_odm_kvn(fixture), comments=("ΔV = 1",))
+    assert parse_odm_kvn(serialize_odm_kvn(message)).comments == message.comments
+    with pytest.raises(CcsdsOdmError, match="empty ODM key or value"):
+        serialize_odm_kvn(replace(message, header=replace(message.header, message_id="  ")))
+
+
+def test_odm_comment_prefix_does_not_hide_unknown_keyword() -> None:
+    with pytest.raises(CcsdsOdmError, match="COMMENTARY"):
+        parse_odm_kvn(OPM.read_text(encoding="utf-8") + "COMMENTARY = unexpected\n")
+
+
+def test_direct_opm_rejects_partial_keplerian_elements_and_mean_theory() -> None:
+    opm = read_odm_kvn(OPM)
+    partial = replace(opm, keplerian={"ECCENTRICITY": "0.1"})
+    with pytest.raises(CcsdsOdmError, match="Keplerian elements"):
+        opm_to_mission_input_packet(partial)
+    with pytest.raises(CcsdsOdmError, match="Keplerian elements"):
+        serialize_odm_kvn(partial)
+    with pytest.raises(CcsdsOdmError, match="MEAN_ELEMENT_THEORY"):
+        serialize_odm_kvn(replace(opm, metadata=replace(opm.metadata, mean_element_theory="SGP4")))
+
+
+@pytest.mark.parametrize(
+    ("fixture", "field", "key"),
+    [
+        (OPM, "state", "X_DDOT"),
+        (OPM, "keplerian", "MASS"),
+        (OPM, "physical", "X"),
+        (OPM, "maneuvers", "MAN_DV_4"),
+        (OMM, "mean_elements", "BSTAR"),
+        (OMM, "tle_parameters", "X"),
+        (OMM, "user_defined", "NORAD_CAT_ID"),
+    ],
+)
+def test_direct_odm_rejects_misplaced_or_unknown_keys(fixture: Path, field: str, key: str) -> None:
+    message = read_odm_kvn(fixture)
+    if field == "maneuvers":
+        invalid = replace(message, maneuvers=({**message.maneuvers[0], key: "1"},))
+    else:
+        invalid = replace(message, **{field: {**getattr(message, field), key: "1"}})
+
+    with pytest.raises(CcsdsOdmError, match=key):
+        inspect_odm(invalid)
+    with pytest.raises(CcsdsOdmError, match=key):
+        serialize_odm_kvn(invalid)
+
+
 def test_direct_omm_validation_requires_mean_element_theory() -> None:
     message = read_odm_kvn(OMM)
     broken = replace(message, metadata=replace(message.metadata, mean_element_theory=""))
@@ -309,3 +390,10 @@ def test_odm_reference_refresh_rejects_stale_orekit_data_receipt(tmp_path: Path)
 
     with pytest.raises(RuntimeError, match="data tree does not match its receipt"):
         load_odm_data_receipt(receipt, data_dir=data_dir)
+
+
+def test_opm_mixed_scale_covariance_rejects_impossible_velocity_correlation():
+    text = OPM.read_text().replace("CX_X = 1e-6", "CX_X = 1e4")
+    assert inspect_odm(parse_odm_kvn(text))["mission_input_ready"]
+    with pytest.raises(CcsdsOdmError, match="positive semidefinite"):
+        parse_odm_kvn(text.replace("CY_DOT_X_DOT = 0", "CY_DOT_X_DOT = 4e-12"))

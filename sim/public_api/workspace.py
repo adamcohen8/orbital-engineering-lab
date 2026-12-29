@@ -727,13 +727,12 @@ class SimulationWorkspace:
             coerced = SimulationSession._coerce_config(config)
         else:
             source_path = self._config_path_text(config)
-            if isinstance(config, ScenarioArtifact):
-                raw = config.to_dict()
-            elif isinstance(config, SimulationConfig):
-                raw = config.to_dict()
-                source_path = str(config.source_path) if config.source_path is not None else source_path
-            elif isinstance(config, SimulationScenarioConfig):
-                raw = config.to_dict()
+            if isinstance(config, (ScenarioArtifact, SimulationConfig, SimulationScenarioConfig)):
+                # to_dict() deliberately excludes the receipt. Revalidate its authored
+                # document under this workspace so we keep the replay reference.
+                loaded = SimulationSession._coerce_config(config)
+                raw = loaded._editable_study()
+                source_path = loaded.source_path or getattr(loaded.scenario, "source_path", None)
             elif isinstance(config, dict):
                 raw = dict(config)
             else:

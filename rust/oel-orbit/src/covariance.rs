@@ -137,6 +137,14 @@ pub fn propagate_history(
     Ok(output)
 }
 
+// Recover the rounding error of the second product before subtracting.
+// Both the determinant and the conditional residual lose precision on
+// nearly rank-one encounter planes without this correction.
+fn difference_of_products(a: f64, b: f64, c: f64, d: f64) -> f64 {
+    let cd = c * d;
+    a.mul_add(b, -cd) + (-c).mul_add(d, cd)
+}
+
 /// Evaluate the small-hard-body encounter-plane probability approximation.
 ///
 /// OEL's covariance workflow deliberately reports this as a screening
@@ -161,36 +169,58 @@ pub fn small_object_collision_probability(
         return Err("hard-body radius must be finite and non-negative".into());
     }
 
-    // The Python path first symmetrizes and then floors the smaller
-    // eigenvalue at max(lambda_max * 1e-12, 1e-18).  For a symmetric 2x2
-    // matrix, the closed-form eigenvalues avoid pulling a linear algebra
-    // dependency into this fixed-size kernel.
     let mut a = covariance_plane[0];
-    let mut b = 0.5 * (covariance_plane[1] + covariance_plane[2]);
+    let b = 0.5 * (covariance_plane[1] + covariance_plane[2]);
     let mut d = covariance_plane[3];
-    let discriminant = ((a - d) * (a - d) + 4.0 * b * b).sqrt();
-    let trace = a + d;
-    let lambda_min = 0.5 * (trace - discriminant);
-    let lambda_max = 0.5 * (trace + discriminant);
-    let floor = (lambda_max * 1.0e-12).max(1.0e-18);
-    if lambda_min < floor {
-        let adjustment = floor - lambda_min;
-        a += adjustment;
-        d += adjustment;
+    if !b.is_finite() {
+        return Err("symmetrized encounter-plane covariance is non-finite".into());
     }
-    // Keep the same symmetry and regularization assumptions as the Python
-    // helper, including returning None for a non-positive determinant.
-    b = 0.5 * (covariance_plane[1] + covariance_plane[2]);
-    let determinant = a * d - b * b;
+
+    // Match _sym_square before applying a floor. Compute the smaller
+    // eigenvalue from the determinant, avoiding trace - discriminant
+    // cancellation at the relative PSD threshold. Scale extreme planes
+    // so the validation itself neither overflows nor underflows.
+    let largest = a.abs().max(d.abs()).max(b.abs());
+    let scale = if largest > 0.0 && !(1e-100..=1e100).contains(&largest) {
+        // A power of two preserves the input significands. Scaling by
+        // the largest element can otherwise move a plane across the cutoff.
+        f64::from_bits(largest.to_bits() & 0x7ff0_0000_0000_0000).max(f64::MIN_POSITIVE)
+    } else {
+        1.0
+    };
+    let (u, v, w) = (a / scale, b / scale, d / scale);
+    let trace = u + w;
+    if trace < 0.0 {
+        return Err("encounter-plane covariance must be positive semidefinite".into());
+    }
+    let (low, high) = if v == 0.0 {
+        (u.min(w), u.max(w))
+    } else {
+        let high = 0.5 * (trace + (u - w).hypot(2.0 * v));
+        (difference_of_products(u, w, v, v) / high, high)
+    };
+    if low < -1e-12 * high {
+        return Err("encounter-plane covariance must be positive semidefinite".into());
+    }
+    let floor = (high * 1e-12 * scale).max(1.0e-18);
+    let adjustment = (floor - low * scale).max(0.0);
+    a += adjustment;
+    d += adjustment;
+    let determinant = difference_of_products(a, d, b, b);
     if determinant <= 0.0 || !determinant.is_finite() {
         return Ok(None);
     }
-    let inv00 = d / determinant;
-    let inv01 = -b / determinant;
-    let inv11 = a / determinant;
-    let exponent = -0.5
-        * (mean_plane[0] * (inv00 * mean_plane[0] + inv01 * mean_plane[1])
-            + mean_plane[1] * (inv01 * mean_plane[0] + inv11 * mean_plane[1]));
+
+    // Pivot on the larger variance. This sum of squares avoids cancelling
+    // terms of the inverse quadratic form along a correlated direction.
+    let (pivot, x, y) = if a >= d {
+        (a, mean_plane[0], mean_plane[1])
+    } else {
+        (d, mean_plane[1], mean_plane[0])
+    };
+    let sigma = pivot.sqrt();
+    let residual = difference_of_products(pivot, y, b, x) / sigma / determinant.sqrt();
+    let exponent = -0.5 * ((x / sigma).powi(2) + residual.powi(2));
     if exponent < -745.0 {
         return Ok(Some(0.0));
     }
@@ -335,6 +365,21 @@ mod tests {
         let out = propagate_history(&[0.0; 36], &phi, &[0.0; 36]).unwrap();
         assert_eq!(out.len(), 72);
         assert!(out.iter().all(|value| *value == 0.0));
+    }
+
+    #[test]
+    fn screening_rejects_indefinite_planes_at_any_scale() {
+        for scale in [1e-200, 1e-4, 1.0, 1e200] {
+            let plane = [scale, 1.01 * scale, 1.01 * scale, scale];
+            let error = small_object_collision_probability(&[0.0; 2], &plane, 0.001).unwrap_err();
+            assert!(error.contains("positive semidefinite"));
+        }
+        for plane in [[1.0, 1.0, 1.0, 1.0], [1.0, 0.0, 0.0, -1e-12]] {
+            let value = small_object_collision_probability(&[0.0; 2], &plane, 0.001)
+                .unwrap()
+                .unwrap();
+            assert!(value > 0.0 && value < 1.0);
+        }
     }
 
     #[test]

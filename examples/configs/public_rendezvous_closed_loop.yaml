@@ -1,7 +1,7 @@
 scenario_name: public_rendezvous_closed_loop
 scenario_description: 'Public example: end-to-end RPO artifact review with orbit control,
-  attitude pointing, sensing, EKF knowledge, and standard plots. Use public_closed_loop_rendezvous_lqr.yaml
-  for the compact terminal-closure rendezvous example.'
+  passive attitude dynamics, sensing, observer EKF estimates, and standard plots. Use public_closed_loop_rendezvous_lqr.yaml
+  for a compact rendezvous example with a passive target.'
 metadata:
   owner: public
   public_surface: public-example

@@ -1,11 +1,12 @@
 """Explicit study requirements; no downloaded artifact authorizes execution."""
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections.abc import Mapping
 from datetime import timedelta
 
 from .contracts import AcquisitionError, epoch
-from .inspection import inspect_bytes, require_compatible
+from .inspection import _DEFAULT_INSPECT, _inspect_with_weather, inspect_bytes, require_compatible
 
 REQUIREMENTS = {"consumer", "start", "stop", "allow_predictions", "degree", "order", "tide_system", "normalization"}
 
@@ -32,9 +33,25 @@ def coverage_contains(kind: str, coverage: Mapping[str, object] | None, start: s
 
 
 def check(raw, receipt, requirements):
+    return _check_with_weather(raw, receipt, requirements)[0]
+
+
+def _check_with_weather(raw, receipt, requirements):
     if not isinstance(requirements, dict) or set(requirements) - REQUIREMENTS:
         raise AcquisitionError("INVALID_REQUIREMENTS", "Use documented study requirement fields only.")
-    value = inspect_bytes(raw, kind=receipt["kind"], format=receipt["format"], provider=receipt["provider"])
+    # Only share rows within this operation on an immutable source. Retain
+    # the ordinary inspection path for mutable inputs and custom inspectors.
+    weather_rows = None
+    source_kind = receipt["kind"]
+    if (
+        type(raw) is bytes and inspect_bytes is _DEFAULT_INSPECT
+        and type(source_kind) is str and source_kind == "space-weather"
+    ):
+        value, weather_rows = _inspect_with_weather(
+            raw, kind=source_kind, format=receipt["format"], provider=receipt["provider"]
+        )
+    else:
+        value = inspect_bytes(raw, kind=source_kind, format=receipt["format"], provider=receipt["provider"])
     require_compatible(value)
     consumer = requirements.get("consumer")
     kind = receipt["kind"]
@@ -63,7 +80,8 @@ def check(raw, receipt, requirements):
                 raise AcquisitionError("INCOMPATIBLE_DATA", "This weather profile supports only the existing NRLMSISE-00 and MSIS-86 consumers.")
             from sim.dynamics.orbit.space_weather_data import check_msis_coverage, parse_celestrak_weather
             try:
-                check_msis_coverage(parse_celestrak_weather(raw.decode()), start.date(), stop.date(),
+                rows = weather_rows if weather_rows is not None else parse_celestrak_weather(raw.decode())
+                check_msis_coverage(rows, start.date(), stop.date(),
                                     allow_predictions=requirements.get("allow_predictions", False))
             except ValueError as exc:
                 raise AcquisitionError("COVERAGE_MISSING", str(exc)) from exc
@@ -75,10 +93,14 @@ def check(raw, receipt, requirements):
                 rows = parse_celestrak_eop(raw.decode(), source_label="acquired-eop", source_sha256=receipt["sha256"]).records
             else:
                 rows = tuple(_parse_c04_csv(raw.decode()) if receipt["format"] == "c04_csv" else _parse_finals2000a(raw.decode().splitlines()))
-            # Include interpolation neighbors; no unannounced use of predicted EOP.
-            lo = (start.timestamp() / 86400 + 40587).__floor__()
-            hi = (stop.timestamp() / 86400 + 40587).__ceil__()
-            if not requirements.get("allow_predictions", False) and any(r.quality == "predicted" and lo <= r.mjd_utc <= hi for r in rows):
+            # C04 epochs may be fractional days. Include exactly the records
+            # bracketing the requested interval, including both sampled ends.
+            grid = [row.mjd_utc for row in rows]
+            lo = max(0, bisect_right(grid, start.timestamp() / 86400 + 40587) - 1)
+            hi = bisect_left(grid, stop.timestamp() / 86400 + 40587)
+            if not requirements.get("allow_predictions", False) and any(
+                row.quality == "predicted" for row in rows[lo : hi + 1]
+            ):
                 raise AcquisitionError("PREDICTED_DATA", "Predicted EOP requires allow_predictions=true.")
     elif kind == "catalog":
         if consumer != "ogp":
@@ -86,17 +108,26 @@ def check(raw, receipt, requirements):
         raise AcquisitionError("SELECTION_REQUIRED", "Select exact catalog records with data select before binding a propagation study.")
     else:
         raise AcquisitionError("INCOMPATIBLE_DATA", "No executable study consumer is available for this product.")
-    return {"compatible": True, "requirements": requirements, "inspection": value}
+    return {"compatible": True, "requirements": requirements, "inspection": value}, weather_rows
+
+
+_DEFAULT_CHECK = check
 
 
 def consumer_bytes(raw, receipt, requirements):
-    check(raw, receipt, requirements)
+    if check is _DEFAULT_CHECK:
+        _, weather_rows = _check_with_weather(raw, receipt, requirements)
+    else:
+        check(raw, receipt, requirements)
+        weather_rows = None
     if receipt["kind"] == "eop" and requirements["consumer"] == "runtime-frames":
         from sim.dynamics.orbit.eop import encode_eop_all, parse_celestrak_eop
         return encode_eop_all(parse_celestrak_eop(raw.decode(), source_label="acquired-eop", source_sha256=receipt["sha256"])), "eop-all"
     if receipt["kind"] == "space-weather":
         from sim.dynamics.orbit.space_weather_data import encode_msis_table, parse_celestrak_weather
         start, stop = epoch(requirements["start"]).date() - timedelta(days=3), epoch(requirements["stop"]).date()
-        rows = [r for r in parse_celestrak_weather(raw.decode()) if start <= r["date"] <= stop]
+        if weather_rows is None:
+            weather_rows = parse_celestrak_weather(raw.decode())
+        rows = [r for r in weather_rows if start <= r["date"] <= stop]
         return encode_msis_table(rows), "msis-sw"
     return raw, receipt["format"]

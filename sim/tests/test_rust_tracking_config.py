@@ -13,6 +13,7 @@ from sim.runtime.knowledge_factory import _build_knowledge_base
 def test_tracking_backend_defaults_to_rust() -> None:
     config = TrackedObjectConfig(target_id="target")
     assert config.numeric_backend == "rust"
+    assert TrackedObjectConfig(target_id="target", numeric_backend=None).numeric_backend == "rust"
 
 
 def test_tracking_backend_selector_accepts_rust_and_rejects_unknown() -> None:

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
@@ -73,8 +74,14 @@ def strict_json(raw: bytes | str):
     def invalid(_):
         raise ValueError("nonfinite JSON")
 
+    def finite_float(token):
+        value = float(token)
+        if not math.isfinite(value):
+            raise ValueError("nonfinite JSON")
+        return value
+
     try:
-        return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid)
+        return json.loads(raw, object_pairs_hook=pairs, parse_constant=invalid, parse_float=finite_float)
     except (ValueError, UnicodeError, RecursionError) as exc:
         raise AcquisitionError("INVALID_DATA", "Expected strict UTF-8 JSON without duplicate keys or nonfinite numbers.") from exc
 

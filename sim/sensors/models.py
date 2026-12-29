@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
+from operator import is_
 
 import numpy as np
 
@@ -47,23 +49,86 @@ class SensorNoiseConfig:
         self.latency_s = latency
 
 
+def _reduce_sensor(self, protocol):
+    """Exclude transient checks from copies and pickles, preserving subclass state."""
+    reduced = object.__reduce_ex__(self, protocol)
+    if type(self) is not OwnStateSensor and type(self) is not RelativeSensor:
+        return reduced
+    if "_ordered_samples" not in vars(self):
+        return reduced
+    state = reduced[2].copy()
+    state.pop("_ordered_samples")
+    return (*reduced[:2], state, *reduced[3:])
+
+
+def _ordered_samples(sensor, queue) -> bool:
+    """Prove a constant-delay, nondecreasing run of nonnegative float times."""
+    if type(sensor) is not OwnStateSensor and type(sensor) is not RelativeSensor:
+        return False
+    if type(queue) is not list or len(queue) < 2:
+        return False
+    known = vars(sensor).get("_ordered_samples", ())
+    # A plain list may be shared, restored, or edited between any two calls.
+    # Reuse only exact immutable tuples, without comparing their NumPy vectors.
+    if len(known) > len(queue) or not all(map(is_, known, queue)):
+        vars(sensor).pop("_ordered_samples", None)
+        known = ()
+    previous = known[-1][1] if known else 0.0
+    delay = known[0][0] if known else None
+    for i in range(len(known), len(queue)):
+        item = queue[i]
+        if type(item) is not tuple or len(item) != 3:
+            return False
+        latency_s, sample_t, _ = item
+        if (
+            type(latency_s) is not float or not 0.0 <= latency_s < math.inf
+            or type(sample_t) is not float or not previous <= sample_t < math.inf
+            or (delay is not None and latency_s != delay)
+        ):
+            return False
+        previous, delay = sample_t, latency_s
+    if len(known) != len(queue):
+        sensor._ordered_samples = tuple(queue)
+    return True
+
+
 def _deliver_ready(
-    queue: list[tuple[float, float, np.ndarray]], t_s: float
+    queue: list[tuple[float, float, np.ndarray]], t_s: float, *, sensor=None
 ) -> Measurement | None:
-    for i, (ready_t, sample_t, vector) in enumerate(queue):
-        if ready_t <= t_s or _cadence_due(t_s, sample_t, ready_t - sample_t):
+    if type(queue) is list and not queue and (type(sensor) is OwnStateSensor or type(sensor) is RelativeSensor):
+        vars(sensor).pop("_ordered_samples", None)
+    for i, (latency_s, sample_t, vector) in enumerate(queue):
+        if _cadence_due(t_s, sample_t, latency_s):
             queue.pop(i)
+            if type(sensor) is OwnStateSensor or type(sensor) is RelativeSensor:
+                known = vars(sensor).pop("_ordered_samples", None)
+                if known and i == 0 and len(known) > 1 and type(queue) is list and queue:
+                    sensor._ordered_samples = known[1:]
             return Measurement(vector=vector, t_s=sample_t)
+        if (
+            i == 0 and type(t_s) is float and type(sample_t) is float
+            and type(latency_s) is float and _ordered_samples(sensor, queue)
+        ):
+            # Later samples have no more elapsed time. For samples before
+            # t_s, the ordinary tolerance is identical because their ULPs
+            # are bounded by ulp(t_s). The extra endpoint allowance can
+            # grow, but never beyond that ULP. Scan inside that boundary.
+            if t_s <= sample_t or latency_s - (t_s - sample_t) >= math.ulp(t_s):
+                break
     return None
 
 
 def _submit_sample(
-    queue: list[tuple[float, float, np.ndarray]], vector: np.ndarray, t_s: float, latency_s: float
+    queue: list[tuple[float, float, np.ndarray]], vector: np.ndarray, t_s: float, latency_s: float, *, sensor=None
 ) -> Measurement | None:
     if latency_s == 0.0 and not queue:
+        if type(sensor) is OwnStateSensor or type(sensor) is RelativeSensor:
+            vars(sensor).pop("_ordered_samples", None)
         return Measurement(vector=vector, t_s=t_s)
-    queue.append((t_s + latency_s, t_s, vector))
-    return _deliver_ready(queue, t_s)
+    # Keep the original interval. Recovering it from a rounded absolute
+    # deadline can add a clock step at long epochs.
+    queue.append((latency_s, t_s, vector))
+    return _deliver_ready(queue, t_s, sensor=sensor)
 
 
 @dataclass
@@ -73,20 +138,22 @@ class OwnStateSensor(SensorModel):
     access_model: AccessModel | None = None
     _latency_queue: list[tuple[float, float, np.ndarray]] = field(default_factory=list)
 
+    __reduce_ex__ = _reduce_sensor
+
     def measure(self, truth: StateTruth, env: dict, t_s: float) -> Measurement | None:
         if self.access_model is not None and not self.access_model.can_update(
             truth.position_eci_km, truth.position_eci_km, t_s
         ):
-            return _deliver_ready(self._latency_queue, t_s)
+            return _deliver_ready(self._latency_queue, t_s, sensor=self)
         if self.rng.random() < self.noise.dropout_prob:
-            return _deliver_ready(self._latency_queue, t_s)
+            return _deliver_ready(self._latency_queue, t_s, sensor=self)
 
         x = np.hstack((truth.position_eci_km, truth.velocity_eci_km_s))
         bias = self._bias(len(x))
         sigma = self._sigma(len(x))
         z = x + bias + self.rng.normal(0.0, sigma, size=len(x))
 
-        return _submit_sample(self._latency_queue, z, t_s, self.noise.latency_s)
+        return _submit_sample(self._latency_queue, z, t_s, self.noise.latency_s, sensor=self)
 
     def _sigma(self, n: int) -> np.ndarray:
         if self.noise.sigma.size == n:
@@ -110,18 +177,20 @@ class RelativeSensor(SensorModel):
     access_model: AccessModel | None = None
     _latency_queue: list[tuple[float, float, np.ndarray]] = field(default_factory=list, init=False)
 
+    __reduce_ex__ = _reduce_sensor
+
     def measure(self, truth: StateTruth, env: dict, t_s: float) -> Measurement | None:
         world = env.get("world_truth", {})
         target = world.get(self.target_id)
         if target is None:
-            return _deliver_ready(self._latency_queue, t_s)
+            return _deliver_ready(self._latency_queue, t_s, sensor=self)
 
         if self.access_model is not None and not self.access_model.can_update(
             truth.position_eci_km, target.position_eci_km, t_s
         ):
-            return _deliver_ready(self._latency_queue, t_s)
+            return _deliver_ready(self._latency_queue, t_s, sensor=self)
         if self.rng.random() < self.noise.dropout_prob:
-            return _deliver_ready(self._latency_queue, t_s)
+            return _deliver_ready(self._latency_queue, t_s, sensor=self)
 
         rel_r = target.position_eci_km - truth.position_eci_km
         rel_v = target.velocity_eci_km_s - truth.velocity_eci_km_s
@@ -146,7 +215,7 @@ class RelativeSensor(SensorModel):
         sigma = self._sigma(len(z))
         bias = self._bias(len(z))
         z = z + bias + self.rng.normal(0.0, sigma, size=len(z))
-        return _submit_sample(self._latency_queue, z, t_s, self.noise.latency_s)
+        return _submit_sample(self._latency_queue, z, t_s, self.noise.latency_s, sensor=self)
 
     def _sigma(self, n: int) -> np.ndarray:
         if self.noise.sigma.size == n:

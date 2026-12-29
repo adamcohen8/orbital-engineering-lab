@@ -127,6 +127,22 @@ def _class_has_callable(cls: type, method_name: str) -> bool:
     return False
 
 
+def _is_sampled_guidance(pointer: Any) -> bool:
+    return (
+        getattr(pointer, "module", None) == "sim.rocket.guidance"
+        and getattr(pointer, "class_name", None) == "SampledGuidance"
+    )
+
+
+def _uses_sampled_rocket_guidance(cfg: Any) -> bool:
+    return any(
+        _is_sampled_guidance(pointer)
+        for agent in configured_objects(cfg).values()
+        if getattr(agent, "enabled", False) and str(getattr(agent, "kind", "")).strip().lower() == "rocket"
+        for pointer in getattr(agent, "guidance_modifiers", []) or []
+    )
+
+
 def validate_scenario_plugins(cfg: Any, *, import_plugins: bool = True) -> list[str]:
     errs: list[str] = []
     orbit_cfg = dict(getattr(getattr(getattr(cfg, "simulator", None), "dynamics", {}), "orbit", {}) or {})
@@ -149,6 +165,7 @@ def validate_scenario_plugins(cfg: Any, *, import_plugins: bool = True) -> list[
                 nested_pointer, PluginContract(allow_function=True), nested_path,
                 import_plugins=import_plugins,
             ))
+    sampled_clock = _uses_sampled_rocket_guidance(cfg)
     for object_id, agent in configured_objects(cfg).items():
         if not getattr(agent, "enabled", False):
             continue
@@ -207,13 +224,34 @@ def validate_scenario_plugins(cfg: Any, *, import_plugins: bool = True) -> list[
                     import_plugins=import_plugins,
                 )
             )
+            sampled = False
             for i, p in enumerate(getattr(agent, "guidance_modifiers", []) or []):
-                errs.extend(
-                    _validate_rocket_guidance_modifier(
-                        p, f"{path}.guidance_modifiers[{i}]", import_plugins=import_plugins
-                    )
-                )
+                modifier_path = f"{path}.guidance_modifiers[{i}]"
+                if _is_sampled_guidance(p):
+                    if sampled:
+                        errs.append(f"{modifier_path}: nested SampledGuidance modifiers are unsupported.")
+                    sampled = True
+                    from sim.config.scenario.primitives import _rocket_guidance_stride
+
+                    try:
+                        _rocket_guidance_stride((p.params or {}).get("period_s"), cfg.simulator.dt_s)
+                    except ValueError as exc:
+                        errs.append(f"{modifier_path}: {exc}")
+                errs.extend(_validate_rocket_guidance_modifier(p, modifier_path, import_plugins=import_plugins))
         else:
+            # A timed deployment splits the shared propagation clock for every rocket.
+            initial = getattr(agent, "initial_state", {}) or {}
+            deploy = initial.get("deploy_time_s")
+            if sampled_clock and initial.get("source") == "rocket_deployment" and deploy is not None:
+                duration, dt = cfg.simulator.duration_s, cfg.simulator.dt_s
+                if 0.0 < deploy < duration - math.ulp(duration):
+                    # Match the one-ULP deployment window used by SimulationTimeline.
+                    boundary = round(deploy / dt) * dt
+                    if boundary <= 0.0 or abs(deploy - boundary) > math.ulp(boundary):
+                        errs.append(
+                            f"{path}.initial_state.deploy_time_s must align with simulator.dt_s "
+                            "when SampledGuidance requires a fixed propagation grid."
+                        )
             errs.extend(_validate_satellite_actuator_specs(getattr(agent, "specs", {}) or {}, f"{path}.specs"))
             flight_software = getattr(agent, "flight_software", None)
             if flight_software is not None and getattr(flight_software, "module", None):

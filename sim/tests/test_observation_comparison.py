@@ -50,3 +50,37 @@ def test_native_residuals_via_review_cli(tmp_path, capsys):
     assert report["left"]["ids_by_partition"]["excluded"] is None
     assert report["left"]["counts"]["excluded"] == 4
     assert report["treatment_comparison"]["uncertainty"]["matching_observation_count"] == 1
+
+
+@pytest.mark.parametrize("content, message", [
+    ("observation_id,partition,position_sigma_km,position_sigma_km\na,fit,42,0.05\n", "Duplicate"),
+    ("observation_id,partition,position_sigma_km\na,fit,0.05,42\n", "column count"),
+    ("observation_id,partition,position_sigma_km\na,fit,0.05\nb\n", "column count"),
+])
+def test_reject_ambiguous_residual_columns(tmp_path, capsys, content, message):
+    (tmp_path / "fit.csv").write_text(content)
+    path = tmp_path / "fit.json"
+    path.write_text(json.dumps({**BASE, "residual_csv": ["fit.csv"]}))
+    assert main(["compare-observations", str(path), str(path)]) == 2
+    captured = capsys.readouterr()
+    assert message in captured.err and not captured.out
+
+
+def test_only_common_ids_and_identical_units_can_match(tmp_path, capsys):
+    (tmp_path / "fit.csv").write_text(
+        "observation_id,partition,position_sigma_km,velocity_sigma_km_s\na,fit,0.05,\nb,fit,0.05,\n"
+    )
+    left, right = tmp_path / "left.json", tmp_path / "right.json"
+    left.write_text(json.dumps({**BASE, "residual_csv": ["fit.csv"]}))
+    right.write_text(json.dumps({**BASE, "observations": [
+        {"observation_id": "b", "partition": "fit", "uncertainty": {"position_sigma_m": 0.05}},
+        {"observation_id": "c", "partition": "fit", "uncertainty": {"position_sigma_km": 0.05}},
+    ]}))
+    assert main(["compare-observations", str(left), str(right)]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["only_left"] == ["a"] and report["only_right"] == ["c"]
+    assert report["fit_overlap"] == ["b"]
+    assert report["treatment_comparison"]["uncertainty"] == {
+        "matching_observation_count": 0, "changed": [],
+        "unknown": [{"observation_id": "b", "fields": ["position_sigma_km", "position_sigma_m"]}],
+    }

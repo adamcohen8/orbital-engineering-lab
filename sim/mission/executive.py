@@ -46,6 +46,36 @@ class MissionExecutiveStrategy:
         self._ordered_transitions = self._validate_and_order_transitions(list(self.transitions or []))
         self._transition_armed = {i: True for i, _ in enumerate(self._ordered_transitions)}
 
+        # Index plain string sources on the validated copies. Wildcards,
+        # lists (possibly still shared with the caller) and other selectors
+        # must continue to be checked against the active mode on every tick.
+        if type(self) is not MissionExecutiveStrategy:
+            return
+        self._indices_by_source: dict[str, list[int]] = {}
+        for index, transition in enumerate(self._ordered_transitions):
+            source = transition.get("from_mode") if type(transition) is dict else None
+            token = source.strip() if type(source) is str else ""
+            self._indices_by_source.setdefault(token or "*", []).append(index)
+
+    def _transition_indices(self, active_mode: str) -> list[int] | range:
+        # Preserve the full priority-ordered reset scan when *any* transition
+        # is disarmed, including on the tick that returns to its source mode.
+        sources = getattr(self, "_indices_by_source", None)
+        if (
+            not sources
+            or self._transition_applies_to_mode is not self._default_mode_filter
+            or not all(self._transition_armed.values())
+        ):
+            return range(len(self._ordered_transitions))
+        specific = sources.get(active_mode, [])
+        shared = sources.get("*", [])
+        if not shared or active_mode == "*":
+            return specific
+        if not specific:
+            return shared
+        # The original indices encode both priority and declaration order.
+        return sorted(specific + shared)
+
     def _validate_and_order_transitions(self, transitions: list[Any]) -> list[dict[str, Any]]:
         allowed = {
             "range_lt",
@@ -171,6 +201,8 @@ class MissionExecutiveStrategy:
         token = str(raw).strip()
         return token in {"", "*"} or token == active_mode
 
+    _default_mode_filter = _transition_applies_to_mode
+
     def _evaluate_transition(
         self,
         *,
@@ -287,10 +319,14 @@ class MissionExecutiveStrategy:
         if active_mode is None:
             return
         self._last_transition = None
-        for idx, transition in enumerate(self._ordered_transitions):
+        for idx in self._transition_indices(active_mode):
+            transition = self._ordered_transitions[idx]
             if not isinstance(transition, dict):
                 continue
-            if not self._transition_applies_to_mode(transition, active_mode):
+            # A disarmed transition must still observe its reset threshold while
+            # another mode is active, including the sample that returns to its source.
+            eligible = self._last_transition is None and self._transition_applies_to_mode(transition, active_mode)
+            if not eligible and self._transition_armed.get(idx, True):
                 continue
             to_mode = str(transition.get("to_mode", "") or "").strip()
             if not to_mode or to_mode not in self._modes:
@@ -310,6 +346,8 @@ class MissionExecutiveStrategy:
                     self._transition_armed[idx] = True
                 else:
                     continue
+            if not eligible:
+                continue
             min_mode_duration_s = float(max(float(transition.get("min_mode_duration_s", 0.0) or 0.0), 0.0))
             if (
                 min_mode_duration_s > 0.0
@@ -335,7 +373,6 @@ class MissionExecutiveStrategy:
                 "min_mode_duration_s": float(max(float(transition.get("min_mode_duration_s", 0.0) or 0.0), 0.0)),
                 "priority": int(transition.get("priority", 0) or 0),
             }
-            return
 
     def update(
         self,

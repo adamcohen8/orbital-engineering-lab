@@ -178,6 +178,53 @@ def test_reaction_wheel_hardware_rejects_nonunit_axes_and_nonfinite_restore() ->
         hardware.restore_state({"momentum_n_m_s": [float("nan")]})
 
 
+@pytest.mark.parametrize("jet_isp,expected_isp", [(None, 1600.0), (1200.0, 1200.0)])
+def test_rcs_jet_inherits_shared_isp_unless_overridden(tmp_path, jet_isp, expected_isp):
+    from sim.flight_software import ThrusterOnOffCommand
+    from sim.runtime.satellites.factory import build_satellite_flight_software_runtime
+
+    raw = _actuator_config(tmp_path)
+    raw["objects"]["target"]["flight_software"] = {
+        "stack": "fsw.orbit_reference",
+        "hardware_profile": "hardware.rcs.v1",
+        "task_period_s": 1.0,
+        "params": {"rcs_thrusters": [{
+            "thruster_id": "jet",
+            "direction_body": [1.0, 0.0, 0.0],
+            "position_body_m": [0.0, 1.0, 0.0],
+            "max_thrust_n": 1.0,
+            "isp_s": jet_isp,
+        }]},
+    }
+    cfg = scenario_config_from_dict(raw)
+    target = cfg.objects["target"]
+    runtime = build_satellite_flight_software_runtime(
+        object_id="target", agent_cfg=target, scenario_cfg=cfg, mass_kg=500.0,
+        specific_impulse_s=target.specs["isp_s"], dry_mass_kg=450.0,
+    )
+    truth = StateTruth(
+        np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]),
+        np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3), 500.0, 0.0,
+    )
+    runtime.prepare_interval(truth, start_time_ns=0)
+    issued = runtime.clock_tag(0)
+    command = ActuatorCommand(
+        PacketId("test", "boot", 0), "target", "jet", issued,
+        ValidityInterval(issued, runtime.clock_tag(1_000_000_000)),
+        FrameId("OEL/ACTUATOR/target/translation", "frames-v1"), ThrusterOnOffCommand("jet", True),
+    )
+    runtime.command_bus.publish(command, received_at=issued)
+    wet = runtime.command_interval(truth, start_time_ns=0, end_time_ns=100_000_000)
+    assert wet.force_body_n == (1.0, 0.0, 0.0)
+    assert wet.torque_body_n_m == (0.0, 0.0, -1.0)
+    assert wet.mass_flow_kg_s == pytest.approx(1.0 / (expected_isp * 9.80665))
+    truth.mass_kg = runtime.dry_mass_kg
+    truth.t_s = 0.1
+    dry = runtime.command_interval(truth, start_time_ns=100_000_000, end_time_ns=200_000_000)
+    assert dry.realizations[0].saturated
+    assert dry.force_body_n == dry.torque_body_n_m == (0.0, 0.0, 0.0)
+
+
 def test_propellant_limit_does_not_scale_independent_reaction_wheel_torque() -> None:
     runtime, truth = _mixed_propulsion_attitude_runtime(dry_mass_kg=99.99999)
 
@@ -367,6 +414,36 @@ def test_sensor_release_cadence_is_independent_from_task_and_receipts_do_not_ret
     assert len(evidence["invocations"]) == 5
 
 
+def test_next_boundary_handles_reordered_and_coincident_commands_across_restart() -> None:
+    runtime, truth = _mixed_propulsion_attitude_runtime(dry_mass_kg=0.0, publish_commands=False)
+    runtime.prepare_interval(truth, start_time_ns=0)
+    issued = runtime.clock_tag(0)
+    ms = 1_000_000
+    for sequence, start in enumerate((400, 300, 1200)):
+        command = ActuatorCommand(
+            PacketId("test", "boot", sequence), "sat", "engine", issued,
+            ValidityInterval(runtime.clock_tag(start * ms), runtime.clock_tag((start + 100) * ms)),
+            runtime.body_frame, ContinuousEngineCommand(1.0),
+        )
+        runtime.command_bus.publish(command, received_at=issued)
+
+    def check_boundaries(owner: SatelliteFlightSoftwareRuntime, offset: int) -> None:
+        for start, stop, expected in (
+            (100, 299, 299), (100, 300, 300), (100, 1500, 300), (300, 1500, 400),
+            (400, 1500, 500), (500, 1500, 1000), (1300, 1500, 1500),
+        ):
+            assert owner.next_hard_boundary_ns(
+                after_time_ns=(start - offset) * ms, before_time_ns=(stop - offset) * ms,
+            ) == (expected - offset) * ms
+
+    check_boundaries(runtime, 0)
+    runtime.shutdown(time_ns=100 * ms)
+    restored, _ = _mixed_propulsion_attitude_runtime(
+        dry_mass_kg=0.0, publish_commands=False, initial_checkpoint=runtime.review_evidence()["snapshots"][-1],
+    )
+    check_boundaries(restored, 100)
+
+
 def test_runtime_records_skipped_periodic_releases_in_audit_and_checkpoint_state() -> None:
     runtime, truth = _mixed_propulsion_attitude_runtime(dry_mass_kg=0.0)
 
@@ -451,3 +528,88 @@ def test_single_run_computes_scenario_aerodynamic_lift_need_once(tmp_path: Path)
         assert detector.call_count == 1
     finally:
         engine.object_step_executor.shutdown()
+
+
+@pytest.mark.parametrize(
+    "specs,expected_isp",
+    [
+        ({"actuator_preset": "BASIC_ELECTRIC_PROPULSION"}, 1600.0),
+        ({"actuators": {"preset": "BASIC_GIMBALED_THRUSTER"}}, 235.0),
+        ({"actuator_preset": "BASIC_RCS_6DOF"}, 230.0),
+        ({"actuators": {"orbital": {"isp_s": 350.0}}}, 350.0),
+        ({"actuator_preset": "BASIC_GIMBALED_THRUSTER", "actuators": {"orbital": {"isp_s": 310.0}}}, 310.0),
+        ({"actuator_preset": "BASIC_ELECTRIC_PROPULSION", "isp_s": 1700.0}, 1700.0),
+        ({}, 220.0),
+    ],
+)
+def test_fueled_satellite_resolves_preset_specific_impulse_before_fallback(specs, expected_isp):
+    from sim.runtime.actuator_factory import _resolve_satellite_isp_s
+
+    assert _resolve_satellite_isp_s({"dry_mass_kg": 99.0, "fuel_mass_kg": 1.0, **specs}) == expected_isp
+
+
+@pytest.mark.parametrize(
+    "preset,device",
+    [("BASIC_ELECTRIC_PROPULSION", "electric_propulsion"), ("BASIC_RCS_6DOF", "rcs_cluster")],
+)
+@pytest.mark.parametrize("orbital_override,expected_isp", [({}, 220.0), ({"isp_s": 310.0}, 310.0)])
+def test_disabled_preset_device_does_not_supply_specific_impulse(preset, device, orbital_override, expected_isp):
+    from sim.runtime.actuator_factory import _build_satellite_actuator_stack_from_specs, _resolve_satellite_isp_s
+
+    specs = {
+        "dry_mass_kg": 99.0,
+        "fuel_mass_kg": 1.0,
+        "actuator_preset": preset,
+        "actuators": {"orbital": {device: {"enabled": False}, **orbital_override}},
+    }
+    _, limits, _ = _build_satellite_actuator_stack_from_specs(specs)
+    assert getattr(limits["orbital"], device) is None
+    assert limits["orbital"].isp_s == expected_isp
+    assert _resolve_satellite_isp_s(specs) == expected_isp
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_dry_cutoff_cannot_expose_unbudgeted_opposing_jet(native):
+    from sim.flight_software import ThrusterOnOffCommand
+    from sim.runtime.satellites.flight_software_runtime import rcs_thruster_device
+
+    body = FrameId("BODY", "1")
+    # The requested jets cancel. With an empty tank only the zero-flow jet remains.
+    jets = [
+        rcs_thruster_device(
+            "sat", name, body, direction_body=(direction, 0.0, 0.0),
+            max_thrust_n=1.0, position_body_m=(0.0, 1.0, 0.0), specific_impulse_s=isp,
+        )
+        for name, direction, isp in (("fueled", 1.0, 100.0), ("ideal", -1.0, None))
+    ]
+    if native:
+        pytest.importorskip("oel_rust_orbit")
+        from sim.actuators.rust_physical import enable_hardware
+
+        for _, hardware in jets:
+            enable_hardware(hardware)
+    runtime = SatelliteFlightSoftwareRuntime(
+        satellite_id="sat", stack=PassiveFlightSoftwareStack(PassiveStackConfig("sat")),
+        devices=tuple(device for device, _ in jets),
+        hardware={device.actuator_id: hardware for device, hardware in jets},
+        inertial_frame=FrameId("ECI", "1"), body_frame=body,
+        task_period_ns=1_000_000_000, tick_period_ns=1, dry_mass_kg=100.0,
+    )
+    runtime.max_delta_v_m_s = 0.0025
+    issued = runtime.clock_tag(0)
+    validity = ValidityInterval(issued, runtime.clock_tag(1_000_000_000))
+    for index, (device, _) in enumerate(jets):
+        command = ActuatorCommand(
+            PacketId("test", "boot", index), "sat", device.actuator_id, issued, validity, body,
+            ThrusterOnOffCommand(device.actuator_id, True),
+        )
+        runtime.command_bus.publish(command, received_at=issued)
+    truth = StateTruth(
+        np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]),
+        np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3), 100.0, 0.0,
+    )
+    actual = runtime.command_interval(truth, start_time_ns=0, end_time_ns=1_000_000_000)
+    assert runtime.used_delta_v_m_s == pytest.approx(0.0025)
+    assert actual.force_body_n == pytest.approx((-0.25, 0.0, 0.0))
+    assert actual.torque_body_n_m == pytest.approx((0.0, 0.0, 0.25))
+    assert actual.mass_flow_kg_s == 0.0

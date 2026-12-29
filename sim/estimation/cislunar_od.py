@@ -356,9 +356,11 @@ def apply_cislunar_link_controls(
     """Apply explicit crosslink drop and arrival-delay controls.
 
     The measurement epoch is unchanged; ``arrival_time_s`` records when a
-    distributed node receives the message.  Batch fits remain epoch based and
-    therefore cannot claim latency immunity.  A caller that replays a filter
-    must process rows by ``arrival_time_s`` and handle out-of-sequence updates.
+    distributed node receives the message.  Add link_delay_s to each retained
+    crosslink arrival time and preserve all other arrival times.
+    Batch fits remain epoch based and cannot claim latency immunity.
+    Filter replay must process rows by ``arrival_time_s`` and handle
+    out-of-sequence updates.
     """
 
     if isinstance(observations, CislunarObservationSet):
@@ -379,7 +381,7 @@ def apply_cislunar_link_controls(
         if index in drops:
             reasons.append(f"explicit_link_drop@{row.time_s:g}")
             continue
-        arrival = row.time_s + delay if row.kind.startswith("inter_") else row.time_s
+        arrival = row.arrival_time_s + delay if row.kind.startswith("inter_") else row.arrival_time_s
         kept.append(
             CislunarObservation(
                 time_s=row.time_s,
@@ -412,7 +414,7 @@ class CislunarCR3BP:
     integrator: str = "dopri5"
     adaptive_atol: float = 1.0e-11
     adaptive_rtol: float = 1.0e-11
-    numeric_backend: str = "python"
+    numeric_backend: str = "rust"
     reference_angle_rad: float = 0.0
 
     def __post_init__(self) -> None:
@@ -537,8 +539,9 @@ class CislunarCR3BP:
             * radius
         )
         position = self.body_center(body, time) + radial
-        velocity = np.cross(np.array([0.0, 0.0, self.system.mean_motion_rad_s]), radial)
-        return np.hstack((position, velocity))
+        # Both endpoints use rotating coordinate derivatives. The station
+        # is fixed here, so no inertial transport term belongs in its velocity.
+        return np.hstack((position, np.zeros(3)))
 
     def visibility(
         self, state: Sequence[float] | np.ndarray, sensor: CislunarSensor, time_s: float
@@ -556,7 +559,7 @@ class CislunarCR3BP:
         distance = np.linalg.norm(los)
         if distance <= 0.0:
             return False, "zero_range"
-        if not _line_clear(station[:3], target[:3], self, time, ignore_body=sensor.station_body):
+        if not _line_clear(station[:3], target[:3], self, time):
             return False, "primary_occultation"
         if sensor.kind.endswith("bearing") or sensor.kind.startswith("station_"):
             radial = station[:3] - self.body_center(sensor.station_body, time)
@@ -571,14 +574,10 @@ def _line_clear(
     second: np.ndarray,
     model: CislunarCR3BP,
     time_s: float,
-    *,
-    ignore_body: str | None = None,
 ) -> bool:
     segment = np.asarray(second, dtype=float) - np.asarray(first, dtype=float)
     denominator = float(np.dot(segment, segment))
     for body in ("earth", "moon"):
-        if ignore_body is not None and _normalise_body(ignore_body) == body:
-            continue
         center = model.body_center(body, time_s)
         parameter = 0.0 if denominator == 0.0 else float(np.dot(center - first, segment) / denominator)
         parameter = min(max(parameter, 0.0), 1.0)
@@ -695,21 +694,43 @@ def generate_cislunar_observations(
     seed: int = 0,
     add_noise: bool = True,
     outage_intervals: Iterable[Sequence[float]] | None = None,
+    bias_names: Sequence[str] | None = None,
+    estimate_clocks: bool | None = None,
 ) -> CislunarObservationSet:
     """Generate an auditable cislunar observation packet.
 
     Rows inside an outage or below a visibility mask are omitted, never
     interpolated.  ``requested_count`` and ``omission_reasons`` preserve the
     distinction between no data and a zero residual.
+
+    Supply bias names in truth-state order after the two spacecraft and any
+    clocks. Only range and range rate support additive sensor biases.
+    Set ``estimate_clocks=False`` for four or more biases without clocks,
+    since prediction assumes clocks for states with at least 16 entries.
     """
 
     truth = _state(truth_state, "truth_state")
+    biases = () if bias_names is None else tuple(str(name) for name in bias_names)
+    clock_enabled = truth.size >= 16 if estimate_clocks is None else bool(estimate_clocks)
+    explicit_layout = bias_names is not None or estimate_clocks is not None
+    if explicit_layout:
+        names = joint_state_parameter_names(estimate_clocks=clock_enabled, bias_names=biases)
+        if truth.size != len(names):
+            raise ValueError(f"truth_state has {truth.size} elements; expected {len(names)}")
     times = [_scalar(t, "epoch") for t in epochs_s]
     if any(t < 0.0 or t > model.duration_s for t in times) or any(a > b for a, b in zip(times, times[1:])):
         raise ValueError("epochs must be chronological and inside CR3BP coverage")
     sensor_rows = tuple(row if isinstance(row, CislunarSensor) else _sensor_from_mapping(row) for row in sensors)
     if not sensor_rows:
         raise ValueError("at least one sensor is required")
+    if explicit_layout:
+        for sensor in sensor_rows:
+            if sensor.bias_name is None:
+                continue
+            if sensor.bias_name not in biases:
+                raise ValueError(f"observation references unestimated bias {sensor.bias_name!r}")
+            if sensor.kind not in {"inter_range", "inter_range_rate", "station_range", "station_range_rate"}:
+                raise ValueError(f"{sensor.kind} does not support an additive sensor bias")
     outages = _intervals(outage_intervals)
     rng = np.random.default_rng(seed)
     rows: list[CislunarObservation] = []
@@ -728,7 +749,9 @@ def generate_cislunar_observations(
                 if not visible:
                     reasons.append(f"{sensor.name}:{reason}@{time:g}")
                     continue
-            exact = predict_cislunar_observation(model, state, sensor, time_s=time)
+            exact = predict_cislunar_observation(
+                model, state, sensor, time_s=time, bias_names=biases, estimate_clocks=clock_enabled
+            )
             sigma = sensor.sigma_vector()
             value = exact + (rng.normal(0.0, sigma) if add_noise else 0.0)
             rows.append(
@@ -928,7 +951,8 @@ def analyze_cislunar_observability(
     if scale.size != matrix.shape[1] or np.any(~np.isfinite(scale)) or np.any(scale <= 0.0):
         raise ValueError("scales must contain one finite positive value per parameter")
     scaled = matrix * scale[None, :]
-    u, singular, vt = np.linalg.svd(scaled, full_matrices=False)
+    # Reduced SVD omits exact right-null directions for a wide design.
+    u, singular, vt = np.linalg.svd(scaled, full_matrices=scaled.shape[0] < scaled.shape[1])
     del u
     threshold = (
         0.0 if not singular.size else max(matrix.shape) * np.finfo(float).eps * singular[0] + rank_rtol * singular[0]
@@ -936,7 +960,8 @@ def analyze_cislunar_observability(
     rank = int(np.count_nonzero(singular > threshold))
     weak = []
     for vector in vt[max(0, len(vt) - int(weak_count)) :]:
-        native = vector / scale
+        # The design acts on scaled coordinates, dx = diag(scale) @ vector.
+        native = vector * scale
         native /= max(np.linalg.norm(native), np.finfo(float).tiny)
         weak.append(
             {
@@ -1278,9 +1303,10 @@ def _measurement_jacobian(
     estimate_clocks: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
     predicted = predict_cislunar_observation(model, state, row, bias_names=bias_names, estimate_clocks=estimate_clocks)
-    steps = np.array(
-        [0.05] * 6 * 2 + [1.0e-7, 1.0e-10, 1.0e-7, 1.0e-10] + [1.0e-3] * max(0, state.size - 16), dtype=float
-    )[: state.size]
+    steps = [0.05] * 12
+    if estimate_clocks:
+        steps += [1.0e-7, 1.0e-10, 1.0e-7, 1.0e-10]
+    steps += [1.0e-3] * len(bias_names)
     jacobian = np.empty((predicted.size, state.size), dtype=float)
     for index, step in enumerate(steps):
         plus, minus = state.copy(), state.copy()
@@ -1400,6 +1426,12 @@ def filter_cislunar_joint_od(
                 predicted_covariance += weight * np.outer(item - predicted, item - predicted)
                 cross += weight * np.outer(point - x, item - predicted)
             transition = np.linalg.solve(p, cross).T
+            # Q enters the state observed at this epoch, not the lag
+            # covariance used for the smoother transition above.
+            if np.any(q):
+                propagated, weights_mean, weights_cov = _stable_sigma_points(
+                    predicted, predicted_covariance, float(ukf_alpha), float(ukf_beta), float(ukf_kappa)
+                )
             predicted_measurements = np.asarray(
                 [
                     predict_cislunar_observation(model, item, row, bias_names=bias_names, estimate_clocks=clock_enabled)

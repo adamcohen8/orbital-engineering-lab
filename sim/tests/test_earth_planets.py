@@ -74,6 +74,19 @@ def test_epoch_and_data_required(tmp_path):
         )
 
 
+@pytest.mark.parametrize(
+    "nested, message",
+    [({"jd_utc": JD}, "common moving DE440 epoch"), ({"jd_utc_start": JD - 1}, "matching initial epochs")],
+)
+def test_nested_atmosphere_epoch_cannot_split_planetary_and_lunar_clocks(nested, message):
+    data = raw()
+    s = data["simulator"]
+    s["dynamics"]["orbit"].update(third_body_moon=True, third_body_planets=["venus"], numeric_backend="python")
+    s["environment"].update(ephemeris_mode="de440", atmosphere_env=nested)
+    with pytest.raises(ValueError, match=message):
+        scenario_config_from_dict(data)
+
+
 def test_incompatible_wheel():
     data = raw()
     data["simulator"]["dynamics"]["orbit"].update(third_body_planets="all", numeric_backend="rust")
@@ -89,6 +102,22 @@ def native():
     if getattr(ext, "ONP_EARTH_PLANETS_VERSION", 0) != 1:
         pytest.skip("requires planetary ONP extension")
     return ext
+
+
+@pytest.mark.parametrize("field", [
+    dict(terms=[dict(n=2, m=0, c_nm=-1.08e-3)]),
+    dict(degree=2, source="hpop_ggm03", normalized=False),
+])
+def test_native_planets_reject_unnormalized_gravity_before_preparing_tables(field):
+    native()
+    data = raw()
+    orbit = data["simulator"]["dynamics"]["orbit"]
+    orbit.update(third_body_planets="all", numeric_backend="rust", spherical_harmonics=dict(enabled=True, **field))
+    with (
+        patch.object(EarthPlanets, "prepare", side_effect=AssertionError("incompatible force plan")),
+        pytest.raises(ValueError, match="requires supported native normalized harmonics"),
+    ):
+        scenario_config_from_dict(data)
 
 
 def test_native_constant_tables():

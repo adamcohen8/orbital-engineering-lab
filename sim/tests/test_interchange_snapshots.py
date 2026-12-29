@@ -118,6 +118,38 @@ def test_atomic_pair_snapshot_materializes_and_preserves_both_states(tmp_path: P
         assert list(row.values())[1:] == pytest.approx(expected[row["object_id"]])
 
 
+def test_atomic_snapshot_reuses_one_frozen_store(tmp_path: Path, monkeypatch) -> None:
+    db_path = _run_pair(tmp_path / "source")
+    opened = []
+    original_open = ReviewWorkspace.open
+
+    def record_open(*args, **kwargs):
+        workspace = original_open(*args, **kwargs)
+        opened.append(workspace)
+        return workspace
+
+    monkeypatch.setattr(ReviewWorkspace, "open", record_open)
+    handoff.export_completed_run_snapshot(
+        db_path.parent.parent, output_path=tmp_path / "snapshot.json", object_ids=["chief", "deputy"]
+    )
+    assert len(opened) == 1
+
+
+def test_snapshot_rejects_fractional_event_index_and_conflicting_selectors(tmp_path: Path) -> None:
+    db_path = _run_pair(tmp_path / "source")
+    with sqlite3.connect(db_path) as conn:
+        conn.execute(
+            "INSERT INTO events VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            ("bad", 1.0, 1.6, "deputy", "failure", "warning", "fractional index", "test"),
+        )
+    for extra, reason in (({}, "integer"), ({"sample_index": 2}, "Exactly one")):
+        with pytest.raises(handoff.CompletedRunSnapshotError, match=reason):
+            handoff.export_completed_run_snapshot(
+                db_path.parent.parent, output_path=tmp_path / "snapshot.json",
+                object_ids=["chief", "deputy"], selector="event", event_id="bad", **extra,
+            )
+
+
 def test_event_snapshot_selects_all_objects_at_the_event_sample(tmp_path: Path) -> None:
     db_path = _run_pair(tmp_path / "source")
     with sqlite3.connect(db_path) as conn:
@@ -143,6 +175,40 @@ def test_event_snapshot_selects_all_objects_at_the_event_sample(tmp_path: Path) 
     assert validate_product(product, source_path=product_path).promotable is True
 
 
+def test_snapshot_continuation_checks_each_objects_resources(tmp_path: Path) -> None:
+    db_path = _run_pair(tmp_path / "source")
+    product_path = tmp_path / "snapshot.json"
+    handoff.export_completed_run_snapshot(
+        db_path.parent.parent, output_path=product_path, object_ids=["chief", "deputy"]
+    )
+    product = json.loads(product_path.read_text(encoding="utf-8"))
+    deputy = product["payload"]["states"][1]
+    # The recorded mass at the selected sample differs from the launch specs.
+    deputy["object_specs"].update(mass_kg=82.0, dry_mass_kg=70.0, fuel_mass_kg=12.0)
+    deputy["resource_state"].update(
+        mass_kg=80.0, dry_mass_kg=70.0, fuel_mass_kg=10.0, propellant_state="tracked"
+    )
+    scenario_path = tmp_path / "continued.yaml"
+
+    def materialize():
+        product["product_id"] = compute_product_id(product)
+        product_path.write_text(json.dumps(product), encoding="utf-8")
+        return handoff.materialize_snapshot_onp(
+            product_path, scenario_name="pair", scenario_path=scenario_path,
+            output_dir=tmp_path / "continued", duration_s=1.0, dt_s=1.0,
+        )
+
+    assert materialize()["status"] == "materialized"
+    assert handoff.compare_handoff(product_path, scenario_path)["status"] == "equivalent"
+    deputy["object_specs"]["power"] = {"enabled": True}
+    with pytest.raises(handoff.CompletedRunSnapshotError, match="resource-state handoff"):
+        materialize()
+    del deputy["object_specs"]["power"]
+    deputy["model_assumptions"]["orbit_force_model"]["model"] = "cr3bp"
+    with pytest.raises(handoff.CompletedRunSnapshotError, match="model assumptions"):
+        materialize()
+
+
 def test_snapshot_validator_rejects_non_atomic_epochs(tmp_path: Path) -> None:
     db_path = _run_pair(tmp_path / "source")
     product_path = tmp_path / "snapshot.json"
@@ -160,3 +226,26 @@ def test_snapshot_validator_rejects_non_atomic_epochs(tmp_path: Path) -> None:
 
     assert report.valid is False
     assert any(item.code == "snapshot.epoch_mismatch" for item in report.errors)
+
+
+def test_snapshot_validator_binds_individual_hashes_and_pair_ids(tmp_path: Path) -> None:
+    db_path = _run_pair(tmp_path / "source")
+    product_path = tmp_path / "snapshot.json"
+    handoff.export_completed_run_snapshot(
+        db_path.parent.parent, output_path=product_path, object_ids=["chief", "deputy"]
+    )
+    product = json.loads(product_path.read_text(encoding="utf-8"))
+    payload = product["payload"]
+    hashes = payload["selection"]["state_rows_sha256"]
+    hashes["deputy"] = "invalid"
+    payload["relative_pairs"][0]["chief_id"] = "missing"
+    original = json.dumps(product)
+
+    report = validate_product(product, source_path=product_path)
+
+    assert json.dumps(product) == original
+    assert [(issue.code, issue.path) for issue in report.errors] == [
+        ("continuation.state_hash_invalid", "$.payload.states[1].selection.state_row_sha256"),
+        ("snapshot.state_hash_invalid", "$.payload.selection.state_rows_sha256"),
+        ("snapshot.relative_pair_unbound", "$.payload.relative_pairs[0]"),
+    ]

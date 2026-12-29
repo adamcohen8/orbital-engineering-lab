@@ -15,6 +15,8 @@ from sim.gnc.orbit_v2 import TranslationControlLaw, TranslationController, Trans
 
 @lru_cache(maxsize=32)
 def _prediction_schedule(n, horizon, step, pulse):
+    # Keep schedule accumulation in double precision even for narrow input clocks.
+    horizon, step, pulse = float(horizon), float(step), float(pulse)
     elapsed = 0.0
     matrices, times, active = [], [], []
     while elapsed < horizon - 1e-12:
@@ -133,6 +135,10 @@ class RustRICPDTransferController(RICPDTransferController):
                 self._terminal_gain.ravel().tolist(),
                 self._relative_dynamics.system_matrix()[3:, :].ravel().tolist(),
             )
+        # Zero-reference transfers use the original kernel call unchanged.
+        drift_inputs = {}
+        if (terminal or failed) and np.any(self.desired_state_ric):
+            drift_inputs["drift_state"] = tuple(self.state_signs * state)
         accel, pre, target, error, scale, phase_index = extension().transfer_control(
             tuple(effective),
             tuple(target),
@@ -146,6 +152,7 @@ class RustRICPDTransferController(RICPDTransferController):
             self.burn_time_constant_s,
             self.max_accel_km_s2,
             self.velocity_deadband_m_s,
+            **drift_inputs,
         )
         acceleration_eci = extension().ric_to_eci(accel, tuple(chief))
         phase = ("terminal_cleanup", "final_brake", "guided_burn", "coast")[phase_index]

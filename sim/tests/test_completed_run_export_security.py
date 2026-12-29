@@ -83,6 +83,26 @@ def _write_completed_run(root: Path) -> Path:
     return root
 
 
+def test_long_history_object_selection_stays_within_review_budget(tmp_path: Path) -> None:
+    source = _write_completed_run(tmp_path / "source")
+    with sqlite3.connect(source / "review" / "run.sqlite") as db:
+        db.execute("CREATE INDEX idx_object_time ON object_state(object_id, time_s)")
+        db.executemany(
+            "INSERT INTO object_state(sample_index, time_s, object_id) VALUES (?, ?, 'sat')",
+            ((i, i / 16) for i in range(2, 40002)),
+        )
+        db.execute("INSERT INTO objects(object_id, enabled) VALUES ('disabled', 0), ('empty', 1)")
+        db.execute("INSERT INTO object_state(object_id) VALUES ('disabled')")
+
+    resolve = review_store_adapter._resolve_object_id
+    with review_store_adapter.ReviewWorkspace.open(source) as workspace:
+        assert resolve(workspace, requested=None, event=None) == "sat"
+        assert resolve(workspace, requested="sat", event=None) == "sat"
+        for name in ("empty", "disabled"):
+            with pytest.raises(review_store_adapter.CompletedRunStateExportError, match="no enabled"):
+                resolve(workspace, requested=name, event=None)
+
+
 def test_completed_run_export_uses_retained_source_after_visible_root_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

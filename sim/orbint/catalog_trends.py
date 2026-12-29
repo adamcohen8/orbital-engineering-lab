@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left
 from statistics import median
 
 from sim.estimation.augmented_dynamics import canonical_digest
@@ -255,6 +256,18 @@ def catalog_trends(
     )
 
 
+def _block_neighbors(times, selected, width, blocked):
+    # Selected epochs are separated by at least width, so a candidate can
+    # be inside at most two such neighborhoods. Subtract in the original
+    # order rather than rounding cutoffs via selected +/- width.
+    i = bisect_left(times, selected)
+    for indices in (range(i - 1, -1, -1), range(i, len(times))):
+        for j in indices:
+            if abs(selected - times[j]) >= width:
+                break
+            blocked.add(times[j])
+
+
 def catalog_selection(trends, *, expected_sha256, order="global", limit=12, start_s=None, end_s=None, mode="targeted"):
     """Trace a presentation back to the entire eligible population."""
     data = _open(trends, TRENDS, expected_sha256)
@@ -278,18 +291,33 @@ def catalog_selection(trends, *, expected_sha256, order="global", limit=12, star
             omitted.append(dict(id=r["id"], reason=reason))
         else:
             pool.append(r)
+    # Canonical catalog epochs are finite floats. Keep the original comparison
+    # path for noncanonical documents, including their existing error behavior.
+    policy = data.get("policy")
+    width = policy.get("cluster_s") if type(policy) is dict else None
+    indexed = type(width) in (int, float) and all(type(r) is dict and type(r.get("end_s")) is float for r in pool)
+    times = sorted(r["end_s"] for r in pool) if indexed and order != "chronological" and width > 0 else []
     if order != "chronological":
         pool.sort(key=lambda r: r[order + "_rank"])
+    blocked = set()
     shown = []
     for r in pool:
         if len(shown) >= limit:
             omitted.append(dict(id=r["id"], reason="limit"))
-        elif (
-            any(abs(u["end_s"] - r["end_s"]) < data["policy"]["cluster_s"] for u in shown) and order != "chronological"
-        ):
+            continue
+        if indexed:
+            clustered = r["end_s"] in blocked
+        else:
+            clustered = (
+                any(abs(u["end_s"] - r["end_s"]) < data["policy"]["cluster_s"] for u in shown)
+                and order != "chronological"
+            )
+        if clustered:
             omitted.append(dict(id=r["id"], reason="cluster"))
         else:
             shown.append(r)
+            if times:
+                _block_neighbors(times, r["end_s"], width, blocked)
     return _seal(
         dict(
             schema="oel.orbint.catalog_selection.v1",

@@ -26,7 +26,7 @@ from typing import Any
 import numpy as np
 from scipy.stats import beta, binom, chi2
 
-from sim.estimation.covariance import validate_covariance
+from sim.estimation.covariance import _validate_normalized_covariance, validate_covariance
 
 COVARIANCE_COVERAGE_SCHEMA_VERSION = 1
 DEFAULT_SIGMA_LEVELS = (1.0, 2.0, 3.0)
@@ -38,6 +38,10 @@ _MISSING = object()
 
 def _json(value: Any) -> Any:
     if isinstance(value, np.ndarray):
+        # Float64 arrays already produce plain Python floats. Check their
+        # finiteness together before materializing the same JSON lists.
+        if type(value) is np.ndarray and value.dtype == np.float64 and np.isfinite(value).all():
+            return value.tolist()
         return _json(value.tolist())
     if isinstance(value, (np.floating, np.integer, np.bool_)):
         value = value.item()
@@ -71,8 +75,8 @@ def _coverage_digest(
     return _digest(
         {
             "unit_ids": list(unit_ids),
-            "errors": errors.tolist(),
-            "effective_covariances": effective_covariances.tolist(),
+            "errors": errors,
+            "effective_covariances": effective_covariances,
             "estimate": effective_covariances if estimate is None else np.asarray(estimate, dtype=float),
             "reference": reference,
             "cross": cross,
@@ -243,6 +247,60 @@ class CoverageProtocol:
         }
 
 
+def _check_positive_stack(matrices: np.ndarray, name: str) -> None:
+    """Use the scalar validator's normalized PSD test when every coordinate has positive variance."""
+    diagonal = np.diagonal(matrices, axis1=1, axis2=2)
+    if not np.isfinite(matrices).all() or not (diagonal > 0).all():
+        raise ValueError("requires per-member covariance validation")
+    scales = np.sqrt(diagonal)
+    normalized = matrices / (scales[:, :, None] * scales[:, None, :])
+    _validate_normalized_covariance(normalized, name)
+
+
+def _validate_members(matrices: np.ndarray, name: str) -> None:
+    dimension = matrices.shape[-1]
+    for start in range(0, len(matrices), 128):
+        chunk = matrices[start : start + 128]
+        if len(chunk) > 1 and dimension <= 32:
+            try:
+                with np.errstate(all="raise"):
+                    _check_positive_stack(chunk, name)
+                continue
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                # Replay zero variances, exceptions and warnings in input order.
+                pass
+        for matrix in chunk:
+            validate_covariance(matrix, dimension, name=name)
+
+
+def _reference_errors(covariance, reference, cross, ids):
+    effective = np.empty_like(covariance)
+    dimension = covariance.shape[-1]
+    for start in range(0, len(covariance), 128):
+        block = slice(start, start + 128)
+        estimate, ref, shared = covariance[block], reference[block], cross[block]
+        if len(estimate) > 1 and dimension <= 32:
+            try:
+                with np.errstate(all="raise"):
+                    transpose = shared.swapaxes(1, 2)
+                    joint = np.block([[estimate, shared], [transpose, ref]])
+                    _check_positive_stack(joint, "joint covariance")
+                    effective[block] = estimate + ref - shared - transpose
+                    _check_positive_stack(effective[block], "effective reference-error covariance")
+                continue
+            except (ValueError, FloatingPointError, np.linalg.LinAlgError):
+                # Check joint and effective matrices together in member order,
+                # preserving the original diagnostic and member ID on failure.
+                pass
+        for index in range(start, start + len(estimate)):
+            matrix, ref_matrix, shared_matrix = covariance[index], reference[index], cross[index]
+            joint = np.block([[matrix, shared_matrix], [shared_matrix.T, ref_matrix]])
+            validate_covariance(joint, 2 * dimension, name=f"joint covariance member {ids[index]}")
+            effective[index] = matrix + ref_matrix - shared_matrix - shared_matrix.T
+            validate_covariance(effective[index], dimension, name="effective reference-error covariance")
+    return effective
+
+
 def _arrays(
     errors: Any,
     covariances: Any,
@@ -273,15 +331,13 @@ def _arrays(
         raise ValueError("qualification unit IDs overlap development IDs")
     if covariance.shape != (len(ids), protocol.dimension, protocol.dimension):
         raise ValueError("covariances must contain one matrix per independent member")
-    for matrix in covariance:
-        validate_covariance(matrix, protocol.dimension, name="forecast covariance")
+    _validate_members(covariance, "forecast covariance")
     reference = None if reference_covariances is None else np.asarray(reference_covariances, dtype=float)
     cross = None if cross_covariances is None else np.asarray(cross_covariances, dtype=float)
     if reference is not None:
         if reference.shape != covariance.shape:
             raise ValueError("reference_covariances must match covariance shape")
-        for matrix in reference:
-            validate_covariance(matrix, protocol.dimension, name="reference covariance")
+        _validate_members(reference, "reference covariance")
     if reference_dependence not in {"unknown", "independent", "known_cross_covariance"}:
         raise ValueError("reference_dependence must be unknown, independent, or known_cross_covariance")
     if reference is not None and reference_dependence == "unknown":
@@ -304,12 +360,7 @@ def _arrays(
         return error, covariance, ids, None, None, {"status": "ready", "reference_uncertainty_included": False}
     if reference_dependence == "independent":
         cross = np.zeros_like(covariance)
-    effective = np.empty_like(covariance)
-    for index, (estimate, reference_matrix, cross_matrix) in enumerate(zip(covariance, reference, cross, strict=True)):
-        joint = np.block([[estimate, cross_matrix], [cross_matrix.T, reference_matrix]])
-        validate_covariance(joint, 2 * protocol.dimension, name=f"joint covariance member {ids[index]}")
-        effective[index] = estimate + reference_matrix - cross_matrix - cross_matrix.T
-        validate_covariance(effective[index], protocol.dimension, name="effective reference-error covariance")
+    effective = _reference_errors(covariance, reference, cross, ids)
     return error, effective, ids, reference, cross, {"status": "ready", "reference_uncertainty_included": True}
 
 

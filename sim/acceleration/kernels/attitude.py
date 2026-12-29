@@ -42,6 +42,16 @@ def normalize_quaternion_kernel(q: np.ndarray) -> np.ndarray:
             out[3] = 0.0
             return out
         n2 += q[i] * q[i]
+    if n2 < np.finfo(np.float64).tiny or (q.itemsize == 4 and n2 < np.finfo(np.float32).tiny):
+        # Float32 products can underflow before they reach the double sum.
+        # Widen them here. Only float64 needs the Rust kernel's extra scaling.
+        scale = 1.0 if q.itemsize == 4 else 2.0**600
+        n2 = 0.0
+        for i in range(4):
+            out[i] = np.float64(q[i]) * scale
+            n2 += out[i] * out[i]
+        if n2 > 0.0:
+            return out / np.sqrt(n2)
     if n2 <= 0.0 or not np.isfinite(n2):
         out[0] = 1.0
         out[1] = 0.0

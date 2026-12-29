@@ -101,6 +101,27 @@ def test_portable_reviewer_and_branches(tmp_path, monkeypatch):
     assert c.read_product(export, pin, "history", signal="RANGE", source="pass", offset=1, limit=2) == first
 
 
+def test_trial_links_use_current_concepts_and_check_every_trial(tmp_path):
+    root = tmp_path / "record"
+    request = initial(tmp_path)
+    products = request["annotations"]
+    products["concepts"].append(dict(products["concepts"][0], id="drift"))
+    first = products["trials"][0]
+    trials = [first, dict(first, id="again"), dict(first, id="later", concept="drift")]
+    products["trials"] = trials
+    pin = c.save_investigation(root, **request)
+    assert c.read_product(root, pin, "trials")["rows"] == trials
+
+    # A later revision may reuse a trial ID but cannot rely on a removed concept.
+    renamed = [products["concepts"][0], dict(products["concepts"][1], id="offset")]
+    with pytest.raises(ValueError, match="Unknown concept"):
+        c.save_investigation(root, brief(), parent=pin, annotations=dict(concepts=renamed, trials=trials))
+    revised = [*trials[:-1], dict(trials[-1], concept="offset")]
+    child = c.save_investigation(root, brief(), parent=pin, annotations=dict(concepts=renamed, trials=revised))
+    assert c.read_product(root, child, "trials", run="later")["rows"] == [revised[-1]]
+    assert c.read_product(root, pin, "trials", run="later")["rows"] == [trials[-1]]
+
+
 def test_cli_and_ancestor_tamper(tmp_path, capsys):
     request = tmp_path / "request.json"
     request.write_text(json.dumps(initial(tmp_path)))

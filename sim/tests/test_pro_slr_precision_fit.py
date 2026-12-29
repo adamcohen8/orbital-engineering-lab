@@ -51,9 +51,36 @@ def test_prepare_rows_binds_physical_policy_without_inventing_offsets(monkeypatc
         center_of_mass_offsets_km={"ABCD": -2.5e-7},
     )
     assert rows[0]["corrections"]["center_of_mass"]["one_way_equivalent_km"] == -2.5e-7
-    assert rows[0]["corrections"]["station_eccentricity"]["status"] == "applied"
+    assert rows[0]["corrections"]["station_eccentricity"] == {"status": "unmodeled"}
+    assert rows[0]["precision_fit_policy"]["station_tides"]
+    assert rows[0]["precision_fit_policy"]["pole_tide"]
     assert identity["crd_sha256"] == "a" * 64
     assert identity["earth_orientation_sha256"]
+
+
+def test_pole_tide_preserves_station_eccentricity_and_its_source(monkeypatch, tmp_path):
+    import sim.dynamics.orbit.frames as frames
+    import sim.pro_slr_od.precision_fit as owner
+
+    eop = tmp_path / "eop.txt"
+    eop.write_text("eop fixture\n")
+    monkeypatch.setattr(frames, "_interp_eop", lambda *_: (0.3, 0.2, 0.0, 37.0))
+    tie = {"status": "model", "ecef_offset_km": [0.001, 0.0, 0.0], "source_sha256": "b" * 64}
+    row = {
+        "station_id": "ABCD",
+        "station_metadata": {"ecef_km": [4500.0, 0.0, 4500.0]},
+        "time_jd_utc": 2460000.5,
+        "correction_flags": {},
+        "corrections": {"station_eccentricity": dict(tie)},
+    }
+    monkeypatch.setattr(owner.pooled, "_observations", lambda problem: ([row], []))
+    rows, _ = prepare_precision_rows(
+        SimpleNamespace(object_id="LAGEOS-1", crd_sha256="a" * 64),
+        eop_path=eop,
+        options=PrecisionSlrFitOptions(apply_station_tides=False, apply_pole_tide=True),
+    )
+    assert rows[0]["station_metadata"]["ecef_km"] != row["station_metadata"]["ecef_km"]
+    assert rows[0]["corrections"]["station_eccentricity"] == tie
 
 
 def test_precision_geodesy_setup_binds_crd_and_asset_receipts(monkeypatch, tmp_path):

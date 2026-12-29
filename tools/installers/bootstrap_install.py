@@ -528,7 +528,8 @@ def _use_qualified_python(manifest: dict[str, Any]) -> None:
 
 def _user_launcher_location() -> tuple[Path, Path]:
     if sys.platform == "win32":
-        user_bin = Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local")) / "Programs" / "OEL" / "bin"
+        local = Path(os.environ.get("LOCALAPPDATA", "").strip() or Path.home() / "AppData" / "Local")
+        user_bin = local / "Programs" / "OEL" / "bin"
         target = user_bin / "oel.cmd"
     else:
         user_bin = Path.home() / ".local" / "bin"

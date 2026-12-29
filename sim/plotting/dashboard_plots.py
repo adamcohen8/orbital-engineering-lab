@@ -11,6 +11,7 @@ from sim.plotting.single_run_context import (
     _choose_subject,
     _payload_arrays,
     _plot_eci_trajectories,
+    _require_eci_payload,
     _ric_position,
     _ric_position_for_summary,
     _ric_projection_axis_limits,
@@ -44,6 +45,7 @@ def plot_run_dashboard(
     dpi: int = 150,
 ) -> plt.Figure:
     if payload is not None:
+        _require_eci_payload(payload)
         t_s, truth_by_object, thrust_by_object, belief_by_object, _, target_reference_orbit_truth = _payload_arrays(
             payload
         )
@@ -51,7 +53,8 @@ def plot_run_dashboard(
     truth = dict(truth_by_object or {})
     thrust = dict(thrust_by_object or {})
     ref_id, ref = _choose_reference(truth, target_reference_orbit_truth, reference_object_id)
-    subj_id, subj = _choose_subject(truth, ref_id, object_id)
+    # A separate reference trajectory does not exclude any real object ID.
+    subj_id, subj = _choose_subject(truth, None if ref is target_reference_orbit_truth else ref_id, object_id)
 
     fig = plt.figure(figsize=cap_figsize(14, 9))
     ax_traj = fig.add_subplot(2, 3, 1, projection="3d")
@@ -103,7 +106,7 @@ def plot_run_dashboard(
     ax_thrust.grid(True, alpha=0.3)
     ax_dv.set_title("Cumulative Delta-V")
     ax_dv.set_xlabel("time (s)")
-    ax_dv.set_ylabel("m/s")
+    ax_dv.set_ylabel("Sampled vector estimate (m/s)")
     ax_dv.grid(True, alpha=0.3)
     if thrust:
         ax_thrust.legend(loc="best")
@@ -161,7 +164,14 @@ def plot_rendezvous_summary(
     truth = dict(truth_by_object or {})
     thrust = dict(thrust_by_object or {})
     ref_id, ref = _choose_reference(truth, target_reference_orbit_truth, reference_object_id)
-    subj_id, subj = _choose_subject(truth, ref_id, object_id)
+    # A separate reference trajectory does not exclude any real object ID.
+    subj_id, subj = _choose_subject(truth, None if ref is target_reference_orbit_truth else ref_id, object_id)
+    if payload is not None:
+        # Only this pair contributes states to the rendezvous summary.
+        if subj_id is not None:
+            _require_eci_payload(payload, subj_id)
+        if ref_id is not None and target_reference_orbit_truth is None:
+            _require_eci_payload(payload, ref_id)
 
     fig, axes = plt.subplots(2, 3, figsize=cap_figsize(14, 8))
     if subj is None or ref is None:
@@ -253,7 +263,9 @@ def plot_rendezvous_summary(
     if include_delta_v:
         ax_dv = axes[1, 2]
         plotted_dv = False
-        for oid in [str(subj_id or ""), str(ref_id or "")]:
+        # The separate reference trajectory has a display label but no object thrust.
+        ids = (subj_id,) if ref is target_reference_orbit_truth else (subj_id, ref_id)
+        for oid in ids:
             if not oid or oid not in thrust:
                 continue
             u = thrust.get(oid)
@@ -267,7 +279,7 @@ def plot_rendezvous_summary(
         if not plotted_dv:
             ax_dv.text(0.5, 0.5, "No thrust history available", ha="center", va="center", transform=ax_dv.transAxes)
         ax_dv.set_title("Cumulative Delta-V")
-        ax_dv.set_ylabel("m/s")
+        ax_dv.set_ylabel("Sampled vector estimate (m/s)")
         ax_dv.set_xlabel("time (s)")
         ax_dv.grid(True, alpha=0.3)
         if plotted_dv:
@@ -327,7 +339,7 @@ def plot_control_effort(
     axes[0].grid(True, alpha=0.3)
     axes[0].legend(loc="best")
     axes[1].set_title("Magnitude and Cumulative Delta-V")
-    axes[1].set_ylabel("km/s^2 / m/s")
+    axes[1].set_ylabel("km/s^2 / sampled vector estimate (m/s)")
     axes[1].set_xlabel("time (s)")
     axes[1].grid(True, alpha=0.3)
     axes[1].legend(loc="best")

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import ulp
+from math import isclose, isfinite, ulp
 
 import numpy as np
 
@@ -87,7 +87,7 @@ def _vector_angle_deg(a: np.ndarray, b: np.ndarray) -> float:
     ub = _unit(np.asarray(b, dtype=float).reshape(3))
     if _norm3(ua) <= 0.0 or _norm3(ub) <= 0.0:
         return 0.0
-    return float(np.rad2deg(np.arccos(_clip_scalar(float(np.dot(ua, ub)), -1.0, 1.0))))
+    return float(np.rad2deg(np.arctan2(_norm3(_cross3(ua, ub)), np.dot(ua, ub))))
 
 
 def _limit_vector_cone(v: np.ndarray, axis: np.ndarray, max_angle_rad: float) -> np.ndarray:
@@ -97,12 +97,44 @@ def _limit_vector_cone(v: np.ndarray, axis: np.ndarray, max_angle_rad: float) ->
         return a
     if max_angle_rad <= 0.0:
         return a
-    angle = float(np.arccos(_clip_scalar(float(np.dot(u, a)), -1.0, 1.0)))
-    if angle <= max_angle_rad:
+    # The cross product retains tiny deflections even if the dot product
+    # has rounded to +1 or -1. Keep any resolved turn direction.
+    normal = _cross3(a, u)
+    sine = _norm3(normal)
+    if np.arctan2(sine, np.dot(u, a)) <= max_angle_rad:
         return u
-    lateral = u - float(np.dot(u, a)) * a
-    lateral = _unit(lateral)
+    if sine == 0.0:
+        # Exactly opposite directions have no preferred turn plane.
+        # Pick the least aligned body axis, breaking ties in X, Y, Z order.
+        helper = np.zeros(3)
+        helper[np.argmin(np.abs(a))] = 1.0
+        normal = _cross3(a, helper)
+    lateral = _unit(_cross3(normal, a), eps=0.0)
     return _unit(np.cos(max_angle_rad) * a + np.sin(max_angle_rad) * lateral)
+
+
+def _tvc_waypoint(current: np.ndarray, target: np.ndarray, nominal: np.ndarray, cone: float) -> np.ndarray:
+    """Choose a feasible minor arc between gimbal updates."""
+    if cone < np.pi / 2 or cone >= np.pi:
+        return target
+    # A wide cone is not geodesically convex. Along a minor arc the
+    # projection onto nominal is sinusoidal. Its minimum is interior only
+    # if the inward tangent at each endpoint has negative projection.
+    # Sum and difference avoid cancellation near parallel directions.
+    normal = 0.5 * _cross3(current - target, current + target)
+    if _norm3(current + target) > 1e-12:
+        if np.dot(nominal, _cross3(normal, current)) >= 0 or np.dot(nominal, _cross3(target, normal)) >= 0:
+            return target
+        # The great circle misses the excluded cap about -nominal if the
+        # cap's angular radius does not exceed the pole-to-plane angle.
+        pole_angle = np.arctan2(abs(np.dot(nominal, normal)), _norm3(_cross3(nominal, normal)))
+        if pole_angle >= np.pi - cone:
+            return target
+
+    # The direct arc is blocked or antipodal. Turn inward, then reconsider
+    # the direct route next step. Bound this detour by the requested arc
+    # so a small change in azimuth at the rim cannot cause a large slew.
+    return _limit_vector_cone(nominal, current, np.arctan2(_norm3(normal), np.dot(current, target)))
 
 
 def _step_tvc_vector(
@@ -114,17 +146,20 @@ def _step_tvc_vector(
 ) -> np.ndarray:
     current = _unit(current_body)
     nominal = _unit(nominal_axis_body)
-    target = _limit_vector_cone(target_body, nominal, np.deg2rad(float(sim_cfg.tvc_max_gimbal_deg)))
+    cone = np.deg2rad(float(sim_cfg.tvc_max_gimbal_deg))
+    target = _limit_vector_cone(target_body, nominal, cone)
+    target = _tvc_waypoint(current, target, nominal, cone)
     alpha = float(1.0 - np.exp(-dt_s / max(sim_cfg.tvc_time_constant_s, 1e-9)))
-    blended = _unit((1.0 - alpha) * current + alpha * target)
+    if _norm3(current + target) <= 1e-12:
+        # At opposite commands the lag chord vanishes halfway through.
+        # Apply the same lag fraction to the arc in this singular case.
+        blended = _limit_vector_cone(target, current, alpha * np.pi)
+    else:
+        blended = _unit((1.0 - alpha) * current + alpha * target, eps=0.0)
     if sim_cfg.tvc_rate_limit_deg_s <= 0.0:
         return blended
     max_step = float(np.deg2rad(sim_cfg.tvc_rate_limit_deg_s) * dt_s)
-    step_angle = float(np.arccos(_clip_scalar(float(np.dot(current, blended)), -1.0, 1.0)))
-    if step_angle <= max_step or step_angle <= 1e-12:
-        return blended
-    beta = max_step / step_angle
-    return _unit((1.0 - beta) * current + beta * blended)
+    return _limit_vector_cone(blended, current, max_step)
 
 
 def _stage_engine_perf(stage, pressure_pa: float, numeric_backend: str = "rust") -> tuple[float, float]:
@@ -306,9 +341,61 @@ class RocketAscentSimulator:
         state.t_s = float(t_s)
         return state
 
+    def _validated_propulsion_state(self, state: RocketState) -> RocketState:
+        # Check before RocketState.copy() coerces the index to int. Indices
+        # at or beyond the stage count denote a coasting vehicle.
+        stage = state.active_stage_index
+        if isinstance(stage, bool) or not isinstance(stage, (int, np.integer)) or stage < 0:
+            raise ValueError("active_stage_index must be a non-negative integer.")
+        tanks = np.asarray(state.stage_prop_remaining_kg)
+        if tanks.shape != self._stage_prop0.shape or tanks.dtype.kind not in "fiu":
+            raise ValueError("stage_prop_remaining_kg must contain one real mass per stage.")
+        if any(not isfinite(value) or value < 0.0 for value in tanks):
+            raise ValueError("stage_prop_remaining_kg must be finite and non-negative.")
+        if tanks.dtype.kind == "f" and tanks.itemsize < 8:
+            # Correct an excess only when the adjusted balances still round
+            # back to the caller's original tank measurements.
+            source = tanks
+            tanks = source.astype(float)
+            budget = float(state.mass_kg)
+            for i in range(int(stage), len(tanks)):
+                budget -= float(self._stage_dry[i]) + float(tanks[i])
+                if budget < 0.0:
+                    available = tanks[i] + budget
+                    if available >= 0.0 and source.dtype.type(available) == source[i]:
+                        tanks[i] = available
+                        break
+                    # More than one tank can round up. Split a cumulative
+                    # excess in proportion to each tank's rounding interval.
+                    span = slice(int(stage), i + 1)
+                    original = source[span]
+                    spacing = tanks[span] - np.nextafter(original, np.zeros_like(original))
+                    total_spacing = float(spacing.sum())
+                    if total_spacing > 0.0 and -budget <= 0.5 * total_spacing:
+                        adjusted = tanks[span] + budget * (spacing / total_spacing)
+                        if np.array_equal(adjusted.astype(source.dtype), original):
+                            tanks[span] = adjusted
+                    break
+            state = replace(state, stage_prop_remaining_kg=tanks)
+        self._check_stage_mass(state.mass_kg, int(stage), tanks)
+        return state
+
+    def _check_stage_mass(self, mass_kg: float, stage: int, tanks: np.ndarray) -> None:
+        if not isfinite(mass_kg) or mass_kg < 0.0 or (mass_kg == 0.0 and stage < len(tanks)):
+            raise ValueError("Rocket mass_kg must be finite and positive while stages remain.")
+        if stage < len(tanks):
+            # Partial states need not reproduce the configured liftoff stack.
+            # The active stage must fit, even after a dry-stage separation.
+            # Independently debited tank and vehicle masses can drift slightly.
+            required = float(self._stage_dry[stage]) + float(tanks[stage])
+            if mass_kg < required and not isclose(mass_kg, required, rel_tol=1e-9, abs_tol=1e-9):
+                raise ValueError("Rocket mass_kg cannot be less than active stage dry mass plus propellant.")
+
     def run(self, state0: RocketState | None = None) -> RocketSimResult:
         from sim.resource_limits import _planned_step_count
 
+        if state0 is not None:
+            state0 = self._validated_propulsion_state(state0)
         state = self.initial_state() if state0 is None else state0.copy()
         dt = self.sim_cfg.dt_s
         steps = _planned_step_count(self.sim_cfg.max_time_s, dt)
@@ -344,7 +431,6 @@ class RocketAscentSimulator:
         terminated_early = False
         termination_reason = None
         termination_time = None
-        hold_start_s = None
         hold_needed = self.sim_cfg.insertion_hold_time_s
 
         def _record_sample(idx: int, sample_state: RocketState) -> None:
@@ -373,7 +459,15 @@ class RocketAscentSimulator:
             sma[idx] = a_km
             ecc[idx] = e_k
 
+        def _insertion_sample(idx: int) -> bool:
+            return (
+                stg[idx] >= len(self._stage_dry)
+                and abs(alt[idx] - self.sim_cfg.target_altitude_km) <= self.sim_cfg.target_altitude_tolerance_km
+                and ecc[idx] <= self.sim_cfg.target_eccentricity_max
+            )
+
         _record_sample(0, state)
+        hold_start_s = 0.0 if _insertion_sample(0) else None
         for k in range(steps):
             cmd = self.guidance.command(state, self.sim_cfg, self.vehicle_cfg)
             throttle = _clamp(float(cmd.throttle), 0.0, 1.0)
@@ -458,12 +552,9 @@ class RocketAscentSimulator:
                     )
 
             # insertion criterion: altitude near target and low eccentricity while coasting.
-            alt_compare = alt[sample_idx]
-            near_alt = abs(alt_compare - self.sim_cfg.target_altitude_km) <= self.sim_cfg.target_altitude_tolerance_km
-            low_e = ecc[sample_idx] <= self.sim_cfg.target_eccentricity_max
-            if near_alt and low_e and state.active_stage_index >= len(self._stage_dry):
+            if _insertion_sample(sample_idx):
                 if hold_start_s is None:
-                    hold_start_s = k * dt
+                    hold_start_s = elapsed
                 if elapsed - hold_start_s >= hold_needed - ulp(elapsed):
                     inserted = True
                     insertion_time = state.t_s
@@ -548,6 +639,7 @@ class RocketAscentSimulator:
             raise ValueError("Rocket interval must advance the clock to a finite endpoint.")
         if not np.isfinite(float(command.throttle)):
             raise ValueError("Rocket throttle must be finite.")
+        state = self._validated_propulsion_state(state)
         throttle = _clamp(float(command.throttle), 0.0, 1.0)
         if self.gear_model is not None:
             return advance_landing(self, state, command, throttle, h)
@@ -594,8 +686,7 @@ class RocketAscentSimulator:
         mass_start_kg = float(s.mass_kg)
         mass_for_thrust_kg = max(mass_start_kg, 1e-9)
         mass_for_forces_kg = max(mass_start_kg, 1e-9)
-        stage_separated = False
-        pending_stage_separation = False
+        separation_mass_kg = None
         env, atmos, air_velocity = self._atmosphere(s)
         ambient_pressure_pa = float(atmos["pressure_pa"])
 
@@ -641,6 +732,9 @@ class RocketAscentSimulator:
                     burn_fraction = 0.0 if full_step_dm_prop <= 0.0 else float(dm_prop / full_step_dm_prop)
                     thrust_n = full_step_thrust_n * burn_fraction
                     mass_for_thrust_kg = max(mass_start_kg - 0.5 * dm_prop, 1e-9)
+                # A caller's integer or float32 tank array must not round the
+                # burn independently of the vehicle mass. Convert the owned copy.
+                s.stage_prop_remaining_kg = np.asarray(s.stage_prop_remaining_kg, dtype=float)
                 s.stage_prop_remaining_kg[stage_i] = prop_left - dm_prop
                 s.mass_kg = max(0.0, s.mass_kg - dm_prop)
 
@@ -649,7 +743,8 @@ class RocketAscentSimulator:
             # aero/orbit propagation, so old-stage geometry is not combined
             # with post-separation mass.
             if s.stage_prop_remaining_kg[stage_i] <= 1e-9:
-                pending_stage_separation = True
+                separation_mass_kg = max(0.0, s.mass_kg - self._stage_dry[stage_i])
+                self._check_stage_mass(separation_mass_kg, stage_i + 1, s.stage_prop_remaining_kg)
 
         nominal_thrust_axis_body = _unit(np.asarray(self.vehicle_cfg.thrust_axis_body, dtype=float))
         tvc_target_body = (
@@ -701,7 +796,13 @@ class RocketAscentSimulator:
         if in_atmosphere and table is not None:
             # Use the same wind and atmosphere sample as rocket navigation.
             flow = AeroState.from_air_velocity(float(atmos["density_kg_m3"]), v_rel_eci_m_s)
-            table_loads = table.evaluate_flow(s, flow, float(atmos["sound_speed_m_s"]))
+            table_loads = table.evaluate_flow(
+                s,
+                flow,
+                float(atmos["sound_speed_m_s"]),
+                center_body_m=self.sim_cfg.aero.table_center_body_m,
+                numeric_backend=self.sim_cfg.numeric_backend,
+            )
             accel_aero_eci_km_s2 = table_loads.force_eci_n / max(mass_for_forces_kg, 1e-9) / 1e3
             torque_aero_body_nm = table_loads.torque_body_nm
             last_q_dyn = table_loads.pressure_pa
@@ -801,13 +902,12 @@ class RocketAscentSimulator:
         s.attitude_quat_bn = qn
         s.angular_rate_body_rad_s = wn
         s.t_s = s.t_s + dt_s
-        if pending_stage_separation and stage_i < len(self._stage_dry):
-            s.mass_kg = max(0.0, s.mass_kg - self._stage_dry[stage_i])
+        if separation_mass_kg is not None:
+            s.mass_kg = separation_mass_kg
             s.active_stage_index += 1
-            stage_separated = True
         # attach last-step telemetry attribute for logging convenience.
         s._last_step_thrust_n = thrust_n
-        s._last_step_stage_sep = stage_separated
+        s._last_step_stage_sep = separation_mass_kg is not None
         s._last_step_force_mass_kg = mass_for_forces_kg
         s._last_step_thrust_axis_eci = thrust_axis_eci.copy()
         s._last_step_thrust_accel_eci_km_s2 = accel_thrust_eci_km_s2.copy()

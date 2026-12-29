@@ -329,6 +329,36 @@ def test_any_event_uses_sequence_cursor(tmp_path: Path) -> None:
     assert result.event["sequence"] == 2
 
 
+def test_await_prefers_terminal_commit_during_owner_check(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    run_id, _ = _create(store)
+    identity = store.read_manifest(run_id).identity
+    store.create_owner(
+        run_id,
+        owner_token="finishing-owner",
+        pid=999999,
+        host_sha256=local_host_sha256(),
+        heartbeat_interval_s=1.0,
+        stale_after_s=15.0,
+    )
+
+    def finish_and_exit(_pid: int) -> bool:
+        _complete(store, run_id)
+        return False
+
+    result = await_run(
+        store,
+        run_id,
+        timeout_s=0.0,
+        process_alive=finish_and_exit,
+        expected_manifest_ref=identity.manifest_ref,
+        expected_normalized_config_sha256=identity.normalized_config_sha256,
+    )
+    assert result.outcome == "terminal"
+    assert result.state == store.read_manifest(run_id).state_dict()
+    assert result.event["event"] == "completed"
+
+
 def test_lost_owner_wakes_read_only_await_then_reconciles_interrupted(tmp_path: Path) -> None:
     store = _store(tmp_path)
     run_id, _ = _create(store)
@@ -371,6 +401,36 @@ def test_lost_owner_wakes_read_only_await_then_reconciles_interrupted(tmp_path: 
     repeated = reconcile_stale_run(store, run_id, process_alive=lambda _: False)
     assert repeated.outcome == "already_terminal"
     assert repeated.run_state_changed is False
+
+
+@pytest.mark.parametrize("failed_publication", ["event", "locator"])
+def test_reconcile_returns_verified_commit_after_notification_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failed_publication: str,
+) -> None:
+    with _store(tmp_path) as store:
+        run_id, _ = _create(store)
+        store.create_owner(
+            run_id,
+            owner_token="test-owner",
+            pid=999999,
+            host_sha256=local_host_sha256(),
+            heartbeat_interval_s=1.0,
+            stale_after_s=15.0,
+        )
+
+        def fail_publication(*args: object) -> None:
+            raise RunPolicyError("synthetic notification failure")
+
+        if failed_publication == "event":
+            monkeypatch.setattr(lifecycle_store, "_append_event", fail_publication)
+        else:
+            monkeypatch.setattr(store, "_write_locator", fail_publication)
+
+        result = reconcile_stale_run(store, run_id, process_alive=lambda _: False)
+        assert result.outcome == "interrupted"
+        assert result.run_state_changed
+        assert result.state == store.read_manifest(run_id).state_dict()
+        assert reconcile_stale_run(store, run_id).outcome == "already_terminal"
 
 
 def test_reconcile_persistent_transient_owner_read_is_stable_observer_error(
@@ -678,6 +738,31 @@ def _prepared(tmp_path: Path, name: str) -> tuple[LifecycleStore, object]:
     return store, prepared
 
 
+def test_failed_completion_notification_preserves_committed_log(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import hashlib
+
+    store, prepared = _prepared(tmp_path, "completion-notification-failure")
+    append_event = lifecycle_store._append_event
+
+    def fail_completion_event(path, event):
+        if event.state is RunState.COMPLETED:
+            raise OSError("synthetic notification write failure")
+        append_event(path, event)
+
+    monkeypatch.setattr(lifecycle_store, "_append_event", fail_completion_event)
+    result = run_foreground(
+        prepared, store=store, execution_service=_SuccessfulExecution(), capture_execution_output=True,
+    )
+    assert result.succeeded
+    manifest = store.read_manifest(result.handle.identity.run_id)
+    record = next(item for item in manifest.artifacts["files"] if item["path"] == "lifecycle/execution.log")
+    content = (prepared.output_dir / record["path"]).read_bytes()
+    assert record["bytes"] == len(content)
+    assert record["sha256"] == hashlib.sha256(content).hexdigest()
+
+
 def test_terminal_await_survives_failed_event_publication(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -766,6 +851,39 @@ def test_lifecycle_rejects_duplicate_yaml_mapping_keys(tmp_path: Path) -> None:
             workspace_root=tmp_path,
             resource_estimator=_safe_estimate,
         )
+
+
+@pytest.mark.parametrize("changed", ["scenario", "plan", "output"])
+def test_foreground_rejects_drift_before_acceptance(tmp_path: Path, changed: str) -> None:
+    store, prepared = _prepared(tmp_path, "drift")
+    if changed == "scenario":
+        prepared.config.objects["target"].specs["mass_kg"] = 150.0
+    elif changed == "plan":
+        prepared.resource_plan["action"] = "refuse"
+    else:
+        prepared = replace(prepared, output_dir=prepared.output_dir.with_name("other"))
+    with pytest.raises(RunPolicyError, match="changed after validation"):
+        run_foreground(prepared, store=store, execution_service=_SuccessfulExecution())
+    assert not prepared.output_dir.exists()
+
+
+def test_foreground_uses_validated_snapshot_after_handle_callback(tmp_path: Path) -> None:
+    store, prepared = _prepared(tmp_path, "snapshot")
+    observed = []
+
+    class RecordingExecution(_SuccessfulExecution):
+        def run_single(self, config: Any, *, step_callback: Any = None) -> dict[str, object]:
+            observed.append(config.objects["target"].specs["mass_kg"])
+            return super().run_single(config, step_callback=step_callback)
+
+    def change_original(_handle: Any) -> None:
+        prepared.config.objects["target"].specs["mass_kg"] = 150.0
+
+    result = run_foreground(
+        prepared, store=store, execution_service=RecordingExecution(), on_handle=change_original,
+    )
+    assert result.succeeded
+    assert observed == [300.0]
 
 
 def test_foreground_runner_commits_handle_artifacts_and_review(tmp_path: Path) -> None:

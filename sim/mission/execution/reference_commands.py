@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 
 from sim.core.models import Command, StateBelief, StateTruth
-from sim.mission.strategies.base import _desired_attitude_for_thrust
+from sim.mission.strategies.base import _desired_attitude_for_thrust, _knowledge_for_lookup
 from sim.utils.frames import ric_dcm_ir_from_rv
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
@@ -258,7 +258,7 @@ class CoastUntilConditionExecution:
     ) -> dict[str, Any]:
         released = self.release_time_s is not None and float(t_s) >= self.release_time_s
         measured_range = None
-        knowledge = dict(own_knowledge or {})
+        knowledge = _knowledge_for_lookup(own_knowledge)
         if self.target_id and self.target_id in knowledge and knowledge[self.target_id].state.size >= 3:
             measured_range = float(np.linalg.norm(knowledge[self.target_id].state[:3] - truth.position_eci_km))
             if self.release_range_km is not None and measured_range <= self.release_range_km:
@@ -375,7 +375,7 @@ class KeepOutGateExecution:
         own_knowledge: dict[str, StateBelief] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        target = dict(own_knowledge or {}).get(self.target_id)
+        target = _knowledge_for_lookup(own_knowledge).get(self.target_id)
         range_km = None
         active = False
         thrust = np.asarray(intent.get("command_thrust_eci_km_s2", np.zeros(3)), dtype=float).reshape(3)

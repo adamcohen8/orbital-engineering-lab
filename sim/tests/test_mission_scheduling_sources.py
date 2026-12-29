@@ -363,3 +363,31 @@ def test_build_solve_and_replay_sources_cli(generated_chain: Path, tmp_path: Pat
     assert built.returncode == 0, built.stdout + built.stderr
     assert replayed.returncode == 0, replayed.stdout + replayed.stderr
     assert json.loads(replayed.stdout)["source_status"] == "verified"
+
+
+@pytest.mark.parametrize("command", ["solve", "build-solve"])
+def test_cli_rejects_duplicate_delivery_requirement(command, tmp_path, capsys):
+    from sim.mission_scheduling import main
+
+    source = tmp_path / "ambiguous.json"
+    source.write_text(
+        '{"require_observation_delivery_by_horizon":true,"require_observation_delivery_by_horizon":false}',
+        encoding="utf-8",
+    )
+    assert main([command, str(source), "--output-dir", str(tmp_path / "result")]) == 2
+    assert "duplicate field" in json.loads(capsys.readouterr().out)["message"]
+
+
+@pytest.mark.parametrize("field", ["assets", "collection_sources", "link_sources"])
+def test_source_plan_invalid_inventories_raise_structured_errors(field):
+    with pytest.raises(MissionSchedulingError, match=f"{field} must be a JSON array"):
+        MissionSchedulingSourcePlan.from_mapping({field: None})
+
+
+@pytest.mark.parametrize("field", ["maximum_candidates", "minimum_selected_observations"])
+@pytest.mark.parametrize("bad", [None, 2.0])
+def test_source_plan_validates_integer_controls_like_direct_problem(generated_chain, field, bad):
+    payload = _plan(generated_chain)
+    payload[field] = bad
+    with pytest.raises(MissionSchedulingError, match=f"{field} must be an integer"):
+        MissionSchedulingSourcePlan.from_mapping(payload)

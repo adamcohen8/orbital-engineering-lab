@@ -114,7 +114,7 @@ where
         t: S,
         p22: S,
         p23: S,
-    ) -> (S, S)
+    ) -> core::result::Result<(S, S), gp::Error>
     where
         f64: Left<S> + Left<f64>,
     {
@@ -205,13 +205,18 @@ where
                 .unwrap_or(Ordering::Equal)
                 == ordering
             {
-                return (
+                let mean_motion =
+                    self.mean_motion + ni_dot * (t - self.t) + ni_ddot * (t - self.t).powi(2) * 0.5;
+                // Vallado status 2 precedes the fractional power and eccentricity checks.
+                if !mean_motion.primal().is_finite() || mean_motion.primal() <= 0.0 {
+                    return Err(gp::Error::InvalidMeanMotion {
+                        mean_motion: mean_motion.primal(),
+                        t: t.primal(),
+                    });
+                }
+                return Ok((
                     // p₂₈ = (kₑ / (nᵢ + ṅᵢ (t - tᵢ) + ¹/₂ n̈ᵢ (t - tᵢ)²))²ᐟ³
-                    (geopotential.ke
-                        / (self.mean_motion
-                            + ni_dot * (t - self.t)
-                            + ni_ddot * (t - self.t).powi(2) * 0.5))
-                        .powf(2.0 / 3.0),
+                    (geopotential.ke / mean_motion).powf(2.0 / 3.0),
                     match *resonance {
                         propagator::Resonance::OneDay { .. } => {
                             // p₂₉ = λᵢ + λ̇ᵢ (t - tᵢ) + ¹/₂ ṅᵢ (t - tᵢ)² - p₂₂ - p₂₃ + θ
@@ -231,7 +236,7 @@ where
                                 + 2.0 * sidereal_time
                         }
                     },
-                );
+                ));
             }
 
             // tᵢ₊₁ = tᵢ + Δt
@@ -320,8 +325,8 @@ where
     //                     0.39785416 sin Ωₗₑ / sin Iₗ
     //      + tan⁻¹ ------------------------------------------ - Ωₗₑ
     //              cos Ωₗ cos Ωₗₑ + 0.91744867 sin Ωₗ sin Ωₗₑ
-    let lunar_argument_of_perigee = 5.8351514
-        + 0.001944368 * d1900
+    let gamma = 5.8351514 + 0.001944368 * d1900;
+    let lunar_argument_of_perigee = gamma
         + (0.39785416 * lunar_right_ascension_epsilon.sin() / lunar_inclination_sine).atan2(
             lunar_right_ascension_cosine * lunar_right_ascension_epsilon.cos()
                 + 0.91744867 * lunar_right_ascension_sine * lunar_right_ascension_epsilon.sin(),
@@ -345,8 +350,9 @@ where
         lunar_argument_of_perigee.cos(),
         LUNAR_PERTURBATION_COEFFICIENT,
         LUNAR_MEAN_MOTION,
-        // Mₗ₀ = (-1.1151842 + 0.228027132 d₁₉₀₀) rem 2π
-        (-1.1151842 + 0.228027132 * d1900) % (2.0 * core::f64::consts::PI),
+        // Preserve Vallado dscom's rounding order. Folding gamma into the
+        // coefficients changes the phase near the retrograde singularity.
+        (4.7199672 + 0.22997150 * d1900 - gamma) % (2.0 * core::f64::consts::PI),
         p2,
         b0,
     );
@@ -519,13 +525,13 @@ where
                                 };
 
                             // G₅₂₀ = │ - 532.114 + 3017.977 e₀ - 5740.032 e₀² + 3708.276 e₀³ if e₀ ≤ 0.65
-                            //        │ 1464.74 - 4664.75 e₀ + 3763.64 e₀²                    if 0.65 < e₀ < 0.715
+                            //        │ 1464.74 - 4664.75 e₀ + 3763.64 e₀²                    if 0.65 < e₀ ≤ 0.715
                             //        │ - 5149.66 + 29936.92 e₀ - 54087.36 e₀² + 31324.56 e₀³ otherwise
                             let g520 = if orbit_0.eccentricity.primal() <= G211_E {
                                 -532.114 + 3017.977 * orbit_0.eccentricity
                                     - 5740.032 * orbit_0.eccentricity.powi(2)
                                     + 3708.276 * orbit_0.eccentricity.powi(3)
-                            } else if orbit_0.eccentricity.primal() < G520_E {
+                            } else if orbit_0.eccentricity.primal() <= G520_E {
                                 1464.74 - 4664.75 * orbit_0.eccentricity
                                     + 3763.64 * orbit_0.eccentricity.powi(2)
                             } else {
@@ -720,7 +726,7 @@ where
                     t,
                     p22,
                     p23,
-                ),
+                )?,
                 _ => panic!("state cannot be None with a deep space propagator"),
             },
         };

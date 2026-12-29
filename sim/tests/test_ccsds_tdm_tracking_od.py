@@ -68,6 +68,13 @@ def test_tdm_parses_roundtrips_and_retains_source_identity(tmp_path: Path) -> No
         ("PATH = 2,1", "PATH = 1,2,1", "PATH = 2,1"),
         ("RANGE_UNITS = km", "RANGE_UNITS = s", "RANGE_UNITS = km"),
         ("RANGE_MODULUS = 0", "RANGE_MODULUS = 100", "ambiguous range"),
+        ("RANGE_MODULUS = 0", "RANGE_MODULUS = 1e-999", "ambiguous range"),
+        ("RANGE_MODULUS = 0", "RANGE_MODULUS = 0_0", "must be numeric"),
+        ("1251.430312759146", "-1e-999", "underflows to zero"),
+        ("1251.430312759146", "1e-999", "underflows to zero"),
+        ("180.000000000000", "-180.00000000000000001", "ANGLE_1 must lie within"),
+        ("18.454853241568", "90.00000000000000001", "ANGLE_2 must lie within"),
+        ("18.454853241568", "-90.00000000000000001", "ANGLE_2 must lie within"),
         ("TIME_SYSTEM = UTC", "TIME_SYSTEM = TAI", "TIME_SYSTEM = UTC"),
         (
             "RANGE = 2000-01-01T12:00:00Z 1251.430312759146",
@@ -86,12 +93,96 @@ def test_tdm_profile_fails_closed_on_unsupported_semantics(old: str, new: str, m
         parse_tdm_kvn(text)
 
 
+@pytest.mark.parametrize("token", ["0e-999", "5e-324"])
+def test_tdm_preserves_exact_limits_and_representable_ranges(token: str) -> None:
+    text = TDM.read_text(encoding="utf-8").replace("RANGE_MODULUS = 0", "RANGE_MODULUS = 0.0E+20")
+    text = text.replace("180.000000000000", "-180", 1).replace("18.454853241568", "90.0", 1)
+    message = parse_tdm_kvn(text.replace("1251.430312759146", token, 1))
+    assert [obs.value for obs in message.segments[0].observations[:3]] == [-180.0, 90.0, float(token)]
+    assert compare_tdm(message, parse_tdm_kvn(serialize_tdm_kvn(message)))["equivalent"]
+
+
+def test_tdm_distinct_observations_keep_distinct_canonical_values() -> None:
+    raw = TDM.read_text(encoding="utf-8")
+    original = parse_tdm_kvn(raw.replace("1251.430312759146", "1000.0000000000001", 1))
+    neighbor = parse_tdm_kvn(raw.replace("1251.430312759146", "1000", 1))
+    encoded = serialize_tdm_kvn(original)
+    assert encoded != serialize_tdm_kvn(neighbor)
+    assert compare_tdm(original, parse_tdm_kvn(encoded))["equivalent"]
+
+
 def test_tdm_rejects_incomplete_segment_and_non_ascii() -> None:
     text = TDM.read_text(encoding="utf-8")
     with pytest.raises(CcsdsTdmError, match="incomplete segment"):
         parse_tdm_kvn(text.replace("DATA_STOP\n", "", 1))
     with pytest.raises(CcsdsTdmError, match="printable ASCII"):
         parse_tdm_kvn(text.replace("ORIGINATOR = OEL", "ORIGINATOR = OÉL", 1))
+
+
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_tdm_rejects_hidden_observations_inside_comments(separator: str) -> None:
+    text = TDM.read_text(encoding="utf-8").replace("RANGE = ", f"COMMENT ignored{separator}RANGE = ", 1)
+    with pytest.raises(CcsdsTdmError, match="printable ASCII"):
+        parse_tdm_kvn(text)
+
+
+@pytest.mark.parametrize("control", ["\x00", "\x1f", "\x7f"])
+def test_tdm_rejects_nonprinting_station_identifiers(control: str) -> None:
+    text = TDM.read_text(encoding="utf-8").replace("OEL-STATION", f"OEL{control}-STATION")
+    with pytest.raises(CcsdsTdmError, match="printable ASCII"):
+        parse_tdm_kvn(text)
+
+
+@pytest.mark.parametrize("separator", ["\r", "\r\n", "\n"])
+def test_tdm_line_length_excludes_line_terminator(separator: str) -> None:
+    text = TDM.read_text(encoding="utf-8").replace("DATA_START\n", "DATA_START\nCOMMENT " + "x" * 246 + "\n")
+    message = parse_tdm_kvn(text.replace("\n", separator))
+    assert message.segments[0].data_comments == ("x" * 246,)
+    assert message.segments[0].observations == read_tdm_kvn(TDM).segments[0].observations
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r\n", "\r", "\v", "\x85", "\u2028", "\u2029"])
+def test_direct_tdm_comment_cannot_create_an_observation(separator):
+    message = read_tdm_kvn(TDM)
+    segment = message.segments[0]
+    reduced = replace(segment, observations=segment.observations[1:])
+    note = "ANGLE_1 = 2000-01-01T12:00:00Z 89"
+    valid = replace(reduced, data_comments=(note,))
+    recovered = parse_tdm_kvn(serialize_tdm_kvn(replace(message, segments=(valid,))))
+    assert recovered.segments == (valid,)
+
+    invalid = replace(reduced, data_comments=(f"note{separator}{note}",))
+    with pytest.raises(CcsdsTdmError, match="Multiline"):
+        serialize_tdm_kvn(replace(message, segments=(invalid,)))
+
+
+@pytest.mark.parametrize("key", ["ORIGINATOR", "MESSAGE_ID", "PARTICIPANT_1", "TRACK_ID"])
+@pytest.mark.parametrize("length", [252, 253, 254])
+def test_tdm_long_assignment_preserves_value_and_fits_line_limit(key, length):
+    raw = TDM.read_text(encoding="utf-8")
+    old = next(line for line in raw.splitlines() if line.startswith(key + " = "))
+    value = "x" * (length - len(key) - 1)
+    message = parse_tdm_kvn(raw.replace(old, f"{key}={value}"))
+    encoded = serialize_tdm_kvn(message)
+    expected = f"{key} = {value}" if length == 252 else f"{key}={value}"
+    assert expected in encoded.splitlines()
+    assert compare_tdm(message, parse_tdm_kvn(encoded))["equivalent"]
+
+
+@pytest.mark.parametrize("comment", ["ΔV profile", "bad\x00value", "x" * 247, "tab\tvalue"])
+def test_direct_tdm_unreadable_comments_do_not_replace_output(tmp_path, comment):
+    target = tmp_path / "output.tdm"
+    target.write_text("previous")
+    with pytest.raises(CcsdsTdmError, match="printable ASCII|tab-free"):
+        write_tdm_kvn(replace(read_tdm_kvn(TDM), header_comments=(comment,)), target)
+    assert target.read_text() == "previous"
+
+
+@pytest.mark.parametrize("value", ["", "   ", "x" * 244])
+def test_direct_tdm_rejects_unreadable_message_id(value):
+    message = read_tdm_kvn(TDM)
+    with pytest.raises(CcsdsTdmError, match="MESSAGE_ID|254 characters"):
+        serialize_tdm_kvn(replace(message, header=replace(message.header, message_id=value)))
 
 
 def test_tdm_writer_validates_before_preserving_or_atomically_replacing_target(tmp_path: Path) -> None:

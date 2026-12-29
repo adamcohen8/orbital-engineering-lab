@@ -441,22 +441,32 @@ def _start_async(handler: Any, arguments: dict[str, Any], *, cancel_event: Event
     if callable(enforce_ceiling):
         enforce_ceiling(prepared.resource_plan)
     store = _lifecycle_store(handler)
-    accepted: list[Any] = []
-    accepted_state: list[dict[str, Any]] = []
-    accepted_event = threading.Event()
-    worker_error: list[BaseException] = []
+    published = threading.Event()
+    publication_lock = threading.Lock()
+    outcome: tuple[Any, dict[str, Any]] | BaseException | None = None
+
+    def publish(value: tuple[Any, dict[str, Any]] | BaseException) -> bool:
+        # Only one outcome can win. Once accepted, the durable lifecycle
+        # reports later owner failures independently of the start request.
+        nonlocal outcome
+        with publication_lock:
+            if outcome is not None:
+                return False
+            outcome = value
+            published.set()
+            return True
 
     def on_handle(handle: Any) -> None:
-        accepted.append(handle)
         try:
             observed = inspect_run(store, handle.identity.run_id)
             if observed.outcome != "found" or observed.state is None:
                 raise RuntimeError("The accepted lifecycle run could not be observed.")
-            accepted_state.append(observed.state)
         except BaseException as exc:
-            worker_error.append(exc)
-        finally:
-            accepted_event.set()
+            publish(exc)
+            # Abort before execution if the caller cannot observe acceptance.
+            raise
+        if not publish((handle, observed.state)):
+            raise RuntimeError("The start request timed out before acceptance.")
 
     def run() -> None:
         try:
@@ -471,8 +481,10 @@ def _start_async(handler: Any, arguments: dict[str, Any], *, cancel_event: Event
                 capture_execution_output=False,
             )
         except BaseException as exc:  # owner loss is represented by lifecycle state
-            worker_error.append(exc)
-            accepted_event.set()
+            publish(exc)
+        else:
+            if not published.is_set():
+                publish(RuntimeError("The lifecycle owner exited before publishing an accepted run handle."))
         finally:
             # The detached owner retains the store only for the duration of
             # foreground execution.  Observation calls reopen their own
@@ -482,14 +494,12 @@ def _start_async(handler: Any, arguments: dict[str, Any], *, cancel_event: Event
 
     worker = threading.Thread(target=run, name="oel-mcp-foreground-run", daemon=True)
     worker.start()
-    if not accepted_event.wait(10.0):
-        raise RuntimeError("The lifecycle owner did not publish an accepted run handle.")
-    if worker_error:
-        raise worker_error[0]
-    if not accepted or not accepted_state:
-        raise RuntimeError("The lifecycle owner exited before publishing an accepted run handle.")
-    handle = accepted[0]
-    state = accepted_state[0]
+    if not published.wait(10.0):
+        publish(RuntimeError("The lifecycle owner did not publish an accepted run handle."))
+    if isinstance(outcome, BaseException):
+        raise outcome
+    assert outcome is not None
+    handle, state = outcome
     return {
         "status": "accepted",
         "handle": handle.to_dict(),
@@ -535,15 +545,49 @@ def dispatch(
             with _lifecycle_store(self) as store:
                 return _run_result(inspect_run(store, arguments["run_id"], **_optional_identity(arguments)))
 
-        return self._envelope(contract=contract, arguments=arguments, operation=operation, outcome_status=lambda _result: "completed", evidence=lambda _result: {"complete": True, "empty": False, "truncated": False})
+        return self._envelope(
+            contract=contract,
+            arguments=arguments,
+            operation=operation,
+            evidence=lambda result: {
+                "complete": result["outcome"] == "found",
+                "empty": result["state"] is None,
+                "truncated": False,
+            },
+        )
     if contract.tool_id == "oel.run_events.v1":
+        limit = int(arguments.get("limit", 100))
+        truncated = False
+
         def operation() -> dict[str, Any]:
+            nonlocal truncated
             with _lifecycle_store(self) as store:
                 _require_identity(store, arguments)
-                events = store.read_events(arguments["run_id"], after_sequence=int(arguments.get("after_sequence", 0)), limit=int(arguments.get("limit", 100)))
-                return {"schema_version": EVENTS_RESULT_SCHEMA, "run_id": arguments["run_id"], "events": [item.to_dict() for item in events], "run_state_changed": False}
+                # Look ahead in the same snapshot. The acyclic lifecycle has
+                # fewer transitions than the store's 1000-event read cap.
+                events = store.read_events(
+                    arguments["run_id"],
+                    after_sequence=int(arguments.get("after_sequence", 0)),
+                    limit=min(limit + 1, 1000),
+                )
+                truncated = len(events) > limit
+                return {
+                    "schema_version": EVENTS_RESULT_SCHEMA,
+                    "run_id": arguments["run_id"],
+                    "events": [item.to_dict() for item in events[:limit]],
+                    "run_state_changed": False,
+                }
 
-        return self._envelope(contract=contract, arguments=arguments, operation=operation, outcome_status=lambda _result: "completed", evidence=lambda result: {"complete": True, "empty": not bool(result.get("events")), "truncated": False})
+        return self._envelope(
+            contract=contract,
+            arguments=arguments,
+            operation=operation,
+            evidence=lambda result: {
+                "complete": not truncated,
+                "empty": not result["events"],
+                "truncated": truncated,
+            },
+        )
     if contract.tool_id == "oel.reconcile_run.v1":
         def operation() -> dict[str, Any]:
             # Reconciliation only has the already-recorded lifecycle state,

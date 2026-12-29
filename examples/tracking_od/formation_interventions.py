@@ -38,7 +38,7 @@ def run(*, controlled: bool = True) -> dict:
     else:
         from sim.dynamics.orbit.relative_linear import RelativeLinearDynamics
 
-        dynamics = RelativeLinearDynamics.hcw(mean_motion, numeric_backend="python")
+        dynamics = RelativeLinearDynamics.hcw(mean_motion, numeric_backend="rust")
         confirmation_states = np.asarray(
             [dynamics.state_transition_matrix(t - 200.0) @ seed for t in confirmation_times]
         )

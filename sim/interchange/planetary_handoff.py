@@ -13,6 +13,7 @@ from sim.dynamics.orbit.frame_time import (
     state_transform_matrix,
     tai_minus_utc,
 )
+from sim.dynamics.planetary.frames import _planetary_tai_seconds
 from sim.dynamics.planetary.resources import semantic_digest
 
 SCHEMA = "oel.planetary_handoff.v1"
@@ -92,7 +93,7 @@ def verify_planetary_handoff(plan, packet):
 def planetary_epoch(frame, elapsed_s):
     # OEL Epoch uses seconds from 1970 TAI. Frame initial_tt_s is measured
     # from J2000 TT. Converting through TAI preserves leap seconds across a leg.
-    tai = (2451545.0 - 2440587.5) * 86400 + frame.initial_tt_s - 32.184 + elapsed_s
+    tai = _planetary_tai_seconds(frame.initial_tt_s, elapsed_s)
     return Epoch(tai, TimeScale.TAI, "planetary handoff")
 
 

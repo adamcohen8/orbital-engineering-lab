@@ -20,7 +20,8 @@ from sim.master_outputs import animate_outputs as _animate_outputs_impl
 from sim.master_outputs import plot_outputs as _plot_outputs_impl
 from sim.reporting.ground_station_access_reports import write_ground_station_access_reports
 from sim.reporting.output_index import write_output_index
-from sim.reporting.review_store import write_single_run_review_store
+from sim.reporting.review_store import _local_review_writer, write_single_run_review_store
+from sim.review.generated_artifacts import LOCAL_REVIEW_PUBLICATION
 from sim.runtime_support import _resolve_rocket_stack, _resolve_satellite_isp_s
 from sim.security.output_writes import (
     bind_output_writer,
@@ -51,6 +52,14 @@ class SingleRunArtifactContext:
     object_propagation: dict[str, Any] | None = None
     extra_artifacts: dict[str, Any] | None = None
     heating_metrics: dict[str, dict[str, np.ndarray]] | None = None
+    impulsive_maneuvers: tuple[dict[str, Any], ...] = ()
+    rocket_launch_time_s: float | None = None
+
+    def _plot_rocket_metrics(self) -> dict[str, np.ndarray] | None:
+        # The release timestamp is plot metadata, not a sampled history for NPZ.
+        if self.rocket_launch_time_s is None:
+            return self.rocket_metrics or None
+        return {**self.rocket_metrics, "_launch_time_s": np.array([self.rocket_launch_time_s])}
 
 
 def _writer_logical_path(path: str | Path, writer: Any | None = None) -> Path:
@@ -376,7 +385,7 @@ def write_single_run_artifacts(
             desired_attitude_hist=context.desired_attitude_hist,
             knowledge_hist=context.knowledge_hist,
             knowledge_measurement_hist=context.knowledge_measurement_hist,
-            rocket_metrics=context.rocket_metrics if context.rocket_metrics else None,
+            rocket_metrics=context._plot_rocket_metrics(),
             reentry_metrics=context.reentry_metrics,
             bridge_hist=context.bridge_hist,
             ground_station_access=dict(payload.get("ground_station_access", {}) or {}),
@@ -515,9 +524,13 @@ def write_single_run_artifacts(
     if bridge_outputs:
         artifacts["bridge_extensions"] = bridge_outputs
     if writer is None:
+        # The review writer owns replacement and retirement of its pair.
+        # Defer pruning other review evidence until publication succeeds.
+        review_dir = output_dir.resolve() / "review"
+        previous_review = {p for p in previous_owned_artifacts if p.is_relative_to(review_dir)}
         _prune_stale_owned_artifacts(
             output_dir=output_dir,
-            previous=previous_owned_artifacts,
+            previous=previous_owned_artifacts - previous_review,
             current=_artifact_file_paths(artifacts),
         )
     artifacts["output_index_md"] = str(output_dir / "index.md")
@@ -541,6 +554,13 @@ def write_single_run_artifacts(
         artifacts["review_store"] = review_outputs
     else:
         artifacts.pop("review_store", None)
+    preserve_review = writer is None and bool(context.cfg.outputs.review.enabled) and not review_outputs
+    if writer is None and not preserve_review and previous_review:
+        _prune_stale_owned_artifacts(
+            output_dir=output_dir,
+            previous=previous_review - {review_dir / "run.sqlite", review_dir / "schema.json"},
+            current=_artifact_file_paths(artifacts),
+        )
     imaging_outputs = _run_scenario_imaging(context=context, review_outputs=review_outputs)
     if imaging_outputs:
         payload["imaging"] = imaging_outputs
@@ -578,7 +598,7 @@ def write_single_run_artifacts(
         write_json(str(output_dir / "master_run_log.json"), payload)
     if bool(context.cfg.outputs.stats.get("print_summary", True)):
         print(format_single_run_summary(summary))
-    _write_owned_artifact_inventory(output_dir, _artifact_file_paths(artifacts))
+    _write_owned_artifact_inventory(output_dir, _artifact_file_paths(artifacts), preserve_review=preserve_review)
     return payload
 
 
@@ -610,14 +630,14 @@ def _previous_owned_artifacts(output_dir: Path) -> set[Path]:
         "review/workflow_manifest.json",
         "review/generated_artifacts.json",
     )
-    owned = {output_dir / relative for relative in relative_paths if (output_dir / relative).is_file()}
+    root = output_dir.resolve()
+    owned = {root / relative for relative in relative_paths if (root / relative).is_file()}
     fixed_owned = {path.resolve() for path in owned}
     inventory_path = output_dir / ".oel_run_artifacts.json"
     try:
         inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
     except (FileNotFoundError, OSError, json.JSONDecodeError, TypeError):
         return owned
-    root = output_dir.resolve()
     for row in list(dict(inventory or {}).get("paths", []) or []):
         item = dict(row or {})
         relative = Path(str(item.get("path", "") or ""))
@@ -736,12 +756,23 @@ def _unlink_regular_child_nofollow(root: Path, relative: Path) -> None:
             os.close(descriptor)
 
 
-def _write_owned_artifact_inventory(output_dir: Path, paths: set[Path]) -> None:
+def _write_owned_artifact_inventory(output_dir: Path, paths: set[Path], *, preserve_review: bool = False) -> None:
     writer = current_output_writer()
     logical_output_dir = _writer_logical_path(output_dir, writer)
     inventory = logical_output_dir / ".oel_run_artifacts.json"
-    root = logical_output_dir
+    root = logical_output_dir.resolve() if writer is None else logical_output_dir
     owned = []
+    if preserve_review and writer is None and inventory.is_file() and not inventory.is_symlink():
+        # A capsule-only database cannot be rehashed at its logical path.
+        # Keep its ownership proof for retirement on the next successful retry.
+        try:
+            prior = json.loads(inventory.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            prior = None
+        if isinstance(prior, dict) and isinstance(prior.get("paths"), list):
+            for row in prior["paths"]:
+                if isinstance(row, dict) and row.get("path") in ("review/run.sqlite", "review/schema.json"):
+                    owned.append({"path": row["path"], "sha256": row.get("sha256")})
     for path in sorted(paths):
         try:
             logical_path = _writer_logical_path(path, writer)
@@ -928,16 +959,18 @@ def _write_review_store(
     config_sha256: str,
 ) -> dict[str, str]:
     review_cfg = context.cfg.outputs.review
-    if current_output_writer() is None:
-        _retire_previous_review_capsule(context.outdir)
     if not bool(review_cfg.enabled):
         review_dir = context.outdir / "review"
-        if current_output_writer() is not None:
+        if current_output_writer() is not None or not review_dir.is_dir():
             return {}
-        for name in ("run.sqlite", "run.sqlite.tmp", "schema.json"):
-            path = review_dir / name
-            if path.is_file() and not path.is_symlink():
-                path.unlink()
+        with _local_review_writer(review_dir):
+            if (review_dir / LOCAL_REVIEW_PUBLICATION).exists():
+                raise RuntimeError("Recover the interrupted review publication before retiring its evidence.")
+            _retire_previous_review_capsule(context.outdir)
+            for name in ("run.sqlite", "run.sqlite.tmp", "schema.json"):
+                path = review_dir / name
+                if path.is_file() and not path.is_symlink():
+                    path.unlink()
         return {}
     try:
         outputs = write_single_run_review_store(
@@ -947,14 +980,13 @@ def _write_review_store(
             config_json=config_json,
             config_sha256=config_sha256,
         )
+        if outputs and current_output_writer() is None:
+            _retire_previous_review_capsule(context.outdir)
         payload.setdefault("summary", {})["review_store_status"] = "complete" if outputs else "missing"
         return outputs
     except Exception as exc:
         if bool(review_cfg.strict):
             raise
-        staged_db = context.outdir / "review" / "run.sqlite.tmp"
-        if current_output_writer() is None and staged_db.is_file() and not staged_db.is_symlink():
-            staged_db.unlink()
         status = f"failed:{type(exc).__name__}: {exc}"
         payload.setdefault("summary", {})["review_store_status"] = status
         return {}

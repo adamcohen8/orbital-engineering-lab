@@ -454,9 +454,11 @@ class ProportionalNavigationController(Controller):
             los = position / range_km
             closing_speed = float(-np.dot(velocity, los))
             los_rate = np.cross(position, velocity) / max(range_km * range_km, 1.0e-12)
+            # The state points from chief to deputy. Pursuit uses the
+            # opposite LOS, from deputy to chief, with the same LOS rate.
             lateral = self.navigation_constant * max(
                 abs(closing_speed), self.minimum_closing_speed_m_s / 1000.0
-            ) * np.cross(los_rate, los)
+            ) * np.cross(los_rate, -los)
             direct = -los * max(closing_speed, 0.0) * 0.001
             pre_limit = lateral + direct
             if self.evade:

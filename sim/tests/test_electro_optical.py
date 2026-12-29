@@ -134,6 +134,25 @@ def test_pushbroom_along_track_gsd_uses_projected_scene_motion_and_line_period()
         )
 
 
+def test_measured_fwhm_requires_half_maximum() -> None:
+    profile = {
+        "cross_track_offsets_m": [-2.0, 0.0, 2.0],
+        "cross_track_values": [0.0, 1.0, 0.0],
+        "along_track_width_m": 0.8,
+    }
+    assert MeasuredResponse(**profile).width("cross_track") == pytest.approx(2.0)
+    explicit = MeasuredResponse.from_mapping({**profile, "criterion": "fwhm", "level": 0.5})
+    assert explicit.width("cross_track") == pytest.approx(2.0)
+    assert explicit.width("along_track") == 0.8
+    with pytest.raises(ValueError, match="width_at_level"):
+        MeasuredResponse(**profile, level=0.9)
+    with pytest.raises(ValueError, match="width_at_level"):
+        MeasuredResponse.from_mapping({**profile, "criterion": " FWHM ", "level": 0.9})
+    response = MeasuredResponse(**profile, criterion="width_at_level", level=0.9)
+    assert response.width("cross_track") == pytest.approx(0.4)
+    assert response.width("along_track") == 0.8
+
+
 def test_measured_profile_width_replaces_analytic_baseline_per_axis() -> None:
     response = MeasuredResponse(
         criterion="fwhm",

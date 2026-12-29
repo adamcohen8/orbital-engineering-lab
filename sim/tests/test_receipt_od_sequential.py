@@ -90,6 +90,35 @@ def test_smoother_and_ukf_are_exposed_through_the_same_contract(tmp_path: Path) 
         assert receipt["holdout"]["status"] == "evaluated"
 
 
+@pytest.mark.parametrize("model", ["hcw", "ss_j2", "th", "ya"])
+def test_relative_receipt_method_preserves_dynamics_model(tmp_path: Path, model: str) -> None:
+    state = [0.1, 0.2, 0.1, 0.0, 0.0, 0.0]
+    source = tmp_path / "relative.json"
+    source.write_text(json.dumps({
+        "times_s": [0.0, 10.0, 20.0, 30.0],
+        "measurements": [state] * 4,
+        "measurement_model": "relative_state",
+        "noise_diag": [1.0e-6] * 6,
+    }), encoding="utf-8")
+    settings = {
+        "initial_guess_ric": state,
+        "mean_motion_rad_s": 0.0011,
+        "chief_initial_state_eci_km_s": [7000.0, 0.0, 0.0, 0.0, 7.546, 0.1],
+        "fit_duration_s": 20.0,
+    }
+    method = f"relative_od_{model}"
+    sources = {"observations": source}
+    receipt = run(method, settings, sources, tmp_path / "receipt")
+    assert receipt["solver_report"]["dynamics_model"] == model
+    assert receipt["settings"]["dynamics_model"] == model
+    assert "dynamics_model" not in settings
+    conflict = {**settings, "dynamics_model": "hcw" if model != "hcw" else "th"}
+    with pytest.raises(ValueError, match="conflicts with dynamics_model"):
+        validate(method, conflict, sources)
+    with pytest.raises(ValueError, match="unsupported OD receipt method"):
+        validate(f"relative_od_typo_{model}", settings, sources)
+
+
 def test_relative_receipt_reuses_batch_solver_and_keeps_holdout_metrics(tmp_path: Path) -> None:
     mu = 398600.4418
     mean_motion = float(np.sqrt(mu / 7000.0**3))
@@ -133,6 +162,16 @@ def test_relative_receipt_reuses_batch_solver_and_keeps_holdout_metrics(tmp_path
     assert receipt["direct_solver_parity"]["holdout_assimilated"] is False
 
 
+@pytest.mark.parametrize("field", ["receiver_clock_applied", "relativity_in_clock"])
+def test_gnss_receipt_rejects_string_clock_flags(field, tmp_path):
+    receiver = tmp_path / "receiver.json"
+    receiver.write_text('{"epochs": []}')
+    precise = tmp_path / "precise.json"
+    precise.write_text("{}")
+    with pytest.raises(ValueError, match=field):
+        validate("gnss_code", {"product_mode": "precise", field: "false"}, {"receiver": receiver, "precise": precise})
+
+
 def test_sequential_receipt_rejects_declared_future_fit_and_non_eci_packets(tmp_path: Path) -> None:
     source = _absolute_packet(tmp_path / "observations.json", partitions={5: "fit"})
     with pytest.raises(ValueError, match="beyond fit_duration"):
@@ -159,6 +198,28 @@ def test_sequential_receipt_rejects_declared_future_fit_and_non_eci_packets(tmp_
     )
     with pytest.raises(ValueError, match="frame"):
         validate("sequential_ekf", _sequential_settings(fit_duration_s=None), {"observations": bad})
+
+
+def test_gnss_rinex_normalization_respects_reference_backend(tmp_path, monkeypatch):
+    from sim.receipts.od_sequential import _gnss_rows
+
+    receiver = tmp_path / "receiver.rnx"
+    receiver.write_text(
+        "     3.05           O                   G".ljust(60) + "RINEX VERSION / TYPE\n"
+        + "G    2 C1W C2W".ljust(60) + "SYS / # / OBS TYPES\n"
+        + " " * 60 + "END OF HEADER\n"
+        + "> 2020 01 05 00 05  0.0000000  0  1\n"
+        + f"G01{20000000.0:14.3f}  {20000000.0:14.3f}  \n"
+    )
+
+    def unexpected_native(*args):
+        pytest.fail("Python GNSS normalization called the Rust backend")
+
+    monkeypatch.setattr("sim.rust_gnss_backend.ionosphere_free", unexpected_native)
+    rows = _gnss_rows(receiver, {"numeric_backend": "python"})
+    assert rows[0]["signals"][0]["code_m"] == pytest.approx(20000000.0)
+    with pytest.raises(ValueError, match="python or rust"):
+        _gnss_rows(receiver, {"numeric_backend": "unsupported"})
 
 
 def test_gnss_receipt_reuses_receiver_solver_and_retains_code_holdout(tmp_path: Path) -> None:
@@ -191,8 +252,37 @@ def test_gnss_receipt_reuses_receiver_solver_and_retains_code_holdout(tmp_path: 
     assert receipt["holdout"]["count"] == 2
     assert all(row["assimilated"] is False for row in receipt["holdout"]["records"])
     assert receipt["measurement_terms"]
+    assert len(receipt["observations"]) == 45
+    assert sum(r["decision"] == "withheld" for r in receipt["observations"]) == 10
+    assert all(r["signal_id"].startswith("G") for r in receipt["observations"])
+    for method, expected in (("gnss_positions", 21), ("gnss_phase", 80)):
+        report = run(method, settings, {"receiver": receiver, "precise": precise}, tmp_path / method)
+        assert len(report["observations"]) == expected
+        for row in report["observations"]:
+            assert row["residual"] == pytest.approx(row["observed"] - row["predicted"])
     from sim.tests.test_receipt_handoff import check_od_transfer
 
     for method in ("gnss_code", "gnss_positions", "gnss_phase"):
         check_od_transfer(tmp_path, method, settings, {"receiver": receiver, "precise": precise})
     assert receipt["direct_solver_parity"]["holdout_assimilated"] is False
+
+
+@pytest.mark.parametrize("elapsed", [(0.0, 10.0, 30.0, 40.0), (0.0, 0.25, 0.5, 0.75)])
+def test_gnss_receipt_rotation_uses_actual_elapsed_tags(elapsed):
+    from sim.receipts.od_sequential import _gnss_rotation
+
+    example = runpy.run_path(str(Path(__file__).resolve().parents[2] / "examples/tracking_od/spaceborne_gnss.py"))
+    rows = [{"tag": 1262217900.0 + t} for t in elapsed]
+    matrices = [example["rotation"](t) for t in elapsed]
+    explicit = _gnss_rotation({"rotation_matrices": matrices}, rows)
+    earth_z = _gnss_rotation({"rotation_model": "earth_z"}, rows)
+    for row, t, matrix in zip(rows, elapsed, matrices, strict=True):
+        np.testing.assert_array_equal(explicit(t), matrix)
+        np.testing.assert_allclose(earth_z(t), matrix, rtol=0, atol=1e-15)
+        row.update(eci_to_fixed=matrix, time_s=row["tag"])
+    prepared = _gnss_rotation({}, rows)
+    for t, matrix in zip(elapsed, matrices, strict=True):
+        np.testing.assert_array_equal(prepared(t), matrix)
+    del rows[-1]["eci_to_fixed"]
+    with pytest.raises(ValueError, match="every epoch"):
+        _gnss_rotation({}, rows)

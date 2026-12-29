@@ -991,19 +991,23 @@ def _scheduled_peak_memory(
             )
         ]
 
+    # Filtering a single stable ranking gives the same descending order
+    # as sorting each anchor's eligible peers, including ties. Stop as
+    # soon as the remaining workers are filled, preserving the sum order.
+    peer_limit = max(worker_bound - 1, 0)
+    ranked = sorted(operation_ids, key=memory_by_operation.__getitem__, reverse=True) if peer_limit else []
     peak_memory = 0.0
     for anchor in operation_ids:
-        incomparable = [
-            operation_id
-            for operation_id in operation_ids
-            if operation_id != anchor
-            and operation_id not in ancestors[anchor]
-            and anchor not in ancestors[operation_id]
-        ]
-        largest_incomparable = sorted(
-            (float(memory_by_operation[operation_id]) for operation_id in incomparable),
-            reverse=True,
-        )[: max(worker_bound - 1, 0)]
+        largest_incomparable: list[float] = []
+        for operation_id in ranked:
+            if (
+                operation_id != anchor
+                and operation_id not in ancestors[anchor]
+                and anchor not in ancestors[operation_id]
+            ):
+                largest_incomparable.append(float(memory_by_operation[operation_id]))
+                if len(largest_incomparable) == peer_limit:
+                    break
         peak_memory = max(peak_memory, float(memory_by_operation[anchor]) + sum(largest_incomparable))
 
     return peak_memory, []

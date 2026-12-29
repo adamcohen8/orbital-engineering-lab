@@ -14,7 +14,6 @@ from .models import (
     RunNotFoundError,
     RunPolicyError,
 )
-from .runner import prepare_foreground_run, run_foreground
 from .service import await_run, inspect_run, reconcile_stale_run
 from .store import LifecycleStore
 
@@ -109,6 +108,8 @@ def _outcome_exit(outcome: str) -> int:
 
 
 def _start(args: argparse.Namespace) -> int:
+    from .runner import prepare_foreground_run, run_foreground
+
     output_root, _ = _roots(args)
     prepared = prepare_foreground_run(
         config_path=args.config,

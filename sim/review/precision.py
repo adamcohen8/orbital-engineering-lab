@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 import math
-from decimal import ROUND_DOWN, Context, Decimal
+from collections.abc import Container
+from decimal import ROUND_DOWN, Context, Decimal, InvalidOperation
 
 from sim.review.workspace import ReviewQueryError, ReviewQueryResult
 
@@ -59,24 +60,48 @@ def format_query_rows(
     if decimal_places is None and not overrides:
         return result.rows, {}
 
-    default_unit = None if decimal_places is None else _decimal_unit(decimal_places)
+    # A result can have many columns but only MAX_DECIMAL_PLACES + 1
+    # precisions. Share immutable units and their exponents within this call.
+    scales: dict[int, tuple[Decimal, int]] = {}
+
+    def scale(places: int) -> tuple[Decimal, int]:
+        # Validate bool and non-integer inputs before any hash lookup.
+        if type(places) is not int or places not in scales:
+            unit = _decimal_unit(places)
+            scales[places] = (unit, -places)
+        return scales[places]
+
+    default_unit = None if decimal_places is None else scale(decimal_places)
     units = dict.fromkeys(result.columns, default_unit) if default_unit is not None else {}
+    # Index plain SQL aliases once, preserving custom membership behavior
+    # and validating overrides in request order.
+    known: Container[str] = result.columns
+    if (
+        type(overrides) is dict
+        and len(overrides) > 1
+        and type(result.columns) is list
+        and all(type(key) is str for key in result.columns)
+        and all(type(key) is str for key in overrides)
+    ):
+        known = units if default_unit is not None else set(result.columns)
     for column, places in overrides.items():
-        if column not in result.columns:
+        if column not in known:
             raise ReviewQueryError(f"Unknown precision override column {column!r}. Use the exact SQL result alias.")
-        units[column] = _decimal_unit(places)
+        units[column] = scale(places)
 
     # Operate on the shortest round-trip decimal, so e.g. 1.15 stays 1.15.
     # Quantizing only when digits are removed bounds the coefficient to 17 digits.
-    context = Context(prec=17, rounding=ROUND_DOWN)
+    # Cover all binary64 exponents and allow intentional loss of digits
+    # even if an embedding application changed decimal.DefaultContext.
+    context = Context(prec=17, rounding=ROUND_DOWN, Emin=-324, Emax=308, clamp=0, traps=[InvalidOperation])
     rows = []
     for source in result.rows:
         row = source.copy()
-        for column, unit in units.items():
+        for column, (unit, exponent) in units.items():
             value = row[column]
             if isinstance(value, float) and math.isfinite(value):
                 decimal = Decimal(str(value))
-                if decimal.as_tuple().exponent < unit.as_tuple().exponent:
+                if decimal.as_tuple().exponent < exponent:
                     truncated = decimal.quantize(unit, context=context)
                     row[column] = float(truncated) if truncated else 0.0
         rows.append(row)

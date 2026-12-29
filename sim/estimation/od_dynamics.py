@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, replace
+from functools import partial
 
 import numpy as np
 
@@ -15,12 +16,23 @@ from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.dynamics.planetary.definitions import BODIES
 from sim.dynamics.planetary.runtime import create_runtime
 from sim.interchange.planetary_handoff import translate_state
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend, orbit_binary_identity, stage_receipt
 
-from .covariance import validate_covariance
+from .covariance import validate_central_steps, validate_covariance
 from .cr3bp_frames import CR3BPFrameTransform
-from .sequential_od import _propagate
+from .sequential_od import SequentialODConfig, _propagate, _PropagationPrefix, _trial_batch
 
 STEPS = (0.05, 0.05, 0.05, 1e-5, 1e-5, 1e-5)
+
+
+def _central_spans(values, steps):
+    # The represented endpoints can be asymmetric even with symmetric requests.
+    validate_central_steps(values, steps)
+    with np.errstate(over="ignore"):
+        spans = (values + steps) - (values - steps)
+    if not np.isfinite(spans).all():
+        raise ValueError("Central difference span is not representable at the nominal value.")
+    return spans
 
 
 def _seconds(value):
@@ -163,21 +175,27 @@ class CartesianDynamics:
         return x
 
     def propagate(self, state, start_s, end_s):
+        return self._propagate_checked(state, start_s, end_s)
+
+    def _propagate_checked(self, state, start_s, end_s, *, advance=None):
         start, end = self._time(start_s), self._time(end_s)
         if end < start:
             raise ValueError("OD epochs must increase")
         x = self._check(state).copy()
         if end == start:
             return x
-        return self._check(self._advance(x, start, end))
+        if advance is None:
+            advance = self._advance
+        return self._check(advance(x, start, end))
 
     def _linearize(self, x, start, end, steps):
+        spans = _central_spans(x, steps)
         state = self.propagate(x, start, end)
         offsets = np.diag(steps)
         stm = np.column_stack(
             [
-                (self.propagate(x + dx, start, end) - self.propagate(x - dx, start, end)) / (2 * h)
-                for dx, h in zip(offsets, steps, strict=True)
+                (self.propagate(x + dx, start, end) - self.propagate(x - dx, start, end)) / span
+                for dx, span in zip(offsets, spans, strict=True)
             ]
         )
         return state, stm
@@ -195,9 +213,16 @@ class CartesianDynamics:
             h = _seconds(step)
             if h <= 0:
                 raise ValueError("Parameter perturbation must be positive")
-            plus = self._perturb(name, h).propagate(x, start, end)
-            minus = self._perturb(name, -h).propagate(x, start, end)
-            partials[name] = _vector((plus - minus) / (2 * h))
+            plus = self._perturb(name, h)
+            minus = self._perturb(name, -h)
+            # Use the actual parameter values retained by each model, including
+            # any rounding in the source parameter's storage precision.
+            lower = float(minus._parameter_value(name))
+            upper = float(plus._parameter_value(name))
+            span = upper - lower
+            if not lower < float(self._parameter_value(name)) < upper or not np.isfinite(span):
+                raise ValueError("Central difference perturbation is not representable at the nominal value.")
+            partials[name] = _vector((plus.propagate(x, start, end) - minus.propagate(x, start, end)) / span)
         if not np.isfinite(phi).all():
             raise ValueError("Invalid OD transition")
         return ODTransition(
@@ -222,7 +247,8 @@ class EarthONP(CartesianDynamics):
     origin, axes, time_scale = "NAIF:399", "EME2000", "UTC anchor + TAI seconds"
     radius = EARTH_RADIUS_KM
 
-    def __init__(self, epoch_utc, duration_s, *, step_s=10.0, mu_km3_s2=EARTH_MU_KM3_S2):
+    def __init__(self, epoch_utc, duration_s, *, step_s=10.0, mu_km3_s2=EARTH_MU_KM3_S2,
+                 numeric_backend=DEFAULT_RUST):
         super().__init__(duration_s)
         self.start = parse_epoch(epoch_utc, "UTC")
         self.epoch = epoch_utc
@@ -230,27 +256,71 @@ class EarthONP(CartesianDynamics):
         if not 1e-6 <= self.step_s or _seconds(mu_km3_s2) <= 0:
             raise ValueError("Invalid Earth step or GM")
         self.context = OrbitContext(mu_km3_s2, 100.0)
-        self.engine = OrbitPropagator(model="two_body", numeric_backend="python", integrator="rk4")
+        self._requested = None if numeric_backend is DEFAULT_RUST else numeric_backend
+        self.engine = OrbitPropagator(model="two_body", numeric_backend=normalize_numeric_backend(numeric_backend),
+                                      integrator="rk4")
+        self._paths = set()
         self.provenance = f"frame_time / two_body RK4 / GM km3/s2={mu_km3_s2!r}"
 
     def metadata(self):
         return dict(
             model="two_body",
             integrator="rk4",
-            numeric_backend="python",
+            numeric_backend=self.engine.numeric_backend,
+            numeric_stage=stage_receipt(
+                "earth_onp.orbit", self._requested, self.engine.numeric_backend, self._paths,
+                binding=sorted(self._paths) or None,
+                binary=orbit_binary_identity() if any(p.startswith("rust") for p in self._paths) else None,
+            ),
             step_s=self.step_s,
             valid_elapsed_s=[0.0, self.duration_s],
             mu_km3_s2=self.context.mu_km3_s2,
             gm_source="sim.earth_reference" if self.context.mu_km3_s2 == EARTH_MU_KM3_S2 else "supplied",
         )
 
-    def _advance(self, x, start, end):
-        return _propagate(x, start, end - start, self.engine, self.context, {}, self.step_s)
+    def _fit_predictor(self, state, start):
+        # The checkpoint belongs to this chronological trial alone. Body
+        # checks apply to the prior and requested epochs, never to substeps.
+        advance = partial(self._advance, prefix=_PropagationPrefix())
+        return partial(self._propagate_checked, state, start, advance=advance)
+
+    def _advance(self, x, start, end, *, prefix=None):
+        args = (x, start, end - start, self.engine, self.context, {}, self.step_s)
+        state = _propagate(*args) if prefix is None else _propagate(*args, prefix=prefix)
+        if self.engine.last_numeric_path:
+            self._paths.add(self.engine.last_numeric_path)
+        return state
+
+    def _linearize(self, x, start, end, steps):
+        if self.engine.numeric_backend != "rust":
+            return super()._linearize(x, start, end, steps)
+        from sim.rust_relative_backend import finite_difference_stm
+
+        spans = _central_spans(x, steps)
+        # The native trial kernel samples one shared RK4 grid, including the
+        # final fractional step. Preserve body checks on every perturbed state.
+        offsets = np.diag(steps)
+        trials = np.vstack([x, *[self._check(x + sign * dx) for dx in offsets for sign in (1, -1)]])
+        config = SequentialODConfig(integration_substep_s=self.step_s, numeric_backend="rust")
+        batch = _trial_batch(trials, end - start, self.engine, self.context, config)
+        if batch is None:
+            raise RuntimeError("EarthONP transition requires the Rust orbit_trial_batch_bytes kernel")
+        for row in batch:
+            self._check(row)
+        # The native reducer takes half-spans and doubles them internally.
+        phi = finite_difference_stm(batch[1:].reshape(6, 12), 0.5 * spans)
+        if self.engine.last_numeric_path:
+            self._paths.add(self.engine.last_numeric_path)
+        return batch[0], phi
+
+    def _parameter_value(self, name):
+        return getattr(self.context, name)
 
     def _perturb(self, name, offset):
         if name != "mu_km3_s2":
             return super()._perturb(name, offset)
-        return EarthONP(self.epoch, self.duration_s, step_s=self.step_s, mu_km3_s2=self.context.mu_km3_s2 + offset)
+        return EarthONP(self.epoch, self.duration_s, step_s=self.step_s, mu_km3_s2=self.context.mu_km3_s2 + offset,
+                        numeric_backend=self.engine.numeric_backend)
 
     def _map(self, f):
         if f.origin != self.origin or f.axes not in ("EME2000", "GCRF", "TEME"):
@@ -262,6 +332,20 @@ class EarthONP(CartesianDynamics):
         if confirmed_axes != self.axes or epoch_utc != self.epoch:
             raise ValueError("Legacy ECI requires an explicit matching EME2000 epoch")
         return CartesianEstimate(self.frame(elapsed_s), state, covariance)
+
+
+# Capture the built-in propagation hooks before callers can replace them.
+_EARTH_PROPAGATE = EarthONP.propagate
+_EARTH_ADVANCE = EarthONP._advance
+_STEP_PROPAGATE = _propagate
+
+
+def _can_resume_earth_steps():
+    return (
+        EarthONP.propagate is _EARTH_PROPAGATE
+        and EarthONP._advance is _EARTH_ADVANCE
+        and _propagate is _STEP_PROPAGATE
+    )
 
 
 class PlanetaryONP(CartesianDynamics):
@@ -302,6 +386,9 @@ class PlanetaryONP(CartesianDynamics):
 
     def _advance(self, x, start, end):
         return self.engine.propagate(x, end - start, start)
+
+    def _parameter_value(self, name):
+        return self._cfg.objects[self._object_id].specs[name]
 
     def _perturb(self, name, offset):
         if name not in ("mass_kg", "cd", "cr"):
@@ -388,6 +475,9 @@ class CircularEarthMoon(CartesianDynamics):
             adaptive_atol=1e-12,
             adaptive_rtol=1e-12,
         )
+
+    def _parameter_value(self, name):
+        return getattr(self.system, name)
 
     def _perturb(self, name, offset):
         if name not in ("mu", "mean_motion_rad_s", "distance_km"):

@@ -3,23 +3,61 @@
 from __future__ import annotations
 
 import copy
+from functools import partial
 
 import numpy as np
 
 from sim.analysis.conjunction_geometry import encounter_frame, refine_time_of_closest_approach
 from sim.analysis.conjunction_probability import collision_probability_2d, project_combined_covariance
+from sim.numeric_backend import normalize_numeric_backend
 from sim.pro_conjunction.contracts import EVIDENCE_SCHEMA, digest, validate_problem
 from sim.pro_conjunction.probability import applicability, nonlinear_probability
-from sim.pro_conjunction.propagation import propagate
+from sim.pro_conjunction.propagation import _burn_search_propagator, propagate
 from sim.pro_features import FEATURE_SCALE_ANALYTICS, require_pro_feature
 
+_DEFAULT_PROPAGATE = propagate
 
-def _pair(problem, primary_obj, secondary_obj, primary, secondary):
-    ca = refine_time_of_closest_approach(primary.history, secondary.history, numeric_backend="python")
+
+def _normalize_backends(numeric_backend, probability_numeric_backend):
+    """Normalize both selectors before any propagation or screening work."""
+
+    backend = normalize_numeric_backend(
+        numeric_backend,
+        field_name="numeric_backend",
+        error_message="numeric_backend must be python or rust.",
+    )
+    probability_backend = normalize_numeric_backend(
+        probability_numeric_backend,
+        field_name="probability_numeric_backend",
+        error_message="probability_numeric_backend must be python or rust.",
+    )
+    return backend, probability_backend
+
+
+def _require_backends(numeric_backend, probability_numeric_backend):
+    """Perform strict native admission before constructing any histories."""
+
+    if numeric_backend == "rust":
+        from sim.rust_conjunction_backend import _kernels
+        from sim.rust_orbit_backend import _extension
+
+        native = _extension()
+        if not callable(getattr(native, "rk4_step_eci", None)):
+            raise RuntimeError("Rust conjunction propagation requires the native rk4_step_eci binding")
+        _kernels()
+    if probability_numeric_backend == "rust":
+        from sim.rust_conjunction_probability_backend import integrand
+
+        integrand()
+
+
+def _pair(problem, primary_obj, secondary_obj, primary, secondary, *, numeric_backend="rust", probability_numeric_backend="rust"):
+    ca = refine_time_of_closest_approach(primary.history, secondary.history, numeric_backend=numeric_backend)
     t = ca["time_s"]
-    # TCA may coincide with the incoming side of an impulse; select its covariance too.
-    candidates = [primary.at(t, side=side) for side in ("right", "left")]
-    x, p = min(candidates, key=lambda pair: np.linalg.norm(pair[0] - ca["primary_state_eci_km_km_s"]))
+    # The winning interval ends on its incoming side. Even a zero nominal
+    # impulse can change execution covariance without changing the mean.
+    side = "left" if t == ca["interval_end_s"] else "right"
+    x, p = primary.at(t, side=side)
     y, q = secondary.at(t)
     combined = p + q
     radius = (primary_obj["hard_body_radius_m"] + secondary_obj["hard_body_radius_m"]) / 1000
@@ -30,7 +68,8 @@ def _pair(problem, primary_obj, secondary_obj, primary, secondary):
         projection = project_combined_covariance(p, q, frame["basis_rows_eci"])
         if diagnostic["status"] == "screen_passed":
             probability = collision_probability_2d(
-                frame["plane_miss_km"], projection["encounter_plane_covariance_km2"], radius, numeric_backend="python"
+                frame["plane_miss_km"], projection["encounter_plane_covariance_km2"], radius,
+                numeric_backend=probability_numeric_backend,
             )
     except ValueError as exc:
         diagnostic["status"] = "withheld"
@@ -54,19 +93,42 @@ def _pair(problem, primary_obj, secondary_obj, primary, secondary):
         "hard_body_radius_km": radius,
     }
     if "monte_carlo" in problem:
-        row["nonlinear_probability"] = nonlinear_probability(problem, primary_obj, secondary_obj)
+        row["nonlinear_probability"] = nonlinear_probability(
+            problem, primary_obj, secondary_obj, numeric_backend=numeric_backend
+        )
     return row
 
 
-def evaluate(problem):
+def evaluate(problem, *, numeric_backend="rust", probability_numeric_backend="rust"):
     """Internal normalized executor. Entry points own validation and entitlement."""
+    return _evaluate(
+        problem, numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend,
+        propagate=propagate,
+    )
+
+
+def _burn_search_evaluator():
+    if propagate is not _DEFAULT_PROPAGATE:
+        return evaluate
+    return partial(_evaluate, propagate=_burn_search_propagator())
+
+
+def _evaluate(problem, *, numeric_backend, probability_numeric_backend, propagate):
+    numeric_backend, probability_numeric_backend = _normalize_backends(
+        numeric_backend, probability_numeric_backend
+    )
+    _require_backends(numeric_backend, probability_numeric_backend)
     objects = {o["object_id"]: o for o in problem["objects"]}
     primary_obj = objects[problem["primary_id"]]
-    primary = propagate(problem, primary_obj, burn=problem.get("burn"))
+    primary = propagate(problem, primary_obj, burn=problem.get("burn"), numeric_backend=numeric_backend)
     rows = []
     for object_id in problem["secondary_ids"]:
         obj = objects[object_id]
-        rows.append(_pair(problem, primary_obj, obj, primary, propagate(problem, obj)))
+        rows.append(_pair(
+            problem, primary_obj, obj, primary,
+            propagate(problem, obj, numeric_backend=numeric_backend),
+            numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend,
+        ))
     return {
         "encounters": rows,
         "primary_burn_jacobian": primary.burn_jacobian,
@@ -74,13 +136,18 @@ def evaluate(problem):
     }
 
 
-def assess(problem):
+def assess(problem, *, numeric_backend="rust", probability_numeric_backend="rust"):
     require_pro_feature(FEATURE_SCALE_ANALYTICS)
+    numeric_backend, probability_numeric_backend = _normalize_backends(
+        numeric_backend, probability_numeric_backend
+    )
     p = validate_problem(problem)
     baseline_problem = copy.deepcopy(p)
     baseline_problem.pop("burn", None)
-    baseline = evaluate(baseline_problem)
-    candidate = evaluate(p) if "burn" in p else None
+    baseline = evaluate(
+        baseline_problem, numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend
+    )
+    candidate = evaluate(p, numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend) if "burn" in p else None
     return {
         "schema_version": EVIDENCE_SCHEMA,
         "problem_sha256": digest(p),
@@ -100,8 +167,11 @@ def assess(problem):
     }
 
 
-def sensitivity(problem, scales=(0.5, 1.0, 2.0), execution_scales=(0.0, 1.0, 2.0)):
+def sensitivity(problem, scales=(0.5, 1.0, 2.0), execution_scales=(0.0, 1.0, 2.0), *, numeric_backend="rust", probability_numeric_backend="rust"):
     require_pro_feature(FEATURE_SCALE_ANALYTICS)
+    numeric_backend, probability_numeric_backend = _normalize_backends(
+        numeric_backend, probability_numeric_backend
+    )
     p = validate_problem(problem)
     if not scales or not execution_scales or len(scales) * len(execution_scales) > 25:
         raise ValueError("sensitivity requires 1..25 explicitly bounded combinations")
@@ -123,7 +193,9 @@ def sensitivity(problem, scales=(0.5, 1.0, 2.0), execution_scales=(0.0, 1.0, 2.0
                 {
                     "covariance_multiplier": scale,
                     "execution_covariance_multiplier": execution_scale,
-                    "assessment": assess(trial),
+                    "assessment": assess(
+                        trial, numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend
+                    ),
                 }
             )
     return {

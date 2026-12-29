@@ -83,6 +83,22 @@ class TestRocketMissionSplit(unittest.TestCase):
                 )["launch_authorized"]
             )
 
+    def test_combined_launch_gate_honors_observer_owned_target_knowledge(self):
+        strategy = RocketMissionStrategy(
+            launch_mode="go_when_possible", target_id="target", go_when_possible_margin_m_s=25.0,
+        )
+        with patch("sim.mission.modules._estimate_stack_delta_v_m_s", return_value=150.0):
+            for knowledge, expected in (
+                ({}, False),
+                ({"target": _belief_with_velocity_y(7.6)}, True),
+                ({"target": _belief_with_velocity_y(7.63)}, False),
+            ):
+                result = strategy.update(
+                    truth=_truth(), t_s=0.0, own_knowledge=knowledge,
+                    rocket_state=object(), rocket_vehicle_cfg=object(),
+                )
+                self.assertIs(result["launch_authorized"], expected)
+
     def test_combined_rocket_strategy_rejects_unsupported_launch_mode(self):
         with self.assertRaisesRegex(ValueError, "launch_mode"):
             RocketMissionStrategy(launch_mode="wait_optimal_windwo")

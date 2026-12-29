@@ -153,6 +153,31 @@ def test_native_build_binds_source_and_binary(candidates):
             executable.chmod(original_mode)
 
 
+def test_build_receipt_matches_published_candidate(tmp_path, monkeypatch):
+    from sim.fsw_authoring import native
+
+    manifest = Path(init_candidate("built", language="c", workspace_root=tmp_path)["result"]["manifest_path"])
+
+    def fake_execute(command, output, *_args, **_kwargs):
+        if "--build" in command:
+            artifact = output / "build" / "bin" / ("oel_candidate.exe" if os.name == "nt" else "oel_candidate")
+            artifact.parent.mkdir(parents=True)
+            artifact.write_bytes(b"fixture")
+        return {"returncode": 0}
+
+    monkeypatch.setattr(native, "toolchains", lambda: {"cmake": "cmake"})
+    monkeypatch.setattr(native, "_execute", fake_execute)
+    monkeypatch.setattr(native.platform, "platform", lambda: "fixture")
+    monkeypatch.setattr(native.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess([], 0, "fixture"))
+    output = tmp_path / "built"
+    result = build_candidate(manifest, workspace_root=tmp_path, output_dir=output, trusted_build=True)
+    receipt = output / "fsw_build_receipt.json"
+    assert result["status"] == "passed"
+    assert verify_receipt(receipt, workspace_root=tmp_path)["status"] == "passed"
+    Path(result["executable"]).write_bytes(b"changed")
+    assert verify_receipt(receipt, workspace_root=tmp_path)["status"] == "failed"
+
+
 def test_build_requires_explicit_source_trust(tmp_path):
     manifest = Path(init_candidate("trust", language="c", workspace_root=tmp_path)["result"]["manifest_path"])
     with pytest.raises(PermissionError, match="trusted-build"):

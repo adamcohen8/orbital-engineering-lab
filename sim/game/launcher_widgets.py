@@ -1030,7 +1030,8 @@ def _draw_operator_pilot_first_frame_plot(
         y_axis=int(y_axis),
         font=small_font,
     )
-    rel = np.asarray(dashboard._frame_cache.get("rel", np.empty((0, 6))), dtype=float)
+    series = "target_rel" if dashboard.controlled_object_id == dashboard.target_object_id else "rel"
+    rel = np.asarray(dashboard._frame_cache.get(series, np.empty((0, 6))), dtype=float)
     if rel.ndim == 2 and rel.shape[0] > 0 and rel.shape[1] >= 6:
         readout_state = (
             np.asarray(trajectory_probe.state_ric_km_s, dtype=float).reshape(6)

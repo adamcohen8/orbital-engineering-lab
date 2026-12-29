@@ -68,7 +68,7 @@ def _dynamics(events: Sequence[tuple[float, Sequence[float]]] = ()) -> Augmented
     """Construct the maintained, deterministic Python ONP owner."""
 
     return AugmentedONPDynamics(
-        propagator=OrbitPropagator(numeric_backend="python"),
+        propagator=OrbitPropagator(numeric_backend="rust"),
         context=OrbitContext(EARTH_MU_KM3_S2, 100.0),
         environment={},
         step_s=STEP_S,

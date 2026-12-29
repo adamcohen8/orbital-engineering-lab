@@ -122,10 +122,24 @@ def encode_spk(t: Trajectory, *, target_id: int, center_id: int, kernels, degree
 def read_spk(path, *, target_id: int, center_id: int, frame: str, epochs, object_id: str, kernels) -> Trajectory:
     if not epochs:
         raise DataIOError("SPK import requires explicit sample epochs; interpolation policy belongs to NAIF.")
+    if target_id == center_id:
+        raise DataIOError("SPK target and center must differ.")
     with kernel_session([*kernels, path]) as (sp, receipts):
-        states = [
-            sp.spkez(int(target_id), _et(sp, epoch), _frame(frame), "NONE", int(center_id))[0] for epoch in epochs
-        ]
+        source = Path(path).expanduser().resolve()
+        handles = {
+            handle
+            for name, _, _, handle in (sp.kdata(i, "SPK") for i in range(sp.ktotal("SPK")))
+            if Path(name).resolve() == source
+        }
+        states = []
+        for epoch in epochs:
+            et = _et(sp, epoch)
+            state = sp.spkez(int(target_id), et, _frame(frame), "NONE", int(center_id))[0]
+            # Support kernels may supply center motion, but never silently
+            # substitute their target segments for the selected source file.
+            if sp.spksfs(int(target_id), et, 41)[0] not in handles:
+                raise DataIOError("The requested target segment is not from the selected SPK file.")
+            states.append(state)
         center = sp.bodc2n(int(center_id))
     return Trajectory(
         object_id,
@@ -235,10 +249,26 @@ def encode_ck(h: AttitudeHistory, *, instrument_id: int, clock_id: int, kernels)
 def read_ck(
     path, *, instrument_id: int, clock_id: int, frame: str, epochs, object_id: str, body_frame: str, kernels
 ) -> AttitudeHistory:
+    if not epochs:
+        raise DataIOError("CK import requires explicit sample epochs.")
     quaternions, rates = [], []
     with kernel_session([*kernels, path]) as (sp, receipts):
+        source = Path(path).expanduser().resolve()
+        files = [Path(sp.kdata(i, "CK")[0]).resolve() for i in range(sp.ktotal("CK"))]
+        if source not in files:
+            raise DataIOError("The selected source is not a CK file.")
+        # CKGPAV searches the entire pool, newest kernels first. Check the
+        # requested file and any higher-priority kernels already in the pool.
+        # A source also listed among the auxiliary kernels appears twice.
+        source_index = max(i for i, file in enumerate(files) if file == source)
+        coverage = [
+            sp.ckcov(str(file), int(instrument_id), True, "INTERVAL", 0.0, "SCLK")
+            for file in files[source_index:]
+        ]
         for epoch in epochs:
             tick = sp.sce2c(int(clock_id), _et(sp, epoch))
+            if not sp.wnelmd(tick, coverage[0]) or any(sp.wnelmd(tick, other) for other in coverage[1:]):
+                raise DataIOError("The requested instrument segment is not from the selected CK file.")
             matrix, rate, returned_tick = sp.ckgpav(int(instrument_id), tick, 0.0, _frame(frame))
             if returned_tick != tick:
                 raise DataIOError("CK returned a different epoch.")

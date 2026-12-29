@@ -26,6 +26,17 @@ REVIEW_IMPULSE_COLUMNS = (
 )
 
 
+def review_uses_ogp(config: Mapping[str, Any], object_id: str) -> bool:
+    """Resolve the saved object's method before interpreting its attitude columns."""
+    obj = (config.get("objects") or {}).get(object_id) or {}
+    dynamics = (config.get("simulator") or {}).get("dynamics") or {}
+    orbit = dynamics.get("orbit") or {}
+    # Raw scenario mappings may still have whitespace around an empty override.
+    override = str(obj.get("propagation_method") or "").strip()
+    method = override or orbit.get("propagation_method") or "special"
+    return str(method).strip().lower() == "general"
+
+
 class TrajectoryHistoryError(ValueError):
     """Raised when a trajectory product cannot be interpreted safely."""
 
@@ -100,6 +111,16 @@ class TrajectoryEvent:
                 self.pre_state_eci[:3], self.post_state_eci[:3], rtol=0.0, atol=1.0e-9
             ):
                 raise TrajectoryHistoryError("impulsive maneuver position must be continuous across the event")
+
+    @classmethod
+    def from_run_row(cls, row: Mapping[str, Any]) -> TrajectoryEvent:
+        """Decode a vector-valued run impulse or its SQLite component projection."""
+        if "delta_v_eci_m_s" not in row:
+            return cls.from_review_row(row)
+        event = dict(row)
+        event["event_id"] = event.pop("maneuver_id", None)
+        event["kind"] = "impulsive_maneuver"
+        return cls.from_mapping(event)
 
     @classmethod
     def from_review_row(cls, row: Mapping[str, Any] | Sequence[Any]) -> TrajectoryEvent:
@@ -183,6 +204,11 @@ def hermite_state(
     u2, u3 = u * u, u * u * u
     h00, h10, h01, h11 = 2.0 * u3 - 3.0 * u2 + 1.0, u3 - 2.0 * u2 + u, -2.0 * u3 + 3.0 * u2, u3 - u2
     position = h00 * p0 + h10 * dt * v0 + h01 * p1 + h11 * dt * v1
+    # Separate products can round an exactly constant coordinate down by
+    # an ulp, changing which of two equal closest approaches wins.
+    for axis in range(3):
+        if p0[axis] == p1[axis] and v0[axis] == v1[axis] == 0.0:
+            position[axis] = p0[axis]
     dh00, dh10, dh01, dh11 = 6.0 * u2 - 6.0 * u, 3.0 * u2 - 4.0 * u + 1.0, -6.0 * u2 + 6.0 * u, 3.0 * u2 - 2.0 * u
     # Keep the position-derivative numerator grouped before dividing by dt.
     # This is the established conjunction kernel arithmetic and keeps the

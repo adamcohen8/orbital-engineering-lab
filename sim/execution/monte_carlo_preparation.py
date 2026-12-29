@@ -5,6 +5,7 @@ from sim.execution.parameter_paths import validate_parameter_path_claims, valida
 
 import math
 import operator
+from copy import deepcopy as _standard_deepcopy
 from dataclasses import replace
 from functools import lru_cache
 from statistics import NormalDist
@@ -209,22 +210,16 @@ def _finalize_prepared_run(
 def prepare_monte_carlo_runs(
     *, cfg: SimulationScenarioConfig, root: dict[str, Any], outdir: Path,
 ) -> list[dict[str, Any]]:
+    from sim.execution.metrics import normalize_study_metric_specs
     from sim.receipts import campaign as campaign_receipts
+
+    normalize_study_metric_specs(cfg.analysis.metrics)
 
     # The service may already have frozen the raw mapping before loading it.
     # For direct Python callers, derive the same plan locally without changing
     # the caller's mapping.  The execution owner's established RNG stream is
     # intentionally left untouched.
-    existing_plan = dict(dict(root.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {})
-    if existing_plan.get("schema") == campaign_receipts.PREPARATION_SCHEMA:
-        campaign_plan = existing_plan
-    else:
-        frozen = campaign_receipts.prepare(root)
-        campaign_plan = dict(
-            dict(frozen.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {}
-        )
-    if not campaign_plan:
-        campaign_plan = None
+    campaign_plan = campaign_receipts.execution_plan(root)
     rng = np.random.default_rng(int(cfg.monte_carlo.base_seed))
     variations = list(cfg.monte_carlo.variations)
     bundles = list(cfg.monte_carlo.bundles)
@@ -257,6 +252,8 @@ def prepare_monte_carlo_runs(
     prepared: list[dict[str, Any]] = []
 
     if comparison is not None and comparison.paired:
+        from . import sensitivity
+
         compared_bundle = next(bundle for bundle in bundles if bundle.name == comparison.bundle)
         remaining_bundles = [bundle for bundle in bundles if bundle.name != compared_bundle.name]
         for replicate in range(comparison.runs_per_option):
@@ -266,8 +263,22 @@ def prepare_monte_carlo_runs(
                     root, variations, remaining_bundles, correlated, rng,
                 )
                 candidates: list[tuple[dict[str, Any], dict[str, Any], dict[str, str]]] = []
+                # Each paired option starts from exactly the same sampled tree.
+                # Reuse bounded design copying only within this draw. Aliases
+                # and custom values retain the ordinary deepcopy path.
+                copy_shared = None
                 for option in compared_bundle.options:
-                    config = deepcopy(shared_config)
+                    # A replaced copy hook must see each option, even if
+                    # installed while processing an earlier option.
+                    if deepcopy is _standard_deepcopy and sensitivity.deepcopy is _standard_deepcopy:
+                        if copy_shared is None:
+                            copy_shared = sensitivity._sensitivity_config_copier(
+                                shared_config, len(compared_bundle.options)
+                            )
+                        config = copy_shared()
+                    else:
+                        copy_shared = None
+                        config = deepcopy(shared_config)
                     sampled = dict(shared_sampled)
                     labels = dict(shared_labels)
                     labels[compared_bundle.name] = option.label

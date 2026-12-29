@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from sim.review.ensemble_analysis import VERSION, aggregate, drill, estimate, validate
+from sim.review.ensemble_analysis import BIN_ALGORITHM, VERSION, WEIGHT_ALGORITHM, aggregate, drill, estimate, validate
 from sim.review.ensemble_store import (
     BASE,
     KEY,
@@ -116,6 +116,8 @@ def _summary(db, info, sha, spec, reuse, worker_times, cancel):
         if (
             _digest(cached) != pin
             or cached["schema"] != VERSION
+            or cached.get("bin_algorithm") != BIN_ALGORITHM
+            or (spec["weighted"] and cached["quantiles"].get("weight_algorithm") != WEIGHT_ALGORITHM)
             or cached["source_sha256"] != sha
             or _digest(cached["spec"]) != _digest(spec)
         ):

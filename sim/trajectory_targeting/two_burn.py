@@ -177,7 +177,8 @@ def lambert_time_trade(
     """Sample a bounded two-impulse rendezvous trade over arrival time.
 
     The target starts at the Hohmann phasing angle and travels on the target
-    circular orbit. This is a sampled local trade, not a continuous optimum.
+    circular orbit. Samples exceeding max_coast_s are reported without
+    solving or propagating them. The minimum is local to the sampled times.
     """
     reference = hohmann_reference(spec)
     backend = normalize_numeric_backend(numeric_backend, error_message="numeric_backend must be python or rust")
@@ -196,7 +197,7 @@ def lambert_time_trade(
         arrival_v = math.sqrt(mu / r2) * np.array([-math.sin(phase), math.cos(phase), 0.0])
         singular = abs(math.sin(phase)) < 1e-10
         geometry[index] = (tof, phase, arrival, arrival_v, singular)
-        if backend == "rust" and not singular:
+        if backend == "rust" and not singular and tof <= spec.max_coast_s:
             batch_groups[phase <= math.pi].append((index, arrival, tof))
     native_solutions: dict[int, Any] = {}
     native_errors: dict[int, str] = {}
@@ -222,6 +223,15 @@ def lambert_time_trade(
     for fraction in fractions:
         index = len(candidates)
         tof, phase, arrival, arrival_v, singular = geometry[index]
+        if tof > spec.max_coast_s:
+            candidates.append({
+                "fraction": fraction,
+                "time_of_flight_s": tof,
+                "method": "analytical_hohmann" if singular else "oel_lambert",
+                "verified": False,
+                "failure_reason": "Time of flight exceeds max_coast_s",
+            })
+            continue
         if singular:
             # The Hohmann antipode is singular in this Lambert formulation;
             # analytical vis-viva provides the independently checkable point.

@@ -402,7 +402,9 @@ def _normalize_events(value: Any, field_name: str) -> list[dict[str, Any]]:
     return events
 
 
-def _normalize_record(level: ConvergenceLevel, value: Mapping[str, Any]) -> dict[str, Any]:
+def _normalize_record(
+    level: ConvergenceLevel, value: Mapping[str, Any], *, parameter: str
+) -> dict[str, Any]:
     raw = _mapping(value, f"runner result {level.label}")
     for key, expected in level.to_mapping().items():
         if key not in raw:
@@ -430,6 +432,25 @@ def _normalize_record(level: ConvergenceLevel, value: Mapping[str, Any]) -> dict
         "effective_resolution": _json_copy(raw.get("effective_resolution", raw.get("resolution"))),
         "metadata": _json_copy(_mapping(raw.get("metadata", {}), "metadata")),
     }
+    # Adapters retain the request separately from the step the solver
+    # honored. Only the former must match the declared refinement level.
+    resolution = result["effective_resolution"]
+    for source in (resolution, result["metadata"]):
+        if isinstance(source, Mapping) and source.get("requested_parameter", parameter) != parameter:
+            raise ConvergenceError(f"record {level.label} contradicts its declared requested_parameter.")
+    if isinstance(resolution, Mapping):
+        fields = ("requested_value",)
+        if parameter == "retained_history_spacing_s":
+            fields += ("requested_spacing_s",)
+        elif "requested_spacing_s" in resolution and "solver_step_s" in resolution:
+            # Legacy history receipts recorded both the thinned grid and
+            # the fixed solver step, without naming the parameter.
+            raise ConvergenceError(
+                f"record {level.label} requested_spacing_s describes retained_history_spacing_s, not {parameter}."
+            )
+        for key in fields:
+            if key in resolution and (type(resolution[key]) not in (int, float) or resolution[key] != level.value):
+                raise ConvergenceError(f"record {level.label} contradicts its declared {key}.")
     if "error" in raw:
         result["error"] = str(raw["error"])
     if status != "completed" and "error" not in result:
@@ -488,12 +509,12 @@ def _metric_pair(metric: ConvergenceMetric, coarse: Mapping[str, Any], fine: Map
         "required": metric.required,
     }
     if not left["available"] or not right["available"]:
-        result.update({"status": "missing", "passed": not metric.required, "reason": "metric_unavailable"})
+        result.update({"status": "missing", "passed": False, "reason": "metric_unavailable"})
         return result
     if left["units"] != right["units"] or left["units"] != metric.units:
         result.update({"status": "unsupported", "passed": False, "reason": "units_incompatible"})
         return result
-    if left.get("component") != right.get("component"):
+    if _digest(left.get("component")) != _digest(right.get("component")):
         result.update(status="unsupported", passed=False, reason="component_changed")
         return result
     if metric.kind == "discrete":
@@ -597,8 +618,18 @@ def _pair_result(
     h0, h1 = _effective_step(coarse), _effective_step(fine)
     result["effective_steps"] = [h0, h1]
     direction = plan.levels[1].value < plan.levels[0].value
+    # A step in seconds must shrink, even when the requested parameter
+    # counts samples. Unlabelled scalar resolutions follow the plan axis.
+    step_parameter = plan.parameter.rsplit(".", 1)[-1] in {
+        "dt_s", "orbit_substep_s", "attitude_substep_s", "max_step_s",
+        "step_scale", "retained_history_spacing_s",
+    }
+    coarse_seconds = isinstance(coarse["effective_resolution"], Mapping)
+    fine_seconds = isinstance(fine["effective_resolution"], Mapping)
     identities = ("solver_owner", "physical_base_sha256", "base_problem_sha256", "model_sha256", "backend", "domain")
-    mismatches = [key for key in identities if coarse["metadata"].get(key) != fine["metadata"].get(key)]
+    mismatches = [
+        key for key in identities if _digest(coarse["metadata"].get(key)) != _digest(fine["metadata"].get(key))
+    ]
     if event_same:
         result["event_time_changes"] = [
             {"index": i, "id": a["id"], "delta_s": b["time_s"] - a["time_s"]}
@@ -627,7 +658,12 @@ def _pair_result(
         result.update(status="incomplete", passed=False, reason="effective_step_unavailable")
     elif (
         h0 == h1 or fine["value"] == coarse["value"]
-        or (h1 < h0) != direction or (fine["value"] < coarse["value"]) != direction
+        or (step_parameter and not direction)
+        # On a growing axis, a scalar must increase while seconds must
+        # decrease. A mixed pair cannot establish either ordering.
+        or (not direction and coarse_seconds != fine_seconds)
+        or (h1 < h0) != (coarse_seconds or direction)
+        or (fine["value"] < coarse["value"]) != direction
     ):
         result.update(status="incomplete", passed=False, reason="effective_step_not_refined")
     elif plan.require_event_sequence and not event_same:
@@ -659,7 +695,11 @@ def _estimate_orders(
         if metric.kind != "numeric":
             continue
         first, second = pairs[-2], pairs[-1]
-        if any(not pair["decision_equal"] or not pair["event_sequence_equal"] for pair in (first, second)):
+        if any(
+            pair["status"] in {"incomplete", "decision_changed"}
+            or not pair["decision_equal"] or not pair["event_sequence_equal"]
+            for pair in (first, second)
+        ):
             continue
         one = next(item for item in first["metrics"] if item["name"] == metric.name)
         two = next(item for item in second["metrics"] if item["name"] == metric.name)
@@ -718,7 +758,10 @@ NumericalConvergenceResult = ConvergenceResult
 def _result_from_records(plan: ConvergencePlan, records: Sequence[Mapping[str, Any]]) -> ConvergenceResult:
     if len(records) != len(plan.levels):
         raise ConvergenceError("records must contain one entry for every declared level.")
-    normalized = tuple(_normalize_record(level, record) for level, record in zip(plan.levels, records, strict=True))
+    normalized = tuple(
+        _normalize_record(level, record, parameter=plan.parameter)
+        for level, record in zip(plan.levels, records, strict=True)
+    )
     pairs = tuple(
         _pair_result(plan, normalized[index], normalized[index + 1], index) for index in range(len(normalized) - 1)
     )
@@ -822,7 +865,9 @@ def run_convergence(
         previous = records[index]
         if previous["status"] == "completed":
             continue
-        record = _normalize_record(level, _invoke_runner(runner, level, normalized_plan))
+        record = _normalize_record(
+            level, _invoke_runner(runner, level, normalized_plan), parameter=normalized_plan.parameter
+        )
         if record["status"] != "completed" and previous["status"] == "failed":
             record["error"] = f"{record['error']} (previous failure: {previous['error']})"
         records[index] = record

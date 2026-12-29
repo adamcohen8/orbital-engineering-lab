@@ -14,24 +14,33 @@ if TYPE_CHECKING:
 
 EARTH_MU_KM3_S2 = 398600.4418
 
-def relative_ric_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarray) -> np.ndarray:
+
+def _training_ric(deputy, chief, numeric_backend):
+    if numeric_backend == "rust":
+        from sim.flight_software.rust_game_frames import relative_ric_state
+
+        return relative_ric_state(deputy, chief)
+    return eci_relative_to_ric_rect(deputy, chief, numeric_backend=numeric_backend)
+
+
+def relative_ric_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarray, *, numeric_backend: str = "rust") -> np.ndarray:
     target = np.array(target_truth, dtype=float).reshape(-1)
     chaser = np.array(chaser_truth, dtype=float).reshape(-1)
     if target.size < 6 or chaser.size < 6:
         return np.full(6, np.nan, dtype=float)
-    return eci_relative_to_ric_rect(chaser[:6], target[:6], numeric_backend="python")
+    return _training_ric(chaser[:6], target[:6], numeric_backend)
 
 
-def relative_moon_ric_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarray) -> np.ndarray:
+def relative_moon_ric_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarray, *, numeric_backend: str = "rust") -> np.ndarray:
     target = np.array(target_truth, dtype=float).reshape(-1)
     chaser = np.array(chaser_truth, dtype=float).reshape(-1)
     if target.size < 6 or chaser.size < 6:
         return np.full(6, np.nan, dtype=float)
     moon = cr3bp_moon_state_km_s()
-    return eci_relative_to_ric_rect(chaser[:6] - moon, target[:6] - moon, numeric_backend="python")
+    return _training_ric(chaser[:6] - moon, target[:6] - moon, numeric_backend)
 
 
-def relative_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarray, *, frame: str = "ric") -> np.ndarray:
+def relative_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarray, *, frame: str = "ric", numeric_backend: str = "rust") -> np.ndarray:
     frame_key = _relative_frame_key(frame)
     if frame_key == "cislunar":
         target = np.array(target_truth, dtype=float).reshape(-1)
@@ -40,8 +49,8 @@ def relative_state_from_arrays(target_truth: np.ndarray, chaser_truth: np.ndarra
             return np.full(6, np.nan, dtype=float)
         return cr3bp_relative_state(chaser[:6], target[:6])
     if frame_key == "moon_ric":
-        return relative_moon_ric_state_from_arrays(target_truth, chaser_truth)
-    return relative_ric_state_from_arrays(target_truth, chaser_truth)
+        return relative_moon_ric_state_from_arrays(target_truth, chaser_truth, numeric_backend=numeric_backend)
+    return relative_ric_state_from_arrays(target_truth, chaser_truth, numeric_backend=numeric_backend)
 
 
 def _relative_frame_key(frame: str) -> str:

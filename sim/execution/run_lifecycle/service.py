@@ -164,6 +164,7 @@ def await_run(
     interval = min(max(interval, 0.05), 5.0)
     started = monotonic()
     deadline = started + requested
+    lost_owner: ExecutionOwner | None = None
 
     while True:
         inspection = inspect_run(
@@ -252,6 +253,19 @@ def await_run(
                 state=state,
                 event=event,
             )
+        if lost_owner is not None:
+            return AwaitResult(
+                "owner_lost",
+                run_id,
+                requested,
+                observed,
+                state=state,
+                owner=lost_owner.to_dict(),
+                error=_error_payload(
+                    "owner_lost",
+                    "The local foreground execution owner is no longer running.",
+                ),
+            )
         try:
             owner_outcome, owner = _owner_observation(
                 store,
@@ -293,18 +307,10 @@ def await_run(
                 error=_error_payload("malformed_state", "Execution-owner state could not be verified."),
             )
         if owner_outcome == "owner_lost" and owner is not None:
-            return AwaitResult(
-                "owner_lost",
-                run_id,
-                requested,
-                observed,
-                state=state,
-                owner=owner.to_dict(),
-                error=_error_payload(
-                    "owner_lost",
-                    "The local foreground execution owner is no longer running.",
-                ),
-            )
+            # The process may have committed its terminal manifest and exited
+            # since inspection. Recheck the bound state once, even at timeout.
+            lost_owner = owner
+            continue
         remaining = deadline - monotonic()
         if remaining <= 0.0:
             return AwaitResult("still_running", run_id, requested, observed, state=state)

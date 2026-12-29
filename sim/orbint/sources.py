@@ -13,7 +13,7 @@ from sim.data_io.rinex import parse_rinex
 from sim.data_io.tabular import trajectory_from_document
 from sim.data_io.time import at, format_time, parse_time
 from sim.data_io.tracking import parse_tracking
-from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_reference, ogp_propagator_name_for_elements
+from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_rust, ogp_propagator_name_for_elements
 from sim.slr_tracking import _epoch_from_session, parse_ilrs_crd_v2_normal_points
 
 from .intake import seconds
@@ -118,7 +118,7 @@ def _catalog(spec, text):
     for item in items:
         f = item.fields
         _identity(spec, item.object_id, f["REF_FRAME"])
-        result = ogp_propagate_teme_batch_reference([item.elements], [0.0])
+        result = ogp_propagate_teme_batch_rust([item.elements], [0.0])
         if not result.success.all():
             raise ValueError("Catalog propagation at epoch failed")
         records.append(

@@ -7,6 +7,9 @@ import json
 import math
 import os
 import sqlite3
+import tempfile
+from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -19,9 +22,10 @@ from sim.platform_compat import canonicalize_platform_compatibility_root as _can
 from sim.plotting.style import get_oel_version
 from sim.reporting.runtime_telemetry import insert_belief_and_torque_histories
 from sim.review.column_metadata import review_column_metadata
-from sim.review.generated_artifacts import clear_generated_review_artifacts
+from sim.review.generated_artifacts import LOCAL_REVIEW_PUBLICATION
 from sim.utils.frames import eci_relative_to_ric_rect
 
+_HISTORY_BATCH_SIZE = 8_192
 REVIEW_SCHEMA_VERSION = "0.17"
 REVIEW_SCHEMA_COMPATIBILITY_POLICY = "stable_1_x_additive"
 REVIEW_SCHEMA_STABLE_TABLES = (
@@ -138,11 +142,8 @@ def write_single_run_review_store(
         _mkdir_output(logical_review_dir, physical_root=outdir, writer=writer)
     db_path = review_dir / "run.sqlite"
     logical_db_path = logical_review_dir / "run.sqlite"
-    tmp_path = review_dir / "run.sqlite.tmp"
     schema_path = review_dir / "schema.json"
     logical_schema_path = logical_review_dir / "schema.json"
-    if writer is None and tmp_path.exists():
-        tmp_path.unlink()
 
     summary = dict(payload.get("summary", {}) or {})
     t_s = np.asarray(context.t_s, dtype=float).reshape(-1)
@@ -154,129 +155,203 @@ def write_single_run_review_store(
 
     db_context: Any
     if writer is None:
-        db_context = contextlib.nullcontext(tmp_path)
+        db_context = _local_review_stage(review_dir)
     else:
         from sim.security.output_writes import staged_output_file
 
         db_context = staged_output_file(logical_db_path)
-    try:
-        with db_context as db_write_path:
-            conn = sqlite3.connect(db_write_path)
-            try:
-                conn.execute("PRAGMA foreign_keys = ON")
-                _create_schema(conn)
-                _insert_run_metadata(
+    with db_context as db_write_path:
+        conn = sqlite3.connect(db_write_path)
+        try:
+            conn.execute("PRAGMA foreign_keys = ON")
+            _create_schema(conn)
+            _insert_run_metadata(
+                conn,
+                artifacts=artifacts,
+                cfg=cfg,
+                summary=summary,
+                outdir=logical_outdir,
+                generated_utc=generated_utc,
+                config_json=config_json,
+                config_sha256=config_sha256,
+                logical_output_dir=logical_outdir if writer is not None else None,
+            )
+            _insert_objects(conn, cfg=cfg, summary=summary, truth_hist=truth_hist)
+            _insert_impulsive_maneuvers(conn, payload=payload)
+            _insert_frame_provenance(conn, payload=payload)
+            _insert_object_initialization(conn, payload=payload)
+            _insert_object_propagation(conn, payload=payload)
+            _insert_object_state_frame(conn, payload=payload)
+            if "earth_planets" in payload:
+                from sim.reporting.earth_planets import insert_review as insert_planet_review
+                insert_planet_review(conn, cfg, payload, t_s, truth_hist, include_standard_detail)
+            if "additional_gravity" in payload:
+                from sim.reporting.additional_gravity import insert_review
+                insert_review(conn, payload, include_samples=include_standard_detail)
+            if include_standard_detail:
+                _insert_time_samples(conn, t_s=t_s)
+                _insert_object_state(conn, t_s=t_s, truth_hist=truth_hist)
+                _insert_object_orbital_elements(
                     conn,
-                    cfg=cfg,
+                    t_s=t_s,
+                    truth_hist=truth_hist,
+                    object_state_frames=dict(payload.get("object_state_frames", {}) or {}),
+                )
+                _insert_attitude_error(conn, t_s=t_s, truth_hist=truth_hist, payload=payload)
+                _insert_relative_state(
+                    conn,
+                    t_s=t_s,
+                    truth_hist=truth_hist,
                     summary=summary,
-                    outdir=logical_outdir,
-                    generated_utc=generated_utc,
-                    config_json=config_json,
-                    config_sha256=config_sha256,
-                    logical_output_dir=logical_outdir if writer is not None else None,
+                    cfg=cfg,
+                    object_state_frames=dict(payload.get("object_state_frames", {}) or {}),
                 )
-                _insert_objects(conn, cfg=cfg, summary=summary)
-                _insert_impulsive_maneuvers(conn, payload=payload)
-                _insert_frame_provenance(conn, payload=payload)
-                _insert_object_initialization(conn, payload=payload)
-                _insert_object_propagation(conn, payload=payload)
-                _insert_object_state_frame(conn, payload=payload)
-                if "earth_planets" in payload:
-                    from sim.reporting.earth_planets import insert_review as insert_planet_review
-                    insert_planet_review(conn, cfg, payload, t_s, truth_hist, include_standard_detail)
-                if "additional_gravity" in payload:
-                    from sim.reporting.additional_gravity import insert_review
-                    insert_review(conn, payload, include_samples=include_standard_detail)
-                if include_standard_detail:
-                    _insert_time_samples(conn, t_s=t_s)
-                    _insert_object_state(conn, t_s=t_s, truth_hist=truth_hist)
-                    _insert_object_orbital_elements(
-                        conn,
-                        t_s=t_s,
-                        truth_hist=truth_hist,
-                        object_state_frames=dict(payload.get("object_state_frames", {}) or {}),
-                    )
-                    _insert_attitude_error(conn, t_s=t_s, truth_hist=truth_hist, payload=payload)
-                    _insert_relative_state(
-                        conn,
-                        t_s=t_s,
-                        truth_hist=truth_hist,
-                        summary=summary,
-                        cfg=cfg,
-                        object_state_frames=dict(payload.get("object_state_frames", {}) or {}),
-                    )
-                    _insert_thrust(conn, t_s=t_s, thrust_hist=thrust_hist)
-                    _insert_command_decisions(
-                        conn,
-                        payload=payload,
-                        include_debug_detail=include_debug_detail,
-                    )
-                    _insert_flight_software_evidence(
-                        conn,
-                        payload=payload,
-                        t_s=t_s,
-                        truth_hist=truth_hist,
-                        include_debug_detail=include_debug_detail,
-                    )
-                    _insert_game_evidence(conn, payload=payload)
-                    _insert_runtime_histories(conn, cfg=cfg, payload=payload, t_s=t_s)
-                    insert_belief_and_torque_histories(conn, payload=payload, t_s=t_s)
-                    _insert_ground_access(conn, t_s=t_s, payload=payload)
-                    _insert_orbital_analysis(conn, payload=payload)
-                from sim.reporting.runtime_telemetry import insert_landing_evidence
-
-                insert_landing_evidence(conn, summary=summary)
-                from sim.spacecraft_resources.artifacts import insert_resource_review
-
-                resource_payload = payload.get("spacecraft_resources", {})
-                resource_records = payload.get("spacecraft_resource_records")
-                if resource_records:
-                    resource_payload = {"objects": resource_payload, **dict(resource_records)}
-                insert_resource_review(conn, resource_payload)
-                from sim.ground_segment.artifacts import insert_ground_review
-                insert_ground_review(conn, payload.get("ground_segment", []))
-                docking = payload.get("docking")
-                if docking:
-                    from sim.reporting.docking import insert_docking_samples
-
-                    docking_summary = dict(docking.get("summary", {}) or {})
-                    insert_docking_samples(
-                        conn,
-                        docking["samples"],
-                        probe_id=docking_summary.get("probe_id"),
-                        receiver_id=docking_summary.get("receiver_id"),
-                    )
-                _insert_events(conn, t_s=t_s, summary=summary, thrust_hist=thrust_hist,
-                               impulsive_maneuvers=payload.get("impulsive_maneuvers", ()),
-                               collision_events=payload.get("collision_events", ()), docking=docking)
-                _insert_mission_recovery(conn, summary=summary)
-                _insert_metrics(conn, summary=summary)
-                _insert_artifacts(
+                _insert_thrust(conn, t_s=t_s, thrust_hist=thrust_hist)
+                _insert_command_decisions(
                     conn,
-                    artifacts=artifacts,
-                    outdir=outdir,
-                    generated_utc=generated_utc,
-                    writer=writer,
+                    payload=payload,
+                    include_debug_detail=include_debug_detail,
                 )
-                conn.commit()
-            finally:
-                conn.close()
-            if writer is not None:
-                with _schema_output_context(logical_schema_path) as schema_write_path:
-                    _write_schema_json(schema_write_path, generated_utc=generated_utc, db_path=db_write_path)
-            else:
-                if tmp_path.exists():
-                    clear_generated_review_artifacts(review_dir)
-                    tmp_path.replace(db_path)
-                _write_schema_json(schema_path, generated_utc=generated_utc, db_path=db_path)
-        return {
-            "sqlite": str(logical_db_path if writer is not None else db_path),
-            "schema_json": str(logical_schema_path if writer is not None else schema_path),
-        }
-    except Exception:
-        if writer is None and tmp_path.exists():
-            tmp_path.unlink()
+                _insert_flight_software_evidence(
+                    conn,
+                    payload=payload,
+                    t_s=t_s,
+                    truth_hist=truth_hist,
+                    include_debug_detail=include_debug_detail,
+                )
+                _insert_game_evidence(conn, payload=payload)
+                _insert_runtime_histories(conn, cfg=cfg, payload=payload, t_s=t_s)
+                insert_belief_and_torque_histories(conn, payload=payload, t_s=t_s)
+                _insert_ground_access(conn, t_s=t_s, payload=payload)
+                _insert_orbital_analysis(conn, payload=payload)
+            from sim.reporting.runtime_telemetry import insert_landing_evidence
+
+            insert_landing_evidence(conn, summary=summary)
+            from sim.spacecraft_resources.artifacts import insert_resource_review
+
+            resource_payload = payload.get("spacecraft_resources", {})
+            resource_records = payload.get("spacecraft_resource_records")
+            if resource_records:
+                resource_payload = {"objects": resource_payload, **dict(resource_records)}
+            insert_resource_review(conn, resource_payload)
+            from sim.ground_segment.artifacts import insert_ground_review
+            insert_ground_review(conn, payload.get("ground_segment", []))
+            docking = payload.get("docking")
+            if docking:
+                from sim.reporting.docking import insert_docking_samples
+
+                docking_summary = dict(docking.get("summary", {}) or {})
+                insert_docking_samples(
+                    conn,
+                    docking["samples"],
+                    probe_id=docking_summary.get("probe_id"),
+                    receiver_id=docking_summary.get("receiver_id"),
+                )
+            _insert_events(conn, t_s=t_s, summary=summary, thrust_hist=thrust_hist,
+                           impulsive_maneuvers=payload.get("impulsive_maneuvers", ()),
+                           collision_events=payload.get("collision_events", ()), docking=docking)
+            _insert_mission_recovery(conn, summary=summary)
+            _insert_metrics(conn, summary=summary)
+            _insert_artifacts(
+                conn,
+                artifacts=artifacts,
+                outdir=outdir,
+                generated_utc=generated_utc,
+                writer=writer,
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        if writer is not None:
+            with _schema_output_context(logical_schema_path) as schema_write_path:
+                _write_schema_json(schema_write_path, generated_utc=generated_utc, db_path=db_write_path)
+        else:
+            _publish_local_review(db_write_path, db_path, generated_utc=generated_utc)
+    return {
+        "sqlite": str(logical_db_path if writer is not None else db_path),
+        "schema_json": str(logical_schema_path if writer is not None else schema_path),
+    }
+
+
+@contextlib.contextmanager
+def _local_review_writer(directory: Path):
+    """Refuse a competing writer. The kernel releases the lock when its handle closes."""
+    if os.name == "nt":
+        import msvcrt
+
+        # Keep the file name stable across writers. Removing it could let two
+        # owners hold locks on different files. No stale PID cleanup is needed.
+        lock = directory.parent / ".oel-review.lock"
+        if lock.is_symlink():
+            raise ValueError("Review lock must not be a symbolic link.")
+        with lock.open("a+b") as stream:
+            stream.seek(0)
+            try:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+            except PermissionError as exc:
+                raise BlockingIOError("Another review writer is active.") from exc
+            yield
+    else:
+        import fcntl
+
+        fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def _local_review_stage(directory: Path):
+    with _local_review_writer(directory):
+        # Retire legacy temporary names only after exclusive admission.
+        for name in ("run.sqlite.tmp", "schema.json.tmp"):
+            (directory / name).unlink(missing_ok=True)
+        with tempfile.TemporaryDirectory(dir=directory, prefix=".oel-review-stage-", ignore_cleanup_errors=True) as stage:
+            yield Path(stage) / "run.sqlite.tmp"
+
+
+def _publish_local_review(staged_db: Path, database: Path, *, generated_utc: str) -> None:
+    """Publish the closed database last, without copying the previous SQLite file."""
+    directory = database.parent
+    schema = directory / "schema.json"
+    staged_schema = staged_db.with_name("schema.json.tmp")
+    try:
+        _write_schema_json(staged_schema, generated_utc=generated_utc, db_path=staged_db, staged=True)
+        # Readers must not bind a new schema to the previous database.
+        # An interrupted rollback keeps this marker and the recovery files.
+        previous = directory / LOCAL_REVIEW_PUBLICATION
+        previous.mkdir(mode=0o700)
+        saved = []
+        published_schema = False
+        try:
+            # Keep generated evidence recoverable until both replacements succeed.
+            for path in (directory / "figures", directory / "generated_artifacts.json", schema):
+                if not path.is_symlink() and path.name != "figures" and path.is_dir():
+                    raise IsADirectoryError(path)
+                try:
+                    path.replace(previous / path.name)
+                except FileNotFoundError:
+                    continue
+                saved.append(path)
+            staged_schema.replace(schema)
+            published_schema = True
+            staged_db.replace(database)
+        except BaseException:
+            # Leave backups available for recovery if rollback itself fails.
+            if published_schema and schema not in saved:
+                schema.unlink()
+            for path in reversed(saved):
+                (previous / path.name).replace(path)
+            previous.rmdir()
+            raise
+    except BaseException:
+        staged_schema.unlink(missing_ok=True)
         raise
+    # Remove the marker atomically. The private staging context retires the
+    # displaced evidence after readers can safely use the new pair.
+    previous.replace(staged_db.parent / "previous")
 
 
 def _current_output_writer() -> Any | None:
@@ -489,6 +564,7 @@ def _create_schema(conn: sqlite3.Connection) -> None:
             mass_kg REAL
         );
         CREATE INDEX idx_object_state_object_time ON object_state(object_id, time_s);
+        CREATE INDEX idx_object_state_object_sample ON object_state(object_id, sample_index);
 
         CREATE TABLE impulsive_maneuvers (
             maneuver_id TEXT PRIMARY KEY,
@@ -1353,6 +1429,7 @@ def _insert_run_metadata(
     config_json: str | None = None,
     config_sha256: str | None = None,
     logical_output_dir: Path | None = None,
+    artifacts: dict[str, Any] | None = None,
 ) -> None:
     canonical_config_json, canonical_config_sha256 = _config_json_and_sha256(
         cfg,
@@ -1382,8 +1459,8 @@ def _insert_run_metadata(
             str(summary.get("config_source_path") or ""),
             config_sha256,
             config_json,
-            str(outdir / "master_run_summary.json"),
-            str(outdir / "master_run_log.json"),
+            str(outdir / "master_run_summary.json") if artifacts is None or artifacts.get("summary_json") else None,
+            str(outdir / "master_run_log.json") if artifacts is None or artifacts.get("run_log_json") else None,
         ),
     )
 
@@ -1405,19 +1482,31 @@ def _config_json_and_sha256(
     return config_json, hashlib.sha256(config_json.encode("utf-8")).hexdigest()
 
 
-def _insert_objects(conn: sqlite3.Connection, *, cfg: Any, summary: dict[str, Any]) -> None:
+def _insert_objects(
+    conn: sqlite3.Connection,
+    *,
+    cfg: Any,
+    summary: dict[str, Any],
+    truth_hist: dict[str, np.ndarray] | None = None,
+) -> None:
     sections = {str(object_id): section for object_id, section in iter_object_sections(cfg)}
     object_ids = [str(item) for item in list(summary.get("objects", []) or [])]
     rows = []
     for object_id in object_ids:
         section = sections.get(object_id)
         specs = dict(getattr(section, "specs", {}) or {}) if section is not None else {}
+        # Use the initialized wet mass, including fuel, defaults and restored
+        # state. Legacy callers can supply only configuration or six-state rows.
+        history = truth_hist.get(object_id) if truth_hist is not None else None
+        initial_mass = _state_value(history[0], 13) if history is not None and len(history) else None
+        if initial_mass is None:
+            initial_mass = _float_or_none(specs.get("mass_kg", specs.get("dry_mass_kg")))
         rows.append(
             (
                 object_id,
                 str(getattr(section, "kind", "") or ""),
                 int(bool(getattr(section, "enabled", True))),
-                _float_or_none(specs.get("mass_kg", specs.get("dry_mass_kg"))),
+                initial_mass,
                 str(getattr(section, "role", "") or ""),
                 str(getattr(section, "runtime_profile", "flight_software") or "flight_software"),
                 str(getattr(getattr(section, "flight_software", None), "stack", "") or ""),
@@ -1532,10 +1621,11 @@ def _insert_time_samples(conn: sqlite3.Connection, *, t_s: np.ndarray) -> None:
         and t_s.ndim == 1
         and np.all(np.isfinite(t_s))
     ):
-        conn.executemany(
-            "INSERT INTO time_samples VALUES (?, ?)",
-            enumerate(t_s.tolist()),
-        )
+        for start in range(0, t_s.size, _HISTORY_BATCH_SIZE):
+            conn.executemany(
+                "INSERT INTO time_samples VALUES (?, ?)",
+                enumerate(t_s[start : start + _HISTORY_BATCH_SIZE].tolist(), start),
+            )
         return
 
     rows = []
@@ -1562,7 +1652,7 @@ def _insert_object_state(
     # run can retain millions of state rows; collecting every object's rows
     # before one executemany call needlessly duplicates that history in Python
     # and can make review-store writing exceed the available memory.
-    batch_size = 8_192
+    batch_size = _HISTORY_BATCH_SIZE
 
     for object_id, hist in truth_hist.items():
         n = int(min(t_s.size, hist.shape[0]))
@@ -1599,18 +1689,24 @@ def _insert_object_orbital_elements(
     object_state_frames: dict[str, str],
 ) -> None:
     insert_sql = "INSERT INTO object_orbital_elements VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-    batch_size = 8_192
+    batch_size = _HISTORY_BATCH_SIZE
     rows = []
     for object_id, hist in truth_hist.items():
         if str(object_state_frames.get(object_id, "eci") or "eci").strip().lower() != "eci" or hist.shape[1] < 6:
             continue
         n = int(min(t_s.size, hist.shape[0]))
         states = np.asarray(hist[:n, :6], dtype=float)
-        batched = _batched_orbital_elements(states)
+        # Bound the derived element tuples and kernel temporaries as well
+        # as the final SQLite row buffer.
+        batched = (
+            item
+            for start in range(0, n, batch_size)
+            for item in _batched_orbital_elements(states[start : start + batch_size])
+        )
         # Keep the two scalar norms for exact rounding and independent NULLs.
         position_ok = np.isfinite(states[:, :3]).all(axis=1)
         velocity_ok = np.isfinite(states[:, 3:6]).all(axis=1)
-        for i, state in enumerate(states):
+        for i, (state, batch_values) in enumerate(zip(states, batched, strict=True)):
             radius = float(np.linalg.norm(state[:3])) if position_ok[i] else None
             speed = float(np.linalg.norm(state[3:6])) if velocity_ok[i] else None
             values: tuple[Any, ...] = (None,) * 6
@@ -1618,7 +1714,6 @@ def _insert_object_orbital_elements(
             equatorial = None
             status = "unavailable"
             if position_ok[i] and velocity_ok[i]:
-                batch_values = batched[i]
                 if batch_values is not None:
                     values = batch_values
                     circular = int(values[1] <= 1.0e-8)
@@ -1678,12 +1773,17 @@ def _batched_orbital_elements(states: np.ndarray) -> list[tuple[float, ...] | No
         node_norm = np.linalg.norm(node, axis=1)
         eccentricity_vector = np.cross(v, h) / mu - r / radius[:, None]
         eccentricity = np.linalg.norm(eccentricity_vector, axis=1)
-        energy = 0.5 * speed * speed - mu / radius
+        gravity_term = mu / radius
+        energy = 0.5 * speed * speed - gravity_term
+        # Route escape-speed rows through the guarded scalar fallback.
+        # Allow extra margin around its eight-ULP threshold because the
+        # batched and scalar norms can round differently.
+        energy_floor = np.maximum(1.0e-15, (16.0 * np.finfo(float).eps) * gravity_term)
         semi_major_axis = -mu / (2.0 * energy)
     ordinary = (
         (radius > 0.0)
         & (h_norm > 0.0)
-        & (np.abs(energy) > 1.0e-15)
+        & (np.abs(energy) > energy_floor)
         & (semi_major_axis > 0.0)
         & (eccentricity < 1.0)
         & np.all(
@@ -1770,6 +1870,77 @@ def _batched_orbital_elements(states: np.ndarray) -> list[tuple[float, ...] | No
     return output
 
 
+class _ReviewRowBatch:
+    """Bound converted rows for one table without committing the writer's transaction."""
+
+    def __init__(self, conn: sqlite3.Connection, sql: str) -> None:
+        self.conn = conn
+        self.sql = sql
+        self.rows: list[tuple[Any, ...]] = []
+
+    def append(self, row: tuple[Any, ...]) -> None:
+        if len(self.rows) >= _HISTORY_BATCH_SIZE:
+            self.flush()
+        self.rows.append(row)
+
+    def flush(self) -> None:
+        if self.rows:
+            self.conn.executemany(self.sql, self.rows)
+            self.rows.clear()
+
+
+def _usable_attitudes(actual: np.ndarray, desired_raw: Any, sample_count: int):
+    # Desired histories arrive as lists. Keep conversion and validity masks
+    # bounded even for all-missing histories from disabled attitude control.
+    if not isinstance(desired_raw, (list, tuple)):
+        desired_raw = np.asarray(desired_raw, dtype=float)
+        if desired_raw.ndim != 2:
+            return
+    n = min(sample_count, len(actual), len(desired_raw))
+    for start in range(0, n, _HISTORY_BATCH_SIZE):
+        end = min(n, start + _HISTORY_BATCH_SIZE)
+        desired = np.asarray(desired_raw[start:end], dtype=float)
+        if desired.ndim != 2 or desired.shape[1] < 4:
+            continue
+        usable = np.isfinite(desired[:, :4]).all(axis=1) & np.isfinite(actual[start:end, 6:10]).all(axis=1)
+        for index in np.flatnonzero(usable):
+            yield start + int(index), desired[index, :4]
+
+
+def _telemetry_sample_lookup(t_s: np.ndarray) -> Callable[[float], int]:
+    """Match argmin(abs(t_s - time_s)) without rescanning for every diagnostic."""
+    def scan(time_s: float) -> int:
+        return int(np.argmin(np.abs(t_s - time_s)))
+
+    # Keep the original operations for unusual inputs, including any that
+    # could overflow a subtraction elsewhere in the history.
+    half_max = float(np.finfo(float).max) / 2
+    if not (
+        type(t_s) is np.ndarray and t_s.ndim == 1 and t_s.dtype == np.float64
+        and t_s.size and np.all(np.isfinite(t_s)) and np.all(t_s[1:] >= t_s[:-1])
+        and t_s[0] >= -half_max and t_s[-1] <= half_max
+    ):
+        return scan
+
+    def nearest(time_s: float) -> int:
+        if not abs(time_s) <= half_max:
+            return scan(time_s)
+        right = int(t_s.searchsorted(time_s))
+        if right == 0:
+            return 0
+        left = right - 1
+        distance = time_s - float(t_s[left])
+        if right < t_s.size and float(t_s[right]) - time_s < distance:
+            return right
+        # The left neighbor wins a midpoint tie. Repeated times or rounded
+        # differences can tie even earlier samples, where argmin picks the first.
+        if left and time_s - float(t_s[left - 1]) == distance:
+            return scan(time_s)
+        return left
+
+    return nearest
+
+
 def _insert_attitude_error(
     conn: sqlite3.Connection,
     *,
@@ -1778,19 +1949,14 @@ def _insert_attitude_error(
     payload: dict[str, Any],
 ) -> None:
     desired_root = dict(payload.get("desired_attitude_by_object", {}) or {})
-    rows = []
+    rows = _ReviewRowBatch(conn, "INSERT INTO attitude_error VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    populated: set[str] = set()
     for object_id, desired_raw in desired_root.items():
         actual = truth_hist.get(str(object_id))
-        desired = np.asarray(desired_raw, dtype=float)
-        if actual is None or actual.ndim != 2 or actual.shape[1] < 10 or desired.ndim != 2 or desired.shape[1] < 4:
+        if actual is None or actual.ndim != 2 or actual.shape[1] < 10 or desired_raw is None:
             continue
-        n = int(min(t_s.size, actual.shape[0], desired.shape[0]))
-        # Disabled attitude control can leave the entire desired history empty.
-        usable = np.isfinite(desired[:n, :4]).all(axis=1) & np.isfinite(actual[:n, 6:10]).all(axis=1)
-        for index in np.flatnonzero(usable):
-            i = int(index)
+        for i, q_desired in _usable_attitudes(actual, desired_raw, t_s.size):
             q_actual = np.asarray(actual[i, 6:10], dtype=float)
-            q_desired = np.asarray(desired[i, :4], dtype=float)
             actual_norm = float(np.linalg.norm(q_actual))
             desired_norm = float(np.linalg.norm(q_desired))
             if actual_norm <= 0.0 or desired_norm <= 0.0:
@@ -1801,7 +1967,8 @@ def _insert_attitude_error(
             rows.append(
                 (i, _finite_float(t_s[i]), str(object_id), *q_desired.tolist(), *q_actual.tolist(), angle_deg, angle_deg)
             )
-    populated = {str(row[2]) for row in rows}
+            populated.add(str(object_id))
+    sample_lookup = None
     fsw_root = dict(payload.get("flight_software_evidence_by_object", {}) or {})
     for object_id, evidence_raw in fsw_root.items():
         if str(object_id) in populated:
@@ -1809,15 +1976,23 @@ def _insert_attitude_error(
         actual = truth_hist.get(str(object_id))
         if actual is None or actual.ndim != 2 or actual.shape[1] < 10 or t_s.size == 0:
             continue
-        for output_raw in list(dict(evidence_raw or {}).get("outputs", []) or []):
+        evidence = dict(evidence_raw or {})
+        # Onboard clocks continue across restores, but retained truth starts
+        # at run time zero. The runtime records both clocks at each snapshot.
+        clock_offset_ns = 0
+        for snapshot in evidence.get("snapshots", []) or []:
+            checkpoint_ns = _int_or_none(snapshot.get("checkpoint_time_ns"))
+            run_ns = _int_or_none(snapshot.get("run_time_ns"))
+            if checkpoint_ns is not None and run_ns is not None:
+                clock_offset_ns = checkpoint_ns - run_ns
+                break
+        for output_raw in evidence.get("outputs", []) or []:
             for telemetry_raw in list(dict(output_raw or {}).get("telemetry", []) or []):
                 telemetry = dict(telemetry_raw or {})
-                generated = dict(telemetry.get("generated_at", {}) or {})
-                ticks = _float_or_none(generated.get("ticks"))
-                tick_period_ns = _float_or_none(generated.get("tick_period_ns"))
-                if ticks is None or tick_period_ns is None:
+                generated_ns = _clock_ns(telemetry.get("generated_at"))
+                if generated_ns is None:
                     continue
-                time_s = ticks * tick_period_ns * 1.0e-9
+                time_s = (generated_ns - clock_offset_ns) * 1.0e-9
                 error_rad = None
                 desired_components: dict[str, float] = {}
                 for field_raw in list(telemetry.get("fields", []) or []):
@@ -1836,7 +2011,9 @@ def _insert_attitude_error(
                             desired_components[field_name[-1]] = component
                 if error_rad is None:
                     continue
-                sample_index = int(np.argmin(np.abs(t_s - time_s)))
+                if sample_lookup is None:
+                    sample_lookup = _telemetry_sample_lookup(t_s)
+                sample_index = sample_lookup(time_s)
                 q_actual = np.asarray(actual[min(sample_index, actual.shape[0] - 1), 6:10], dtype=float)
                 if not np.all(np.isfinite(q_actual)) or float(np.linalg.norm(q_actual)) <= 0.0:
                     actual_values = (None, None, None, None)
@@ -1868,14 +2045,12 @@ def _insert_attitude_error(
                         angle_deg,
                     )
                 )
-    conn.executemany(
-        "INSERT INTO attitude_error VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows
-    )
+    rows.flush()
 
 
 def _relative_review_vectors(deputy: np.ndarray, chief: np.ndarray, numeric_backend: str):
     """Use the same per-pair RIC kernel in bounded batches, retaining gaps."""
-    batch_size = 8192
+    batch_size = _HISTORY_BATCH_SIZE
     for start in range(0, len(deputy), batch_size):
         dep = deputy[start : start + batch_size]
         ref = chief[start : start + batch_size]
@@ -1907,6 +2082,7 @@ def _insert_relative_state(
     object_state_frames: dict[str, str] | None = None,
 ) -> None:
     rows = []
+    insert_sql = "INSERT INTO relative_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
     dynamics = dict(getattr(getattr(cfg, "simulator", None), "dynamics", {}) or {})
     relative_backend = dict(dynamics.get("orbit", {}) or {}).get("numeric_backend", "rust")
     state_frames = dict(object_state_frames or {})
@@ -1921,6 +2097,9 @@ def _insert_relative_state(
             continue
         n = int(min(t_s.size, deputy.shape[0], chief.shape[0]))
         for i, rel in enumerate(_relative_review_vectors(deputy[:n, :6], chief[:n, :6], relative_backend)):
+            if len(rows) >= _HISTORY_BATCH_SIZE:
+                conn.executemany(insert_sql, rows)
+                rows.clear()
             rng = float(np.linalg.norm(rel[:3]))
             range_rate = (
                 float(np.dot(rel[:3], rel[3:]) / rng)
@@ -1943,7 +2122,8 @@ def _insert_relative_state(
                     _finite_float(range_rate),
                 )
             )
-    conn.executemany("INSERT INTO relative_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    if rows:
+        conn.executemany(insert_sql, rows)
 
 
 def _relative_review_pairs(
@@ -1975,6 +2155,7 @@ def _relative_review_pairs(
 
 def _insert_thrust(conn: sqlite3.Connection, *, t_s: np.ndarray, thrust_hist: dict[str, np.ndarray]) -> None:
     rows = []
+    insert_sql = "INSERT INTO thrust VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
     for object_id, hist in thrust_hist.items():
         if hist.shape[1] < 3:
             continue
@@ -1984,6 +2165,9 @@ def _insert_thrust(conn: sqlite3.Connection, *, t_s: np.ndarray, thrust_hist: di
         # components retain the existing scalar norm and activity semantics.
         nonzero = np.any(vectors, axis=1)
         for i, vec in enumerate(vectors):
+            if len(rows) >= _HISTORY_BATCH_SIZE:
+                conn.executemany(insert_sql, rows)
+                rows.clear()
             if not nonzero[i]:
                 rows.append((i, _finite_float(t_s[i]), object_id, *vec.tolist(), 0.0, 0))
                 continue
@@ -2000,7 +2184,8 @@ def _insert_thrust(conn: sqlite3.Connection, *, t_s: np.ndarray, thrust_hist: di
                     int(norm > 0.0),
                 )
             )
-    conn.executemany("INSERT INTO thrust VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    if rows:
+        conn.executemany(insert_sql, rows)
 
 
 def _insert_command_decisions(
@@ -2009,30 +2194,35 @@ def _insert_command_decisions(
     payload: dict[str, Any],
     include_debug_detail: bool = True,
 ) -> None:
-    decision_rows = []
-    mode_rows = []
-    transition_rows = []
-    gate_rows = []
+    # One realization can produce four records. Bound each table independently
+    # because mission transitions can be much sparser than the other records.
+    decision_rows = _ReviewRowBatch(
+        conn, "INSERT INTO controller_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    mode_rows = _ReviewRowBatch(conn, "INSERT INTO mission_modes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    transition_rows = _ReviewRowBatch(conn, "INSERT INTO mission_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    gate_rows = _ReviewRowBatch(conn, "INSERT INTO command_gates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
     decisions_by_object = dict(payload.get("command_decisions_by_object", {}) or {})
     for object_id, raw_rows in sorted(decisions_by_object.items()):
-        for decision_index, raw_row in enumerate(list(raw_rows or [])):
-            row = dict(raw_row or {})
-            mission_mode = dict(row.get("mission_mode", {}) or {})
+        records = raw_rows if type(raw_rows) is list else list(raw_rows or [])
+        for decision_index, raw_row in enumerate(records):
+            row = raw_row if type(raw_row) is dict else dict(raw_row or {})
+            mission_mode = dict(row.get("mission_mode") or {})
             detail_json = _debug_json(row, include=include_debug_detail)
-            common = (
-                int(decision_index),
-                _int_or_none(row.get("sample_index")),
-                _float_or_none(row.get("time_s")),
-                str(object_id),
-            )
+            sample_index = _int_or_none(row.get("sample_index"))
+            time_s = _float_or_none(row.get("time_s"))
+            object_name = str(object_id)
+            common = (decision_index, sample_index, time_s, object_name)
+            field_sources = row.get("field_sources")
+            collisions = row.get("collisions")
             decision_rows.append(
                 (
-                    int(decision_index),
-                    _int_or_none(row.get("sample_index")),
-                    _float_or_none(row.get("time_s")),
+                    decision_index,
+                    sample_index,
+                    time_s,
                     _float_or_none(row.get("interval_end_time_s")),
                     _float_or_none(row.get("dt_s")),
-                    str(object_id),
+                    object_name,
                     _none_or_str(row.get("orbit_controller")),
                     _none_or_str(row.get("attitude_controller")),
                     _none_or_str(row.get("mission_strategy")),
@@ -2045,8 +2235,8 @@ def _insert_command_decisions(
                     _bool_int(row.get("burn_applied")),
                     _bool_int(row.get("saturated")),
                     _bool_int(row.get("deadline_missed")),
-                    json.dumps(dict(row.get("field_sources", {}) or {}), sort_keys=True),
-                    json.dumps(list(row.get("collisions", []) or []), sort_keys=True),
+                    json.dumps(dict(field_sources), sort_keys=True) if field_sources else "{}",
+                    json.dumps(list(collisions), sort_keys=True) if collisions else "[]",
                     detail_json,
                 )
             )
@@ -2057,7 +2247,7 @@ def _insert_command_decisions(
                     _none_or_str(row.get("mission_execution")),
                     _none_or_str(row.get("mission_phase")),
                     _none_or_str(row.get("executive_mode")),
-                    json.dumps(mission_mode, sort_keys=True, separators=(",", ":")),
+                    json.dumps(mission_mode, sort_keys=True, separators=(",", ":")) if mission_mode else "{}",
                 )
             )
             transition = dict(mission_mode.get("executive_transition", {}) or {})
@@ -2092,13 +2282,8 @@ def _insert_command_decisions(
                     None,
                 )
             )
-    conn.executemany(
-        "INSERT INTO controller_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        decision_rows,
-    )
-    conn.executemany("INSERT INTO mission_modes VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", mode_rows)
-    conn.executemany("INSERT INTO mission_transitions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", transition_rows)
-    conn.executemany("INSERT INTO command_gates VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", gate_rows)
+    for batch in (decision_rows, mode_rows, transition_rows, gate_rows):
+        batch.flush()
 
 
 def _packet_key(packet: Any) -> tuple[str, str, int | None]:
@@ -2123,6 +2308,20 @@ def _debug_json(value: Any, *, include: bool) -> str | None:
     if not include:
         return None
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _input_event_detail(event: dict[str, Any], *, include_debug_detail: bool) -> str | None:
+    if include_debug_detail:
+        return _debug_json(event, include=True)
+    # Keep the same digest path as full review without duplicating the input envelope or storing pixels.
+    measurement = event.get("payload")
+    if not isinstance(measurement, dict) or measurement.get("measurement_type") != "camera_rgb8_digest.v1":
+        return None
+    image = measurement.get("payload")
+    if not isinstance(image, dict) or image.get("schema") != "camera_rgb8_digest.v1":
+        return None
+    digest = {key: image[key] for key in ("schema", "width", "height", "sha256")}
+    return _debug_json({"payload": {"payload": digest}}, include=True)
 
 
 def _typed_review_value(value: Any) -> tuple[str, float | None, int | None, str | None, str | None]:
@@ -2164,29 +2363,74 @@ def _snapshot_storage(snapshot: dict[str, Any], *, include_debug_detail: bool) -
     return None, gzip.compress(encoded, compresslevel=1, mtime=0)
 
 
-def _mission_load_dispositions(evidence: dict[str, Any]) -> dict[tuple[int, str, int | None], str]:
-    """Index stack-owned load decisions without treating delivery as activation."""
+def _mission_load_dispositions(evidence: dict[str, Any]) -> dict[tuple[int, str, int | None], deque[str]]:
+    """Keep the stack's ordered load decisions, including repeated revisions."""
 
-    results: dict[tuple[int, str, int | None], str] = {}
-    for raw_output in list(evidence.get("outputs", []) or []):
+    results: dict[tuple[int, str, int | None], deque[str]] = {}
+    for raw_output in evidence.get("outputs", []) or []:
         output = dict(raw_output or {})
         invocation_id = int(output.get("invocation_id", 0) or 0)
         for raw_telemetry in list(output.get("telemetry", []) or []):
-            fields = {
-                str(item.get("name")): item.get("value")
-                for item in list(dict(raw_telemetry or {}).get("fields", []) or [])
-                if isinstance(item, dict) and item.get("name") is not None
-            }
-            if fields.get("mission_load_id") is None:
-                continue
-            results[
-                (
-                    invocation_id,
-                    str(fields.get("mission_load_id")),
-                    _int_or_none(fields.get("mission_load_revision")),
-                )
-            ] = str(fields.get("mission_load_disposition", "delivery_unresolved") or "delivery_unresolved")
+            # Reference stacks append a triplet per load to one telemetry
+            # record. A dict keyed only by field name loses all but the last.
+            fields: dict[str, Any] = {}
+            for item in list(dict(raw_telemetry or {}).get("fields", []) or []):
+                if not isinstance(item, dict):
+                    continue
+                name = item.get("name")
+                if name not in ("mission_load_id", "mission_load_revision", "mission_load_disposition"):
+                    continue
+                fields[name] = item.get("value")
+                if len(fields) == 3 and fields["mission_load_id"] is not None:
+                    key = (
+                        invocation_id,
+                        str(fields["mission_load_id"]),
+                        _int_or_none(fields["mission_load_revision"]),
+                    )
+                    disposition = str(fields["mission_load_disposition"] or "delivery_unresolved")
+                    results.setdefault(key, deque()).append(disposition)
+                    fields.clear()
     return results
+
+
+class _SafetyReviewTimeline:
+    """Index accepted load intervals on the same rounded clock as the runtime."""
+
+    def __init__(self, t_s: np.ndarray) -> None:
+        self.times = np.asarray(t_s, dtype=float)
+        self.samples_ns = np.rint(self.times * 1.0e9)
+        self.ordered = (
+            self.samples_ns.ndim == 1 and np.all(np.isfinite(self.samples_ns))
+            and np.all(self.samples_ns[1:] >= self.samples_ns[:-1])
+        )
+
+    def window(
+        self,
+        truth_hist: dict[str, np.ndarray],
+        activation_ns: int,
+        next_activation_ns: int | None,
+    ) -> tuple[np.ndarray, dict[str, np.ndarray]]:
+        # Use slices for read-only assessments. Both bounds select the first
+        # equal tick so a superseded load can have an empty interval.
+        if self.ordered and abs(activation_ns) <= 2**53 and (
+            next_activation_ns is None or abs(next_activation_ns) <= 2**53
+        ):
+            start = int(self.samples_ns.searchsorted(activation_ns))
+            stop = len(self.times) if next_activation_ns is None else int(self.samples_ns.searchsorted(next_activation_ns))
+            return self.times[start:stop], {
+                key: np.ascontiguousarray(np.asarray(values)[start:stop])
+                for key, values in truth_hist.items()
+            }
+
+        # Retain boolean indexing for irregular histories and for clock
+        # boundaries that may not be exactly representable as float64.
+        sample_mask = self.samples_ns >= activation_ns
+        if next_activation_ns is not None:
+            sample_mask &= self.samples_ns < next_activation_ns
+        return self.times[sample_mask], {
+            key: np.asarray(values)[: len(sample_mask)][sample_mask[: len(np.asarray(values))]]
+            for key, values in truth_hist.items()
+        }
 
 
 def _insert_flight_software_evidence(
@@ -2198,28 +2442,52 @@ def _insert_flight_software_evidence(
     include_debug_detail: bool = True,
 ) -> None:
     evidence_by_object = dict(payload.get("flight_software_evidence_by_object", {}) or {})
-    invocation_rows = []
-    input_rows = []
-    load_rows = []
-    objective_rows = []
-    task_rows = []
-    command_rows = []
-    receipt_rows = []
-    realization_rows = []
-    device_state_rows = []
-    diagnostic_rows = []
-    diagnostic_field_rows = []
-    safety_rows = []
-    snapshot_rows = []
-    game_input_rows = []
+    safety_timeline = None
+    first_state_times: dict[str, float] = {}
+
+    def first_state_time_s(target_id: str) -> float:
+        # A load window can begin inside a gap in an already active track.
+        # Consult the full history only for ambiguous leading NaNs, once per target.
+        if target_id not in first_state_times:
+            history = np.asarray(truth_hist[target_id])[:len(t_s)]
+            times = np.asarray(t_s[:len(history)], dtype=float)
+            present = ~np.isnan(history).all(axis=1) & np.isfinite(times)
+            first_state_times[target_id] = float(np.min(times, where=present, initial=np.inf))
+        return first_state_times[target_id]
+
+    invocation_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_invocations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    input_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_input_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    load_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_load_events VALUES (?, ?, ?, ?, ?, ?)")
+    objective_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_objectives VALUES (?, ?, ?, ?, ?)")
+    task_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_task_timing VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    command_rows = _ReviewRowBatch(conn, "INSERT INTO actuator_commands VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    receipt_rows = _ReviewRowBatch(conn, "INSERT INTO actuator_command_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+    realization_rows = _ReviewRowBatch(
+        conn, "INSERT INTO actuator_realization VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    device_state_rows = _ReviewRowBatch(
+        conn, "INSERT INTO actuator_device_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    diagnostic_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_diagnostics VALUES (?, ?, ?, ?, ?)")
+    diagnostic_field_rows = _ReviewRowBatch(
+        conn, "INSERT INTO fsw_diagnostic_fields VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    safety_rows = _ReviewRowBatch(conn, "INSERT INTO safety_requirement_evidence VALUES (?, ?, ?, ?, ?, ?)")
+    snapshot_rows = _ReviewRowBatch(conn, "INSERT INTO fsw_snapshots VALUES (?, ?, ?, ?, ?, ?, ?)")
+    game_input_rows = _ReviewRowBatch(conn, "INSERT INTO game_input_events VALUES (?, ?, ?, ?, ?, ?, ?)")
 
     for object_id, raw_evidence in sorted(evidence_by_object.items()):
         evidence = dict(raw_evidence or {})
         load_dispositions = _mission_load_dispositions(evidence)
+        load_invocations = {key[0] for key in load_dispositions}
+        invocation_times_ns: dict[int, int] = {}
         packet_invocations: dict[tuple[str, str, int | None], int] = {}
-        for raw_invocation in list(evidence.get("invocations", []) or []):
+        for raw_invocation in evidence.get("invocations", []) or []:
             invocation = dict(raw_invocation or {})
             invocation_id = int(invocation.get("invocation_id", 0) or 0)
+            invocation_time_ns = _int_or_none(invocation.get("invocation_time_ns"))
+            if invocation_id in load_invocations and invocation_time_ns is not None:
+                invocation_times_ns[invocation_id] = invocation_time_ns
             packet_ids = list(invocation.get("input_packet_ids", []) or [])
             command_ids = list(invocation.get("command_ids", []) or [])
             for packet_id in packet_ids:
@@ -2267,33 +2535,42 @@ def _insert_flight_software_evidence(
                     )
                 )
 
-        mission_events: list[dict[str, Any]] = []
-        for raw_event in list(evidence.get("input_events", []) or []):
+        # Runtime evidence retains str-based enums. Compare their values
+        # directly, since str(InputKind.MISSION_LOAD) is "InputKind.MISSION_LOAD".
+        packet_dispositions = {}
+        accepted_activations = []
+        for raw_event in evidence.get("input_events", []) or []:
             event = dict(raw_event or {})
-            if str(event.get("kind", "")) == "mission_load":
-                mission_events.append(event)
-        accepted_activation_times_ns: list[int] = []
-        for event in mission_events:
+            if event.get("kind") != "mission_load":
+                continue
             manifest = dict(dict(event.get("payload", {}) or {}).get("manifest", {}) or {})
-            invocation_id = packet_invocations.get(_packet_key(event.get("packet_id")))
-            disposition = load_dispositions.get(
-                (
-                    int(invocation_id or 0),
-                    str(manifest.get("load_id", "") or ""),
-                    _int_or_none(manifest.get("revision")),
-                ),
-                "delivery_unresolved",
-            )
-            delivery_ns = _clock_ns(event.get("delivery_time"))
-            if disposition == "accepted" and delivery_ns is not None:
-                accepted_activation_times_ns.append(delivery_ns)
-        accepted_activation_times_ns.sort()
+            packet = _packet_key(event.get("packet_id"))
+            invocation_id = packet_invocations.get(packet)
+            decisions = load_dispositions.get((
+                int(invocation_id or 0),
+                str(manifest.get("load_id", "") or ""),
+                _int_or_none(manifest.get("revision")),
+            ))
+            disposition = decisions.popleft() if decisions else "delivery_unresolved"
+            packet_dispositions[packet] = disposition
+            # The accepting invocation is in run time. Packet delivery uses
+            # the onboard clock, which continues across checkpoint restores.
+            activation_ns = invocation_times_ns.get(invocation_id, _clock_ns(event.get("delivery_time")))
+            if disposition == "accepted" and activation_ns is not None:
+                accepted_activations.append((activation_ns, packet))
+        # Stable ordering gives a superseded load an empty window when two
+        # accepted revisions arrive during the same stack invocation.
+        accepted_activations.sort(key=lambda item: item[0])
+        next_activation_by_packet = {
+            previous[1]: following[0]
+            for previous, following in zip(accepted_activations, accepted_activations[1:])
+        }
 
-        for raw_event in list(evidence.get("input_events", []) or []):
+        for raw_event in evidence.get("input_events", []) or []:
             event = dict(raw_event or {})
             packet = _packet_key(event.get("packet_id"))
             invocation_id = packet_invocations.get(packet)
-            detail = _debug_json(event, include=include_debug_detail)
+            detail = _input_event_detail(event, include_debug_detail=include_debug_detail)
             input_rows.append(
                 (
                     str(object_id),
@@ -2306,7 +2583,7 @@ def _insert_flight_software_evidence(
                     detail,
                 )
             )
-            if str(event.get("kind", "")) == "pilot_input":
+            if event.get("kind") == "pilot_input":
                 event_payload = dict(event.get("payload", {}) or {})
                 game_input_rows.append(
                     (
@@ -2317,15 +2594,12 @@ def _insert_flight_software_evidence(
                         detail,
                     )
                 )
-            if str(event.get("kind", "")) == "mission_load":
+            if event.get("kind") == "mission_load":
                 event_payload = dict(event.get("payload", {}) or {})
                 manifest = dict(event_payload.get("manifest", {}) or {})
                 load_id = str(manifest.get("load_id", "") or "")
                 revision = _int_or_none(manifest.get("revision"))
-                disposition = load_dispositions.get(
-                    (int(invocation_id or 0), load_id, revision),
-                    "delivery_unresolved",
-                )
+                disposition = packet_dispositions[packet]
                 load_rows.append(
                     (
                         str(object_id),
@@ -2338,7 +2612,7 @@ def _insert_flight_software_evidence(
                 )
                 for raw_requirement in list(event_payload.get("safety_requirements", []) or []):
                     requirement = dict(raw_requirement or {})
-                    activation_ns = _clock_ns(event.get("delivery_time"))
+                    activation_ns = invocation_times_ns.get(invocation_id, _clock_ns(event.get("delivery_time")))
                     if disposition != "accepted" or activation_ns is None:
                         satisfied, source, assessment = (
                             None,
@@ -2346,29 +2620,20 @@ def _insert_flight_software_evidence(
                             {"status": disposition},
                         )
                     else:
-                        next_activation_ns = next(
-                            (
-                                value
-                                for value in accepted_activation_times_ns
-                                if value > activation_ns
-                            ),
-                            None,
+                        next_activation_ns = next_activation_by_packet.get(packet)
+                        start_s = activation_ns / 1.0e9
+                        end_s = None if next_activation_ns is None else next_activation_ns / 1.0e9
+                        if safety_timeline is None:
+                            safety_timeline = _SafetyReviewTimeline(t_s)
+                        window_time_s, window_truth = safety_timeline.window(
+                            truth_hist, activation_ns, next_activation_ns
                         )
-                        start_s = activation_ns * 1.0e-9
-                        end_s = None if next_activation_ns is None else next_activation_ns * 1.0e-9
-                        sample_mask = np.asarray(t_s, dtype=float) >= start_s
-                        if end_s is not None:
-                            sample_mask &= np.asarray(t_s, dtype=float) < end_s
-                        window_time_s = np.asarray(t_s, dtype=float)[sample_mask]
-                        window_truth = {
-                            key: np.asarray(values)[: len(sample_mask)][sample_mask[: len(np.asarray(values))]]
-                            for key, values in truth_hist.items()
-                        }
                         satisfied, source, assessment = _assess_safety_requirement(
                             str(object_id),
                             requirement,
                             t_s=window_time_s,
                             truth_hist=window_truth,
+                            first_state_time_s=first_state_time_s,
                         )
                         assessment = {
                             **assessment,
@@ -2390,7 +2655,7 @@ def _insert_flight_software_evidence(
                         )
                     )
 
-        for raw_output in list(evidence.get("outputs", []) or []):
+        for raw_output in evidence.get("outputs", []) or []:
             output = dict(raw_output or {})
             invocation_id = int(output.get("invocation_id", 0) or 0)
             for raw_command in list(output.get("commands", []) or []):
@@ -2471,7 +2736,7 @@ def _insert_flight_software_evidence(
                         )
                     )
 
-        for raw_receipt in list(evidence.get("receipts", []) or []):
+        for raw_receipt in evidence.get("receipts", []) or []:
             receipt = dict(raw_receipt or {})
             packet = _packet_key(receipt.get("command_id"))
             receipt_rows.append(
@@ -2485,7 +2750,7 @@ def _insert_flight_software_evidence(
                 )
             )
 
-        for raw_realization in list(evidence.get("realizations", []) or []):
+        for raw_realization in evidence.get("realizations", []) or []:
             realization = dict(raw_realization or {})
             source = realization.get("source_command_id")
             packet = _packet_key(source) if source else ("", "", None)
@@ -2529,7 +2794,7 @@ def _insert_flight_software_evidence(
                     )
                 )
 
-        for raw_snapshot in list(evidence.get("snapshots", []) or []):
+        for raw_snapshot in evidence.get("snapshots", []) or []:
             snapshot = dict(raw_snapshot or {})
             detail_json, detail_gzip = _snapshot_storage(
                 snapshot, include_debug_detail=include_debug_detail
@@ -2546,25 +2811,20 @@ def _insert_flight_software_evidence(
                 )
             )
 
-    conn.executemany("INSERT INTO fsw_invocations VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", invocation_rows)
-    conn.executemany("INSERT INTO fsw_input_events VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", input_rows)
-    conn.executemany("INSERT INTO fsw_load_events VALUES (?, ?, ?, ?, ?, ?)", load_rows)
-    conn.executemany("INSERT INTO fsw_objectives VALUES (?, ?, ?, ?, ?)", objective_rows)
-    conn.executemany("INSERT INTO fsw_task_timing VALUES (?, ?, ?, ?, ?, ?, ?, ?)", task_rows)
-    conn.executemany("INSERT INTO actuator_commands VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", command_rows)
-    conn.executemany("INSERT INTO actuator_command_receipts VALUES (?, ?, ?, ?, ?, ?, ?, ?)", receipt_rows)
-    conn.executemany(
-        "INSERT INTO actuator_realization VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        realization_rows,
-    )
-    conn.executemany("INSERT INTO actuator_device_state VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", device_state_rows)
-    conn.executemany("INSERT INTO fsw_diagnostics VALUES (?, ?, ?, ?, ?)", diagnostic_rows)
-    conn.executemany(
-        "INSERT INTO fsw_diagnostic_fields VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", diagnostic_field_rows
-    )
-    conn.executemany("INSERT INTO safety_requirement_evidence VALUES (?, ?, ?, ?, ?, ?)", safety_rows)
-    conn.executemany("INSERT INTO fsw_snapshots VALUES (?, ?, ?, ?, ?, ?, ?)", snapshot_rows)
-    conn.executemany("INSERT INTO game_input_events VALUES (?, ?, ?, ?, ?, ?, ?)", game_input_rows)
+    invocation_rows.flush()
+    input_rows.flush()
+    load_rows.flush()
+    objective_rows.flush()
+    task_rows.flush()
+    command_rows.flush()
+    receipt_rows.flush()
+    realization_rows.flush()
+    device_state_rows.flush()
+    diagnostic_rows.flush()
+    diagnostic_field_rows.flush()
+    safety_rows.flush()
+    snapshot_rows.flush()
+    game_input_rows.flush()
 
 
 def _assess_safety_requirement(
@@ -2573,33 +2833,30 @@ def _assess_safety_requirement(
     *,
     t_s: np.ndarray,
     truth_hist: dict[str, np.ndarray],
+    first_state_time_s: Callable[[str], float] | None = None,
 ) -> tuple[int | None, str, dict[str, Any]]:
-    if str(requirement.get("evaluation", "")) != "quantitative":
+    if requirement.get("evaluation") != "quantitative":
         return None, "qualitative_review_required", {"status": "not_machine_assessable"}
-    parameters = {
-        str(item.get("name")): item.get("value")
+    fields = {
+        str(item.get("name")): item
         for item in list(requirement.get("parameters", []) or [])
         if isinstance(item, dict) and item.get("name") is not None
     }
+    parameters = {name: field.get("value") for name, field in fields.items()}
     topics = tuple(str(value) for value in list(requirement.get("evidence_topics", []) or []))
     metric = str(parameters.get("metric", topics[0] if topics else "") or "").strip().lower()
     aliases = {
-        "minimum_range_m": ("relative_range_m", ">=", parameters.get("minimum_range_m")),
-        "maximum_range_m": ("relative_range_m", "<=", parameters.get("maximum_range_m")),
-        "minimum_mass_kg": ("mass_kg", ">=", parameters.get("minimum_mass_kg")),
-        "maximum_angular_rate_rad_s": (
-            "angular_rate_rad_s",
-            "<=",
-            parameters.get("maximum_angular_rate_rad_s"),
-        ),
-        "maximum_speed_m_s": ("speed_m_s", "<=", parameters.get("maximum_speed_m_s")),
+        "minimum_range_m": ("relative_range_m", ">="),
+        "maximum_range_m": ("relative_range_m", "<="),
+        "minimum_mass_kg": ("mass_kg", ">="),
+        "maximum_angular_rate_rad_s": ("angular_rate_rad_s", "<="),
+        "maximum_speed_m_s": ("speed_m_s", "<="),
     }
-    if metric in aliases:
-        metric, default_operator, named_threshold = aliases[metric]
-    else:
-        default_operator, named_threshold = "<=", None
+    named_threshold = fields.get(metric, {}) if metric in aliases else {}
+    metric, default_operator = aliases.get(metric, (metric, "<="))
     operator = str(parameters.get("operator", default_operator) or default_operator)
-    threshold_raw = parameters.get("threshold", named_threshold)
+    threshold_field = fields.get("threshold", named_threshold)
+    threshold_raw = threshold_field.get("value")
     if threshold_raw is None:
         return None, "quantitative_configuration_error", {
             "status": "missing_threshold",
@@ -2607,10 +2864,26 @@ def _assess_safety_requirement(
         }
     try:
         threshold = float(threshold_raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        threshold = math.nan
+    if not math.isfinite(threshold):
         return None, "quantitative_configuration_error", {
             "status": "invalid_threshold",
             "metric": metric,
+        }
+    expected_unit = {
+        "relative_range_m": "m",
+        "mass_kg": "kg",
+        "angular_rate_rad_s": "rad/s",
+        "speed_m_s": "m/s",
+    }.get(metric)
+    unit = threshold_field.get("unit")
+    if expected_unit is not None and unit is not None and str(unit).strip() != expected_unit:
+        return None, "quantitative_configuration_error", {
+            "status": "invalid_threshold_unit",
+            "metric": metric,
+            "unit": str(unit),
+            "expected_unit": expected_unit,
         }
     own = truth_hist.get(object_id)
     if own is None:
@@ -2631,15 +2904,28 @@ def _assess_safety_requirement(
                 "target_id": target_id,
             }
         size = min(len(own), len(target))
-        values = np.linalg.norm(own[:size, :3] - target[:size, :3], axis=1) * 1.0e3
+        # The load belongs to an active spacecraft. A target can deploy
+        # later, leaving whole rows of NaNs before its first state.
+        start = 0
+        if size and np.isnan(target[0]).all():
+            start = int(np.argmax(~np.isnan(target[:size]).all(axis=1)))
+            if start and first_state_time_s is not None and np.any(t_s[:start] >= first_state_time_s(target_id)):
+                start = 0  # At least one required post-deployment sample is missing.
+        t_s = t_s[start:]
+        values = np.linalg.norm(own[start:size, :3] - target[start:size, :3], axis=1) * 1.0e3
     else:
         return None, "quantitative_configuration_error", {
             "status": "unsupported_metric",
             "metric": metric,
         }
+    expected = len(t_s)
+    values = values[:expected]
     finite = np.isfinite(values)
     if not np.any(finite):
         return None, "truth_evaluator", {"status": "no_finite_samples", "metric": metric}
+    if not finite.all():
+        t_s = t_s[:len(values)][finite]
+        values = values[finite]
     comparisons = {
         "<=": values <= threshold,
         "<": values < threshold,
@@ -2652,21 +2938,27 @@ def _assess_safety_requirement(
             "operator": operator,
             "metric": metric,
         }
-    compliance = comparisons[operator] | ~finite
-    violation_indices = np.flatnonzero(~compliance)
-    worst_index = int(np.nanargmax(values) if operator in {"<=", "<"} else np.nanargmin(values))
-    return int(violation_indices.size == 0), "truth_evaluator", {
-        "status": "satisfied" if violation_indices.size == 0 else "violated",
+    violation_indices = np.flatnonzero(~comparisons[operator])
+    worst_index = int(np.argmax(values) if operator in {"<=", "<"} else np.argmin(values))
+    # A recorded violation is conclusive even if other samples are missing.
+    if violation_indices.size:
+        satisfied, status = 0, "violated"
+    elif len(values) != expected:
+        satisfied, status = None, "incomplete_truth"
+    else:
+        satisfied, status = 1, "satisfied"
+    return satisfied, "truth_evaluator", {
+        "status": status,
         "metric": metric,
         "operator": operator,
         "threshold": threshold,
-        "sample_count": int(np.count_nonzero(finite)),
+        "sample_count": len(values),
         "violation_count": int(violation_indices.size),
         "first_violation_time_s": (
-            None if violation_indices.size == 0 else float(t_s[int(violation_indices[0])])
+            None if violation_indices.size == 0 else _finite_float(t_s[int(violation_indices[0])])
         ),
         "worst_value": float(values[worst_index]),
-        "worst_time_s": float(t_s[worst_index]),
+        "worst_time_s": _finite_float(t_s[worst_index]),
     }
 
 
@@ -2712,31 +3004,34 @@ def _insert_runtime_histories(
 
 
 def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload: dict[str, Any]) -> None:
-    rows = []
-    window_rows = []
+    rows = _ReviewRowBatch(conn, "INSERT INTO ground_access VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)")
+    window_rows = _ReviewRowBatch(
+        conn, "INSERT INTO ground_access_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
     access_root = dict(payload.get("ground_station_access", {}) or {})
     for station_id, station_payload in access_root.items():
         targets = dict(dict(station_payload or {}).get("targets", {}) or {})
         for object_id, object_payload_raw in targets.items():
             object_payload = dict(object_payload_raw or {})
-            access = list(object_payload.get("access", []) or [])
-            los = list(object_payload.get("line_of_sight", []) or [])
-            ranges = list(object_payload.get("range_km", []) or [])
-            elevations = list(object_payload.get("elevation_deg", []) or [])
-            reasons = list(object_payload.get("reason", []) or [])
+            access = object_payload.get("access", []) or []
+            los = object_payload.get("line_of_sight", []) or []
+            ranges = object_payload.get("range_km", []) or []
+            elevations = object_payload.get("elevation_deg", []) or []
+            reasons = object_payload.get("reason", []) or []
             n = max(len(access), len(los), len(ranges), len(elevations), len(reasons))
             n = int(min(n, t_s.size))
             if n <= 0:
                 continue
             station_text = str(station_id)
             object_text = str(object_id)
-            row_start = len(rows)
-            access_flags = []
+            window_index = 0
+            start_i = None
             for i in range(n):
                 access_value = access[i] if i < len(access) else None
                 los_value = los[i] if i < len(los) else None
                 reason_value = reasons[i] if i < len(reasons) else None
-                access_flags.append(bool(access_value))
+                range_km = _float_or_none(ranges[i] if i < len(ranges) else None)
+                elevation_deg = _float_or_none(elevations[i] if i < len(elevations) else None)
                 rows.append(
                     (
                         i,
@@ -2745,33 +3040,24 @@ def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload:
                         object_text,
                         _bool_int(access_value),
                         _bool_int(los_value),
-                        _float_or_none(ranges[i] if i < len(ranges) else None),
-                        _float_or_none(elevations[i] if i < len(elevations) else None),
+                        range_km,
+                        elevation_deg,
                         None if reason_value is None else str(reason_value),
                     )
                 )
-            window_index = 0
-            i = 0
-            while i < n:
-                if not access_flags[i]:
-                    i += 1
+                if not access_value:
                     continue
-                start_i = i
-                while i + 1 < n and access_flags[i + 1]:
-                    i += 1
+                # The window can span arbitrarily many flushed sample batches.
+                if start_i is None:
+                    start_i = i
+                    minimum_range = maximum_elevation = None
+                if range_km is not None and (minimum_range is None or range_km < minimum_range):
+                    minimum_range = range_km
+                if elevation_deg is not None and (maximum_elevation is None or elevation_deg > maximum_elevation):
+                    maximum_elevation = elevation_deg
+                if i + 1 < n and i + 1 < len(access) and access[i + 1]:
+                    continue
                 end_i = i
-                finite_ranges = (
-                    rows[row_start + j][6]
-                    for j in range(start_i, end_i + 1)
-                    if rows[row_start + j][6] is not None
-                )
-                finite_elevations = (
-                    rows[row_start + j][7]
-                    for j in range(start_i, end_i + 1)
-                    if rows[row_start + j][7] is not None
-                )
-                minimum_range = min(finite_ranges, default=None)
-                maximum_elevation = max(finite_elevations, default=None)
                 start_s = _finite_float(t_s[start_i])
                 end_s = _finite_float(t_s[end_i])
                 first_no_access_s = _finite_float(t_s[end_i + 1]) if end_i + 1 < n else None
@@ -2804,11 +3090,9 @@ def _insert_ground_access(conn: sqlite3.Connection, *, t_s: np.ndarray, payload:
                     )
                 )
                 window_index += 1
-                i += 1
-    conn.executemany("INSERT INTO ground_access VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
-    conn.executemany(
-        "INSERT INTO ground_access_windows VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", window_rows
-    )
+                start_i = None
+    rows.flush()
+    window_rows.flush()
 
 
 def _insert_orbital_analysis(conn: sqlite3.Connection, *, payload: dict[str, Any]) -> None:
@@ -2980,6 +3264,29 @@ def _insert_impulsive_maneuvers(conn: sqlite3.Connection, *, payload: dict[str, 
     )
 
 
+def _burn_event_samples(vectors: np.ndarray):
+    """Visit activity changes in order, keeping the full scan for unusual histories."""
+    if type(vectors) is not np.ndarray or vectors.ndim != 2 or vectors.dtype != np.float64:
+        yield from enumerate(np.linalg.norm(vectors, axis=1) > 0.0)
+        return
+
+    # The initial row has no preceding applied interval and may contain NaNs.
+    # If every subsequent vector is exactly zero, only row zero can be active.
+    # Check the bits without evaluating signaling NaNs in a float reduction.
+    # Ignore the sign bit so both positive and negative zero count as coast.
+    combined = np.bitwise_or.reduce(vectors[1:].view(np.uint64), axis=None)
+    if len(vectors) > 1 and (int(combined) & 0x7FFF_FFFF_FFFF_FFFF) == 0:
+        if np.linalg.norm(vectors[:1], axis=1)[0] > 0.0:
+            yield 0, True
+            yield 1, False
+        return
+
+    # Preserve underflow, nonfinite values and the same axis reduction.
+    active = np.linalg.norm(vectors, axis=1) > 0.0
+    for index in np.flatnonzero(np.diff(active, prepend=False)):
+        yield int(index), bool(active[index])
+
+
 def _insert_events(
     conn: sqlite3.Connection,
     *,
@@ -2991,13 +3298,26 @@ def _insert_events(
     docking: dict[str, Any] | None = None,
 ) -> None:
     rows = []
+    sample_lookup = None
+
+    def event_sample(time_s: float | None) -> int | None:
+        # Index repeated per-event searches lazily. Single summary timestamps
+        # can still use the direct lookup without preparing a search.
+        nonlocal sample_lookup
+        if time_s is None or t_s.size <= 0:
+            return None
+        value = float(time_s)
+        if sample_lookup is None:
+            sample_lookup = _telemetry_sample_lookup(t_s)
+        return sample_lookup(value)
+
     if docking:
         pair = docking["summary"]
         for index, event in enumerate(docking["events"]):
             time_s = event["time_s"]
             kind = event["event"]
             rows.append((
-                f"docking:{index}", time_s, _sample_index_for_time(t_s, time_s),
+                f"docking:{index}", time_s, event_sample(time_s),
                 f'{pair["probe_id"]},{pair["receiver_id"]}', f"docking_{kind}", "info",
                 f'{kind.replace("_", " ").capitalize()}. Phase: {event["phase"]}.', "docking_dynamics",
             ))
@@ -3007,7 +3327,7 @@ def _insert_events(
         rows.append((
             f"spherical_collision:{index}",
             event_time,
-            _sample_index_for_time(t_s, event_time),
+            event_sample(event_time),
             ",".join(object_ids),
             "spherical_collision",
             "info",
@@ -3022,14 +3342,14 @@ def _insert_events(
         rebound = gear["first_rebound_time_s"]
         if rebound is not None:
             rows.append((
-                f"rocket_rebound:{object_id}", rebound, _sample_index_for_time(t_s, rebound),
+                f"rocket_rebound:{object_id}", rebound, event_sample(rebound),
                 object_id, "rocket_rebound", "info", "All contact points cleared the surface.", "rocket_dynamics",
             ))
         contact = gear["touchdown"]
         if contact:
             time_s = contact["time_s"]
             rows.append((
-                f"rocket_touchdown:{object_id}", time_s, _sample_index_for_time(t_s, time_s),
+                f"rocket_touchdown:{object_id}", time_s, event_sample(time_s),
                 object_id, "rocket_touchdown", "warning" if contact["outcome"] == "crash" else "info",
                 f"First contact at {contact['contact_point_id']} ({contact['contact_point_status']}). "
                 f"Normal approach energy {contact['normal_energy_j']:.9g} J.",
@@ -3040,7 +3360,7 @@ def _insert_events(
             time_s = terminal["time_s"]
             event_type = f"rocket_{terminal['outcome']}"
             rows.append((
-                f"{event_type}:{object_id}", time_s, _sample_index_for_time(t_s, time_s),
+                f"{event_type}:{object_id}", time_s, event_sample(time_s),
                 object_id, event_type, "info" if terminal["outcome"] == "landing" else "warning",
                 terminal["reason"].replace("_", " ").capitalize(), "rocket_dynamics",
             ))
@@ -3111,9 +3431,8 @@ def _insert_events(
         if hist.shape[1] < 3:
             continue
         n = int(min(t_s.size, hist.shape[0]))
-        active = np.linalg.norm(hist[:n, :3], axis=1) > 0.0
         previous = False
-        for i, current in enumerate(active):
+        for i, current in _burn_event_samples(hist[:n, :3]):
             if bool(current) and not previous:
                 start_index = max(i - 1, 0)
                 rows.append(
@@ -3164,7 +3483,7 @@ def _insert_events(
             confirmed_time = _float_or_none(evidence.get("maneuver_first_confirmed_t_s"))
             if confirmed_count <= 0 or confirmed_time is None:
                 continue
-            sample_index = _sample_index_for_time(t_s, confirmed_time)
+            sample_index = event_sample(confirmed_time)
             rows.append(
                 (
                     f"maneuver_detection_confirmed:{observer_id}:{target_id}:{sample_index}",
@@ -3412,7 +3731,9 @@ def _insert_artifacts(
     conn.executemany("INSERT OR REPLACE INTO artifacts VALUES (?, ?, ?, ?, ?, ?)", rows)
 
 
-def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None = None) -> None:
+def _write_schema_json(
+    path: Path, *, generated_utc: str, db_path: Path | None = None, staged: bool = False,
+) -> None:
     schema = {
         "schema_version": REVIEW_SCHEMA_VERSION,
         "generated_utc": generated_utc,
@@ -3576,7 +3897,7 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
         },
     }
     if db_path is not None:
-        conn = sqlite3.connect(db_path)
+        conn = sqlite3.connect(db_path.absolute().as_uri() + "?mode=ro", uri=True) if staged else sqlite3.connect(db_path)
         try:
             table_names = [
                 str(row[0])
@@ -3606,9 +3927,14 @@ def _write_schema_json(path: Path, *, generated_utc: str, db_path: Path | None =
                 schema["tables"][table_name] = entry
         finally:
             conn.close()
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(schema, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    tmp_path.replace(path)
+    encoded = json.dumps(schema, indent=2, sort_keys=True) + "\n"
+    if staged:
+        with path.open("x", encoding="utf-8") as output:
+            output.write(encoded)
+    else:
+        tmp_path = path.with_suffix(path.suffix + ".tmp")
+        tmp_path.write_text(encoded, encoding="utf-8")
+        tmp_path.replace(path)
 
 
 def _review_column_metadata(column_name: str) -> dict[str, Any]:

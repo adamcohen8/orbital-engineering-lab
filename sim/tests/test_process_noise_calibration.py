@@ -93,11 +93,22 @@ def _arcs(seed: int = 17):
             drag = np.asarray([np.diag([0.5, 0.02]) * (1.0 + 0.05 * epoch) for epoch in epochs])
             srp = np.asarray([np.diag([0.01, 0.4]) * (1.0 + 0.03 * epoch) for epoch in epochs])
             covariance = baseline + true_scales["drag"] * drag + true_scales["srp"] * srp
-            residuals = np.asarray([rng.multivariate_normal(np.zeros(2), covariance[0]) for _ in epochs])
+            residuals = np.asarray([rng.multivariate_normal(np.zeros(2), block) for block in covariance])
             target.append(
                 CalibrationArc(f"{prefix}-{arc_index}", epochs, residuals, baseline, {"drag": drag, "srp": srp})
             )
     return train, confirmation, true_scales
+
+
+def test_injected_residuals_use_each_epochs_declared_covariance():
+    training, _, scales = _arcs(seed=29)
+    arc = training[0]
+    rng = np.random.default_rng(29)
+    for i, residual in enumerate(arc.residuals):
+        expected = arc.baseline_covariances[i].copy()
+        for name, scale in scales.items():
+            expected += scale * arc.component_covariances[name][i]
+        np.testing.assert_array_equal(residual, rng.multivariate_normal(np.zeros(2), expected))
 
 
 def test_calibration_recovers_injected_scales_on_disjoint_confirmation_arcs():
@@ -154,6 +165,13 @@ def test_calibration_rejects_overlap_and_unidentifiable_components():
         )
     with pytest.raises(ValueError, match="unidentifiable"):
         calibrate_process_noise(model, identical, confirmation)
+
+
+def test_acceleration_spectral_density_rejects_one_sided_correlation():
+    density = np.eye(3)
+    density[0, 1] = 0.8
+    with pytest.raises(ValueError, match="spectral_density.*symmetric"):
+        PhysicalNoiseComponent("accel", "empirical_acceleration", ("vx", "vy", "vz"), density)
 
 
 def test_named_component_and_covariance_fail_closed():
@@ -333,6 +351,20 @@ def test_clock_offset_noise_does_not_drive_clock_rate():
     assert q[0, 0] == pytest.approx(0.06)
 
 
+def test_roundoff_skew_cannot_make_identical_noise_sources_identifiable():
+    model = ProcessNoiseModel(
+        ("x", "y"), tuple(PhysicalNoiseComponent(name, "bias", (name,), 1.0) for name in ("x", "y"))
+    )
+    skewed = np.array([[[1.0, 1e-11], [-1e-11, 1.0]]])
+    arcs = [
+        CalibrationArc(str(i), [0.0], [[2.0, 2.0]], [np.eye(2)], {"x": [np.eye(2)], "y": skewed})
+        for i in range(7)
+    ]
+    with pytest.raises(ValueError, match="unidentifiable"):
+        calibrate_process_noise(model, arcs[:5], arcs[5:])
+    assert skewed[0, 0, 1] == 1e-11
+
+
 def test_same_trace_in_distinct_directions_remains_identifiable():
     from sim.estimation.process_noise_calibration import _design_diagnostics
 
@@ -393,6 +425,19 @@ def test_rtn_response_composes_with_a_shared_force_and_independent_noise():
     assert not g0.any() and not k0.any()
 
 
+@pytest.mark.parametrize("extra_index", [0, 6])
+def test_calibration_rejects_undeclared_covariance_in_either_split(extra_index):
+    model = ProcessNoiseModel(("x",), (PhysicalNoiseComponent("x", "bias", ("x",), 1.0),))
+    arcs = []
+    for i in range(7):
+        contributions = {"x": [[[1.0]]]}
+        if i == extra_index:
+            contributions["extra"] = [[[3.0]]]
+        arcs.append(CalibrationArc(str(i), [0.0], [[2.0]], [[[1.0]]], contributions))
+    with pytest.raises(ValueError, match="unknown process-noise contributions.*extra"):
+        calibrate_process_noise(model, arcs[:5], arcs[5:])
+
+
 def test_variable_joint_process_calibration_keeps_each_sparse_date_intact():
     model = ProcessNoiseModel(
         ("vx", "vy", "vz"), (PhysicalNoiseComponent("future", "empirical_acceleration", ("vx", "vy", "vz"), 1e-12),)
@@ -410,3 +455,23 @@ def test_variable_joint_process_calibration_keeps_each_sparse_date_intact():
     assert fit.confirmation["whitened_mean"] is None
     assert fit.confirmation["block_dimensions"] == {"12": 1, "13": 2, "14": 3, "15": 1}
     assert fit.confirmation["whitened_rms"] == pytest.approx(1, abs=1e-4)
+
+
+def test_onp_stochastic_integral_and_rtn_channels_use_rust(monkeypatch):
+    from sim.estimation import augmented_dynamics
+
+    reference, model = _orbit(), _orbit()
+    model.propagator.numeric_backend = "rust"
+    x = np.array([7000.0, 0.0, 1.0, 0.0, 7.0, 2.0])
+    args = x, 0.0, 27.5
+    expected = reference.predict(*args)
+    response = reference.predict_rtn_response(*args)
+    assert reference.last_noise_path == "python_van_loan"
+    monkeypatch.setattr(augmented_dynamics, "expm", lambda *args: pytest.fail("unexpected SciPy path"))
+    for actual, baseline in ((model.predict(*args), expected), (model.predict_rtn_response(*args), response)):
+        for i, (a, b) in enumerate(zip(actual, baseline, strict=True)):
+            atol = 1e-20 if len(actual) == 3 and i == 2 else 1e-9
+            np.testing.assert_allclose(a, b, rtol=1e-9, atol=atol)
+    assert model.last_noise_path == "rust_stochastic_integrals"
+    model.predict(*args[:2], 0.)
+    assert model.last_noise_path is None

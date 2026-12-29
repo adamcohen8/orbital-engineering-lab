@@ -6,6 +6,7 @@ import threading
 import traceback
 import uuid
 from contextlib import redirect_stderr, redirect_stdout, suppress
+from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -410,6 +411,15 @@ def run_foreground(
     execution_service: ExecutionService | None = None,
     capture_execution_output: bool = False,
 ) -> ForegroundResult:
+    # The frozen preparation still contains mutable scenario and plan data.
+    # Bind execution to a private copy before publishing the accepted handle.
+    prepared = deepcopy(prepared)
+    if (
+        sha256_json(prepared.config.to_dict()) != prepared.normalized_config_sha256
+        or str(prepared.config.outputs.output_dir) != str(prepared.output_dir)
+        or sha256_json(prepared.resource_plan) != prepared.resource_plan_sha256
+    ):
+        raise RunPolicyError("Prepared lifecycle inputs changed after validation.")
     store.prepare_output_dir(prepared.output_dir)
     accepted = store.create(_identity(prepared, store))
     handle = RunHandle.from_manifest(accepted)
@@ -460,15 +470,17 @@ def run_foreground(
         )
     except Exception as exc:
         heartbeat.stop()
-        if capture_execution_output:
-            log_path = prepared.output_dir / LIFECYCLE_DIR_NAME / "execution.log"
-            with suppress(OSError):
-                with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
-                    traceback.print_exc(file=log)
         current = store.read_manifest(run_id)
         if current.is_terminal:
+            # Event or locator publication can fail after terminal commit.
+            # The committed inventory already includes the execution log.
             terminal = current
         else:
+            if capture_execution_output:
+                log_path = prepared.output_dir / LIFECYCLE_DIR_NAME / "execution.log"
+                with suppress(OSError):
+                    with log_path.open("a", encoding="utf-8", errors="backslashreplace") as log:
+                        traceback.print_exc(file=log)
             terminal = store.transition(
                 run_id,
                 RunState.FAILED,

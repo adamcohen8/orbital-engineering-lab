@@ -128,17 +128,28 @@ pub fn hcw_stm(mean_motion: f64, dt_s: f64) -> Result<Mat6, String> {
     let nt = n * dt_s;
     let cosine = nt.cos();
     let sine = nt.sin();
+    // Avoid subtracting nearly equal terms on short coasts. The omitted
+    // term in 6(sin(nt)-nt) / (-nt^3) starts at nt^6 / 60480.
+    let (one_minus_cosine, drift) = if nt <= 1.0 / 1024.0 {
+        let u = nt * nt;
+        (
+            2.0 * (0.5 * nt).sin().powi(2),
+            -nt * u * (1.0 - u / 20.0 + u * u / 840.0),
+        )
+    } else {
+        (1.0 - cosine, 6.0 * (sine - nt))
+    };
     Ok([
         4.0 - 3.0 * cosine,
         0.0,
         0.0,
         sine / n,
-        2.0 * (1.0 - cosine) / n,
+        2.0 * one_minus_cosine / n,
         0.0,
-        6.0 * (sine - nt),
+        drift,
         1.0,
         0.0,
-        -2.0 * (1.0 - cosine) / n,
+        -2.0 * one_minus_cosine / n,
         (4.0 * sine - 3.0 * nt) / n,
         0.0,
         0.0,
@@ -153,7 +164,7 @@ pub fn hcw_stm(mean_motion: f64, dt_s: f64) -> Result<Mat6, String> {
         cosine,
         2.0 * sine,
         0.0,
-        -6.0 * n * (1.0 - cosine),
+        -6.0 * n * one_minus_cosine,
         0.0,
         0.0,
         -2.0 * sine,
@@ -338,29 +349,70 @@ where
     std::array::from_fn(|i| state[i] + step_s / 6.0 * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]))
 }
 
+// A prefix belongs to one initial state, direction, step limit and derivative.
+// Only the full steps of ascending direct epochs can be shared. The exact
+// elapsed accumulator matters for fractional step sizes.
+type Rk4Prefix<const N: usize> = Option<(f64, [f64; N])>;
+
 fn integrate<const N: usize, F>(
     state: [f64; N],
     dt_s: f64,
     max_step_s: f64,
+    derivative: F,
+) -> Result<[f64; N], String>
+where
+    F: FnMut([f64; N]) -> [f64; N],
+{
+    integrate_with_prefix(state, dt_s, max_step_s, &mut None, derivative)
+}
+
+fn integrate_with_prefix<const N: usize, F>(
+    state: [f64; N],
+    dt_s: f64,
+    max_step_s: f64,
+    prefix: &mut Rk4Prefix<N>,
     mut derivative: F,
-) -> [f64; N]
+) -> Result<[f64; N], String>
 where
     F: FnMut([f64; N]) -> [f64; N],
 {
     let duration = dt_s.abs();
     if duration <= 0.0 {
-        return state;
+        return Ok(state);
     }
     let direction = if dt_s >= 0.0 { 1.0 } else { -1.0 };
     let step_limit = max_step_s.max(1.0e-9);
-    let mut elapsed = 0.0;
-    let mut out = state;
+    if (duration / step_limit).ceil() > 10_000_000.0 {
+        return Err("chief propagation exceeds the bounded RK4 step budget".into());
+    }
+    let (mut elapsed, mut out) = prefix.take().unwrap_or((0.0, state));
     while elapsed < duration - 1.0e-12 {
         let step = (duration - elapsed).min(step_limit) * direction;
+        let next_elapsed = elapsed + step.abs();
+        if !next_elapsed.is_finite() || next_elapsed <= elapsed {
+            return Err("Relative RK4 step cannot advance elapsed time".into());
+        }
+        // Save once, just before the first shortened step. Its endpoint
+        // belongs only to this epoch, even when nearly on the step grid.
+        if step.abs() < step_limit && prefix.is_none() {
+            *prefix = Some((elapsed, out));
+        }
         out = rk4_step(out, step, &mut derivative);
-        elapsed += step.abs();
+        elapsed = next_elapsed;
     }
-    out
+    prefix.get_or_insert((elapsed, out));
+    Ok(out)
+}
+
+fn validate_relative_chief(chief: [f64; 6]) -> Result<(), String> {
+    validate_finite(&chief, "chief_state_eci_km_s")?;
+    // Below the RK4 derivative floor, a missing chief would silently
+    // freeze both the relative state and its transition matrix.
+    if norm([chief[0], chief[1], chief[2]]) <= 1.0e-9 {
+        return Err("Relative propagation requires nonzero chief radius".into());
+    }
+    ric_dcm_ir(chief)?;
+    Ok(())
 }
 
 /// Propagate the two-body chief reference with the relative models' existing
@@ -371,7 +423,7 @@ pub fn chief_propagate(
     mu: f64,
     max_step_s: f64,
 ) -> Result<[f64; 6], String> {
-    validate_finite(&chief_state, "chief_state_eci_km_s")?;
+    validate_relative_chief(chief_state)?;
     if !dt_s.is_finite()
         || !mu.is_finite()
         || mu <= 0.0
@@ -382,10 +434,7 @@ pub fn chief_propagate(
             "chief propagation requires finite dt, positive max_step_s, and positive mu".into(),
         );
     }
-    if (dt_s.abs() / max_step_s.max(1.0e-9)).ceil() > 10_000_000.0 {
-        return Err("chief propagation exceeds the bounded RK4 step budget".into());
-    }
-    Ok(integrate(chief_state, dt_s, max_step_s, |state| {
+    integrate(chief_state, dt_s, max_step_s, |state| {
         let r = [state[0], state[1], state[2]];
         let radius = norm(r);
         if !radius.is_finite() || radius <= 1.0e-9 {
@@ -403,7 +452,7 @@ pub fn chief_propagate(
             (negative_mu * r[1]) / radius_cubed,
             (negative_mu * r[2]) / radius_cubed,
         ]
-    }))
+    })
 }
 
 pub fn th_propagate(
@@ -414,7 +463,7 @@ pub fn th_propagate(
     max_step_s: f64,
 ) -> Result<[f64; 6], String> {
     validate_finite(&relative_state, "relative_state_ric")?;
-    validate_finite(&chief_state, "chief_state_eci_km_s")?;
+    validate_relative_chief(chief_state)?;
     if !dt_s.is_finite()
         || !max_step_s.is_finite()
         || max_step_s <= 0.0
@@ -434,7 +483,7 @@ pub fn th_propagate(
     });
     let output = integrate(initial, dt_s, max_step_s, |value| {
         th_combined_derivative(value, mu)
-    });
+    })?;
     if output.iter().any(|value| !value.is_finite()) {
         return Err("TH propagation produced non-finite values".into());
     }
@@ -448,8 +497,19 @@ pub fn th_variational(
     mu: f64,
     max_step_s: f64,
 ) -> Result<([f64; 6], Mat6), String> {
+    th_variational_with_prefix(relative_state, dt_s, chief_state, mu, max_step_s, &mut None)
+}
+
+fn th_variational_with_prefix(
+    relative_state: [f64; 6],
+    dt_s: f64,
+    chief_state: [f64; 6],
+    mu: f64,
+    max_step_s: f64,
+    prefix: &mut Rk4Prefix<48>,
+) -> Result<([f64; 6], Mat6), String> {
     validate_finite(&relative_state, "relative_state_ric")?;
-    validate_finite(&chief_state, "chief_state_eci_km_s")?;
+    validate_relative_chief(chief_state)?;
     if !dt_s.is_finite()
         || !max_step_s.is_finite()
         || max_step_s <= 0.0
@@ -465,7 +525,7 @@ pub fn th_variational(
     initial[..6].copy_from_slice(&chief_state);
     initial[6..12].copy_from_slice(&relative_state);
     initial[12..48].copy_from_slice(&mat6_identity());
-    let output = integrate(initial, dt_s, max_step_s, |value| {
+    let output = integrate_with_prefix(initial, dt_s, max_step_s, prefix, |value| {
         let base = std::array::from_fn(|index| value[index]);
         let base_rate = th_combined_derivative(base, mu);
         let chief_r = [value[0], value[1], value[2]];
@@ -493,7 +553,7 @@ pub fn th_variational(
         out[..12].copy_from_slice(&base_rate);
         out[12..48].copy_from_slice(&phi_rate);
         out
-    });
+    })?;
     if output.iter().any(|value| !value.is_finite()) {
         return Err("TH variational propagation produced non-finite values".into());
     }
@@ -524,7 +584,7 @@ pub fn th_finite_difference(
     Ok(phi)
 }
 
-fn chief_elements(chief: [f64; 6], mu: f64) -> Result<(f64, f64, f64), String> {
+fn chief_vectors(chief: [f64; 6], mu: f64) -> Result<([f64; 3], [f64; 3]), String> {
     let r = [chief[0], chief[1], chief[2]];
     let v = [chief[3], chief[4], chief[5]];
     let radius = norm(r);
@@ -536,37 +596,29 @@ fn chief_elements(chief: [f64; 6], mu: f64) -> Result<(f64, f64, f64), String> {
     if !h.is_finite() || h <= 1.0e-12 {
         return Err("YA chief requires nonzero angular momentum".into());
     }
+    // Check each endpoint independently, as in rv_to_coe_eci. Near escape
+    // the two-body invariant tolerances can span both sides of a parabola.
+    let gravity = mu / radius;
+    let speed = norm(v);
+    let energy = 0.5 * speed * speed - gravity;
+    let spacing = f64::from_bits(gravity.to_bits() + 1) - gravity;
+    if !energy.is_finite() || energy >= -(8.0 * spacing).max(1.0e-15) {
+        return Err("YA STM requires elliptical chief endpoints below escape speed".into());
+    }
     let rv = dot(r, v);
     let e_vec = [
         ((dot(v, v) - mu / radius) * r[0] - rv * v[0]) / mu,
         ((dot(v, v) - mu / radius) * r[1] - rv * v[1]) / mu,
         ((dot(v, v) - mu / radius) * r[2] - rv * v[2]) / mu,
     ];
-    let eccentricity = norm(e_vec);
-    // Match OEL's circular-orbit threshold and argument-of-latitude convention.
-    // RK4 roundoff can otherwise turn a circular final state into an unstable
-    // eccentricity-vector anomaly and corrupt the YA STM.
-    let true_anomaly = if eccentricity > 1.0e-10 {
-        let cosine = (dot(e_vec, r) / (eccentricity * radius)).clamp(-1.0, 1.0);
-        let sine = dot(cross(e_vec, r), h_vec) / (eccentricity * radius * h);
-        sine.atan2(cosine)
-    } else {
-        let node = [-h_vec[1], h_vec[0], 0.0];
-        let node_norm = norm(node);
-        if node_norm > 1.0e-12 {
-            let angle = (dot(node, r) / (node_norm * radius))
-                .clamp(-1.0, 1.0)
-                .acos();
-            if r[2] < 0.0 {
-                2.0 * std::f64::consts::PI - angle
-            } else {
-                angle
-            }
-        } else {
-            r[1].atan2(r[0])
-        }
-    };
-    Ok((eccentricity, true_anomaly, h))
+    // Match the element converter at the elliptic boundary. The expanded
+    // vector above keeps the established YA arithmetic for admitted states.
+    let vxh = cross(v, h_vec);
+    let eccentricity = norm(std::array::from_fn(|i| vxh[i] / mu - r[i] / radius));
+    if !eccentricity.is_finite() || eccentricity >= 1.0 {
+        return Err("YA STM requires elliptical chief eccentricity below one".into());
+    }
+    Ok((e_vec, h_vec))
 }
 
 fn ya_phi(eccentricity: f64, true_anomaly: f64, integral_i: f64) -> Result<Mat6, String> {
@@ -685,12 +737,97 @@ fn ya_normalized_to_ric(chief: [f64; 6]) -> Result<Mat6, String> {
     Ok(mat)
 }
 
+// Near the initial epoch the products of the two YA basis matrices can
+// cancel catastrophically, especially near apoapsis as e approaches 1.
+// Evaluate the Taylor expansion of the same normalized YA matrix about
+// its exact initial value. With primes denoting anomaly derivatives,
+// x'' = 3x/k + 2y', y'' = -2x', z'' = -z, where k = h^2/(mu*r).
+// In u = t/dt, let w = df/du, b = d(log r)/du, g = mu*dt^2/r^3 and
+// q = 3w/k. Their derivatives are -2bw, w^2-g-b^2, -3bg and -bq.
+// Products below are convolutions of Taylor coefficients. Use degree 8
+// through sqrt(g0) = 2^-7 and degree 31 for the extension through 2^-3.
+fn ya_short_arc<const TERMS: usize>(w0: f64, b0: f64, g0: f64, q0: f64) -> (Mat6, [f64; 4]) {
+    let mut rates = [[0.0; 4]; TERMS];
+    rates[0] = [w0, b0, g0, q0];
+    let mut phi = [[0.0; 36]; TERMS];
+    phi[0] = mat6_identity();
+    for n in 1..TERMS {
+        let mut next = [0.0, -rates[n - 1][2], 0.0, 0.0];
+        let mut matrix = [0.0; 36];
+        for i in 0..n {
+            let j = n - 1 - i;
+            let [w, b, _, q] = rates[i];
+            let [wj, bj, gj, qj] = rates[j];
+            next[0] -= 2.0 * b * wj;
+            next[1] += w * wj - b * bj;
+            next[2] -= 3.0 * b * gj;
+            next[3] -= b * qj;
+            let m = &phi[j];
+            for c in 0..6 {
+                matrix[c] += w * m[6 + c];
+                matrix[6 + c] += q * m[c] + 2.0 * w * m[18 + c];
+                matrix[12 + c] += w * m[18 + c];
+                matrix[18 + c] -= 2.0 * w * m[6 + c];
+                matrix[24 + c] += w * m[30 + c];
+                matrix[30 + c] -= w * m[24 + c];
+            }
+        }
+        rates[n] = next.map(|x| x / n as f64);
+        phi[n] = mat6_scale(&matrix, 1.0 / n as f64);
+    }
+    let mut result = [0.0; 36];
+    for term in phi.iter().rev() {
+        mat6_add_scaled(&mut result, term, 1.0);
+    }
+    let end = std::array::from_fn(|i| rates.iter().rev().map(|row| row[i]).sum());
+    (result, end)
+}
+
+// Each step evaluates the existing local YA series at |step| sqrt(mu/r³)
+// <= 1/8. Rates use the remaining flight time as unit. Carry all four
+// forward, rescaling g quadratically and retaining the sign of w, b, q.
+fn ya_local_series(mut rates: [f64; 4]) -> Option<Mat6> {
+    let mut total = None;
+    for _ in 0..32 {
+        let [w, b, g, q] = rates;
+        let span = (8.0 * g.sqrt()).max(1.0);
+        let series = if g <= 1.0 / (128.0 * 128.0) {
+            ya_short_arc::<9>
+        } else {
+            ya_short_arc::<32>
+        };
+        let (local, end) = series(w / span, b / span, g / span.powi(2), q / span);
+        total = Some(match total {
+            Some(prior) => mat6_mul(&local, &prior),
+            None => local,
+        });
+        if span == 1.0 {
+            return total;
+        }
+        let remaining = span - 1.0;
+        rates = end.map(|x| x * remaining);
+        rates[2] *= remaining;
+    }
+    None
+}
+
 pub fn ya_stm(
     dt_s: f64,
     chief_start: [f64; 6],
     chief_end: Option<[f64; 6]>,
     mu: f64,
     max_step_s: f64,
+) -> Result<Mat6, String> {
+    ya_stm_with_prefix(dt_s, chief_start, chief_end, mu, max_step_s, &mut None)
+}
+
+fn ya_stm_with_prefix(
+    dt_s: f64,
+    chief_start: [f64; 6],
+    chief_end: Option<[f64; 6]>,
+    mu: f64,
+    max_step_s: f64,
+    prefix: &mut Rk4Prefix<6>,
 ) -> Result<Mat6, String> {
     if !dt_s.is_finite()
         || !mu.is_finite()
@@ -706,17 +843,72 @@ pub fn ya_stm(
             validate_finite(&value, "chief_end_eci_km_s")?;
             value
         }
-        None => integrate(chief_start, dt_s, max_step_s, |state| {
+        None => integrate_with_prefix(chief_start, dt_s, max_step_s, prefix, |state| {
             two_body_derivative(state, mu)
-        }),
+        })?,
     };
-    let (e0, f0, h0) = chief_elements(chief_start, mu)?;
-    let (e1, f1, _) = chief_elements(end, mu)?;
-    if (e1 - e0).abs() > 1.0e-7 {
-        return Err("YA STM requires a two-body chief with constant eccentricity".into());
+    // Check both two-body invariants before projecting into the initial
+    // plane. Equal scalar eccentricity alone does not define the conic.
+    const CONIC_TOLERANCE: f64 = 1.0e-7;
+    let (e_vec, h_vec) = chief_vectors(chief_start, mu)?;
+    let (e_end, h_end) = chief_vectors(end, mu)?;
+    let e0 = norm(e_vec);
+    let h0 = norm(h_vec);
+    if norm(std::array::from_fn(|i| e_end[i] - e_vec[i])) > CONIC_TOLERANCE {
+        return Err("YA STM requires a two-body chief with constant eccentricity vector".into());
     }
+    if norm(std::array::from_fn(|i| h_end[i] - h_vec[i])) > CONIC_TOLERANCE * h0 {
+        return Err(
+            "YA STM requires a two-body chief with constant angular momentum vector".into(),
+        );
+    }
+    // Keep one periapsis for both ends. Recomputing it after RK4 can
+    // rotate it arbitrarily for a nearly circular chief. The signed sweep
+    // follows the chief's angular momentum even on retrograde orbits.
+    // Only sin/cos use f1. The time integral carries complete revolutions.
+    let r0 = [chief_start[0], chief_start[1], chief_start[2]];
+    let r1 = [end[0], end[1], end[2]];
+    // The common factor e*r cancels in atan2. On a circle any origin works.
+    let f0 = (dot(cross(e_vec, r0), h_vec) / h0).atan2(dot(e_vec, r0));
+    let sweep = (dot(cross(r0, r1), h_vec) / h0).atan2(dot(r0, r1));
+    let f1 = f0 + sweep;
     let integral_i = mu.powi(2) * dt_s / h0.powi(3);
-    let normalized = mat6_mul(&ya_phi(e0, f1, integral_i)?, &ya_inverse(e0, f0)?);
+    // Preserve the conic and singularity checks even for a zero interval.
+    let final_basis = ya_phi(e0, f1, integral_i)?;
+    let initial_inverse = ya_inverse(e0, f0)?;
+    if dt_s == 0.0 && chief_start == end {
+        return Ok(mat6_identity());
+    }
+    let radius = norm(r0);
+    let g0 = mu * dt_s * dt_s / radius.powi(3);
+    // Near apoapsis the in-track response to radial velocity subtracts
+    // terms of order 1/(1-e^2) before dividing by the small anomaly rate.
+    let k0 = h0.powi(2) / (mu * radius);
+    // Even at periapsis, the inverse basis divides by 1-e². For
+    // near-parabolic chiefs that cancellation can erase an entire coupling.
+    let cutoff = if 1.0 - e0 * e0 <= 0.125 {
+        8.0
+    } else if k0 <= 0.125 {
+        128.0
+    } else {
+        1024.0
+    };
+    let eta_sq = 1.0 - e0 * e0;
+    // Once eps/(1-e²) exceeds ~2e-12, compose local series. Retain the
+    // secular basis for full revolutions and unusually long passages.
+    let compose = eta_sq <= 1.0e-4 && integral_i.abs() * eta_sq.powf(1.5) < 2.0 * PI;
+    let local = if dt_s != 0.0 && (g0 <= 1.0 / (cutoff * cutoff) || compose) {
+        let v0 = [chief_start[3], chief_start[4], chief_start[5]];
+        ya_local_series([
+            dt_s * h0 / radius.powi(2),
+            dt_s * dot(r0, v0) / radius.powi(2),
+            g0,
+            3.0 * mu * dt_s / (h0 * radius),
+        ])
+    } else {
+        None
+    };
+    let normalized = local.unwrap_or_else(|| mat6_mul(&final_basis, &initial_inverse));
     let to_normalized = ric_to_ya_normalized(chief_start)?;
     let from_normalized = ya_normalized_to_ric(end)?;
     Ok(mat6_mul(
@@ -732,10 +924,7 @@ pub fn ya_propagate(
     mu: f64,
     max_step_s: f64,
 ) -> Result<([f64; 6], Mat6), String> {
-    let chief_end = integrate(chief_start, dt_s, max_step_s, |state| {
-        two_body_derivative(state, mu)
-    });
-    let phi = ya_stm(dt_s, chief_start, Some(chief_end), mu, max_step_s)?;
+    let phi = ya_stm(dt_s, chief_start, None, mu, max_step_s)?;
     Ok((mat6_vec(&phi, &relative_state), phi))
 }
 
@@ -1074,6 +1263,56 @@ mod python {
     }
 
     #[pyfunction]
+    fn relative_direct_stms_bytes(
+        py: Python<'_>,
+        model: &str,
+        epochs: &[u8],
+        chief_state: Vec<f64>,
+        mu: f64,
+        max_step_s: f64,
+    ) -> PyResult<Py<PyBytes>> {
+        let chief = fixed(chief_state, "chief_state_eci_km_s")?;
+        let times = decode_f64_bytes(epochs)?;
+        let matrices = py
+            .detach(|| -> Result<Vec<f64>, String> {
+                let mut th_prefix = None;
+                let mut ya_prefix = None;
+                let mut previous = 0.0;
+                let mut out = Vec::new();
+                for &t in times.iter() {
+                    if t < previous {
+                        return Err(
+                            "direct STM epochs must be nonnegative and nondecreasing".into()
+                        );
+                    }
+                    // Follow the scalar owners including each absolute-time step
+                    // budget, TH finiteness check and YA conic check. Neither
+                    // model composes interval STMs or resets time at a sample.
+                    let phi = match model {
+                        "th" => {
+                            th_variational_with_prefix(
+                                [0.0; 6],
+                                t,
+                                chief,
+                                mu,
+                                max_step_s,
+                                &mut th_prefix,
+                            )?
+                            .1
+                        }
+                        "ya" => ya_stm_with_prefix(t, chief, None, mu, max_step_s, &mut ya_prefix)?,
+                        _ => return Err("direct STM model must be th or ya".into()),
+                    };
+                    out.extend_from_slice(&phi);
+                    previous = t;
+                }
+                Ok(out)
+            })
+            .map_err(PyValueError::new_err)?;
+        output_bytes(py, &matrices)
+    }
+
+    #[pyfunction]
     fn relative_th_variational_bytes(
         py: Python<'_>,
         relative_state: Vec<f64>,
@@ -1152,6 +1391,7 @@ mod python {
         module.add_function(wrap_pyfunction!(relative_hcw_stm_bytes, module)?)?;
         module.add_function(wrap_pyfunction!(relative_ss_j2_stm_bytes, module)?)?;
         module.add_function(wrap_pyfunction!(relative_chief_propagate_bytes, module)?)?;
+        module.add_function(wrap_pyfunction!(relative_direct_stms_bytes, module)?)?;
         module.add_function(wrap_pyfunction!(relative_th_variational_bytes, module)?)?;
         module.add_function(wrap_pyfunction!(relative_ya_propagate_bytes, module)?)?;
         module.add_function(wrap_pyfunction!(relative_eci_to_ric_batch_bytes, module)?)?;
@@ -1179,6 +1419,38 @@ mod tests {
         assert!(chief_propagate(state, f64::NAN, 398600.4418, 10.0).is_err());
         assert!(chief_propagate(state, 1.0, 398600.4418, 0.0).is_err());
         assert!(chief_propagate(state, 100_000_001.0, 398600.4418, 10.0).is_err());
+    }
+
+    #[test]
+    fn direct_epochs_reuse_only_complete_rk4_steps() {
+        let mut prefix = None;
+        let mut calls = 0;
+        for t in [1.25, 1.5, 2.0, 2.25, 3.0] {
+            let result = super::integrate_with_prefix([1.0], t, 1.0, &mut prefix, |y| {
+                calls += 1;
+                y
+            })
+            .unwrap();
+            let scalar = super::integrate([1.0], t, 1.0, |y| y).unwrap();
+            assert_eq!(result[0].to_bits(), scalar[0].to_bits());
+        }
+        // Three full steps and three distinct partial steps.
+        assert_eq!(calls, 6 * 4);
+    }
+
+    #[test]
+    fn relative_rk4_rejects_excessive_steps_before_evaluating_derivatives() {
+        // Fail immediately if the shared guard regresses, without running a long integration.
+        let _ = super::integrate([0.0], -1.0, 1.0e-9, |_| panic!("unexpected RK4 step"));
+        let chief = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0];
+        let mu = 398600.4418;
+        for error in [
+            th_propagate([0.0; 6], 1.0, chief, mu, 1.0e-9).unwrap_err(),
+            th_variational([0.0; 6], -1.0, chief, mu, 1.0e-9).unwrap_err(),
+            super::ya_stm(1.0, chief, None, mu, 1.0e-9).unwrap_err(),
+        ] {
+            assert!(error.contains("bounded RK4 step budget"));
+        }
     }
 
     #[test]

@@ -83,8 +83,11 @@ class PrecisionOrbitModel:
     ocean_tides_path: str | None = None
     antenna_thrust_km_s2: float = 0.
     antenna_thrust_source_sha256: str | None = None
+    gravity_tide_system: str = "tide_free"
 
     def __post_init__(self):
+        if self.gravity_tide_system not in ("tide_free", "zero_tide"):
+            raise ValueError("Precision gravity_tide_system must be tide_free or zero_tide")
         if (type(self.relativity) is not bool or type(self.solid_earth_tides) is not bool
                 or type(self.earth_radiation) is not bool
                 or self.radiation_model not in {"cannonball", "ecom2"}):
@@ -125,6 +128,10 @@ class PrecisionOrbitModel:
     def identity(self):
         settings = asdict(self)
         # Preserve identities of already-frozen models with the option absent.
+        # Historical fits used tide_free implicitly. Keep their exact model
+        # identities, while binding the zero-tide correction to new fits.
+        if self.gravity_tide_system == "tide_free":
+            settings.pop("gravity_tide_system")
         if not self.earth_radiation:
             settings.pop("earth_radiation")
             settings.pop("earth_radiation_quadrature_order")
@@ -185,7 +192,7 @@ class PrecisionOrbitPredictor:
             self.propagator.plugins.append(SchwarzschildAcceleration())
         if model.solid_earth_tides:
             self.propagator.plugins.append(SolidEarthTides(FrameContext(model="iau76_80_eop",
-                jd_utc_start=model.epoch_jd_utc, eop_path=model.eop_path), "tide_free"))
+                jd_utc_start=model.epoch_jd_utc, eop_path=model.eop_path), model.gravity_tide_system))
         if model.ocean_tides_path:
             self.propagator.plugins.append(OceanTides(FrameContext(model="iau76_80_eop",
                 jd_utc_start=model.epoch_jd_utc, eop_path=model.eop_path), model.ocean_tides_path))

@@ -78,6 +78,19 @@ def test_portable_mesh_requires_bounded_mp4_and_full_telemetry(tmp_path):
     plan = plan_portable_atmospheric_pass(path, spec)
     assert plan["render_frame_count"] == 1440 and plan["recipe"]["renderer_id"] == "entry_film_3d"
     assert plan["time_map_physical_s"] == [0, 2]
+    from dataclasses import replace
+
+    from sim.review.animation_planning import plan_review_animation, render_review_animation
+
+    general = replace(spec, extra={**spec.extra, "evidence_path": str(path)})
+    general_plan = plan_review_animation(tmp_path, general)
+    assert general_plan["recipe"]["renderer_id"] == "entry_film_3d"
+    with pytest.raises(ValueError, match="render_portable_atmospheric_pass"):
+        render_review_animation(
+            tmp_path, general, animation_plan_id=general_plan["animation_plan_id"],
+            path=tmp_path / "wrong-renderer.mp4", record=False,
+        )
+
     path.write_text(path.read_text() + " ")
     with pytest.raises(ValueError, match="stale"):
         render_portable_atmospheric_pass(

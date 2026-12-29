@@ -1,0 +1,18 @@
+config_version=5
+[application]
+config/name="Port Zero"
+config/icon="res://port.svg"
+run/main_scene="res://Dock.tscn"
+config/features=PackedStringArray("4.5", "GL Compatibility")
+run/max_fps=120
+[display]
+window/size/viewport_width=1440
+window/size/viewport_height=900
+window/size/window_width_override=1200
+window/size/window_height_override=750
+window/stretch/mode="canvas_items"
+window/stretch/aspect="keep"
+[rendering]
+renderer/rendering_method="gl_compatibility"
+environment/defaults/default_clear_color=Color(0.014, 0.035, 0.065, 1)
+textures/vram_compression/import_etc2_astc=true

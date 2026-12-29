@@ -667,6 +667,13 @@ def _scenario_resource_plan(estimate: dict[str, Any], sampled_plan: dict[str, An
     return plan
 
 
+def _campaign_envelope_status(result: dict[str, Any]) -> str:
+    # Cancellation stays in the native result. The MCP envelope and durable
+    # operation ledger both use partial for an interrupted execution.
+    status = str(result.get("status", "partial"))
+    return status if status in {"completed", "failed"} else "partial"
+
+
 def _campaign_result_status(
     payload: dict[str, Any],
     workflow: str,
@@ -989,7 +996,7 @@ def _inspect_campaign(owner: Any, contract: ToolContract, arguments: dict[str, A
         contract=contract,
         arguments=arguments,
         operation=operation,
-        outcome_status=lambda r: str(r.get("status", "partial")),
+        outcome_status=_campaign_envelope_status,
         evidence=lambda r: {"complete": r.get("status") == "completed", "empty": False, "truncated": False},
     )
 
@@ -1394,7 +1401,7 @@ def _run_controller_bench(owner: Any, contract: ToolContract, arguments: dict[st
         contract=contract,
         arguments=arguments,
         operation=operation,
-        outcome_status=lambda r: str(r.get("status", "partial")),
+        outcome_status=_campaign_envelope_status,
         evidence=lambda r: {"complete": r.get("status") == "completed", "empty": False, "truncated": False},
     )
 
@@ -1502,7 +1509,7 @@ def _inspect_controller_bench(owner: Any, contract: ToolContract, arguments: dic
         contract=contract,
         arguments=arguments,
         operation=operation,
-        outcome_status=lambda r: str(r.get("status", "partial")),
+        outcome_status=_campaign_envelope_status,
         evidence=lambda r: {"complete": r.get("status") == "completed", "empty": False, "truncated": False},
     )
 

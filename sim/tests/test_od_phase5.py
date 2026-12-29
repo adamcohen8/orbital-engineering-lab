@@ -60,6 +60,22 @@ def make_optical_packet(*, cadence_s: float = 120.0, count: int = 8) -> dict:
     return adapt_optical_ra_dec_observations(rows, object_id="phase5_target", initial_jd_utc=_JD0)
 
 
+def test_phase5_unbound_hypothesis_diagnostics_are_json_safe(tmp_path):
+    from sim.estimation.optical_recovery_exercise import synthetic_public_packet
+
+    packet = synthetic_public_packet()
+    packet["observations"] = packet["observations"][:3]
+    report = run_angles_only_iod(packet, output_dir=tmp_path, fit_only=True)
+    unbound = [h for h in report["hypotheses"] if not h["physical_diagnostics"]["bound_earth_orbit"]]
+    assert unbound
+    json.dumps(report, allow_nan=False)
+    saved = json.loads((tmp_path / "iod_report.json").read_text(encoding="utf-8"))
+    json.dumps(saved, allow_nan=False)
+    with sqlite3.connect(tmp_path / "review/run.sqlite") as connection:
+        missing = connection.execute("SELECT COUNT(*) FROM iod_hypotheses WHERE perigee_radius_km IS NULL")
+        assert missing.fetchone()[0] == len(unbound)
+
+
 def test_phase5_position_triplet_methods_recover_two_body_truth() -> None:
     moderate_times = [-300.0, 0.0, 300.0]
     moderate_positions = [_truth_state(time_s)[:3] for time_s in moderate_times]
@@ -171,6 +187,61 @@ def test_phase5_gauss_generates_physical_short_tracklet_seed() -> None:
     assert min(hypotheses[0].geometry["slant_ranges_km"]) > 0.0
 
 
+@pytest.mark.parametrize("name", ["ambiguity_score_delta", "min_arc_s", "min_los_span_deg"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), -0.1])
+def test_phase5_rejects_invalid_geometry_and_ambiguity_gates(tmp_path, name, value):
+    with pytest.raises(ValueError, match=name):
+        run_angles_only_iod(make_optical_packet(cadence_s=5.0, count=4), output_dir=tmp_path, **{name: value})
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "error"),
+    [
+        ("max_hypotheses_to_refine", 1.2, "max_hypotheses_to_refine"),
+        ("max_hypotheses_to_refine", True, "max_hypotheses_to_refine"),
+        ("max_refinement_nfev", 0, "max_refinement_nfev"),
+        ("max_refinement_nfev", 2.5, "max_refinement_nfev"),
+        ("max_refinement_nfev", False, "max_refinement_nfev"),
+        ("sigma_clip_threshold", np.nan, "sigma_clip_threshold"),
+        ("sigma_clip_threshold", 0, "sigma_clip_threshold"),
+        ("robust_loss", "unknown", "robust loss"),
+    ],
+)
+@pytest.mark.parametrize("cadence_s", [5.0, 120.0])
+def test_phase5_invalid_refinement_options_do_not_produce_orbit_reports(tmp_path, name, value, error, cadence_s):
+    output = tmp_path / "invalid"
+    with pytest.raises(ValueError, match=error):
+        run_angles_only_iod(make_optical_packet(cadence_s=cadence_s, count=4), output_dir=output, **{name: value})
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_phase5_coplanar_triplet_cannot_establish_a_unique_state(tmp_path: Path, backend: str) -> None:
+    # Three in-plane directions constrain only three of the four in-plane
+    # state components. A single Lambert seed can converge along that family.
+    rows = []
+    for time_s in (0.0, 60.0, 120.0):
+        observer = _propagate_state(
+            [6700.0, 0.0, 0.0, 0.0, 7.71, 0.0], time_s, mu_km3_s2=EARTH_MU_KM3_S2,
+        )
+        target = _propagate_state(
+            [7000.0, 0.0, 0.0, 0.0, 7.546, 0.0], time_s, mu_km3_s2=EARTH_MU_KM3_S2,
+        )
+        ra, dec = los_to_ra_dec(target[:3] - observer[:3])
+        rows.append(dict(time_s=time_s, observer_eci_km=observer[:3].tolist(), ra_deg=ra, dec_deg=dec))
+    packet = adapt_optical_ra_dec_observations(rows, object_id="target", initial_jd_utc=_JD0)
+    report = run_angles_only_iod(
+        packet, output_dir=tmp_path, fit_only=True, radius_grid_km=(7000.0,), numeric_backend=backend,
+    )
+    candidate = report["hypotheses"][0]
+    assert candidate["refinement"]["success"]
+    assert candidate["refinement"]["diagnostics"]["observability"]["data_rank"] == 5
+    assert not candidate["eligible"]
+    assert report["status"] == "insufficiently_constrained"
+    assert report["selected_hypothesis"] is None
+    assert not (tmp_path / "iod_mission_input_packet.json").exists()
+
+
 def test_phase5_short_arc_returns_insufficient_without_state(tmp_path: Path) -> None:
     report = run_angles_only_iod(
         make_optical_packet(cadence_s=5.0, count=4),
@@ -180,6 +251,76 @@ def test_phase5_short_arc_returns_insufficient_without_state(tmp_path: Path) -> 
     assert report["status"] == "insufficiently_constrained"
     assert report["selected_hypothesis"] is None
     assert report["quality_gates"]["false_precision_prevented"] is True
+
+
+def test_phase5_rerun_retires_only_the_previous_mission_packet(tmp_path):
+    report = run_angles_only_iod(
+        make_optical_packet(), output_dir=tmp_path, fit_observation_count=6,
+        radius_grid_km=(6800.0, 7000.0, 7200.0, 8000.0), max_hypotheses_to_refine=4,
+    )
+    assert report["status"] == "unique_solution"
+    packet = tmp_path / "iod_mission_input_packet.json"
+    assert packet.is_file()
+    other = tmp_path / "other_packet.json"
+    other.write_bytes(packet.read_bytes())
+
+    packet.write_bytes(b"modified")
+    with pytest.raises(FileExistsError, match="iod_mission_input_packet"):
+        run_angles_only_iod(make_optical_packet(cadence_s=5.0, count=4), output_dir=tmp_path)
+    assert packet.read_bytes() == b"modified"
+    packet.write_bytes(other.read_bytes())
+
+    rerun = run_angles_only_iod(make_optical_packet(cadence_s=5.0, count=4), output_dir=tmp_path)
+    assert rerun["status"] == "insufficiently_constrained"
+    assert "mission_input_packet" not in rerun["artifacts"]
+    assert not packet.exists()
+    assert other.is_file()
+
+
+@pytest.mark.parametrize("failure", ["write", "replace", "replace_unique"])
+def test_phase5_failed_rerun_preserves_previous_solution(tmp_path, monkeypatch, failure):
+    options = dict(output_dir=tmp_path, fit_observation_count=6, max_hypotheses_to_refine=4)
+    report = run_angles_only_iod(make_optical_packet(), **options)
+    assert report["status"] == "unique_solution"
+    previous = {Path(path): Path(path).read_bytes() for path in report["artifacts"].values()}
+    report_path = tmp_path / "iod_report.json"
+    write = Path.write_text
+    replace = Path.replace
+
+    def fail_report_write(path, *args, **kwargs):
+        if path.name == report_path.name:
+            raise PermissionError("report write failed")
+        return write(path, *args, **kwargs)
+
+    def fail_report_replace(path, target):
+        if target == report_path:
+            raise PermissionError("report replacement failed")
+        return replace(path, target)
+
+    if failure == "write":
+        monkeypatch.setattr(Path, "write_text", fail_report_write)
+    else:
+        monkeypatch.setattr(Path, "replace", fail_report_replace)
+    with pytest.raises(PermissionError, match="report"):
+        if failure == "replace_unique":
+            replacement = make_optical_packet()
+            replacement["object_id"] = "replacement"
+            for row in replacement["observations"]:
+                row["object_id"] = "replacement"
+            run_angles_only_iod(replacement, **options)
+        else:
+            run_angles_only_iod(make_optical_packet(cadence_s=5.0, count=4), output_dir=tmp_path)
+    for path, contents in previous.items():
+        assert path.read_bytes() == contents
+
+
+def test_phase5_rerun_preserves_unowned_packet(tmp_path):
+    packet = tmp_path / "iod_mission_input_packet.json"
+    packet.write_bytes(b"unrelated")
+    with pytest.raises(FileExistsError, match="iod_mission_input_packet"):
+        run_angles_only_iod(make_optical_packet(cadence_s=5.0, count=4), output_dir=tmp_path)
+    assert packet.read_bytes() == b"unrelated"
+    assert not (tmp_path / "iod_report.json").exists()
 
 
 def test_phase5_angles_only_refines_and_writes_review_evidence(tmp_path: Path) -> None:
@@ -201,6 +342,33 @@ def test_phase5_angles_only_refines_and_writes_review_evidence(tmp_path: Path) -
     with sqlite3.connect(tmp_path / "review/run.sqlite") as connection:
         assert connection.execute("SELECT COUNT(*) FROM iod_hypotheses").fetchone()[0] == report["hypothesis_count"]
     assert json.loads((tmp_path / "iod_report.json").read_text(encoding="utf-8"))["status"] == report["status"]
+
+
+def test_phase5_basin_membership_is_independent_of_packet_time_origin(tmp_path):
+    def basins(shift):
+        packet = make_optical_packet(count=3, cadence_s=30.0)
+        packet.pop("frame_context")
+        packet["initial_jd_utc"] -= shift / 86400.0
+        for row in packet["observations"]:
+            row["time_s"] += shift
+        result = run_angles_only_iod(
+            packet, output_dir=tmp_path / str(shift), fit_only=True, max_refinement_nfev=1,
+        )
+        return [candidate["converged_seed_ids"] for candidate in result["hypotheses"]]
+
+    baseline = basins(0)
+    assert baseline
+    assert basins(2000) == baseline
+
+
+@pytest.mark.parametrize("latitude", [-90.01, 100.0])
+def test_optical_station_rejects_impossible_latitude(latitude) -> None:
+    rows = [
+        dict(time_s=t, ra_deg=0.0, dec_deg=1.0, station_metadata=dict(lat_deg=latitude, lon_deg=0.0))
+        for t in range(3)
+    ]
+    with pytest.raises(ValueError, match="lat_deg"):
+        adapt_optical_ra_dec_observations(rows, object_id="target", initial_jd_utc=_JD0)
 
 
 def test_optical_adapter_rejects_frame_context_from_another_epoch() -> None:
@@ -231,6 +399,19 @@ def test_optical_packet_validation_preserves_retained_frame_provenance_without_f
     restored = validate_optical_angle_packet(packet)
     assert restored["frame_context"] == packet["frame_context"]
     assert restored["observations"] == packet["observations"]
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [("object_id", "other"), ("measurement_contract", "other_contract"), ("measurement_type", "range")],
+)
+def test_optical_packet_rejects_incompatible_observation_identity(field, value) -> None:
+    from sim.optical_tracking import validate_optical_angle_packet
+
+    packet = make_optical_packet(count=3)
+    packet["observations"][1][field] = value
+    with pytest.raises(ValueError, match=field):
+        validate_optical_angle_packet(packet)
 
 
 @pytest.mark.parametrize("field,value", [("frame", "TEME"), ("time_system", "TAI")])

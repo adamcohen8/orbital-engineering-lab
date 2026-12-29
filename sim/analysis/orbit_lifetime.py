@@ -255,7 +255,10 @@ class LifetimeAtmosphere:
         object.__setattr__(self, "parameters", normalized)
 
     def to_dict(self) -> dict[str, Any]:
-        return {"model": self.model, "parameters": dict(self.parameters)}
+        parameters = dict(self.parameters)
+        if "ap_a" in parameters:
+            parameters["ap_a"] = list(parameters["ap_a"])
+        return {"model": self.model, "parameters": parameters}
 
     def altitude_domain(self) -> dict[str, Any]:
         domains: dict[str, tuple[float, bool, float | None, bool]] = {
@@ -649,6 +652,13 @@ class OrbitLifetimeComparisonProblem:
         identifiers = [item.case_id for item in cases]
         if len(identifiers) != len(set(identifiers)):
             raise OrbitLifetimeError("comparison case_id values must be unique.")
+        # Validate every effective atmosphere against the common orbit and
+        # thresholds before any case can begin its potentially long run.
+        for case in cases:
+            try:
+                replace(self.base_problem, atmosphere=case.atmosphere)
+            except OrbitLifetimeError as exc:
+                raise OrbitLifetimeError(f"Comparison case {case.case_id!r}: {exc}") from exc
         object.__setattr__(self, "cases", cases)
 
     def to_dict(self) -> dict[str, Any]:
@@ -957,6 +967,16 @@ def _sample(
     )
 
 
+def _refinement_midpoint(lo_t: float, hi_t: float) -> float:
+    # A sub-ulp tolerance may leave no representable time inside the bracket.
+    mid_t = 0.5 * (lo_t + hi_t)
+    if not lo_t < mid_t < hi_t:
+        raise OrbitLifetimeError(
+            f"Lifetime refinement cannot narrow [{lo_t}, {hi_t}] s at floating-point precision."
+        )
+    return mid_t
+
+
 def _refine_threshold(
     problem: OrbitLifetimeProblem,
     left_state: np.ndarray,
@@ -976,12 +996,23 @@ def _refine_threshold(
     lo_state = np.array(left_state, dtype=float, copy=True)
     hi_state = np.array(right_state, dtype=float, copy=True)
     iterations = 0
-    while hi_t - lo_t > problem.transition_time_tolerance_s:
+    floor = float(problem.atmosphere.altitude_domain()["minimum_altitude_km"])
+    while True:
+        # Coarse timing brackets can span both reentry and the domain floor.
+        # Resolve a state in between: the upper time of each ordinary crossing
+        # must remain inside the model domain, and the last valid floor sample
+        # must be at or below the reentry altitude.
+        if hi_t - lo_t <= problem.transition_time_tolerance_s:
+            if prefer_above:
+                if _altitude(lo_state) <= problem.thresholds.reentry_altitude_km:
+                    break
+            elif _altitude(hi_state) > floor:
+                break
         if iterations >= problem.transition_max_iterations:
             raise OrbitLifetimeError(
                 f"Threshold refinement for {kind!r} exceeded transition_max_iterations."
             )
-        mid_t = 0.5 * (lo_t + hi_t)
+        mid_t = _refinement_midpoint(lo_t, hi_t)
         if propagator is None or env is None or context is None:
             propagator, env, context = _propagator(problem)
         mid_state = _propagate_checked(
@@ -1032,6 +1063,7 @@ def _refine_radial_minimum(
     right_state: np.ndarray,
     right_time: float,
     *,
+    thresholds: Sequence[float] = (),
     propagator: OrbitPropagator | None = None,
     env: Mapping[str, Any] | None = None,
     context: OrbitContext | None = None,
@@ -1045,10 +1077,21 @@ def _refine_radial_minimum(
         key=lambda item: _altitude(item[1]),
     )
     iterations = 0
-    while hi_t - lo_t > problem.transition_time_tolerance_s:
+    while True:
+        width = hi_t - lo_t
+        if width <= problem.transition_time_tolerance_s:
+            # A time-resolved perigee bracket can still hide a shorter dip.
+            # Around a convex radial minimum the endpoint radial speeds bound
+            # the possible altitude change over the remaining bracket. Refine
+            # ambiguous cases until a propagated point confirms the crossing
+            # or the altitude gap exceeds that excursion.
+            altitude = _altitude(best_state)
+            excursion = width * max(-_radial_velocity_km_s(lo_state), _radial_velocity_km_s(hi_state))
+            if not any(0.0 < altitude - level <= excursion for level in thresholds):
+                break
         if iterations >= problem.transition_max_iterations:
             raise OrbitLifetimeError("Interior radial-minimum refinement exceeded transition_max_iterations.")
-        mid_t = 0.5 * (lo_t + hi_t)
+        mid_t = _refinement_midpoint(lo_t, hi_t)
         if propagator is None or env is None or context is None:
             propagator, env, context = _propagator(problem)
         mid_state = _propagate_checked(
@@ -1105,31 +1148,6 @@ def _find_downward_crossing(
             env=env,
             context=context,
         )
-    if _radial_velocity_km_s(left_state) < 0.0 <= _radial_velocity_km_s(right_state):
-        minimum_time, minimum_state = _refine_radial_minimum(
-            problem,
-            left_state,
-            left_time,
-            right_state,
-            right_time,
-            propagator=propagator,
-            env=env,
-            context=context,
-        )
-        if _altitude(minimum_state) <= threshold:
-            return _refine_threshold(
-                problem,
-                left_state,
-                left_time,
-                minimum_state,
-                minimum_time,
-                kind,
-                threshold,
-                prefer_above=prefer_above,
-                propagator=propagator,
-                env=env,
-                context=context,
-            )
     return None
 
 
@@ -1205,6 +1223,24 @@ def assess_orbit_lifetime(
         step_drag_work = 0.5 * dt_s * (
             float(np.dot(left_state[3:], left_drag)) + float(np.dot(right_state[3:], right_drag))
         )
+        # Use one descending bracket for every level. Independently sampled
+        # minima can otherwise place a warning after the terminal crossing.
+        descent_time, descent_state = right_time, right_state
+        if _radial_velocity_km_s(left_state) < 0.0 <= _radial_velocity_km_s(right_state):
+            levels = [level for kind, level in parsed.thresholds.items() if kind not in reached]
+            if not parsed.stop_at_reentry:
+                levels.append(domain_floor)
+            descent_time, descent_state = _refine_radial_minimum(
+                parsed,
+                left_state,
+                left_time,
+                right_state,
+                right_time,
+                thresholds=levels,
+                propagator=propagator,
+                env=env,
+                context=context,
+            )
         step_events: list[LifetimeEvent] = []
         for kind, threshold in parsed.thresholds.items():
             if kind not in reached:
@@ -1212,8 +1248,8 @@ def assess_orbit_lifetime(
                     parsed,
                     left_state,
                     left_time,
-                    right_state,
-                    right_time,
+                    descent_state,
+                    descent_time,
                     kind,
                     threshold,
                     propagator=propagator,
@@ -1231,8 +1267,8 @@ def assess_orbit_lifetime(
                 parsed,
                 left_state,
                 left_time,
-                right_state,
-                right_time,
+                descent_state,
+                descent_time,
                 terminal_kind,
                 domain_floor,
                 prefer_above=True,
@@ -1568,6 +1604,12 @@ def _read_json(path: Path, field: str) -> dict[str, Any]:
         raise OrbitLifetimeError(f"Could not read {field}: {exc}") from exc
     if not isinstance(value, dict):
         raise OrbitLifetimeError(f"{field} must be a JSON object.")
+    try:
+        canonical = _json_bytes(value)
+    except ValueError as exc:
+        raise OrbitLifetimeError(f"Invalid {field}: {exc}") from exc
+    if content != canonical:
+        raise OrbitLifetimeError(f"Retained {field} is not canonical JSON.")
     return value
 
 
@@ -1579,8 +1621,8 @@ def _verify_receipts(root: Path, manifest: Mapping[str, Any], expected_files: se
     for item in receipts:
         receipt = _mapping(item, "artifact receipt")
         _exact(receipt, {"path", "bytes", "sha256"}, "artifact receipt")
-        name = _text(receipt["path"], "artifact receipt path")
-        if name not in expected_files or name in received or Path(name).name != name:
+        name = receipt["path"]
+        if not isinstance(name, str) or name not in expected_files or name in received or Path(name).name != name:
             raise OrbitLifetimeError("Lifetime manifest contains an invalid artifact path.")
         received.add(name)
         path = root / name
@@ -1590,7 +1632,8 @@ def _verify_receipts(root: Path, manifest: Mapping[str, Any], expected_files: se
             )
         except SafeReadError as exc:
             raise OrbitLifetimeError(f"Could not safely read retained lifetime artifact {name}: {exc}") from exc
-        if len(content) != receipt.get("bytes") or hashlib.sha256(content).hexdigest() != receipt.get("sha256"):
+        size = _integer(receipt["bytes"], "artifact receipt bytes")
+        if len(content) != size or hashlib.sha256(content).hexdigest() != receipt["sha256"]:
             raise OrbitLifetimeError(f"Artifact receipt mismatch for {name}.")
         _valid_digest(receipt["sha256"], f"artifact receipt {name} sha256")
     if received != expected_files:
@@ -1626,11 +1669,11 @@ def verify_orbit_lifetime_artifacts(evidence_dir: str | Path) -> dict[str, Any]:
     _verify_receipts(root, manifest, _SINGLE_FILES)
     retained_problem = _read_json(root / "normalized_problem.json", "normalized lifetime problem")
     problem = OrbitLifetimeProblem.from_mapping(retained_problem)
-    if retained_problem != problem.to_dict():
+    if _json_bytes(retained_problem) != _json_bytes(problem.to_dict()):
         raise OrbitLifetimeError("Retained orbit-lifetime problem is not canonically normalized.")
     result = assess_orbit_lifetime(problem)
     retained_summary = _read_json(root / "orbit_lifetime_summary.json", "orbit-lifetime summary")
-    if retained_summary != result.summary:
+    if _json_bytes(retained_summary) != _json_bytes(result.summary):
         raise OrbitLifetimeError("Retained orbit-lifetime summary differs from authoritative replay.")
     expected_csv = {
         "orbit_lifetime_timeseries.csv": _csv_bytes(
@@ -1646,7 +1689,7 @@ def verify_orbit_lifetime_artifacts(evidence_dir: str | Path) -> dict[str, Any]:
         ) != content:
             raise OrbitLifetimeError(f"Retained {name} differs from authoritative replay.")
     for field in manifest_fields - {"schema_version", "artifacts"}:
-        if manifest[field] != result.summary[field]:
+        if _json_bytes(manifest[field]) != _json_bytes(result.summary[field]):
             raise OrbitLifetimeError(f"Orbit-lifetime manifest field {field!r} differs from replay.")
     return {
         "schema_version": ORBIT_LIFETIME_EVIDENCE_SCHEMA,
@@ -1688,13 +1731,13 @@ def verify_orbit_lifetime_comparison_artifacts(evidence_dir: str | Path) -> dict
     _verify_receipts(root, manifest, _COMPARISON_FILES)
     retained_problem = _read_json(root / "normalized_comparison.json", "normalized comparison")
     problem = OrbitLifetimeComparisonProblem.from_mapping(retained_problem)
-    if retained_problem != problem.to_dict():
+    if _json_bytes(retained_problem) != _json_bytes(problem.to_dict()):
         raise OrbitLifetimeError("Retained orbit-lifetime comparison is not canonically normalized.")
     result = compare_orbit_lifetime_models(problem)
     retained_summary = _read_json(
         root / "orbit_lifetime_comparison_summary.json", "orbit-lifetime comparison summary"
     )
-    if retained_summary != result.summary:
+    if _json_bytes(retained_summary) != _json_bytes(result.summary):
         raise OrbitLifetimeError("Retained comparison summary differs from authoritative replay.")
     expected_csv = _csv_bytes(result.rows, tuple(result.rows[0]))
     if read_regular_file_nofollow(
@@ -1702,7 +1745,7 @@ def verify_orbit_lifetime_comparison_artifacts(evidence_dir: str | Path) -> dict
     ) != expected_csv:
         raise OrbitLifetimeError("Retained orbit-lifetime comparison CSV differs from authoritative replay.")
     for field in fields - {"schema_version", "artifacts"}:
-        if manifest[field] != result.summary[field]:
+        if _json_bytes(manifest[field]) != _json_bytes(result.summary[field]):
             raise OrbitLifetimeError(f"Orbit-lifetime comparison manifest field {field!r} differs from replay.")
     return {
         "schema_version": ORBIT_LIFETIME_COMPARISON_EVIDENCE_SCHEMA,

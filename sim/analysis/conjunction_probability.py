@@ -183,6 +183,11 @@ def collision_probability_2d(
         raise ConjunctionProbabilityError("Encounter-plane mean must be a finite two-vector.")
     if not math.isfinite(radius) or radius <= 0.0:
         raise ConjunctionProbabilityError("Hard-body radius must be positive and finite.")
+    # Both callbacks form the squared half-chord, whose maximum is r².
+    # Overflow can give both adaptive passes the same incorrect Gaussian mass.
+    radius_squared = radius * radius
+    if not math.isfinite(radius_squared) or radius_squared == 0.0:
+        raise ConjunctionProbabilityError("Hard-body squared radius must be positive and finite for 2D Pc.")
     if radial_order < 8 or angular_order < 16:
         raise ConjunctionProbabilityError("Quadrature orders must be at least 8 radial and 16 angular.")
     determinant_sign, _ = np.linalg.slogdet(covariance)
@@ -245,8 +250,9 @@ def collision_probability_2d(
         return float(ndtr(upper) - ndtr(lower))
 
     def integrand(z_value: float) -> float:
-        x_value = float(mean[0]) + sigma_x * z_value
-        half_height_squared = radius * radius - x_value * x_value
+        # Preserve displacements smaller than one ulp of a mean at either disk edge.
+        offset_x = sigma_x * z_value
+        half_height_squared = ((radius - mean_x) - offset_x) * ((radius + mean_x) + offset_x)
         if half_height_squared <= 0.0:
             return 0.0
         half_height = math.sqrt(half_height_squared)
@@ -285,6 +291,8 @@ def collision_probability_2d(
         value, estimated_error, _ = result
         if not math.isfinite(value) or not math.isfinite(estimated_error):
             raise ConjunctionProbabilityError("2D Pc integration produced non-finite value or error evidence.")
+        if estimated_error < 0.0:
+            raise ConjunctionProbabilityError("2D Pc integration produced a negative error estimate.")
         return float(value), float(estimated_error + 2.0 * ndtr(-standard_tail_limit))
 
     probability, fine_error = integrate(

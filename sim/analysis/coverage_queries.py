@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Protocol
@@ -197,6 +197,23 @@ def _same_float_array(actual: Any, expected: Any) -> bool:
     )
 
 
+def _interval_batches(offsets: np.ndarray) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Group covered cells by interval count without padding or splitting a cell."""
+    counts = np.diff(offsets)
+    if not counts.size:
+        return
+    order = np.argsort(counts, kind="stable")
+    boundaries = np.flatnonzero(np.diff(counts[order])) + 1
+    for group in np.split(order, boundaries):
+        width = int(counts[group[0]])
+        # Bound the temporary matrices to 64K entries or a single long cell.
+        batch_size = max(1, 65536 // width)
+        columns = np.arange(width, dtype=np.intp)
+        for start in range(0, group.size, batch_size):
+            rows = group[start : start + batch_size]
+            yield rows, offsets[rows, None] + columns
+
+
 def validate_global_coverage_product(result: CoverageProduct) -> int:
     """Fail closed unless a structural coverage product is internally coherent."""
 
@@ -295,11 +312,14 @@ def validate_global_coverage_product(result: CoverageProduct) -> int:
         or np.any(ends > times.size)
     ):
         raise ValueError("Global sparse coverage intervals are malformed.")
-    for sparse_index in range(sparse_cells.size):
-        begin = int(offsets[sparse_index])
-        end = int(offsets[sparse_index + 1])
-        if end - begin > 1 and np.any(starts[begin + 1 : end] <= ends[begin : end - 1]):
-            raise ValueError("Global sparse coverage intervals must be disjoint and maximal per cell.")
+    # Offsets are now known to be bounded by starts.size. Ignore adjacency
+    # across cell boundaries, even for touching or overlapping time windows.
+    offsets = offsets.astype(np.intp, copy=False)
+    overlap = starts[1:] <= ends[:-1]
+    overlap[offsets[1:-1] - 1] = False
+    if np.any(overlap):
+        raise ValueError("Global sparse coverage intervals must be disjoint and maximal per cell.")
+    del overlap
     expected_interval_counts = np.zeros(npix, dtype=np.int64)
     expected_interval_counts[sparse_cells] = np.diff(offsets)
     if not np.array_equal(metrics.interval_count, expected_interval_counts):
@@ -321,28 +341,26 @@ def validate_global_coverage_product(result: CoverageProduct) -> int:
     expected_suffix = np.full(npix, times[-1] - times[0])
     expected_start_censored = np.zeros(npix, dtype=bool)
     expected_end_censored = np.zeros(npix, dtype=bool)
-    for sparse_index, cell_value in enumerate(sparse_cells):
-        cell = int(cell_value)
-        begin = int(offsets[sparse_index])
-        end = int(offsets[sparse_index + 1])
-        cell_starts = starts[begin:end].astype(np.int64, copy=False)
-        cell_ends = ends[begin:end].astype(np.int64, copy=False)
+    for rows, indices in _interval_batches(offsets):
+        cells = sparse_cells[rows]
+        cell_starts = starts[indices].astype(np.int64, copy=False)
+        cell_ends = ends[indices].astype(np.int64, copy=False)
+        # Keep each original contiguous sum in interval order. A cumulative
+        # sum across cells or reduceat can change the dwell rounding.
         dwell_ends = np.minimum(cell_ends, times.size - 1)
-        expected_dwell[cell] = float(np.sum(times[dwell_ends] - times[cell_starts]))
-        expected_start_censored[cell] = bool(cell_starts[0] == 0)
-        expected_end_censored[cell] = bool(cell_ends[-1] == times.size)
-        expected_acquisitions[cell] = cell_starts.size - int(expected_start_censored[cell])
-        expected_prefix[cell] = (
-            np.nan if expected_start_censored[cell] else float(times[cell_starts[0]] - times[0])
+        expected_dwell[cells] = np.sum(times[dwell_ends] - times[cell_starts], axis=1)
+        first = cell_starts[:, 0]
+        last = cell_ends[:, -1]
+        expected_start_censored[cells] = first == 0
+        expected_end_censored[cells] = last == times.size
+        expected_acquisitions[cells] = cell_starts.shape[1] - (first == 0)
+        expected_prefix[cells] = np.where(first == 0, np.nan, times[first] - times[0])
+        expected_suffix[cells] = np.where(
+            last == times.size, np.nan, times[-1] - times[dwell_ends[:, -1]]
         )
-        expected_suffix[cell] = (
-            np.nan
-            if expected_end_censored[cell]
-            else float(times[-1] - times[cell_ends[-1]])
-        )
-        if cell_starts.size > 1:
-            expected_revisit[cell] = float(
-                np.max(times[cell_starts[1:]] - times[cell_ends[:-1]])
+        if cell_starts.shape[1] > 1:
+            expected_revisit[cells] = np.max(
+                times[cell_starts[:, 1:]] - times[cell_ends[:, :-1]], axis=1
             )
     # Sample-by-sample sums and interval endpoint differences can round
     # differently. Bound that error only for dwell, keeping zero dwell exact.
@@ -377,22 +395,18 @@ def _subset_metrics(metrics: CoverageCellMetrics, cells: np.ndarray) -> Coverage
         raise ValueError("Global sparse intervals are inconsistent with the per-cell metrics.")
 
     interval_counts = counts[counts > 0]
-    if covered_cells.size and not np.array_equal(
-        np.diff(source_sparse.interval_offset)[positions],
-        interval_counts,
-    ):
+    source_offsets = np.asarray(source_sparse.interval_offset)
+    begins = source_offsets[positions].astype(np.int64, copy=False)
+    stops = source_offsets[positions + 1].astype(np.int64, copy=False)
+    if not np.array_equal(stops - begins, interval_counts):
         raise ValueError("Global sparse interval offsets are inconsistent with the per-cell metrics.")
     offsets = np.zeros(covered_cells.size + 1, dtype=np.int64)
     offsets[1:] = np.cumsum(interval_counts, dtype=np.int64)
-    start_parts: list[np.ndarray] = []
-    end_parts: list[np.ndarray] = []
-    for position in positions:
-        start = int(source_sparse.interval_offset[position])
-        stop = int(source_sparse.interval_offset[position + 1])
-        start_parts.append(source_sparse.start_sample_index[start:stop])
-        end_parts.append(source_sparse.end_sample_index_exclusive[start:stop])
-    starts = np.concatenate(start_parts) if start_parts else np.empty(0, dtype=np.int64)
-    ends = np.concatenate(end_parts) if end_parts else np.empty(0, dtype=np.int64)
+    # Translate each output run to its source run, preserving interval order.
+    source_rows = np.repeat(begins - offsets[:-1], interval_counts)
+    source_rows += np.arange(offsets[-1], dtype=np.int64)
+    starts = np.asarray(source_sparse.start_sample_index)[source_rows]
+    ends = np.asarray(source_sparse.end_sample_index_exclusive)[source_rows]
     sparse = SparseCoverageIntervals(
         cell_index=np.asarray(covered_cells, dtype="<i8"),
         interval_offset=np.asarray(offsets, dtype="<i8"),
@@ -430,8 +444,9 @@ def _region_summary(
     cell_count = int(metrics.cell_index.size)
     cell_area = WGS84_SURFACE_AREA_KM2 / healpix_npix(result.config.order)
     fraction = covered_count.astype(float) / cell_count
-    duration = float(result.times_s[-1] - result.times_s[0])
-    time_weighted = float(np.dot(fraction[:-1], np.diff(result.times_s)) / duration)
+    times = np.asarray(result.times_s, dtype=float)
+    duration = float(times[-1] - times[0])
+    time_weighted = float(np.dot(fraction[:-1], np.diff(times)) / duration)
     ever_covered = metrics.interval_count > 0
     finite_revisit = np.isfinite(metrics.max_complete_revisit_gap_s)
     revisit = metrics.max_complete_revisit_gap_s[finite_revisit]

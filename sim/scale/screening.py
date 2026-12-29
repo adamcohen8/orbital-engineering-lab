@@ -12,7 +12,7 @@ from typing import Any
 from sim.scale._output import staged_sqlite_store
 from sim.scale.planner import (
     ScalePlannerConfig,
-    _expected_propagation_windows,
+    _planned_propagation_windows,
     enforce_scale_planner_limits,
     load_scale_planner_config,
     resolve_selected_object_ids,
@@ -51,7 +51,7 @@ def _run_pair_screening(cfg: ScalePlannerConfig, *, store_path: Path) -> dict[st
     products = load_matching_current_propagation_products(
         cfg.store_path,
         object_ids=resolve_selected_object_ids(cfg),
-        windows=_expected_propagation_windows(cfg),
+        windows=_planned_propagation_windows(cfg),
         model=cfg.propagation_model,
         backend=cfg.propagation_backend,
         output_frame=cfg.output_frame,
@@ -61,7 +61,10 @@ def _run_pair_screening(cfg: ScalePlannerConfig, *, store_path: Path) -> dict[st
     candidate_pool.sort(key=lambda item: (item.miss_distance_km, item.relative_speed_km_s, item.candidate_id))
     candidates = candidate_pool[: cfg.promotion_limit] if cfg.promotion_limit else []
     windows = _apply_promotion_limit_to_windows(windows, candidates=candidates)
-    write_summary = write_screening_results(cfg.store_path, windows=windows, candidates=candidates)
+    write_summary = write_screening_results(
+        cfg.store_path, windows=windows, candidates=candidates,
+        current_product_ids=frozenset(p.propagation_product_id for p in products),
+    )
     result = {
         "schema_version": 1,
         "status": "completed",
@@ -103,6 +106,14 @@ def _run_pair_screening(cfg: ScalePlannerConfig, *, store_path: Path) -> dict[st
     return result
 
 
+def _pair_discovery(cfg: ScalePlannerConfig):
+    if cfg.screening_numeric_backend == "rust":
+        from sim.scale.rust_screening import rust_spatial_candidate_pairs
+
+        return rust_spatial_candidate_pairs
+    return _spatial_candidate_pairs
+
+
 def build_pair_screening_results(
     cfg: ScalePlannerConfig,
     *,
@@ -110,12 +121,7 @@ def build_pair_screening_results(
 ) -> tuple[list[ScreeningWindowRecord], list[ConjunctionCandidateRecord]]:
     windows: list[ScreeningWindowRecord] = []
     candidates: list[ConjunctionCandidateRecord] = []
-    if cfg.screening_numeric_backend == "rust":
-        from sim.scale.rust_screening import rust_spatial_candidate_pairs
-
-        discover = rust_spatial_candidate_pairs
-    else:
-        discover = _spatial_candidate_pairs
+    discover = _pair_discovery(cfg)
     for _, window_products in sorted(_products_by_common_window(products).items()):
         samples_by_product = load_product_samples_by_id(
             cfg.store_path,
@@ -190,6 +196,7 @@ def _screen_product_pair(
 ) -> tuple[ScreeningWindowRecord, ConjunctionCandidateRecord | None] | None:
     # Spatial discovery already resolved the minimum and its tie order.
     best = precomputed_best
+    outside_squared_threshold = False
     if best is None:
         sample_cache = samples_by_product if samples_by_product is not None else {}
         left_samples = sample_cache.get(left.propagation_product_id)
@@ -200,6 +207,26 @@ def _screen_product_pair(
         if right_samples is None:
             right_samples = load_product_samples(cfg.store_path, propagation_product_id=right.propagation_product_id)
             sample_cache[right.propagation_product_id] = right_samples
+        if cfg.screening_distance_comparison == "squared_distance":
+            # A rounded sqrt can change both the threshold decision and
+            # which sample wins. Reuse catalog discovery for the same pair.
+            hits = _pair_discovery(cfg)(
+                [left, right],
+                samples_by_product={
+                    left.propagation_product_id: left_samples,
+                    right.propagation_product_id: right_samples,
+                },
+                distance_threshold_km=cfg.distance_threshold_km,
+                distance_comparison=cfg.screening_distance_comparison,
+            )
+            if hits:
+                best = hits[0][2]
+            else:
+                # Recompute needs a window even for a rejected pair so its
+                # prior candidate can be superseded. Keep its range for
+                # diagnostics without promoting a rounded threshold tie.
+                outside_squared_threshold = True
+    if best is None:
         index_cache = sample_indices_by_product if sample_indices_by_product is not None else {}
         right_by_index = index_cache.get(right.propagation_product_id)
         if right_by_index is None:
@@ -239,7 +266,7 @@ def _screen_product_pair(
         digest_payload["distance_comparison"] = cfg.screening_distance_comparison
     digest = _digest(digest_payload)
     min_distance_km, min_time_jd_utc, relative_speed_km_s = best
-    under_threshold = min_distance_km <= cfg.distance_threshold_km
+    under_threshold = not outside_squared_threshold and min_distance_km <= cfg.distance_threshold_km
     window = ScreeningWindowRecord(
         screening_window_id=f"screen:{digest}",
         screening_run_id=f"screen_run:{cfg.name}",

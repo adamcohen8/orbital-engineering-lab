@@ -125,10 +125,12 @@ class RocketState:
     gear_rebound_time_s: float | None = None
 
     resource_state: dict[str, Any] | None = None
+    launch_time_s: float | None = None
 
     def copy(self) -> RocketState:
         return RocketState(
             t_s=float(self.t_s),
+            launch_time_s=self.launch_time_s,
             position_eci_km=self.position_eci_km.copy(),
             velocity_eci_km_s=self.velocity_eci_km_s.copy(),
             attitude_quat_bn=self.attitude_quat_bn.copy(),

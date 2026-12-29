@@ -39,6 +39,25 @@ def test_invalid_gravity_conventions_are_never_qualified(raw):
     assert not value["compatible"] and not value["parsed"]
 
 
+def test_comment_coefficients_cannot_complete_an_acquired_gravity_model(tmp_path):
+    from sim.dynamics.orbit.spherical_harmonics import load_icgem_gfc_terms
+
+    raw = b"gfc 2 0 -4.8e-4 0\n  BEGIN_OF_HEAD =====\n" + GRAVITY.replace(
+        b"gfc 2 0 -4.84165143790815e-4 0", b"gfc 2 1 1e-6 0"
+    )
+    svc, artifact = registered(tmp_path, raw, "gravity", "icgem")
+    terms = load_icgem_gfc_terms(tmp_path / "source", 2, 1)
+    assert [(term.n, term.m) for term in terms] == [(2, 1)]
+    with pytest.raises(AcquisitionError, match="missing coefficients"):
+        svc.check(artifact["artifact_id"], gravity_requirements(order=1))
+
+
+def test_gravity_comments_do_not_override_the_actual_header():
+    raw = b"norm unnormalized\ngfct reduced to static terms\nbegin_of_head\n" + GRAVITY
+    expected = inspect_bytes(GRAVITY, kind="gravity", format="icgem")
+    assert inspect_bytes(raw, kind="gravity", format="icgem") == expected
+
+
 def test_temporal_terms_are_preserved_as_a_blocking_finding(tmp_path):
     svc, artifact = registered(tmp_path, GRAVITY + b"gfct 2 0 1 0\n", "gravity", "icgem")
     assert artifact["inspection"]["temporal_terms"] == ["gfct"]
@@ -88,6 +107,9 @@ def test_eop_units_and_equinox_fields_survive_the_existing_runtime_reader(tmp_pa
     path = tmp_path / "eop.txt"
     path.write_bytes(encode_eop_all(series))
     grid, xp, yp, dut1, dat = _load_eop_table(str(path))
+    headers = [line for line in path.read_text().splitlines() if line.startswith("NUM_")]
+    assert headers == ["NUM_OBSERVED_POINTS 4", "NUM_PREDICTED_POINTS 1"]
+    np.testing.assert_array_equal(grid, [row.mjd_utc for row in series.records])
     assert grid[0] == 60319 and xp[0] == .1 and yp[0] == .2 and dut1[0] == .03 and dat[0] == 37
     from sim.dynamics.orbit.frames import _interp_eop_nutation
     dpsi, deps = _interp_eop_nutation(60319, str(path))
@@ -110,6 +132,28 @@ def test_eop_coverage_includes_interpolation_neighbors_and_rejects_gaps(tmp_path
     lines = eop().decode().splitlines()
     gap = inspect_bytes(("\n".join(lines[:2] + lines[3:]) + "\n").encode(), kind="eop", format="celestrak-eop-csv")
     assert gap["gaps_after"] and not gap["compatible"]
+
+
+def test_fractional_day_eop_checks_actual_interpolation_neighbors(tmp_path):
+    raw = (
+        b"MJD,xp,yp,UT1-UTC,quality\n"
+        b"60318.5,0.1,0.2,0.1,predicted\n"
+        b"60319.5,0.1,0.2,0.1,observed\n"
+        b"60320.5,0.1,0.2,0.1,observed\n"
+        b"60321.5,0.1,0.2,0.1,predicted\n"
+    )
+    svc, artifact = registered(tmp_path, raw, "eop", "c04_csv")
+    for start, stop in [
+        ("2024-01-10T00:00:00Z", "2024-01-10T12:00:00Z"),
+        ("2024-01-11T12:00:00Z", "2024-01-12T00:00:00Z"),
+    ]:
+        requirements = environmental_requirements("frame-time", start=start, stop=stop)
+        with pytest.raises(AcquisitionError) as error:
+            svc.check(artifact["artifact_id"], requirements)
+        assert error.value.code == "PREDICTED_DATA"
+        assert svc.check(artifact["artifact_id"], dict(requirements, allow_predictions=True))["compatible"]
+    observed = environmental_requirements("frame-time", start="2024-01-10T12:00:00Z", stop="2024-01-11T12:00:00Z")
+    assert svc.check(artifact["artifact_id"], observed)["compatible"]
 
 
 def test_eop_csv_not_mistaken_for_c04_units():
@@ -156,3 +200,65 @@ def test_weather_materialization_preserves_parent_and_selects_required_history(t
 def test_historical_coverage_is_not_rejected_due_to_current_date(tmp_path):
     svc, artifact = registered(tmp_path, weather(), "space-weather", "celestrak-weather-csv")
     assert svc.check(artifact["artifact_id"], environmental_requirements("nrlmsise00"))["compatible"]
+
+
+@pytest.mark.parametrize("consumer", ["nrlmsise00", "msis86"])
+@pytest.mark.parametrize("flux", [b",142,", b",153,"])
+def test_weather_preflight_rejects_zero_flux_consumed_at_runtime(tmp_path, consumer, flux):
+    # Jan 10 consumes Jan 9 observed flux and Jan 10 centered adjusted flux.
+    raw = weather().replace(flux, b",0,")
+    svc, artifact = registered(tmp_path, raw, "space-weather", "celestrak-weather-csv")
+    with pytest.raises(AcquisitionError, match="must be positive"):
+        svc.check(artifact["artifact_id"], environmental_requirements(consumer))
+
+
+@pytest.mark.parametrize("consumer", ["nrlmsise00", "msis86"])
+def test_weather_materialization_parses_one_snapshot_and_preserves_bytes(consumer, monkeypatch):
+    from sim.data_acquisition import compatibility
+    from sim.dynamics.orbit import space_weather_data
+
+    receipt = {"kind": "space-weather", "format": "celestrak-weather-csv", "provider": "local"}
+    requirements = environmental_requirements(consumer)
+    calls = []
+
+    def observe(text):
+        calls.append(text)
+        return parse_celestrak_weather(text)
+
+    monkeypatch.setattr(space_weather_data, "parse_celestrak_weather", observe)
+    for raw in (weather(), weather().replace(b",142,", b",123.25,")):
+        expected = encode_msis_table(parse_celestrak_weather(raw.decode())[:4])
+        assert compatibility.consumer_bytes(raw, receipt, requirements) == (expected, "msis-sw")
+        assert calls == [raw.decode()]
+        calls.clear()
+        result = compatibility.check(raw, receipt, requirements)
+        assert calls == [raw.decode()]
+        assert result == {
+            "compatible": True, "requirements": requirements,
+            "inspection": inspect_bytes(raw, kind=receipt["kind"], format=receipt["format"]),
+        }
+        calls.clear()
+
+
+def test_weather_materialization_checks_rows_outside_selected_interval():
+    from sim.data_acquisition.compatibility import consumer_bytes
+
+    receipt = {"kind": "space-weather", "format": "celestrak-weather-csv", "provider": "local"}
+    raw = weather().replace(b"2024-01-13", b"invalid-day")
+    with pytest.raises(AcquisitionError) as error:
+        consumer_bytes(raw, receipt, environmental_requirements("nrlmsise00"))
+    assert error.value.code == "INCOMPATIBLE_DATA"
+    assert "invalid-day" not in str(error.value)
+
+
+@pytest.mark.parametrize("owner", ["inspect_bytes", "check"])
+def test_weather_materialization_retains_validation_hooks(owner, monkeypatch):
+    from sim.data_acquisition import compatibility
+
+    def reject(*args, **kwargs):
+        raise AcquisitionError("INCOMPATIBLE_DATA", "Rejected by validation hook")
+
+    monkeypatch.setattr(compatibility, owner, reject)
+    receipt = {"kind": "space-weather", "format": "celestrak-weather-csv", "provider": "local"}
+    with pytest.raises(AcquisitionError, match="Rejected by validation hook"):
+        compatibility.consumer_bytes(weather(), receipt, environmental_requirements("msis86"))

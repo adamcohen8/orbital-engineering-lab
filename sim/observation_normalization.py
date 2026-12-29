@@ -14,6 +14,8 @@ from typing import Any
 
 import numpy as np
 
+from functools import partial as _partial
+from sim.estimation import covariance as _covariance
 from sim.estimation.covariance import validate_covariance
 from sim.ingestion import MissionInputPacket, ingest_state_vector
 from sim.data_io.common import read_text, strict_json
@@ -64,6 +66,8 @@ def _normalize_observations(
     has_velocity = False
     previous_time: float | None = None
     seen_ids: set[str] = set()
+    previous = []
+    cached_normalizer = _partial(_normalize_row_uncertainty, previous=previous)
     for idx, (row, (jd, raw_time)) in enumerate(zip(raw_rows, epochs, strict=True)):
         anchored_time_s = None if jd is None else time_anchor_s + (jd - float(jd_anchor)) * _JD_TO_S
         time_s = raw_time * time_scale if raw_time is not None else anchored_time_s
@@ -90,7 +94,9 @@ def _normalize_observations(
             raise ValueError(f"observation {idx} time_s and jd_utc are inconsistent with the packet time anchor.")
         if previous_time is not None and time_s < previous_time:
             raise ValueError("observation times must be nondecreasing.")
-        if previous_time is not None and time_s == previous_time and row.get("observation_id") is None:
+        if previous_time is not None and time_s == previous_time and (
+            raw_rows[idx - 1].get("observation_id") is None or row.get("observation_id") is None
+        ):
             raise ValueError("repeated observation epochs require explicit, unique observation_id values.")
         previous_time = time_s
         observation_id = str(row.get("observation_id", f"{object_id}:observation:{idx:06d}") or "").strip()
@@ -163,7 +169,13 @@ def _normalize_observations(
                     raise ValueError(f"observation {idx} velocity sigma must be positive.")
                 item["velocity_sigma_km_s"] = float(velocity_sigma)
         item["measurement_type"] = "eci_position_velocity" if velocity is not None else "eci_position"
-        item["uncertainty"] = _normalize_observation_uncertainty(
+        # Copy and coercion hooks can change a row's normalizer.
+        normalize_uncertainty = _normalize_observation_uncertainty
+        if normalize_uncertainty is _DEFAULT_UNCERTAINTY:
+            normalize_uncertainty = cached_normalizer
+        else:
+            previous.clear()
+        item["uncertainty"] = normalize_uncertainty(
             row,
             observation_index=idx,
             has_velocity=velocity is not None,
@@ -226,18 +238,56 @@ def _normalize_observation_uncertainty(
     position_covariance_scale: float,
     velocity_covariance_scale: float,
 ) -> dict[str, Any]:
+    return _normalize_row_uncertainty(
+        row, observation_index=observation_index, has_velocity=has_velocity,
+        position_sigma_km=position_sigma_km, velocity_sigma_km_s=velocity_sigma_km_s,
+        position_covariance_scale=position_covariance_scale,
+        velocity_covariance_scale=velocity_covariance_scale, previous=None,
+    )
+
+
+def _ordinary_covariance_range(covariance: np.ndarray) -> bool:
+    # Keep room for products and quotients while normalizing covariance.
+    lower = float(np.finfo(float).tiny) ** 0.25
+    upper = 1.0 / lower
+    return all(value == 0.0 or lower <= abs(value) <= upper for value in covariance.flat)
+
+
+_DEFAULT_UNCERTAINTY = _normalize_observation_uncertainty
+_DEFAULT_COVARIANCE = validate_covariance
+_DEFAULT_NORMALIZED_COVARIANCE = _covariance._validate_normalized_covariance
+
+
+def _normalize_row_uncertainty(
+    row: Mapping[str, Any],
+    *,
+    previous: list[tuple[tuple[int, ...], bytes]] | None,
+    observation_index: int,
+    has_velocity: bool,
+    position_sigma_km: float | None,
+    velocity_sigma_km_s: float | None,
+    position_covariance_scale: float,
+    velocity_covariance_scale: float,
+) -> dict[str, Any]:
     components = ["x_km", "y_km", "z_km"]
     if has_velocity:
         components.extend(["vx_km_s", "vy_km_s", "vz_km_s"])
     raw_uncertainty = dict(row.get("uncertainty", {}) or {})
-    raw_covariance = row.get(
-        "covariance",
-        row.get(
-            "covariance_matrix",
-            raw_uncertainty.get("matrix") if raw_uncertainty.get("representation") == "covariance" else None,
-        ),
-    )
+    raw_covariance = row.get("covariance")
+    if raw_covariance is None:
+        raw_covariance = row.get("covariance_matrix")
+    if raw_covariance is None:
+        raw_covariance = raw_uncertainty.get("matrix")
+    representation = raw_uncertainty.get("representation")
+    if representation == "covariance" and raw_covariance is None:
+        raise ValueError(f"observation {observation_index} covariance requires a matrix.")
     if raw_covariance is not None:
+        if raw_uncertainty.get("matrix") is not None and representation not in (None, "covariance"):
+            raise ValueError(f"observation {observation_index} uncertainty matrix requires covariance representation.")
+        # Whitening uses the canonical position/PV order. Never relabel a
+        # differently ordered matrix without also permuting both of its axes.
+        if "components" in raw_uncertainty and _observation_jsonable(raw_uncertainty["components"]) != components:
+            raise ValueError(f"observation {observation_index} covariance components must be ordered as {components}.")
         expected = len(components)
         try:
             candidate = np.asarray(raw_covariance)
@@ -253,22 +303,49 @@ def _normalize_observation_uncertainty(
             covariance = np.asarray(candidate, dtype=float)
         except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"observation {observation_index} covariance must be numeric.") from exc
-        if not np.all(np.isfinite(covariance)):
-            raise ValueError(f"observation {observation_index} covariance must be finite.")
-        if not np.allclose(covariance, covariance.T, rtol=1.0e-10, atol=1.0e-14):
-            raise ValueError(f"observation {observation_index} covariance must be symmetric.")
-        try:
-            validate_covariance(covariance, expected, name=f"observation {observation_index} covariance")
-        except ValueError as exc:
-            raise ValueError(
-                f"observation {observation_index} covariance must be symmetric and positive semidefinite."
-            ) from exc
+        # Reuse only a successful validation of identical float64 bytes in
+        # this packet. Shape, type, unit conversion, provenance and scalar
+        # consistency checks still run for every row. Keep exceptional scales
+        # on the ordinary path to preserve floating-point warnings.
+        key = None
+        if previous is not None:
+            if (validate_covariance is _DEFAULT_COVARIANCE
+                    and _covariance._validate_normalized_covariance is _DEFAULT_NORMALIZED_COVARIANCE):
+                key = (covariance.shape, covariance.tobytes())
+            else:
+                previous.clear()
+        if not previous or key != previous[0]:
+            if not np.all(np.isfinite(covariance)):
+                raise ValueError(f"observation {observation_index} covariance must be finite.")
+            if not np.allclose(covariance, covariance.T, rtol=1.0e-10, atol=1.0e-14):
+                raise ValueError(f"observation {observation_index} covariance must be symmetric.")
+            try:
+                validate_covariance(covariance, expected, name=f"observation {observation_index} covariance")
+            except ValueError as exc:
+                raise ValueError(
+                    f"observation {observation_index} covariance must be symmetric and positive semidefinite."
+                ) from exc
+            if key is not None and _ordinary_covariance_range(covariance):
+                previous[:] = [key]
         component_scales = np.asarray(
             [position_covariance_scale] * 3
             + ([velocity_covariance_scale] * 3 if has_velocity else []),
             dtype=float,
         )
         covariance = covariance * np.outer(component_scales, component_scales)
+        if raw_uncertainty.get("source") == "scalar_sigmas":
+            # A generated matrix and its scalar inputs describe the same
+            # noise. Estimators consume the matrix first, so reject stale
+            # values instead of letting the two declarations disagree.
+            diagonal = covariance.diagonal()
+            if np.count_nonzero(covariance) != np.count_nonzero(diagonal):
+                raise ValueError(f"observation {observation_index} scalar_sigmas covariance must be diagonal.")
+            for axis, variance in enumerate(diagonal):
+                sigma = position_sigma_km if axis < 3 else velocity_sigma_km_s
+                if sigma is not None and (
+                    variance == 0.0 or not math.isclose(variance, sigma * sigma, rel_tol=1.0e-12)
+                ):
+                    raise ValueError(f"observation {observation_index} covariance conflicts with scalar_sigmas.")
         return {
             "representation": "covariance",
             "components": components,
@@ -281,7 +358,10 @@ def _normalize_observation_uncertainty(
     if has_velocity and velocity_sigma_km_s is not None:
         sigmas.extend([float(velocity_sigma_km_s)] * 3)
     if len(sigmas) == len(components):
-        covariance = np.diag(np.square(np.asarray(sigmas, dtype=float)))
+        variances = [sigma * sigma for sigma in sigmas]
+        if any(not math.isfinite(value) or value == 0.0 for value in variances):
+            raise ValueError(f"observation {observation_index} scalar sigmas must yield finite positive variances.")
+        covariance = np.diag(variances)
         return {
             "representation": "covariance",
             "components": components,
@@ -433,6 +513,13 @@ def _residual_samples(
     return rows
 
 
+def _observation_metadata_snapshot(packet: ObservationPacket) -> dict[str, Any]:
+    """Keep the packet export's copy hooks and aliases without copying every row."""
+    metadata = dict(packet.data)
+    metadata.pop("observations", None)
+    return deepcopy(metadata)
+
+
 def _state_estimate_packet(
     *,
     object_id: str,
@@ -454,16 +541,20 @@ def _state_estimate_packet(
     ).to_dict()
     obj = packet["objects"][object_id]
     obj["state_type"] = "estimated_state_vector"
+    # These were separate packet exports. Keep the snapshots independent
+    # because Python metadata extensions may implement __deepcopy__.
     obj["state_estimate"] = {
         "method": method,
         "covariance_6x6": np.array(covariance, dtype=float).tolist(),
         "diagnostics": deepcopy(dict(diagnostics)),
-        "source_observation_summary": deepcopy(dict(source_packet.to_dict().get("summary", {}) or {})),
+        "source_observation_summary": deepcopy(
+            dict(_observation_metadata_snapshot(source_packet).get("summary", {}) or {})
+        ),
     }
     packet["source"] = {
         "type": "state_estimate",
         "method": method,
-        "observation_source": deepcopy(dict(source_packet.to_dict().get("source", {}) or {})),
+        "observation_source": deepcopy(dict(_observation_metadata_snapshot(source_packet).get("source", {}) or {})),
     }
     warning_list = list(packet.get("warnings", []) or [])
     warning_list.extend(str(item) for item in warnings)
@@ -666,26 +757,37 @@ def _print_observation_inspection(summary: Mapping[str, Any]) -> None:
 
 def observation_packet_from_dict(data: Mapping[str, Any]) -> ObservationPacket:
     packet = deepcopy(dict(data))
-    if int(packet.get("packet_version", 0) or 0) != OBSERVATION_PACKET_VERSION:
-        raise ValueError(f"unsupported observation packet version: {packet.get('packet_version')!r}")
+    packet_version = packet.get("packet_version")
+    if type(packet_version) is not int or packet_version != OBSERVATION_PACKET_VERSION:
+        raise ValueError(f"unsupported observation packet version: {packet_version!r}")
     if str(packet.get("kind", "") or "") != "oel.observation_packet":
         raise ValueError("observation packet kind must be 'oel.observation_packet'.")
-    schema_version = int(packet.get("observation_schema_version", OBSERVATION_SCHEMA_VERSION) or 0)
-    if schema_version != OBSERVATION_SCHEMA_VERSION:
-        raise ValueError(f"unsupported observation schema version: {schema_version!r}")
+    for schema_version in (
+        packet.get("observation_schema_version", OBSERVATION_SCHEMA_VERSION),
+        dict(packet.get("observation_contract", {}) or {}).get("schema_version", OBSERVATION_SCHEMA_VERSION),
+    ):
+        if type(schema_version) is not int or schema_version != OBSERVATION_SCHEMA_VERSION:
+            raise ValueError(f"unsupported observation schema version: {schema_version!r}")
     observations = packet.get("observations", [])
     if not isinstance(observations, list):
         raise ValueError("observation packet observations must be a list.")
     object_id = _clean_id(str(packet.get("object_id", "") or ""), "object_id")
-    normalized_units = dict(packet.get("normalized_units", {}) or {})
-    expected_units = {"position": "km", "velocity": "km/s", "time": "s"}
-    for name, expected in expected_units.items():
-        actual = str(normalized_units.get(name, expected) or expected).strip().lower()
-        if actual != expected:
-            raise ValueError(
-                f"normalized observation packet unit {name!r} must be {expected!r}, not {actual!r}."
-            )
     existing_contract = dict(packet.get("observation_contract", {}) or {})
+    # A legacy packet may name its inertial source at the top level. A
+    # normalized packet distinguishes that source from the ECI output.
+    if existing_contract:
+        for declaration in (packet, existing_contract):
+            if str(declaration.get("frame", "ECI")).strip().upper() != "ECI":
+                raise ValueError("normalized observation packet frame must be 'ECI'.")
+    expected_units = {"position": "km", "velocity": "km/s", "time": "s"}
+    for declaration in (packet, existing_contract):
+        normalized_units = dict(declaration.get("normalized_units", {}) or {})
+        for name, expected in expected_units.items():
+            actual = str(normalized_units.get(name, expected)).strip().lower()
+            if actual != expected:
+                raise ValueError(
+                    f"normalized observation packet unit {name!r} must be {expected!r}, not {actual!r}."
+                )
     source_frame = _packet_inertial_frame_key(
         str(existing_contract.get("source_frame", packet.get("frame", "eci")) or "eci")
     )
@@ -699,6 +801,11 @@ def observation_packet_from_dict(data: Mapping[str, Any]) -> ObservationPacket:
         default_position_sigma_km=None,
         default_velocity_sigma_km_s=None,
     )
+    if (
+        "time_system" in existing_contract
+        and str(existing_contract["time_system"]).strip().lower() != rows[0]["time_system"]
+    ):
+        raise ValueError("observation contract time_system does not match the observation epochs.")
     packet["observations"] = rows
     packet["observation_schema_version"] = OBSERVATION_SCHEMA_VERSION
     packet["frame"] = "ECI"

@@ -682,6 +682,20 @@ class TestPluginValidation(unittest.TestCase):
         self.assertIsNone(attitude.control_moment_gyros)
         self.assertIsNone(attitude.wheel_desaturation)
 
+    def test_standalone_wheel_count_follows_torque_limits(self):
+        def errors(torque, **settings):
+            wheels = dict(max_torque_nm=torque, max_momentum_nms=0.2, **settings)
+            specs = {"mass_kg": 200.0, "actuators": {"enabled": True, "attitude": {"reaction_wheels": wheels}}}
+            cfg = scenario_config_from_dict({
+                "target": {"enabled": True, "specs": specs},
+                "simulator": {"duration_s": 20.0, "dt_s": 1.0},
+            })
+            return validate_scenario_plugins(cfg, import_plugins=False)
+
+        self.assertEqual(errors([0.05, 0.05, 0.05]), [])
+        self.assertEqual(errors(0.05, wheel_axes_body=[[1, 0, 0]]), [])
+        self.assertTrue(any("wheel_axes_body" in error for error in errors(0.05)))
+
     def test_redundant_reaction_wheel_configuration_passes_validation(self):
         cfg = scenario_config_from_dict(
             {

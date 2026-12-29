@@ -42,6 +42,13 @@ def verify_observation(row, inertial_frame=None):
     kind = row["kind"]
     if kind in ("pv", "optical") and "units" in row and list(row["units"]) != components(row)[1]:
         raise ValueError("Observable units disagree with the declared component order")
+    if kind == "optical":
+        observer = np.asarray(row.get("observer_eci_km"), dtype=float)
+        if observer.shape != (3,) or not np.isfinite(observer).all():
+            raise ValueError("optical observer_eci_km must contain three finite values")
+        angles = np.asarray([row.get("ra_deg"), row.get("dec_deg")], dtype=float)
+        if angles.shape != (2,) or not np.isfinite(angles).all() or not -90.0 <= angles[1] <= 90.0:
+            raise ValueError("Optical RA/Dec values must be finite and declination must be within [-90, 90].")
     if kind == "radio":
         from sim.estimation.radiometric import validate_radio
 

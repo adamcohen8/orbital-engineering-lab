@@ -80,8 +80,35 @@ def test_pilot_modes_and_restore(mode):
     rust.restore(checkpoint)
     assert canonical_json_bytes(rust.step(current)) == canonical_json_bytes(expected)
     assert rust._navigator.numeric_backend == "rust"
+    assert rust._navigator._attitude.numeric_backend == "rust"
+    assert python._navigator.numeric_backend == "python"
     with pytest.raises(ValueError, match="implementation"):
         rust.restore(python.snapshot())
+
+
+@pytest.mark.parametrize("options", [{}, {"numeric_backend": "rust"}])
+def test_native_orbit_stack_preserves_relative_observation_kernel_on_restore(options):
+    from dataclasses import fields
+
+    from sim.flight_software.reference_stacks import OrbitReferenceStackConfig
+    from sim.flight_software.rust_game_backend import RustOrbitNavigator
+    from sim.flight_software.rust_game_stacks import RustOrbitReferenceFlightSoftwareStack
+    from sim.tests.fsw_v2_orbit_helpers import relative_event
+
+    base = rpo_config(TranslationMode.STATIONKEEPING)
+    config = OrbitReferenceStackConfig(**{field.name: getattr(base, field.name) for field in fields(base)})
+    stack = RustOrbitReferenceFlightSoftwareStack(config, **options)
+    stack.boot(boot_event())
+    checkpoint = stack.snapshot()
+    observation = relative_event(0, 1, los=(2 / 7, 3 / 7, -6 / 7), angular_rate_rad_s=(0.01, -0.05, 0.03))
+    current = batch(1, ideal_event(0, 1), observation)
+    stack.step(current)
+    expected = stack.snapshot()
+
+    stack.restore(checkpoint)
+    assert isinstance(stack._navigator, RustOrbitNavigator)
+    stack.step(current)
+    assert stack.snapshot() == expected
 
 
 @pytest.mark.parametrize("mode", tuple(RpoReferenceFlightSoftwareStack.supported_primary_modes))
@@ -105,6 +132,7 @@ def test_rpo_modes_faults_and_restore(mode):
     rust.restore(checkpoint)
     assert canonical_json_bytes(rust.step(current)) == canonical_json_bytes(expected)
     assert type(rust._controller).__name__ == "RustTranslationController"
+    assert rust._navigator._attitude.numeric_backend == "rust"
     faulted = batch(5, ideal_event(5, 5), fault_event(0, 5, "translation"))
     # Both runtimes receive the same fault boundary after equivalent prior state.
     python.step(current)
@@ -162,6 +190,16 @@ def test_transfer_all_phases_parity(maximum):
         )
         assert_parity(expected.mode_flags, actual.mode_flags)
         assert_parity(python.snapshot_state(), rust.snapshot_state())
+
+
+def test_transfer_offset_hold_drift_is_compensated_before_native_clipping():
+    state = np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+    ctrl = RustRICPDTransferController(
+        max_accel_km_s2=1.0e-6, mean_motion_rad_s=0.001, transfer_time_s=4800.0, desired_state_ric=state,
+    )
+    result = ctrl.guide_relative_state(state, np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]), t_s=0.0)
+    assert result.mode_flags["limit_scale"] == pytest.approx(1.0 / 3.0)
+    np.testing.assert_allclose(result.acceleration_eci_km_s2, [-1.0e-6, 0.0, 0.0], atol=1.0e-15)
 
 
 def test_default_explicit_selection_and_missing_wheel(monkeypatch):

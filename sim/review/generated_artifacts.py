@@ -11,6 +11,9 @@ from sim.security.output_writes import current_output_writer, staged_output_file
 if TYPE_CHECKING:
     from sim.review.workspace import ReviewWorkspace
 
+# This directory holds displaced evidence from an in-progress or failed swap.
+LOCAL_REVIEW_PUBLICATION = ".oel-review-publishing"
+
 
 def clear_generated_review_artifacts(review_dir: str | Path) -> None:
     """Remove plots and provenance tied to a review store being replaced."""

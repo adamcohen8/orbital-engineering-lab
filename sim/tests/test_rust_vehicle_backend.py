@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
 
+from sim import rust_attitude_backend, rust_vehicle_backend
 from sim.aero.rocket import RocketAeroConfig, compute_aero_loads, compute_aero_state
 from sim.dynamics.reentry import (
     ReentryConfig,
@@ -255,7 +258,7 @@ def test_collision_geometry_and_impulse_match_reference():
     assert closing == pytest.approx(expected_closing, rel=0.0, abs=2e-15)
 
 
-def test_multi_step_rocket_burnout_and_attitude_dispatch_match() -> None:
+def test_multi_step_rocket_burnout_and_attitude_dispatch_match(monkeypatch) -> None:
     native = _native_or_skip()
     if not hasattr(native, "attitude_propagate_exponential_map"):
         pytest.skip("installed Rust wheel predates the Rust attitude kernel")
@@ -295,7 +298,7 @@ def test_multi_step_rocket_burnout_and_attitude_dispatch_match() -> None:
         tvc_pivot_offset_body_m=np.array([0.0, 1.0, 0.0]),
     )
     python_sim = RocketAscentSimulator(
-        sim_cfg=RocketSimConfig(**common),
+        sim_cfg=RocketSimConfig(**common, numeric_backend="python"),
         vehicle_cfg=vehicle,
         guidance=HoldAttitudeGuidance(throttle=1.0),
     )
@@ -304,14 +307,30 @@ def test_multi_step_rocket_burnout_and_attitude_dispatch_match() -> None:
         vehicle_cfg=vehicle,
         guidance=HoldAttitudeGuidance(throttle=1.0),
     )
+    assert python_sim._propagator.numeric_backend == "python"
     assert rust_sim._propagator.numeric_backend == "rust"
+    burn = Mock(wraps=rust_vehicle_backend.rocket_propellant_step)
+    attitude = Mock(wraps=rust_attitude_backend.propagate_attitude_exponential_map)
+    monkeypatch.setattr(rust_vehicle_backend, "rocket_propellant_step", burn)
+    monkeypatch.setattr(rust_attitude_backend, "propagate_attitude_exponential_map", attitude)
     python_state = python_sim.initial_state()
     rust_state = rust_sim.initial_state()
     separation_steps = 0
     for _ in range(20):
         command = GuidanceCommand(throttle=1.0)
+        burn.reset_mock()
+        attitude.reset_mock()
         python_state = python_sim.step(python_state, command, dt_s=0.25)
+        burn.assert_not_called()
+        attitude.assert_not_called()
         rust_state = rust_sim.step(rust_state, command, dt_s=0.25)
+        attitude.assert_called()
+        if python_state._last_step_thrust_n > 0.0:
+            burn.assert_called()
+        np.testing.assert_allclose(
+            rust_state.stage_prop_remaining_kg, python_state.stage_prop_remaining_kg, rtol=0.0, atol=2e-12
+        )
+        assert rust_state.mass_kg == pytest.approx(python_state.mass_kg, rel=0.0, abs=2e-12)
         np.testing.assert_allclose(rust_state.position_eci_km, python_state.position_eci_km, rtol=0.0, atol=2e-12)
         np.testing.assert_allclose(rust_state.velocity_eci_km_s, python_state.velocity_eci_km_s, rtol=0.0, atol=2e-12)
         np.testing.assert_allclose(rust_state.attitude_quat_bn, python_state.attitude_quat_bn, rtol=0.0, atol=2e-12)
@@ -323,7 +342,7 @@ def test_multi_step_rocket_burnout_and_attitude_dispatch_match() -> None:
     assert separation_steps == 2
     assert rust_state.active_stage_index == 2
     assert np.linalg.norm(rust_state.angular_rate_body_rad_s) > 0.0
-    assert rust_state.mass_kg == pytest.approx(python_state.mass_kg, rel=0.0, abs=2e-12)
+    assert rust_state.mass_kg == pytest.approx(vehicle.payload_mass_kg, rel=0.0, abs=2e-12)
 
 
 def test_multi_step_reentry_heat_history_dispatch_matches() -> None:

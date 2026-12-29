@@ -121,3 +121,134 @@ def test_live_record_index_does_not_walk_ordered_histories():
     assert snapshot == {"resource_loads": [rows[101]]}
     snapshot["resource_loads"][0]["load_id"] = "modified"
     assert rows[101]["load_id"] == "camera"
+
+
+def test_interleaved_resource_snapshots_use_a_bounded_suffix_for_new_endpoints():
+    from sim.spacecraft_resources.artifacts import ResourceRecordIndex, resource_records_snapshot
+
+    class RecentOnly(list):
+        def __iter__(self):
+            raise AssertionError("snapshot walked the entire interleaved ledger")
+
+        def __getitem__(self, key):
+            if isinstance(key, slice):
+                assert key == slice(-3, None)
+            return super().__getitem__(key)
+
+    index = ResourceRecordIndex()
+    field = "resource_link_flows"
+    ledger = RecentOnly()
+    for step in range(1, 101):
+        for owner in ("b", "a"):
+            for t in (step - 0.5, float(step)):
+                row = {"object_id": owner, "time_s": t, "link_id": "panel", "heat_w": -1.0}
+                index.observe_record(field, ledger, row)
+                ledger.append(row)
+    records = {field: ledger}
+    snapshot = index.snapshot({}, records, 100.0)
+    assert snapshot == resource_records_snapshot({field: ledger.copy()}, 100.0)
+    assert [row["object_id"] for row in snapshot[field]] == ["a", "b"]
+
+
+def test_interleaved_resource_snapshots_match_full_scan_across_retention_and_ties():
+    from sim.spacecraft_resources.artifacts import ResourceRecordIndex, resource_records_snapshot
+
+    index = ResourceRecordIndex()
+    field = "resource_loads"
+    records = {field: []}
+
+    def append(t):
+        ledger = records[field]
+        row = {"object_id": "sat", "time_s": t, "load_id": f"load-{len(ledger)}"}
+        index.observe_record(field, ledger, row)
+        ledger.append(row)
+
+    def check():
+        for target in (1.0, 2.0, 2.5, 3.0, 4.0, 4.5):
+            for tolerance in (0.0, 1e-9, 0.5, 1.0):
+                assert index.snapshot({}, records, target, tolerance=tolerance) == (
+                    resource_records_snapshot(records, target, tolerance=tolerance)
+                )
+
+    for t in (2.0, 1.0, 2.0, 3.0, 1.0, 3.0, 2.5):
+        append(t)
+        check()
+    records[field] = [row for row in records[field] if row["time_s"] >= 2.5]
+    check()
+    append(3.0)
+    append(4.0)
+    check()
+    records[field].clear()
+    for t in (1.0, 2.0, 1.0, 3.0):
+        append(t)
+        check()
+
+
+def _ledger_owner():
+    from types import SimpleNamespace
+
+    from sim.execution.single_run_history import SingleRunHistoryStore
+    from sim.spacecraft_resources.artifacts import ResourceRecordIndex
+
+    owner = SimpleNamespace(resource_hist={}, resource_records={}, _resource_record_index=ResourceRecordIndex())
+    owner.history_store = SingleRunHistoryStore(owner)
+    return owner
+
+
+def test_resource_keys_deduplicate_detached_rows_without_rescanning():
+    from sim.single_run import _SingleRunEngine
+
+    class Counted(list):
+        scans = 0
+
+        def __iter__(self):
+            self.scans += 1
+            return super().__iter__()
+
+    owner = _ledger_owner()
+    events, limits = Counted(), Counted()
+    owner.resource_records.update(resource_events=events, resource_limits=limits)
+    event = {"event_id": "x"}
+    limit = {"limit_id": "y", "metric": "temperature"}
+
+    def append(oid, t):
+        _SingleRunEngine._append_resource_history(owner, oid, {
+            "time_s": t, "resource_events": [event, event], "resource_limits": [limit, limit],
+        })
+
+    append("a", 1.0)
+    events.scans = limits.scans = 0
+    append("a", 1.0)
+    append("b", 1.0)
+    append("a", 2.0)
+    assert events.scans == limits.scans == 0
+    assert [(r["object_id"], r["time_s"]) for r in events] == [("a", 1.0), ("b", 1.0)]
+    assert [(r["object_id"], r["time_s"]) for r in limits] == [("a", 1.0), ("b", 1.0), ("a", 2.0)]
+    assert event == {"event_id": "x"} and limit == {"limit_id": "y", "metric": "temperature"}
+
+
+def test_resource_keys_rebuild_after_ledger_replacement_partial_failure_and_mutable_ids():
+    import pytest
+
+    from sim.single_run import _SingleRunEngine
+
+    owner = _ledger_owner()
+
+    def append(**batch):
+        _SingleRunEngine._append_resource_history(owner, "a", {"time_s": 1.0, **batch})
+
+    append(resource_events=[{"event_id": "first"}])
+    owner.resource_records["resource_events"] = [{"object_id": "a", "time_s": 1.0, "event_id": "second"}]
+    append(resource_events=[{"event_id": "second"}, {"event_id": "first"}])
+    mutable = ["x"]
+    append(resource_events=[{"event_id": mutable}])
+    mutable.append("y")
+    append(resource_events=[{"event_id": ["x"]}])
+    assert [r["event_id"] for r in owner.resource_records["resource_events"]] == [
+        "second", "first", ["x", "y"], ["x"],
+    ]
+    append(resource_limits=[{"limit_id": "one"}])
+    with pytest.raises(TypeError, match="unhashable"):
+        append(resource_limits=[{"limit_id": "two"}, {"limit_id": []}])
+    append(resource_limits=[{"limit_id": "two"}, {"limit_id": "three"}])
+    assert [r["limit_id"] for r in owner.resource_records["resource_limits"]] == ["one", "two", "three"]

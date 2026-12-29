@@ -14,7 +14,7 @@ from contextlib import closing, contextmanager
 from copy import deepcopy
 from pathlib import Path
 
-from sim.imaging.optimization_design import expand_designs
+from sim.imaging.optimization_design import _coupled, expand_designs
 from sim.imaging.optimization_evidence import atomic_json, checked_json, get_score, read_cells, read_window, receipt
 from sim.imaging.optimization_members import _scientific_value, load_member, validate_member_compatibility
 from sim.imaging.optimization_ranking import rank_candidates
@@ -89,7 +89,12 @@ def validate(problem_path):
     problem = _normalize(_read_json_file(_path(problem_path), "imaging constellation problem"))
     from sim.imaging.optimization_preflight import validate_controls
 
-    validate_controls(problem, _path(problem_path).parent)
+    controls = validate_controls(problem, _path(problem_path).parent)
+    # Bind the template epoch before expanding orbit identities and OGP
+    # elements. Otherwise the fallback J2000 epoch becomes an explicit override.
+    template = controls["scenario"]
+    if template is not None and template.get("initial_jd_utc") is not None:
+        problem.setdefault("propagation", {}).setdefault("initial_jd_utc", template["initial_jd_utc"])
     expand_designs(problem)
     if problem.get("refinement") is not None:
         from sim.imaging.optimization_stages import validate_refinement
@@ -156,12 +161,6 @@ def _prepare(problem, specs, base, cache):
             raise ValueError("Candidate member evidence has incompatible cell denominators")
         cells = geometry
     return records, receipts, common
-
-
-def _coupled(problem):
-    propagation = problem.get("propagation", {})
-    execution = propagation.get("execution", {})
-    return any(src.get(k, False) for src in (propagation, execution) for k in ("coupled", "onp_coupled"))
 
 
 def _source_key(problem, design_id, member_id):
@@ -454,17 +453,15 @@ def _stage_spec(stage_problem, spec, stage_plan):
     if epoch_override is not None:
         epoch = float(epoch_override)
         stage_inputs["epoch_jd_utc"] = epoch
-        for member in stage_spec.get("members", ()):
+        for member in (*stage_spec.get("members", ()), *stage_inputs.get("members", ())):
+            if not isinstance(member, dict):
+                continue
             mean_elements = member.get("ogp_mean_elements")
-            if isinstance(mean_elements, dict):
+            # Only a design phase is defined at the start of each stage.
+            # Catalog elements describe a fixed orbit at their own epoch.
+            if isinstance(mean_elements, dict) and stage_spec.get("pattern") != "fixed_catalog":
                 mean_elements["epoch_jd_utc"] = epoch
             elif "tle" in member:
-                raise ValueError("An OGP epoch override requires regenerated mean elements or a TLE product")
-        for member in stage_inputs.get("members", ()):
-            mean_elements = member.get("ogp_mean_elements") if isinstance(member, dict) else None
-            if isinstance(mean_elements, dict):
-                mean_elements["epoch_jd_utc"] = epoch
-            elif isinstance(member, dict) and "tle" in member:
                 raise ValueError("An OGP epoch override requires regenerated mean elements or a TLE product")
     stage_spec["propagation_inputs"] = stage_inputs
     return stage_spec
@@ -634,7 +631,10 @@ def _publish_search(problem, base, work, destination, cache, *, resume, limit):
                 for coarse_row in rows:
                     score = dict(final_scores[coarse_row["id"]])
                     refined_row = dict(coarse_row)
-                    for field in ("status", "lower_fraction", "upper_fraction", "area_ratio", "worst_gap_s", "cost", "count"):
+                    for field in (
+                        "status", "lower_fraction", "upper_fraction", "area_ratio", "worst_gap_s", "cost", "count",
+                        "limiting_cell_id", "worst_gap_is_observed_side_bound", "score_sha256",
+                    ):
                         if field in score:
                             refined_row[field] = score[field]
                     refined_rows.append(refined_row)

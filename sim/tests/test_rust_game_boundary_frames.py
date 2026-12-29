@@ -161,13 +161,35 @@ def test_undefined_frame_diagnostics_match(target) -> None:
     assert _result(lambda v: frame_converter().relative_state(deputy.tolist(), v.tolist()), target) == _result(lambda v: eci_relative_to_ric_rect(deputy, v, numeric_backend="python"), target)
 
 
+def test_python_sensor_geometry_does_not_use_native_frame_kernel(monkeypatch):
+    from sim import rust_relative_backend
+    from sim.flight_software.reference_stacks import PassiveFlightSoftwareStack, PassiveStackConfig
+    from sim.runtime.satellites.flight_software_runtime import SatelliteFlightSoftwareRuntime
+    from sim.tests.fsw_v2_helpers import BODY_FRAME, INERTIAL_FRAME, SATELLITE_ID, clock
+
+    stack = PassiveFlightSoftwareStack(PassiveStackConfig(SATELLITE_ID), numeric_backend="python")
+    runtime = SatelliteFlightSoftwareRuntime(
+        satellite_id=SATELLITE_ID, stack=stack, devices=(), hardware={},
+        inertial_frame=INERTIAL_FRAME, body_frame=BODY_FRAME, task_period_ns=1_000_000_000,
+    )
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Python sensor geometry used Rust")
+
+    monkeypatch.setattr(rust_relative_backend, "eci_relative_to_ric_batch", unexpected)
+    observer = SimpleNamespace(position_eci_km=[7001.0, 0.0, 0.0], velocity_eci_km_s=[0.0, 7.5, 0.0])
+    target = SimpleNamespace(position_eci_km=[7000.0, 0.0, 0.0], velocity_eci_km_s=[0.0, 7.5, 0.0])
+    event = runtime._relative_observation_event("target", observer, target, clock(1))
+    assert event.payload.payload.range_m == pytest.approx(1000.0)
+
+
 def test_existing_accelerated_frame_owner_is_preserved(monkeypatch) -> None:
     from sim.flight_software.rust_game_frames import relative_ric_state
     from sim.utils import frames
 
     expected = np.asarray([1, 2, 3, 4, 5, 6.])
     monkeypatch.setattr(frames, "_frame_acceleration_enabled", lambda: True)
-    monkeypatch.setattr(frames, "eci_relative_to_ric_rect", lambda *_args: expected)
+    monkeypatch.setattr(frames, "eci_relative_to_ric_rect_kernel", lambda *_args: expected)
     assert relative_ric_state(expected, expected) is expected
 
 
@@ -190,3 +212,27 @@ def test_invalid_history_sample_retains_exception_and_partial_histories(invalid)
     assert _result(native.record, snapshot) == _result(python.record, snapshot)
     for field in ("t_s", "rel_ric_hist", "target_reference_rel_hist", "target_state_eci_hist", "thrust_hist", "thrust_ric_hist"):
         assert np.asarray(getattr(native, field)).tobytes() == np.asarray(getattr(python, field)).tobytes()
+
+
+@pytest.mark.parametrize("frame", ["ric", "moon_ric"])
+def test_reference_history_forwards_frame_backend(monkeypatch, frame):
+    from sim.game import training_geometry
+    from sim.game.training import RPOTrainingConfig, RPOTrainingTracker
+
+    calls = []
+
+    def convert(deputy, chief, *, numeric_backend):
+        calls.append(numeric_backend)
+        return np.zeros(6)
+
+    monkeypatch.setattr(training_geometry, "eci_relative_to_ric_rect", convert)
+    state = np.array([7000., 0., 0., 0., 7., 0.])
+    sample = SimpleNamespace(time_s=0., truth={"target": state, "chaser": state}, applied_thrust={})
+    config = RPOTrainingConfig(enabled=True, relative_frame=frame)
+    RPOTrainingTracker(config, numeric_backend="python").record(sample)
+    assert calls and set(calls) == {"python"}
+    from sim.flight_software import rust_game_frames
+
+    monkeypatch.setattr(rust_game_frames, "relative_ric_state", lambda *_: calls.append("rust"))
+    training_geometry.relative_state_from_arrays(state, state, frame=frame)
+    assert calls[-1] == "rust"

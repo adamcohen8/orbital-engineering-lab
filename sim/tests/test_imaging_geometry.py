@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -78,6 +79,24 @@ def test_signed_squint_is_zero_doppler_los_departure_not_bearing() -> None:
     assert geometry.signed_squint_rad == pytest.approx(expected, abs=1.0e-12)
     assert abs(geometry.signed_squint_rad) < 0.5
     assert geometry.broadside_bearing_rad == pytest.approx(math.copysign(math.pi / 2.0, local[1]))
+
+
+@pytest.mark.parametrize("radial_km_s", [-0.5, 0.5])
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_cross_track_bearing_and_squint_differ_with_radial_velocity(radial_km_s, backend):
+    history = _history()
+    velocity = history.velocity_eci_km_s.copy()
+    velocity[:, 0] = radial_km_s
+    # At the first epoch the satellite is on +X. The target is in the XZ
+    # plane, so only radial motion contributes to its line-of-sight speed.
+    geometry = evaluate_point_geometry(
+        replace(history, velocity_eci_km_s=velocity), FrameContext(), EarthPoint(3.0, 0.0),
+        0.0, ImagingPointing.nadir(), numeric_backend=backend,
+    )
+    speed = np.linalg.norm(geometry.pointing.earth_relative_velocity_ecef_km_s)
+    assert geometry.broadside_bearing_rad == pytest.approx(0.0, abs=1e-12)
+    expected = radial_km_s * geometry.line_of_sight_ecef[0]
+    assert speed * math.sin(geometry.signed_squint_rad) == pytest.approx(expected, abs=1e-12)
 
 
 def test_attitude_pointing_requires_recorded_attitude_and_uses_mounting() -> None:

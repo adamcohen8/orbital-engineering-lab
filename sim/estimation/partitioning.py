@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from heapq import merge as _merge
 from typing import Any
 
 import numpy as np
@@ -145,6 +146,51 @@ def tracking_rules(rules):
     return list(result.values())
 
 
+@dataclass(frozen=True)
+class _TrackingRuleIndex:
+    """A single preparation's ordered lists of (policy position, rule)."""
+
+    rules: list[dict]
+    indexed: dict[str, dict[str, list[tuple[int, dict]]]]
+    time_only: list[tuple[int, dict]]
+
+    def candidates(self, tags, time):
+        # Preserve ordinary comparisons, including custom comparison errors,
+        # for inputs outside the normalized tracking tag contract.
+        if type(time) not in (int, float) or any(v is not None and type(v) is not str for v in tags.values()):
+            return self.rules
+        matches = [self.time_only] if self.time_only else []
+        for field, values in self.indexed.items():
+            bucket = values.get(tags[field])
+            if bucket:
+                matches.append(bucket)
+        # A rule occurs in exactly one bucket. Policy positions are unique,
+        # so merge never compares rule dictionaries.
+        if not matches:
+            return ()
+        if sum(map(len, matches)) * 2 >= len(self.rules):
+            return self.rules
+        if len(matches) == 1:
+            return (rule for _, rule in matches[0])
+        return (rule for _, rule in _merge(*matches))
+
+
+def _index_tracking_rules(rules):
+    """Index one necessary tag per rule, retaining first-match precedence."""
+    indexed, time_only = {}, []
+    for position, rule in enumerate(rules):
+        match = rule["match"]
+        for field in ("measurement_id", "pass_id", "station_id", "quality", "signal_id", "kind"):
+            if field in match:
+                indexed.setdefault(field, {}).setdefault(match[field], []).append((position, rule))
+                break
+        else:
+            time_only.append((position, rule))
+    if not indexed:
+        return rules
+    return _TrackingRuleIndex(rules, indexed, time_only)
+
+
 def tracking_decision(row, rules, fit_stop):
     t = row["time_s"]
     tags = {k: row.get(k) for k in ("station_id", "pass_id", "kind", "quality", "measurement_id")}
@@ -153,6 +199,8 @@ def tracking_decision(row, rules, fit_stop):
         tags["signal_id"] = (
             row["mode"] + "/" + ",".join(sorted({"+".join(m["code_ids"]) for m in row["receiver_epoch"]["signals"]}))
         )
+    if type(rules) is _TrackingRuleIndex:
+        rules = rules.candidates(tags, t)
     for rule in rules:
         match = rule["match"]
         if match.get("start_s", 0) <= t <= match.get("stop_s", np.inf) and all(

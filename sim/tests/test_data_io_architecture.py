@@ -55,6 +55,16 @@ def test_public_manifest_owns_modular_io_and_review_fit():
     assert "sim/data_io/" not in exclusions
 
 
+def test_formats_advertise_all_required_reader_options():
+    from sim.data_io.requirements import READ_OPTIONS
+
+    rows = {row["format"]: row for row in capability_catalog()["formats"]}
+    for name, keys in READ_OPTIONS.items():
+        declared = rows[name]["required_options"]
+        for key in keys:
+            assert key in declared or f"{key} (read)" in declared, (name, key)
+
+
 def test_capabilities_separate_file_directions_and_optional_backends():
     catalog = capability_catalog()
     rows = {row["format"]: row for row in catalog["formats"]}

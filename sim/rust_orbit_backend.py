@@ -28,7 +28,7 @@ def _extension():
                 except ImportError as exc:
                     raise RuntimeError(
                         "Rust orbit backend requested but oel_rust_orbit is unavailable; "
-                        "install the optional oel_rust_orbit wheel first"
+                        "install the compatible oel_rust_orbit wheel first"
                     ) from exc
                 _NATIVE_MODULE, _NATIVE_IMPORTER = module, import_module
     return module
@@ -233,7 +233,9 @@ def propagate_passive_segment_eci(
                 raise ValueError("each segment command must have shape (3,)")
             commands.append(values)
 
-    rows = [initial.copy()]
+    # Retain one block per call. Iterating a 2-D NumPy result would
+    # allocate and retain a separate Python view for every output epoch.
+    blocks = [initial.copy().reshape(1, 6)]
     current = initial.copy()
     for interval, (start, stop) in enumerate(zip(boundaries[:-1], boundaries[1:])):
         if stop == start:
@@ -246,9 +248,9 @@ def propagate_passive_segment_eci(
             include_j2=include_j2,
             command_accel_eci_km_s2=commands[interval],
         )
-        rows.extend(segment[1:])
+        blocks.append(segment[1:])
         current = segment[-1].copy()
-    return np.asarray(rows, dtype=np.float64)
+    return np.concatenate(blocks, axis=0, dtype=np.float64)
 
 
 def rk4_zonal_step_eci(

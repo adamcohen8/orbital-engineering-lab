@@ -1,0 +1,18 @@
+{
+  "kind": "baseline",
+  "session": "00000000000000000000000000000001",
+  "generation": "1",
+  "tick": "0",
+  "time_s": 0.0,
+  "status": "running",
+  "age_s": 0.0,
+  "skipped": 0,
+  "objects": [
+    {"id": "target", "position_eci_km": [7000, 0, 0], "q_bn_wxyz": [1, 0, 0, 0]},
+    {"id": "chaser", "position_eci_km": [7000, 0, 0.0011], "q_bn_wxyz": [0, 1, 0, 0]}
+  ],
+  "events": [],
+  "cursor": "0",
+  "phase": "approach",
+  "history_excluded": false
+}

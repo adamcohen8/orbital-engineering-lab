@@ -45,5 +45,5 @@ def curvilinear_forecast_error(estimate, reference, covariance):
     projected = rotated_factor @ rotated_factor.T
     if 3 * np.sqrt(np.max(np.diag(projected)[:3])) >= radius:
         raise ValueError("uncertainty exceeds the local curvilinear chart")
-    difference = eci_relative_to_ric_rect(other, chief, numeric_backend="python")
+    difference = eci_relative_to_ric_rect(other, chief)
     return -ric_rect_to_curv(difference, radius), projected

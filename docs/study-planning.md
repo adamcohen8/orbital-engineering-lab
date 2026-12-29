@@ -135,7 +135,7 @@ The restricted server exposes only:
 - `oel.study.prepare_capability_request.v1`.
 
 All six tools declare `writes: false`, `executes: false`, and
-`external_communication: false`. No existing scenario-run, Pro execution,
+`external_communication: false`. No existing scenario-run, private execution,
 filesystem-enumeration, shell, Python, payment, or feedback-submission tool is
 included in this profile.
 
@@ -152,10 +152,10 @@ included in this profile.
 8. If valid, render the preflight-bound plan review. Stop there: hosted
    approval, payment, and execution belong to later phases.
 
-For a known public or Pro capability, the agent may instead assemble the explicit package
+For a known catalog capability, the agent may instead assemble the explicit package
 layout from `docs/hosted-pro-package.md` and call
 `oel.hosted.validate_package.v1`. That opt-in path can return a locally valid
-`LOCAL_FREE_AVAILABLE` or `HOSTED_PRO_REQUIRED` plan while keeping Pro code
+`LOCAL_FREE_AVAILABLE` or `HOSTED_PRO_REQUIRED` plan while keeping hosted code
 absent. It still performs no upload, quote, payment, approval, or execution.
 
 The frontier model may compose capabilities in a novel operation graph, but it
@@ -176,14 +176,14 @@ approval.
 Implemented in Phases 1-3A:
 
 - closed, versioned lifecycle contracts and content digests;
-- an explicit public/Pro capability vocabulary with authoritative executor
+- an explicit local and hosted capability vocabulary with authoritative executor
   bindings and fail-closed availability;
-- deterministic public-free versus hosted-Pro execution routing;
+- deterministic local versus hosted execution routing;
 - deterministic capability, reference, transfer, config-parity, evidence, and
   resource preflight;
 - free safe config-validation receipts;
 - a `$0` public-local result and a reserved hosted-preflight route for future
-  bound Pro plans;
+  bound hosted plans;
 - a non-authorized plan review that accepts only a `PLAN_VALID` preflight result;
 - local CLI and official-SDK MCP adapters; and
 - sanitized refusal-feedback preparation.
@@ -206,7 +206,7 @@ a separate content-bound user approval, verifies input grants, executes the
 reviewed adapters in dependency order, and returns digest-verified artifacts.
 Its substantive proof graph is configuration validation, a canonical
 identity-bound baseline lifecycle run, a serial bounded Monte Carlo campaign,
-completed-run inspection, and Pro report-packet assembly. The campaign reuses
+completed-run inspection, and private report-packet assembly. The campaign reuses
 OEL's checked-in deterministic engine and per-iteration checkpoints.
 
 The plan resource envelope binds limits for operation count, cases, wall and
@@ -273,6 +273,6 @@ usage is then checked separately against both the plan cap and the applicable
 policy bound.
 
 This package is explicitly excluded from the public export. The public
-capability catalog exposes Pro descriptors but still marks their executors
+capability catalog exposes hosted descriptors but still marks their executors
 unavailable. The loopback proof performs no payment capture, remote
 communication, model inference, or general hosted-worker execution.

@@ -183,7 +183,7 @@ def _core_features(
     near_circular = float(coe.ecc) <= circular_threshold
     near_equatorial = min(abs(inc), abs(180.0 - inc)) <= equatorial_threshold_deg
     raan: float | None = None if near_equatorial else float(coe.raan_deg)
-    argp: float | None = None if near_circular else float(coe.argp_deg)
+    argp: float | None = None if near_circular or near_equatorial else float(coe.argp_deg)
     # Nonsingular angular replacements.  They use the state vectors directly
     # so they remain meaningful at the element singularities.
     h = np.cross(r, v)

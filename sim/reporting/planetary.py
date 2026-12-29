@@ -142,11 +142,19 @@ def build_payload(c):
 def write_artifacts(payload, c):
     from sim.reporting.output_index import write_output_index
     from sim.reporting.review_store import write_single_run_review_store
+    from sim.reporting.single_run_artifacts import (
+        _artifact_file_paths,
+        _previous_owned_artifacts,
+        _prune_stale_owned_artifacts,
+        _retire_previous_review_capsule,
+        _write_owned_artifact_inventory,
+    )
     from sim.utils.io import write_json
 
     summary = payload["summary"]
     writer = current_output_writer()
     outdir = _writer_logical_path(c.outdir, writer)
+    previous = _previous_owned_artifacts(outdir) if writer is None else set()
     data = c.cfg.to_dict()
     if writer is not None:
         config_outputs = data.get("outputs")
@@ -256,6 +264,11 @@ def write_artifacts(payload, c):
         write_json(str(outdir / "master_run_summary.json"), summary)
     if c.cfg.outputs.stats.get("save_full_log", False):
         write_json(str(outdir / "master_run_log.json"), payload)
+    current = _artifact_file_paths(artifacts)
+    if writer is None:
+        _retire_previous_review_capsule(outdir)
+        _prune_stale_owned_artifacts(output_dir=outdir, previous=previous, current=current)
+    _write_owned_artifact_inventory(outdir, current)
     if c.cfg.outputs.stats.get("print_summary", True):
         from sim.reporting.single_run_artifacts import format_single_run_summary
 

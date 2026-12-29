@@ -19,6 +19,7 @@ from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.dynamics.spacecraft_geometry import GeometryAreaProfile
 from sim.runtime.satellite_factory import _create_satellite_runtime
+from sim.tests.test_rust_attitude_backend import _scalar_disturbance_substeps
 
 
 def _rust_attitude_extension():
@@ -34,7 +35,7 @@ def _rust_attitude_extension():
     return extension
 
 
-def _factory_config(backend: str):
+def _factory_config(backend: str, quaternion=(1.0, 0.0, 0.0, 0.0)):
     return scenario_config_from_dict(
         {
             "scenario_name": "rust_attitude_runtime",
@@ -47,7 +48,7 @@ def _factory_config(backend: str):
                     "initial_state": {
                         "position_eci_km": [7000.0, 0.0, 0.0],
                         "velocity_eci_km_s": [0.0, 7.5, 0.0],
-                        "attitude_quat_bn": [1.0, 0.0, 0.0, 0.0],
+                        "attitude_quat_bn": list(quaternion),
                         "angular_rate_body_rad_s": [0.0, 0.0, 0.05],
                     },
                 }
@@ -72,6 +73,21 @@ def _factory_config(backend: str):
             "outputs": {"mode": "save", "output_dir": "outputs/rust_attitude_runtime"},
         }
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("scale", [0.7071, 1e200])
+def test_initial_attitude_is_normalized_before_first_coupled_burn(backend, scale):
+    supplied = [scale, 0.0, 0.0, scale]
+    cfg = _factory_config(backend, supplied)
+    runtime = _create_satellite_runtime("sat", cfg.objects["sat"], cfg, np.random.default_rng(0))
+    command = Command(mode_flags={"physical_force_body_n": (1.0, 0.0, 0.0)})
+    result = runtime.dynamics.step(runtime.truth, command, {}, 0.01)
+
+    assert cfg.objects["sat"].initial_state["attitude_quat_bn"] == supplied
+    expected = np.array([1.0, 0.0, 0.0, 1.0]) / np.sqrt(2)
+    np.testing.assert_allclose(runtime.truth.attitude_quat_bn, expected, rtol=0, atol=2e-15)
+    assert np.linalg.norm(result.attitude_quat_bn) == pytest.approx(1.0, abs=2e-15)
 
 
 def test_satellite_factory_wires_attitude_backend_to_model_and_disturbances() -> None:
@@ -296,6 +312,7 @@ def test_facet_disturbance_substeps_match_python_reference() -> None:
         "acceleration_mode": "auto",
         "acceleration_enabled": True,
     }
+    scalar = _scalar_disturbance_substeps(models[0], kwargs)
     expected = models[0].try_propagate_compiled(**kwargs)
     actual = models[1].try_propagate_compiled(**kwargs)
     assert expected is not None and actual is not None
@@ -303,3 +320,38 @@ def test_facet_disturbance_substeps_match_python_reference() -> None:
         actual = (-actual[0], actual[1])
     np.testing.assert_allclose(actual[0], expected[0], rtol=0.0, atol=2.0e-11)
     np.testing.assert_allclose(actual[1], expected[1], rtol=0.0, atol=2.0e-12)
+    if np.dot(actual[0], scalar.attitude_quat_bn) < 0.0:
+        scalar.attitude_quat_bn *= -1.0
+    np.testing.assert_allclose(actual[0], scalar.attitude_quat_bn, rtol=0.0, atol=2.0e-11)
+    np.testing.assert_allclose(actual[1], scalar.angular_rate_body_rad_s, rtol=0.0, atol=2.0e-12)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_coupled_custom_torque_honors_attitude_substeps_from_rest(backend):
+    samples = []
+
+    class OscillatingTorque(DisturbanceTorqueModel):
+        def total_torque_body_nm(self, state, env):
+            samples.append(state.t_s)
+            return np.array([0.0, 0.0, np.sin(2 * np.pi * state.t_s)**2])
+
+    config = DisturbanceTorqueConfig(
+        use_gravity_gradient=False, use_magnetic=False, use_drag=False, use_srp=False,
+        numeric_backend=backend,
+    )
+    inertia = np.eye(3)
+    dynamics = OrbitalAttitudeDynamics(
+        EARTH_MU_KM3_S2, inertia, OscillatingTorque(EARTH_MU_KM3_S2, inertia, config),
+        orbit_substep_s=1.0, attitude_substep_s=0.25,
+        orbit_propagator=OrbitPropagator(numeric_backend=backend), attitude_numeric_backend=backend,
+    )
+    initial = StateTruth(
+        np.array([7000.0, 0.0, 0.0]), np.zeros(3), np.array([1.0, 0.0, 0.0, 0.0]),
+        np.zeros(3), 10.0, 0.0,
+    )
+    command = Command(mode_flags={"physical_force_body_n": (1.0, 0.0, 0.0)})
+    result = dynamics.step(initial, command, {}, 1.0)
+
+    # One large RK4 step sees only the zeros at 0, 0.5 and 1 s.
+    assert 0.25 in samples and 0.75 in samples
+    assert result.angular_rate_body_rad_s[2] == pytest.approx(0.5)

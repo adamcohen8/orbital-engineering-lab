@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from importlib import import_module
+from itertools import pairwise
 from math import isfinite
 
 import numpy as np
@@ -23,7 +24,7 @@ def _extension():
     except ImportError as exc:
         raise RuntimeError(
             "Rust vehicle backend requested but oel_rust_orbit is unavailable; "
-            "install the optional oel_rust_orbit wheel first"
+            "install the compatible oel_rust_orbit wheel first"
         ) from exc
 
 
@@ -201,6 +202,99 @@ def reentry_metrics(
     return np.asarray(result, dtype=np.float64)
 
 
+def _axis(value: np.ndarray, name: str) -> list[float]:
+    knots = np.asarray(value, dtype=np.float64).reshape(-1).tolist()
+    if len(knots) < 2 or not all(map(isfinite, knots)) or not all(a < b for a, b in pairwise(knots)):
+        raise ValueError(f"{name} must be a finite increasing axis with at least two knots")
+    return knots
+
+
+def rocket_table_aero_loads(
+    *,
+    relative_velocity_eci_km_s: np.ndarray,
+    attitude_quat_bn: np.ndarray,
+    density_kg_m3: float,
+    speed_m_s: float,
+    sound_speed_m_s: float,
+    pressure_pa: float,
+    area_m2: float,
+    lengths: np.ndarray,
+    reference_body_m: np.ndarray,
+    control: np.ndarray,
+    damping: np.ndarray,
+    surface_rad: np.ndarray,
+    angular_rate_body_rad_s: np.ndarray,
+    center_body_m: np.ndarray,
+    alpha_axis: np.ndarray,
+    beta_axis: np.ndarray,
+    mach_axis: np.ndarray,
+    kn_axis: np.ndarray,
+    coefficients: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, float, float, float, float, float, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Evaluate Rust-owned coefficient-table interpolation and loads."""
+    quaternion = np.asarray(attitude_quat_bn, dtype=np.float64).reshape(-1)
+    if quaternion.size != 4:
+        raise ValueError("attitude_quat_bn must contain four values")
+    # Keep older Rust wheels on the sequence transport. Both paths call
+    # the same checked interpolation kernel, including its full table scan.
+    packed = getattr(_extension(), "ROCKET_TABLE_F64_LE", False)
+    result = _require("rocket_table_aero_loads")(
+        _vector(relative_velocity_eci_km_s, "relative_velocity_eci_km_s"),
+        quaternion.tolist(),
+        float(density_kg_m3),
+        float(speed_m_s),
+        float(sound_speed_m_s),
+        float(pressure_pa),
+        float(area_m2),
+        _vector(lengths, "lengths"),
+        _vector(reference_body_m, "reference_body_m"),
+        _row(control, 9, "control"),
+        _vector(damping, "damping"),
+        _vector(surface_rad, "surface_rad"),
+        _vector(angular_rate_body_rad_s, "angular_rate_body_rad_s"),
+        _vector(center_body_m, "center_body_m"),
+        _axis(alpha_axis, "alpha_axis"),
+        _axis(beta_axis, "beta_axis"),
+        _axis(mach_axis, "mach_axis"),
+        _axis(kn_axis, "kn_axis"),
+        np.asarray(coefficients, dtype="<f8").tobytes(order="C")
+        if packed else np.asarray(coefficients, dtype=np.float64).reshape(-1).tolist(),
+        **({"packed_f64_le": True} if packed else {}),
+    )
+    values = np.asarray(result, dtype=np.float64).reshape(35)
+    return (
+        values[0:3],
+        values[3:6],
+        values[6:15].reshape(3, 3),
+        float(values[15]),
+        float(values[16]),
+        float(values[17]),
+        float(values[18]),
+        float(values[19]),
+        values[20:26],
+        values[26:29],
+        values[29:32],
+        values[32:35],
+    )
+
+
+def sutton_graves_heat_rate_w_m2(
+    *,
+    density_kg_m3: float,
+    speed_m_s: float,
+    nose_radius_m: float,
+    coefficient: float,
+) -> float:
+    return float(
+        _require("sutton_graves_heat_rate_w_m2")(
+            float(density_kg_m3),
+            float(speed_m_s),
+            float(nose_radius_m),
+            float(coefficient),
+        )
+    )
+
+
 def collision_chord_geometry(start_rel: np.ndarray, end_rel: np.ndarray) -> tuple[float, float, float]:
     values = np.asarray(
         _require("collision_chord_geometry")(
@@ -252,8 +346,10 @@ __all__ = [
     "collision_elastic_impact",
     "collision_linear_contact_fraction",
     "reentry_metrics",
+    "rocket_table_aero_loads",
     "rocket_aero_loads",
     "rocket_aero_state",
     "rocket_propellant_step",
     "rocket_stage_engine_perf",
+    "sutton_graves_heat_rate_w_m2",
 ]

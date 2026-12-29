@@ -18,8 +18,8 @@ Trainer dependencies.
 
 When upgrading a source installation from OEL 1.6, rebuild the native wheels
 from the new checkout before installing OEL. The orbit wheel from 1.6
-(`0.18.6`) lacks the Earth planetary gravity binding. OEL 1.7 requires
-`oel-rust-orbit>=0.18.7,<0.19`. Use an empty wheel directory and the
+(`0.18.6`) lacks the Earth planetary gravity binding. The development checkout requires the multi-arc covariance, process-noise and RTS bindings in
+`oel-rust-orbit>=0.18.10,<0.19`. Use an empty wheel directory and the
 constraints file for your Python version. After installation, verify that
 `python -c "import oel_rust_orbit as orbit; print(orbit.ONP_EARTH_PLANETS_VERSION)"`
 prints `1`. For a managed installation, follow the

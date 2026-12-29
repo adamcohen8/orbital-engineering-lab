@@ -496,13 +496,8 @@ def validate_prepared_scenario(
 
 
 def resource_estimate(prepared: PreparedScenario) -> dict[str, Any]:
-    estimate = asdict(estimate_resource_requirements(prepared.config))
-    estimate["action"] = (
-        "refuse"
-        if estimate["risk"] == "unsafe"
-        else ("advisory" if estimate["risk"] in {"moderate", "heavy"} else "proceed")
-    )
-    return estimate
+    estimate = estimate_resource_requirements(prepared.config)
+    return {**asdict(estimate), "action": estimate.action}
 
 
 def require_safe_resource_estimate(estimate: dict[str, Any]) -> None:

@@ -584,8 +584,9 @@ def _resolve_object_id(
     event: Mapping[str, Any] | None,
 ) -> str:
     result = workspace.query(
-        "SELECT DISTINCT s.object_id FROM object_state s "
-        "JOIN objects o ON o.object_id = s.object_id WHERE o.enabled = 1 ORDER BY s.object_id",
+        "SELECT DISTINCT o.object_id FROM objects o WHERE o.enabled = 1 "
+        "AND EXISTS (SELECT 1 FROM object_state s WHERE s.object_id = o.object_id) "
+        "ORDER BY o.object_id",
         max_rows=1001,
     )
     if result.truncated:

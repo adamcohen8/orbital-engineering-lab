@@ -54,7 +54,11 @@ def run_fit(backend, inputs):
                     raise AttributeError(name)
                 return getattr(native, name)
 
-        with patch("sim.rust_orbit_backend._extension", lambda: LegacyWheel()):
+        from sim.rust_orbit_backend import native_extension_path
+
+        binary = native_extension_path()
+        with patch("sim.rust_orbit_backend.native_extension_path", lambda: binary), \
+             patch("sim.rust_orbit_backend._extension", lambda: LegacyWheel()):
             return ogp_od.fit_ogp_mean_elements_to_observations(**inputs, propagation_backend="rust")
     return ogp_od.fit_ogp_mean_elements_to_observations(
         **inputs, propagation_backend="scalar_reference" if backend == "python" else "rust"

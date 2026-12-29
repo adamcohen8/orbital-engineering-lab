@@ -6,7 +6,8 @@ from sim.review.plot_recipes import (
     get_review_plot_recipe,
     list_review_plot_recipes,
 )
-from sim.review.plotting import ReviewPlotSpec
+from sim.review.plotting import ReviewPlotSpec, _adapt_thermal_recipe, _finite_recipe_for_workspace
+from sim.review.workspace import ReviewWorkspace
 
 # Compatibility façade. Review plotting owns the authoritative recipe registry;
 # agent-task and MCP callers consume the same definitions.
@@ -27,7 +28,12 @@ def review_plot_spec(
     style_name: str = "oel_dark",
     file_format: str = "png",
     artifact_id: str = "",
+    workspace: ReviewWorkspace | None = None,
 ) -> ReviewPlotSpec:
+    if workspace is not None and recipe.recipe_id.startswith("spacecraft_thermal_"):
+        recipe = _finite_recipe_for_workspace(
+            workspace, _adapt_thermal_recipe(workspace, recipe), max_rows=ReviewPlotSpec.max_rows,
+        )
     return ReviewPlotSpec(
         sql=recipe.sql,
         x_column=recipe.x_column,
@@ -51,3 +57,10 @@ def review_plot_spec(
 
 
 __all__ = ["PLOT_RECIPES", "get_plot_recipe", "list_plot_recipes", "review_plot_spec"]
+
+
+# Keep original references for lazy package and command-line imports.
+_FACADE_EXPORTS = {
+    "get_plot_recipe": get_plot_recipe,
+    "list_plot_recipes": list_plot_recipes,
+}

@@ -144,6 +144,15 @@ def test_write_output_index_uses_review_query_as_next_command_when_review_exists
     assert "--saved-query object_final_state" in text
 
 
+def test_compact_review_next_command_uses_retained_tables(tmp_path: Path) -> None:
+    summary = {"review_sqlite_path": str(tmp_path / "review" / "run.sqlite"), "review_detail": "compact"}
+    assert _single_run_next_command(summary).endswith("--saved-query run_metadata")
+    summary["ground_station_access_summary"] = {"station": {"vehicle": {}}}
+    assert _single_run_next_command(summary).endswith("--saved-query run_metadata")
+    summary["relative_range_summary"] = {"closest_approach_km": 0.5}
+    assert _single_run_next_command(summary).endswith("--saved-query rendezvous_metrics")
+
+
 def test_single_run_next_command_quotes_windows_paths() -> None:
     with patch("sim.reporting.output_index.os.name", "nt"):
         command = _single_run_next_command({"config_source_path": r"C:\Users\Instructor\OEL Course\scenario.yaml"})
@@ -235,7 +244,25 @@ def test_output_index_headline_closes_negative_access_and_link_results(tmp_path:
     )
 
     text = index_path.read_text(encoding="utf-8")
+    assert "Access windows use retained-sample bounds" in text
     assert "Ground-station accessible samples: `0/3`" in text
     assert "below_minimum_elevation=3" in text
     assert "available samples/windows: `0/3; windows=0`" in text
     assert "required Eb/N0=6 dB" in text
+
+
+def test_output_index_counts_boundary_impulses_alongside_integrated_thrust(tmp_path: Path) -> None:
+    index = write_output_index(
+        outdir=tmp_path,
+        workflow="single_run",
+        title="maneuvers",
+        summary={
+            "thrust_stats": {"motor": {"total_dv_m_s": 1.5}},
+            "impulsive_maneuvers": {
+                "count": 2,
+                "total_delta_v_m_s_by_object": {"a": 3.0, "b": 4.0},
+            },
+        },
+    ).read_text(encoding="utf-8")
+    assert "Total delta-v: `8.5 m/s`" in index
+    assert "used `8.5 m/s` total delta-v" in index

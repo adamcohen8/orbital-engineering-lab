@@ -125,6 +125,27 @@ def test_delayed_tracking_matches_measurement_epoch_update():
     assert result["posterior_epoch_s"] == 2.0
 
 
+@pytest.mark.parametrize("delay", [0, 3])
+def test_tracking_after_long_outage_resumes_from_a_bounded_prediction(monkeypatch, delay):
+    reference = receiver()
+    observation = tracking(11.0, arrival=11.0 + delay)
+    expected = reference.advance(11.0 + delay, packets=[observation])
+    fresh = tracking(16.0)
+    after_update = reference.advance(16.0, packets=[fresh])
+
+    # Span several prediction budgets during one tracking outage.
+    monkeypatch.setattr("sim.ground_segment.estimation.MAX_PREDICTION_STEPS", 4)
+    ground = receiver()
+    for epoch in range(11 + delay):
+        ground.advance(float(epoch))
+        ground.retain_from(epoch + 1.0)
+    assert ground.advance(11.0 + delay, packets=[observation]) == expected
+    for epoch in range(12 + delay, 16):
+        ground.advance(float(epoch))
+    # A checkpoint from before the assimilation would use the wrong posterior.
+    assert ground.advance(16.0, packets=[fresh]) == after_update
+
+
 def test_old_tracking_rejected_and_old_telemetry_cannot_replace_new():
     g = receiver()
     g.advance(2.0, packets=[tracking(2.0), packet(2.0, data={"temperature_k": 300.0})])
@@ -199,6 +220,32 @@ def test_contact_gates_and_latency_do_not_leak_truth(outage_start, outage_end):
     assert "truth_" not in json.dumps(adapter.ground.history)
 
 
+def test_overlapping_outages_follow_each_stations_current_calendar():
+    from dataclasses import replace
+
+    stations = [replace(STATION, id="z"), replace(STATION, id="a")]
+    outages = [
+        dict(station_id="a", start_s=1.0, end_s=2.0, services=["tracking"]),
+        dict(station_id="z", start_s=0.0, end_s=2.0, services=["uplink"]),
+        dict(station_id="a", start_s=0.0, end_s=3.0, services=["downlink"]),
+    ]
+    adapter = SimulatedGroundSegment(
+        config(prior=False, outages=outages), stations=stations, object_ids=["sat"], jd_utc_start=JD
+    )
+
+    def disabled(now):
+        snapshot = adapter.step(now, truth={"sat": X})
+        return [(sid, targets["sat"]["disabled_services"]) for sid, targets in snapshot["contacts"].items()]
+
+    assert disabled(0.0) == [("z", ["uplink"]), ("a", ["downlink"])]
+    assert disabled(1.0) == [("z", ["uplink"]), ("a", ["downlink", "tracking"])]
+    adapter.ground.config["outages"][2]["station_id"] = "z"
+    assert disabled(2.0) == [("z", ["downlink"]), ("a", [])]
+    # An unhashable ID cannot match either site in the direct adapter API.
+    adapter.ground.config["outages"][2]["station_id"] = []
+    assert disabled(2.5) == [("z", []), ("a", [])]
+
+
 def test_loss_of_sight_gates_all_services():
     adapter = SimulatedGroundSegment(
         config(), stations=[STATION], object_ids=["sat"], jd_utc_start=JD, frame_context=FRAMES
@@ -259,6 +306,23 @@ def test_config_cadence_and_unknown_references(tmp_path):
     doc["ground_segment"] = config()
     doc["ground_segment"]["priors"]["absent"] = doc["ground_segment"]["priors"].pop("sat")
     with pytest.raises(ValueError, match="unknown object"):
+        scenario_config_from_dict(doc)
+
+
+def test_repeated_station_cadences_preserve_order_and_check_late_intervals(tmp_path):
+    doc = scenario(tmp_path)
+    intervals = [2.0, 3.0, 2.0, 3.0, 2.0 + 5e-10, 1.5]
+    doc["ground_stations"] = [
+        {
+            "id": f"station-{i}", "lat_deg": 0.0, "lon_deg": float(i),
+            "measurements": {"enabled": i != 5, "update_cadence_s": interval},
+        }
+        for i, interval in enumerate(intervals)
+    ]
+    cfg = scenario_config_from_dict(doc)
+    assert [s.measurements["update_cadence_s"] for s in cfg.ground_stations] == intervals
+    doc["ground_stations"][4]["measurements"]["update_cadence_s"] = 2.0 + 2e-9
+    with pytest.raises(ValueError, match="cadences must be integer multiples"):
         scenario_config_from_dict(doc)
 
 
@@ -340,3 +404,31 @@ def test_unobserved_truth_change_does_not_change_ground_estimate():
             t, truth={"sat": X + np.array([100.0, 0, 0, 0, 1.0, 0])}, resources={"sat": {"temperature_k": 400.0}}
         )
         assert sa["objects"] == sb["objects"]
+
+
+def test_grid_aligned_latency_does_not_add_a_processing_step():
+    adapter = SimulatedGroundSegment(
+        config(prior=False, cadence_s=0.1, latency_s=0.1),
+        stations=[STATION], object_ids=["sat"], jd_utc_start=JD, frame_context=FRAMES,
+    )
+    for index in range(16):
+        now = index * 0.1
+        snapshot = adapter.step(now, truth={"sat": X}, resources={"sat": {"temperature_k": 290.0}})
+        telemetry = [row for row in snapshot["packets"] if row["kind"] == "telemetry"]
+        if index == 0:
+            assert not telemetry
+            continue
+        assert len(telemetry) == 1
+        assert telemetry[0]["time_s"] == (index - 1) * 0.1
+        assert telemetry[0]["received_time_s"] <= now
+
+
+def test_off_grid_latency_never_arrives_a_sample_early():
+    adapter = SimulatedGroundSegment(
+        config(prior=False, cadence_s=0.1, latency_s=0.1000000001),
+        stations=[STATION], object_ids=["sat"], jd_utc_start=JD, frame_context=FRAMES,
+    )
+    adapter.step(0.0, truth={"sat": X}, resources={"sat": {"temperature_k": 290.0}})
+    assert not adapter.step(0.1, truth={"sat": X})["packets"]
+    received = adapter.step(0.2, truth={"sat": X})
+    assert received["objects"]["sat"]["telemetry"]["temperature_k"]["received_time_s"] == 0.1000000001

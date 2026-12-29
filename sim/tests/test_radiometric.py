@@ -207,6 +207,15 @@ DATA_STOP
     (obs,) = rows
     verify_observation(obs)
     assert obs["observed"] == -0.25 and obs["integration_interval_s"] == 20.0 and obs["source_indices"] == [0, 1]
+    # The time owner accepts both CCSDS calendar and ordinal labels.
+    path.write_text(text.replace("2022-01-01", "2022-001"))
+    args["epoch_utc"] = "2022-001T00:00:00"
+    (ordinal,), _ = decode()
+    assert ordinal["epoch_utc"] == "2022-001T00:00:20"
+    assert ordinal["observed"] == obs["observed"]
+    assert ordinal["integration_interval_s"] == ordinal["time_s"] == 20.0
+    verify_observation(ordinal)
+    args["epoch_utc"] = "2022-01-01T00:00:00"
     obs["integration_interval_s"] = 19.0
     with pytest.raises(ValueError, match="digest"):
         verify_observation(obs)
@@ -214,6 +223,7 @@ DATA_STOP
         text.replace("ROLLOVER = NO", "ROLLOVER = YES"),
         text.replace("3410", "500"),
         text.replace("3410", "3410.1"),
+        text.replace("3410", "4503599627370496.5"),  # rounds to an integer in binary64
         text.replace("APPLIED = NO", "APPLIED = YES"),
         text.replace("DOPPLER_COUNT =", "DOPPLER_INTEGRATED ="),
     ):
@@ -327,3 +337,28 @@ def test_known_impulse_has_post_event_state_and_reversible_velocity():
     bad["link"]["uplink"] = bad["link"]["receiver"]
     bad["participants"] = ["A", "target", "A"]
     assert "horizon" in model.inspect(bad, x)["rejection_reason"]
+
+
+def test_doppler_clock_boundary_only_applies_to_matching_signal():
+    from sim.dynamics.orbit.accelerations import OrbitContext
+    from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
+    from sim.dynamics.orbit.propagator import OrbitPropagator
+    from sim.estimation.augmented_dynamics import AugmentedONPDynamics, AugmentedParameter
+    from sim.estimation.tracking_measurements import TrackingMeasurementModel
+
+    dynamics = AugmentedONPDynamics(
+        propagator=OrbitPropagator(numeric_backend="python"),
+        context=OrbitContext(EARTH_MU_KM3_S2, 100.0),
+        environment={},
+        maneuver_control={"schema": "oel.tracking_maneuvers.v1", "commands": []},
+        parameters=[AugmentedParameter(
+            "clock", "clock_offset", "s", 1e-8, station_id="R", signal_id="X", active_from_s=20.0
+        )],
+    )
+    model = TrackingMeasurementModel(dynamics, target="target")
+    receiver = site("R", 0.0)
+    count = observation(30.0, receiver, receiver, count=True)
+    state = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 0.0])
+    with pytest.raises(ValueError, match="clock arc boundary"):
+        model.simulate(dict(count, signal_id="X"), state)
+    assert np.isfinite(model.simulate(dict(count, signal_id="S"), state)).all()

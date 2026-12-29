@@ -97,6 +97,17 @@ def test_pointing_rejects_undefined_tracking(mode: str) -> None:
         sensor_frame_and_gimbal_vector(state, target, pointing_mode=mode)
 
 
+def test_decimal_cadence_keeps_distinct_discovery_times() -> None:
+    problem = _problem()
+    problem.update(duration_s=1.0, resources={"enabled": False})
+    problem["propagation"]["step_s"] = 0.1
+    evidence = assess_collection_opportunities(problem)
+    times = [row["time_s"] for row in evidence["sample_ledger"]]
+    assert times[0] == 0.0 and times[-1] == 1.0
+    assert np.all(np.diff(times) > 0.0)
+    assert evidence["resources"]["maximum_interior_discovery_step_s"] <= 0.006251
+
+
 def test_retained_history_must_fit_collection_discovery_budget(monkeypatch) -> None:
     problem = _problem()
     problem.update(numeric_backend="python", duration_s=20.0, resources={"enabled": False})
@@ -151,6 +162,21 @@ def test_wgs84_footprint_boundary_is_complete_and_on_ellipsoid() -> None:
     assert result["tangent_plane_area_km2"] > 0.0
     assert result["corner_chord_width_km"] == pytest.approx(176.62, rel=2.0e-3)
     assert result["corner_chord_height_km"] == pytest.approx(105.28, rel=2.0e-3)
+
+
+def test_nadir_cone_footprint_reports_full_diameters() -> None:
+    sensor = _problem()["sensor"]
+    sensor["pattern"].update(kind="axisymmetric_hard_cone", x_half_angle_deg=10., y_half_angle_deg=10.)
+    state = np.array([6878.137, 0., 0., 0., 7.612608, 0.])
+    footprint = footprint_boundary_evidence(
+        observer_ecef_km=state[:3], dcm_sensor_from_ecef=local_nadir_frame_sensor_from_eci(state),
+        payload=OpticalPayload.from_mapping(sensor), target=GroundTarget("target", 0., 0.),
+    )
+    # A convex surface places the two extreme rays slightly beyond the
+    # tangent-plane diameter at the 500 km nadir point.
+    diameter = 2. * 500. * math.tan(math.radians(10.))
+    for field in ("corner_chord_width_km", "corner_chord_height_km"):
+        assert diameter < footprint[field] < 1.002 * diameter
 
 
 def test_enhanced_sun_direction_agrees_with_erfa_epv00_at_j2000() -> None:
@@ -243,6 +269,22 @@ def test_equatorial_collection_builds_refined_resource_screened_opportunity() ->
     json.dumps(evidence, allow_nan=False)
 
 
+def test_rejects_candidate_when_refined_midpoint_is_outside_pattern() -> None:
+    problem = _problem()
+    problem.update(duration_s=20.0, resources={"enabled": False}, transition_time_tolerance_s=0.6)
+    problem["sensor"].update(
+        pointing_mode="nadir_fixed", maximum_gimbal_off_nadir_deg=0.0, maximum_slew_rate_deg_s=0.0,
+        settling_time_s=0.0, minimum_collection_duration_s=0.1,
+    )
+    problem["sensor"]["pattern"]["y_half_angle_deg"] = 0.01
+    evidence = assess_collection_opportunities(problem)
+    candidate = evidence["opportunity_candidates"][0]
+    assert candidate["midpoint_sample"]["available"] is False
+    assert candidate["disposition"] == "outside_pattern"
+    assert candidate["accepted"] is False
+    assert evidence["task_opportunities"] == []
+
+
 def test_interior_discovery_finds_false_endpoint_opportunity() -> None:
     problem = _problem()
     problem["target"]["longitude_deg"] += 0.296
@@ -281,6 +323,24 @@ def test_collection_constraints_retain_rejection_reasons(
     evidence = assess_collection_opportunities(problem)
     assert evidence["summary"]["accepted_opportunity_count"] == 0
     assert expected_reason in evidence["summary"]["reason_counts"]
+
+
+def test_settled_window_without_grid_samples_uses_its_own_midpoint_for_extrema() -> None:
+    problem = _problem()
+    problem.update(duration_s=20.0, resources={"enabled": False})
+    problem["sensor"].update(
+        pointing_mode="nadir_fixed", maximum_gimbal_off_nadir_deg=0., maximum_slew_rate_deg_s=0.,
+        settling_time_s=7.85, minimum_collection_duration_s=0.01,
+    )
+    result = assess_collection_opportunities(problem)
+    window = result["opportunity_candidates"][0]
+    assert window["accepted"]
+    assert not any(
+        window["collection_start_s"] <= row["time_s"] <= window["collection_end_s"]
+        for row in result["sample_ledger"]
+    )
+    assert window["maximum_off_nadir_angle_deg"] == window["midpoint_sample"]["off_nadir_angle_deg"]
+    assert window["maximum_off_nadir_angle_deg"] < problem["sensor"]["pattern"]["y_half_angle_deg"]
 
 
 def test_settling_storage_and_downlink_failures_remain_in_candidate_evidence() -> None:
@@ -337,3 +397,24 @@ def test_problem_reader_rejects_duplicate_json_fields(tmp_path: Path) -> None:
     path.write_text('{"schema_version":"oel.collection_opportunity_problem.v1","duration_s":1,"duration_s":2}')
     with pytest.raises(ValueError, match="Duplicate JSON field 'duration_s'"):
         _read_problem(path)
+
+
+def test_collection_rejects_position_jump_before_reducing_history_to_one_position_per_sample():
+    from sim.trajectory import TrajectoryEvent
+
+    problem = _problem()
+    problem.update(numeric_backend="python", duration_s=20.0, resources={"enabled": False})
+    asset = problem["spacecraft"]["asset_id"]
+    states = np.tile(problem["spacecraft"]["initial_state_eci_km_km_s"], (3, 1))
+    times = np.array([0.0, 10.0, 20.0])
+    states[:, 1] += states[:, 4] * times
+    pre = tuple(states[1])
+    states[1:, 0] += 100.0
+    event = TrajectoryEvent("update", asset, 1, 10.0, "state_reset", "eci", pre, tuple(states[1]))
+    history = AnalysisHistory(
+        object_id=asset, product_kind="retained", state_provider_id="test",
+        frame="eci", initial_jd_utc=2451545.0, times_s=times,
+        position_eci_km=states[:, :3], velocity_eci_km_s=states[:, 3:], events=(event,),
+    )
+    with pytest.raises(ValueError, match="continuous position"):
+        assess_collection_opportunities(problem, orbit_history=history)

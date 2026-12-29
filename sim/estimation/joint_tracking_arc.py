@@ -8,6 +8,8 @@ from dataclasses import dataclass
 import numpy as np
 from scipy.linalg import solve_triangular
 
+from sim.numeric_backend import normalize_numeric_backend
+
 from .covariance import validate_covariance
 from .deep_space_covariance import JointTrackingForecast, forecast_joint_tracking
 
@@ -47,7 +49,7 @@ def _vector(value, label: str, length: int | None = None) -> np.ndarray:
     return v
 
 
-def _conditional_errors(y, design, prior, noise):
+def _conditional_errors(y, design, prior, noise, *, numeric_backend="rust"):
     # For a joint Gaussian innovation with precision Q, the conditional
     # variance of row i given every other row is 1 / Q_ii. Use column norms
     # of the inverse triangular factor to obtain the diagonal without Q.
@@ -55,9 +57,16 @@ def _conditional_errors(y, design, prior, noise):
         factor = np.linalg.cholesky(noise + design @ prior @ design.T)
     except np.linalg.LinAlgError as exc:
         raise ValueError("training innovation covariance must be positive definite") from exc
-    inverse_factor = solve_triangular(factor, np.eye(len(y)), lower=True)
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
+    if backend == "rust":
+        from sim.rust_joint_backend import whiten_joint_block_matrix
+
+        whitened_y, inverse_factor = whiten_joint_block_matrix(y, np.eye(len(y)), factor)
+    else:
+        inverse_factor = solve_triangular(factor, np.eye(len(y)), lower=True)
+        whitened_y = solve_triangular(factor, y, lower=True)
     diag = np.sum(inverse_factor**2, axis=0)
-    score = inverse_factor.T @ (inverse_factor @ y)
+    score = inverse_factor.T @ whitened_y
     z = score / np.sqrt(diag)
     variance = 1.0 / diag
     if not np.isfinite(z).all() or not np.isfinite(variance).all() or np.any(variance <= 0.0):
@@ -81,6 +90,7 @@ def forecast_tracking_arc(
     sources: Sequence[TrackingErrorSource] = (),
     conditional_limit: float | None = None,
     minimum_information: float = 0.0,
+    numeric_backend: str = "rust",
 ) -> TrackingArcResult:
     """Fit a joint state using observations in [fit_start_s, cutoff_s).
 
@@ -103,6 +113,7 @@ def forecast_tracking_arc(
     Adaptive covariance is conditional on these weights and requires separate
     empirical calibration. No prediction observation enters the interface.
     """
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
     train = _vector(training_epochs_s, "training_epochs_s")
     future = _vector(prediction_epochs_s, "prediction_epochs_s")
     n, m = len(train), len(future)
@@ -155,7 +166,7 @@ def forecast_tracking_arc(
             raise ValueError("extra_sigma must be nonnegative")
         added = sigma[rows] ** 2
         noise[diagonal] += added
-    z, variance = _conditional_errors(y, h, prior, noise[:size, :size])
+    z, variance = _conditional_errors(y, h, prior, noise[:size, :size], numeric_backend=backend)
     if conditional_limit is not None:
         limit = float(conditional_limit)
         if not np.isfinite(limit) or limit <= 0.0:

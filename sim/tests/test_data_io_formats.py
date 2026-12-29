@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import xml.etree.ElementTree as ET
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -70,6 +71,47 @@ def test_trajectory_sample_roundtrips(tmp_path, trajectory, format):
     assert result.epoch.tai_seconds == trajectory.epoch.tai_seconds
 
 
+@pytest.mark.parametrize("format", ["trajectory-csv", "trajectory-parquet"])
+def test_trajectory_table_preserves_float_bits_and_owned_buffers(tmp_path, trajectory, format):
+    if format.endswith("parquet"):
+        pytest.importorskip("pyarrow")
+    states = trajectory.states.copy()
+    states[1] = [-0.0, np.nextafter(1.0, 2.0), 0.125, -1e-250, 7.5, 1e-250]
+    original = replace(trajectory, times_s=[-0.0, 0.125, 2.5], states=states)
+    raw, receipt = encode_data(original, format=format)
+    path = tmp_path / "history"
+    publish(path, raw, receipt=receipt)
+    decoded = read_data(path, format=format)
+
+    for actual, expected in ((decoded.times_s, original.times_s), (decoded.states, original.states)):
+        assert actual.dtype == expected.dtype and actual.shape == expected.shape
+        assert actual.flags.c_contiguous and actual.flags.owndata and not actual.flags.writeable
+        assert actual.tobytes() == expected.tobytes()
+
+
+@pytest.mark.parametrize(
+    ("sample", "message"),
+    [("0,7000", "strictly increasing"), ("30,nan", "PV states requires finite values")],
+)
+def test_csv_numeric_array_still_validates_times_and_states(tmp_path, trajectory, sample, message):
+    raw, receipt = encode_data(trajectory, format="trajectory-csv")
+    path = tmp_path / "history.csv"
+    path.write_bytes(raw.replace(b"30,7000", sample.encode()))
+    with pytest.raises(DataIOError, match=message):
+        read_data(path, format="trajectory-csv", options={"context": receipt["trajectory_context"]})
+
+
+def test_stk_planet_fixed_axes_are_not_terrestrial(tmp_path, trajectory):
+    fixed = replace(trajectory, frame="ITRF")
+    raw, _ = encode_data(fixed, format="stk-ephemeris")
+    path = tmp_path / "planet.e"
+    path.write_bytes(raw.replace(b"CentralBody Earth", b"CentralBody Mars"))
+    with pytest.raises(DataIOError, match="ITRF only for Earth"):
+        read_data(path, format="stk-ephemeris", options={"object_id": "SAT"})
+    with pytest.raises(DataIOError, match="ITRF only for Earth"):
+        encode_data(replace(fixed, center="MARS"), format="stk-ephemeris")
+
+
 def test_trajectory_contract_wraps_malformed_times_and_missing_fields(trajectory):
     with pytest.raises(DataIOError, match="Sample times must be numeric"):
         Trajectory(
@@ -122,6 +164,127 @@ def test_existing_officially_cross_read_profiles_preserve_semantics_in_xml(forma
     assert compare(original, recovered)["status"] == "equivalent"
 
 
+@pytest.mark.parametrize("name", ["oel_earth_eme2000_utc_v3.opm", "oel_sgp4_mean_elements_v3.omm"])
+def test_odm_user_defined_units_survive_xml_and_gp_exchange(name):
+    family = name[-3:]
+    text = (EXAMPLES / name).read_text(encoding="utf-8") + "\nUSER_DEFINED_DISTANCE = 2.1 [m]\n"
+    original = parse_navigation(text, format=family + "-kvn")
+    xml = encode_navigation(original, format=family + "-xml").decode()
+    recovered = parse_navigation(xml, format=family + "-xml")
+    assert recovered.units["USER_DEFINED_DISTANCE"] == "m"
+    assert "USER_DEFINED_SOURCE_NOTE" not in recovered.units
+    assert compare_odm(original, recovered)["status"] == "equivalent"
+    if family == "omm":
+        records = parse_catalog(text, format="omm-kvn")
+        gp = encode_catalog(records, format="gp-json").decode()
+        kvn = encode_catalog(parse_catalog(gp, format="gp-json"), format="omm-kvn").decode()
+        assert "USER_DEFINED_DISTANCE = 2.1 [m]" in kvn
+
+
+@pytest.mark.parametrize("format", ["opm-kvn", "opm-xml"])
+def test_opm_maneuver_mapping_order_does_not_change_record_boundaries(format):
+    original = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.opm", format="opm-kvn")
+    first = dict(sorted(original.maneuvers[0].items()))
+    second = dict(reversed(first.items()))
+    second["MAN_EPOCH_IGNITION"] = "2024-01-01T02:00:00"
+    second["MAN_DURATION"] = "20"
+    # Only the first maneuver includes explicit units.
+    message = replace(original, maneuvers=(first, second))
+    recovered = parse_navigation(encode_navigation(message, format=format).decode(), format=format)
+    assert recovered.maneuvers == message.maneuvers
+    assert recovered.units == message.units
+    assert all(next(iter(maneuver)) == "MAN_EPOCH_IGNITION" for maneuver in recovered.maneuvers)
+
+
+@pytest.mark.parametrize(
+    "name, key", [("oel_earth_eme2000_utc_v3.opm", "X"), ("oel_sgp4_mean_elements_v3.omm", "MEAN_MOTION")]
+)
+@pytest.mark.parametrize("version", ["2.0", "3.0"])
+@pytest.mark.parametrize("separator", ["\v", "\x85", "\u2028"])
+def test_odm_kvn_rejects_state_hidden_in_comment(name, key, version, separator):
+    raw = (EXAMPLES / name).read_text().replace("_VERS = 3.0", f"_VERS = {version}")
+    raw = raw.replace("MESSAGE_ID =", "COMMENT")
+    format = name[-3:] + "-kvn"
+    assert parse_navigation(raw.replace("\n", "\r\n"), format=format).metadata.object_id == "2024-001A"
+    hidden = raw.replace(f"\n{key} = ", f"\nCOMMENT omit{separator}{key} = ", 1)
+    with pytest.raises(ValueError, match="line breaks"):
+        parse_navigation(hidden, format=format)
+
+
+def test_opm_xml_comment_cannot_supply_missing_state_component(tmp_path):
+    original = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.opm", format="opm-kvn")
+    root = xml_root(encode_navigation(original, format="opm-xml").decode())
+    state = root.find(".//stateVector")
+    state.remove(state.find("X"))
+    comment = ET.Element("COMMENT")
+    comment.text = "ignore\nX = 9999 [km]"
+    root.find(".//data").insert(0, comment)
+    source = tmp_path / "state.xml"
+    source.write_bytes(ET.tostring(root))
+    with pytest.raises(DataIOError, match="Multiline"):
+        read_data(source, format="opm-xml")
+
+
+@pytest.mark.parametrize("attribute", ["version", "units", "parameter"])
+def test_opm_xml_attributes_cannot_supply_extra_kvn_records(attribute):
+    original = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.opm", format="opm-kvn")
+    xml = encode_navigation(original, format="opm-xml").decode()
+    marker = f'{attribute}="'
+    assert marker in xml
+    xml = xml.replace(marker, marker + "value&#10;COMMENT ignored", 1)
+    with pytest.raises(DataIOError, match="Multiline"):
+        parse_navigation(xml, format="opm-xml")
+
+
+def test_tdm_io_roundtrips_compact_maximum_length_assignments():
+    source = ROOT / "examples/tracking_od/public_reduced_geometric_azel_range.tdm"
+    raw = source.read_text().replace("ORIGINATOR = OEL", "ORIGINATOR=" + "x" * 243)
+    raw = raw.replace("PARTICIPANT_1 = OEL-STATION", "PARTICIPANT_1=" + "s" * 240)
+    original = parse_navigation(raw, format="tdm-kvn")
+    xml = encode_navigation(original, format="tdm-xml")
+    recovered = parse_navigation(xml.decode(), format="tdm-xml")
+    assert recovered.header == original.header
+    assert recovered.segments == original.segments
+
+    # Native tracking keeps one document-wide list of comments.
+    native = parse_tracking(raw)
+    encoded = encode_tracking(native, format="tdm-kvn").decode()
+    assert parse_tracking(encoded) == native
+    reduced = parse_navigation(encoded, format="tdm-kvn")
+    assert reduced.header == original.header
+    assert reduced.segments[0].metadata == original.segments[0].metadata
+    assert reduced.segments[0].observations == original.segments[0].observations
+
+
+def test_reduced_tdm_xml_preserves_comments_in_their_own_sections():
+    source = ROOT / "examples/tracking_od/public_reduced_geometric_azel_range.tdm"
+    raw = source.read_text().replace("CREATION_DATE =", "COMMENT\nCOMMENT rate = 12 [km]\nCREATION_DATE =")
+    raw = raw.replace("DATA_START\n", "DATA_START\nCOMMENT RANGE = ignored\n")
+    raw += raw[raw.index("META_START"):].replace("OEL-STATION", "SECOND").replace("RANGE = ignored", "other")
+    original = parse_navigation(raw, format="tdm-kvn")
+    xml = encode_navigation(original, format="tdm-xml").decode()
+    recovered = parse_navigation(xml, format="tdm-xml")
+    assert recovered.header_comments == original.header_comments
+    assert recovered.segments == original.segments
+
+
+@pytest.mark.parametrize("separator", ["\n", "\r", "\x85", "\u2028", "\u2029"])
+def test_tdm_xml_comment_cannot_supply_an_observation(tmp_path, separator):
+    source = ROOT / "examples/tracking_od/public_reduced_geometric_azel_range.tdm"
+    original = read_data(source, format="tdm-kvn")
+    root = xml_root(encode_tracking(original, format="tdm-xml").decode())
+    node = root.find(".//data")[2]
+    node.clear()
+    node.tag = "COMMENT"
+    node.text = f"ignore{separator}RANGE = 2000-01-01T12:00:00Z 2222.0"
+    path = tmp_path / "tracking.xml"
+    path.write_text(ET.tostring(root, encoding="unicode").replace("\r", "&#13;"))
+    with pytest.raises(DataIOError, match="Multiline"):
+        read_data(path, format="tdm-xml")
+    with pytest.raises(DataIOError, match="Multiline"):
+        parse_navigation(path.read_text(), format="tdm-xml")
+
+
 def test_oem_xml_preserves_comments_and_rejects_unknown_structure():
     message = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.oem", format="oem-kvn")
     xml = encode_navigation(message, format="oem-xml").decode()
@@ -130,6 +293,14 @@ def test_oem_xml_preserves_comments_and_rejects_unknown_structure():
     assert result.segments[0].comments == message.segments[0].comments
     with pytest.raises(DataIOError, match="Unsupported XML"):
         parse_navigation(xml.replace("</metadata>", "<UNKNOWN>1</UNKNOWN></metadata>"), format="oem-xml")
+
+
+def test_oem_xml_keeps_classification_in_header_order():
+    message = read_navigation(EXAMPLES / "oel_earth_eme2000_utc_v3.oem", format="oem-kvn")
+    marked = replace(message, header=replace(message.header, classification="TEST"))
+    xml = encode_navigation(marked, format="oem-xml").decode()
+    assert xml.index("<CLASSIFICATION>TEST") < xml.index("<CREATION_DATE>")
+    assert parse_navigation(xml, format="oem-xml").header == marked.header
 
 
 def test_oem_trajectory_import_retains_interpolation_contract_without_sampling():
@@ -168,6 +339,19 @@ def test_oem_v2_is_explicitly_supported_without_v3_field_loss(trajectory):
         )
 
 
+@pytest.mark.parametrize("family", ["oem", "opm", "omm"])
+def test_odm_v2_checks_header_fields_independently_of_spacing_and_comments(family):
+    raw = next(EXAMPLES.glob("oel_*v3." + family)).read_text(encoding="utf-8")
+    legacy = "\n".join(line for line in raw.splitlines() if not line.startswith("MESSAGE_ID"))
+    legacy = legacy.replace("VERS = 3.0", "VERS = 2.0")
+    for text in (legacy.replace("VERS =", "VERS    ="), legacy.replace("COMMENT ", "COMMENT No MESSAGE_ID. ")):
+        parsed = parse_navigation(text, format=family + "-kvn")
+        assert parsed.header.message_id is None
+    extra = legacy.replace("CREATION_DATE =", "CLASSIFICATION   = TEST\nCREATION_DATE =")
+    with pytest.raises(DataIOError, match="version 3 header"):
+        parse_navigation(extra, format=family + "-kvn")
+
+
 def test_covariance_correlation_survives_json_csv_and_oem(tmp_path, trajectory):
     matrix = np.eye(6) * 1e-6
     matrix[0, 3] = matrix[3, 0] = 2e-7
@@ -184,6 +368,23 @@ def test_covariance_correlation_survives_json_csv_and_oem(tmp_path, trajectory):
         np.testing.assert_array_equal(result.covariances, trajectory.covariances)
     with pytest.raises(DataIOError, match="covariance"):
         encode_data(trajectory, format="stk-ephemeris")
+
+
+def test_trajectory_covariances_use_individual_scales_and_report_first_failure(trajectory):
+    matrices = np.stack([np.eye(6) * 1e12, np.eye(6), np.eye(6) * 1e-16])
+    matrices[1, 0, 0] = -1e-12
+    matrices[2, 0, 1] = 1e-28
+    accepted = replace(trajectory, covariance_times_s=trajectory.times_s, covariances=matrices)
+    assert accepted.covariances.tobytes() == matrices.tobytes()
+    assert not accepted.covariances.flags.writeable
+
+    matrices[1, 0, 0] = -2e-12
+    matrices[2, 0, 1] = 2e-28
+    with pytest.raises(DataIOError, match="positive semidefinite"):
+        replace(trajectory, covariance_times_s=trajectory.times_s, covariances=matrices)
+    matrices[1, 0, 0] = 0.0
+    with pytest.raises(DataIOError, match="symmetric"):
+        replace(trajectory, covariance_times_s=trajectory.times_s, covariances=matrices)
 
 
 def test_gp_catalog_handles_large_ids_and_fails_unrepresentable_tle(tmp_path):
@@ -609,6 +810,43 @@ def test_replay_is_passive_checks_continuity_and_never_extrapolates(trajectory):
         )
 
 
+@pytest.mark.parametrize(("source", "target"), [("EME2000", "GCRF"), ("GCRF", "EME2000")])
+@pytest.mark.parametrize("order", ["C", "F"])
+def test_static_trajectory_frame_bias_matches_scalar_bits(trajectory, source, target, order):
+    from sim.data_io.time import at
+    from sim.frame_time import FrameTransformContext, transform_cartesian_state
+
+    values = np.random.default_rng(791).normal(size=(257, 6))
+    values[0] = [-0.0, 0.0, 0.0, 0.0, -0.0, -0.0]
+    values[:, :3] *= 7000.0
+    t = replace(trajectory, frame=source, times_s=np.arange(len(values)) * 0.25, states=values.copy(order))
+    expected = []
+    for time, pv in zip(t.times_s, t.states):
+        context = FrameTransformContext(at(t.epoch, time))
+        expected.append(np.concatenate(transform_cartesian_state(pv[:3], pv[3:], source, target, context=context)))
+    result = transform_trajectory(t, target)
+    assert result.states.tobytes() == np.asarray(expected).tobytes()
+    assert result.states.flags.c_contiguous and result.states.flags.owndata and not result.states.flags.writeable
+    assert result.metadata["frame_conversion"] == {"source": source, "target": target}
+
+
+def test_static_trajectory_frame_bias_checks_shifted_epochs_and_supplied_eop(trajectory):
+    from sim.frame_time import FrameTimeError
+
+    huge = float(np.finfo(float).max)
+    t = replace(trajectory, epoch=replace(trajectory.epoch, tai_seconds=huge), times_s=[0.0, 1.0, huge])
+    with pytest.raises(FrameTimeError, match="Epoch TAI seconds must be finite"):
+        transform_trajectory(t, "GCRF")
+
+    class LimitedCoverage:
+        def sample(self, epoch):
+            if epoch.tai_seconds > trajectory.epoch.tai_seconds:
+                raise ValueError("outside EOP range")
+
+    with pytest.raises(ValueError, match="outside EOP range"):
+        transform_trajectory(trajectory, "GCRF", eop_series=LimitedCoverage())
+
+
 def test_canonical_frames_transform_both_state_and_correlated_covariance(trajectory):
     matrix = np.eye(6) * 1e-7
     matrix[0, 4] = matrix[4, 0] = 3e-8
@@ -696,6 +934,27 @@ def test_rinex_observation_values_and_quality_indicators_roundtrip(version):
     assert parse_rinex(encode_rinex(value).decode()).records == value.records
 
 
+def test_rinex_observation_header_continuations_and_time_scale():
+    codes = "C1C L1C D1C S1C C1W L1W D1W S1W C2W L2W D2W S2W C5Q L5Q".split()
+    gps = _rinex_header(" " * 48 + "GPS", "TIME OF FIRST OBS")
+    utc = _rinex_header(" " * 48 + "UTC", "TIME OF FIRST OBS")
+    source = "\n".join([
+        _rinex_header("     3.05           O                   G", "RINEX VERSION / TYPE"),
+        _rinex_header("G   14 " + " ".join(codes[:13]), "SYS / # / OBS TYPES"),
+        _rinex_header("       L5Q", "SYS / # / OBS TYPES"),
+        gps,
+        _rinex_header("", "END OF HEADER"),
+        "> 2024 01 01 00 00  0.0000000  0  1",
+        "G01" + "".join(f"{i:14.3f}15" for i in range(1, 15)),
+    ])
+    value = parse_rinex(source)
+    assert value.observation_types["G"] == tuple(codes)
+    assert value.records[0]["satellites"][0]["observations"]["L5Q"]["value"] == 14
+    assert parse_rinex(encode_rinex(value).decode()) == value
+    with pytest.raises(DataIOError, match="Conflicting RINEX"):
+        parse_rinex(source.replace(gps, utc + "\n" + gps))
+
+
 def test_rinex_malformed_numeric_observation_is_reported_as_data_io_error():
     raw = (
         "\n".join(
@@ -712,6 +971,56 @@ def test_rinex_malformed_numeric_observation_is_reported_as_data_io_error():
 
     with pytest.raises(DataIOError, match="RINEX values must be finite"):
         parse_rinex(raw)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "match"),
+    [
+        ("RANGE = ", "COMMENT omit\u2028RANGE = ", "printable"),
+        ("RANGE = ", "COMMENT omit\vRANGE = ", "printable"),
+        ("1251.430312759146", "-1e-999", "underflows"),
+        ("1251.430312759146", "1_000", "numeric"),
+        ("18.454853241568", "90.00000000000000001", "ANGLE_2"),
+        ("180.000000000000", "-180.00000000000000001", "ANGLE_1"),
+        (
+            "RANGE = 2000-01-01T12:00:00Z 1251.430312759146",
+            "DOPPLER_COUNT = 2000-01-01T12:00:00Z 4503599627370496.5",
+            "integer count",
+        ),
+    ],
+)
+def test_native_tdm_cannot_normalize_hidden_or_rounded_observations(tmp_path, old, new, match):
+    source = ROOT / "examples/tracking_od/public_reduced_geometric_azel_range.tdm"
+    path = tmp_path / "observations.tdm"
+    path.write_text(source.read_text().replace(old, new, 1))
+    with pytest.raises(DataIOError, match=match):
+        read_data(path, format="tdm-kvn")
+
+
+@pytest.mark.parametrize("format", ["tdm-kvn", "tdm-xml"])
+def test_native_tdm_preserves_reduced_observations_and_comments(tmp_path, format):
+    source = ROOT / "examples/tracking_od/public_reduced_geometric_azel_range.tdm"
+    raw = source.read_text().replace("DATA_START\n", "DATA_START\nCOMMENT note = retained\n")
+    raw = raw.replace("1251.430312759146", "5e-324", 1).replace("18.454853241568", "90", 1)
+    native = parse_tracking(raw.replace("\n", "\r\n"))
+    path = tmp_path / format
+    path.write_bytes(encode_tracking(native, format=format))
+    recovered = read_data(path, format=format)
+    assert recovered == native
+    reduced = parse_navigation(encode_tracking(recovered, format="tdm-kvn").decode(), format="tdm-kvn")
+    assert reduced.segments[0].observations == parse_navigation(raw, format="tdm-kvn").segments[0].observations
+
+
+@pytest.mark.parametrize("format", ["tdm-kvn", "tdm-xml"])
+def test_native_tdm_roundtrips_exact_integer_and_fractional_counts(tmp_path, format):
+    source = ROOT / "examples/tracking_od/public_reduced_geometric_azel_range.tdm"
+    raw = source.read_text().replace("RANGE = ", "DOPPLER_COUNT = ", 2)
+    raw = raw.replace("1251.430312759146", "18446744073709551616", 1).replace("1110.616722553167", "123.125", 1)
+    native = parse_tracking(raw)
+    path = tmp_path / format
+    path.write_bytes(encode_tracking(native, format=format))
+    assert "18446744073709551616" in path.read_text()
+    assert read_data(path, format=format) == native
 
 
 def test_tdm_malformed_numeric_observation_is_reported_as_data_io_error():

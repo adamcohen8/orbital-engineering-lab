@@ -5,7 +5,11 @@ from dataclasses import asdict
 import numpy as np
 
 from sim.analysis.event_refinement import availability_intervals, refine_availability_transitions
-from sim.analysis.global_coverage import _prepare_ecef_state
+from sim.analysis.global_coverage import (
+    _ANGULAR_TOLERANCE_RAD,
+    _RANGE_TOLERANCE_KM,
+    _prepare_ecef_state,
+)
 from sim.analysis.healpix import cached_healpix_wgs84_centers
 from sim.analysis.observer_target_geometry import evaluate_surface_targets_ecef
 from sim.utils.geodesy import WGS84_A_KM, WGS84_B_KM, geodetic_to_ecef_km
@@ -25,7 +29,13 @@ def evaluate_sensor_gate(gate, config, history, frame_context, *, cell_windows=N
     mounting = np.asarray(config.get("quat_body_from_sensor", [1, 0, 0, 0]), dtype=float)
     half_angle = np.deg2rad(float(config["half_angle_deg"]))
     max_range = config.get("max_range_km")
-    backend = config.get("numeric_backend", "rust") if gate.cell_index is not None else "python"
+    # Point and HEALPix gates share the same WGS84 surface-target kernel.  A
+    # point gate used to force the reference implementation, which made the
+    # access-chain selector misleading and left the most common exact-target
+    # route outside the native coverage contract.  Preserve an explicit
+    # ``numeric_backend="python"`` comparison, but otherwise honor the
+    # resolved coverage selector for both target forms.
+    backend = config.get("numeric_backend", "rust")
 
     def geometry(observer, boresight):
         result = evaluate_surface_targets_ecef(
@@ -38,14 +48,40 @@ def evaluate_sensor_gate(gate, config, history, frame_context, *, cell_windows=N
     times = history.times_s
     positions, boresights = _prepare_ecef_state(
         times, history.position_eci_km, history.attitude_quat_bn, mounting, frame_context,
+        numeric_backend=backend,
     )
-    available = [geometry(pos, axis) for pos, axis in zip(positions, boresights, strict=True)]
+    available = []
+    mask = None
+    if backend == "rust" and len(positions) > 1 and positions.shape == boresights.shape:
+        from sim.rust_coverage_backend import try_surface_targets_tile
+
+        # The scalar entry point checks the fixed WGS84 target, normal, cone
+        # and range. Keep its per-row NumPy norm check too, including rounding
+        # at the unit-vector threshold. Replay suspect rows in scalar order
+        # so bad evidence produces the same first error and message.
+        available.append(geometry(positions[0], boresights[0]))
+        if (
+            np.all(np.isfinite(positions[1:]))
+            and np.all(np.isfinite(boresights[1:]))
+            and all(abs(float(np.linalg.norm(axis)) - 1.0) <= 1.0e-10 for axis in boresights[1:])
+        ):
+            mask = try_surface_targets_tile(
+                positions[1:], targets, normals, boresights[1:], half_angle,
+                None if max_range is None else float(max_range),
+                _ANGULAR_TOLERANCE_RAD, _RANGE_TOLERANCE_KM,
+            )
+    if mask is None:
+        start = len(available)
+        available.extend(geometry(pos, axis) for pos, axis in zip(positions[start:], boresights[start:], strict=True))
+    else:
+        available.extend(mask[:, 0].tolist())
 
     def evaluate(time):
         state = history.state_at(time)
         pos, axis = _prepare_ecef_state(
             np.asarray([time]), state.position_eci_km[None, :],
             state.attitude_quat_bn[None, :], mounting, frame_context,
+            numeric_backend=backend,
         )
         passes = geometry(pos[0], axis[0])
         return passes, "available" if passes else "not_covered"
@@ -58,7 +94,7 @@ def evaluate_sensor_gate(gate, config, history, frame_context, *, cell_windows=N
             transitions = refine_availability_transitions(
                 times, np.asarray(available), reasons, evaluator_at_time=evaluate,
                 time_tolerance_s=float(config["transition_time_tolerance_s"]),
-                max_iterations=config["transition_max_iterations"], numeric_backend="python",
+                max_iterations=config["transition_max_iterations"], numeric_backend=backend,
             )
         windows = [asdict(row) for row in availability_intervals(
             times, np.asarray(available), reasons, transitions=transitions,

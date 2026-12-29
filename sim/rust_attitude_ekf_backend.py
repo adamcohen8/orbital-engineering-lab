@@ -45,3 +45,16 @@ def propagate(state, inertia, dt_s):
         .copy()
         .reshape(7)
     )
+
+
+def constraint_transition(state, inertia, dt_s):
+    """Map for exact quaternion constraints, requiring tangent projection by the caller."""
+    context = _context(_factory(), np.asarray(inertia, dtype="<f8").reshape(3, 3).tobytes())
+    method = getattr(context, "constraint_transition", None)
+    if method is None:
+        raise RuntimeError("Rust mixed attitude EKF requires AttitudeEKFContext.constraint_transition")
+    raw = method(np.asarray(state, dtype="<f8").reshape(7).tobytes(), float(dt_s))
+    values = np.frombuffer(raw, dtype="<f8")
+    if values.size != 49:
+        raise RuntimeError("Rust attitude EKF returned an invalid constraint transition")
+    return values.reshape(7, 7)

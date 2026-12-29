@@ -79,6 +79,58 @@ def test_plot_rejects_unknown_kind(tmp_path):
         render_confidence_plot("unknown", {"rows": []}, tmp_path / "out.png")
 
 
+def test_failure_overlap_counts_every_planned_assessment_finding(tmp_path, monkeypatch):
+    import sim.plotting.confidence as plots
+    from sim.analysis.confidence import assess, make_plan, record_case
+
+    plan = make_plan(
+        question="Is mass below the limit?", source={"study": "mass"},
+        requirements=[dict(id="mass", metric="mass_kg", operator="less_than", units="kg", limit=250)],
+        trials=[dict(iteration=i, config_hash=f"{i:064x}", seed=None, sampled_parameters={}) for i in range(4)],
+    )
+    packet = assess(plan, [
+        record_case(plan, 0, config_hash=f"{0:064x}", evidence={"mass_kg": 240}),
+        record_case(plan, 1, config_hash=f"{1:064x}", evidence={"mass_kg": 250}),
+        record_case(plan, 2, config_hash=f"{2:064x}", error="no result"),
+    ])
+    bars = {}
+
+    def capture(fig, *args, **kwargs):
+        ax = fig.axes[0]
+        bars.update((tick.get_text(), bar.get_height()) for tick, bar in zip(ax.get_xticklabels(), ax.patches))
+
+    monkeypatch.setattr(plots, "save_oel_figure", capture)
+    result = render_confidence_plot("failure_overlap", packet, tmp_path / "overlap.png")
+    assert bars == {"pass": 1, "mass": 1, "unresolved": 2}
+    assert result["rows"] == 4
+    assert result["recorded_data"] == packet["findings"]
+    assert result["source_assessment_sha256"] == packet["assessment_sha256"]
+
+
+def test_confidence_plot_sidecars_bind_the_plotted_evidence(tmp_path, monkeypatch):
+    import sim.plotting.confidence as plots
+
+    labels = []
+
+    def capture(fig, *args, **kwargs):
+        labels.extend(tick.get_text() for tick in fig.axes[0].get_xticklabels())
+
+    monkeypatch.setattr(plots, "save_oel_figure", capture)
+    data = {
+        "cases": [{"iteration": 0}, {"iteration": 1}],
+        "counts": {"planned": 3, "completed": 2, "eligible": 2, "passed": 1},
+        "observed_fraction": None,
+        "plan": {"target": 0.99},
+        "numerics": {"cases": [{"levels": [{"label": "base", "value": 2.5}]}]},
+    }
+    result = render_confidence_plot("reliability_bound", data, tmp_path / "bound.png")
+    assert labels == ["Confirmed passes / planned", "Target"]
+    assert result["recorded_data"]["counts"] == data["counts"]
+    convergence = render_confidence_plot("numerical_convergence", data, tmp_path / "levels.png")
+    assert convergence["recorded_data"] == data["numerics"]["cases"]
+    assert convergence["rows"] == 1
+
+
 def test_retained_report_digest_is_checked_before_render(tmp_path):
     report = {
         "report_sha256": "",
@@ -168,7 +220,7 @@ def test_investigation_outputs_bind_cross_file_identities(tmp_path):
             render_investigation_outputs(tampered_root, tmp_path / f"{filename[:-5]}-figures")
 
 
-def test_mission_audit_outputs_require_plan_identity(tmp_path):
+def test_mission_audit_outputs_require_plan_identity(tmp_path, monkeypatch):
     import hashlib
 
     root = tmp_path / "mission"
@@ -195,7 +247,19 @@ def test_mission_audit_outputs_require_plan_identity(tmp_path):
     resolution = {"plan_sha256": plan_hash, "rows": rows, "status": "reopened"}
     resolution["resolution_sha256"] = _semantic_sha(resolution)
     (root / "resolution.json").write_text(json.dumps(resolution))
+    from examples.engineering_confidence import figures
+
+    render = figures.render_confidence_plot
+    axes = []
+
+    def capture(kind, records, *args, **kwargs):
+        if kind == "numerical_convergence":
+            axes.append(records["rows"][0]["axis_label"])
+        return render(kind, records, *args, **kwargs)
+
+    monkeypatch.setattr(figures, "render_confidence_plot", capture)
     manifests = render_mission_audit_outputs(root, tmp_path / "figures")
+    assert len(axes) == 1 and "recovery substep limit (s)" in axes[0]
     assert len(manifests) == 5
     resolution["rows"][0]["separation_s"] = 999.0
     (root / "resolution.json").write_text(json.dumps(resolution))

@@ -10,16 +10,17 @@ import numpy as np
 
 from sim.aero.core import AeroState
 from sim.dynamics.orbit.atmosphere import atmosphere_state_from_model
+from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
 _AXES = ("alpha_deg", "beta_deg", "mach", "log10_kn")
 
 
-@lru_cache(maxsize=1)
-def _flow_config():
+@lru_cache(maxsize=2)
+def _flow_config(numeric_backend: str = "rust"):
     from sim.dynamics.reentry import ReentryConfig
 
-    return ReentryConfig(numeric_backend="python")
+    return ReentryConfig(numeric_backend=numeric_backend)
 
 
 def _array(value, shape, label):
@@ -138,8 +139,12 @@ class CoefficientTable:
         sound_speed_m_s: float,
         surface_rad=(0.0, 0.0, 0.0),
         center_body_m=(0.0, 0.0, 0.0),
+        numeric_backend: str = "rust",
     ):
         """Evaluate loads from an already-resolved atmospheric flow."""
+        backend = normalize_numeric_backend(
+            numeric_backend, error_message="numeric_backend must be python or rust"
+        )
         rho = float(flow.density_kg_m3)
         speed = float(flow.relative_speed_m_s)
         sound = float(sound_speed_m_s)
@@ -150,6 +155,57 @@ class CoefficientTable:
         if not speed or not rho:
             z = np.zeros(3)
             return AeroLoads(z, z, np.zeros((3, 3)), 0.0, 0.0, speed / sound, 0.0, 0.0, np.zeros(6), z, z, z)
+        if backend == "rust":
+            from sim.rust_vehicle_backend import rocket_table_aero_loads
+
+            (
+                force,
+                moment,
+                jac,
+                alpha_deg,
+                beta_deg,
+                mach,
+                log10_kn,
+                pressure_pa,
+                coeff,
+                lift,
+                drag,
+                wind,
+            ) = rocket_table_aero_loads(
+                relative_velocity_eci_km_s=flow.relative_velocity_eci_km_s,
+                attitude_quat_bn=state.attitude_quat_bn,
+                density_kg_m3=rho,
+                speed_m_s=speed,
+                sound_speed_m_s=sound,
+                pressure_pa=float(flow.dynamic_pressure_pa),
+                area_m2=self.area,
+                lengths=self.lengths,
+                reference_body_m=self.reference,
+                control=self.control,
+                damping=self.damping,
+                surface_rad=surface_rad,
+                angular_rate_body_rad_s=state.angular_rate_body_rad_s,
+                center_body_m=center_body_m,
+                alpha_axis=self.axes[0],
+                beta_axis=self.axes[1],
+                mach_axis=self.axes[2],
+                kn_axis=self.axes[3],
+                coefficients=self.values,
+            )
+            return AeroLoads(
+                force,
+                moment,
+                jac,
+                alpha_deg,
+                beta_deg,
+                mach,
+                log10_kn,
+                pressure_pa,
+                coeff,
+                lift,
+                drag,
+                wind,
+            )
         wind = np.asarray(flow.relative_velocity_eci_km_s, dtype=float).reshape(3) * (1000.0 / speed)
         body = quaternion_to_dcm_bn(state.attitude_quat_bn)
         alpha, beta = self.flow_angles_rad(body @ wind)
@@ -171,8 +227,13 @@ class CoefficientTable:
         return AeroLoads(force, moment, jac, *keys, q, coeff, lift, drag, wind)
 
     @staticmethod
-    def resolve_flow(state, env) -> AeroState:
+    def resolve_flow(state, env, numeric_backend: str | None = None) -> AeroState:
         """Resolve atmosphere and wind before applying an attitude or looking up coefficients."""
+        if numeric_backend is None:
+            numeric_backend = env.get("numeric_backend", "rust")
+        backend = normalize_numeric_backend(
+            numeric_backend, error_message="numeric_backend must be python or rust"
+        )
         r, v, t = state.position_eci_km, state.velocity_eci_km_s, state.t_s
         model = env.get("atmosphere_model")
         if model:
@@ -189,13 +250,36 @@ class CoefficientTable:
         from sim.dynamics.reentry import atmospheric_flow_for_state
 
         return atmospheric_flow_for_state(
-            r, v, t, _flow_config(), {**env, "density_kg_m3": rho, "sound_speed_m_s": sound}
+            r,
+            v,
+            t,
+            _flow_config(backend),
+            {**env, "density_kg_m3": rho, "sound_speed_m_s": sound},
         )
 
-    def evaluate(self, state, env, surface_rad=(0.0, 0.0, 0.0), center_body_m=(0.0, 0.0, 0.0)):
+    def evaluate(
+        self,
+        state,
+        env,
+        surface_rad=(0.0, 0.0, 0.0),
+        center_body_m=(0.0, 0.0, 0.0),
+        numeric_backend: str | None = None,
+    ):
         """Use the same atmosphere and relative-velocity convention as heating."""
-        flow = self.resolve_flow(state, env)
-        return self.evaluate_flow(state, flow, flow.sound_speed_m_s, surface_rad=surface_rad, center_body_m=center_body_m)
+        if numeric_backend is None:
+            numeric_backend = env.get("numeric_backend", "rust")
+        backend = normalize_numeric_backend(
+            numeric_backend, error_message="numeric_backend must be python or rust"
+        )
+        flow = self.resolve_flow(state, env, numeric_backend=backend)
+        return self.evaluate_flow(
+            state,
+            flow,
+            flow.sound_speed_m_s,
+            surface_rad=surface_rad,
+            center_body_m=center_body_m,
+            numeric_backend=backend,
+        )
 
 
 def research_table(scale=1.0):

@@ -61,6 +61,21 @@ def _group_statistics(records: Sequence[Mapping[str, Any]], key: str) -> list[di
     return [{key: value, **_statistics(groups[value])} for value in sorted(groups)]
 
 
+def _residual_serial_statistics(values: np.ndarray) -> tuple[float | None, float | None]:
+    """Compute centered lag and raw-energy Durbin-Watson for at least two residuals."""
+    lag1 = None
+    # Repeated nonbinary fractions can differ from their floating-point mean.
+    if not np.all(values == values[0]):
+        centered = values - float(np.mean(values))
+        centered_energy = float(np.dot(centered, centered))
+        if centered_energy > 0.0:
+            lag1 = float(np.dot(centered[:-1], centered[1:]) / centered_energy)
+    raw_energy = float(np.dot(values, values))
+    differences = np.diff(values)
+    durbin_watson = None if raw_energy <= 0.0 else float(np.dot(differences, differences) / raw_energy)
+    return lag1, durbin_watson
+
+
 def _statistics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     values = np.array([value for record in records if (value := _residual_value(record)) is not None], dtype=float)
     finite = values[np.isfinite(values)]
@@ -79,17 +94,12 @@ def _statistics(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
             "durbin_watson": None,
             "whiteness_status": "nonfinite_values" if nonfinite_count else "insufficient_samples",
         }
-    centered = finite - float(np.mean(finite))
-    centered_energy = float(np.dot(centered, centered))
-    raw_energy = float(np.dot(finite, finite))
     lag1 = None
     durbin_watson = None
     whiteness_status = "nonfinite_values" if nonfinite_count else "insufficient_samples"
     if finite.size >= 2 and not nonfinite_count:
-        lag1 = None if centered_energy <= 0.0 else float(np.dot(centered[:-1], centered[1:]) / centered_energy)
-        durbin_watson = None if raw_energy <= 0.0 else float(np.dot(np.diff(finite), np.diff(finite)) / raw_energy)
-        if not nonfinite_count:
-            whiteness_status = "computed"
+        lag1, durbin_watson = _residual_serial_statistics(finite)
+        whiteness_status = "computed"
     return {
         "residual_count": int(finite.size),
         "nonfinite_count": nonfinite_count,

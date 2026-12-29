@@ -229,6 +229,8 @@ def test_pursuit_arcade_uses_level_nine_shape_with_arcade_clock() -> None:
     assert game_arcade._game_arcade_goal_range_step_km(config) == pytest.approx(0.005)
     assert game_arcade._game_arcade_min_goal_range_km(config) == pytest.approx(0.005)
     assert config.scenario.metadata["game"]["level_name"] == "Pursuit Arcade"
+    assert config.scenario.objects["target"].flight_software.params["translation_mode"] == "passive_retreat"
+    assert "retreat" in training_cfg.learning_goal
     assert training_cfg.scenario_id == "rpo_arcade_pursuit"
     assert training_cfg.goal_range_km == pytest.approx(0.1)
     assert training_cfg.max_time_s == pytest.approx(12000.0)
@@ -925,6 +927,7 @@ def test_arcade_round_briefing_lines_show_transition_summary() -> None:
     assert "Round 3 starts with 5001 s" in lines[3]
     assert "Next pursuit target: close within 95.00 m." in lines[4]
     assert "Fuel resets" in lines[5]
+    assert "fixed evasion direction" not in lines[5]
 
 
 def test_arcade_score_is_zero_until_success() -> None:
@@ -1219,6 +1222,30 @@ def test_operator_plot_context_uses_initial_coast_not_goal_nmt_for_level_one() -
     assert coast[:, 2] == pytest.approx(0.0)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_operator_evasion_preview_follows_the_controlled_target(monkeypatch, backend):
+    from types import SimpleNamespace
+
+    from sim.game.backend import configure_game_backend
+
+    path = Path("sim/game/configs/game_training_rpo_11_evasive_target_survival.yaml")
+    config = configure_game_backend(SimulationConfig.from_yaml(path), backend)
+    # The reference is initialized from the target. The autonomous chaser
+    # starts 5 km behind it with 1 m/s of cross-track velocity.
+    target = np.hstack(coes_mapping_to_rv_eci(config.scenario.objects["target"].initial_state["coes"]))
+    snapshot = SimpleNamespace(truth={"target": target, "target_reference": target.copy()})
+    monkeypatch.setattr(game_runner, "_start_game_attempt", lambda *a, **kw: (None, None, snapshot))
+
+    context = game_launcher._operator_plot_context(path, config_override=config)
+    assert context.pilot_dashboard_kwargs["controlled_object_id"] == "target"
+    assert context.pilot_dashboard_kwargs["reference_object_id"] == "target_reference"
+    plan = OperatorBurnPlan((OperatorBurn(0.0, (0.0, 0.1, 0.0)),))
+    trajectory, markers = game_launcher._operator_planned_trajectory(context, plan)
+
+    assert trajectory[0] == pytest.approx(np.zeros(6))
+    assert markers[0] == pytest.approx([0.0, 0.0, 0.0, 0.0, 0.0001, 0.0])
+
+
 def test_operator_planned_trajectory_applies_burns_and_extends_one_orbit() -> None:
     path = Path("sim/game/configs/game_training_rpo_01_coast_relative_motion.yaml")
     context = game_launcher._operator_plot_context(path)
@@ -1247,6 +1274,46 @@ def test_operator_planned_trajectory_applies_burns_and_extends_one_orbit() -> No
         float(context.mean_motion_rad_s),
     )[0]
     assert trajectory[-1] == pytest.approx(expected_final, abs=1.0e-9)
+
+
+@pytest.mark.parametrize("mode", ["linearized", "nonlinear", "ya"])
+def test_operator_previews_keep_explicit_python_backend(monkeypatch, mode):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from sim.dynamics.orbit import cr3bp
+    from sim.game.backend import configure_game_backend
+
+    level = "07_elliptic_burn_then_approach" if mode == "ya" else "bonus_cislunar_rendezvous"
+    path = Path(f"sim/game/configs/game_training_rpo_{level}.yaml")
+    config = configure_game_backend(SimulationConfig.from_yaml(path), "python")
+    if mode == "ya":
+        chief = np.array([9000.0, 0.0, 0.0, 0.0, 6.0, 0.0])
+        kernels = [(game_launcher, "ya_closed_form_transition_matrix")]
+    else:
+        config = config.with_value("metadata.game.cr3bp_projection_mode", mode)
+        chief = cr3bp.cr3bp_halo_seed_state_km_s(family="l2_nrho_southern")
+        kernels = [
+            (cr3bp, "propagate_cr3bp_state"),
+            (game_pygame_dashboard, "propagate_cr3bp_reference_stm" if mode == "linearized" else "propagate_cr3bp_state"),
+        ]
+    snapshot = SimpleNamespace(truth={"target": chief})
+    monkeypatch.setattr(game_runner, "_start_game_attempt", lambda *a, **kw: (None, None, snapshot))
+    spies = []
+    for owner, name in kernels:
+        spy = Mock(wraps=getattr(owner, name))
+        monkeypatch.setattr(owner, name, spy)
+        spies.append(spy)
+
+    context = game_launcher._operator_plot_context(path, config_override=config)
+    assert context.pilot_dashboard_kwargs["numeric_backend"] == "python"
+    for spy in spies:
+        assert spy.called and all(call.kwargs["numeric_backend"] == "python" for call in spy.call_args_list)
+        spy.reset_mock()
+    plan = OperatorBurnPlan(burns=(OperatorBurn(time_s=10.0, delta_v_ric_m_s=(0.0, 0.1, 0.0)),))
+    game_launcher._operator_planned_trajectory(context, plan)
+    for spy in spies:
+        assert spy.called and all(call.kwargs["numeric_backend"] == "python" for call in spy.call_args_list)
 
 
 def test_operator_cislunar_preview_uses_configured_cr3bp_projection() -> None:
@@ -1540,6 +1607,8 @@ def test_defensive_levels_use_onboard_rpo_stack_without_external_provider() -> N
     assert first_runtime.stack.identity.stack_id == "fsw.rpo_reference"
     assert second_runtime.stack.identity.stack_id == "fsw.rpo_reference"
     assert first_runtime is not second_runtime
+    assert first_runtime.max_delta_v_m_s == pytest.approx(0.1)
+    assert second_runtime.max_delta_v_m_s == pytest.approx(0.1)
 
 
 def test_arcade_defensive_profile_is_seeded_presentation_configuration() -> None:
@@ -1613,3 +1682,43 @@ def test_evasion_empty_player_fuel_cuts_off_thrust_without_failing() -> None:
     np.testing.assert_allclose(snapshot.applied_thrust["target"], 0.0, atol=1e-15)
     assert snapshot.time_s > initial.time_s
     assert not tracker.score().level_failed
+
+
+@pytest.mark.parametrize("click", [False, True])
+@pytest.mark.parametrize("text", ["2", "-"])
+def test_operator_submit_validates_last_edit_in_same_event_batch(monkeypatch, click, text):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from sim.game import operator_planning as planner
+
+    saved = Mock()
+    monkeypatch.setattr(planner, "_save_operator_burn_plan", saved)
+    monkeypatch.setattr(planner, "_operator_plot_context", Mock(return_value=SimpleNamespace(training_config=None)))
+    monkeypatch.setattr(planner, "_operator_objectives_content_height", Mock(return_value=0))
+    monkeypatch.setattr(planner, "_operator_equation_sheet_content_height", Mock(return_value=0))
+    monkeypatch.setattr(planner, "_operator_planned_trajectory_cache_key", Mock(return_value=()))
+    monkeypatch.setattr(planner, "_operator_widget_renderer", Mock())
+    option = SimpleNamespace(path=None, scenario_id="edit", controlled_object_id="chaser",
+                             target_object_id="target", time_budget_s=60., delta_v_budget_m_s=1.)
+    pg = Mock()
+    pg.Rect = lambda x, y, w, h: SimpleNamespace(x=x, y=y, w=w, h=h, width=w, height=h, right=x+w)
+    pg.mouse.get_pos.return_value = (1200, 660)
+    enter = SimpleNamespace(type=pg.KEYDOWN, key=pg.K_RETURN)
+    launch = SimpleNamespace(type=pg.MOUSEBUTTONDOWN, button=1)
+    pg.event.get.return_value = [
+        SimpleNamespace(type=pg.KEYDOWN, key=1, unicode=text),
+        launch if click else enter,
+        SimpleNamespace(type=pg.QUIT),
+    ]
+    plan = planner._run_operator_plan_screen(
+        pg, SimpleNamespace(get_size=lambda: (1280, 720)), None, option=option,
+        font=None, small_font=None, title_font=None,
+        initial_plan=OperatorBurnPlan(burns=(OperatorBurn(time_s=1., delta_v_ric_m_s=(0., 0.1, 0.)),)),
+    )
+    if text == "-":
+        assert plan is None
+        saved.assert_not_called()
+    else:
+        assert plan.burns[0].time_s == 12.
+        saved.assert_called_once_with("edit", plan)

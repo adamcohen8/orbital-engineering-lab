@@ -55,7 +55,10 @@ CDM version `1.0`, one relative-metadata section, exactly `OBJECT1` followed by
 object. It validates required keywords, dates, finite numeric values, declared
 units, covariance ordering, symmetry, and positive-semidefinite covariance.
 
-The analysis-ready subset requires `EME2000` or `GCRF` object states. XML/NDM
+The analysis-ready subset requires both object states to use the same frame
+(`EME2000` or `GCRF`) and the same `ORBIT_CENTER`. An omitted center defaults
+to Earth. Messages with different origins remain inspectable, but assessment
+requires the caller to supply states with a common origin. XML/NDM
 containers, more than two objects, and extended drag/SRP/thrust covariance
 dimensions are rejected rather than discarded. Optional standard metadata and
 user-defined fields in the bounded profile survive semantic round-trip; exact

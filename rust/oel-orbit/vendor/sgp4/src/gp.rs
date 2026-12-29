@@ -9,6 +9,14 @@ pub enum Error {
         t: f64,
     },
 
+    InvalidMeanMotion {
+        /// Interpolated resonance mean motion in radians per minute
+        mean_motion: f64,
+
+        /// Minutes since epoch
+        t: f64,
+    },
+
     OutOfRangePerturbedEccentricity {
         /// Eccentricity value (unitless)
         eccentricity: f64,
@@ -40,6 +48,10 @@ impl core::fmt::Display for Error {
                     eccentricity,
                     t,
                 )
+            ),
+            Error::InvalidMeanMotion { mean_motion, t } => write!(
+                formatter,
+                "SGP4 error code 2: invalid mean motion {mean_motion} rad/min at {t} minutes since epoch"
             ),
             Error::OutOfRangePerturbedEccentricity { eccentricity, t } => formatter.write_fmt(
                 core::format_args!(

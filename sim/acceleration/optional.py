@@ -6,10 +6,12 @@ from typing import Any, TypeVar
 F = TypeVar("F", bound=Callable[..., Any])
 
 try:  # pragma: no cover - covered indirectly when numba is installed.
-    from numba import njit as _numba_njit  # type: ignore
+    from numba import config as _numba_config  # type: ignore
+    from numba import njit as _numba_njit
 
-    NUMBA_AVAILABLE = True
-    NUMBA_IMPORT_ERROR = ""
+    # With the JIT disabled, njit returns the undecorated Python function.
+    NUMBA_AVAILABLE = not _numba_config.DISABLE_JIT
+    NUMBA_IMPORT_ERROR = "" if NUMBA_AVAILABLE else "Numba JIT disabled"
 except Exception as exc:  # pragma: no cover - depends on local optional deps.
     _numba_njit = None
     NUMBA_AVAILABLE = False

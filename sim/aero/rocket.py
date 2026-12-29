@@ -32,6 +32,7 @@ class RocketAeroConfig:
     beta_limit_deg: float = 20.0
     # The rocket engine supplies the resolved flow for table loads.
     coefficient_table: CoefficientTable | None = None
+    table_center_body_m: tuple[float, float, float] = (0.0, 0.0, 0.0)
 
     def __post_init__(self) -> None:
         if self.coefficient_table is not None:

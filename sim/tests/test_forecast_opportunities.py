@@ -128,6 +128,20 @@ def test_outage_cost_and_zero_budget():
     assert result["earliest_useful"] is None and result["status"] == "no_feasible"
 
 
+def test_measurement_on_closing_boundary_cannot_escape_station_outage():
+    issue, request = _case()
+    request["network"]["constraints"]["station_outages"] = {"later": [[300.0, 310.0]]}
+    booking = request["network"]["candidates"][1]["tracking_pass"]
+    booking.update(start_s=295.0, end_s=300.0)
+    with pytest.raises(ValueError, match="station or time"):
+        propose(issue, request)
+    # The row at 300 s belongs to the next slot, which is blocked.
+    booking.update(start_s=300.0, end_s=305.0)
+    result = propose(issue, request)["data"]
+    assert result["selected"]["id"] == "early"
+    assert result["alternatives"][1]["feasibility_reasons"] == ["station_outage"]
+
+
 def test_forecasts_must_match_schedule_and_come_from_pinned_issue():
     issue, request = _case()
     with pytest.raises(ValueError, match="Unsupported"):

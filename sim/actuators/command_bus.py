@@ -5,6 +5,7 @@ from __future__ import annotations
 from bisect import bisect_right, insort
 from dataclasses import dataclass
 from enum import Enum
+from hashlib import sha256
 from typing import Callable
 
 from sim.flight_software.contracts import (
@@ -99,7 +100,12 @@ class ActuatorCommandBus:
             raise ValueError("actuator device identities must be unique")
         self._devices = {identity: device for identity, device in zip(identities, devices)}
         self._ledger: dict[object, tuple[bytes, CommandDisposition]] = {}
-        self._highest_sequence: dict[tuple[str, str, str], int] = {}
+        # In step-only live sessions, retire typed packets but remember ID
+        # reuse for the entire boot. Scalar keys/values avoid a GC-tracked
+        # object graph per command. Empty bytes mark an original rejection.
+        self._retired: dict[tuple[str, str], dict[int, bytes]] = {}
+        # Packet IDs are bus-wide, but ordering is per device, source and boot.
+        self._highest_sequence: dict[tuple[tuple[str, str], str, str], int] = {}
         self._accepted: dict[tuple[str, str], list[_AcceptedCommand]] = {identity: [] for identity in identities}
         self._accepted_keys: dict[tuple[str, str], list[tuple[int, int]]] = {
             identity: [] for identity in identities
@@ -149,6 +155,17 @@ class ActuatorCommandBus:
                 ("duplicate" if disposition is CommandDisposition.DUPLICATE else "sequence_reuse",),
             )
 
+        if self._retired:
+            key = command.command_id
+            retired = self._retired.get((key.source_id, key.boot_id), {}).get(key.sequence)
+            if retired is not None:
+                duplicate = retired == sha256(fingerprint).digest()
+                return self._receipt(
+                    command, received_at,
+                    CommandDisposition.DUPLICATE if duplicate else CommandDisposition.REJECTED_SEQUENCE,
+                    ("duplicate" if duplicate else "sequence_reuse",),
+                )
+
         disposition, status = self._validate(command, received_at)
         effective_ns: int | None = None
         expiry_ns: int | None = None
@@ -167,7 +184,7 @@ class ActuatorCommandBus:
                     event_index = bisect_right(self._event_times_ns, event_time)
                     if event_index == 0 or self._event_times_ns[event_index - 1] != event_time:
                         insort(self._event_times_ns, event_time)
-            sequence_key = (command.actuator_id, command.command_id.source_id, command.command_id.boot_id)
+            sequence_key = (identity, command.command_id.source_id, command.command_id.boot_id)
             self._highest_sequence[sequence_key] = max(
                 command.command_id.sequence,
                 self._highest_sequence.get(sequence_key, command.command_id.sequence),
@@ -178,9 +195,28 @@ class ActuatorCommandBus:
             self._records.append(CommandAcceptanceRecord(command, receipt, effective_ns, expiry_ns))
         return receipt
 
+    def retire_before(self, time_ns: int) -> None:
+        """Discard replay history only for a forward-only, live owner."""
+        for key, (fingerprint, status) in self._ledger.items():
+            seen = self._retired.setdefault((key.source_id, key.boot_id), {})
+            seen[key.sequence] = sha256(fingerprint).digest() if status is CommandDisposition.ACCEPTED else b""
+        self._ledger.clear()
+        self._records.clear()
+        self._publications.clear()
+        del self._event_times_ns[:bisect_right(self._event_times_ns, time_ns)]
+        for identity, keys in self._accepted_keys.items():
+            # An expired command can still latch or identify the zero/idle
+            # demand. Keep the latest effective command AND all future ones.
+            index = bisect_right(keys, (time_ns, self._publication_order)) - 1
+            if index > 0:
+                del keys[:index]
+                del self._accepted[identity][:index]
+
     def snapshot_state(self) -> dict[str, object]:
         """Return deterministic replay state for a continuation checkpoint."""
 
+        if self._retired:
+            raise RuntimeError("Live command history cannot produce a replay checkpoint.")
         encoder = getattr(self, "_native_evidence_encoder", None)
         validator = getattr(self, "_native_boundary_validator", None)
         if encoder is not None and validator is not None:
@@ -207,7 +243,7 @@ class ActuatorCommandBus:
         }
 
     def restore_state(self, state: object) -> None:
-        if self._publications or self._ledger or any(self._accepted.values()):
+        if self._retired or self._publications or self._ledger or any(self._accepted.values()):
             raise RuntimeError("actuator command bus restore requires a fresh bus")
         if not isinstance(state, dict) or set(state) != {"publications"}:
             raise ValueError("actuator command bus checkpoint is invalid")
@@ -270,6 +306,12 @@ class ActuatorCommandBus:
         mode = DemandMode.ZERO if device.expiry_behavior is ExpiryBehavior.ZERO else DemandMode.IDLE
         return ActuatorDemand(actuator_id, mode, active.command, None)
 
+    def _next_hard_event_ns(self, *, after_time_ns: int) -> int | None:
+        """Peek at the first strictly later event without copying the sorted tail."""
+        events = self._event_times_ns
+        index = bisect_right(events, int(after_time_ns))
+        return events[index] if index < len(events) else None
+
     def hard_event_times_ns(self, *, after_time_ns: int | None = None) -> tuple[int, ...]:
         if after_time_ns is None:
             return tuple(self._event_times_ns)
@@ -310,7 +352,7 @@ class ActuatorCommandBus:
         effective_ns = _effective_ns(command)
         if expiry_ns is not None and effective_ns >= expiry_ns:
             return CommandDisposition.REJECTED_TIME, ("empty_command_validity_interval",)
-        sequence_key = (command.actuator_id, command.command_id.source_id, command.command_id.boot_id)
+        sequence_key = (identity, command.command_id.source_id, command.command_id.boot_id)
         highest = self._highest_sequence.get(sequence_key)
         if highest is not None and command.command_id.sequence < highest and not device.supports_scheduled_reordering:
             return CommandDisposition.REJECTED_SEQUENCE, ("older_sequence",)

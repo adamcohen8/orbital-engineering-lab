@@ -30,16 +30,13 @@ class SlrObservationContext:
         self.environment = dict(environment)
         self.frame_model, self.eop_path = frame_model, eop_path
         self.media = range_correction_model is two_way_optical_media_correction
-        self.epoch_offsets = {}
+        offsets = []
         prepared = []
         for row in rows:
             offset = float(row.get('epoch_offset_s', 0.))
             if not math.isfinite(offset) or (offset != 0. and not relative_light_time):
                 raise ValueError('Precise SLR epoch offsets require relative light time and finite seconds.')
-            jd = float(row['time_jd_utc'])
-            if jd in self.epoch_offsets and self.epoch_offsets[jd] != offset:
-                raise ValueError('Distinct precise SLR epochs collide in the native scalar-JD frame key.')
-            self.epoch_offsets[jd] = offset
+            offsets.append(offset)
             station = np.asarray(row['station_metadata']['ecef_km'], dtype=float)
             lat, lon, height = ecef_to_geodetic_deg_km(station)
             enu = ecef_to_enu_rotation(lat, lon)
@@ -53,9 +50,12 @@ class SlrObservationContext:
         self.output_width = 10 if self.shapiro_mu else 9
         self.relative_light_time = bool(relative_light_time)
         args = (_pack(prepared), float(initial_time_s), float(config.integration_substep_s))
-        self.native = (_extension().SLRObservationContext(*args, True, self.shapiro_mu) if self.shapiro_mu else
-                       _extension().SLRObservationContext(*args, True) if self.relative_light_time
-                       else _extension().SLRObservationContext(*args))
+        if any(offsets):
+            self.native = _extension().SLRObservationContext(*args, True, self.shapiro_mu, offsets)
+        elif self.relative_light_time:
+            self.native = _extension().SLRObservationContext(*args, True, self.shapiro_mu)
+        else:
+            self.native = _extension().SLRObservationContext(*args)
 
     def _plan(self, state):
         from sim.dynamics.orbit.rust_force_plan import force_codes, immutable_builtin_plan_signature, make_plan
@@ -73,7 +73,7 @@ class SlrObservationContext:
 
     def _relative_frame(self, epoch_jd, offset_s):
         return slr_station_rotation(
-            float(offset_s) + self.epoch_offsets[float(epoch_jd)], float(epoch_jd),
+            float(offset_s), float(epoch_jd),
             frame_model=self.frame_model, eop_path=self.eop_path, relative_time=True,
         ).ravel().tolist()
 
@@ -128,16 +128,13 @@ def try_slr_context(rows, *, initial_time_s, propagator, context, config, enviro
         raise ValueError('Earth Shapiro correction requires nonnegative finite GM and relative light time.')
     if prediction_backend == 'python':
         return None
-    offsets = {}
-    for row in rows:
-        jd, offset = float(row['time_jd_utc']), float(row.get('epoch_offset_s', 0.))
-        if jd in offsets and offsets[jd] != offset:
-            # The native callback key contains a scalar JD. The scalar
-            # measurement owner can retain distinct sub-JD row identities.
-            if prediction_backend == 'rust':
-                raise ValueError('Distinct precise SLR epochs collide in the native scalar-JD frame key.')
-            return None
-        offsets[jd] = offset
+    precise = any(float(row.get('epoch_offset_s', 0.)) != 0. for row in rows)
+    if precise and not relative_light_time:
+        raise ValueError('Precise SLR epoch offsets require relative light time and finite seconds.')
+    if precise and getattr(_extension(), 'SLR_EPOCH_OFFSETS_VERSION', 0) != 1:
+        if prediction_backend == 'rust':
+            raise ValueError('Precise SLR epoch offsets require a two-part station epoch binding.')
+        return None
     from sim.dynamics.orbit.propagator import OrbitPropagator
     from sim.dynamics.orbit.rust_force_plan import force_codes, native_force_plan_codes
     supported = (type(propagator) is OrbitPropagator and propagator.numeric_backend == 'rust'
@@ -151,9 +148,10 @@ def try_slr_context(rows, *, initial_time_s, propagator, context, config, enviro
         # Mirror the sampled-history owner's harmonic admission before making
         # a native context. Valid unnormalized/high-degree models retain their
         # established scalar callback route under automatic selection.
+        from sim.dynamics.orbit.propagator import _current_harmonic_table
         from sim.dynamics.orbit.spherical_harmonics import parse_spherical_harmonic_terms
         from sim.rust_orbit_backend import native_harmonic_degree_limit
-        harmonic = environment.get('_compiled_spherical_harmonics_terms')
+        harmonic = _current_harmonic_table(environment)
         limit = native_harmonic_degree_limit()
         if harmonic is None:
             terms = environment.get('_parsed_spherical_harmonics_terms')

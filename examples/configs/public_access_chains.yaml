@@ -98,7 +98,7 @@ outputs:
       transition_max_iterations: 30
       include_cell_csv: false
       include_fraction_plot: false
-      numeric_backend: python
+      numeric_backend: rust
     directed_links:
     - analysis_id: imager_to_relay_a
       link_id: imager_to_relay_a
@@ -121,7 +121,7 @@ outputs:
       transition_time_tolerance_s: 0.25
       transition_max_iterations: 30
       include_margin_plot: false
-      numeric_backend: python
+      numeric_backend: rust
       rx_object_id: satellite_b
     - analysis_id: imager_to_relay_b
       link_id: imager_to_relay_b
@@ -144,7 +144,7 @@ outputs:
       transition_time_tolerance_s: 0.25
       transition_max_iterations: 30
       include_margin_plot: false
-      numeric_backend: python
+      numeric_backend: rust
       rx_object_id: satellite_c
     - analysis_id: relay_a_to_north
       link_id: relay_a_to_north
@@ -167,7 +167,7 @@ outputs:
       transition_time_tolerance_s: 0.25
       transition_max_iterations: 30
       include_margin_plot: false
-      numeric_backend: python
+      numeric_backend: rust
       rx_ground_station_id: north_site
     - analysis_id: relay_b_to_alternate
       link_id: relay_b_to_alternate
@@ -190,7 +190,7 @@ outputs:
       transition_time_tolerance_s: 0.25
       transition_max_iterations: 30
       include_margin_plot: false
-      numeric_backend: python
+      numeric_backend: rust
       rx_ground_station_id: alternate_site
     access_chains:
     - analysis_id: live_downlink

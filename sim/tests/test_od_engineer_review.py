@@ -448,3 +448,35 @@ def test_unbound_reference_can_be_described_but_cannot_pass_accuracy_requirement
     reference["issued_solution_sha256"] = _digest(result)
     bound = build_engineer_review(result, reference=reference, requirements=requirements)["data"]
     assert bound["quality"]["requirements"][0]["status"] == "pass"
+
+
+@pytest.mark.parametrize("declared", [None, "d" * 64])
+def test_engineer_review_keeps_normalized_binding_separate_from_declared_digest(declared):
+    from sim.review.od_engineer import _digest, _normalize_result_payload, build_engineer_review, verify_engineer_review
+
+    result = _result()
+    if declared:
+        result["result_sha256"] = declared
+    normalized = _digest(_normalize_result_payload(result))
+    assert normalized != _digest(result)
+    reference = dict(_reference(), issued_solution_sha256=normalized)
+    packet = build_engineer_review(result, reference=reference, operation_metadata={"operation": "demo"})
+    data = verify_engineer_review(packet)
+    assert data["realized"]["binding"]["verified"]
+    assert data["operation"]["result_sha256"] == data["source_sha256"] == data["solution_sha256"] == (
+        declared or normalized
+    )
+    result["records"][0]["filtered_covariance"][0][0] *= 2.0
+    changed = build_engineer_review(result, reference=reference)
+    assert changed["data"]["realized"]["binding"]["status"] == "mismatch"
+
+
+def test_engineer_review_preserves_json_and_numpy_canonicalization():
+    from sim.review.od_engineer import _canonical, _digest
+
+    value = {3: (np.array([1.0, -0.0]), np.int32(7), np.float64(1.5), np.bool_(True), "x", None)}
+    canonical = _canonical(value)
+    assert json.dumps(canonical) == '{"3": [[1.0, -0.0], 7, 1.5, true, "x", null]}'
+    for invalid in (float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError, match="OD review cannot contain non-finite numbers"):
+            _digest({"rows": [[1.0, invalid]]})

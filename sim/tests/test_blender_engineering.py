@@ -51,6 +51,63 @@ def test_packet_delivery_and_dropouts(run, tmp_path):
         scene.load_replay(path, pin, selection=s)
 
 
+def test_selected_devices_retain_fields_for_overlapping_realizations(run, tmp_path):
+    edit(
+        run,
+        """INSERT INTO actuator_realization (object_id, actuator_id, interval_start_ns, interval_end_ns)
+           VALUES ('a','wheel',1000000000,3000000000),
+                  ('a','jet',1000000000,2000000000),
+                  ('b','wheel',1000000000,2000000000),
+                  ('a','wheel',7000000000,8000000000)""",
+    )
+    edit(
+        run,
+        """INSERT INTO actuator_device_state (object_id, actuator_id, interval_start_ns, field_name, value_real)
+           SELECT object_id, actuator_id, interval_start_ns, 'reading', 42. FROM actuator_realization""",
+    )
+    selection = scene.open_run(run).select(objects=("a", "b"), window_s=(2.0, 7.0))
+    path = tmp_path / "devices.json"
+    pin = scene.export_replay(run, path, groups=["devices"], selection=selection)
+    replay = scene.load_replay(path, pin, selection=selection)
+    (field,) = replay.require("actuator_device_state")
+    assert field.data["interval_start_ns"] == 1_000_000_000
+    assert replay.devices(2.0, "a")["wheel"]["device"]["reading"]["value"] == 42.
+    assert not replay.devices(3.0, "a")
+
+
+def test_replay_reads_schema_once_and_checks_later_table_units(run, tmp_path, monkeypatch):
+    from sim.review import ReviewWorkspace
+
+    calls = 0
+    schema = ReviewWorkspace.schema
+
+    def counted(workspace):
+        nonlocal calls
+        calls += 1
+        return schema(workspace)
+
+    monkeypatch.setattr(ReviewWorkspace, "schema", counted)
+    groups = ("flight", "devices", "resources")
+    first = tmp_path / "first.json"
+    pin = scene.export_replay(run, first, groups=groups)
+    replay = scene.load_replay(first, pin)
+    assert calls == 1
+    assert len(replay.require("object_state")) == 6
+    assert replay.context["units"]["object_state"]["time_s"] == "s"
+    assert replay.missing["spacecraft_resources"] == "Table unavailable in this review"
+
+    sidecar = run / "review" / "schema.json"
+    data = json.loads(sidecar.read_text(encoding="utf-8"))
+    columns = data["tables"]["actuator_device_state"]["columns"]
+    next(c for c in columns if c["name"] == "interval_start_ns")["unit"] = "s"
+    sidecar.write_text(json.dumps(data), encoding="utf-8")
+    second = tmp_path / "second.json"
+    with pytest.raises(ValueError, match=r"actuator_device_state\.interval_start_ns, expected ns"):
+        scene.export_replay(run, second, groups=groups)
+    assert calls == 2
+    assert not second.exists()
+
+
 def test_clock_boundaries(tmp_path):
     target = tmp_path / "side"
     w = _Writer("a" * 64, (0, 10), dict(clock="UTC elapsed", initial_jd_utc=2451545.0))
@@ -70,6 +127,76 @@ def test_clock_boundaries(tmp_path):
     w.add("packet", 3, {}, epoch=5)
     with pytest.raises(ValueError, match="clock"):
         w.save(tmp_path / "future")
+
+
+def test_command_chain_visibility_and_identity(tmp_path):
+    w = _Writer("a" * 64, (0, 5), {})
+    key = dict(object_id="A", command_source_id="flight", command_boot_id="boot", command_sequence=7)
+    for field, value in zip(key, ("B", "backup", "reboot", 8)):
+        w.add("actuator_commands", 0, dict(key, **{field: value}))
+    w.add("actuator_commands", 1, key)
+    w.add("actuator_command_receipts", 4, dict(key, disposition="duplicate"))
+    w.add("actuator_command_receipts", 3, dict(key, disposition="accepted"))
+    for t in (0, 1, 3, 4):
+        w.add("actuator_realization", t, key, end=t + 1)
+    w.add("actuator_realization", 4, dict(key, command_sequence=None), end=5)
+    path = tmp_path / "commands"
+    replay = scene.load_replay(path, w.save(path))
+    before, issued, received, duplicate, missing = replay.require("actuator_realization")
+    with pytest.raises(ValueError, match="Ambiguous command chain"):
+        replay.command_chain(duplicate)
+    command, receipt = replay.command_chain(received)
+    assert command is replay.require("actuator_commands")[-1]
+    assert receipt is replay.require("actuator_command_receipts")[0]
+    command.data["command_sequence"] = 8
+    assert replay.command_chain(issued) == (command, None)
+    assert replay.command_chain(before) == replay.command_chain(missing) == (None, None)
+
+
+def test_command_chain_respects_history_and_layer_replacement(tmp_path):
+    w = _Writer("a" * 64, (0, 3), {})
+    key = dict(object_id="A", command_source_id="flight", command_boot_id="boot", command_sequence=7)
+    w.add("actuator_commands", 0, key)
+    w.add("actuator_realization", 1, key, end=2)
+    path = tmp_path / "commands"
+    pin = w.save(path)
+    replay = scene.load_replay(path, pin)
+    interval = replay.require("actuator_realization")[0]
+    command = replay.require("actuator_commands")[0]
+    assert replay.command_chain(interval)[0] is command
+    replay.layers = {k: v for k, v in replay.layers.items() if k != "actuator_commands"}
+    assert replay.command_chain(interval) == (None, None)
+
+    replay.__init__(path.read_bytes(), pin, None)
+    replacement = replay.require("actuator_commands")[0]
+    assert replacement is not command
+    assert replay.command_chain(interval)[0] is replacement
+    replay.history = lambda name, t: ()
+    assert replay.command_chain(interval) == (None, None)
+
+    class FilteredReplay(type(replay)):
+        def history(self, name, t):
+            return ()
+
+    filtered = FilteredReplay(path.read_bytes(), pin, None)
+    assert filtered.command_chain(interval) == (None, None)
+
+
+@pytest.mark.parametrize("boot", ["boot", ["boot"]])
+def test_command_chain_partial_and_structured_payloads(tmp_path, boot):
+    w = _Writer("a" * 64, (0, 4), {})
+    key = dict(object_id="A", command_source_id="flight", command_boot_id=boot, command_sequence=7)
+    w.add("actuator_commands", 0, key)
+    w.add("actuator_command_receipts", 0, dict(object_id="B"))
+    w.add("actuator_command_receipts", 2, dict(object_id="A"))
+    w.add("actuator_realization", 1, key, end=2)
+    w.add("actuator_realization", 2, key, end=3)
+    path = tmp_path / "partial"
+    replay = scene.load_replay(path, w.save(path))
+    one, two = replay.require("actuator_realization")
+    assert replay.command_chain(one) == (replay.require("actuator_commands")[0], None)
+    with pytest.raises(KeyError, match="command_source_id"):
+        replay.command_chain(two)
 
 
 def test_nozzle_and_rejected_pulse(tmp_path):
@@ -262,6 +389,44 @@ def test_registered_contact_substeps(tmp_path, case):
     (root / "docking.json").write_text(json.dumps(report))
     with pytest.raises(ValueError, match="Stale"):
         scene.export_replay(root, tmp_path / "stale", groups=["docking"])
+
+
+def test_docking_replay_matches_exact_kind_and_time_without_consuming_rows(tmp_path):
+    from sim.review.scene.engineering import _docking
+
+    cfg = {"simulator": {"docking": {
+        "probe": dict(object_id="A", radius_m=0.2),
+        "receiver": dict(object_id="B", radius_m=0.25),
+    }}}
+    sample = dict(time_s=1., phase="contact", gap_m=0., angle_rad=0., lateral_m=0.,
+                  interface_force_n=1., normal_load_n=1.)
+    event = dict(sample, event="first_contact")
+    report = dict(
+        schema_version=1, samples=[sample],
+        summary=dict(probe_id="A", receiver_id="B", peak_sampled_force_n=1., model="rigid_ring_and_face.v1"),
+        events=[dict(event, time_s=0.), event, event, dict(event, phase="mated", event="hard_mate")],
+    )
+    (tmp_path / "docking.json").write_text(json.dumps(report))
+
+    def export(first_time, first_kind, *, malformed=False):
+        writer = _Writer("a" * 64, (1., 2.), {})
+        writer.add("docking_samples", 1., sample.copy())
+        writer.add("events", 1., dict(event_type="docking_hard_mate", time_s=1.))
+        writer.add("events", first_time, dict(event_type=first_kind, time_s=first_time))
+        if malformed:
+            # A later malformed row was never inspected after a valid match.
+            writer.add("events", 2., {})
+        _docking(tmp_path, writer, cfg, ("A", "B"))
+        return [r for r in writer.records if r[0] == "contact"]
+
+    rows = export(1., "docking_first_contact")
+    assert rows == export(1., "docking_first_contact", malformed=True)
+    assert [r[1] for r in rows] == ["1", "2", "3"]
+    assert [r[-1]["normal_load_n"] for r in rows] == [1., 1., None]
+    with pytest.raises(ValueError, match="Unmatched docking event"):
+        export(float(np.nextafter(1., 2.)), "docking_first_contact")
+    with pytest.raises(ValueError, match="Unmatched docking event"):
+        export(1., "docking_recontact")
 
 
 def test_resources_ground_and_missing_reception(tmp_path):

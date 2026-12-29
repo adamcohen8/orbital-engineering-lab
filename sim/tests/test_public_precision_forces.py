@@ -62,7 +62,9 @@ def test_public_demo_builds_all_four_forces_and_preserves_disabled_path():
         ROOT / "sim/dynamics/orbit/data/ocean_tide_synthetic.txt"
     )
     cfg = scenario_config_from_dict(raw)
+    assert cfg.simulator.dynamics["orbit"]["numeric_backend"] == "rust"
     prop = _build_orbit_propagator(cfg)
+    assert prop.numeric_backend == "rust"
     assert {type(f).__name__ for f in prop.plugins} == {
         "EarthRadiationPressure",
         "SchwarzschildAcceleration",
@@ -121,3 +123,31 @@ def test_precision_adapter_does_not_hide_ecom_import_failures(monkeypatch, failu
     with pytest.raises(type(failure), match=str(failure)) as caught:
         _load_precision_adapter()
     assert caught.value is failure
+
+
+def test_manual_tides_use_supplied_dat_for_tt():
+    from sim.dynamics.orbit.frames import frame_context_from_mapping
+
+    settings = dict(
+        model="iau76_80_eop", jd_utc_start=2451545.0, dut1_s=0.1, dat_s=32.0, xp_arcsec=0.2, yp_arcsec=0.3
+    )
+    direct = FrameContext(**settings)
+    mapped = frame_context_from_mapping(settings)
+    assert direct.metadata()["tt_minus_utc_s"] == pytest.approx(64.184)
+
+    state = np.array([7000.0, 100.0, 400.0, -0.2, 7.4, 0.8])
+    ctx = OrbitContext(398600.4418, 300.0)
+    env = {
+        "jd_utc_start": settings["jd_utc_start"],
+        "sun_pos_eci_km": np.array([1.49e8, 2e6, -1e6]),
+        "moon_pos_eci_km": np.array([3.7e5, -8e4, 3e4]),
+    }
+
+    def tides(frame):
+        return (
+            SolidEarthTides(frame, "tide_free"),
+            OceanTides(frame, str(ROOT / "sim/dynamics/orbit/data/ocean_tide_synthetic.txt"), degree=2, order=2),
+        )
+
+    for actual, expected in zip(tides(direct), tides(mapped)):
+        np.testing.assert_array_equal(actual(0.0, state, env, ctx), expected(0.0, state, env, ctx))

@@ -69,7 +69,8 @@ def parser():
     sub.add_argument("--object-ids", type=int, nargs="+", required=True)
     sub.add_argument("--at", required=True)
     sub.add_argument("--policy", choices=["exact", "latest-before"], default="latest-before")
-    sub.add_argument("--max-age-s", type=float, default=86400)
+    sub.add_argument("--max-age-s", type=float, help="Require a maximum age at start in seconds. "
+                     "If omitted, elements older than 24 hours produce an advisory and remain eligible.")
     sub.add_argument("--published-before")
     sub = commands.add_parser("build-catalog-study")
     sub.add_argument("artifact")

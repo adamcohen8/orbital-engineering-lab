@@ -216,6 +216,68 @@ def test_geometry_area_and_rotation():
         SpacecraftResources.from_specs(cfg)
 
 
+@pytest.mark.parametrize("count", [1, 3, 6, 134, 648])
+def test_disk_profile_areas_retain_scalar_neighbor_order_and_live_values(count):
+    from sim.dynamics.spacecraft_geometry import GeometryAreaProfile, fibonacci_sphere_directions
+
+    cfg = specs()
+    cfg["thermal"].pop("projected_area_m2")
+    cfg["thermal"]["area_mode"] = "geometry"
+    knots = fibonacci_sphere_directions(max(1, count - 6))[:count]
+    profile = GeometryAreaProfile(knots, np.arange(count, dtype=float) + 0.3, np.zeros_like(knots))
+    model = SpacecraftResources.from_specs(cfg, profile)
+    rays, _, _ = earth_radiation([7020., -30., 440.], [AU_KM, 5.e6, 2.e6], 16, numeric_backend="python")
+    # Exact knots, tied neighbors, close matches, and a partial last block.
+    queries = np.vstack([-knots, [[1., 1., 1.], [1., -1., 0.], [-1., 1.5e-6, 0.]], rays])
+    for change in (0., 0.125):
+        profile.projected_area_m2[0] += change
+        expected = np.array([profile.lookup(-ray).projected_area_m2 for ray in queries])
+        assert model._area(queries).tobytes() == expected.tobytes()
+
+
+def test_disk_profile_areas_keep_live_hooks_and_zero_direction(monkeypatch):
+    from sim.dynamics.spacecraft_geometry import GeometryAreaProfile
+
+    cfg = specs()
+    cfg["thermal"].pop("projected_area_m2")
+    cfg["thermal"]["area_mode"] = "geometry"
+    profile = GeometryAreaProfile(np.eye(3), np.array([1., 2., 3.]), np.zeros((3, 3)))
+    model = SpacecraftResources.from_specs(cfg, profile)
+    rays = np.tile(np.eye(3), (10, 1))
+    assert model._area(np.vstack((np.zeros(3), rays)))[0] == 0.
+    calls = []
+    original = GeometryAreaProfile._interpolate
+
+    def record(self, direction, *args, **kwargs):
+        calls.append(direction)
+        return original(self, direction, *args, **kwargs)
+
+    monkeypatch.setattr(GeometryAreaProfile, "_interpolate", record)
+    model._area(rays)
+    assert np.asarray(calls).tobytes() == (-rays).tobytes()
+
+
+def test_disk_profile_areas_preserve_per_ray_underflow_warnings():
+    import warnings
+
+    from sim.dynamics.spacecraft_geometry import GeometryAreaProfile
+
+    cfg = specs()
+    cfg["thermal"].pop("projected_area_m2")
+    cfg["thermal"]["area_mode"] = "geometry"
+    profile = GeometryAreaProfile(np.eye(3), np.full(3, 1e-310), np.zeros((3, 3)))
+    model = SpacecraftResources.from_specs(cfg, profile)
+    rays = np.tile([0.6, 0.8, 0.0], (16, 1))
+    with np.errstate(under="warn"), warnings.catch_warnings(record=True) as seen:
+        warnings.simplefilter("always")
+        expected = np.array([profile.projected_area_for_direction_m2(-ray) for ray in rays])
+        reference = [(w.category, str(w.message)) for w in seen]
+        seen.clear()
+        actual = model._area(rays)
+        assert [(w.category, str(w.message)) for w in seen] == reference
+    assert actual.tobytes() == expected.tobytes()
+
+
 def test_independent_optional_models():
     assert SpacecraftResources.from_specs({}) is None
     for name, output, absent in (
@@ -444,3 +506,81 @@ def test_resource_state_copy_is_independent():
     copied = state.copy()
     copied.resource_state["temperature_k"] = 1.0
     assert state.resource_state["temperature_k"] != 1.0
+
+
+def test_truth_copy_preserves_resource_aliases_and_detaches_each_batch(monkeypatch):
+    from copy import deepcopy
+
+    from sim.core import models
+
+    state = truth()
+    link = {"source_node_id": "a", "heat_w": -0.0, "units": "W"}
+    links = [link, link]
+    state.resource_state = {
+        "temperature_k": 300.0, "resource_link_flows": links, "time_s": 0.0,
+        "duplicate_batch": links, "another_batch": [link], "empty": [],
+    }
+    reference = deepcopy(state.resource_state)
+
+    def unexpected_deepcopy(value):
+        pytest.fail("flat thermal records should copy without recursive dispatch")
+
+    monkeypatch.setattr(models, "deepcopy", unexpected_deepcopy)
+    copied = state.copy().resource_state
+    assert copied == reference
+    assert list(copied) == list(reference)
+    assert list(copied["resource_link_flows"][0]) == list(link)
+    assert math.copysign(1., copied["resource_link_flows"][0]["heat_w"]) == -1.
+    assert copied["resource_link_flows"] is copied["duplicate_batch"]
+    assert copied["resource_link_flows"] is not links
+    assert copied["another_batch"] is not copied["duplicate_batch"]
+    assert copied["empty"] is not state.resource_state["empty"]
+    first, second = copied["resource_link_flows"]
+    assert first is second is copied["another_batch"][0]
+    first["heat_w"] = 7.0
+    copied["duplicate_batch"].pop()
+    assert len(links) == 2
+    assert link["heat_w"] == 0.0
+
+
+def test_truth_copy_falls_back_for_nested_metadata_arrays_and_custom_scalars():
+    import warnings
+
+    class Reading(float):
+        def __deepcopy__(self, memo):
+            warnings.warn("copy reading", UserWarning, stacklevel=2)
+            return Reading(self)
+
+    class Batch(list):
+        pass
+
+    class Resources(dict):
+        pass
+
+    state = truth()
+    data = np.array([1, 2, 3], dtype=np.uint16)
+    links = [{"heat_w": -1.0}]
+    state.resource_state = {
+        "resource_link_flows": links, "resource_events": [
+            {"value": Reading(1.25), "detail_json": {"links": links, "data": data}},
+        ],
+        "array": data, "history": Batch(links),
+    }
+    original = state.resource_state
+    for container in (dict, Resources):
+        state.resource_state = container(original)
+        state.resource_state["self"] = state.resource_state
+        with pytest.warns(UserWarning, match="copy reading") as emitted:
+            copied = state.copy().resource_state
+        assert len(emitted) == 1
+        assert type(copied) is container
+        assert copied["self"] is copied
+        assert type(copied["history"]) is Batch
+        assert copied["history"][0] is copied["resource_link_flows"][0]
+        event = copied["resource_events"][0]
+        assert type(event["value"]) is Reading
+        assert event["detail_json"]["links"] is copied["resource_link_flows"]
+        assert event["detail_json"]["data"] is copied["array"]
+        assert copied["array"].dtype == data.dtype
+        assert not np.shares_memory(copied["array"], data)
+        np.testing.assert_array_equal(copied["array"], data)

@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from sim.dynamics.orbit.atmosphere import _density_frame_clock
 from sim.dynamics.orbit.epoch import sun_position_eci_km_enhanced, sun_position_eci_km_simple
 from sim.dynamics.orbit.frames import (
     FRAME_MODEL_IAU76_80_EOP,
@@ -122,13 +123,14 @@ def harris_priester_density(
         raise ValueError("Harris-Priester F10.7 must be finite and positive.")
     _, table = _selected_f107_table(coeff_path, f107, stage_file_version(coeff_path))
     r_eval = r_sat
+    frame_time, jd_start = _density_frame_clock(env_local, t_s)
     rbpn = None
     frame_model = str(env_local.get("density_frame_model", env_local.get("drag_frame_model", ""))).strip().lower()
     eop_path = env_local.get("density_eop_path", env_local.get("drag_eop_path"))
     if normalize_frame_model(frame_model) == FRAME_MODEL_IAU76_80_EOP:
         rbpn = precession_nutation_rotation_hpop_like(
-            float(t_s),
-            jd_utc_start=env_local.get("jd_utc_start"),
+            float(frame_time),
+            jd_utc_start=jd_start,
             eop_path=None if eop_path is None else str(eop_path),
             eop_extrapolation=str(env_local.get("eop_extrapolation", "error") or "error"),
         )
@@ -171,8 +173,7 @@ def harris_priester_density(
 
     jd_utc = env_local.get("jd_utc")
     if jd_utc is None:
-        jd_start = env_local.get("jd_utc_start")
-        jd_utc = None if jd_start is None else float(jd_start) + float(t_s) / 86400.0
+        jd_utc = None if jd_start is None else jd_start + float(frame_time) / 86400.0
     r_sun = _sun_position_from_env(None if jd_utc is None else float(jd_utc), env_local)
     # The bulge lag and position comparison use the same equator of date.
     if rbpn is not None:

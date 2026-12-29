@@ -13,6 +13,7 @@ from sim.dynamics.orbit.tle import (
     with_tle_checksum,
 )
 from sim.scale.store_connection import (
+    _id_bindings,
     _json,
     _loads,
     _utc_stamp,
@@ -111,9 +112,9 @@ def load_current_tle_states(
     params: list[Any] = []
     where = ""
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where = f"WHERE cos.object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -125,17 +126,22 @@ def load_current_tle_states(
                 od.mean_elements_json,
                 od.quality_flags_json,
                 od.epoch_jd_utc,
-                obj.tags_json
+                obj.tags_json,
+                th.line1, th.line2, th.tle_epoch_jd_utc
             FROM current_object_state cos
             JOIN od_solutions od ON od.od_solution_id = cos.od_solution_id
             JOIN catalog_objects obj ON obj.object_id = cos.object_id
+            LEFT JOIN tle_history th ON th.digest = CASE
+                WHEN od.method = 'latest_tle' THEN od.input_digest
+                WHEN od.method IN ('ogp_interchange', 'ogp_mean_elements_fit') THEN NULL
+                WHEN json_valid(od.quality_flags_json)
+                    THEN json_extract(od.quality_flags_json, '$.template_tle_digest')
+            END
             {where}
             ORDER BY cos.object_id
             """,
             params,
         ).fetchall()
-        tle_rows = conn.execute("SELECT digest, line1, line2, tle_epoch_jd_utc FROM tle_history").fetchall()
-    tle_by_digest = {str(row[0]): (str(row[1]), str(row[2]), float(row[3])) for row in tle_rows}
     states: list[CurrentTLEState] = []
     for row in rows:
         if tags and not set(tags).issubset(set(_loads(row[7], default=[]))):
@@ -159,14 +165,19 @@ def load_current_tle_states(
                 )
             )
             continue
-        template_digest = str(row[2] if method == "latest_tle" else quality.get("template_tle_digest", ""))
-        template = tle_by_digest.get(template_digest)
+        template = None if row[8] is None else (str(row[8]), str(row[9]), float(row[10]))
         if template is None:
             continue
         line1, line2, tle_epoch = template
+        native = ogp_mean_elements_to_mapping(parse_tle_lines(line1, line2))
         if method != "latest_tle":
-            line2 = _tle_line2_from_mean_elements(line2, dict(_loads(row[4], default={})))
+            # Keep the legacy text view for compatibility. Never propagate a
+            # fitted orbit through its rounded, fixed-column representation.
+            line2 = _tle_line2_from_mean_elements(line2, mean_elements)
             tle_epoch = float(row[6])
+            native = ogp_mean_elements_to_mapping(
+                ogp_mean_elements_from_mapping({**native, **mean_elements, "epoch_jd_utc": tle_epoch})
+            )
         states.append(
             CurrentTLEState(
                 object_id=str(row[0]),
@@ -175,7 +186,7 @@ def load_current_tle_states(
                 line1=line1,
                 line2=line2,
                 tle_epoch_jd_utc=tle_epoch,
-                mean_elements=ogp_mean_elements_to_mapping(parse_tle_lines(line1, line2)),
+                mean_elements=native,
                 source_product_id=str(quality.get("source_product_id", "") or ""),
                 source_provenance=dict(quality.get("source_provenance", {}) or {}),
             )
@@ -211,25 +222,29 @@ def load_latest_tle_states(path: str | Path, *, object_ids: tuple[str, ...] = ()
     params: list[Any] = []
     where = ""
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
-        where = f"AND object_id IN ({placeholders})"
-        params.extend(object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
+        where = f"WHERE object_id IN ({placeholders})"
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
+        # Walk the covering (object_id, epoch) index for the requested IDs,
+        # then seek backwards once per object. Only the newest epoch's ties
+        # need sorting by creation time and rowid. Keep one read snapshot.
         rows = conn.execute(
             f"""
-            SELECT object_id, digest, line1, line2, tle_epoch_jd_utc
-            FROM (
-                SELECT object_id, digest, line1, line2, tle_epoch_jd_utc,
-                       ROW_NUMBER() OVER (
-                           PARTITION BY object_id
-                           ORDER BY tle_epoch_jd_utc DESC, created_utc DESC, rowid DESC
-                       ) AS row_number
-                FROM tle_history
-                WHERE 1 = 1
+            WITH requested AS (
+                SELECT DISTINCT object_id FROM tle_history
                 {where}
             )
-            WHERE row_number = 1
-            ORDER BY object_id
+            SELECT chosen.object_id, chosen.digest, chosen.line1, chosen.line2, chosen.tle_epoch_jd_utc
+            FROM requested
+            JOIN tle_history AS chosen ON chosen.rowid = (
+                SELECT recent.rowid
+                FROM tle_history AS recent
+                WHERE recent.object_id IS requested.object_id
+                ORDER BY recent.tle_epoch_jd_utc DESC, recent.created_utc DESC, recent.rowid DESC
+                LIMIT 1
+            )
+            ORDER BY chosen.object_id
             """,
             params,
         ).fetchall()

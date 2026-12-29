@@ -12,8 +12,10 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from sim.data_io.common import join_kvn_lines
 from sim.data_io.common import read_bytes as read_bounded_bytes
 from sim.data_io.contracts import DataIOError
+from sim.estimation.covariance import validate_covariance
 from sim.frame_time import FrameTimeError, TimeScale, epoch_julian_date, parse_epoch
 from sim.interchange.public_mission_input import MissionInputPacket, ingest_ephemeris_samples
 
@@ -29,10 +31,13 @@ _KEPLERIAN = (
     "SEMI_MAJOR_AXIS", "ECCENTRICITY", "INCLINATION", "RA_OF_ASC_NODE",
     "ARG_OF_PERICENTER", "TRUE_ANOMALY", "GM",
 )
-_MEAN = (
+_REQUIRED_MEAN = (
     "EPOCH", "MEAN_MOTION", "ECCENTRICITY", "INCLINATION", "RA_OF_ASC_NODE",
-    "ARG_OF_PERICENTER", "MEAN_ANOMALY", "GM",
+    "ARG_OF_PERICENTER", "MEAN_ANOMALY",
 )
+# CCSDS 502.0-B-3 table 4-3 permits omission of GM. Preserve its absence.
+_OPTIONAL_MEAN = ("GM",)
+_MEAN = _REQUIRED_MEAN + _OPTIONAL_MEAN
 _TLE = (
     "EPHEMERIS_TYPE", "CLASSIFICATION_TYPE", "NORAD_CAT_ID", "ELEMENT_SET_NO",
     "REV_AT_EPOCH", "BSTAR", "MEAN_MOTION_DOT", "MEAN_MOTION_DDOT",
@@ -136,6 +141,10 @@ OdmMessage = OpmMessage | OmmMessage
 def parse_odm_kvn(text: str, *, source_sha256: str | None = None) -> OdmMessage:
     if not isinstance(text, str) or "\x00" in text:
         raise CcsdsOdmError("ODM input must be NUL-free Unicode text.")
+    # splitlines() recognizes additional separators that can turn a
+    # single physical COMMENT line into an operational assignment.
+    if re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+        raise CcsdsOdmError("ODM records require CR or LF line breaks.")
     lines = text.splitlines()
     if len(lines) > MAX_ODM_LINES:
         raise CcsdsOdmError(f"ODM input exceeds the {MAX_ODM_LINES} line limit.")
@@ -150,7 +159,7 @@ def parse_odm_kvn(text: str, *, source_sha256: str | None = None) -> OdmMessage:
         line = raw.strip()
         if not line:
             continue
-        if line.startswith("COMMENT"):
+        if line.split(maxsplit=1)[0] == "COMMENT":
             comment = line[len("COMMENT") :].strip()
             if not comment:
                 raise CcsdsOdmError(f"line {line_number}: COMMENT requires text.")
@@ -199,7 +208,7 @@ def parse_odm_kvn(text: str, *, source_sha256: str | None = None) -> OdmMessage:
             header=header,
             metadata=metadata,
             state=_select(values, _STATE, required=True, label="OPM state"),
-            keplerian=_select(values, _KEPLERIAN, all_or_none=True, label="OPM Keplerian elements"),
+            keplerian=_select(values, _KEPLERIAN),
             physical=_select(values, _PHYSICAL),
             maneuvers=tuple(maneuvers),
             covariance=covariance,
@@ -214,7 +223,8 @@ def parse_odm_kvn(text: str, *, source_sha256: str | None = None) -> OdmMessage:
         message = OmmMessage(
             header=header,
             metadata=metadata,
-            mean_elements=_select(values, _MEAN, required=True, label="OMM mean elements"),
+            mean_elements=_select(values, _REQUIRED_MEAN, required=True, label="OMM mean elements")
+            | _select(values, _OPTIONAL_MEAN),
             tle_parameters=_select(values, _TLE),
             covariance=covariance,
             user_defined=user_defined,
@@ -253,6 +263,13 @@ def validate_odm(message: OdmMessage) -> None:
             raise CcsdsOdmError(f"{label} must not be empty.")
     _validate_epoch(message.header.creation_date, "UTC", "CREATION_DATE")
     if isinstance(message, OpmMessage):
+        if message.metadata.mean_element_theory is not None:
+            raise CcsdsOdmError("OPM does not support MEAN_ELEMENT_THEORY.")
+        _validate_section_keys(message.state, _STATE, "OPM state")
+        _validate_section_keys(message.keplerian, _KEPLERIAN, "OPM Keplerian elements")
+        _validate_section_keys(message.physical, _PHYSICAL, "OPM physical parameters")
+        if message.keplerian and len(message.keplerian) != len(_KEPLERIAN):
+            raise CcsdsOdmError("OPM Keplerian elements must be supplied completely or omitted.")
         missing_state = sorted(set(_STATE) - set(message.state))
         if missing_state:
             raise CcsdsOdmError(f"OPM state is missing: {missing_state}.")
@@ -261,6 +278,7 @@ def validate_odm(message: OdmMessage) -> None:
         _finite_fields(message.keplerian, _KEPLERIAN)
         _finite_fields(message.physical, _PHYSICAL)
         for index, maneuver in enumerate(message.maneuvers):
+            _validate_section_keys(maneuver, _MANEUVER, f"OPM maneuver {index}")
             missing = sorted(set(_MANEUVER) - set(maneuver))
             if missing:
                 raise CcsdsOdmError(f"OPM maneuver {index} is missing: {missing}.")
@@ -273,14 +291,20 @@ def validate_odm(message: OdmMessage) -> None:
     else:
         if not message.metadata.mean_element_theory or not str(message.metadata.mean_element_theory).strip():
             raise CcsdsOdmError("OMM requires MEAN_ELEMENT_THEORY.")
-        missing_mean = sorted(set(_MEAN) - set(message.mean_elements))
+        _validate_section_keys(message.mean_elements, _MEAN, "OMM mean elements")
+        _validate_section_keys(message.tle_parameters, _TLE, "OMM TLE parameters")
+        missing_mean = sorted(set(_REQUIRED_MEAN) - set(message.mean_elements))
         if missing_mean:
             raise CcsdsOdmError(f"OMM mean elements are missing: {missing_mean}.")
         _validate_epoch(message.mean_elements["EPOCH"], message.metadata.time_system, "EPOCH")
         _finite_fields(message.mean_elements, tuple(key for key in _MEAN if key != "EPOCH"))
+        _validate_tle_parameters(message.tle_parameters)
         eccentricity = float(message.mean_elements["ECCENTRICITY"])
         if not 0.0 <= eccentricity < 1.0 or float(message.mean_elements["MEAN_MOTION"]) <= 0.0:
             raise CcsdsOdmError("OMM requires 0 <= ECCENTRICITY < 1 and positive MEAN_MOTION.")
+    for key in message.user_defined:
+        if not isinstance(key, str) or not key.startswith("USER_DEFINED_"):
+            raise CcsdsOdmError(f"Invalid ODM user-defined keyword {key!r}.")
     if message.covariance is not None:
         _validate_covariance(message.covariance)
     _validate_message_units(message)
@@ -327,7 +351,10 @@ def serialize_odm_kvn(message: OdmMessage) -> str:
     validate_odm(message)
     kind = "OPM" if isinstance(message, OpmMessage) else "OMM"
     lines = [f"CCSDS_{kind}_VERS = {message.header.version}"]
-    lines.extend(f"COMMENT  {comment}" for comment in message.comments)
+    for comment in message.comments:
+        if not isinstance(comment, str) or not comment.strip():
+            raise CcsdsOdmError("COMMENT requires text.")
+        lines.append(f"COMMENT  {comment}")
     if message.header.classification is not None:
         lines.append(f"CLASSIFICATION = {message.header.classification}")
     lines.extend((f"CREATION_DATE = {message.header.creation_date}", f"ORIGINATOR = {message.header.originator}"))
@@ -363,7 +390,7 @@ def serialize_odm_kvn(message: OdmMessage) -> str:
         for index, maneuver in enumerate(message.maneuvers):
             lines.append("")
             lines.extend(
-                f"{key} = {_with_unit(value, message.units.get(f'{key}:{index}'))}" for key, value in maneuver.items()
+                f"{key} = {_with_unit(maneuver[key], message.units.get(f'{key}:{index}'))}" for key in _MANEUVER
             )
     if message.user_defined:
         lines.append("")
@@ -371,7 +398,26 @@ def serialize_odm_kvn(message: OdmMessage) -> str:
             f"{key} = {_with_unit(value, message.units.get(key))}"
             for key, value in sorted(message.user_defined.items())
         )
-    return "\n".join(lines) + "\n"
+    try:
+        text = join_kvn_lines(lines)
+    except DataIOError as exc:
+        raise CcsdsOdmError(str(exc)) from exc
+    if "\x00" in text:
+        raise CcsdsOdmError("ODM output must be NUL-free Unicode text.")
+    if len(lines) > MAX_ODM_LINES:
+        raise CcsdsOdmError(f"ODM output exceeds the {MAX_ODM_LINES} line limit.")
+    try:
+        byte_count = len(text.encode("utf-8"))
+    except UnicodeEncodeError as exc:
+        raise CcsdsOdmError("ODM KVN must be valid UTF-8.") from exc
+    if byte_count > MAX_ODM_BYTES:
+        raise CcsdsOdmError(f"ODM output exceeds the {MAX_ODM_BYTES} byte limit.")
+    # Optional fields omitted by the caller are fine. Explicit blank
+    # assignments would make the serialized product unreadable.
+    for line_number, line in enumerate(lines, start=1):
+        if line and not line.startswith("COMMENT ") and not line.partition("=")[2].strip():
+            raise CcsdsOdmError(f"line {line_number}: empty ODM key or value.")
+    return text
 
 
 def write_odm_kvn(message: OdmMessage, path: str | Path, *, overwrite: bool = False) -> Path:
@@ -491,6 +537,8 @@ def _metadata(values: Mapping[str, str], kind: str) -> OdmMetadata:
 def _covariance(values: Mapping[str, str]) -> OdmCovariance | None:
     present = set(_COVARIANCE_KEYS) & set(values)
     if not present:
+        if "COV_REF_FRAME" in values:
+            raise CcsdsOdmError("COV_REF_FRAME requires a complete ODM covariance matrix.")
         return None
     missing = sorted(set(_COVARIANCE_KEYS) - set(values))
     if missing:
@@ -503,19 +551,22 @@ def _covariance(values: Mapping[str, str]) -> OdmCovariance | None:
     return OdmCovariance(tuple(tuple(float(item) for item in row) for row in matrix), values.get("COV_REF_FRAME"))
 
 
+def _validate_section_keys(values: Mapping[str, str], keys: Sequence[str], label: str) -> None:
+    for key in values:
+        if key not in keys:
+            raise CcsdsOdmError(f"Unsupported {label} keyword {key!r}.")
+
+
 def _select(
     values: Mapping[str, str],
     keys: Sequence[str],
     *,
     required: bool = False,
-    all_or_none: bool = False,
     label: str = "section",
 ) -> dict[str, str]:
     selected = {key: values[key] for key in keys if key in values}
     if required and len(selected) != len(keys):
         raise CcsdsOdmError(f"{label} is missing: {sorted(set(keys) - set(selected))}.")
-    if all_or_none and selected and len(selected) != len(keys):
-        raise CcsdsOdmError(f"{label} must be supplied completely or omitted.")
     return selected
 
 
@@ -557,6 +608,27 @@ def _finite_fields(values: Mapping[str, str], keys: Sequence[str]) -> None:
             _float(values[key], key)
 
 
+def _validate_tle_parameters(values: Mapping[str, str]) -> None:
+    _finite_fields(values, ("BSTAR", "MEAN_MOTION_DOT", "MEAN_MOTION_DDOT"))
+    # CCSDS 502.0-B-3 table 4-3 and §7.5.4. Preserve zero-padded element
+    # set numbers and explicit signs in the original message.
+    for key in ("EPHEMERIS_TYPE", "NORAD_CAT_ID", "ELEMENT_SET_NO", "REV_AT_EPOCH"):
+        if key not in values:
+            continue
+        text = str(values[key])
+        if key == "NORAD_CAT_ID":
+            if not re.fullmatch(r"\+?[0-9]{1,9}", text) or int(text) == 0:
+                raise CcsdsOdmError("NORAD_CAT_ID must be a positive integer of at most nine digits.")
+            continue
+        if not re.fullmatch(r"[+-]?[0-9]+", text):
+            raise CcsdsOdmError(f"{key} must be a decimal integer.")
+        # Bound the conversion even for thousands of leading zeros.
+        magnitude = text.lstrip("+-0") or "0"
+        limit = 2**31 if text.startswith("-") else 2**31 - 1
+        if len(magnitude) > 10 or int(magnitude) > limit:
+            raise CcsdsOdmError(f"{key} must fit a signed 32-bit integer.")
+
+
 def _validate_covariance(covariance: OdmCovariance) -> None:
     try:
         matrix = np.asarray(covariance.matrix, dtype=float)
@@ -574,6 +646,12 @@ def _validate_covariance(covariance: OdmCovariance) -> None:
         )
     if float(np.min(np.linalg.eigvalsh(matrix))) < -tolerance:
         raise CcsdsOdmError("ODM covariance must be positive semidefinite.")
+    # A large position variance can mask an impossible velocity correlation
+    # under the native-unit tolerance. Also check the normalized matrix.
+    try:
+        validate_covariance(matrix, 6, name="ODM covariance")
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        raise CcsdsOdmError(str(exc)) from exc
 
 
 def _canonical_unit(key: str, unit: str) -> str:

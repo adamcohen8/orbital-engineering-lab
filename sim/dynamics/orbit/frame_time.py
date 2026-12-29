@@ -6,12 +6,14 @@ import hashlib
 import json
 import math
 import re
+import struct
+from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import erfa
 import numpy as np
@@ -147,6 +149,12 @@ class _LeapTable:
     valid_from: datetime
     valid_through_exclusive: datetime
     entries: tuple[_LeapEntry, ...]
+    # The first entry is the initial offset, not a transition. The number
+    # of elapsed transitions indexes the active row on either time scale.
+    utc_steps: tuple[float, ...]
+    tai_steps: tuple[float, ...]
+    start_utc_seconds: float
+    stop_utc_seconds: float
     sha256: str
     source: dict[str, Any]
 
@@ -173,11 +181,16 @@ def _leap_table() -> _LeapTable:
         raise FrameTimeError("Packaged leap-second entries are incomplete or out of order.")
     valid_from = datetime.fromisoformat(str(payload["valid_from_utc"])).replace(tzinfo=timezone.utc)
     valid_through = datetime.fromisoformat(str(payload["valid_through_utc"])).replace(tzinfo=timezone.utc)
+    stop = valid_through + timedelta(microseconds=1)
     return _LeapTable(
         table_id=str(payload["table_id"]),
         valid_from=valid_from,
-        valid_through_exclusive=valid_through + timedelta(microseconds=1),
+        valid_through_exclusive=stop,
         entries=tuple(entries),
+        utc_steps=tuple(row.effective_utc_seconds for row in entries[1:]),
+        tai_steps=tuple(row.effective_utc_seconds + row.tai_minus_utc_s for row in entries[1:]),
+        start_utc_seconds=(valid_from - _UNIX_EPOCH).total_seconds(),
+        stop_utc_seconds=(stop - _UNIX_EPOCH).total_seconds(),
         sha256=hashlib.sha256(raw).hexdigest(),
         source=dict(payload["source"]),
     )
@@ -206,16 +219,16 @@ def _parse_epoch_uncached(text: str, scale: TimeScale | str, *, dut1_s: float | 
     else:
         if components["second"] == 60:
             raise FrameTimeError(f"{resolved_scale.value} does not use UTC leap-second notation.")
-        calendar_seconds = _components_to_calendar_seconds(components)
-        if resolved_scale is TimeScale.TAI:
-            tai_seconds = calendar_seconds
-        elif resolved_scale is TimeScale.TT:
-            tai_seconds = calendar_seconds - _TT_MINUS_TAI_S
-        else:
-            dut1 = _require_dut1(dut1_s)
-            utc_seconds = calendar_seconds - dut1
-            offset = _utc_offset_for_seconds(utc_seconds)
-            tai_seconds = utc_seconds + offset
+        # Apply scale offsets on the civil microsecond grid before rounding to
+        # floating TAI seconds. A second rounding can change a later UT1 label.
+        calendar = _components_to_calendar_delta(components)
+        if resolved_scale is TimeScale.TT:
+            calendar -= timedelta(seconds=_TT_MINUS_TAI_S)
+        elif resolved_scale is TimeScale.UT1:
+            # Round DUT1 before selecting the leap offset at midnight.
+            calendar -= timedelta(microseconds=round(_require_dut1(dut1_s) * 1_000_000))
+            calendar += timedelta(seconds=_utc_offset_for_seconds(calendar.total_seconds()))
+        tai_seconds = calendar.total_seconds()
     return Epoch(float(tai_seconds), resolved_scale, str(text))
 
 
@@ -247,10 +260,12 @@ def _format_epoch_uncached(
         text = _format_calendar_seconds(epoch.tai_seconds + _TT_MINUS_TAI_S)
     else:
         dut1 = _require_dut1(dut1_s)
-        _utc_text, utc_seconds, _offset, inside_leap = _utc_from_tai(epoch.tai_seconds)
+        _utc_text, _utc_seconds, offset, inside_leap = _utc_parts_from_tai(epoch.tai_seconds)
         if inside_leap:
             raise FrameTimeError("UT1 formatting at a UTC leap-second instant is outside the v1 contract.")
-        text = _format_calendar_seconds(utc_seconds, offset_s=dut1)
+        # Keep the integer DAT shift exact when UTC and TAI have different
+        # floating-point spacing on either side of a power of two.
+        text = _format_calendar_seconds(epoch.tai_seconds, offset_s=dut1, subtract_s=offset)
     return text + ("Z" if include_z and resolved_scale is TimeScale.UTC else "")
 
 
@@ -280,7 +295,7 @@ def _epoch_julian_date_uncached(epoch: Epoch, scale: TimeScale | str, *, dut1_s:
     elif resolved_scale is TimeScale.TT:
         seconds = epoch.tai_seconds + _TT_MINUS_TAI_S
     else:
-        _text, utc_seconds, _offset, inside_leap = _utc_from_tai(epoch.tai_seconds)
+        _text, utc_seconds, _offset, inside_leap = _utc_parts_from_tai(epoch.tai_seconds)
         if inside_leap:
             raise FrameTimeError("Scalar Julian dates at a UTC leap-second instant are outside the v1 contract.")
         seconds = utc_seconds if resolved_scale is TimeScale.UTC else utc_seconds + _require_dut1(dut1_s)
@@ -304,7 +319,7 @@ def _tai_minus_utc_cached(epoch: Epoch) -> int:
 
 
 def _tai_minus_utc_uncached(epoch: Epoch) -> int:
-    _text, _seconds, offset, _inside_leap = _utc_from_tai(epoch.tai_seconds)
+    _text, _seconds, offset, _inside_leap = _utc_parts_from_tai(epoch.tai_seconds)
     return int(offset)
 
 
@@ -511,11 +526,28 @@ def _gcrf_to_eme2000_rotation() -> np.ndarray:
     ).reshape((3, 3))
 
 
+class _GcrfPole(NamedTuple):
+    xp_arcsec: float
+    yp_arcsec: float
+    dx_mas: float
+    dy_mas: float
+
+
+_GCRF_KEY = struct.Struct("7d")
+
+
+def _gcrf_owners():
+    return (
+        _gcrf_to_itrf_rotation, erfa.xys06a, erfa.s06, erfa.c2ixys,
+        erfa.era00, erfa.pom00, erfa.sp00, erfa.c2tcio,
+    )
+
+
 def _gcrf_to_itrf_state_matrix(context: FrameTransformContext) -> np.ndarray:
     eop = context.earth_orientation
     if eop is None:
         raise FrameTimeError("GCRF/ITRF transformations require epoch-matched IERS EOP values with provenance.")
-    _, _, dat_s, inside_leap = _utc_from_tai(context.epoch.tai_seconds)
+    _, _, dat_s, inside_leap = _utc_parts_from_tai(context.epoch.tai_seconds)
     if inside_leap:
         raise FrameTimeError("Scalar Julian dates at a UTC leap-second instant are outside the v1 contract.")
     tai_days, tai_day_seconds = divmod(context.epoch.tai_seconds, _DAY_S)
@@ -523,6 +555,35 @@ def _gcrf_to_itrf_state_matrix(context: FrameTransformContext) -> np.ndarray:
     tt_day_seconds = tai_day_seconds + _TT_MINUS_TAI_S
     ut1_day_seconds = tai_day_seconds + (eop.dut1_s - dat_s)
 
+    # States, covariances and different objects often share one epoch.
+    # Bind the actual split clocks and pole coordinates bit for bit, after
+    # validating the UTC instant. Do not retain state vectors or source metadata.
+    if type(eop) is EarthOrientation and _gcrf_owners() == _GCRF_OWNERS:
+        values = (
+            jd_day, tt_day_seconds, ut1_day_seconds,
+            eop.xp_arcsec, eop.yp_arcsec, eop.dx_mas, eop.dy_mas,
+        )
+        # Keep nonstandard scalars, underflow reporting (tiny poles) and
+        # extreme CIP corrections (possible ERFA domain warnings) uncached.
+        if (
+            all(type(value) is float for value in values)
+            and abs(eop.dx_mas) < 1e6 and abs(eop.dy_mas) < 1e6
+            and np.geterr()["under"] == "ignore"
+        ):
+            return _cached_gcrf_to_itrf_matrix(_GCRF_KEY.pack(*values)).copy()
+    return _build_gcrf_to_itrf_matrix(eop, jd_day, tt_day_seconds, ut1_day_seconds)
+
+
+@lru_cache(maxsize=4096)
+def _cached_gcrf_to_itrf_matrix(key: bytes) -> np.ndarray:
+    jd_day, tt, ut1, xp, yp, dx, dy = _GCRF_KEY.unpack(key)
+    matrix = _build_gcrf_to_itrf_matrix(_GcrfPole(xp, yp, dx, dy), jd_day, tt, ut1)
+    return np.frombuffer(matrix.tobytes(), dtype=np.float64).reshape(6, 6)
+
+
+def _build_gcrf_to_itrf_matrix(
+    eop: EarthOrientation | _GcrfPole, jd_day: float, tt_day_seconds: float, ut1_day_seconds: float,
+) -> np.ndarray:
     def rotation_at_offset(offset_s: float) -> np.ndarray:
         return _gcrf_to_itrf_rotation(
             eop,
@@ -544,7 +605,7 @@ def _gcrf_to_itrf_state_matrix(context: FrameTransformContext) -> np.ndarray:
 
 
 def _gcrf_to_itrf_rotation(
-    eop: EarthOrientation,
+    eop: EarthOrientation | _GcrfPole,
     jd_day: float,
     tt_fraction: float,
     ut1_fraction: float,
@@ -564,6 +625,9 @@ def _gcrf_to_itrf_rotation(
     return np.asarray(erfa.c2tcio(celestial_to_intermediate, era, polar_motion), dtype=float)
 
 
+_GCRF_OWNERS = _gcrf_owners()
+
+
 def _resolved_transform_model(source: CanonicalFrame, target: CanonicalFrame) -> str:
     return FRAME_TRANSFORM_MODEL_IAU2006 if CanonicalFrame.GCRF in {source, target} else FRAME_TRANSFORM_MODEL
 
@@ -577,12 +641,14 @@ def _block_rotation(rotation: np.ndarray) -> np.ndarray:
 
 def _vector3(value: Any, label: str) -> np.ndarray:
     array = np.asarray(value, dtype=float)
-    if array.shape != (3,) or not np.all(np.isfinite(array)):
+    if array.shape != (3,) or not (math.isfinite(array[0]) and math.isfinite(array[1]) and math.isfinite(array[2])):
         raise FrameTimeError(f"{label} must contain three finite values.")
     return array
 
 
 def _covariance_matrix(value: Any) -> np.ndarray:
+    from sim.estimation.covariance import validate_covariance
+
     matrix = np.asarray(value, dtype=float)
     if matrix.shape != (6, 6) or not np.all(np.isfinite(matrix)):
         raise FrameTimeError("Covariance must be a finite 6x6 matrix.")
@@ -597,6 +663,12 @@ def _covariance_matrix(value: Any) -> np.ndarray:
         )
     if float(np.min(np.linalg.eigvalsh(symmetric))) < -tolerance:
         raise FrameTimeError("Covariance must be positive semidefinite within the v1 numerical tolerance.")
+    # The v1 native-unit tolerance alone can hide impossible correlations
+    # in a small velocity block. Check the original entries before averaging.
+    try:
+        validate_covariance(matrix, 6, name="Covariance")
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        raise FrameTimeError(str(exc)) from exc
     return symmetric
 
 
@@ -634,7 +706,7 @@ def _parse_components(text: str, *, allow_leap: bool) -> dict[str, Any]:
         else:
             year, month, day = int(values["year"]), int(values["month"]), int(values["day"])
             datetime(year, month, day, tzinfo=timezone.utc)
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         raise FrameTimeError(f"Invalid calendar date in epoch {text!r}.") from exc
     hour, minute = int(values["hour"]), int(values["minute"])
     if hour > 23 or minute > 59:
@@ -651,7 +723,7 @@ def _parse_components(text: str, *, allow_leap: bool) -> dict[str, Any]:
     }
 
 
-def _components_to_calendar_seconds(components: dict[str, Any]) -> float:
+def _components_to_calendar_delta(components: dict[str, Any]) -> timedelta:
     instant = datetime(
         components["year"],
         components["month"],
@@ -662,7 +734,7 @@ def _components_to_calendar_seconds(components: dict[str, Any]) -> float:
         components["microsecond"],
         tzinfo=timezone.utc,
     )
-    return (instant - _UNIX_EPOCH).total_seconds()
+    return instant - _UNIX_EPOCH
 
 
 def _utc_components_to_tai(components: dict[str, Any]) -> float:
@@ -670,9 +742,12 @@ def _utc_components_to_tai(components: dict[str, Any]) -> float:
     if components["second"] == 60:
         if components["hour"] != 23 or components["minute"] != 59:
             raise FrameTimeError("UTC leap-second notation is valid only at 23:59:60.")
-        next_midnight = datetime(
-            components["year"], components["month"], components["day"], tzinfo=timezone.utc
-        ) + timedelta(days=1)
+        try:
+            next_midnight = datetime(
+                components["year"], components["month"], components["day"], tzinfo=timezone.utc
+            ) + timedelta(days=1)
+        except OverflowError as exc:
+            raise FrameTimeError("UTC leap second is outside leap-second table coverage.") from exc
         matching_index = next(
             (index for index, item in enumerate(table.entries[1:], start=1) if item.effective_utc == next_midnight),
             None,
@@ -697,27 +772,32 @@ def _utc_components_to_tai(components: dict[str, Any]) -> float:
             f"UTC epoch is outside leap-second table coverage "
             f"[{_format_datetime(table.valid_from)}, {_format_datetime(table.valid_through_exclusive)})."
         )
-    utc_seconds = (utc - _UNIX_EPOCH).total_seconds()
-    return utc_seconds + _utc_offset_for_seconds(utc_seconds)
+    calendar = utc - _UNIX_EPOCH
+    return (calendar + timedelta(seconds=_utc_offset_for_seconds(calendar.total_seconds()))).total_seconds()
 
 
 def _utc_offset_for_seconds(utc_seconds: float) -> int:
     table = _leap_table()
-    start = (table.valid_from - _UNIX_EPOCH).total_seconds()
-    stop = (table.valid_through_exclusive - _UNIX_EPOCH).total_seconds()
-    if utc_seconds < start or utc_seconds >= stop:
+    if utc_seconds < table.start_utc_seconds or utc_seconds >= table.stop_utc_seconds:
         raise FrameTimeError("UTC instant is outside the packaged leap-second table coverage.")
-    offset = table.entries[0].tai_minus_utc_s
-    for entry in table.entries[1:]:
-        if utc_seconds < entry.effective_utc_seconds:
-            break
-        offset = entry.tai_minus_utc_s
-    return offset
+    return table.entries[bisect_right(table.utc_steps, utc_seconds)].tai_minus_utc_s
 
 
 def _utc_from_tai(tai_seconds: float) -> tuple[str, float, int, bool]:
+    text, seconds, offset, inside_leap = _utc_parts_from_tai(tai_seconds)
+    if text is None:
+        text = _format_calendar_seconds(seconds)
+    return text, seconds, offset, inside_leap
+
+
+def _utc_parts_from_tai(tai_seconds: float) -> tuple[str | None, float, int, bool]:
+    """Resolve a UTC instant, producing a civil label only for special leap cases."""
     table = _leap_table()
-    for previous, current in zip(table.entries, table.entries[1:]):
+    index = bisect_right(table.tai_steps, tai_seconds)
+    previous = table.entries[index]
+    # Only the next transition can contain the instant or its rounded label.
+    if index < len(table.tai_steps):
+        current = table.entries[index + 1]
         leap_start = current.effective_utc_seconds + previous.tai_minus_utc_s
         leap_stop = current.effective_utc_seconds + current.tai_minus_utc_s
         # A UTC value immediately before a positive leap can round to the
@@ -748,29 +828,34 @@ def _utc_from_tai(tai_seconds: float) -> tuple[str, float, int, bool]:
                 )
             text = f"{leap_day:%Y-%m-%d}T23:59:60" + _fraction_suffix(fraction)
             return text, current.effective_utc_seconds + fraction, previous.tai_minus_utc_s, True
-    offset = table.entries[0].tai_minus_utc_s
-    for entry in table.entries[1:]:
-        if tai_seconds < entry.effective_utc_seconds + entry.tai_minus_utc_s:
-            break
-        offset = entry.tai_minus_utc_s
+    offset = previous.tai_minus_utc_s
     utc_seconds = tai_seconds - offset
-    start = (table.valid_from - _UNIX_EPOCH).total_seconds()
-    stop = (table.valid_through_exclusive - _UNIX_EPOCH).total_seconds()
-    if utc_seconds < start or utc_seconds >= stop:
+    if utc_seconds < table.start_utc_seconds or utc_seconds >= table.stop_utc_seconds:
         raise FrameTimeError("TAI instant cannot be represented inside the packaged UTC leap-second table coverage.")
-    return _format_calendar_seconds(utc_seconds), utc_seconds, offset, False
+    return None, utc_seconds, offset, False
 
 
 def _calendar_microseconds(seconds: float, *, offset_s: float = 0.0) -> int:
     # Adding DUT1 to a large Unix timestamp before converting to microseconds
     # can turn e.g. 8751.3 us into a half-way case and round it to 8752 us.
     fraction, whole = math.modf(seconds)
-    return int(whole) * 1_000_000 + round((fraction + offset_s) * 1.0e6)
+    whole_us = int(whole) * 1_000_000
+    if offset_s:
+        # A parsed microsecond label loses up to 0.12 us in the floating
+        # clock. Recover that grid before shifting it, so adjacent labels
+        # stay distinct even for DUT1 ending in half a microsecond.
+        label_us = whole_us + round(fraction * 1.0e6)
+        if label_us / 1_000_000 == seconds:
+            return label_us + round(offset_s * 1.0e6)
+    return whole_us + round((fraction + offset_s) * 1.0e6)
 
 
-def _format_calendar_seconds(seconds: float, *, offset_s: float = 0.0) -> str:
-    microseconds = _calendar_microseconds(seconds, offset_s=offset_s)
-    instant = _UNIX_EPOCH + timedelta(microseconds=microseconds)
+def _format_calendar_seconds(seconds: float, *, offset_s: float = 0.0, subtract_s: int = 0) -> str:
+    microseconds = _calendar_microseconds(seconds, offset_s=offset_s) - subtract_s * 1_000_000
+    try:
+        instant = _UNIX_EPOCH + timedelta(microseconds=microseconds)
+    except OverflowError as exc:
+        raise FrameTimeError("Converted epoch is outside the supported calendar.") from exc
     return _format_datetime(instant)
 
 

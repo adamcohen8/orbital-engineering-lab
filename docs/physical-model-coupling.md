@@ -18,8 +18,8 @@ longer intervals before calling it.
 
 For satellites and rockets, enable the trajectory diagnostic and opt into
 [thermal coupling](models/spacecraft-resources.md#trajectory-atmospheric-heating-coupling).
-Use `specs.numeric_backend: python` for the resource owner. The native resource
-interface does not yet accept external heat inputs.
+The Rust resource backend supports atmospheric transfer to the configured
+receiver. Select `specs.numeric_backend: python` only for a reference comparison.
 
 The trajectory supplies the atmospheric flow at the midpoint of each resource
 substep. The selected model computes stagnation heat flux in W/m². The

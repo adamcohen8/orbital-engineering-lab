@@ -18,6 +18,7 @@ from sim.dynamics.orbit.epoch import (
 )
 from sim.dynamics.orbit.frames import (
     FRAME_MODEL_IAU76_80_EOP,
+    _eop_file_signature,
     apparent_sidereal_time_hpop_like,
     eci_to_ecef_harmonic,
     normalize_frame_model,
@@ -188,8 +189,21 @@ def _radial_altitude_from_validated_position(r_vec: np.ndarray) -> float:
     return max(0.0, math.sqrt(r2) - EARTH_RADIUS_KM)
 
 
+def _density_frame_clock(env: dict, t_s: float) -> tuple[float, float | None]:
+    """Keep Earth-fixed density longitude on the atmosphere's explicit UTC clock."""
+    if env.get("jd_utc_start") is not None:
+        return t_s, float(env["jd_utc_start"])
+    if env.get("jd_utc") is not None:
+        # A current-only JD already includes elapsed time.
+        return 0.0, float(env["jd_utc"])
+    if env.get("atmo_epoch_utc") is not None:
+        return t_s, datetime_to_julian_date(_datetime_from_env_t_s(env, 0.0))
+    return t_s, None
+
+
 def _ecef_from_eci_for_atmosphere(r_eci_km: np.ndarray, t_s: float, env: dict) -> np.ndarray:
     r_vec = _validated_eci_position(r_eci_km)
+    t_s, jd_utc_start = _density_frame_clock(env, t_s)
     prepared = env.get("_prepared_density_frame")
     if prepared is not None:
         return prepared.rotation(float(t_s)) @ r_vec
@@ -200,7 +214,7 @@ def _ecef_from_eci_for_atmosphere(r_eci_km: np.ndarray, t_s: float, env: dict) -
 
         rotation = try_rotation(
             float(t_s),
-            jd_utc_start=None if env.get("jd_utc_start") is None else float(env["jd_utc_start"]),
+            jd_utc_start=jd_utc_start,
             earth_rotation_rad_s=7.2921159e-5,
         )
         if rotation is not None:
@@ -208,7 +222,7 @@ def _ecef_from_eci_for_atmosphere(r_eci_km: np.ndarray, t_s: float, env: dict) -
     return eci_to_ecef_harmonic(
         r_vec,
         float(t_s),
-        jd_utc_start=env.get("jd_utc_start"),
+        jd_utc_start=jd_utc_start,
         frame_model=frame_model,
         eop_path=None if eop_path is None else str(eop_path),
         dut1_s=None if env.get("dut1_s") is None else float(env["dut1_s"]),
@@ -388,7 +402,9 @@ def _local_solar_time_epoch_terms(
     ddpsi_rad: float,
     ddeps_rad: float,
     eop_extrapolation: str = "error",
+    eop_file_signature: tuple | None = None,
 ) -> tuple[float, float]:
+    # Include the frame owner's file version even on a solar-time cache hit.
     sidereal = apparent_sidereal_time_hpop_like(
         jd,
         eop_path,
@@ -409,15 +425,17 @@ def _local_solar_time_hr(lon_deg: float, dt_utc: datetime, env: dict) -> float:
     jd = datetime_to_julian_date(dt_utc)
     frame_model = str(env.get("density_frame_model", env.get("drag_frame_model", ""))).strip().lower()
     eop_path_raw = env.get("density_eop_path", env.get("drag_eop_path")) if _is_eop_frame_model(frame_model) else None
+    eop_path = None if eop_path_raw is None else str(eop_path_raw)
     sidereal, sun_ra = _local_solar_time_epoch_terms(
         float(jd),
-        None if eop_path_raw is None else str(eop_path_raw),
+        eop_path,
         None if env.get("dut1_s") is None else float(env["dut1_s"]),
         None if env.get("dat_s") is None else float(env["dat_s"]),
         None if env.get("tt_minus_utc_s") is None else float(env["tt_minus_utc_s"]),
         float(env.get("ddpsi_rad", 0.0) or 0.0),
         float(env.get("ddeps_rad", 0.0) or 0.0),
         str(env.get("eop_extrapolation", "error") or "error"),
+        eop_file_signature=_eop_file_signature(eop_path) if eop_path else None,
     )
     hour_angle = (sidereal + math.radians(float(lon_deg)) - sun_ra + math.pi) % (2.0 * math.pi) - math.pi
     return float((12.0 + hour_angle * 12.0 / math.pi) % 24.0)
@@ -549,7 +567,11 @@ def _temperature_from_altitude_k_approx(alt_km: float) -> float:
     return 186.87
 
 
-def _callback_density(value: float) -> float:
+def _callback_density(value: float | dict) -> float:
+    if isinstance(value, dict):
+        if "density_kg_m3" not in value and "rho_kg_m3" not in value:
+            raise ValueError("Atmosphere callback must supply density_kg_m3 or rho_kg_m3.")
+        value = value.get("density_kg_m3", value.get("rho_kg_m3"))
     # max(0, NaN) silently turns a failed density estimate into vacuum.
     density = float(value)
     if not math.isfinite(density):
@@ -694,10 +716,12 @@ def atmosphere_state_from_model(
     if callable(cb):
         out = cb(alt_km, lat_deg, lon_deg, dt_utc, env_local)
         if isinstance(out, dict):
-            rho = _callback_density(out.get("density_kg_m3", out.get("rho_kg_m3", 0.0)))
+            rho = _callback_density(out)
             t_k = float(out.get("temperature_k", _temperature_from_altitude_k_approx(alt_km)))
             p_pa = float(out.get("pressure_pa", max(rho, 0.0) * r_air * max(t_k, 1.0)))
             a_m_s = float(out.get("sound_speed_m_s", np.sqrt(max(gamma * r_air * max(t_k, 1.0), 1e-9))))
+            if not all(math.isfinite(value) for value in (t_k, p_pa, a_m_s)):
+                raise ValueError("Atmosphere callback temperature, pressure and sound speed must be finite.")
             return {
                 "density_kg_m3": max(rho, 0.0),
                 "temperature_k": max(t_k, 1.0),

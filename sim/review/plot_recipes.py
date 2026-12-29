@@ -55,12 +55,13 @@ REVIEW_PLOT_RECIPES: dict[str, ReviewPlotRecipe] = {
     "object_eci_radius": ReviewPlotRecipe(
         recipe_id="object_eci_radius",
         title="Canonical ECI radius",
-        description="Canonical ECI radius by object from the object_state review table.",
+        description="Radius for objects whose recorded state frame is ECI.",
         sql=(
             "SELECT time_s, object_id, "
             "sqrt(pos_x_eci_km * pos_x_eci_km + pos_y_eci_km * pos_y_eci_km + "
             "pos_z_eci_km * pos_z_eci_km) AS radius_km "
-            "FROM object_state ORDER BY object_id, time_s"
+            "FROM object_state JOIN object_state_frame USING (object_id) "
+            "WHERE LOWER(TRIM(state_frame)) = 'eci' ORDER BY object_id, time_s"
         ),
         x_column="time_s",
         y_columns=("radius_km",),
@@ -68,8 +69,9 @@ REVIEW_PLOT_RECIPES: dict[str, ReviewPlotRecipe] = {
         x_label="Time (s)",
         y_label="ECI radius (km)",
         artifact_id="evidence_object_eci_radius",
-        supported_tables=("object_state",),
+        supported_tables=("object_state", "object_state_frame"),
         required_columns=("time_s", "object_id", "radius_km"),
+        recipe_version=2,
         natural_language_triggers=("plot ECI radius", "show orbital radius over time"),
     ),
     "relative_range": ReviewPlotRecipe(

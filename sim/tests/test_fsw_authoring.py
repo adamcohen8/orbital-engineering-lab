@@ -86,6 +86,27 @@ def test_public_authoring_rejects_simulator_truth_imports_without_importing_cand
     assert any(issue["code"] == "truth_boundary_import" for issue in receipt["issues"])
 
 
+@pytest.mark.parametrize("language", ["python", "c"])
+@pytest.mark.parametrize("policy", ["configured", "parallel"])
+def test_public_smoke_rejects_object_workers(tmp_path: Path, monkeypatch, language: str, policy: str) -> None:
+    from sim.fsw_authoring import native
+
+    result = init_candidate("parallel_rpo", template="rpo", language=language, workspace_root=tmp_path)
+    manifest = Path(result["result"]["manifest_path"])
+    raw = yaml.safe_load(manifest.read_text())
+    smoke = manifest.parent / raw["verification"]["smoke_case"]
+    scenario = yaml.safe_load(smoke.read_text())
+    scenario["simulator"]["execution"] = {
+        "policy": policy,
+        "object_parallelism": {"enabled": True, "backend": "process_pool", "workers": 2, "min_objects": 2},
+    }
+    smoke.write_text(yaml.safe_dump(scenario))
+    monkeypatch.setattr(native, "inspect_native_build", lambda _: {})
+    receipt = validate_candidate_service(manifest, workspace_root=tmp_path, write_receipt=False)
+    assert receipt["status"] == "invalid"
+    assert any("serial" in issue["message"] for issue in receipt["issues"])
+
+
 def test_public_authoring_adcs_lifecycle_tests_smoke_and_receipt_currentness(tmp_path: Path) -> None:
     manifest = _scaffold(tmp_path, template="adcs", name="verified_adcs")
     validation_dir = tmp_path / "validation"
@@ -131,6 +152,23 @@ def test_public_authoring_adcs_lifecycle_tests_smoke_and_receipt_currentness(tmp
     assert stale["candidate_current"] is False
 
 
+def test_smoke_receipt_verifies_materialized_scenario(tmp_path: Path, monkeypatch) -> None:
+    manifest = _scaffold(tmp_path, name="verify_smoke")
+    monkeypatch.setattr(
+        authoring_services.SimulationWorkspace,
+        "run",
+        lambda *_: SimpleNamespace(summary={"samples": 21}, payload={}),
+    )
+    result = run_smoke(manifest, workspace_root=tmp_path)
+    path = Path(result["artifacts"][0]["path"])
+    assert verify_receipt(path, workspace_root=tmp_path)["status"] == "passed"
+    Path(result["scenario_path"]).write_text("# changed after execution")
+    check = verify_receipt(path, workspace_root=tmp_path)
+    assert check["status"] == "failed"
+    assert check["candidate_current"] is True
+    assert check["artifacts_current"] is False
+
+
 def test_component_tests_reject_source_changed_during_execution(tmp_path: Path, monkeypatch) -> None:
     manifest = _scaffold(tmp_path, name="changing_tests")
     validated = validate_candidate_service(
@@ -157,6 +195,19 @@ def test_component_tests_reject_source_changed_during_execution(tmp_path: Path, 
             )
     finally:
         source.write_text(original, encoding="utf-8")
+
+
+def test_public_smoke_early_termination_is_not_a_pass(tmp_path: Path, monkeypatch) -> None:
+    manifest = _scaffold(tmp_path, name="early_smoke")
+    summary = {"terminated_early": True, "termination_reason": "earth_impact"}
+    monkeypatch.setattr(
+        authoring_services.SimulationWorkspace,
+        "run",
+        lambda *_: SimpleNamespace(summary=summary, payload={}),
+    )
+    result = run_smoke(manifest, workspace_root=tmp_path)
+    assert result["status"] == "failed"
+    assert json.loads(Path(result["artifacts"][0]["path"]).read_text())["status"] == "failed"
 
 
 def test_smoke_rejects_source_changed_during_execution(tmp_path: Path, monkeypatch) -> None:
@@ -190,6 +241,25 @@ def test_smoke_rejects_source_changed_during_execution(tmp_path: Path, monkeypat
         source.write_text(original, encoding="utf-8")
 
 
+@pytest.mark.parametrize("change", ["passive", "cadence"])
+def test_public_smoke_requires_declared_stack(tmp_path: Path, change: str) -> None:
+    manifest = _scaffold(tmp_path)
+    smoke = manifest.parent / "configs/public_candidate_smoke.yaml"
+    raw = yaml.safe_load(smoke.read_text())
+    target = raw["objects"]["target"]
+    if change == "passive":
+        target["flight_software"] = {
+            "stack": "fsw.passive", "hardware_profile": "hardware.passive.v1", "task_period_s": 1.0,
+        }
+    else:
+        target["flight_software"]["task_period_s"] = 1.0
+    smoke.write_text(yaml.safe_dump(raw))
+
+    receipt = validate_candidate_service(manifest, workspace_root=tmp_path, write_receipt=False)
+    assert receipt["status"] == "invalid"
+    assert any("candidate entrypoint" in issue["message"] for issue in receipt["issues"])
+
+
 def test_public_rpo_scaffold_passes_trusted_contract_validation(tmp_path: Path) -> None:
     manifest = _scaffold(tmp_path, template="rpo", name="public_rpo")
     receipt = validate_candidate_service(
@@ -205,6 +275,22 @@ def test_public_rpo_scaffold_passes_trusted_contract_validation(tmp_path: Path) 
     assert smoke["outputs"]["plots"]["enabled"] is False
     assert smoke["outputs"]["animations"]["enabled"] is False
     assert smoke["simulator"]["duration_s"] == 20.0
+
+
+def test_execution_rejects_source_changed_during_validation(tmp_path: Path, monkeypatch) -> None:
+    root = tmp_path
+    manifest = _scaffold(root, name="changing_validation")
+    source = next((manifest.parent / "stacks").glob("*_stack.py"))
+
+    def changed(*args, **kwargs):
+        receipt = validate_candidate_service(*args, **kwargs)
+        source.write_text(source.read_text() + "\n# revision during validation\n")
+        return receipt
+
+    monkeypatch.setattr(authoring_services, "validate_candidate_service", changed)
+    monkeypatch.setattr(authoring_services, "_run_subprocess", lambda *_a, **_k: {"returncode": 0})
+    with pytest.raises(PermissionError, match="identity changed during validation"):
+        run_contract_tests(manifest, workspace_root=root)
 
 
 def test_public_authoring_package_has_no_private_product_dependencies() -> None:

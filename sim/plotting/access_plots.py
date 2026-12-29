@@ -7,7 +7,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from sim.dynamics.orbit.frames import FrameContext, frame_context_from_mapping
-from sim.plotting.single_run_context import _payload_arrays, _save_show_close
+from sim.plotting.single_run_context import _payload_arrays, _require_eci_payload, _save_show_close
 from sim.plotting.style import tight_layout_oel_figure
 from sim.utils.figure_size import cap_figsize
 from sim.utils.ground_track import ground_track_from_eci_history, split_ground_track_dateline
@@ -36,13 +36,21 @@ def plot_ground_track_from_payload(
     dpi: int = 150,
 ) -> plt.Figure:
     if payload is not None:
+        _require_eci_payload(payload, object_id)
         t_s, truth_by_object, _, _, _, _ = _payload_arrays(payload)
     if frame_context is None:
+        provenance = (payload or {}).get("frame_provenance") or {}
         frame_context = frame_context_from_mapping(
-            (payload or {}).get("frame_provenance"),
+            provenance,
             jd_utc_start=jd_utc_start,
             source="payload" if payload is not None else "plot",
         )
+        expected = provenance.get("eop_table_sha256")
+        if expected is not None and frame_context.metadata().get("eop_table_sha256") != expected:
+            raise ValueError(
+                "Ground track EOP table differs from the payload's frame provenance. "
+                "Restore the original table or pass an explicit frame_context to reproject."
+            )
     t = np.array([] if t_s is None else t_s, dtype=float).reshape(-1)
     truth = dict(truth_by_object or {})
     ids = [object_id] if object_id and object_id in truth else sorted(truth.keys())

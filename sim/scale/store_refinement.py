@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from sim.scale.store_connection import (
+    _id_bindings,
     _json,
     _loads,
     _utc_stamp,
@@ -22,6 +23,9 @@ from sim.scale.store_models import (
 from sim.scale.store_schema import (
     initialize_store,
 )
+from sim.scale.store_screening import _CURRENT_SCREEN_SQL, _NO_ACTIVE_SUCCESSOR_SQL, _NO_OBSOLETE_SOURCES_SQL
+
+_CURRENT_REFINEMENT_SQL = _NO_OBSOLETE_SOURCES_SQL.format(sources="cr.source_product_ids_json")
 
 
 def load_pending_candidates_for_refinement(
@@ -34,7 +38,7 @@ def load_pending_candidates_for_refinement(
     if not db_path.is_file():
         raise FileNotFoundError(f"OEL Scale store does not exist: {db_path}")
     params: list[Any] = []
-    where = """
+    where = f"""
         WHERE NOT EXISTS (
             SELECT 1
             FROM candidate_refinements cr
@@ -42,17 +46,14 @@ def load_pending_candidates_for_refinement(
               AND cr.status = 'completed'
         )
         AND cc.promotion_status != 'superseded'
-        AND NOT EXISTS (
-            SELECT 1
-            FROM conjunction_candidates newer
-            WHERE newer.supersedes_candidate_id = cc.candidate_id
-        )
+        AND {_NO_ACTIVE_SUCCESSOR_SQL}
+        AND {_CURRENT_SCREEN_SQL}
     """
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND (cc.deputy_id IN ({placeholders}) OR cc.chief_id IN ({placeholders}))"
-        params.extend(object_ids)
-        params.extend(object_ids)
+        params.extend(bindings)
+        params.extend(bindings)
     limit_clause = ""
     if limit > 0:
         limit_clause = "LIMIT ?"
@@ -137,14 +138,12 @@ def load_pending_hpop_handoff_cases(
     if not db_path.is_file():
         raise FileNotFoundError(f"OEL Scale store does not exist: {db_path}")
     params: list[Any] = []
-    where = """
+    where = f"""
         WHERE cc.promotion_status = 'refined_for_hpop'
           AND cr.status = 'completed'
-          AND NOT EXISTS (
-              SELECT 1
-              FROM conjunction_candidates newer
-              WHERE newer.supersedes_candidate_id = cc.candidate_id
-          )
+          AND {_NO_ACTIVE_SUCCESSOR_SQL}
+          AND {_CURRENT_SCREEN_SQL}
+          AND (cr.source_product_ids_json IS sw.source_product_ids_json OR {_CURRENT_REFINEMENT_SQL})
           AND NOT EXISTS (
               SELECT 1
               FROM hpop_handoff_packets hp
@@ -153,10 +152,10 @@ def load_pending_hpop_handoff_cases(
           )
     """
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND (cc.deputy_id IN ({placeholders}) OR cc.chief_id IN ({placeholders}))"
-        params.extend(object_ids)
-        params.extend(object_ids)
+        params.extend(bindings)
+        params.extend(bindings)
     limit_clause = ""
     if limit > 0:
         limit_clause = "LIMIT ?"
@@ -178,6 +177,7 @@ def load_pending_hpop_handoff_cases(
                 cr.source_product_ids_json
             FROM conjunction_candidates cc
             JOIN candidate_refinements cr ON cr.candidate_id = cc.candidate_id
+            LEFT JOIN screening_windows sw ON sw.screening_window_id = cc.screening_window_id
             {where}
             ORDER BY cr.refined_miss_distance_km ASC,
                      cr.refined_relative_speed_km_s ASC,
@@ -218,6 +218,17 @@ def pending_onp_handoff_count(path: str | Path, *, object_ids: tuple[str, ...] =
     return pending_hpop_handoff_count(path, object_ids=object_ids)
 
 
+def _handoff_alias_json(payload: dict[str, Any]) -> str:
+    """Allow only the documented family spelling to differ on a reissue."""
+    case = payload.get("handoff_case")
+    if isinstance(case, dict) and case.get("canonical_propagator_family") == "ONP":
+        family = case.get("propagator_family")
+        if family in ("ONP", "oel_hpop_style"):
+            other = "ONP" if family == "oel_hpop_style" else "oel_hpop_style"
+            return _json(dict(payload, handoff_case=dict(case, propagator_family=other)))
+    return _json(payload)
+
+
 def write_hpop_handoff_packets(
     path: str | Path,
     *,
@@ -232,6 +243,23 @@ def write_hpop_handoff_packets(
         for packet in packets:
             if _insert_hpop_handoff_packet(conn, packet=packet, now=now):
                 inserted += 1
+            elif packet.status == "planned":
+                # Only an explicit handoff reissue can restore a stale packet.
+                # Materialized cases remain stale until separately regenerated.
+                conn.execute(
+                    """
+                    UPDATE hpop_handoff_packets SET status = 'planned', packet_json = ?
+                    WHERE packet_id = ? AND input_digest = ? AND status = 'stale'
+                      AND candidate_id = ? AND refinement_id = ? AND screening_window_id = ?
+                      AND packet_json IN (?, ?) AND packet_path = ?
+                      AND EXISTS (SELECT 1 FROM conjunction_candidates cc
+                                  WHERE cc.candidate_id = hpop_handoff_packets.candidate_id
+                                    AND cc.promotion_status = 'refined_for_hpop')
+                    """,
+                    (_json(packet.packet_json), packet.packet_id, packet.input_digest, packet.candidate_id,
+                     packet.refinement_id, packet.screening_window_id, _json(packet.packet_json),
+                     _handoff_alias_json(packet.packet_json), packet.packet_path),
+                )
         conn.commit()
     return {
         "store_path": str(db_path),
@@ -257,10 +285,10 @@ def load_hpop_handoff_packets(
     params: list[Any] = []
     where = "WHERE status IN ('planned', 'claimed', 'completed')"
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND (deputy_id IN ({placeholders}) OR chief_id IN ({placeholders}))"
-        params.extend(object_ids)
-        params.extend(object_ids)
+        params.extend(bindings)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -321,10 +349,10 @@ def load_pending_onp_refinement_packets(
     params: list[Any] = []
     object_clause = ""
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         object_clause = f" AND (hp.deputy_id IN ({placeholders}) OR hp.chief_id IN ({placeholders}))"
-        params.extend(object_ids)
-        params.extend(object_ids)
+        params.extend(bindings)
+        params.extend(bindings)
     limit_clause = ""
     if limit is not None:
         limit_clause = " LIMIT ?"
@@ -443,10 +471,10 @@ def load_onp_refinement_cases(
     params: list[Any] = []
     where = "WHERE 1 = 1" if include_stale else "WHERE status != 'stale'"
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND (deputy_id IN ({placeholders}) OR chief_id IN ({placeholders}))"
-        params.extend(object_ids)
-        params.extend(object_ids)
+        params.extend(bindings)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -508,9 +536,9 @@ def recover_incomplete_onp_refinement_runs(
     case_clause = ""
     params: list[Any] = [now, now]
     if case_ids:
-        placeholders = ", ".join("?" for _ in case_ids)
+        placeholders, bindings = _id_bindings(case_ids)
         case_clause = f" AND case_id IN ({placeholders})"
-        params.extend(case_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         cursor = conn.execute(
             f"""
@@ -562,17 +590,32 @@ def claim_onp_refinement_runs(
                 break
             if case.status != "validated" or case.validation_status != "ok":
                 continue
+            # Selection precedes this transaction. A rescreen or rematerialization
+            # can invalidate the snapshot the queue would send to the worker.
             latest = conn.execute(
                 """
-                SELECT attempt, status, error, backend
-                FROM onp_refinement_runs
-                WHERE case_id = ? AND config_digest = ?
-                ORDER BY attempt DESC
+                SELECT r.attempt, r.status, r.error, r.backend,
+                       c.status, c.validation_status, c.input_digest, c.packet_id,
+                       c.packet_input_digest, c.config_digest, c.generated_config_path,
+                       c.scenario_output_dir, c.materialization_signature
+                FROM onp_refinement_cases c
+                LEFT JOIN onp_refinement_runs r
+                  ON r.case_id = c.case_id AND r.config_digest = COALESCE(c.config_digest, '')
+                WHERE c.case_id = ?
+                ORDER BY r.attempt DESC
                 LIMIT 1
                 """,
-                (case.case_id, case.config_digest),
+                (case.case_id,),
             ).fetchone()
-            if latest is not None:
+            # A missing case still reaches the foreign-key check at INSERT
+            # so the entire batch rolls back, as before.
+            if latest is not None and tuple(value or "" for value in latest[4:]) != (
+                case.status, case.validation_status, case.input_digest, case.packet_id,
+                case.packet_input_digest, case.config_digest, case.generated_config_path,
+                case.scenario_output_dir, case.materialization_signature,
+            ):
+                continue
+            if latest is not None and latest[0] is not None:
                 latest_status = str(latest[1] or "")
                 if latest_status in {"claimed", "running", "completed"}:
                     continue

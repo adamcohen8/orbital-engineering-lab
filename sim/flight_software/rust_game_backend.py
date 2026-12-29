@@ -7,6 +7,7 @@ back to Python when an extension is missing.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from functools import lru_cache
 from hashlib import sha256
 from importlib import import_module
@@ -15,7 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from sim.flight_software.contracts import IdealWrenchCommand, TelemetryField
-from sim.gnc.attitude_v2 import QuaternionTorqueController
+from sim.gnc.attitude_v2 import AttitudeNavigator, QuaternionTorqueController
 from sim.gnc.contracts import AllocationResult, AllocationStatus, RequestedEffort, RequestedEffortKind
 from sim.gnc.navigation_v2 import OrbitNavigator
 from sim.gnc.orbit_v2 import TranslationAllocator, TranslationAllocatorKind
@@ -83,6 +84,31 @@ class RustOrbitNavigator(OrbitNavigator):
     def from_navigator(cls, navigator: OrbitNavigator):
         native = cls.__new__(cls)
         native.__dict__.update(navigator.__dict__)
+        # ``from_navigator`` is used for an already-constructed reference
+        # navigator, so the copied instance dictionary would otherwise retain
+        # the Python attitude owner selected by the base constructor.
+        native.numeric_backend = "rust"
+        if navigator.numeric_backend != "rust":
+            native._own_ekf = replace(navigator._own_ekf, numeric_backend="rust")
+            native._relative_ekfs = {
+                key: replace(estimator, numeric_backend="rust")
+                for key, estimator in navigator._relative_ekfs.items()
+            }
+        if isinstance(getattr(native, "_attitude", None), AttitudeNavigator):
+            native._attitude = RustAttitudeNavigator.from_navigator(native._attitude)
+        return native
+
+
+class RustAttitudeNavigator(AttitudeNavigator):
+    """Native frame and attitude propagation owner for reference stacks."""
+
+    numeric_backend = "rust"
+
+    @classmethod
+    def from_navigator(cls, navigator: AttitudeNavigator):
+        native = cls.__new__(cls)
+        native.__dict__.update(navigator.__dict__)
+        native.numeric_backend = "rust"
         return native
 
 

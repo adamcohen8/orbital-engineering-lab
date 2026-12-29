@@ -95,7 +95,7 @@ def relative_metrics(left_states: np.ndarray, right_states: np.ndarray) -> np.nd
     return values
 
 
-def propagate_pair_grid(elements: list[Any], time_grid_min: np.ndarray):
+def propagate_pair_grid(elements: list[Any], time_grid_min: np.ndarray, *, workers: int | None = None):
     """Propagate a pair or small object batch through the existing OGP batch.
 
     The OGP adapter already owns the mean-element conversion and sparse error
@@ -111,7 +111,7 @@ def propagate_pair_grid(elements: list[Any], time_grid_min: np.ndarray):
         raise ValueError("OGP pair time grid must have shape (objects, samples)")
     from sim.rust_ogp_backend import propagate_batch
 
-    return propagate_batch(elements, np.ascontiguousarray(grid, dtype=np.float64))
+    return propagate_batch(elements, np.ascontiguousarray(grid, dtype=np.float64), workers=workers)
 
 
 def pso_update(

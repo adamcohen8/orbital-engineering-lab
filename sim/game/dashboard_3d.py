@@ -365,9 +365,25 @@ class Dashboard3DMixin:
         return cache[key][1]
 
     def _draw_constraint_mesh(self, plot, project, target, faces, lines, color):
-        layer = self.pygame.Surface(plot.size, self.pygame.SRCALPHA)
-        for face in faces:
-            self.pygame.draw.polygon(layer, (*color, 22), project(face + target) - plot.topleft)
+        # Spherical regions have hundreds of quads. Keep the (4, 3)
+        # matrix per face, batching only the outer face dimension.
+        if len(faces) >= 128 and all(face.shape == (4, 3) for face in faces):
+            polygons = project(np.asarray(faces) + target) - plot.topleft
+            # The target is stationary in target-centered RIC. Reuse one
+            # transparent layer only if every raster input is identical.
+            key = (plot.size, tuple(color))
+            cached = getattr(self, "_last_constraint_layer", None)
+            if cached is not None and cached[0] == key and np.array_equal(cached[1], polygons):
+                layer = cached[2]
+            else:
+                layer = self.pygame.Surface(plot.size, self.pygame.SRCALPHA)
+                for polygon in polygons:
+                    self.pygame.draw.polygon(layer, (*color, 22), polygon.tolist())
+                self._last_constraint_layer = (key, polygons, layer)
+        else:
+            layer = self.pygame.Surface(plot.size, self.pygame.SRCALPHA)
+            for face in faces:
+                self.pygame.draw.polygon(layer, (*color, 22), project(face + target) - plot.topleft)
         self.screen.blit(layer, plot.topleft)
         for line in lines:
             self.pygame.draw.lines(self.screen, color, False, project(line + target), 1)

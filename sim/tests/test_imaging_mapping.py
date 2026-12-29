@@ -288,6 +288,43 @@ def test_window_aggregation_counts_cell_once_and_preserves_winner() -> None:
     assert result[0].winning_acquisition_ids[cell] == "pass_a"
 
 
+def test_window_aggregation_keeps_input_order_and_full_exposure_boundaries() -> None:
+    rows = [
+        _row("tie", acquisition="first", start=4.0, end=5.0),
+        _row("other", start=0.0, end=2.0, lat=5.0),
+        _row("tie", acquisition="second", start=1.0, end=5.0),
+        _row("straddle", start=4.0, end=5.01, lat=12.0),
+        _row("low", start=3.0, end=4.0, lat=13.0, snr_db=9.0),
+        _row("missing", start=2.0, end=3.0, lat=14.0, disposition="unavailable"),
+    ]
+    windows = [ImagingWindow("late", 4.0, 5.0), ImagingWindow("whole", 0.0, 5.0),
+               ImagingWindow("early", 0.0, 4.0)]
+    late, whole, early = aggregate_imaging_windows(
+        iter(rows), iter(windows), thresholds={"snr_db": 10.0}, allowed_modes=("spotlight",)
+    )
+    first, other = rows[0].cell(6), rows[1].cell(6)
+    assert list(whole.winning_acquisition_ids.items()) == [(first, "first"), (other, "other")]
+    assert list(whole.winning_observation_ids.items()) == [(first, "tie"), (other, "other")]
+    assert whole.covered_cell_indices.tolist() == sorted((first, other))
+    assert whole.covered_fraction == 2 / 5
+    assert late.winning_acquisition_ids == {first: "first"}
+    assert early.winning_acquisition_ids == {other: "other"}
+    assert rows[0].cell_index is None
+
+
+def test_window_aggregation_checks_explicit_cells_even_without_windows() -> None:
+    row = dict(observation_id="o", acquisition_id="a", longitude_deg=0.0, latitude_deg=0.0,
+               start_s=0.0, end_s=1.0, cell_index=3, mode="framing")
+    window = ImagingWindow("whole", 0.0, 1.0)
+    result, = aggregate_imaging_windows((row,), (window,), order=0, cell_indices=(3, 4))
+    assert result.winning_observation_ids == {3: "o"}
+    assert result.covered_fraction == 0.5
+    result, = aggregate_imaging_windows((row,), (window,), order=0, cell_indices=(4,))
+    assert result.covered_count == 0
+    with pytest.raises(ValueError, match="cell_index must be less than"):
+        aggregate_imaging_windows(({**row, "cell_index": 12},), (), order=0, cell_indices=(4,))
+
+
 def test_map_hash_is_stable_and_changes_with_winner() -> None:
     config = ImagingMapConfig(analysis_id="hash", order=5)
     first = evaluate_imaging_map((_row("a", range_m=1.0, azimuth_m=1.0),), config)
@@ -460,6 +497,75 @@ def test_fleet_supports_region_denominator_and_same_epoch_winner(tmp_path: Path)
     )
     assert result.covered_fraction == pytest.approx(1.0)
     assert result.winner_analysis_id == ("two",)
+
+
+@pytest.mark.parametrize("direction", ["min", "max"])
+@pytest.mark.parametrize("region", [None, (0, 1, 3, 4, 5, 7, 9)])
+def test_fleet_unique_leaders_and_ties_match_scalar_order(direction, region) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    from sim.imaging.mapping import ImagingProductMap, aggregate_imaging_products
+
+    products = []
+    sign = -1.0 if direction == "min" else 1.0
+    for i, name in enumerate(("b", "a", "d", "c")):
+        config = ImagingMapConfig(name, order=0, metric="snr_db", metric_direction=direction, include_empty_grid=True)
+        rows = [
+            replace(_row(f"obs-{i}-{cell}", end=10.0), cell_index=cell)
+            for cell in (0, 1, 2, 3, 4, 5, 7)
+        ]
+        result = evaluate_imaging_map(rows, config)
+        result.best_metric[0] = sign * i
+        result.best_metric[1] = -0.0 if i == 1 else 0.0
+        result.best_metric[2] = np.nan
+        result.best_metric[3] = sign * (1.0 if i < 3 else 2.0)
+        result.winner_end_s[4] = np.inf
+        result.winner_end_s[5] = 1.0 if i == 3 else 10.0
+        result.best_metric[7] = sign * i if i < 3 else np.inf
+        products.append(ImagingProductMap(
+            result, np.empty(0), np.empty(0), np.empty(0), {}, {},
+            reference_epoch_jd_utc=2451545.0 + (1.0 if i == 0 else 0.0),
+        ))
+    # List-backed metrics use the original scalar compatibility route.
+    scalar = [replace(p, result=replace(p.result, best_metric=p.result.best_metric.tolist())) for p in products]
+    expected = aggregate_imaging_products(scalar, region_cell_indices=region)
+    actual = aggregate_imaging_products(products, region_cell_indices=region)
+    for field, reference in vars(expected).items():
+        value = getattr(actual, field)
+        if isinstance(reference, np.ndarray):
+            assert value.dtype == reference.dtype and value.shape == reference.shape
+            assert value.tobytes() == reference.tobytes()
+        else:
+            assert value == reference
+    assert np.signbit(actual.best_metric[1])
+    assert actual.winner_analysis_id[1] == "a"
+    assert not np.shares_memory(actual.latitude_deg, products[0].result.latitude_deg)
+
+
+@pytest.mark.parametrize("coordinate", ["latitude_deg", "longitude_deg"])
+@pytest.mark.parametrize("region", [None, (0, 1, 3, 4, 5, 7, 9)])
+def test_fleet_coordinate_metadata_matches_scalar_constructor(coordinate, region) -> None:
+    from dataclasses import replace
+
+    import numpy as np
+
+    from sim.imaging.mapping import ImagingProductMap, aggregate_imaging_products
+
+    config = ImagingMapConfig("fleet", order=0, metric="snr_db", include_empty_grid=True)
+    result = evaluate_imaging_map((replace(_row("sample"), cell_index=0),), config)
+    tagged = getattr(result, coordinate).view(np.dtype(float, metadata={"unit": "deg"}))
+    product = ImagingProductMap(
+        replace(result, **{coordinate: tagged}), np.empty(0), np.empty(0), np.empty(0), {}, {},
+        reference_epoch_jd_utc=2451545.0,
+    )
+    fleet = aggregate_imaging_products((product,) * 4, region_cell_indices=region)
+    values = getattr(fleet, coordinate)
+    assert tagged.dtype.metadata == {"unit": "deg"}
+    assert values.dtype.metadata is None
+    assert values.tobytes() == tagged[fleet.cell_indices].tobytes()
+    assert not np.shares_memory(values, tagged)
 
 
 def test_fleet_defaults_to_maximum_for_snr_metric(tmp_path: Path) -> None:

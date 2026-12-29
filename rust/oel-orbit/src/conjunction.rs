@@ -14,6 +14,11 @@ pub fn hermite(left: &[f64; 6], right: &[f64; 6], dt: f64, u: f64) -> [f64; 6] {
     let dh11 = 3.0 * u2 - 2.0 * u;
     std::array::from_fn(|i| {
         if i < 3 {
+            // Preserve constant coordinates exactly, as in trajectory.hermite_state.
+            // A one-ulp drift can turn a tied boundary TCA into an interior one.
+            if left[i] == right[i] && left[i + 3] == 0.0 && right[i + 3] == 0.0 {
+                return left[i];
+            }
             h00 * left[i] + (h10 * dt) * left[i + 3] + h01 * right[i] + (h11 * dt) * right[i + 3]
         } else {
             (dh00 * left[i - 3] + dh01 * right[i - 3]) / dt + dh10 * left[i] + dh11 * right[i]

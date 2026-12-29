@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import isfinite
+from math import isfinite, ulp
 from typing import TYPE_CHECKING, Callable
 
 import numpy as np
@@ -72,15 +72,19 @@ def locate_touchdown(
             altitude = float(np.linalg.norm(state.position_eci_km)) - radius_km
         return altitude - trigger_alt_km
 
-    # One micrometre of clearance avoids classifying roundoff on the pad.
+    # Allow one micrometre of roundoff on the pad. An airborne step must
+    # bracket the actual surface, or we can stop early and understate energy.
     tolerance_km = 1.0e-9
     start_clearance = clearance_km(start)
     if start_clearance < -tolerance_km:
         raise ValueError("Rocket touchdown step starts below the configured contact surface.")
     end_clearance = clearance_km(end)
-    if end_clearance > tolerance_km:
+    if end_clearance > 0.0:
         return None
-    if start_clearance <= tolerance_km and end_clearance >= -tolerance_km:
+    # A short descending step can straddle zero entirely inside the pad
+    # tolerance. Reserve the stationary-pad exception for starts at the
+    # surface, allowing a few ulps for frame and geodetic conversions.
+    if start_clearance <= 8 * ulp(radius_km) and end_clearance >= -tolerance_km:
         return None
 
     contact = end
@@ -91,7 +95,7 @@ def locate_touchdown(
     while hi_s - lo_s > 1.0e-7:
         mid_s = (lo_s + hi_s) / 2.0
         trial = propagate(mid_s)
-        if clearance_km(trial) > tolerance_km:
+        if clearance_km(trial) > 0.0:
             lo_s = mid_s
         else:
             hi_s = mid_s

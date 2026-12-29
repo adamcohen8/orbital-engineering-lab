@@ -74,6 +74,10 @@ class CommandGate:
             return stale
         result = self.forecast.evaluate(action, observation)
         if result["disposition"] == "permitted":
+            # A forecast can outlast the source sample's remaining lifetime.
+            stale = self.freshness(observation)
+            if stale:
+                return stale
             now = self.monotonic()
             self.tickets = {k: v for k, v in self.tickets.items() if v["expires"] > now}
             if len(self.tickets) >= 256:
@@ -113,6 +117,12 @@ class CommandGate:
         # Recompute; an agent cannot substitute its own forecast evidence.
         result = self.forecast.evaluate(action, observation)
         if result["disposition"] == "permitted":
+            # Observation retrieval and recomputation can cross either deadline.
+            if approval["expires"] <= self.monotonic():
+                return {"disposition": "rejected", "reason": "expired approval"}
+            stale = self.freshness(observation)
+            if stale:
+                return stale
             self.record(
                 action, {"status": "indeterminate", "reason": "actuation intent recorded; reconcile after crash"}
             )

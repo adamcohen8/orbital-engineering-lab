@@ -51,6 +51,125 @@ def test_history_interpolation_rejects_nonfinite_epoch() -> None:
         interpolate_history(history, float("nan"))
 
 
+@pytest.mark.parametrize("side", ["left", "right"])
+def test_scalar_interpolation_converts_only_bracketing_rows(monkeypatch, side) -> None:
+    from sim.analysis.conjunction_geometry import _interpolate_prepared
+
+    times = [-1.0, 0.0, 0.3, 4.0, 4.125, 9.0]
+    states = np.arange(36, dtype=float).reshape(-1, 6)
+    states[2, 0] = -0.0
+    history = StateHistory.from_arrays(times, states, incoming_velocities_eci_km_s=-states[:, 3:])
+    full = history.arrays()
+    original = StateHistory.arrays
+
+    def bounded_arrays(self):
+        assert len(self.times_s) == len(self.states_eci_km_km_s) == len(self.incoming_velocities_eci_km_s) <= 2
+        return original(self)
+
+    monkeypatch.setattr(StateHistory, "arrays", bounded_arrays)
+    for query in [*times, -0.25, math.nextafter(0.3, 0), math.nextafter(0.3, 1), 4.05, 8.0]:
+        expected = _interpolate_prepared(history, *full, query, side=side)
+        actual = interpolate_history(history, query, side=side)
+        assert actual.shape == (6,) and actual.dtype == expected.dtype
+        assert actual.tobytes() == expected.tobytes()
+        actual[:] = 99
+        assert interpolate_history(history, query, side=side).tobytes() == expected.tobytes()
+    for invalid in [-2.0, 10.0, math.nan, math.inf, -math.inf]:
+        with pytest.raises(ConjunctionGeometryError, match="outside the supplied history"):
+            interpolate_history(history, invalid, side="invalid")
+    with pytest.raises(ConjunctionGeometryError, match="Interpolation side"):
+        interpolate_history(history, 4.0, side="invalid")
+
+
+def test_scalar_interpolation_does_not_trust_unvalidated_histories() -> None:
+    from dataclasses import replace
+
+    states = ((1.0,) * 6,) * 4
+    incoming = ((0.0,) * 3,) * 4
+    backwards = StateHistory((0.0, 1.0, 2.0, -1.0), states, incoming)
+    with pytest.raises(ConjunctionGeometryError, match="outside the supplied history"):
+        interpolate_history(backwards, 0.5)
+
+    ragged = (*states[:2], states[2][:5])
+    direct = StateHistory((0.0, 1.0, 2.0), ragged, incoming[:3])
+    valid = StateHistory.from_arrays(direct.times_s, states[:3])
+    replaced = replace(valid, states_eci_km_km_s=ragged)
+    # Even bypassing frozen assignment must invalidate the fast path.
+    object.__setattr__(valid, "states_eci_km_km_s", ragged)
+    for history in (direct, replaced, valid):
+        with pytest.raises(ValueError, match="inhomogeneous"):
+            interpolate_history(history, 0.5)
+
+
+def test_scalar_interpolation_does_not_trust_mutated_factory_inputs() -> None:
+    times = np.arange(4.0)
+
+    class Incoming:
+        def __array__(self, dtype=None, copy=None):
+            times[-1] = -1.0
+            return np.zeros((4, 3), dtype=dtype)
+
+    history = StateHistory.from_arrays(times, np.zeros((4, 6)), incoming_velocities_eci_km_s=Incoming())
+    with pytest.raises(ConjunctionGeometryError, match="outside the supplied history"):
+        interpolate_history(history, 0.5)
+
+
+def test_scalar_interpolation_custom_arguments_keep_snapshot_order() -> None:
+    history = StateHistory.from_arrays([0, 1, 2], np.arange(18).reshape(3, 6))
+
+    class Query:
+        def __float__(self):
+            object.__setattr__(history, "states_eci_km_km_s", ((99.0,) * 6,) * 3)
+            return 1.0
+
+    # State rows are copied before conversion of a custom time argument.
+    assert interpolate_history(history, Query()).tolist() == list(range(6, 12))
+
+    class Side(str):
+        def __hash__(self):
+            object.__setattr__(history, "incoming_velocities_eci_km_s", ((77.0,) * 3,) * 3)
+            return super().__hash__()
+
+    history = StateHistory.from_arrays([0, 1, 2], np.arange(18).reshape(3, 6))
+    # Incoming velocities are read after validation of the side.
+    assert interpolate_history(history, 1.0, side=Side("left")).tolist() == [6, 7, 8, 77, 77, 77]
+
+
+def test_scalar_interpolation_factory_identity_and_lifetime(monkeypatch) -> None:
+    import gc
+    import pickle
+    import weakref
+    from dataclasses import replace
+
+    from sim.analysis.conjunction_geometry import _FACTORY_HISTORIES
+
+    history = StateHistory.from_arrays([0, 1, 2], np.arange(18).reshape(3, 6))
+    key = id(history)
+    reference = weakref.ref(history)
+    direct = StateHistory(history.times_s, history.states_eci_km_km_s, history.incoming_velocities_eci_km_s)
+    assert vars(history) == vars(direct)
+    assert pickle.dumps(history) == pickle.dumps(direct)
+    original = StateHistory.arrays
+    lengths = []
+
+    def observe(self):
+        lengths.append(len(self.times_s))
+        return original(self)
+
+    monkeypatch.setattr(StateHistory, "arrays", observe)
+    expected = interpolate_history(history, 0.5)
+    restored = pickle.loads(pickle.dumps(history))
+    for other in (direct, replace(history), copy.copy(history), copy.deepcopy(history), restored):
+        assert other == history
+        assert interpolate_history(other, 0.5).tobytes() == expected.tobytes()
+    assert lengths == [2, 3, 3, 3, 3, 3]
+    assert key in _FACTORY_HISTORIES
+    del history
+    gc.collect()
+    assert reference() is None
+    assert key not in _FACTORY_HISTORIES
+
+
 def test_tca_refinement_agrees_with_independent_dense_sampling() -> None:
     times = [0.0, 4.0, 10.0]
     primary = StateHistory.from_arrays(
@@ -180,6 +299,16 @@ def test_2d_pc_matches_independent_adaptive_integration() -> None:
     assert result["collision_probability"] == pytest.approx(reference, rel=2.0e-10, abs=1.0e-12)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_2d_pc_resolves_sub_ulp_displacements_at_either_disk_edge(backend) -> None:
+    radius = 0.01
+    sigma = 1.0e-20
+    # At this scale the disk curvature correction is O(sigma/radius).
+    for mean in ([radius, 0.0], [-radius, 0.0], [0.0, radius]):
+        result = collision_probability_2d(mean, np.eye(2) * sigma**2, radius, numeric_backend=backend)
+        assert result["collision_probability"] == pytest.approx(0.5, rel=0.0, abs=1.0e-12)
+
+
 def test_2d_pc_resolves_concentrated_probability_mass_inside_hard_body() -> None:
     result = collision_probability_2d([0.005, 0.0], np.eye(2) * 1.0e-10, 0.01)
     assert result["collision_probability"] == pytest.approx(1.0, abs=1.0e-12)
@@ -245,6 +374,27 @@ def test_2d_pc_preserves_normalized_covariance_rejection(backend) -> None:
     covariance = [[1.0, 7.0], [7.0, math.nextafter(49.0, math.inf)]]
     with pytest.raises(ConjunctionProbabilityError, match="positive"):
         collision_probability_2d([0.0, 0.0], covariance, 1.0, numeric_backend=backend)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_2d_pc_requires_representable_disk_geometry(backend) -> None:
+    # For an isotropic centered Gaussian, Pc depends only on radius / sigma.
+    # An overflowing squared chord can silently inflate a converged Pc.
+    covariance = np.eye(2) * 1.0e308
+    result = collision_probability_2d([0.0, 0.0], covariance, 1.0e154, numeric_backend=backend)
+    assert result["collision_probability"] == pytest.approx(-math.expm1(-0.5), abs=1.0e-12)
+    for radius in (2.0e154, 1.0e306, 1.0e-162):
+        with pytest.raises(ConjunctionProbabilityError, match="squared radius"):
+            collision_probability_2d([0.0, 0.0], covariance, radius, numeric_backend=backend)
+
+
+@pytest.mark.parametrize("invalid_pass", [0, 1])
+def test_2d_pc_rejects_negative_quadrature_error(monkeypatch: pytest.MonkeyPatch, invalid_pass: int) -> None:
+    results = [(0.5, 0.0, {}), (0.5, 0.0, {})]
+    results[invalid_pass] = (0.5, -1.0, {})
+    monkeypatch.setattr("sim.analysis.conjunction_probability.quad", lambda *args, **kwargs: results.pop(0))
+    with pytest.raises(ConjunctionProbabilityError, match="negative error"):
+        collision_probability_2d([0.0, 0.0], np.eye(2), 1.0)
 
 
 def test_2d_pc_fails_closed_when_adaptive_error_is_not_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -577,3 +727,25 @@ def test_burn_just_after_sample_does_not_shift_orbit_before_its_epoch() -> None:
     assert burn_time in history.times_s
     assert interpolate_history(history, 10.0, side="left") == pytest.approx(interpolate_history(history, 10.0))
     assert interpolate_history(history, burn_time)[3] - interpolate_history(history, burn_time, side="left")[3] == pytest.approx(0.1)
+
+
+@pytest.mark.parametrize("time_s", [0.0, 5.0])
+def test_propagate_history_honors_ric_and_rejects_unknown_impulse_frame(time_s):
+    args = ([7000., 0., 0., 0., 0., 7.5], 10., PropagationSettings())
+    burn = {"burn_time_s": time_s, "delta_v_m_s": [0., 1., 0.]}
+    assert propagate_history(*args, burn_frame="RIC", **burn) == propagate_history(*args, burn_frame="ric", **burn)
+    with pytest.raises(ConjunctionAssessmentError, match="burn_frame"):
+        propagate_history(*args, burn_frame="LVLH", **burn)
+
+
+def test_propagate_history_does_not_drop_an_unscheduled_impulse():
+    with pytest.raises(ConjunctionAssessmentError, match="burn_time_s"):
+        propagate_history([7000., 0., 0., 0., 0., 7.5], 10., PropagationSettings(), delta_v_m_s=[0., 1., 0.])
+
+
+@pytest.mark.parametrize("time_s", ["Infinity", "NaN"])
+def test_avoidance_rejects_nonfinite_burn_time_before_assessment(time_s):
+    from sim.analysis.conjunction_workflow import AvoidanceCandidate
+
+    with pytest.raises(ConjunctionAssessmentError, match="timing"):
+        AvoidanceCandidate.from_mapping({"name": "burn", "burn_time_s": time_s})

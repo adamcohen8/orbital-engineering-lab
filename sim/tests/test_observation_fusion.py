@@ -212,6 +212,18 @@ def test_linear_update_matches_direct_conditioning():
         np.testing.assert_allclose(c, p - gain @ h @ p, atol=1e-10)
 
 
+def test_linear_update_rust_matches_explicit_python_whitening():
+    h = np.array([[1.0, 2.0], [-1.0, 1.0], [1.0, 3.0]])
+    p = np.array([[1.0, 0.3], [0.3, 2.0]])
+    r = np.eye(3) + np.ones((3, 3))
+    y = [0.2, 0.5, -0.3]
+    for seq in [True, False]:
+        native = linear_update(y, h, r, p, sequential=seq, numeric_backend="rust")
+        reference = linear_update(y, h, r, p, sequential=seq, numeric_backend="python")
+        np.testing.assert_allclose(native[0], reference[0], rtol=1.0e-12, atol=1.0e-12)
+        np.testing.assert_allclose(native[1], reference[1], rtol=1.0e-12, atol=1.0e-12)
+
+
 def test_linear_update_batch_path_uses_solves_not_explicit_inverses(monkeypatch):
     h = np.array([[1.0, 2.0], [-1.0, 1.0], [1.0, 3.0]])
     p = np.array([[1.0, 0.3], [0.3, 2.0]])
@@ -418,6 +430,52 @@ def test_joint_fit_forecast_and_custody(pair):
     q["data"]["arms"]["catalog"]["state"][0] += 1.0
     with pytest.raises(ValueError):
         score_fusion(q, later, expected_sha256=q["sha256"])
+
+
+def test_fusion_reuses_covariance_for_interleaved_passes(monkeypatch):
+    # Mixed component counts, noncontiguous pass Z and sorted pass output.
+    schedule = [
+        dict(id="1", sensor="radio", units=["Hz"], pass_id="Z", time_s=1.0),
+        dict(id="2", sensor="position", units=["km"] * 3, pass_id="A", time_s=2.0),
+        dict(id="3", sensor="optical", units=["deg"] * 2, pass_id="Z", time_s=3.0),
+    ]
+    actual = [
+        dict(id="1", values=[0.25], available_s=1.0),
+        dict(id="2", values=[2.0, 3.0, -1.0], available_s=2.0),
+        dict(id="3", values=[0.5, 1.5], available_s=3.0),
+    ]
+    matrix = np.eye(6) + np.outer(np.arange(6) + 1, np.arange(6) + 1) / 16.0
+    catalog = dict(predicted=[0.0] * 4 + [359.5, 0.0], forecast_covariance=matrix.tolist())
+    fused = dict(predicted=[0.0] * 6, forecast_covariance=(2.0 * matrix).tolist())
+    arms = dict(catalog=catalog, observations=dict(status="insufficient_geometry"), fused=fused)
+    issue = observation_fusion.seal(dict(schedule=schedule, arms=arms, ogp=None))
+    conversions = []
+    original = np.asarray
+
+    def track_conversion(value, *args, **kwargs):
+        for name in ("catalog", "fused"):
+            if value is arms[name]["forecast_covariance"]:
+                conversions.append(name)
+        return original(value, *args, **kwargs)
+
+    monkeypatch.setattr(np, "asarray", track_conversion)
+    result = score_fusion(issue, actual, expected_sha256=issue["sha256"])["data"]
+    assert conversions == ["catalog", "fused"]
+    assert list(result["by_pass"]) == ["A", "Z"]
+    assert result["passes"] == {"Z": 2, "A": 1}
+    assert result["arms"]["observations"] == arms["observations"]
+    for key, indices in (("A", [1, 2, 3]), ("Z", [0, 4, 5])):
+        expected = {}
+        for name, scale, ra in (("catalog", 1.0, 1.0), ("fused", 2.0, 0.5)):
+            residual = np.array([0.25, 2.0, 3.0, -1.0, ra, 1.5])[indices]
+            cov = (scale * matrix)[np.ix_(indices, indices)]
+            expected[name] = float(
+                (residual @ np.linalg.solve(cov, residual) + np.linalg.slogdet(cov)[1] + 3 * np.log(2 * np.pi)) / 2
+            )
+        assert result["by_pass"][key] == dict(
+            marginal_nll=expected,
+            delta_from_catalog={name: value - expected["catalog"] for name, value in expected.items()},
+        )
 
 
 def test_weak_geometry_prior_dependence_and_revised_association():

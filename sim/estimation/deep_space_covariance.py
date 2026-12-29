@@ -21,6 +21,8 @@ from typing import Any
 
 import numpy as np
 
+from sim.numeric_backend import normalize_numeric_backend
+
 from .covariance import singular_threshold, validate_covariance
 from .process_noise_calibration import ProcessNoiseModel
 
@@ -36,8 +38,8 @@ def _psd(value: Any, dimension: int, name: str, *, positive: bool = False) -> np
     array = np.asarray(value, dtype=float)
     if array.shape != (dimension, dimension) or not np.all(np.isfinite(array)):
         raise ValueError(f"{name} must be a finite ({dimension}, {dimension}) matrix")
-    array = 0.5 * (array + array.T)
     validate_covariance(array, dimension, name=name)
+    array = 0.5 * (array + array.T)
     if positive:
         try:
             np.linalg.cholesky(array)
@@ -250,6 +252,7 @@ def discretize_process_noise_history(
     epochs_s: Sequence[float] | None = None,
     dynamics_jacobians: Sequence[Sequence[Sequence[float]]] | None = None,
     context: Any = None,
+    numeric_backend: str = "rust",
 ) -> np.ndarray:
     """Discretize one maintained physical process model over an arc.
 
@@ -287,6 +290,7 @@ def discretize_process_noise_history(
             epoch_s=float(epoch_values[index]),
             context=context,
             dynamics_jacobian=None if jacobians is None else jacobians[index],
+            numeric_backend=numeric_backend,
         )
     return output
 
@@ -611,6 +615,11 @@ class MultiArcCovariance:
             for i in range(n):
                 if not np.allclose(cross[i, i], covariance[i], rtol=0.0, atol=1e-12):
                     raise ValueError("cross_covariances diagonal blocks must equal covariances")
+                # Both propagators copy transposed blocks exactly. Check a whole
+                # finite row at once, keeping the original per-block tolerance
+                # and error order for independently supplied, inexact histories.
+                if np.array_equal(cross[i], cross[:, i].swapaxes(-1, -2)):
+                    continue
                 for j in range(n):
                     if not np.allclose(cross[i, j], cross[j, i].T, rtol=0.0, atol=1e-10):
                         raise ValueError("cross_covariances must be block symmetric")
@@ -653,6 +662,7 @@ def propagate_multi_arc_covariance(
     event_covariances: Sequence[Sequence[Sequence[float]]] | None = None,
     boundary_process_covariances: Mapping[int, np.ndarray] | None = None,
     include_cross_covariances: bool = True,
+    numeric_backend: str = "rust",
 ) -> MultiArcCovariance:
     """Propagate covariance through a chronological multi-arc transition chain.
 
@@ -699,6 +709,19 @@ def propagate_multi_arc_covariance(
         if not isinstance(index, (int, np.integer)) or index <= 0 or index >= state_count:
             raise ValueError("boundary covariance index must identify a destination state")
         boundary[index] = _psd(matrix, dimension, "boundary process covariance")
+    if normalize_numeric_backend(numeric_backend) == "rust":
+        from sim.rust_estimation_backend import multi_arc_covariance
+
+        contributions = process + events[1:]
+        for index, matrix in boundary.items():
+            if ids[index] != ids[index - 1]:
+                contributions[int(index) - 1] += matrix
+        covariances, cumulative, cross = multi_arc_covariance(
+            _psd(initial + events[0], dimension, "initial event covariance"),
+            transitions, contributions, with_cross=include_cross_covariances,
+        )
+        return MultiArcCovariance(covariances, cumulative, ids, _arc_ranges(ids), cross, events)
+
     covariances = np.empty((state_count, dimension, dimension))
     transition_from_initial = np.empty_like(covariances)
     covariances[0] = _psd(initial + events[0], dimension, "initial event covariance")
@@ -734,6 +757,7 @@ def smooth_covariance_chain(
     *,
     arc_ids: Sequence[str] | None = None,
     smooth_across_arc_boundaries: bool = False,
+    numeric_backend: str = "rust",
 ) -> np.ndarray:
     """Run a covariance-only fixed-interval RTS smoother.
 
@@ -759,6 +783,20 @@ def smooth_covariance_chain(
     ids = tuple("arc-0" for _ in range(count)) if arc_ids is None else tuple(str(value) for value in arc_ids)
     if len(ids) != count or any(not value for value in ids):
         raise ValueError("arc_ids must have one non-empty ID per state")
+    if normalize_numeric_backend(numeric_backend) == "rust":
+        from sim.rust_estimation_backend import rts_smooth
+
+        # A zero state row leaves only the covariance recursion active.
+        history = np.zeros((count, dimension + 1, dimension))
+        history[:, 1:] = filtered
+        forecasts = np.zeros_like(history[1:])
+        forecasts[:, 1:] = predicted[1:]
+        modes = [int(smooth_across_arc_boundaries or left == right) for left, right in zip(ids, ids[1:])]
+        _, result = rts_smooth(
+            history, forecasts, transitions, modes, lag=None, normalize=False,
+            stabilize=lambda p: _psd(p, dimension, "smoothed covariance"),
+        )
+        return result
     smoothed = filtered.copy()
     for index in range(count - 2, -1, -1):
         if ids[index] != ids[index + 1] and not smooth_across_arc_boundaries:

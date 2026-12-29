@@ -108,3 +108,66 @@ def test_trajectory_context_and_gap_policy_round_trip():
     for key, bad in (("asset_id", None), ("epoch_jd_utc", True), ("max_gap_s", -1), ("events", {})):
         with pytest.raises(TrajectoryHistoryError):
             trajectory_history_from_mapping({**payload, key: bad})
+
+
+def test_pre_event_arc_uses_both_incoming_position_and_velocity():
+    from dataclasses import replace
+
+    history = _history()
+    positions = history.position_eci_km.copy()
+    positions[2:, 0] += 100.0
+    event = replace(
+        history.events[0], kind="state_reset", delta_v_eci_m_s=None,
+        post_state_eci=(*positions[2], *history.velocity_eci_km_s[2]),
+    )
+    changed = replace(history, position_eci_km=positions, events=(event,))
+    restored = trajectory_history_from_mapping(trajectory_history_to_mapping(changed))
+    before = restored.state_at(15.0)
+    np.testing.assert_allclose(before.position_eci_km, [15.0, 0.0, 0.0])
+    np.testing.assert_allclose(before.velocity_eci_km_s, [1.0, 0.0, 0.0])
+    assert restored.state_at(20.0, side="left").position_eci_km[0] == 20.0
+    assert restored.state_at(20.0).position_eci_km[0] == 120.0
+    assert restored.state_at(25.0).position_eci_km[0] == 125.0
+
+
+def test_stacked_impulses_preserve_review_order_and_validate_chain(tmp_path):
+    import sqlite3
+    from dataclasses import replace
+
+    from sim.reporting.review_store import _insert_impulsive_maneuvers
+    from sim.tests.data_io_helpers import make_review
+
+    run = make_review(tmp_path / "stacked")
+    before = [7000, 225, 0, 0, 7.5, 0]
+    middle = [7000, 225, 0, 0, 7.6, 0]
+    knot = dict(object_id="SAT", sample_index=1, time_s=30.0, frame="eci")
+    burns = [
+        dict(knot, maneuver_id="z", delta_v_eci_m_s=[0, 100, 0], pre_state_eci=before, post_state_eci=middle),
+        dict(knot, maneuver_id="a", delta_v_eci_m_s=[0, -100, 0], pre_state_eci=middle, post_state_eci=before),
+    ]
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute("INSERT INTO time_samples SELECT sample_index, time_s FROM object_state")
+        _insert_impulsive_maneuvers(conn, payload={"impulsive_maneuvers": burns})
+
+    history = history_from_review_store(run, object_id="SAT")
+    restored = trajectory_history_from_mapping(trajectory_history_to_mapping(history))
+    assert [e.event_id for e in history.events] == ["z", "a"]
+    assert restored.events == load_source(run, "SAT").history.events == history.events
+    assert history.state_at(15.0).velocity_eci_km_s[1] == pytest.approx(7.5)
+    assert history.state_at(30.0, side="left").velocity_eci_km_s[1] == 7.5
+    assert history.state_at(30.0).velocity_eci_km_s[1] == 7.5
+
+    first, last = history.events
+    with pytest.raises(ValueError, match="post_state_eci"):
+        replace(history, events=(last, first))
+    with pytest.raises(ValueError, match="continuous chain"):
+        replace(history, events=(first, replace(first, event_id="other"), last))
+    with pytest.raises(ValueError, match="identifiers"):
+        replace(history, events=(first, replace(last, event_id=first.event_id)))
+    with pytest.raises(ValueError, match="continuous chain"):
+        replace(history, events=(first, replace(last, kind="state_reset")))
+    with pytest.raises(ValueError, match="continuous chain"):
+        replace(history, events=(first, replace(last, time_s=30.0 + 1e-10)))
+    with pytest.raises(ValueError, match="continuous chain"):
+        replace(history, events=(first, replace(last, event_id="noop", post_state_eci=middle,
+                                               delta_v_eci_m_s=(0, 0, 0)), last))

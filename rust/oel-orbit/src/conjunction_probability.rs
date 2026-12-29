@@ -15,8 +15,9 @@ pub fn integrand(values: &[f64]) -> f64 {
     }
     let [z, mean_x, sigma_x, radius, mean_y, slope, sigma_y] =
         <[f64; 7]>::try_from(values).unwrap();
-    let x = mean_x + sigma_x * z;
-    let half_height_squared = radius * radius - x * x;
+    // Preserve displacements smaller than one ulp of a mean at either disk edge.
+    let offset_x = sigma_x * z;
+    let half_height_squared = ((radius - mean_x) - offset_x) * ((radius + mean_x) + offset_x);
     if half_height_squared <= 0.0 {
         return 0.0;
     }

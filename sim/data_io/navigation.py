@@ -21,9 +21,9 @@ from sim.interchange.ccsds_oem import (
     parse_oem_kvn,
     serialize_oem_kvn,
 )
-from sim.interchange.ccsds_tdm import parse_tdm_kvn, serialize_tdm_kvn
+from sim.interchange.ccsds_tdm import _format_tdm_assignment, parse_tdm_kvn, serialize_tdm_kvn
 
-from .common import digest, read_text, xml_root
+from .common import digest, join_kvn_lines, read_text, xml_root
 from .contracts import DataIOError, Trajectory
 from .time import at, creation_time, format_time, parse_time
 
@@ -52,11 +52,15 @@ def _children(node, allowed):
         raise DataIOError(f"Unsupported XML element in {node.tag}: {[c.tag for c in node if c.tag not in allowed]}.")
 
 
-def _leaves(node, allowed):
+def _leaves(node, allowed, *, tdm_comments=False):
     _children(node, allowed)
     result = []
     seen = set()
     for child in node:
+        if tdm_comments and child.tag == "COMMENT" and not len(child):
+            # Reduced TDM permits empty comments and preserves leading spaces.
+            result.append(("COMMENT", child.text or ""))
+            continue
         if list(child) or not child.text or not child.text.strip():
             raise DataIOError(f"Expected nonempty scalar XML value for {child.tag}.")
         key = child.tag
@@ -74,7 +78,9 @@ def _leaves(node, allowed):
     return result
 
 
-def _assignments(pairs):
+def _assignments(pairs, *, tdm=False):
+    if tdm:
+        return [_format_tdm_assignment(key, value) if key != "COMMENT" else f"COMMENT {value}" for key, value in pairs]
     return [f"{key} = {value}" if key != "COMMENT" else f"COMMENT {value}" for key, value in pairs]
 
 
@@ -90,7 +96,11 @@ def xml_to_kvn(raw: str, kind: str) -> str:
         raise DataIOError("XML requires exactly one header followed by one body.")
     lines = [f"CCSDS_{kind.upper()}_VERS = {version}"]
     lines += _assignments(
-        _leaves(root[0], {"COMMENT", "CLASSIFICATION", "CREATION_DATE", "ORIGINATOR", "MESSAGE_ID", "MESSAGE_FOR"})
+        _leaves(
+            root[0], {"COMMENT", "CLASSIFICATION", "CREATION_DATE", "ORIGINATOR", "MESSAGE_ID", "MESSAGE_FOR"},
+            tdm_comments=kind == "tdm",
+        ),
+        tdm=kind == "tdm",
     )
     if kind == "cdm":
         from sim.interchange import ccsds_cdm as cdm
@@ -126,7 +136,7 @@ def xml_to_kvn(raw: str, kind: str) -> str:
                     lines.append("COMMENT " + (node.text or ""))
                 else:
                     lines += _assignments(_leaves(node, sections[node.tag] | {"COMMENT"}))
-        return "\n".join(lines) + "\n"
+        return join_kvn_lines(lines)
     _children(root[1], {"segment"})
     for segment in root[1]:
         if [child.tag for child in segment] != ["metadata", "data"]:
@@ -140,7 +150,7 @@ def xml_to_kvn(raw: str, kind: str) -> str:
             allowed = set(_METADATA_KEYS) | {"COMMENT", *[f"PARTICIPANT_{i}" for i in range(1, 6)]}
         else:
             allowed = META
-        lines += _assignments(_leaves(metadata, allowed))
+        lines += _assignments(_leaves(metadata, allowed, tdm_comments=kind == "tdm"), tdm=kind == "tdm")
         if kind in {"oem", "tdm"}:
             lines.append("META_STOP")
         if kind == "oem":
@@ -220,7 +230,7 @@ def xml_to_kvn(raw: str, kind: str) -> str:
             lines.append("DATA_STOP")
         else:
             raise DataIOError(f"Unsupported CCSDS XML family: {kind}.")
-    return "\n".join(lines) + "\n"
+    return join_kvn_lines(lines)
 
 
 def parse_navigation(raw: str, *, format: str):
@@ -230,12 +240,21 @@ def parse_navigation(raw: str, *, format: str):
         raw = xml_to_kvn(raw, kind)
     elif syntax != "kvn":
         raise DataIOError("Expected KVN or XML navigation syntax.")
-    first = next((line for line in raw.splitlines() if line.strip() and not line.startswith("COMMENT")), "")
-    if kind in {"oem", "opm", "omm"} and first.strip() == f"CCSDS_{kind.upper()}_VERS = 2.0":
-        # ODM2 uses the same bounded PV/mean-element subset; extensions stay rejected.
-        if "MESSAGE_ID" in raw or "CLASSIFICATION =" in raw:
-            raise DataIOError("Version 2.0 does not support the version 3 header additions.")
-        raw = raw.replace(first, f"CCSDS_{kind.upper()}_VERS = 3.0", 1)
+    legacy_odm = False
+    if kind in {"oem", "opm", "omm"}:
+        # Normalize only the version assignment, never matching comment text.
+        lines = raw.splitlines(keepends=True)
+        for index, line in enumerate(lines):
+            if not line.strip() or line.lstrip().startswith("COMMENT"):
+                continue
+            key, _, value = line.partition("=")
+            if key.strip().upper() == f"CCSDS_{kind.upper()}_VERS" and value.strip() == "2.0":
+                # Preserve the original separators for the owning KVN parser.
+                lines[index] = line.replace("2.0", "3.0", 1)
+                raw = "".join(lines)
+                legacy_odm = True
+            break
+        del lines
     parsers = {
         "oem": parse_oem_kvn,
         "opm": odm.parse_odm_kvn,
@@ -246,6 +265,8 @@ def parse_navigation(raw: str, *, format: str):
     if kind not in parsers:
         raise DataIOError(f"Unsupported navigation format: {format}.")
     message = replace(parsers[kind](raw), source_sha256=source_hash)
+    if legacy_odm and (message.header.message_id is not None or message.header.classification is not None):
+        raise DataIOError("Version 2.0 does not support the version 3 header additions.")
     if (
         kind == "opm"
         and not isinstance(message, odm.OpmMessage)
@@ -268,6 +289,14 @@ def _element(parent, key, value):
     node = ET.SubElement(parent, key, {} if units is None else {"units": units})
     node.text = str(value)
     return node
+
+
+def _odm_block(data, tag, values, units, *, unit_suffix=""):
+    if values:
+        node = ET.SubElement(data, tag)
+        for key, value in values.items():
+            unit = units.get(key + unit_suffix)
+            _element(node, key, f"{value} [{unit}]" if unit else value)
 
 
 def encode_navigation(message, *, format: str, version="3.0") -> bytes:
@@ -319,8 +348,8 @@ def encode_navigation(message, *, format: str, version="3.0") -> bytes:
             _element(header, "COMMENT", comment)
     if kind == "tdm":
         for comment in message.header_comments:
-            _element(header, "COMMENT", comment)
-    for key in ("CREATION_DATE", "ORIGINATOR", "MESSAGE_ID", "CLASSIFICATION"):
+            ET.SubElement(header, "COMMENT").text = comment
+    for key in ("CLASSIFICATION", "CREATION_DATE", "ORIGINATOR", "MESSAGE_ID"):
         value = getattr(message.header, key.lower(), None)
         if value:
             _element(header, key, value)
@@ -383,18 +412,20 @@ def encode_navigation(message, *, format: str, version="3.0") -> bytes:
             if message.covariance.ref_frame:
                 values = {"COV_REF_FRAME": message.covariance.ref_frame, **values}
             blocks.append(("covarianceMatrix", values))
-        if kind == "opm":
-            blocks.extend(("maneuverParameters", m) for m in message.maneuvers)
         for tag, values in blocks:
-            if values:
-                node = ET.SubElement(data, tag)
-                for key, value in values.items():
-                    unit = message.units.get(key)
-                    _element(node, key, f"{value} [{unit}]" if unit else value)
+            _odm_block(data, tag, values, message.units)
+        if kind == "opm":
+            # Repeated KVN maneuver keywords carry a separate unit per occurrence.
+            for index, maneuver in enumerate(message.maneuvers):
+                ordered = {key: maneuver[key] for key in odm._MANEUVER}
+                _odm_block(data, "maneuverParameters", ordered, message.units, unit_suffix=f":{index}")
         if message.user_defined:
             node = ET.SubElement(data, "userDefinedParameters")
             for key, value in message.user_defined.items():
-                ET.SubElement(node, "USER_DEFINED", {"parameter": key.removeprefix("USER_DEFINED_")}).text = value
+                attributes = {"parameter": key.removeprefix("USER_DEFINED_")}
+                if key in message.units:
+                    attributes["units"] = message.units[key]
+                ET.SubElement(node, "USER_DEFINED", attributes).text = value
     elif kind == "cdm":
         from sim.interchange import ccsds_cdm as cdm
 
@@ -447,27 +478,25 @@ def encode_navigation(message, *, format: str, version="3.0") -> bytes:
                 else:
                     _element(sections[tag], key, value)
     elif kind == "tdm":
-        # Canonical KVN defines the authoritative bounded metadata/observation order.
-        metadata = data = None
-        for line in kvn.splitlines()[1:]:
-            if line == "META_START":
-                segment = ET.SubElement(body, "segment")
-                metadata = ET.SubElement(segment, "metadata")
-            elif line == "DATA_START":
-                data = ET.SubElement(segment, "data")
-            elif line in {"META_STOP", "DATA_STOP"} or not line.strip():
-                continue
-            elif " = " in line:
-                key, value = line.split(" = ", 1)
-                if metadata is None:
-                    continue
-                if data is None or key not in {"ANGLE_1", "ANGLE_2", "RANGE"}:
-                    _element(metadata, key, value)
-                else:
-                    epoch, number = value.split()
-                    node = ET.SubElement(data, "observation")
-                    _element(node, "EPOCH", epoch)
-                    _element(node, key, number)
+        from sim.interchange.ccsds_tdm import _METADATA_ORDER, _format_number
+
+        # Write typed fields so even a comment containing " = " stays a
+        # comment in its original segment and section.
+        for arc in message.segments:
+            segment = ET.SubElement(body, "segment")
+            metadata = ET.SubElement(segment, "metadata")
+            for comment in arc.metadata_comments:
+                ET.SubElement(metadata, "COMMENT").text = comment
+            for key in _METADATA_ORDER:
+                if key in arc.metadata.values:
+                    ET.SubElement(metadata, key).text = arc.metadata.values[key]
+            data = ET.SubElement(segment, "data")
+            for comment in arc.data_comments:
+                ET.SubElement(data, "COMMENT").text = comment
+            for observation in arc.observations:
+                node = ET.SubElement(data, "observation")
+                ET.SubElement(node, "EPOCH").text = observation.epoch_utc
+                ET.SubElement(node, observation.keyword).text = _format_number(observation.value)
     ET.indent(root)
     raw = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     parse_navigation(raw.decode(), format=format)
@@ -484,6 +513,8 @@ def trajectory_from_oem(message: OemMessage, *, segment_index: int | None = None
     ):
         raise DataIOError("OEM segment_index must select one existing segment.")
     arc = message.segments[0 if segment_index is None else segment_index]
+    if arc.has_interpolation_padding:
+        raise DataIOError("OEM interpolation padding cannot become trajectory samples. Supply an unpadded arc.")
     if arc.metadata.ref_frame_epoch:
         raise DataIOError("Epoch-dependent reference frames require an explicit transform before trajectory import.")
     if any(state.acceleration_km_s2 is not None for state in arc.states):

@@ -27,7 +27,7 @@ def mixed_problem(mode="code"):
     sim = scene["simulator"]
     sim.update(initial_jd_utc=jd, duration_s=150.0)
     sim["dynamics"]["attitude"]["enabled"] = False
-    sim["dynamics"]["orbit"]["numeric_backend"] = "python"
+    sim["dynamics"]["orbit"]["numeric_backend"] = "rust"
     rows = [
         dict(kind="gnss", station_id="RX", measurement_id=f"RX-{i}", mode=mode, time_s=10.0 * i, receiver_epoch=e)
         for i, e in enumerate(epochs)

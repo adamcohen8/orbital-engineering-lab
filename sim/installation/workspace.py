@@ -403,6 +403,16 @@ def audit_workspace(
     target_version: str,
     release_manifest: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    report = _workspace_audit_report(value, target_version=target_version, release_manifest=release_manifest)
+    output = Path(report["workspace"]["root"]) / ".oel" / "compatibility" / f"{report['target']['version']}.json"
+    atomic_write_json(output, report)
+    report["report_path"] = str(output)
+    return report
+
+
+def _workspace_audit_report(
+    value: str | Path, *, target_version: str, release_manifest: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
     workspace = load_workspace(value)
     issues: list[dict[str, Any]] = []
     configs: list[dict[str, Any]] = []
@@ -626,10 +636,15 @@ def audit_workspace(
             "network_used": False,
         },
     }
-    output = Path(workspace["root"]) / ".oel" / "compatibility" / f"{target}.json"
-    atomic_write_json(output, report)
-    report["report_path"] = str(output)
     return report
+
+
+def _migration_inputs_digest(report: Mapping[str, Any]) -> str:
+    # Include unchanged and newly discovered configs, candidates and the dependency lock.
+    # Prior outputs are advisory evidence and can change independently of adoption.
+    return sha256_bytes(canonical_json_bytes({
+        key: report[key] for key in ("configs", "candidates", "dependencies")
+    }))
 
 
 def _inspect_run_evidence(workspace: Mapping[str, Any], *, target_version: str) -> dict[str, Any]:
@@ -846,7 +861,7 @@ def plan_migration(value: str | Path, *, target_version: str, release_manifest: 
         "migration_id": migration_id,
         "status": "ready",
         "generated_at": utc_now(),
-        "workspace": report["workspace"],
+        "workspace": {**report["workspace"], "inputs_sha256": _migration_inputs_digest(report)},
         "target": report["target"],
         "compatibility_report": report["report_path"],
         "changes": changes,
@@ -856,6 +871,15 @@ def plan_migration(value: str | Path, *, target_version: str, release_manifest: 
     atomic_write_json(plan_path, plan)
     plan["plan_path"] = str(plan_path)
     return plan
+
+
+def _next_pin_state(path: Path, previous: str, version: str) -> dict[str, Any]:
+    state = read_state(path, default={"schema_version": "oel.workspace-pins.v1", "history": []})
+    if previous != version:
+        history = list(state.get("history", []) or [])
+        history.append({"previous": previous, "current": version, "changed_at": utc_now()})
+        state.update({"current": version, "previous": previous, "history": history[-100:]})
+    return state
 
 
 def apply_migration(plan_path: str | Path, *, registry_path: Path | None = None) -> dict[str, Any]:
@@ -873,6 +897,13 @@ def apply_migration(plan_path: str | Path, *, registry_path: Path | None = None)
     current = load_workspace(workspace_root)
     if current["manifest_sha256"] != plan["workspace"]["manifest_sha256"]:
         raise ContractError("Workspace manifest changed after the migration plan was created.")
+    # Recheck the audit without overwriting the original release-bound report.
+    fresh = _workspace_audit_report(workspace_root, target_version=plan["target"]["version"])
+    expected_inputs = plan["workspace"].get("inputs_sha256")
+    if fresh["status"] not in {"compatible", "compatible_with_warnings", "migration_available"} or (
+        expected_inputs is not None and _migration_inputs_digest(fresh) != expected_inputs
+    ):
+        raise ContractError("Workspace compatibility inputs changed after planning; create a new migration plan.")
     registry = read_state(registry_path) if registry_path is not None else {}
     registration = dict(registry.get("workspaces", {}) or {}).get(current["workspace_id"])
     registered_path = registration.get("path") if isinstance(registration, dict) else None
@@ -901,6 +932,11 @@ def apply_migration(plan_path: str | Path, *, registry_path: Path | None = None)
         staged.append((target, proposed_content.decode("utf-8"), backup, change))
     written: list[tuple[Path, Path]] = []
     registry_changed = False
+    pin_path = workspace_root / ".oel" / "pins.json"
+    previous = current["engine"]["locked_version"]
+    version = plan["target"]["version"]
+    pin_backup = pin_path.read_bytes() if previous != version and pin_path.is_file() else None
+    pin_changed = False
     receipt_path = source.parent / "migration-receipt.json"
     try:
         for target, proposed_text, backup, change in staged:
@@ -914,6 +950,9 @@ def apply_migration(plan_path: str | Path, *, registry_path: Path | None = None)
                 newline="",
             )
             applied.append({"path": change["path"], "backup": str(backup), "sha256": sha256_file(target)})
+        if previous != version:
+            atomic_write_json(pin_path, _next_pin_state(pin_path, previous, version))
+            pin_changed = True
         if registration is not None:
             assert registry_path is not None
             refreshed = load_workspace(workspace_root)
@@ -945,6 +984,11 @@ def apply_migration(plan_path: str | Path, *, registry_path: Path | None = None)
                 mode=stat.S_IMODE(backup.stat().st_mode),
                 newline="",
             )
+        if pin_changed:
+            if pin_backup is None:
+                pin_path.unlink(missing_ok=True)
+            else:
+                atomic_write_text(pin_path, pin_backup.decode("utf-8"), newline="")
         if registry_changed:
             assert registry_path is not None and registry_backup is not None
             atomic_write_text(registry_path, registry_backup, newline="")

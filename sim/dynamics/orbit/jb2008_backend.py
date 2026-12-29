@@ -57,7 +57,7 @@ def _default_jb2006_ap_path() -> Path:
 
 @lru_cache(maxsize=4)
 def _load_soldata(path: str, version: tuple = ()) -> np.ndarray:
-    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float, ndmin=2)
     check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 11:
         raise ValueError(f"Unexpected SOLFSMY shape {arr.shape} from {path}")
@@ -66,7 +66,7 @@ def _load_soldata(path: str, version: tuple = ()) -> np.ndarray:
 
 @lru_cache(maxsize=4)
 def _load_dtcdata(path: str, version: tuple = ()) -> np.ndarray:
-    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float, ndmin=2)
     check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 26:
         raise ValueError(f"Unexpected DTCFILE shape {arr.shape} from {path}")
@@ -75,7 +75,7 @@ def _load_dtcdata(path: str, version: tuple = ()) -> np.ndarray:
 
 @lru_cache(maxsize=4)
 def _load_apdata(path: str, version: tuple = ()) -> np.ndarray:
-    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float)
+    arr = np.loadtxt(str(Path(path).expanduser().resolve()), dtype=float, ndmin=2)
     check_loaded_version(path, version)
     if arr.ndim != 2 or arr.shape[1] != 12:
         raise ValueError(f"Unexpected SOLRESAP shape {arr.shape} from {path}")
@@ -84,22 +84,42 @@ def _load_apdata(path: str, version: tuple = ()) -> np.ndarray:
 
 @lru_cache(maxsize=4096)
 def _sol_day_index(path: str, julian_day: int, version: tuple = ()) -> int:
-    indices = np.where(_load_soldata(path, version)[2, :] == julian_day)[0]
+    sol = _load_soldata(path, version)
+    indices = np.where(sol[2, :] == julian_day)[0]
+    if indices.size > 1:
+        first = sol[3:, indices[0]]
+        if any(not np.array_equal(sol[3:, i], first, equal_nan=True) for i in indices[1:]):
+            raise ValueError(f"SOLFSMY conflicting solar indices for day {julian_day}")
+    return -1 if indices.size == 0 else int(indices[0])
+
+
+def _required_sol_day(path: str, julian_day: int, version: tuple, model: str) -> int:
+    # Lags refer to Julian dates, even for sparse or reordered tables.
+    index = _sol_day_index(path, julian_day, version)
+    if index < 0:
+        raise RuntimeError(f"{model} SOL data missing day {julian_day}")
+    return index
+
+
+def _daily_index(table: np.ndarray, year: int, day_of_year: int, name: str, first: int) -> int:
+    indices = np.where((table[0, :] == year) & (table[1, :] == day_of_year))[0]
+    if indices.size > 1:
+        reference = table[first:, indices[0]]
+        if any(not np.array_equal(table[first:, i], reference, equal_nan=True) for i in indices[1:]):
+            raise ValueError(f"{name} conflicting indices for day {year}-{day_of_year}")
     return -1 if indices.size == 0 else int(indices[0])
 
 
 @lru_cache(maxsize=4096)
 def _dtc_day_index(path: str, year: int, day_of_year: int, version: tuple = ()) -> int:
     dtc = _load_dtcdata(path, version)
-    indices = np.where((dtc[0, :] == year) & (dtc[1, :] == day_of_year))[0]
-    return -1 if indices.size == 0 else int(indices[0])
+    return _daily_index(dtc, year, day_of_year, "DTCFILE", 2)
 
 
 @lru_cache(maxsize=4096)
 def _ap_day_index(path: str, year: int, day_of_year: int, version: tuple = ()) -> int:
     apdata = _load_apdata(path, version)
-    indices = np.where((apdata[0, :] == year) & (apdata[1, :] == day_of_year))[0]
-    return -1 if indices.size == 0 else int(indices[0])
+    return _daily_index(apdata, year, day_of_year, "SOLRESAP", 4)
 
 
 @lru_cache(maxsize=8)
@@ -766,16 +786,16 @@ def jb2006_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
     sol = _load_soldata(sol_path, sol_version)
     apdata = _load_apdata(ap_path, ap_version)
 
-    jd_floor = math.floor(mjd_utc + 2400000.5)
-    i = _sol_day_index(sol_path, jd_floor, sol_version)
-    if i < 0:
-        raise RuntimeError(f"JB2006 SOL data missing day {jd_floor}")
+    jd_floor = math.floor(jd_utc)
+    i = _required_sol_day(sol_path, jd_floor, sol_version, "JB2006")
+    i1 = _required_sol_day(sol_path, jd_floor - 1, sol_version, "JB2006")
+    i5 = _required_sol_day(sol_path, jd_floor - 5, sol_version, "JB2006")
     f10b = float(sol[4, i])
     s10b = float(sol[6, i])
     xm10 = float(sol[7, i])
-    f10 = float(sol[3, max(i - 1, 0)])
-    s10 = float(sol[5, max(i - 1, 0)])
-    xm10b = float(sol[8, max(i - 5, 0)])
+    f10 = float(sol[3, i1])
+    s10 = float(sol[5, i1])
+    xm10b = float(sol[8, i5])
 
     ap_dt = dt_utc - timedelta(hours=6.7)
     ap_doy = _day_of_year(ap_dt)
@@ -785,6 +805,10 @@ def jb2006_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
         raise RuntimeError(f"JB2006 AP data missing day {ap_dt.year}-{ap_doy_floor}")
     ap_slot = max(0, min(int(math.floor(ap_dt.hour / 3.0)), 7))
     ap = float(apdata[4 + ap_slot, i_ap])
+    if not math.isfinite(ap) or ap < 0.0:
+        raise ValueError("JB2006 requires finite nonnegative Ap.")
+    if not all(math.isfinite(value) for value in (f10, f10b, s10, s10b, xm10, xm10b)):
+        raise ValueError("JB2006 requires finite solar indices.")
 
     r_sat_eci_km = _position_eci_from_geodetic(float(lat_deg), float(lon_deg), float(alt_km), jd_utc, env)
     ra_sat = math.atan2(float(r_sat_eci_km[1]), float(r_sat_eci_km[0])) % (2.0 * math.pi)
@@ -925,13 +949,13 @@ def jb2008_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
     sol = _load_soldata(sol_path, sol_version)
     dtc = _load_dtcdata(dtc_path, dtc_version)
 
-    jd_floor = math.floor(mjd_utc - 1.0 + 2400000.5)
-    i = _sol_day_index(sol_path, jd_floor, sol_version)
-    if i < 0:
-        raise RuntimeError(f"JB2008 SOL data missing day {jd_floor}")
-    f10, f10b, s10, s10b = [float(v) for v in sol[3:7, i]]
-    xm10, xm10b = [float(v) for v in sol[7:9, max(i - 1, 0)]]
-    y10, y10b = [float(v) for v in sol[9:11, max(i - 4, 0)]]
+    jd_floor = math.floor(jd_utc)
+    i1 = _required_sol_day(sol_path, jd_floor - 1, sol_version, "JB2008")
+    i2 = _required_sol_day(sol_path, jd_floor - 2, sol_version, "JB2008")
+    i5 = _required_sol_day(sol_path, jd_floor - 5, sol_version, "JB2008")
+    f10, f10b, s10, s10b = [float(v) for v in sol[3:7, i1]]
+    xm10, xm10b = [float(v) for v in sol[7:9, i2]]
+    y10, y10b = [float(v) for v in sol[9:11, i5]]
 
     doy = _day_of_year(dt_utc)
     doy_floor = math.floor(doy)
@@ -940,6 +964,10 @@ def jb2008_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
         raise RuntimeError(f"JB2008 DTC data missing day {dt_utc.year}-{doy_floor}")
     # After year and day of year the 24 columns are hours 00 through 23.
     dstdtc = float(dtc[2 + dt_utc.hour, i_dtc])
+    if not math.isfinite(dstdtc):
+        raise ValueError("JB2008 requires a finite DTC correction.")
+    if not all(math.isfinite(value) for value in (f10, f10b, s10, s10b, xm10, xm10b, y10, y10b)):
+        raise ValueError("JB2008 requires finite solar indices.")
 
     r_sat_eci_km = _position_eci_from_geodetic(float(lat_deg), float(lon_deg), float(alt_km), jd_utc, env)
     ra_sat = math.atan2(float(r_sat_eci_km[1]), float(r_sat_eci_km[0])) % (2.0 * math.pi)

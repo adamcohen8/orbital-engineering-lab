@@ -50,6 +50,7 @@ LINK_REASON_NAMES = (
 )
 _ANGULAR_TOLERANCE_RAD = 1.0e-12
 _RANGE_TOLERANCE_KM = 1.0e-9
+_MARGIN_TOLERANCE_DB = 1.0e-10
 
 
 def _required_id(value: Any, field_name: str) -> str:
@@ -153,6 +154,11 @@ class DirectedLinkConfig:
             raise ValueError("tx_terminal and rx_terminal must be validated LinkTerminal values.")
         if self.tx_terminal.terminal_id == self.rx_terminal.terminal_id:
             raise ValueError("Transmitting and receiving terminal IDs must differ.")
+        if (
+            self.tx_terminal.parent_frame == self.rx_terminal.parent_frame
+            and self.tx_terminal.asset_id == self.rx_terminal.asset_id
+        ):
+            raise ValueError("Directed link endpoints must name different assets.")
         for field_name in (
             "carrier_frequency_hz",
             "tx_power_w",
@@ -221,6 +227,7 @@ class LinkEndpointHistory:
     attitude_source_kind: str
     attitude_provider_id: str | None
     fixed_site_elevation_reference: bool = False
+    initial_jd_utc: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "asset_id", _required_id(self.asset_id, "asset_id"))
@@ -233,6 +240,8 @@ class LinkEndpointHistory:
         if kind not in {"spacecraft", "fixed_wgs84_site"}:
             raise ValueError("endpoint_kind must be spacecraft or fixed_wgs84_site.")
         object.__setattr__(self, "endpoint_kind", kind)
+        if self.initial_jd_utc is not None:
+            object.__setattr__(self, "initial_jd_utc", _finite_float(self.initial_jd_utc, "initial_jd_utc"))
         times, positions, velocities = _validated_history_arrays(
             self.times_s,
             self.position_eci_km,
@@ -376,6 +385,7 @@ def spacecraft_endpoint_history(
     attitudes_quat_bn: np.ndarray | None,
     attitude_source_kind: str,
     attitude_provider_id: str | None,
+    initial_jd_utc: float | None = None,
 ) -> LinkEndpointHistory:
     times, positions, velocities = _validated_history_arrays(
         times_s,
@@ -409,6 +419,7 @@ def spacecraft_endpoint_history(
         dcm_parent_from_eci=parent_dcm,
         attitude_source_kind=source_kind,
         attitude_provider_id=provider or None,
+        initial_jd_utc=initial_jd_utc,
     )
 
 
@@ -462,6 +473,7 @@ def fixed_wgs84_site_history(
         attitude_source_kind="not_required",
         attitude_provider_id=None,
         fixed_site_elevation_reference=True,
+        initial_jd_utc=frame_context.jd_utc_start,
     )
 
 
@@ -680,7 +692,7 @@ def free_space_link_ledger(
         cn0_db_hz=cn0,
         eb_n0_db=eb_n0,
         margin_db=margin,
-        margin_pass=margin >= -1.0e-10,
+        margin_pass=margin >= -_MARGIN_TOLERANCE_DB,
     )
 
 
@@ -719,6 +731,9 @@ def evaluate_directed_link(
         raise ValueError("Endpoint histories must use identical analysis epochs.")
     if frame_context.jd_utc_start is None:
         raise ValueError("Directed Link Analysis v0.1 requires an absolute UTC epoch.")
+    for history in (tx_history, rx_history):
+        if history.initial_jd_utc is not None and history.initial_jd_utc != frame_context.jd_utc_start:
+            raise ValueError(f"Endpoint {history.asset_id!r} UTC epoch must match the frame context.")
 
     times = tx_history.times_s
     axes = np.array([WGS84_A_KM, WGS84_A_KM, WGS84_B_KM])
@@ -1135,17 +1150,15 @@ def _link_windows(
 ) -> tuple[LinkWindowEvidence, ...]:
     windows: list[LinkWindowEvidence] = []
     for interval in intervals:
-        selected = (
-            (samples.time_s >= interval.start_s - 1.0e-12)
-            & (samples.time_s < interval.end_s - 1.0e-12)
-            & samples.available
-        )
+        # Endpoint epochs are finite and strictly increasing. Restrict the
+        # availability mask to this window before gathering any measurements.
+        first = samples.time_s.searchsorted(interval.start_s - 1.0e-12, side="left")
         if interval.end_censored:
-            selected |= (
-                (samples.time_s >= interval.start_s - 1.0e-12)
-                & (samples.time_s <= interval.end_s + 1.0e-12)
-                & samples.available
-            )
+            stop = samples.time_s.searchsorted(interval.end_s + 1.0e-12, side="right")
+        else:
+            stop = samples.time_s.searchsorted(interval.end_s - 1.0e-12, side="left")
+        span = slice(first, stop)
+        selected = samples.available[span]
         if not np.any(selected):
             available_indices = np.flatnonzero(samples.available)
             if not available_indices.size:
@@ -1158,8 +1171,9 @@ def _link_windows(
                     )
                 )
             ]
-            selected[int(nearest)] = True
-        elevation = samples.fixed_site_elevation_rad[selected]
+            span = slice(nearest, nearest + 1)
+            selected = samples.available[span]
+        elevation = samples.fixed_site_elevation_rad[span][selected]
         finite_elevation = elevation[np.isfinite(elevation)]
         windows.append(
             LinkWindowEvidence(
@@ -1173,10 +1187,10 @@ def _link_windows(
                 loss_disposition=interval.loss_disposition,
                 acquisition_reason=interval.acquisition_reason,
                 loss_reason=interval.loss_reason,
-                minimum_margin_db=float(np.min(samples.margin_db[selected])),
-                mean_margin_db=float(np.mean(samples.margin_db[selected])),
-                maximum_margin_db=float(np.max(samples.margin_db[selected])),
-                minimum_range_km=float(np.min(samples.range_km[selected])),
+                minimum_margin_db=float(np.min(samples.margin_db[span][selected])),
+                mean_margin_db=float(np.mean(samples.margin_db[span][selected])),
+                maximum_margin_db=float(np.max(samples.margin_db[span][selected])),
+                minimum_range_km=float(np.min(samples.range_km[span][selected])),
                 maximum_fixed_site_elevation_rad=(
                     float("nan")
                     if not finite_elevation.size

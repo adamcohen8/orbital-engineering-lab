@@ -102,6 +102,28 @@ def test_instrument_replay_rejects_interpolation_across_declared_gap() -> None:
         segmented.quaternion_at(5.0)
 
 
+def test_replay_support_checks_both_gap_edges_with_tolerance() -> None:
+    times = np.array([0.0, 1.0, 4.0, 5.0, 6.0, 10.0, 11.0])
+    replay = InstrumentPointingReplay(
+        "gimbal:two-gaps", times, [_z_quaternion(0.0)] * times.size,
+        maximum_interpolation_gap_s=1.0,
+    )
+    assert replay.supports_interval(4.0, 6.0) is True
+    assert replay.supports_interval(4.0 - 0.5e-12, 6.0 + 0.5e-12) is True
+    assert replay.supports_interval(4.0 - 2.0e-12, 6.0) is False
+    assert replay.supports_interval(4.0, 6.0 + 2.0e-12) is False
+    assert replay.supports_interval(2.0, 3.0) is False
+    assert replay.supports_interval(0.0, 11.0) is False
+    # The replay retains a view of the provided epochs. Recheck the actual
+    # samples rather than keeping a stale gap mask between acquisitions.
+    times[3] += 0.5e-12
+    assert replay.supports_interval(4.0, 6.0) is True
+    times[3] += 2.0e-12
+    assert replay.supports_interval(4.0, 6.0) is False
+    with pytest.raises(ValueError, match="end_s must exceed start_s"):
+        replay.supports_interval(5.0, 5.0)
+
+
 def test_replay_composes_mount_with_retained_spacecraft_attitude() -> None:
     history = _history()
     frame = FrameContext()

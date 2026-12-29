@@ -19,7 +19,16 @@ def access_report_epoch_jd_utc(initial_jd_utc: float | None) -> float:
 def utc_iso_from_sim_time(t_s: float | None, *, jd_utc_start: float) -> str | None:
     if t_s is None:
         return None
-    dt = julian_date_to_datetime(float(jd_utc_start) + float(t_s) / 86400.0)
+    # Adding elapsed days to a modern Julian date quantizes the sample
+    # by about 40 microseconds and can reverse a half-second rounding tie.
+    epoch = julian_date_to_datetime(jd_utc_start)
+    elapsed = float(t_s)
+    if not np.isfinite(elapsed):
+        raise ValueError("UTC Julian date must be finite.")
+    try:
+        dt = epoch + timedelta(seconds=elapsed)
+    except OverflowError as exc:
+        raise ValueError("UTC Julian date is outside the supported datetime calendar.") from exc
     if dt.microsecond >= 500_000:
         dt += timedelta(seconds=1)
     dt = dt.replace(microsecond=0)
@@ -54,18 +63,33 @@ def extract_access_windows(
     if n <= 0:
         return []
 
-    ranges = list(target_payload.get("range_km", []) or [])
-    elevations = list(target_payload.get("elevation_deg", []) or [])
+    # The access writer already supplies lists. Slice just the visible spans.
+    # Preserve eager materialization and validation for custom inputs.
+    if (
+        type(target_payload) is dict
+        and type(target_payload.get("range_km")) is list
+        and type(target_payload.get("elevation_deg")) is list
+    ):
+        ranges = target_payload["range_km"]
+        elevations = target_payload["elevation_deg"]
+    else:
+        ranges = list(target_payload.get("range_km", []) or [])
+        elevations = list(target_payload.get("elevation_deg", []) or [])
+    # For a nonempty boolean array argmax finds the first true sample
+    # (or index zero if all false). A longer access vector is truncated.
+    first = int(access.argmax())
+    if first >= n or not access[first]:
+        return []
+    # False sentinels capture both a rise at the start of the retained
+    # run and a set just beyond the horizon.
+    active = np.empty(n - first + 2, dtype=bool)
+    active[0] = active[-1] = False
+    active[1:-1] = access[first:n]
+    boundaries = np.flatnonzero(active[1:] != active[:-1])
     windows: list[dict[str, Any]] = []
-    k = 0
-    while k < n:
-        if not bool(access[k]):
-            k += 1
-            continue
-        start_idx = k
-        while k + 1 < n and bool(access[k + 1]):
-            k += 1
-        end_idx = k
+    for start, stop in boundaries.reshape(-1, 2):
+        start_idx = first + int(start)
+        end_idx = first + int(stop) - 1
         end_time_idx = min(end_idx + 1, n - 1)
         start_time_s = float(t[start_idx])
         end_time_s = float(t[end_time_idx])
@@ -84,7 +108,6 @@ def extract_access_windows(
                 "max_elevation_deg": _finite_stat(elevation_slice, op="max"),
             }
         )
-        k += 1
     return windows
 
 
@@ -105,7 +128,12 @@ def build_ground_station_access_report_views(
         targets = dict(station_payload.get("targets", {}) or {})
         for object_id, target_payload_raw in sorted(targets.items()):
             target_payload = dict(target_payload_raw or {})
-            summary = dict(dict(ground_station_access_summary or {}).get(station_id, {}).get(object_id, {}) or {})
+            # Avoid copying the entire network for every station-target pair.
+            # Only the target summary is enriched in the two report views.
+            summaries = ground_station_access_summary
+            if type(summaries) is not dict:
+                summaries = dict(summaries or {})
+            summary = dict(summaries.get(station_id, {}).get(object_id, {}) or {})
             windows = extract_access_windows(t_s=t_s, target_payload=target_payload, jd_utc_start=jd_utc_start)
             summary["first_access_utc"] = utc_iso_from_sim_time(
                 summary.get("first_access_time_s"), jd_utc_start=jd_utc_start

@@ -60,7 +60,7 @@ def _inventory(issue, request):
                 raise ValueError("Use verified ground range or range-rate predictions")
             if (
                 component["provenance"]["station_id"] != item.station_id
-                or not item.start_s <= row["epoch_s"] <= item.end_s
+                or not item.start_s <= row["epoch_s"] < item.end_s
             ):
                 raise ValueError("Pass station or time does not cover the native measurement")
         inventory[key] = item

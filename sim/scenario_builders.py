@@ -27,6 +27,7 @@ def build_basic_propagation_scenario(
     de440_planets_path: str | Path | None = None,
 ) -> ScenarioArtifact:
     packet_obj = packet if isinstance(packet, MissionInputPacket) else packet_from_dict(packet)
+    _boolean_value(trajectory_only, "trajectory_only")
     objects = packet_obj.objects
     if not objects:
         raise ValueError("mission input packet contains no objects.")

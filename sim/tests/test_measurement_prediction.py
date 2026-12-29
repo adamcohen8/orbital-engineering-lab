@@ -225,3 +225,108 @@ def test_typed_request_helper_and_frame_mismatch():
     wrong_object["object_id"] = "OTHER"
     with pytest.raises(ValueError, match="does not match measurement model target"):
         predict_measurements(model, wrong_object, [row])
+
+
+@pytest.mark.parametrize(
+    "near",
+    [
+        [-1.0e-9, -0.5e-9],
+        [0.5e-9, 1.0e-9],
+        [-1.0e-9, 1.0e-9],
+        [0.0, 0.5e-9],
+    ],
+)
+def test_prediction_detects_multiple_retained_epochs_on_either_side(near):
+    model, row, state = _ground_request()
+    times = np.array([-10.0, -2.0, *near, 2.0, 10.0])
+    history = Trajectory(
+        "OEL-SAT", "EARTH", "EME2000", parse_epoch("2000-01-01T12:00:00Z", "UTC"),
+        times, np.repeat([state], len(times), axis=0),
+    )
+    with pytest.raises(ValueError, match="Ambiguous trajectory sample"):
+        predict_measurements(model, history, [row])
+
+
+def test_prediction_private_schedule_conversion_preserves_caller_buffers():
+    from sim.estimation.measurement_prediction import _trajectory_values
+
+    owned = np.arange(9.0)
+    trajectory = dict(_trajectory(), times_s=owned, states=np.repeat([STATE], 9, axis=0))
+    _, _, times, _, digest = _trajectory_values(trajectory)
+    assert times is owned and owned.flags.writeable
+    for schedule in (owned.tolist(), tuple(owned.tolist())):
+        trajectory["times_s"] = schedule
+        _, _, times, _, converted_digest = _trajectory_values(trajectory)
+        assert not times.flags.writeable and type(times.base) is bytes
+        assert converted_digest == digest
+        assert list(schedule) == owned.tolist()
+
+
+def test_prediction_retained_epoch_boundaries_and_provider():
+    from sim.estimation.measurement_prediction import _state_at
+
+    times = np.arange(-5.0, 6.0)
+    times.flags.writeable = False
+    states = np.arange(66.0).reshape(11, 6)
+    calls = []
+
+    def provide(t):
+        calls.append(t)
+        return np.full(6, -1.0)
+
+    outside = float(np.nextafter(1e-9, np.inf))
+    for epoch in (-5.0, -1e-9, 0.0, 1e-9, 5.0, -outside, outside):
+        actual = _state_at({"state_at": provide}, times, states, epoch)
+        indices = np.flatnonzero(np.isclose(times, epoch, atol=1e-9, rtol=0.0))
+        expected = states[indices[0]] if indices.size else np.full(6, -1.0)
+        assert actual.tobytes() == expected.tobytes()
+        assert actual.flags.writeable and not np.shares_memory(actual, states)
+    assert calls == [-outside, outside]
+
+
+def test_prediction_preserves_provider_edits_to_mutable_epochs():
+    from sim.estimation.measurement_prediction import _state_at
+
+    times = np.arange(10.0)
+    states = np.arange(60.0).reshape(10, 6)
+
+    def provide(t):
+        times[0] = 8.0
+        return states[1]
+
+    _state_at({"state_at": provide}, times, states, -1.0)
+    with pytest.raises(ValueError, match="Ambiguous trajectory sample"):
+        _state_at({}, times, states, 8.0)
+
+
+def test_prediction_rechecks_read_only_epochs_with_a_writable_alias():
+    model = TrackingMeasurementModel(dynamics(), inertial_frame="EME2000", target="OEL-SAT")
+    times = np.arange(10.0)
+    alias = times.view()
+    times.flags.writeable = False
+    states = np.repeat([STATE], 10, axis=0)
+    calls = []
+
+    def provide(epoch):
+        calls.append(epoch)
+        alias[0] = 8.0
+        return states[1]
+
+    history = dict(_trajectory(), times_s=times, states=states, state_at=provide)
+    requests = [
+        dict(kind="pv", measurement_id=str(t), time_s=t, vector=list(STATE), covariance=np.eye(6).tolist())
+        for t in (-1.0, 8.0)
+    ]
+    with pytest.raises(ValueError, match="Ambiguous trajectory sample"):
+        predict_measurements(model, history, requests)
+    assert calls == [-1.0]
+
+
+def test_prediction_preserves_overflow_from_distant_time():
+    from sim.estimation.measurement_prediction import _state_at
+
+    limit = float(np.finfo(float).max)
+    times = np.array([-limit, -1.0, 0.0, 1.0, limit])
+    times.flags.writeable = False
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="overflow"):
+        _state_at({}, times, np.zeros((5, 6)), limit)

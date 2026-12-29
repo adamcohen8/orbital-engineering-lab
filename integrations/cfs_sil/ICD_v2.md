@@ -6,6 +6,13 @@ valid canonical `ideal_own_state.v1` measurement event per input batch and one
 `ideal_wrench.v1` output. Other typed events are rejected. It is not a generic
 projection layer and must not replace mission-specific input mapping.
 
+The reference ADCS application and mock require the attitude quaternion,
+angular rate, valid event quality and valid clock tags. For the
+`cfs.reference_adcs` stack, the host adapter retains command bus receipts
+for `cfs/wrench` and runtime `wrench` telemetry in OEL review evidence and
+omits those feedback records from the outgoing batch. It rejects any other
+extra event. Other stack IDs retain their full input batches.
+
 Each packet contains a 16-byte network-order header (`OEL2`, wire version,
 packet kind, reserved zero, uint32 sequence, uint32 payload length), canonical
 UTF-8 JSON, and a network-order CRC-32. Packet kinds cover boot, input batch,

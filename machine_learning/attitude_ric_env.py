@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -136,8 +136,14 @@ class AttitudeRICRLEnv:
         self.sat.belief.state[6:10] = q_bn0
         self.sat.belief.state[10:13] = w_bi_body0
 
-        if hasattr(self.sat.actuator, "attitude") and hasattr(self.sat.actuator.attitude, "wheel_momentum_nms"):
-            self.sat.actuator.attitude.wheel_momentum_nms = np.zeros(3)
+        # The trainer specifies the wheel inertia. Keep the preset's torque
+        # and momentum limits and derive its speed bound using that inertia.
+        attitude = self.sat.actuator.attitude
+        wheels = attitude.reaction_wheels
+        inertia = max(float(self.cfg.wheel_speed_inertia_kg_m2), 1e-9)
+        attitude.reaction_wheels = replace(
+            wheels, wheel_inertia_kg_m2=inertia, max_speed_rad_s=wheels.max_momentum_nms / inertia,
+        )
 
         self.step_idx = 0
         self._last_err_deg = self._attitude_error_deg()
@@ -219,7 +225,6 @@ class AttitudeRICRLEnv:
         return _quat_err_deg(self.target_q_br, self._q_br())
 
     def _wheel_speed_rad_s(self) -> np.ndarray:
-        if hasattr(self.sat.actuator, "attitude") and hasattr(self.sat.actuator.attitude, "wheel_momentum_nms"):
-            h = np.array(self.sat.actuator.attitude.wheel_momentum_nms, dtype=float)
-            return h / max(float(self.cfg.wheel_speed_inertia_kg_m2), 1e-9)
-        return np.zeros(3)
+        # The actuator initializes per-wheel state on its first command.
+        speed = self.sat.actuator.attitude.wheel_speed_rad_s
+        return speed if speed.size else np.zeros(3)

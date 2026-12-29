@@ -9,7 +9,6 @@ from typing import Any
 import numpy as np
 
 from sim.dynamics.orbit.sgp4 import sgp4_propagate_teme_batch_numba, sgp4_propagate_teme_batch_reference
-from sim.dynamics.orbit.tle import parse_tle_lines
 from sim.scale.monte_carlo_planning import (
     _digest,
     _run_artifact_stem,
@@ -17,6 +16,7 @@ from sim.scale.monte_carlo_planning import (
 from sim.scale.planner import ScalePlannerConfig
 from sim.scale.store import (
     CampaignTrialResultRecord,
+    current_ogp_elements,
     load_current_tle_states,
 )
 from sim.scale.trial_builders import fit_payload_to_elements
@@ -46,10 +46,10 @@ def _attach_numba_chunked_propagation_summaries(
     if len(states) != 1:
         raise ValueError("Numba chunked MC propagation currently requires exactly one deployer TLE state.")
 
-    deployer_elements = parse_tle_lines(states[0].line1, states[0].line2)
+    deployer_elements = current_ogp_elements(states[0])
     epoch_jd_utc = float(cfg.start_jd_utc)
-    duration = max(float(cfg.duration_s if duration_s is None else duration_s), 0.0)
-    step = max(float(cfg.step_s if step_s is None else step_s), 1.0)
+    duration = float(cfg.duration_s if duration_s is None else duration_s)
+    step = float(cfg.step_s if step_s is None else step_s)
     times_s = _propagation_time_grid(duration_s=duration, step_s=step)
     max_chunk_samples = max(1, int(np.floor(float(chunk_duration_s) / step)) + 1)
 
@@ -210,12 +210,9 @@ def _chunked_propagation_payload(result: CampaignTrialResultRecord) -> dict[str,
 
 
 def _propagation_time_grid(*, duration_s: float, step_s: float) -> np.ndarray:
-    duration = max(float(duration_s), 0.0)
-    step = max(float(step_s), 1.0)
-    times_s = np.arange(int(np.floor(duration / step)) + 1, dtype=float) * step
-    if times_s[-1] < duration - 1.0e-9:
-        times_s = np.append(times_s, duration)
-    return times_s
+    from sim.scale.windows import campaign_time_grid
+
+    return campaign_time_grid(duration_s=duration_s, step_s=step_s)
 
 
 def _with_numba_chunked_error(
@@ -334,8 +331,8 @@ def _build_batch_propagation_parity(
     results: list[CampaignTrialResultRecord],
     batch_backend: str,
 ) -> dict[str, Any]:
-    if batch_backend not in {"scalar_reference", "numba"}:
-        raise ValueError("Batch propagation parity currently supports only scalar_reference or numba.")
+    if batch_backend not in {"scalar_reference", "numba", "rust"}:
+        raise ValueError("Batch propagation parity currently supports rust, scalar_reference or numba.")
     eligible = [_batch_parity_trial_payload(result) for result in results]
     eligible = [item for item in eligible if item is not None]
     if not eligible:
@@ -360,14 +357,12 @@ def _build_batch_propagation_parity(
             "reason": "Batch propagation parity currently requires exactly one deployer TLE state.",
             "target_object_ids": list(object_ids),
         }
-    deployer_elements = parse_tle_lines(states[0].line1, states[0].line2)
+    deployer_elements = current_ogp_elements(states[0])
     epoch_jd_utc = float(eligible[0]["scalar_summary"]["epoch_jd_utc"])
     duration_s = float(eligible[0]["scalar_summary"]["duration_s"])
     step_s = float(eligible[0]["scalar_summary"]["step_s"])
     sample_count = int(eligible[0]["scalar_summary"]["sample_count"])
-    times_s = np.arange(int(np.floor(duration_s / step_s)) + 1, dtype=float) * step_s
-    if times_s[-1] < duration_s - 1.0e-9:
-        times_s = np.append(times_s, duration_s)
+    times_s = _propagation_time_grid(duration_s=duration_s, step_s=step_s)
     if len(times_s) != sample_count:
         return {
             "schema_version": 1,
@@ -401,7 +396,12 @@ def _build_batch_propagation_parity(
         jd_grid = epoch_jd_utc + times_s / 86400.0
         time_rows.append((jd_grid - float(deployer_elements.epoch_jd_utc)) * 1440.0)
         time_rows.append((jd_grid - float(deployed_elements.epoch_jd_utc)) * 1440.0)
-    if batch_backend == "numba":
+    if batch_backend == "rust":
+        from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_rust
+
+        batch = ogp_propagate_teme_batch_rust(element_rows, np.asarray(time_rows, dtype=float),
+                                              workers=cfg.propagation_workers)
+    elif batch_backend == "numba":
         batch = sgp4_propagate_teme_batch_numba(element_rows, np.asarray(time_rows, dtype=float))
     else:
         batch = sgp4_propagate_teme_batch_reference(element_rows, np.asarray(time_rows, dtype=float))

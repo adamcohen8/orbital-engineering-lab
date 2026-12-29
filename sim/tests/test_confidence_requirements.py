@@ -39,6 +39,73 @@ PAIRS = dict(
 )
 
 
+def test_checks_keep_requirements_and_trial_availability_separate():
+    base = plan_for(4, iid=False)
+    checks = [
+        dict(id="mass-observation", kind="deterministic", iteration=1, requirement="mass"),
+        dict(ROBUST, id="heat-group", iterations=[3, 1, 2, 0]),
+        dict(ROBUST, id="mass-group", requirement="mass", iterations=[2, 1, 0, 3]),
+        dict(PERCENT, method="nearest_rank"),
+        dict(id="missing", kind="deterministic", iteration=3, requirement="mass"),
+    ]
+    plan = make_plan(
+        question=base["question"], source=base["source"], trials=base["trials"],
+        requirements=base["requirements"], checks=checks,
+    )
+    cases = [
+        observation(plan, 0, peak_temp_k=340, mass_kg=249),
+        observation(plan, 1, peak_temp_k=330, mass_kg=251),
+        observation(plan, 2, mass_kg=252),
+    ]
+    packet = assess(plan, cases[::-1])
+    assert [row["id"] for row in packet["checks"]] == [check["id"] for check in checks]
+    mass, heat_group, mass_group, percentile, missing = packet["checks"]
+    assert mass["observed"] == 251
+    assert heat_group["counterexamples"] == [0] and heat_group["unresolved"] == [3, 2]
+    assert mass_group["counterexamples"] == [2, 1] and mass_group["unresolved"] == [3]
+    assert percentile["reason"] == "incomplete_metric_population"
+    assert missing["reason"] == "trial_unavailable"
+    completed = assess(plan, cases + [observation(plan, 3, peak_temp_k=325, mass_kg=248)])
+    assert completed["checks"][-1]["observed"] == 248
+    assert completed["checks"][1]["unresolved"] == [2]
+
+
+def test_direct_checks_preserve_duplicate_and_unhashable_requirement_behavior():
+    from sim.analysis.confidence_requirements import evaluate_checks
+
+    check = dict(id="one", kind="deterministic", requirement="heat", iteration=0)
+    plan = dict(checks=[check, dict(check, id="two")], requirements=[dict(requirement_id="heat")])
+    results = [dict(requirement_id="heat", status="passed"), dict(requirement_id="heat", status="violated")]
+    packet = dict(plan=plan, findings=[dict(iteration=0, results=results)])
+    expected = [dict(id=name, kind="deterministic", **results[-1]) for name in ("one", "two")]
+    assert evaluate_checks(packet, {}) == expected
+    results.append(dict(requirement_id=[]))
+    assert evaluate_checks(packet, {}) == expected
+    results.pop()
+    packet["findings"][0]["results"] = iter(results)
+    first, second = evaluate_checks(packet, {})
+    assert first == expected[0] and second["reason"] == "trial_unavailable"
+    packet["findings"][0]["results"] = results
+    plan["checks"][-1]["requirement"] = []
+    with pytest.raises(StopIteration):
+        evaluate_checks(packet, {})
+
+
+def test_direct_checks_report_first_failure_before_later_malformed_findings():
+    from sim.analysis.confidence_requirements import evaluate_checks
+
+    plan = dict(
+        requirements=[dict(requirement_id="heat"), dict(requirement_id="mass")],
+        checks=[
+            dict(id="first", kind="robust", requirement="heat"),
+            dict(id="later", kind="deterministic", requirement="mass", iteration=0),
+        ],
+    )
+    packet = dict(plan=plan, findings=[dict(results=[dict(requirement_id="mass")])])
+    with pytest.raises(KeyError, match="iterations"):
+        evaluate_checks(packet, {})
+
+
 def test_requirements_replay_and_scope():
     plan = _checked(
         [

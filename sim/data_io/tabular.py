@@ -178,4 +178,6 @@ def read_trajectory_table(
     data = np.asarray(rows, dtype=float)
     if data.ndim != 2 or data.shape[1] != 7:
         raise DataIOError("Empty or malformed trajectory table.")
-    return trajectory_from_document({**context, "times_s": data[:, 0].tolist(), "states": data[:, 1:].tolist()})
+    # Trajectory validates and takes owned, read-only copies. Keep float64
+    # views here to avoid boxing every cell and rebuilding the same arrays.
+    return trajectory_from_document({**context, "times_s": data[:, 0], "states": data[:, 1:]})

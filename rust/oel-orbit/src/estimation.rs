@@ -5,6 +5,9 @@
 //! fixed-size operations used by EKF/UKF and batch residual paths.  Matrices
 //! are row-major and states use the same units supplied by the caller.
 
+pub mod augmented;
+pub mod transport;
+
 fn ensure_len(values: &[f64], expected: usize, name: &str) -> Result<(), String> {
     if values.len() != expected {
         return Err(format!("{name} must contain {expected} values"));
@@ -170,6 +173,78 @@ fn symmetrize(matrix: &mut [f64], dimension: usize) {
     }
 }
 
+/// Row-major covariance, cumulative STM and optional epoch-pair blocks.
+/// Contributions include process noise, events and any boundary noise already
+/// selected by the arc policy. An initial event is included in the first block.
+pub fn multi_arc(
+    n: usize,
+    initial: &[f64],
+    transitions: &[f64],
+    contributions: &[f64],
+    with_cross: bool,
+) -> Result<Vec<f64>, String> {
+    let overflow = || "multi-arc dimension overflow".to_owned();
+    if n == 0 {
+        return Err("multi-arc dimension must be positive".into());
+    }
+    ensure_square(initial, n, "initial covariance")?;
+    let block = initial.len();
+    if transitions.len() % block != 0 {
+        return Err("incomplete transition matrix".into());
+    }
+    ensure_len(transitions, transitions.len(), "transitions")?;
+    ensure_len(contributions, transitions.len(), "noise contributions")?;
+    let stride = block.checked_add(transitions.len()).ok_or_else(overflow)?;
+    let count = stride / block;
+    let rows = if with_cross {
+        count.checked_add(2).ok_or_else(overflow)?
+    } else {
+        2
+    };
+    let size = stride.checked_mul(rows).ok_or_else(overflow)?;
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(size)
+        .map_err(|_| "multi-arc output too large")?;
+    result.resize(size, 0.0);
+    let (cov, rest) = result.split_at_mut(stride);
+    let (stm, cross) = rest.split_at_mut(stride);
+    cov[..block].copy_from_slice(initial);
+    for i in 0..n {
+        stm[i * n + i] = 1.0;
+    }
+    for (i, phi) in transitions.chunks_exact(block).enumerate() {
+        let a = i * block;
+        let b = a + block;
+        let mapped = matmul(phi, n, n, &cov[a..b], n);
+        let mut p = matmul(&mapped, n, n, &transpose(phi, n, n), n);
+        add_in_place(&mut p, &contributions[a..b]);
+        symmetrize(&mut p, n);
+        cov[b..b + block].copy_from_slice(&p);
+        let cumulative = matmul(phi, n, n, &stm[a..b], n);
+        stm[b..b + block].copy_from_slice(&cumulative);
+    }
+    if with_cross {
+        for left in 0..count {
+            let p = &cov[left * block..(left + 1) * block];
+            let diagonal = left * (stride + block);
+            cross[diagonal..diagonal + block].copy_from_slice(p);
+            let mut product = stm[..block].to_vec();
+            for right in left + 1..count {
+                let phi = &transitions[(right - 1) * block..right * block];
+                product = matmul(phi, n, n, &product, n);
+                let paired = matmul(p, n, n, &transpose(&product, n, n), n);
+                let upper = left * stride + right * block;
+                let lower = right * stride + left * block;
+                cross[upper..upper + block].copy_from_slice(&paired);
+                cross[lower..lower + block].copy_from_slice(&transpose(&paired, n, n));
+            }
+        }
+    }
+    ensure_len(&result, size, "multi-arc result")?;
+    Ok(result)
+}
+
 /// EKF measurement update using a Joseph covariance update.
 pub fn ekf_update(
     state: &[f64],
@@ -314,8 +389,14 @@ pub fn ukf_sigma_points(
     sigma[..n].copy_from_slice(state);
     for index in 0..n {
         for axis in 0..n {
-            sigma[(1 + 2 * index) * n + axis] = state[axis] + lower[axis * n + index];
-            sigma[(2 + 2 * index) * n + axis] = state[axis] - lower[axis * n + index];
+            // At a binary exponent boundary the inward and outward ulps differ.
+            // Round the displacement once on the coarser side so that a linear
+            // map does not acquire spurious curvature under large signed weights.
+            let delta = lower[axis * n + index];
+            let magnitude = state[axis].abs();
+            let step = ((magnitude + delta.abs()) - magnitude).copysign(delta);
+            sigma[(1 + 2 * index) * n + axis] = state[axis] + step;
+            sigma[(2 + 2 * index) * n + axis] = state[axis] - step;
         }
     }
     let mut wm = vec![1.0 / (2.0 * scale); count];
@@ -344,22 +425,49 @@ pub fn ukf_recombine(
     ensure_len(mean_weights, count, "mean_weights")?;
     ensure_len(covariance_weights, count, "covariance_weights")?;
     ensure_square(process_covariance, n, "process_covariance")?;
+    // Scaled UT mean weights sum to one in exact arithmetic. Accumulate
+    // offsets to avoid multiplying an absolute position by large signed
+    // weights. Preserve the raw weighted sum for non-unit custom weights.
+    // Recognize the scaled rule by reconstructing its weight pair. An
+    // error bound proportional to the weight norm can admit even a zero
+    // sum for custom signed weights. Use the input dimension inferred
+    // from the count, since a transform may change the output dimension.
+    let scaled_rule = count >= 3 && count % 2 == 1 && mean_weights[1] > 0.0 && {
+        let dimension = (count / 2) as f64;
+        let lambda = 0.5 / mean_weights[1] - dimension;
+        let scale = dimension + lambda;
+        scale.is_finite()
+            && scale > 0.0
+            && mean_weights[0] == lambda / scale
+            && mean_weights[1..].iter().all(|w| *w == 0.5 / scale)
+    };
+    let mut offsets = sigma_points.to_vec();
+    if scaled_rule {
+        for sample in 0..count {
+            for axis in 0..n {
+                offsets[sample * n + axis] -= sigma_points[axis];
+            }
+        }
+    }
     let mut mean = vec![0.0; n];
     for sample in 0..count {
         for axis in 0..n {
-            mean[axis] += mean_weights[sample] * sigma_points[sample * n + axis];
+            mean[axis] += mean_weights[sample] * offsets[sample * n + axis];
         }
     }
     let mut covariance = process_covariance.to_vec();
     for sample in 0..count {
         for row in 0..n {
-            let delta_row = sigma_points[sample * n + row] - mean[row];
+            let delta_row = offsets[sample * n + row] - mean[row];
             for column in 0..n {
                 covariance[row * n + column] += covariance_weights[sample]
                     * delta_row
-                    * (sigma_points[sample * n + column] - mean[column]);
+                    * (offsets[sample * n + column] - mean[column]);
             }
         }
+    }
+    if scaled_rule {
+        add_in_place(&mut mean, &sigma_points[..n]);
     }
     symmetrize(&mut covariance, n);
     if !mean.iter().all(|value| value.is_finite())
@@ -491,15 +599,45 @@ pub fn whiten_residual_blocks(
         residual_offset += *dimension;
         factor_offset += dimension * dimension;
     }
+    ensure_len(&output, expected_residuals, "whitened residuals")?;
     Ok(output)
 }
 
 #[cfg(feature = "python")]
 pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
+    augmented::register(module)?;
+    transport::register(module)?;
     use crate::numeric_bytes::{decode_f64_bytes, output_bytes};
     use pyo3::exceptions::PyValueError;
     use pyo3::prelude::*;
     use pyo3::types::PyBytes;
+
+    #[pyfunction]
+    fn estimation_multi_arc_bytes(
+        py: Python<'_>,
+        dimension: usize,
+        initial: &[u8],
+        transitions: &[u8],
+        contributions: &[u8],
+        with_cross: bool,
+    ) -> PyResult<Py<PyBytes>> {
+        let initial = decode_f64_bytes(initial)?;
+        let transitions = decode_f64_bytes(transitions)?;
+        let contributions = decode_f64_bytes(contributions)?;
+        let values = py
+            .detach(|| {
+                multi_arc(
+                    dimension,
+                    &initial,
+                    &transitions,
+                    &contributions,
+                    with_cross,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        output_bytes(py, &values)
+    }
+    module.add_function(wrap_pyfunction!(estimation_multi_arc_bytes, module)?)?;
 
     #[pyfunction]
     fn estimation_ekf_update(
@@ -834,6 +972,22 @@ mod tests {
     }
 
     #[test]
+    fn multi_arc_blocks_and_invalid_shapes() {
+        use super::multi_arc;
+        let y = multi_arc(1, &[1.0], &[1.0, 2.0], &[0.5, 1.0], true).unwrap();
+        assert_eq!(
+            y,
+            [1., 1.5, 7., 1., 1., 2., 1., 1., 2., 1., 1.5, 3., 2., 3., 7.]
+        );
+        assert_eq!(multi_arc(1, &[2.], &[], &[], false).unwrap(), [2., 1.]);
+        assert!(multi_arc(0, &[], &[], &[], false).is_err());
+        assert!(multi_arc(usize::MAX, &[], &[], &[], false).is_err());
+        assert!(multi_arc(2, &[1.; 4], &[1.], &[0.], false).is_err());
+        assert!(multi_arc(1, &[1.], &[f64::NAN], &[0.], true).is_err());
+        assert!(multi_arc(1, &[1.], &[1.], &[], false).is_err());
+    }
+
+    #[test]
     fn zero_duration_prediction_retains_perturbed_state_validation() {
         // Zero duration must not skip the existing perturbation-domain errors.
         for dt in [0.0, -0.0] {
@@ -919,6 +1073,25 @@ mod tests {
     }
 
     #[test]
+    fn ukf_custom_cancelling_weights_do_not_imply_unit_sum() {
+        let (mean, covariance) =
+            ukf_recombine(&[4.0, 4.0], &[2e15, -2e15], &[0.5, 0.5], &[0.0]).unwrap();
+        assert_eq!(mean, [0.0]);
+        assert_eq!(covariance, [16.0]);
+    }
+
+    #[test]
+    fn ukf_small_spread_preserves_large_constant_map() {
+        let (mut sigma, wm, wc) =
+            ukf_sigma_points(&[8192.0], &[1.0e-12], 1.0e-3, 2.0, 0.0).unwrap();
+        assert_eq!(sigma[1] - sigma[0], sigma[0] - sigma[2]);
+        sigma.fill(384400.0);
+        let (mean, covariance) = ukf_recombine(&sigma, &wm, &wc, &[1.0e-14]).unwrap();
+        assert_eq!(mean, [384400.0]);
+        assert_eq!(covariance, [1.0e-14]);
+    }
+
+    #[test]
     fn ukf_sigma_points_recombine_constant_map() {
         let state = vec![2.0, -1.0];
         let covariance = vec![1.0, 0.2, 0.2, 2.0];
@@ -928,6 +1101,13 @@ mod tests {
         assert!((mean[1] - state[1]).abs() < 1.0e-10);
         assert!((result[0] - covariance[0]).abs() < 1.0e-9);
         assert!((result[1] - covariance[1]).abs() < 1.0e-9);
+    }
+
+    #[test]
+    fn reject_overflow_during_forward_substitution() {
+        let factor = [1.0, 0.0, 1e100, 1.0];
+        let err = whiten_residual_blocks(&[1e300, 0.0], &factor, &[2]).unwrap_err();
+        assert!(err.contains("whitened residuals"));
     }
 
     #[test]

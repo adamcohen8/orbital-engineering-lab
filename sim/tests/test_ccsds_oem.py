@@ -58,6 +58,17 @@ def test_reference_fixture_is_import_ready_and_round_trips_semantically(tmp_path
     assert comparison["max_abs_velocity_residual_km_s"] == 0.0
 
 
+@pytest.mark.parametrize("target_frame", ["EME2000", "GCRF"])
+def test_conversion_cannot_discard_an_unresolved_frame_epoch(target_frame: str) -> None:
+    raw = REFERENCE.read_text(encoding="utf-8").replace(
+        "TIME_SYSTEM = UTC", "REF_FRAME_EPOCH = 2022-01-02T00:00:00\nTIME_SYSTEM = UTC"
+    )
+    message = parse_oem_kvn(raw)
+    assert not inspect_oem(message)["oel_import_ready"]
+    with pytest.raises(CcsdsOemError, match="REF_FRAME_EPOCH"):
+        convert_oem(message, target_frame=target_frame, target_time_system="UTC")
+
+
 def test_official_covariance_example_parses_and_round_trips_semantically() -> None:
     message = read_oem_kvn(COVARIANCE_REFERENCE)
     covariance = message.segments[0].covariances[0]
@@ -386,6 +397,72 @@ def test_malformed_inputs_fail_closed(replacement: str, match: str) -> None:
         parse_oem_kvn(text)
 
 
+@pytest.mark.parametrize("separator", ["\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"])
+def test_oem_rejects_state_hidden_in_comment(separator):
+    text = REFERENCE.read_text(encoding="utf-8")
+    row = "2026-08-29T12:00:00 7000"
+    with pytest.raises(CcsdsOemError, match="CR or LF"):
+        parse_oem_kvn(text.replace(row, f"COMMENT omit{separator}{row}"))
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n"])
+def test_oem_preserves_physical_line_endings_semantics(ending):
+    text = REFERENCE.read_text(encoding="utf-8")
+    assert parse_oem_kvn(text.replace("\n", ending)).segments == parse_oem_kvn(text).segments
+
+
+@pytest.mark.parametrize(
+    "fields", [{"comments": ("ignore\u2028CLASSIFICATION = TEST",)}, {"originator": "OEL\nCOMMENT x"}]
+)
+def test_oem_serializer_rejects_hidden_header_records(fields):
+    message = read_oem_kvn(REFERENCE)
+    with pytest.raises(CcsdsOemError, match="Multiline"):
+        serialize_oem_kvn(replace(message, header=replace(message.header, **fields)))
+
+
+def test_direct_oem_nan_state_is_not_valid_or_equivalent():
+    message = read_oem_kvn(REFERENCE)
+    segment = message.segments[0]
+    invalid = replace(segment.states[0], position_km=(np.nan, 0.0, 0.0))
+    broken = replace(message, segments=(replace(segment, states=(invalid, *segment.states[1:])),))
+    with pytest.raises(CcsdsOemError, match="finite"):
+        inspect_oem(broken)
+    for left, right in ((broken, message), (message, broken)):
+        with pytest.raises(CcsdsOemError, match="finite"):
+            compare_oem(left, right)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"position_km": (7000.0, 0.0), "velocity_km_s": (0.0, 7.5, 1.0, 42.0)},
+        {"velocity_km_s": (0.0, 7.5)},
+        {"acceleration_km_s2": (1.0, 2.0)},
+    ],
+)
+def test_direct_oem_state_components_cannot_cross_unit_boundaries(fields):
+    message = read_oem_kvn(REFERENCE)
+    segment = message.segments[0]
+    states = tuple(replace(state, **fields) for state in segment.states)
+    broken = replace(message, segments=(replace(segment, states=states),))
+
+    for operation in (inspect_oem, serialize_oem_kvn, oem_to_mission_input_packet):
+        with pytest.raises(CcsdsOemError, match="three"):
+            operation(broken)
+    with pytest.raises(CcsdsOemError, match="three"):
+        compare_oem(broken, broken)
+    with pytest.raises(CcsdsOemError, match="three"):
+        convert_oem(broken, target_frame="EME2000", target_time_system="UTC")
+
+
+def test_oem_exchange_comparison_preserves_microseconds_outside_mission_time_range():
+    text = REFERENCE.read_text(encoding="utf-8").replace("2026-08-29", "2500-08-29")
+    first = parse_oem_kvn(text.replace("12:01:00", "12:01:00.000001"))
+    second = parse_oem_kvn(text.replace("12:01:00", "12:01:00.000002"))
+
+    assert compare_oem(first, second)["failed_check_ids"] == ["segment[0].epochs"]
+
+
 def test_compare_uses_frozen_physical_tolerances() -> None:
     message = read_oem_kvn(REFERENCE)
     first = message.segments[0].states[0]
@@ -622,3 +699,18 @@ def _minimal_review_run(
                 ),
             )
     return run_dir
+
+
+def test_oem_mixed_scale_covariance_preserves_singular_velocity_block():
+    message = read_oem_kvn(REFERENCE)
+    segment = message.segments[0]
+
+    def with_cross_term(value):
+        matrix = np.diag([1e4, 1.0, 1.0, 1e-12, 1e-12, 0.0])
+        matrix[3, 4] = matrix[4, 3] = value
+        covariance = OemCovariance(epoch=segment.states[0].epoch, matrix=tuple(map(tuple, matrix)))
+        return replace(message, segments=(replace(segment, covariances=(covariance,)),))
+
+    parse_oem_kvn(serialize_oem_kvn(with_cross_term(1e-12)))
+    with pytest.raises(CcsdsOemError, match="positive semidefinite"):
+        serialize_oem_kvn(with_cross_term(4e-12))

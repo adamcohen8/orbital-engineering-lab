@@ -12,12 +12,14 @@ from sim.scale.store_catalog import (
     _upsert_current_od_solution,
 )
 from sim.scale.store_connection import (
+    _id_bindings,
     _json,
     _loads,
     _utc_stamp,
 )
 from sim.scale.store_measurements import (
     _complete_observation_invalidations_for_object,
+    _index_observation_invalidations,
     _insert_od_solution_changed_invalidation,
 )
 from sim.scale.store_models import (
@@ -45,16 +47,16 @@ def load_recent_od_solutions(
     params: list[Any] = []
     where = ""
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where = f"WHERE object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         current_where = ""
         current_params: list[Any] = []
         if object_ids:
-            placeholders = ", ".join("?" for _ in object_ids)
+            placeholders, bindings = _id_bindings(object_ids)
             current_where = f"WHERE cos.object_id IN ({placeholders})"
-            current_params.extend(object_ids)
+            current_params.extend(bindings)
         current_rows = conn.execute(
             f"""
             SELECT cos.object_id, cos.od_solution_id
@@ -135,6 +137,7 @@ def write_od_solution_records(
     current_updated = 0
     invalidations_inserted = 0
     observation_invalidations_completed = 0
+    indexed_observations = False
     with sqlite3.connect(db_path) as conn:
         conn.execute("PRAGMA foreign_keys = ON")
         for solution in solutions:
@@ -163,10 +166,15 @@ def write_od_solution_records(
                     now=now,
                 )
                 current_updated += 1
+                # Building the temporary index costs several queue scans. Only
+                # inspect the size of plain lists, never a custom iterable.
+                if current_updated == 2 and type(solutions) is list and len(solutions) >= 6:
+                    indexed_observations = _index_observation_invalidations(conn)
                 observation_invalidations_completed += _complete_observation_invalidations_for_object(
                     conn,
                     object_id=solution.object_id,
                     now=now,
+                    indexed=indexed_observations,
                 )
             invalidations_inserted += _insert_od_solution_changed_invalidation(
                 conn,

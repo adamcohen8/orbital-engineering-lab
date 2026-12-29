@@ -128,31 +128,34 @@ def _finite_disc_illumination(alpha: float, beta: float, gamma: float) -> float:
     if gamma <= 0.0:
         return 0.0 if alpha >= beta else float(max(0.0, 1.0 - (alpha * alpha) / (beta * beta)))
 
-    # The penumbra is the complement of the overlap of the apparent Earth
-    # and Sun discs. The two circular-segment terms minus the shared triangle
-    # give the overlap area; divide by the full solar-disc area for illumination.
-    denominator_earth = 2.0 * gamma * alpha
-    denominator_sun = 2.0 * gamma * beta
-    earth_angle = float(
-        np.arccos(_clip_trig_argument((gamma * gamma + alpha * alpha - beta * beta) / denominator_earth))
-    )
-    sun_angle = float(
-        np.arccos(_clip_trig_argument((gamma * gamma + beta * beta - alpha * alpha) / denominator_sun))
-    )
-    radicand = max(
-        0.0,
-        (-gamma + alpha + beta)
-        * (gamma + alpha - beta)
-        * (gamma - alpha + beta)
-        * (gamma + alpha + beta),
-    )
-    overlap = (
-        alpha * alpha * earth_angle
-        + beta * beta * sun_angle
-        - 0.5 * math.sqrt(radicand)
-    )
-    illumination = 1.0 - overlap / (float(np.pi) * beta * beta)
+    # Four times the area of the triangle of centers and a limb intersection.
+    # atan2 retains the small angles lost by acos near either contact. The
+    # visible crescent is the solar segment minus the terrestrial segment.
+    total = alpha + beta
+    diff = alpha - beta
+    area4 = math.sqrt((total - gamma) * (total + gamma) * (gamma - diff) * (gamma + diff))
+    solar = math.atan2(area4, diff * total - gamma * gamma)
+    earth = math.atan2(area4, diff * total + gamma * gamma)
+    solar_segment = solar - 0.5 * math.sin(2.0 * solar)
+    earth_segment = earth - 0.5 * math.sin(2.0 * earth)
+    illumination = (solar_segment - (alpha / beta) ** 2 * earth_segment) / math.pi
     return min(max(illumination, 0.0), 1.0)
+
+
+def _disc_separation(r: np.ndarray, sun_dir: np.ndarray) -> float:
+    # At the umbra apex the normalized dot can round to one for distinct rays.
+    x = r[1] * sun_dir[2] - r[2] * sun_dir[1]
+    y = r[2] * sun_dir[0] - r[0] * sun_dir[2]
+    z = r[0] * sun_dir[1] - r[1] * sun_dir[0]
+    return math.atan2(math.sqrt(x * x + y * y + z * z), -float(np.dot(r, sun_dir)))
+
+
+def _cylindrical_shadow(r: np.ndarray, sun: np.ndarray, sun_norm: float, radius: float) -> float:
+    """Exterior observer. Use perpendicular distance directly to avoid cancellation."""
+    if sun_norm <= 0.0 or np.dot(r, sun) >= 0.0:
+        return 1.0
+    cross = np.cross(r, sun / sun_norm)
+    return 0.0 if np.dot(cross, cross) < radius * radius else 1.0
 
 
 def srp_shadow_factor(
@@ -186,13 +189,7 @@ def srp_shadow_factor(
     sun_norm = float(geometry["sun_pos_norm_km"])
 
     if model in ("cylindrical", "cylinder"):
-        if sun_norm <= 0.0:
-            return 1.0
-        r_sc_along_sun = float(np.dot(r_sc, r_sun / sun_norm))
-        if r_sc_along_sun >= 0.0:
-            return 1.0
-        cross_track2 = max(0.0, float(np.dot(r_sc, r_sc)) - r_sc_along_sun * r_sc_along_sun)
-        return 0.0 if cross_track2 < earth_radius_km * earth_radius_km else 1.0
+        return _cylindrical_shadow(r_sc, r_sun, sun_norm, earth_radius_km)
 
     earth_ratio = earth_radius_km / r_norm
     r_fixed = None
@@ -220,7 +217,7 @@ def srp_shadow_factor(
     else:
         alpha = float(np.arcsin(_clip_trig_argument(earth_ratio)))
     beta = float(np.arcsin(_clip_trig_argument(sun_ratio)))
-    gamma = float(np.arccos(_clip_trig_argument(cos_gamma)))
+    gamma = _disc_separation(r_sc, u_sun)
     return _finite_disc_illumination(alpha, beta, gamma)
 
 

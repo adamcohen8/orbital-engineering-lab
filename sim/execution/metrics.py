@@ -35,8 +35,8 @@ def _finite_range_km(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 
 
 def _candidate_truth_pairs(tb: dict[str, Any], primary_pair: tuple[str, str] | None = None) -> list[tuple[str, str]]:
-    if primary_pair is not None and primary_pair[0] in tb and primary_pair[1] in tb:
-        return [primary_pair]
+    if primary_pair is not None:
+        return [primary_pair] if primary_pair[0] in tb and primary_pair[1] in tb else []
     if "chaser" in tb and "target" in tb:
         return [("chaser", "target")]
     object_ids = sorted(str(key) for key in tb.keys())
@@ -54,14 +54,88 @@ def _primary_pair_from_payload(run_output: dict[str, Any]) -> tuple[str, str] | 
     return None
 
 
+def _state_frame(run_output: dict[str, Any], object_id: str) -> str:
+    frames = run_output.get("object_state_frames") or {}
+    summary = run_output.get("summary") or {}
+    propagation = run_output.get("object_propagation") or summary.get("object_propagation") or {}
+    frame = frames.get(object_id, (propagation.get(object_id) or {}).get("state_history_frame", "eci"))
+    return str(frame).strip().lower()
+
+
+def _comparable_pairs(run_output: dict[str, Any], tb: dict[str, Any]) -> list[tuple[str, str]]:
+    pairs = _candidate_truth_pairs(tb, _primary_pair_from_payload(run_output))
+    return [(a, b) for a, b in pairs if _state_frame(run_output, a) == _state_frame(run_output, b)]
+
+
+def _can_group_frames(run_output: dict[str, Any], tb: dict[str, Any]) -> bool:
+    # Resolve frames once only for ordinary serialized histories. Custom
+    # mappings or coercions may have observable behavior on repeated access.
+    if len(tb) < 3 or type(run_output) is not dict or ("chaser" in tb and "target" in tb):
+        return False
+    summary = run_output.get("summary", {})
+    if type(summary) is not dict or "primary_object_pair" in summary:
+        return False
+    frames = run_output.get("object_state_frames", {})
+    propagation = run_output.get("object_propagation", {})
+    if type(frames) is not dict or type(propagation) is not dict:
+        return False
+    propagation = propagation or summary.get("object_propagation", {})
+    return (
+        type(propagation) is dict
+        and all(type(key) is str for key in tb)
+        and all(type(frame) is str for frame in frames.values())
+        and all(
+            type(meta) is dict and type(meta.get("state_history_frame", "eci")) is str
+            for meta in propagation.values()
+        )
+    )
+
+
+def _first_comparable_pair(run_output: dict[str, Any], tb: dict[str, Any]) -> tuple[str, str] | None:
+    if not _can_group_frames(run_output, tb):
+        return next(iter(_comparable_pairs(run_output, tb)), None)
+
+    # The original nested loop visits pairs in lexicographic order. Each
+    # frame's earliest pair starts with its first ID. A later match can
+    # still have an earlier first ID, so consider every frame.
+    first: dict[str, str] = {}
+    best = None
+    for oid in sorted(tb):
+        frame = _state_frame(run_output, oid)
+        if frame not in first:
+            first[frame] = oid
+        elif best is None or first[frame] < best[0]:
+            best = (first[frame], oid)
+    return best
+
+
+_CLOSEST_APPROACH_CACHE_BYTES = 4 * 1024 * 1024
+
+
 def closest_approach_from_run_payload(run_output: dict[str, Any]) -> float:
     closest_approach_km = float("nan")
     try:
         tb = dict(run_output.get("truth_by_object", {}) or {})
         pair_mins: list[float] = []
-        for a_id, b_id in _candidate_truth_pairs(tb, _primary_pair_from_payload(run_output)):
-            a = np.array(tb.get(a_id, []), dtype=float)
-            b = np.array(tb.get(b_id, []), dtype=float)
+        # A serialized history may participate in many pairs. Convert on
+        # first use and bound the extra arrays kept beyond the current pair.
+        histories: dict[str, np.ndarray] = {}
+        remaining = _CLOSEST_APPROACH_CACHE_BYTES
+
+        def history(object_id: str) -> np.ndarray:
+            nonlocal remaining
+            if object_id in histories:
+                return histories[object_id]
+            raw = tb.get(object_id, [])
+            array = np.array(raw, dtype=float)
+            if type(raw) is list and 0 < array.nbytes <= remaining:
+                histories[object_id] = array
+                remaining -= array.nbytes
+            return array
+
+        for a_id, b_id in _comparable_pairs(run_output, tb):
+            a = history(a_id)
+            b = history(b_id)
             if a.ndim != 2 or b.ndim != 2 or a.shape[0] == 0 or b.shape[0] == 0:
                 continue
             finite = _finite_range_km(a, b)
@@ -77,10 +151,10 @@ def closest_approach_from_run_payload(run_output: dict[str, Any]) -> float:
 def relative_motion_summary_from_run_payload(run_output: dict[str, Any]) -> dict[str, Any]:
     try:
         tb = dict(run_output.get("truth_by_object", {}) or {})
-        pairs = _candidate_truth_pairs(tb, _primary_pair_from_payload(run_output))
-        if not pairs:
+        pair = _first_comparable_pair(run_output, tb)
+        if pair is None:
             return {}
-        a_id, b_id = pairs[0]
+        a_id, b_id = pair
         a = np.array(tb.get(a_id, []), dtype=float)
         b = np.array(tb.get(b_id, []), dtype=float)
         if a.ndim != 2 or b.ndim != 2 or a.shape[0] == 0 or b.shape[0] == 0:
@@ -118,10 +192,10 @@ def relative_range_series_from_run_payload(run_output: dict[str, Any]) -> dict[s
     try:
         tb = dict(run_output.get("truth_by_object", {}) or {})
         t_s = np.array(run_output.get("time_s", []), dtype=float).reshape(-1)
-        pairs = _candidate_truth_pairs(tb, _primary_pair_from_payload(run_output))
-        if t_s.ndim != 1 or t_s.size == 0 or not pairs:
+        pair = _first_comparable_pair(run_output, tb)
+        if t_s.ndim != 1 or t_s.size == 0 or pair is None:
             return None
-        a_id, b_id = pairs[0]
+        a_id, b_id = pair
         a = np.array(tb.get(a_id, []), dtype=float)
         b = np.array(tb.get(b_id, []), dtype=float)
         if a.ndim != 2 or b.ndim != 2 or a.shape[0] == 0 or b.shape[0] == 0:
@@ -225,6 +299,17 @@ def normalize_study_metric_specs(raw_metrics: list[Any] | tuple[Any, ...] | None
                 continue
             name = str(raw.get("name", "") or "").strip() or _metric_name_from_path(path)
             specs.append({"name": name, "path": path})
+
+    # Reports key results by name, including names introduced by presets.
+    paths_by_name: dict[str, str] = {}
+    for spec in specs:
+        name, path = spec["name"], spec["path"]
+        previous = paths_by_name.setdefault(name, path)
+        if previous != path:
+            raise ValueError(
+                f"analysis.metrics uses name {name!r} for both {previous!r} and {path!r}. "
+                "Give distinct metric paths different names."
+            )
     return specs
 
 
@@ -281,7 +366,9 @@ def extract_study_metric(run_output: dict[str, Any], metric_path: str) -> Any:
         value = summary.get(path.removeprefix("derived."))
         return float(value) if isinstance(value, (int, float, np.integer, np.floating)) and np.isfinite(value) else None
     if path == "derived.attitude_guardrail_events":
-        guardrail_map = dict(dict(run_output.get("summary", {}) or {}).get("attitude_guardrail_stats", {}) or {})
+        guardrail_map = (run_output.get("summary") or {}).get("attitude_guardrail_stats")
+        if not isinstance(guardrail_map, dict):
+            return None
         return int(sum(int(v) for v in guardrail_map.values())) if guardrail_map else 0
     if path.startswith("derived.reentry_"):
         reentry_map = {
@@ -299,16 +386,21 @@ def extract_study_metric(run_output: dict[str, Any], metric_path: str) -> Any:
             return None
         return float(np.min(arr) if mode == "min" else np.max(arr))
     if path == "derived.ground_access_total_windows":
-        access_summary = dict(dict(run_output.get("summary", {}) or {}).get("ground_station_access_summary", {}) or {})
+        access_summary = (run_output.get("summary") or {}).get("ground_station_access_summary")
+        if not isinstance(access_summary, dict):
+            return None
         values: list[Any] = []
         for station_summary in access_summary.values():
             station_map = dict(station_summary or {})
             for object_summary in station_map.values():
                 obj = dict(object_summary or {})
                 values.append(obj.get("access_window_count", obj.get("access_samples")))
-        return int(np.sum(_numeric_values(values))) if values else 0
+        numeric = _numeric_values(values)
+        return int(np.sum(numeric)) if numeric.size == len(values) else None
     if path == "derived.ground_access_total_duration_s":
-        access_summary = dict(dict(run_output.get("summary", {}) or {}).get("ground_station_access_summary", {}) or {})
+        access_summary = (run_output.get("summary") or {}).get("ground_station_access_summary")
+        if not isinstance(access_summary, dict):
+            return None
         values = []
         for station_summary in access_summary.values():
             station_map = dict(station_summary or {})
@@ -316,10 +408,15 @@ def extract_study_metric(run_output: dict[str, Any], metric_path: str) -> Any:
                 obj = dict(object_summary or {})
                 values.append(obj.get("total_access_duration_s", obj.get("access_duration_s")))
         numeric = _numeric_values(values)
-        return float(np.sum(numeric)) if numeric.size else 0.0
+        return float(np.sum(numeric)) if numeric.size == len(values) else None
     if path in {"derived.final_altitude_km_min", "derived.final_altitude_km_max"}:
         values: list[float] = []
-        for hist in dict(run_output.get("truth_by_object", {}) or {}).values():
+        # The Earth radius below only applies to geocentric histories.
+        if (run_output.get("summary") or {}).get("central_body", "earth") != "earth":
+            return None
+        for object_id, hist in dict(run_output.get("truth_by_object", {}) or {}).items():
+            if _state_frame(run_output, object_id) != "eci":
+                return None
             arr = np.array(hist, dtype=float)
             if arr.ndim == 2 and arr.shape[0] > 0 and arr.shape[1] >= 3:
                 r_km = float(np.linalg.norm(arr[-1, :3]))

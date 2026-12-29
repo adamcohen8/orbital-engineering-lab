@@ -14,6 +14,16 @@ from sim.estimation.optical_recovery_exercise import (
 )
 
 
+def test_public_optical_noise_controls_declared_covariance():
+    packet = synthetic_public_packet(noise_arcsec=60.0)
+    for row in packet["observations"]:
+        covariance = row["angular_covariance_deg2"]
+        assert covariance[0] == pytest.approx([(60 / 3600) ** 2, 0.0])
+        assert covariance[1] == pytest.approx([0.0, (60 / 3600) ** 2])
+    with pytest.raises(ValueError, match="sigmas"):
+        synthetic_public_packet(noise_arcsec=-1.0)
+
+
 def test_public_exercise_retains_ambiguous_pair_and_lower_bound(tmp_path):
     result = run_public_exercise(tmp_path)
     encounter = result["cases"][0]
@@ -33,6 +43,45 @@ def test_public_exercise_retains_ambiguous_pair_and_lower_bound(tmp_path):
         for region in candidate["uncertainty_regions"]
     )
     json.dumps(result, allow_nan=False)
+
+
+def test_weak_optical_direction_retains_uncertainty_and_null_directions_have_no_covariance():
+    import numpy as np
+
+    from sim.estimation.optical_recovery_exercise import _information_covariance
+
+    rows = synthetic_public_packet()["observations"]
+    candidate = {"state_eci_km_s": [6678.137, 0.0, 0.0, 0.0, 7.727, 0.20], "epoch_time_s": 0.0}
+    covariance = _information_covariance(candidate, rows[:4])
+    # At the first epoch the target lies 300 km along the observer's x axis.
+    # Four directions constrain range much less tightly than transverse position.
+    assert covariance[0, 0] > covariance[1, 1]
+    np.linalg.cholesky(covariance)
+    assert _information_covariance(candidate, rows[:3]) is None
+
+
+def test_unresolved_fit_retains_predictions_without_reporting_ellipses(tmp_path, monkeypatch):
+    from sim.estimation import optical_recovery_exercise as exercise
+
+    packet = synthetic_public_packet()
+    candidate = dict(
+        hypothesis_id="truth",
+        state_eci_km_s=[6678.137, 0.0, 0.0, 0.0, 7.727, 0.20],
+        epoch_time_s=0.0,
+        eligible=True,
+        fit_metrics=dict(status="evaluated", normalized_rms=0.0, angular_rms_arcsec=0.0),
+    )
+    monkeypatch.setattr(
+        exercise,
+        "run_angles_only_iod",
+        lambda *args, **kwargs: dict(status="unique_solution", hypotheses=[candidate]),
+    )
+    report = assess_optical_recovery(packet, output_dir=tmp_path, fit_observation_count=3)
+    retained = report["candidates"][0]
+    assert len(retained["holdout_predictions"]) == 3
+    assert retained["uncertainty_regions"] == []
+    assert retained["state_covariance"] is None
+    assert retained["covariance_status"] == "rank_deficient_fit"
 
 
 def test_holdout_mutation_cannot_change_fit_candidates(tmp_path):
@@ -78,6 +127,28 @@ def test_historical_label_does_not_claim_real_observations(tmp_path):
     assert "real mission" not in result["claim_boundary"]
 
 
+@pytest.mark.parametrize("option", ["max_hypotheses_to_refine", "max_refinement_nfev"])
+@pytest.mark.parametrize("value", [1.5, True])
+def test_optical_recovery_preserves_iod_budget_validation(tmp_path, option, value):
+    output = tmp_path / "invalid"
+    with pytest.raises(ValueError, match=option):
+        assess_optical_recovery(
+            synthetic_public_packet(), output_dir=output, fit_observation_count=3, **{option: value},
+        )
+    assert not output.exists()
+
+
+def test_recovery_rejects_invalid_optical_selection(tmp_path):
+    packet = synthetic_public_packet()
+    with pytest.raises(ValueError, match="fit_observation_count"):
+        assess_optical_recovery(packet, output_dir=tmp_path, fit_observation_count=3.5)
+    with pytest.raises(ValueError, match="frame"):
+        assess_optical_recovery({**packet, "frame": "TEME"}, output_dir=tmp_path, fit_observation_count=3)
+    packet["observations"][-1]["partition"] = "excluded"
+    with pytest.raises(ValueError, match="excluded"):
+        assess_optical_recovery(packet, output_dir=tmp_path, fit_observation_count=3)
+
+
 def test_fit_only_selection_receives_no_future_rows(tmp_path, monkeypatch):
     from sim.estimation import optical_recovery_exercise as exercise
 
@@ -87,13 +158,17 @@ def test_fit_only_selection_receives_no_future_rows(tmp_path, monkeypatch):
         original(packet, output_dir=tmp_path, fit_observation_count=3, fit_only=True)
 
     def audited(selection, **kwargs):
-        assert len(selection["observations"]) == 3
+        assert len(selection["observations"]) == selection["measurement_count"] == 3
+        assert selection["arc_length_s"] == 400.0
         assert kwargs["fit_only"] is True
+        assert kwargs["max_hypotheses_to_refine"] == 2
         report = original(selection, **kwargs)
         assert report["observation_partition"]["holdout_count"] == 0
         assert all(h["holdout_metrics"]["count"] == 0 for h in report["hypotheses"])
         return report
 
     monkeypatch.setattr(exercise, "run_angles_only_iod", audited)
-    result = assess_optical_recovery(packet, output_dir=tmp_path, fit_observation_count=3)
+    result = assess_optical_recovery(
+        packet, output_dir=tmp_path, fit_observation_count=3, max_hypotheses_to_refine=2,
+    )
     assert result["candidates"][0]["holdout_metrics"]["count"] == 3

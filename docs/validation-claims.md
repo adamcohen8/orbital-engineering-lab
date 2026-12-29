@@ -52,13 +52,17 @@ focused replay before it inherits a claim:
 
 - frame/time external evidence covers the retained epoch, state, EOP inputs,
   and stated residual envelopes; routine replay recomputes retained Orekit
-  residuals against the current implementation;
+  residuals against the current implementation. Separate ERFA and SOFA
+  examples cover additional epochs and leap boundaries. Some transforms
+  share ERFA primitives with the reference.
 - OEM and OPM/OMM external cross-reads cover only the metadata, selected state,
   covariance, maneuver-count, and mean-element fields enumerated by their
-  retained reports; other supported fields have OEL-only contract/round-trip coverage;
-- orbit-lifetime evidence combines analytic checks, deterministic authoritative
-  replay, and fixed-state external component diagnostics, but has no independent
-  end-to-end propagated-lifetime reference; and
+  retained reports. Separate CCSDS Annex G checks cover OMM covariance,
+  drag and derivative fields and OPM maneuver units.
+- [orbit-lifetime checks](orbit-lifetime.md) compare ONP with independent
+  Orekit 13.1.7 propagation for one initial orbit, two synthetic exponential
+  decay cases and a low-density control. They check states and threshold
+  times. They do not validate real density histories or predict reentry dates.
 - study-lifecycle evidence validates content identity, citation binding and
   declared comparisons against retained quantities. [Local study execution](study-execution.md)
   can separately recompute domain summaries and compare their digests.

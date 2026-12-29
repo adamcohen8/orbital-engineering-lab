@@ -1,4 +1,5 @@
 # ruff: noqa: F401,F403,F405,I001
+from .operator import DELTA_V_BUDGET_TOLERANCE_M_S
 from .runner_common import *
 from .runner_models import *
 from .runner_config import *
@@ -30,10 +31,12 @@ def _mission_metrics(config: RPOTrainingConfig, score: Any) -> tuple[str, ...]:
             ratio = remain / max(float(config.max_time_s), 1.0e-9)
             metrics.append(f"{_status_tag(remain > 0.0, ratio > 0.2)} Time {remain:4.0f}s")
     if config.max_delta_v_m_s is not None:
-        remain = max(float(config.max_delta_v_m_s) - float(getattr(score, "approximate_delta_v_m_s", 0.0)), 0.0)
+        used = float(getattr(score, "approximate_delta_v_m_s", 0.0))
+        remain = max(float(config.max_delta_v_m_s) - used, 0.0)
+        within_budget = used <= float(config.max_delta_v_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
         ratio = remain / max(float(config.max_delta_v_m_s), 1.0e-9)
         if config.fail_on_delta_v_budget:
-            tag = _status_tag(remain > 0.0, ratio > 0.2)
+            tag = _status_tag(within_budget, ratio > 0.2)
         else:
             tag = "OK"
         suffix = " Coast" if not config.fail_on_delta_v_budget and remain <= 0.0 else ""
@@ -42,9 +45,11 @@ def _mission_metrics(config: RPOTrainingConfig, score: Any) -> tuple[str, ...]:
         used = float(getattr(score, "approximate_delta_v_m_s", 0.0))
         metrics.append(f"INFO dV Used {format_speed_m_s(used)}")
     if config.max_target_delta_v_m_s is not None:
-        remain = max(float(config.max_target_delta_v_m_s) - float(getattr(score, "target_delta_v_m_s", 0.0)), 0.0)
+        used = float(getattr(score, "target_delta_v_m_s", 0.0))
+        remain = max(float(config.max_target_delta_v_m_s) - used, 0.0)
+        within_budget = used <= float(config.max_target_delta_v_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
         ratio = remain / max(float(config.max_target_delta_v_m_s), 1.0e-9)
-        tag = "OK" if config.coast_target_after_delta_v_budget else _status_tag(remain > 0.0, ratio > 0.2)
+        tag = "OK" if config.coast_target_after_delta_v_budget else _status_tag(within_budget, ratio > 0.2)
         suffix = " Coast" if config.coast_target_after_delta_v_budget and remain <= 0.0 else ""
         metrics.append(f"{tag} Target dV {format_speed_m_s(remain)}{suffix}")
     if config.max_target_reference_range_km is not None:
@@ -205,10 +210,12 @@ def _mission_checklist(config: RPOTrainingConfig, score: Any) -> tuple[str, ...]
         checklist.append(f"{'OK' if clear else 'FAIL'} Keepout clear")
     if config.max_delta_v_m_s is not None and config.fail_on_delta_v_budget:
         used = float(getattr(score, "approximate_delta_v_m_s", 0.0))
-        checklist.append(f"{'OK' if used <= float(config.max_delta_v_m_s) else 'FAIL'} Chaser dV")
+        within_budget = used <= float(config.max_delta_v_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
+        checklist.append(f"{'OK' if within_budget else 'FAIL'} Chaser dV")
     if config.max_target_delta_v_m_s is not None and not config.coast_target_after_delta_v_budget:
         used = float(getattr(score, "target_delta_v_m_s", 0.0))
-        checklist.append(f"{'OK' if used <= float(config.max_target_delta_v_m_s) else 'FAIL'} Target dV")
+        within_budget = used <= float(config.max_target_delta_v_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
+        checklist.append(f"{'OK' if within_budget else 'FAIL'} Target dV")
     if config.max_target_reference_range_km is not None:
         clear = not bool(getattr(score, "target_reference_range_violation", False))
         checklist.append(f"{'OK' if clear else 'FAIL'} Mission capable")

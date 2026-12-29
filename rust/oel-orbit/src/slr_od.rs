@@ -30,6 +30,9 @@ fn rotate(m: &[f64; 9], v: [f64; 3], transpose: bool) -> [f64; 3] {
 struct Observation {
     time: f64,
     jd: f64,
+    // Station epoch = scalar UTC Julian date plus this residual in seconds.
+    // The satellite schedule already uses precise elapsed seconds.
+    epoch_offset_s: f64,
     event: u8,
     station: [f64; 3],
     enu: [f64; 9],
@@ -69,9 +72,10 @@ impl Media {
         let site = 1. - 0.00266 * (2. * lat).cos() - 2.8e-7 * height;
         let zenith = 0.002416579 * p * hydro_disp / site
             + 1.0e-6 * (5.316 * wet_disp - 3.759 * hydro_disp) * vapor / site;
+        // FCULa, Mendes et al. (2002) Table 1 and IERS Table 9.1.
         let coeffs = [
             [12100.8e-7, 1729.5e-9, 319.1e-7, -1847.8e-11],
-            [30496.5e-7, 234.4e-8, -103.5e-6, -185.6e-10],
+            [30496.5e-7, 234.6e-8, -103.5e-6, -185.6e-10],
             [6877.7e-5, 197.2e-7, -345.8e-5, 106.0e-9],
         ];
         let x = [1., tc, lat.cos(), height];
@@ -153,7 +157,13 @@ impl Geometry<'_, '_> {
         }
         let midnight = (self.obs.jd - 0.5).floor() + 0.5;
         let rot = if self.relative {
-            rotation(self.py, self.frame, self.frames, self.obs.jd, jd)?
+            rotation(
+                self.py,
+                self.frame,
+                self.frames,
+                self.obs.jd,
+                jd + self.obs.epoch_offset_s,
+            )?
         } else {
             rotation(self.py, self.frame, self.frames, jd, midnight)?
         };
@@ -182,6 +192,13 @@ impl Geometry<'_, '_> {
         let (tx, bounce, rx, out, inn);
         let epoch = if self.relative { 0. } else { self.obs.jd };
         let unit = if self.relative { 1. } else { DAY };
+        // Absolute JD rounding can alternate between adjacent bounce epochs.
+        // Both timing modes must reject an unconverged leg.
+        let convergence_error = if self.relative {
+            "SLR relative light-time iteration did not converge"
+        } else {
+            "SLR light-time iteration did not converge"
+        };
         let mut converged;
         if self.obs.event == 2 {
             tx = epoch;
@@ -196,8 +213,8 @@ impl Geometry<'_, '_> {
                     break;
                 }
             }
-            if self.relative && !converged {
-                return Err(error("SLR relative light-time iteration did not converge"));
+            if !converged {
+                return Err(error(convergence_error));
             }
             out = tau;
             bounce = tx + out / unit;
@@ -211,8 +228,8 @@ impl Geometry<'_, '_> {
                     break;
                 }
             }
-            if self.relative && !converged {
-                return Err(error("SLR relative light-time iteration did not converge"));
+            if !converged {
+                return Err(error(convergence_error));
             }
             inn = tau;
             rx = bounce + inn / unit;
@@ -229,8 +246,8 @@ impl Geometry<'_, '_> {
                     break;
                 }
             }
-            if self.relative && !converged {
-                return Err(error("SLR relative light-time iteration did not converge"));
+            if !converged {
+                return Err(error(convergence_error));
             }
             inn = tau;
             bounce = rx - inn / unit;
@@ -244,8 +261,8 @@ impl Geometry<'_, '_> {
                     break;
                 }
             }
-            if self.relative && !converged {
-                return Err(error("SLR relative light-time iteration did not converge"));
+            if !converged {
+                return Err(error(convergence_error));
             }
             out = tau;
             tx = bounce - out / unit;
@@ -262,8 +279,8 @@ impl Geometry<'_, '_> {
                     break;
                 }
             }
-            if self.relative && !converged {
-                return Err(error("SLR relative light-time iteration did not converge"));
+            if !converged {
+                return Err(error(convergence_error));
             }
             out = tau;
             tx = bounce - out / unit;
@@ -277,11 +294,16 @@ impl Geometry<'_, '_> {
                     break;
                 }
             }
-            if self.relative && !converged {
-                return Err(error("SLR relative light-time iteration did not converge"));
+            if !converged {
+                return Err(error(convergence_error));
             }
             inn = tau;
             rx = bounce + inn / unit;
+        }
+        if (out - self.distance(bounce, tx)?).abs() > 1.0e-13
+            || (inn - self.distance(bounce, rx)?).abs() > 1.0e-13
+        {
+            return Err(error(convergence_error));
         }
         let mut delay = 0.;
         let mut elevations = [0.; 2];
@@ -290,7 +312,13 @@ impl Geometry<'_, '_> {
             let mut delays = [0.; 2];
             for (i, jd) in [tx, rx].into_iter().enumerate() {
                 let rot = if self.relative {
-                    rotation(self.py, self.frame, self.frames, self.obs.jd, jd)?
+                    rotation(
+                        self.py,
+                        self.frame,
+                        self.frames,
+                        self.obs.jd,
+                        jd + self.obs.epoch_offset_s,
+                    )?
                 } else {
                     rotation(
                         self.py,
@@ -322,17 +350,17 @@ impl Geometry<'_, '_> {
         Ok([
             range,
             if self.relative {
-                self.obs.jd + tx / DAY
+                self.obs.jd + (tx + self.obs.epoch_offset_s) / DAY
             } else {
                 tx
             },
             if self.relative {
-                self.obs.jd + bounce / DAY
+                self.obs.jd + (bounce + self.obs.epoch_offset_s) / DAY
             } else {
                 bounce
             },
             if self.relative {
-                self.obs.jd + rx / DAY
+                self.obs.jd + (rx + self.obs.epoch_offset_s) / DAY
             } else {
                 rx
             },
@@ -460,13 +488,14 @@ impl SlrContext {
 #[pymethods]
 impl SlrContext {
     #[new]
-    #[pyo3(signature=(rows, initial_time_s, maximum_step_s, relative_light_time=false, earth_shapiro_mu_km3_s2=0.0))]
+    #[pyo3(signature=(rows, initial_time_s, maximum_step_s, relative_light_time=false, earth_shapiro_mu_km3_s2=0.0, epoch_offsets_s=None))]
     fn new(
         rows: &[u8],
         initial_time_s: f64,
         maximum_step_s: f64,
         relative_light_time: bool,
         earth_shapiro_mu_km3_s2: f64,
+        epoch_offsets_s: Option<Vec<f64>>,
     ) -> PyResult<Self> {
         if !earth_shapiro_mu_km3_s2.is_finite()
             || earth_shapiro_mu_km3_s2 < 0.
@@ -487,11 +516,21 @@ impl SlrContext {
         {
             return Err(error("Invalid bounded SLR observation context"));
         }
+        let offsets = epoch_offsets_s.unwrap_or_else(|| vec![0.; flat.len() / ROW]);
+        if offsets.len() != flat.len() / ROW
+            || offsets
+                .iter()
+                .any(|s| !s.is_finite() || (!relative_light_time && *s != 0.))
+        {
+            return Err(error(
+                "SLR epoch offsets require one finite value per row and relative light time",
+            ));
+        }
         let mut result = Vec::new();
         let mut starts = Vec::new();
         let mut previous = initial_time_s;
         let mut total_steps = 0usize;
-        for r in flat.chunks_exact(ROW) {
+        for (r, epoch_offset_s) in flat.chunks_exact(ROW).zip(offsets) {
             if r[0] < previous
                 || (!result.is_empty() && r[0] == previous)
                 || ![0., 1., 2.].contains(&r[2])
@@ -512,6 +551,7 @@ impl SlrContext {
             result.push(Observation {
                 time: r[0],
                 jd: r[1],
+                epoch_offset_s,
                 event: r[2] as u8,
                 station: r[3..6].try_into().unwrap(),
                 enu: r[8..17].try_into().unwrap(),
@@ -623,6 +663,7 @@ impl SlrContext {
 }
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<SlrContext>()?;
+    module.add("SLR_EPOCH_OFFSETS_VERSION", 1)?;
     module.add("SLR_EARTH_SHAPIRO_VERSION", 1)?;
     module.add("SLR_RELATIVE_LIGHT_TIME_SUPPORTED", true)
 }

@@ -217,7 +217,7 @@ def animate_multi_rectangular_prism_ric_curv(
         ax.set_title(f"Target-Centered Curvilinear RIC Prism Animation (t={t_loc[k]:.1f}s)")
         return artists
 
-    dt = float(np.median(np.diff(t_loc))) if t_loc.size > 1 else 1.0
+    dt = float(np.median(np.diff(t_loc[frame_ids]))) if frame_ids.size > 1 else 1.0
     interval_ms = 1000.0 * dt / max(speed_multiple, 1e-6)
     ani = animation.FuncAnimation(fig, update, frames=int(frame_ids.size), interval=interval_ms, blit=False)
 
@@ -362,7 +362,7 @@ def animate_side_by_side_rectangular_prism_ric_attitude(
         fig.suptitle(f"Side-by-Side Local RIC Attitude Animation (t={t_loc[k]:.1f}s)")
         return [poly_left, poly_right]
 
-    dt = float(np.median(np.diff(t_loc))) if t_loc.size > 1 else 1.0
+    dt = float(np.median(np.diff(t_loc[frame_ids]))) if frame_ids.size > 1 else 1.0
     interval_ms = 1000.0 * dt / max(speed_multiple, 1e-6)
     ani = animation.FuncAnimation(fig, update, frames=int(frame_ids.size), interval=interval_ms, blit=False)
 

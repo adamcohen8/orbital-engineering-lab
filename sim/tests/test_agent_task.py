@@ -4,6 +4,7 @@ import hashlib
 import json
 import subprocess
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -271,6 +272,30 @@ def test_agent_task_ogp_sgp4_recipe_packages_provenance_state_and_plot(tmp_path:
     assert payload["plots"][0]["status"] == "ok"
     assert Path(payload["plots"][0]["path"]).is_file()
     assert payload["evidence_summary"]["ready_to_cite"] is True
+
+
+def test_agent_inspection_retains_reopenable_capsule_path(tmp_path: Path) -> None:
+    import sqlite3
+    from contextlib import closing
+
+    from sim.review.evidence_capsule import create_evidence_capsule
+    from sim.security.input_reads import secure_read_primitives_available
+
+    if not secure_read_primitives_available():
+        pytest.skip("Creating a capsule requires descriptor-bound reads.")
+    database = tmp_path.resolve() / "review" / "run.sqlite"
+    database.parent.mkdir()
+    with closing(sqlite3.connect(database)) as conn:
+        conn.executescript("CREATE TABLE run_metadata (scenario_name TEXT); INSERT INTO run_metadata VALUES ('demo');")
+    create_evidence_capsule(database, remove_original=True)
+
+    packet = inspect_output(tmp_path.resolve(), query_names=("run_metadata",))
+    assert packet["status"] == "completed"
+    saved = json.loads(Path(packet["packet_path"]).read_text(encoding="utf-8"))
+    assert saved["review"]["db_path"] == str(database)
+    with agent_task_runner.ReviewWorkspace.open(saved["review"]["db_path"]) as workspace:
+        assert workspace.query("SELECT scenario_name FROM run_metadata").rows == [{"scenario_name": "demo"}]
+    assert not database.exists()
 
 
 def test_agent_task_inspects_completed_run_and_creates_plot(tmp_path: Path) -> None:
@@ -791,6 +816,36 @@ def test_plot_summary_flags_failed_missing_and_truncated_plots() -> None:
     }
 
 
+def test_evidence_packet_preserves_order_types_and_independent_copies() -> None:
+    row = {"time_s": -0.0, "iteration": 3, "value": None, "id": "α", "active": True}
+    query = {"columns": tuple(row), "rows": [row, row]}
+    packet = EvidencePacket("example", "completed", "now", review={"queries": [query]})
+    result = packet.to_dict()
+    assert json.dumps(result) == json.dumps(asdict(packet))
+    copied = result["review"]["queries"][0]
+    assert type(copied["columns"]) is tuple
+    copied["rows"][0]["time_s"] = 10
+    assert copied["rows"][1]["time_s"] == row["time_s"] == 0
+    copied["rows"].clear()
+    assert len(query["rows"]) == 2
+
+
+def test_evidence_packet_retains_asdict_behavior_for_extended_data() -> None:
+    class Label(str):
+        pass
+
+    label = Label("object")
+    label.details = ["example"]
+    nested = EvidencePacket("nested", "partial", "now")
+    packet = EvidencePacket("outer", "partial", "now", run={"label": label, "nested": nested})
+    result = packet.to_dict()
+    assert result == asdict(packet)
+    assert type(result["run"]["nested"]) is dict
+    assert type(result["run"]["label"]) is Label
+    result["run"]["label"].details.clear()
+    assert label.details == ["example"]
+
+
 def test_packet_evidence_summary_flags_incomplete_components() -> None:
     packet = EvidencePacket(
         task_id="summary",
@@ -824,6 +879,82 @@ def test_packet_evidence_summary_flags_incomplete_components() -> None:
             "failure_hints_present",
         ],
     }
+
+
+def test_agent_task_discovery_defers_runner_and_plotting() -> None:
+    # The surrounding test process already uses the execution APIs.
+    script = """
+import sys
+import sim.agent_task as tasks
+import sim.agent_task.__main__ as cli
+
+for args in (["list", "--json"], ["semantics", "--json"]):
+    if cli.main(args) != 0:
+        raise RuntimeError(args)
+if "sim.agent_task.runner" in sys.modules or "sim.review.plotting" in sys.modules:
+    raise RuntimeError("Registry lookup imported execution or rendering")
+if cli.main(["list", "--plots", "--json"]) != 0 or "sim.agent_task.runner" in sys.modules:
+    raise RuntimeError("Plot registry lookup imported execution")
+
+# An owner override after the CLI import must not rebind either facade.
+original = tasks.runner.inspect_output
+tasks.runner.inspect_output = object()
+if tasks.inspect_output is not original or cli.inspect_output is not original:
+    raise RuntimeError("Late override changed an imported alias")
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script], cwd=ROOT, text=True, capture_output=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    payloads = [
+        {"items": [item.to_dict() for item in list_recipes()]},
+        {"metrics": [item.to_dict() for item in list_semantic_metrics()]},
+        {"items": [item.to_dict() for item in list_plot_recipes()]},
+    ]
+    assert proc.stdout == "".join(json.dumps(payload, indent=2) + "\n" for payload in payloads)
+
+
+def test_agent_task_cli_preserves_existing_overrides_and_star_import() -> None:
+    script = """
+from sim import agent_task as tasks
+
+original = tasks.runner.run_recipe
+patched = object()
+tasks.runner.run_recipe = patched
+tasks.create_plot = object()
+
+from sim.agent_task.__main__ import *
+
+if run_recipe is not patched or tasks.run_recipe is not original:
+    raise RuntimeError("Pre-import owner override not captured by the CLI alone")
+if create_plot is not tasks.runner.create_plot:
+    raise RuntimeError("CLI captured a package override")
+print(",".join(name for name in globals() if not name.startswith("_")))
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", script], cwd=ROOT, text=True, capture_output=True, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == (
+        "tasks,original,patched,annotations,argparse,contextlib,json,sys,Path,Any,"
+        "get_plot_recipe,list_plot_recipes,get_recipe,list_recipes,"
+        "compare_configs,create_plot,inspect_output,run_recipe,get_semantic_metric,list_semantic_metrics,main"
+    )
+
+
+def test_agent_task_lazy_exports_retain_identity() -> None:
+    import sim.agent_task as tasks
+    import sim.agent_task.__main__ as cli
+
+    for owner, names in (
+        (tasks.runner, ("compare_configs", "compare_outputs", "create_plot", "inspect_output", "run_recipe")),
+        (tasks.plot_recipes, ("get_plot_recipe", "list_plot_recipes")),
+    ):
+        for name in names:
+            assert name in tasks.__all__ and name in dir(tasks)
+            assert getattr(tasks, name) is getattr(owner, name)
+            if name != "compare_outputs":
+                assert getattr(cli, name) is getattr(owner, name)
 
 
 def test_agent_task_cli_lists_recipes_as_json() -> None:
@@ -973,7 +1104,7 @@ def test_semantic_metric_contract_is_explicit() -> None:
             assert metric.saved_query in SAVED_REVIEW_QUERIES
             query = SAVED_REVIEW_QUERIES[metric.saved_query]
             assert query.maturity in AGENT_TASK_MATURITY_LEVELS
-            assert set(metric.source_tables) & set(query.source_tables)
+            assert set(query.source_tables) <= set(metric.source_tables), metric.name
         if metric.sql:
             assert metric.sql.lstrip().upper().startswith(("SELECT", "WITH"))
 

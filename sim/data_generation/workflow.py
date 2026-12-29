@@ -4,13 +4,13 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import numpy as np
 import yaml
 
 from sim.data_generation.ground_station_synthetic import _tle_anomaly_field
-from sim.dynamics.orbit.tle import parse_tle_lines, with_tle_checksum
+from sim.dynamics.orbit.tle import parse_tle_lines, tle_checksum_digit, with_tle_checksum
 from sim.scale.ingest import parse_tle_file
 from sim.scale.store import TLEIngestRecord, ingest_tle_records, load_current_tle_states, summarize_store
 from sim.security import ConfigPathPolicy
@@ -50,14 +50,12 @@ def generate_synthetic_data(config_path: str | Path) -> dict[str, Any]:
     for event in cfg["close_approaches"]:
         left_index, right_index = event["object_indices"]
         phases[right_index] = phases[left_index] + event["phase_separation_deg"]
+    format_pair = _phased_tle_formatter(
+        template.line1, template.line2, template.parsed_elements["mean_anomaly_deg"]
+    )
     for index in range(cfg["object_count"]):
         object_id = f"{cfg['object_id_prefix']}:{index:04d}"
-        line1, line2 = _phased_tle(
-            template.line1,
-            template.line2,
-            satellite_number=80000 + index,
-            phase_offset_deg=phases[index],
-        )
+        line1, line2 = format_pair(f"{80000 + index:05d}", phases[index])
         elements = parse_tle_lines(line1, line2, require_checksum=True)
         digest = hashlib.sha256(f"{line1}\n{line2}".encode()).hexdigest()
         records.append(
@@ -88,6 +86,24 @@ def generate_synthetic_data(config_path: str | Path) -> dict[str, Any]:
                 "mean_anomaly_deg": elements.mean_anomaly_deg,
             }
         )
+
+    # Shared indices can overwrite an earlier event or turn an unlisted
+    # negative control into an identical orbit. Check the emitted TLE fields
+    # before committing any records or publishing expected results.
+    expected_pairs = set()
+    for event in cfg["close_approaches"]:
+        left, right = event["object_indices"]
+        offset = phases[left] + event["phase_separation_deg"]
+        expected_field = _tle_anomaly_field(template.parsed_elements["mean_anomaly_deg"] + offset)
+        if records[right].line2[43:51] != expected_field:
+            raise ValueError(f"Conflicting close approaches changed the phase for {event['event_id']}.")
+        expected_pairs.add(tuple(sorted((left, right))))
+    by_anomaly: dict[str, list[int]] = {}
+    for index, record in enumerate(records):
+        identical = by_anomaly.setdefault(record.line2[43:51], [])
+        if any((other, index) not in expected_pairs for other in identical):
+            raise ValueError("Close approaches produced an unlisted pair with identical mean anomaly.")
+        identical.append(index)
 
     source_digest = hashlib.sha256(
         json.dumps([record.digest for record in records], sort_keys=True).encode("utf-8")
@@ -330,10 +346,34 @@ def _phased_tle(
 ) -> tuple[str, str]:
     number = f"{satellite_number:05d}"
     base = parse_tle_lines(line1, line2)
-    updated_line1 = with_tle_checksum(f"{line1[:2]}{number}{line1[7:]}")
-    mean_anomaly = (base.mean_anomaly_deg + float(phase_offset_deg)) % 360.0
-    updated_line2 = f"{line2[:2]}{number}{line2[7:43]}{_tle_anomaly_field(mean_anomaly)}{line2[51:]}"
-    return updated_line1, with_tle_checksum(updated_line2)
+    return _phased_tle_formatter(line1, line2, base.mean_anomaly_deg)(number, phase_offset_deg)
+
+
+def _phased_tle_formatter(
+    line1: str, line2: str, mean_anomaly_deg: float,
+) -> Callable[[str, float], tuple[str, str]]:
+    """Prepare the invariant columns of a parsed template for one catalog."""
+    prefix1, suffix1 = line1[:2], line1[7:68]
+    prefix2, middle2, suffix2 = line2[:2], line2[7:43], line2[51:68]
+    # Checksum weights add modulo ten. Ignore the source checksum column,
+    # which need not be valid, and reuse the number's weight on both lines.
+    fixed1 = tle_checksum_digit(prefix1 + suffix1)
+    fixed2 = tle_checksum_digit(prefix2 + middle2 + suffix2)
+
+    def format_pair(number: str, phase_offset_deg: float) -> tuple[str, str]:
+        if len(number) != 5:
+            # Preserve the standalone helper's column truncation on overflow.
+            first = with_tle_checksum(f"{prefix1}{number}{line1[7:]}")
+        else:
+            weight = tle_checksum_digit(number)
+            first = f"{prefix1}{number}{suffix1}{(fixed1 + weight) % 10}"
+        anomaly = _tle_anomaly_field((mean_anomaly_deg + float(phase_offset_deg)) % 360.0)
+        if len(number) != 5:
+            return first, with_tle_checksum(f"{prefix2}{number}{middle2}{anomaly}{line2[51:]}")
+        second_digit = (fixed2 + weight + tle_checksum_digit(anomaly)) % 10
+        return first, f"{prefix2}{number}{middle2}{anomaly}{suffix2}{second_digit}"
+
+    return format_pair
 
 
 def _generator_metadata(cfg: dict[str, Any]) -> dict[str, Any]:

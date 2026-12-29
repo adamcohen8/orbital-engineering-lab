@@ -31,6 +31,16 @@ def _run_operator_plan_screen(
     frame_convention = normalize_frame_convention(frame_convention)
     seed_plan = initial_plan if initial_plan is not None else _load_saved_operator_burn_plan(option.scenario_id)
     rows: list[list[str]] = _operator_rows_from_plan(seed_plan)
+
+    def submit() -> OperatorBurnPlan | None:
+        # Earlier events in this batch may have changed the displayed plan.
+        current, issues = _operator_plan_from_rows(rows, option=option)
+        if issues:
+            return None
+        if not read_only:
+            _save_operator_burn_plan(option.scenario_id, current)
+        return current
+
     active_cell: tuple[int, int] = (0, 0)
     table_scroll_row = 0
     objectives_visible = True
@@ -177,10 +187,9 @@ def _run_operator_plan_screen(
                     )
                     continue
                 if event.key in {pygame.K_RETURN, pygame.K_KP_ENTER}:
-                    if can_launch:
-                        if not read_only:
-                            _save_operator_burn_plan(option.scenario_id, plan)
-                        return plan
+                    submitted = submit()
+                    if submitted is not None:
+                        return submitted
                     continue
                 if event.key == pygame.K_BACKSPACE:
                     if read_only:
@@ -262,10 +271,11 @@ def _run_operator_plan_screen(
                         objectives_visible = False
                         equation_sheet_scroll_px = 0
                     continue
-                if _pos_in_bounds(mouse_pos, (launch_rect.x, launch_rect.y, launch_rect.w, launch_rect.h)) and can_launch:
-                    if not read_only:
-                        _save_operator_burn_plan(option.scenario_id, plan)
-                    return plan
+                if _pos_in_bounds(mouse_pos, (launch_rect.x, launch_rect.y, launch_rect.w, launch_rect.h)):
+                    submitted = submit()
+                    if submitted is not None:
+                        return submitted
+                    continue
                 if _pos_in_bounds(mouse_pos, (cancel_rect.x, cancel_rect.y, cancel_rect.w, cancel_rect.h)):
                     return None
                 if can_launch and current_plan_key is not None and not objectives_visible and not equation_sheet_visible:
@@ -1008,12 +1018,28 @@ def _operator_plot_context(
         common_context["reference_state_eci_km_s"] = reference_state
     common_context["pilot_initial_snapshot"] = preview_snapshot
     common_context["pilot_dashboard_kwargs"] = preview_dashboard_kwargs
-    chaser_id = str(training.get("chaser_object_id", game.get("controlled_object_id", "chaser")) or "chaser")
-    objects = dict(raw.get("objects", {}) or {})
-    chaser = dict(objects.get(chaser_id, {}) or {})
-    initial = dict(chaser.get("initial_state", {}) or {})
-    relative = dict(initial.get("relative_to_target_ric", {}) or initial.get("relative_ric", {}) or {})
-    state = relative.get("state")
+    controlled_id = str(game.get("controlled_object_id") or "chaser")
+    if controlled_id == str(training.get("target_object_id") or "target"):
+        # Evasion commands the target relative to its unperturbed orbit.
+        # The chaser's approach state belongs to the autonomous vehicle.
+        from .training_geometry import relative_state_from_arrays
+
+        controlled = getattr(preview_snapshot, "truth", {}).get(controlled_id)
+        if controlled is None or reference_state is None:
+            return OperatorPlotContext(**common_context)
+        state = relative_state_from_arrays(
+            np.asarray(reference_state),
+            controlled,
+            frame=preview_dashboard_kwargs.get("relative_frame", "ric"),
+            numeric_backend=preview_dashboard_kwargs.get("numeric_backend", "rust"),
+        )
+    else:
+        chaser_id = str(training.get("chaser_object_id") or controlled_id)
+        objects = dict(raw.get("objects", {}) or {})
+        chaser = dict(objects.get(chaser_id, {}) or {})
+        initial = dict(chaser.get("initial_state", {}) or {})
+        relative = dict(initial.get("relative_to_target_ric", {}) or initial.get("relative_ric", {}) or {})
+        state = relative.get("state")
     if state is None:
         return OperatorPlotContext(**common_context)
     try:
@@ -1040,6 +1066,7 @@ def _operator_plot_context(
             ),
             cr3bp_projection_mode=str(common_context["cr3bp_projection_mode"]),
             cr3bp_horizon_s=common_context.get("cr3bp_coast_prediction_horizon_s"),
+            numeric_backend=preview_dashboard_kwargs.get("numeric_backend", "rust"),
         ),
     )
 
@@ -1074,6 +1101,7 @@ def _operator_pilot_first_frame_preview(
 ) -> tuple[RPOTrainingConfig | None, Any | None, dict[str, Any]]:
     try:
         from sim.api import SimulationConfig
+        from sim.game.backend import game_backend
         from sim.game.manual import KeyboardCommandState
         from sim.game.runner import (
             _coast_prediction_orbit_fraction,
@@ -1149,6 +1177,7 @@ def _operator_pilot_first_frame_preview(
         anim_cfg = dict(config.scenario.outputs.animations or {})
         dashboard_target_id, dashboard_chaser_id = _dashboard_object_ids(training_cfg, anim_cfg)
         dashboard_kwargs = {
+            "numeric_backend": game_backend(config),
             "target_object_id": dashboard_target_id,
             "chaser_object_id": dashboard_chaser_id,
             "controlled_object_id": controlled_object_id,
@@ -1354,6 +1383,7 @@ def _operator_initial_coast_path(
     chief_state_eci: np.ndarray | None = None,
     cr3bp_projection_mode: str = "nonlinear",
     cr3bp_horizon_s: float | None = None,
+    numeric_backend: str = "rust",
 ) -> tuple[tuple[float, float, float, float, float, float], ...]:
     n = float(mean_motion_rad_s)
     if not np.isfinite(n) or n <= 0.0:
@@ -1373,6 +1403,7 @@ def _operator_initial_coast_path(
         chief_state_eci=chief_state_eci,
         cr3bp_projection_mode=cr3bp_projection_mode,
         current_time_s=0.0,
+        numeric_backend=numeric_backend,
     )
     rows = rows[np.all(np.isfinite(rows), axis=1)]
     return tuple(tuple(float(value) for value in row[:6]) for row in rows)
@@ -1391,6 +1422,7 @@ def _operator_planned_trajectory(
     cached = plot_context._planned_trajectory_cache.get(cache_key)
     if cached is not None:
         return cached
+    numeric_backend = plot_context.pilot_dashboard_kwargs.get("numeric_backend", "rust")
 
     cr3bp = _coast_prediction_model_key(plot_context.coast_prediction_model) == "cr3bp"
     tail_horizon_s = (
@@ -1432,6 +1464,7 @@ def _operator_planned_trajectory(
             mean_motion_rad_s=float(n),
             coast_prediction_model=plot_context.coast_prediction_model,
             cr3bp_projection_mode=plot_context.cr3bp_projection_mode,
+            numeric_backend=numeric_backend,
         )
         delta_v_km_s = np.asarray(burn.delta_v_ric_m_s, dtype=float).reshape(3) / 1000.0
         if np.all(np.isfinite(delta_v_km_s)):
@@ -1453,6 +1486,7 @@ def _operator_planned_trajectory(
         mean_motion_rad_s=float(n),
         coast_prediction_model=plot_context.coast_prediction_model,
         cr3bp_projection_mode=plot_context.cr3bp_projection_mode,
+        numeric_backend=numeric_backend,
     )
     trajectory = np.vstack(rows) if rows else np.empty((0, 6), dtype=float)
     trajectory_times = np.asarray(time_rows, dtype=float).reshape(-1)
@@ -1489,6 +1523,7 @@ def _operator_append_planned_coast(
     mean_motion_rad_s: float,
     coast_prediction_model: str,
     cr3bp_projection_mode: str = "nonlinear",
+    numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, np.ndarray | None]:
     state_arr = np.array(state, dtype=float).reshape(6)
     chief_arr = None if chief_state_eci is None else np.array(chief_state_eci, dtype=float).reshape(6)
@@ -1505,6 +1540,7 @@ def _operator_append_planned_coast(
         chief_state_eci=chief_arr,
         cr3bp_projection_mode=cr3bp_projection_mode,
         current_time_s=float(start_t_s),
+        numeric_backend=numeric_backend,
     )
     for row in coast:
         rows.append(np.array(row, dtype=float).reshape(6).copy())
@@ -1524,6 +1560,7 @@ def _operator_planned_coast_states(
     chief_state_eci: np.ndarray | None,
     cr3bp_projection_mode: str = "nonlinear",
     current_time_s: float = 0.0,
+    numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, np.ndarray]:
     times = np.asarray(times_s, dtype=float).reshape(-1)
     if times.size == 0:
@@ -1537,6 +1574,7 @@ def _operator_planned_coast_states(
                 target_state=chief,
                 times=times,
                 current_t_s=float(current_time_s),
+                numeric_backend=numeric_backend,
             )
         else:
             result = _nonlinear_cr3bp_moon_ric_coast_prediction(
@@ -1544,11 +1582,13 @@ def _operator_planned_coast_states(
                 target_state=chief,
                 times=times,
                 current_t_s=float(current_time_s),
+                numeric_backend=numeric_backend,
             )
         chief_rows = _operator_cr3bp_reference_coast_states(
             chief,
             times,
             current_time_s=float(current_time_s),
+            numeric_backend=numeric_backend,
         )
         return result, chief_rows
     chief_rows = _operator_reference_coast_states(chief_state_eci, times)
@@ -1556,7 +1596,9 @@ def _operator_planned_coast_states(
         try:
             rows = []
             for t_s, chief_end in zip(times, chief_rows, strict=True):
-                phi = _launcher_dep("ya_closed_form_transition_matrix", ya_closed_form_transition_matrix)(float(t_s), chief_state_eci, chief_end)
+                phi = _launcher_dep("ya_closed_form_transition_matrix", ya_closed_form_transition_matrix)(
+                    float(t_s), chief_state_eci, chief_end, numeric_backend=numeric_backend
+                )
                 rows.append(phi @ np.asarray(state, dtype=float).reshape(6))
             result = np.vstack(rows)
             if result.shape == (times.size, 6) and np.all(np.isfinite(result)):
@@ -1571,8 +1613,10 @@ def _operator_cr3bp_reference_coast_states(
     times_s: np.ndarray,
     *,
     current_time_s: float,
+    numeric_backend: str = "rust",
 ) -> np.ndarray:
     from sim.dynamics.orbit.cr3bp import propagate_cr3bp_state
+    from .prediction import _cr3bp_projection_step_options
 
     state = np.asarray(chief_state_eci, dtype=float).reshape(6).copy()
     rows: list[np.ndarray] = []
@@ -1581,7 +1625,9 @@ def _operator_cr3bp_reference_coast_states(
     for target_t_s in np.asarray(times_s, dtype=float).reshape(-1):
         step_s = max(float(target_t_s) - elapsed_s, 0.0)
         if step_s > 0.0:
-            state = propagate_cr3bp_state(state, step_s, current_t_s)
+            state = propagate_cr3bp_state(
+                state, step_s, current_t_s, numeric_backend=numeric_backend, **_cr3bp_projection_step_options(step_s)
+            )
             current_t_s += step_s
         rows.append(state.copy())
         elapsed_s = max(float(target_t_s), elapsed_s)
@@ -1645,6 +1691,7 @@ def _operator_planned_trajectory_cache_key(
         initial,
         n,
         _coast_prediction_model_key(plot_context.coast_prediction_model),
+        plot_context.pilot_dashboard_kwargs.get("numeric_backend", "rust"),
         _cr3bp_projection_mode_key(plot_context.cr3bp_projection_mode),
         plot_context.cr3bp_coast_prediction_horizon_s,
         plot_context.cr3bp_coast_prediction_dt_s,

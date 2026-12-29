@@ -389,12 +389,21 @@ def _unlink_if_exists(path: Path) -> None:
 def _write_dynamic_table(conn: sqlite3.Connection, name: str, rows: list[dict[str, Any]]) -> None:
     table_name = _safe_identifier(name)
     normalized_rows = []
+    # A SQLite column has one identity across the whole table, including
+    # sparse rows where two colliding source keys never occur together.
+    source_keys: dict[str, str] = {}
+    # Repeated column labels dominate long tables. Cache identifier conversion
+    # only for ordinary strings within this table, never the collision check.
+    identifiers: dict[str, str] = {}
     for row_index, row in enumerate(rows):
         normalized: dict[str, Any] = {}
-        source_keys: dict[str, str] = {}
         for key, value in row.items():
-            column = _safe_identifier(str(key))
-            if column in normalized and source_keys[column] != str(key):
+            column = identifiers.get(key) if type(key) is str else None
+            if column is None:
+                column = _safe_identifier(str(key))
+                if type(key) is str:
+                    identifiers[key] = column
+            if column in source_keys and source_keys[column] != str(key):
                 raise ValueError(
                     f"workflow table {name!r} row {row_index} has colliding columns "
                     f"{source_keys[column]!r} and {str(key)!r}"
@@ -402,7 +411,9 @@ def _write_dynamic_table(conn: sqlite3.Connection, name: str, rows: list[dict[st
             normalized[column] = value
             source_keys[column] = str(key)
         normalized_rows.append(normalized)
-    columns = _columns_for_rows(normalized_rows)
+    # The collision map already lists every normalized key in first-seen
+    # order. Retain the second normalization pass for Unicode case expansion.
+    columns = _columns_for_rows([source_keys])
     if not columns:
         columns = list(KNOWN_WORKFLOW_TABLE_COLUMNS.get(table_name, ["row_index"]))
     column_defs = ", ".join(f"{_quote_identifier(col)} {_sqlite_type(normalized_rows, col)}" for col in columns)

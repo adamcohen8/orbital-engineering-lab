@@ -242,10 +242,11 @@ zero-based row in that selected interval; the receipt retains the actual
 review sample indices. OEM export rejects intervals spanning a recorded
 impulsive maneuver. An interval that starts at the impulse sample uses the
 saved post-impulse state and can be exported as a continuous arc.
-The review store records sample offsets on the simulator's scalar UTC clock.
-The IO layer converts them to elapsed SI seconds and preserves the saved
-sample epochs on either side of a known UTC leap transition. Select samples
-on one side of the transition for OEM export.
+Earth reviews use scalar UTC sample offsets. The IO layer converts them to
+elapsed SI seconds to preserve the saved sample epochs on either side of
+a known UTC leap transition. Planetary ONP records elapsed TAI seconds,
+which the IO layer retains directly. Select samples on one side of the
+transition for OEM export.
 Frame metadata, rather than legacy column names,
 determines the state frame. Rotating CR3BP is never exported as ECI. Planetary
 review keeps its center and explicit J2000 axes; body/frame conversion requires
@@ -288,6 +289,11 @@ convert them into an approved future flight plan.
 
 ## Review-store mean-element fit
 
+The estimator uses Rust OGP by default. Use `--propagation-backend scalar_reference`
+for an independent comparison. Each encoded product is parsed again and scored
+with the scalar reference on both partitions, including when the fit uses Rust.
+See `estimator.numeric_stage` and `encoded_product_backend` in `fit-evidence.json`.
+
 TLE output requires the optional `sgp4` formatter. Install the validation
 profile or select OMM or GP output when using the base install.
 
@@ -303,6 +309,12 @@ The operation selects PV from the completed review store, explicitly converts
 it to TEME, and invokes OEL's existing OGP-SGP4/SDP4 estimator. At least six fit
 samples and three untouched holdout samples are required. The user supplies
 position and velocity acceptance limits for this application.
+
+For a drag fit, supply both `--estimate-bstar` and `--bstar-prior-sigma`
+in inverse Earth radii. The estimator requires a positive prior sigma and
+at least eight fit samples spanning two days and, for SDP4, at least one
+orbit. A rejected B* request retains the evidence without publishing a
+fixed-B* fit as an accepted product.
 
 `fit-evidence.json` records the review identity, exact sample selection,
 template, fit partition, solver/gates, native-model residuals and separately

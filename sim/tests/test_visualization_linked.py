@@ -90,6 +90,106 @@ BRUSH = dict(op="brush", panel="cluster", x=[2.5, 4.5], y=[-1, 10], reason="Foll
 FILTER = dict(op="filter", where=dict(station="X"))
 
 
+def test_replayed_selection_respects_replaced_handlers(monkeypatch):
+    from sim.review import linked_state as ls
+
+    def reject(*args):
+        raise ValueError("action blocked")
+
+    model = {"frames": [{"series": [[{"id": ["A"], "attrs": {}}]]}]}
+    actions = [{"op": "select", "ids": [["A"]]}] * 2
+    monkeypatch.setattr(ls, "apply", reject)
+    with pytest.raises(ValueError, match="action blocked"):
+        ls.replay_actions(model, actions)
+    monkeypatch.setattr(ls, "replay_actions", reject)
+    with pytest.raises(ValueError, match="action blocked"):
+        ls.selection(model, [])
+
+
+@pytest.mark.parametrize("custom", ["trace", "action", "nested", "series"])
+def test_replayed_selection_custom_containers_can_change_population(custom):
+    from sim.review.linked_state import replay_actions
+
+    series = [[{"id": ["A"], "attrs": {}}]]
+    model = {"key": ["id"], "frames": [{"series": series}]}
+    pick = {"op": "select", "ids": [["A"]]}
+
+    class Trace(list):
+        def __iter__(self):
+            yield pick
+            series.clear()
+            yield pick
+
+    class Action(dict):
+        def get(self, name, *args):
+            series.clear()
+            return super().get(name, *args)
+
+    class IDs(list):
+        def __iter__(self):
+            series.clear()
+            return super().__iter__()
+
+    class Points(list):
+        def __iter__(self):
+            before = self[:]
+            self.clear()
+            return iter(before)
+
+    if custom == "trace":
+        actions = Trace([pick, pick])
+    elif custom == "action":
+        actions = [pick, Action(pick)]
+    elif custom == "nested":
+        actions = [dict(pick, ids=IDs(pick["ids"])), pick]
+    else:
+        series[0] = Points(series[0])
+        actions = [pick, pick]
+    with pytest.raises(ValueError, match="Unknown, excluded or duplicate"):
+        replay_actions(model, actions)
+
+
+def test_replayed_selection_preserves_frame_and_filter_order():
+    from sim.review.linked_state import apply, initial, replay_actions
+
+    spec, src = timed()
+    model = plan(spec, src)["data"]["model"]
+    # The first eligible row must not replace the first occurrence of the
+    # identity in the unfiltered order. Seek also changes the frame order.
+    first = model["frames"][0]["series"][0]
+    first.append(dict(first[0], attrs={"station": "Y"}))
+    model["frames"][2]["series"][0].reverse()
+    actions = [
+        dict(op="select", ids=[["A", "2"]]),
+        dict(op="filter", where={"station": "Y"}),
+        dict(op="select", ids=[["A", "2"], ["A", "1"]]),
+        dict(op="select", ids=[["B", "2"]], combine="union"),
+        dict(op="seek", tick=2),
+        dict(op="select", ids=[["A", "2"]], combine="union"),
+        dict(op="reset"),
+        FILTER,
+        dict(op="select", ids=[["B", "1"]]),
+        dict(op="brush", panel="arc", x=[-1, 2], y=[408, 422], combine="intersect"),
+    ]
+    expected = initial(model)
+    for i, action in enumerate(actions, 1):
+        expected = apply(model, expected, action)
+        assert replay_actions(model, actions[:i]) == expected
+        if i == 3:
+            assert expected["ids"] == [["A", "1"], ["A", "2"]]
+
+    # A new filter, a new frame, or a separate replay must invalidate
+    # eligibility even when an earlier action successfully chose this ID.
+    with pytest.raises(ValueError, match="Unknown, excluded or duplicate"):
+        replay_actions(model, actions[:3] + [dict(op="seek", tick=2), actions[2]])
+    with pytest.raises(ValueError, match="Unknown, excluded or duplicate"):
+        replay_actions(model, [actions[0], FILTER, actions[0]])
+    assert replay_actions(model, [actions[0]])["ids"] == [["A", "2"]]
+    first[:] = [p for p in first if p["id"] != ["A", "2"]]
+    with pytest.raises(ValueError, match="Unknown, excluded or duplicate"):
+        replay_actions(model, [actions[0]])
+
+
 def test_selection_population_trace_and_statistics():
     packet = evidence()
     model = plan(view(packet), {"arc": packet})["data"]["model"]
@@ -129,6 +229,32 @@ def test_intersection_union_empty_and_legend():
     empty = selection(model, trace + [dict(op="filter", where=dict(station="missing"))])
     assert empty["selected"] == [] and empty["excluded"] == empty["denominator"] == 4
     assert all(not a["rows"] and a["mean"] is None for a in freeze(model, empty["state"])["series"])
+
+
+def test_include_preserves_source_order_epoch_keys_and_gaps():
+    packet = evidence()
+    spec = view(packet)
+    requested = [["B", "2", 2.0], ["A", "1", 2], ["A", "1", 0]]
+    spec["explore"].update(key=["run", "trial", "time_s"], include=requested)
+    data = plan(spec, dict(arc=packet))["data"]
+    assert data["spec"]["explore"]["include"] == requested
+    frame = data["model"]["frames"][0]
+    assert frame["omitted"] == 27
+    for series in frame["series"]:
+        assert [p["id"] for p in series] == [["A", "1", 0], ["A", "1", 2], ["B", "2", 2]]
+        assert type(series[-1]["id"][-1]) is int
+        assert not any(p["join"] for p in series)
+    with pytest.raises(ValueError, match="Duplicate subset ID"):
+        spec["explore"]["include"] = requested + [["B", "2", 2]]
+        plan(spec, dict(arc=packet))
+
+
+def test_include_still_checks_duplicate_rows_in_omitted_ids():
+    packet = evidence(duplicate=True)
+    spec = view(packet)
+    spec["explore"]["include"] = [["A", "1"]]
+    with pytest.raises(ValueError, match="Duplicate scientific row key"):
+        plan(spec, dict(arc=packet))
 
 
 def test_duplicate_and_subset():

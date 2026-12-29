@@ -17,7 +17,7 @@ from types import FunctionType
 import numpy as np
 
 from sim.aero.core import atmosphere_relative_velocity_eci_km_s
-from sim.dynamics.orbit.atmosphere import density_from_model
+from sim.dynamics.orbit.atmosphere import _density_frame_clock, density_from_model
 from sim.dynamics.orbit.de440_hpop import (
     _load_de440_light,
     _resolve_path,
@@ -47,6 +47,8 @@ from sim.dynamics.orbit.frames import (
     normalize_frame_model,
 )
 from sim.dynamics.orbit.propagator import (
+    OrbitPropagator,
+    _current_harmonic_table,
     drag_plugin,
     j2_plugin,
     j3_plugin,
@@ -142,6 +144,16 @@ def _unchanged_harmonics(terms, snapshot):
     return True
 
 
+# Slots 0..6 hold the seven flattened harmonic tables in _native_force_context.
+# Limit ephemeris snapshots to four MiB per propagator, including both clocks.
+_EPHEMERIS_TABLE_SLOTS = {
+    "sun_ephemeris_time_s": 7, "sun_ephemeris_eci_km": 8,
+    "moon_ephemeris_time_s": 9, "moon_ephemeris_eci_km": 10,
+}
+_NUTATION_COEFFICIENT_SLOT = 11
+_NUTATION_TERM_SLOT = 12
+
+
 def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None:
     """Bind speculative passive rows to all built-in numeric inputs.
 
@@ -153,7 +165,7 @@ def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None
     if codes is None:
         return None
 
-    def frozen(value):
+    def frozen(value, key=None):
         if type(value) is SphericalHarmonicTerm:
             # Thousands of terms can be revisited at each passive sample.
             # Snapshot the loader's plain scalars directly, preserving field
@@ -180,6 +192,12 @@ def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None
         if isinstance(value, Path):
             return str(value)
         if isinstance(value, np.ndarray):
+            # Passive sample boundaries revisit the same histories. Retain
+            # digests only under the exact byte guard used for force tables.
+            if (type(propagator) is OrbitPropagator and type(value) is np.ndarray and type(key) is str
+                    and key in _EPHEMERIS_TABLE_SLOTS and value.dtype is _FLOAT64
+                    and value.flags.c_contiguous and value.nbytes <= 1024 * 1024):
+                return _cached_table_signature(propagator, _EPHEMERIS_TABLE_SLOTS[key], value)
             return _table_signature(value)
         if isinstance(value, np.generic):
             return value.item()
@@ -202,7 +220,7 @@ def immutable_builtin_plan_signature(propagator, env: dict, ctx) -> tuple | None
 
     try:
         values = tuple(sorted(
-            (str(key), frozen(value)) for key, value in env.items()
+            (str(key), frozen(value, key)) for key, value in env.items()
             if not str(key).startswith("_") and key not in {"world_truth", "sim_t_s"}
         ))
         resources = tuple(sorted(
@@ -312,7 +330,7 @@ def _table_signature(values) -> tuple:
 _TABLE_SIGNATURE_CACHE_MIN_BYTES = 4096
 
 
-def _cached_table_signature(propagator, index, values) -> tuple:
+def _cached_table_signature(propagator, index, values, *, min_bytes=_TABLE_SIGNATURE_CACHE_MIN_BYTES) -> tuple:
     """Return an exact table signature with a cheap mutation guard.
 
     ``make_plan`` recreates flattened views of the same harmonic arrays for
@@ -327,11 +345,7 @@ def _cached_table_signature(propagator, index, values) -> tuple:
     identity or an array length as proof that contents are unchanged.
     """
     array = np.asarray(values)
-    if array.nbytes < _TABLE_SIGNATURE_CACHE_MIN_BYTES:
-        return _table_signature(array)
-    try:
-        raw = array.tobytes()
-    except (TypeError, ValueError):
+    if array.nbytes < min_bytes:
         return _table_signature(array)
     dtype = array.dtype
     label = _FLOAT64_LABEL if dtype is _FLOAT64 else _INT64_LABEL if dtype is _INT64 else str(dtype)
@@ -342,7 +356,17 @@ def _cached_table_signature(propagator, index, values) -> tuple:
     while len(cache) <= index:
         cache.append(None)
     entry = cache[index]
-    if entry is not None and entry[0] == array.shape and entry[1] == label and entry[2] == raw:
+    matches = entry is not None and entry[0] == array.shape and entry[1] == label
+    # An equal-length prefix comparison checks all bits of the live buffer,
+    # including signed zeros and NaN payloads, without copying it on a hit.
+    if (matches and (dtype is _FLOAT64 or dtype is _INT64) and array.flags.c_contiguous
+            and len(entry[2]) == array.nbytes and entry[2].startswith(array)):
+        return entry[3]
+    try:
+        raw = array.tobytes()
+    except (TypeError, ValueError):
+        return _table_signature(array)
+    if matches and entry[2] == raw:
         return entry[3]
     signature = (array.shape, label, hashlib.sha256(raw).hexdigest())
     cache[index] = (array.shape, label, raw, signature)
@@ -352,7 +376,12 @@ def _cached_table_signature(propagator, index, values) -> tuple:
 def _configure_native_environment_context(propagator, env: dict, *, need_de440: bool):
     """Create/reuse a native context while preserving Python resource policy."""
     coefficients, terms = _load_nut80_table()
-    coeff_signature = (_table_signature(coefficients), _table_signature(terms))
+    # Both fixed IAU-80 tables recur at every scalar interval. The 106x4
+    # term table falls just below the general snapshot size threshold.
+    coeff_signature = (
+        _cached_table_signature(propagator, _NUTATION_COEFFICIENT_SLOT, coefficients, min_bytes=0),
+        _cached_table_signature(propagator, _NUTATION_TERM_SLOT, terms, min_bytes=0),
+    )
     coeff_path = None
     if need_de440:
         coeff_path_raw = env.get("de440_coeff_path")
@@ -464,7 +493,7 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
     codes = native_force_plan_codes(propagator, env)
     if codes is None:
         raise ValueError("Rust force plan does not support the selected plugin/environment")
-    if 1 in codes and env.get("_compiled_spherical_harmonics_terms") is None:
+    if 1 in codes and _current_harmonic_table(env) is None:
         spherical_harmonics_plugin(t_s, np.asarray(state, dtype=float), env, ctx)
     harmonic = env.get("_compiled_spherical_harmonics_terms")
     if 1 in codes and (harmonic is None or not harmonic.all_normalized):
@@ -527,7 +556,11 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
         and not callable(env.get("ephemeris_callable"))
         and not any(key in env for key in ("sun_pos_eci_km", "sun_ephemeris_time_s", "sun_ephemeris_eci_km"))
     )
-    de440_mode = ephemeris_mode in {"de440", "hpop_de440", "de440_hpop"}
+    # Without an absolute epoch the resolver uses fixed or supplied
+    # vectors. Precision forces may supply a separate frame epoch.
+    de440_mode = ephemeris_mode in {"de440", "hpop_de440", "de440_hpop"} and (
+        "jd_utc_start" in env or "jd_utc" in env or any(code in (9, 11, 14) for code in codes)
+    )
     tide_bodies = False
     # A drag-only solar projection uses the base context's metre-first
     # arithmetic. Do not replace that vector with a precision-only one.
@@ -537,6 +570,17 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
 
         tide_bodies = acceleration_enabled_from_mode() and needs_tide_bodies(propagator.plugins, env)
     need_de440 = (has_bodies or need_solar_time or tide_bodies) and de440_mode
+    if need_de440 and not need_solar_time and not tide_bodies:
+        # Supplied histories and vectors outrank the DE440 fallback. Let the
+        # stage resolver validate them and defer callable fallback to that
+        # resolver, which can still load the file if a provider omits a body.
+        def supplied(body):
+            return any(f"{body}_{field}" in env for field in ("pos_eci_km", "ephemeris_time_s", "ephemeris_eci_km"))
+
+        need_de440 = not callable(env.get("ephemeris_callable")) and (
+            (any(code in (3, 4, 9, 11, 14) for code in codes) and not supplied("sun"))
+            or (any(code in (5, 11) for code in codes) and not supplied("moon"))
+        )
     need_native_frame = bool(
         (1 in codes and normalize_frame_model(env.get("spherical_harmonics_frame_model", "simple")) == FRAME_MODEL_IAU76_80_EOP)
         or (2 in codes and any(normalize_frame_model(model) == FRAME_MODEL_IAU76_80_EOP for model in (
@@ -575,6 +619,9 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
             propagator, env, "drag_frame_model", "drag_eop_path", native_environment_context,
         )
         density_env = dict(env)
+        if env.get("density_kg_m3") is None and str(env.get("atmosphere_model", "")).lower() != "exponential":
+            # Only the density frame uses an atmosphere-specific epoch.
+            _, density_env["jd_utc_start"] = _density_frame_clock(env, 0.0)
         density_env.setdefault("density_frame_model", env.get("drag_frame_model", "simple"))
         density_env.setdefault("density_eop_path", env.get("drag_eop_path"))
         density_frame = _prepared_frame(
@@ -671,8 +718,10 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
             )
             result[9] = float(density)
             result[10:13] = v_rel.tolist()
-        sun = stage_env.get("sun_pos_eci_km")
-        moon = stage_env.get("moon_pos_eci_km")
+        # Precision forces reuse nonzero base rows as resolved ephemerides.
+        # An unrequested static vector can still be superseded by a history.
+        sun = stage_env.get("sun_pos_eci_km") if 3 in codes or 4 in codes else None
+        moon = stage_env.get("moon_pos_eci_km") if 5 in codes else None
         if ((3 in codes or 4 in codes) and sun is None) or (5 in codes and moon is None):
             if 5 in codes and (3 in codes or 4 in codes):
                 resolved_sun, resolved_moon = resolve_sun_moon_positions(stage_env, stage_time)
@@ -705,13 +754,27 @@ def make_plan(propagator, state, t_s, env, ctx, history=None):
         native_stage = None
     if any(code > 8 for code in codes):
         from sim.dynamics.orbit.rust_precision_force_plan import wrap_stages
+        # Precision-only body lookups can read DE440 through the Python
+        # resolver even when the base native stage needs no ephemeris.
+        # Bind the file to the immutable table without forcing a base lookup.
+        immutable_resources = None
+        if (native_stage is not None and 2 not in codes
+                and (history is None or history.spice is None)
+                and env.get("_precision_immutable_sampled", False)):
+            table_path = de440_path
+            sun_missing = "sun_pos_eci_km" not in env and "sun_ephemeris_time_s" not in env
+            moon_missing = "moon_pos_eci_km" not in env and "moon_ephemeris_time_s" not in env
+            if table_path is None and de440_mode and (
+                (sun_missing and any(code in (9, 11, 14) for code in codes)) or (moon_missing and 11 in codes)
+            ):
+                raw_path = env.get("de440_coeff_path")
+                table_path = default_de440_coeff_path() if raw_path is None else _resolve_path(str(raw_path))
+            immutable_resources = eop_paths + ((str(table_path),) if table_path else ())
         return codes, scalars, shadow, dims, tables, wrap_stages(
             native_stage if native_stage is not None else stage_inputs, propagator.plugins,
             native_env if history is not None and history.spice is not None else env, ctx,
             tide_bodies=tide_bodies and native_stage is not None,
             history=history if history is not None and history.bound else None,
-            immutable_resources=(tuple(eop_paths)+((str(de440_path),) if de440_path else ())
-                                 if native_stage is not None and 2 not in codes
-                                 and (history is None or history.spice is None)
-                                 and env.get("_precision_immutable_sampled",False) else None)), force_context
+            immutable_resources=immutable_resources,
+        ), force_context
     return codes, scalars, shadow, dims, tables, native_stage if native_stage is not None else stage_inputs, force_context

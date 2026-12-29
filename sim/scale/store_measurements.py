@@ -12,6 +12,7 @@ from sim.scale.store_catalog import (
 )
 from sim.scale.store_connection import (
     _float_or_none,
+    _id_bindings,
     _json,
     _loads,
     _utc_stamp,
@@ -190,9 +191,9 @@ def load_track_observation_rows(
     params: list[Any] = [str(frame).lower()]
     object_where = ""
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         object_where = f"AND object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -245,13 +246,13 @@ def load_ground_station_measurement_rows(
     params: list[Any] = []
     where = "WHERE 1 = 1"
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND gsm.object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
     if station_ids:
-        placeholders = ", ".join("?" for _ in station_ids)
+        placeholders, bindings = _id_bindings(station_ids)
         where += f" AND gsm.station_id IN ({placeholders})"
-        params.extend(station_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -341,13 +342,13 @@ def load_ground_station_measurement_quality_rows(
         where += " AND assessment_id = ?"
         params.append(str(assessment_id))
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
     if station_ids:
-        placeholders = ", ".join("?" for _ in station_ids)
+        placeholders, bindings = _id_bindings(station_ids)
         where += f" AND station_id IN ({placeholders})"
-        params.extend(station_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -602,24 +603,71 @@ def _insert_od_solution_changed_invalidation(
     return 1
 
 
+# Pin the reviewed table layout independently of the schema writer. A
+# versioned store can have extensions, and a future schema change must not
+# silently opt into rowid access or assume the default object-ID collation.
+_INDEXABLE_QUEUE_DDL = (
+    "CREATE TABLE invalidation_queue ( invalidation_id TEXT PRIMARY KEY, object_id TEXT, "
+    "deputy_id TEXT, chief_id TEXT, time_start_jd_utc REAL, time_end_jd_utc REAL, "
+    "stale_product_id TEXT, stale_product_type TEXT, reason TEXT NOT NULL, priority REAL, "
+    "status TEXT NOT NULL, created_utc TEXT NOT NULL, claimed_utc TEXT, completed_utc TEXT )"
+)
+
+
+def _index_observation_invalidations(conn: sqlite3.Connection) -> bool:
+    # After the first accepted solution this writer holds the transaction.
+    # It can only complete observation rows and insert OD-change rows. With
+    # custom triggers, keep scanning in case new observations appear.
+    if not conn.in_transaction or conn.execute(
+        "SELECT 1 FROM main.sqlite_master WHERE type = 'trigger' "
+        "UNION ALL SELECT 1 FROM sqlite_temp_master LIMIT 1"
+    ).fetchone():
+        return False
+    queue = conn.execute(
+        "SELECT sql FROM main.sqlite_master WHERE type = 'table' AND name = 'invalidation_queue'"
+    ).fetchone()
+    if not queue or " ".join((queue[0] or "").split()) != _INDEXABLE_QUEUE_DDL:
+        return False
+    conn.execute(
+        """
+        CREATE TEMP TABLE pending_observations AS
+        SELECT object_id, rowid AS queue_rowid FROM invalidation_queue
+        WHERE reason = 'new_observation' AND status IN ('open', 'planned', 'claimed')
+        """
+    )
+    conn.execute("CREATE INDEX temp.pending_by_object ON pending_observations(object_id)")
+    return True
+
+
 def _complete_observation_invalidations_for_object(
     conn: sqlite3.Connection,
     *,
     object_id: str,
     now: str,
+    indexed: bool = False,
 ) -> int:
+    # Use rowid seeks instead of rescanning the status index per object.
+    # Recheck eligibility on the live row, including for repeated solutions.
+    access = "NOT INDEXED" if indexed else ""
+    restrict = (
+        "AND rowid IN (SELECT queue_rowid FROM temp.pending_observations WHERE object_id = ?2)"
+        if indexed else ""
+    )
     cur = conn.execute(
-        """
-        UPDATE invalidation_queue
+        f"""
+        UPDATE invalidation_queue {access}
         SET status = 'completed',
-            completed_utc = ?
-        WHERE object_id = ?
+            completed_utc = ?1
+        WHERE object_id = ?2
           AND reason = 'new_observation'
           AND status IN ('open', 'planned', 'claimed')
+          {restrict}
         """,
         (now, object_id),
     )
     return int(cur.rowcount if cur.rowcount is not None else 0)
+
+
 def _track_observation_digest(record: TrackObservationRecord) -> str:
     payload = {
         "object_id": record.object_id,

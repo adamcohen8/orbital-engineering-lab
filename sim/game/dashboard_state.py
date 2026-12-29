@@ -286,6 +286,8 @@ class DashboardStateMixin:
         target_state_eci = np.array(target, dtype=float).reshape(-1)[:6]
         chaser_state_eci = np.array(chaser, dtype=float).reshape(-1)[:6]
         target_reference_state_eci = np.array(target_reference, dtype=float).reshape(-1)[:6]
+        backend = getattr(self, "numeric_backend", "rust")
+        geometry_options = {} if backend == "rust" else _prediction_backend_options(backend)
         frame_key = _relative_frame_key(getattr(self, "relative_frame", "ric"))
         if frame_key == "cislunar_l1":
             origin = cr3bp_l1_state_km_s()
@@ -293,24 +295,24 @@ class DashboardStateMixin:
             target_rel = target_state_eci - origin
             target_reference_rel = target_reference_state_eci - origin
         elif frame_key == "moon_ric":
-            rel = relative_moon_ric_state_from_arrays(target, chaser)
+            rel = relative_moon_ric_state_from_arrays(target, chaser, **geometry_options)
             target_rel = np.zeros(6, dtype=float)
             target_reference_rel = (
                 np.zeros(6, dtype=float)
                 if target_reference_is_reference
-                else relative_moon_ric_state_from_arrays(reference, target_reference)
+                else relative_moon_ric_state_from_arrays(reference, target_reference, **geometry_options)
             )
         else:
-            rel = relative_ric_state_from_arrays(reference, chaser)
+            rel = relative_ric_state_from_arrays(reference, chaser, **geometry_options)
             target_rel = (
                 np.zeros(6, dtype=float)
                 if reference_is_target
-                else relative_ric_state_from_arrays(reference, target)
+                else relative_ric_state_from_arrays(reference, target, **geometry_options)
             )
             target_reference_rel = (
                 np.zeros(6, dtype=float)
                 if target_reference_is_reference
-                else relative_ric_state_from_arrays(reference, target_reference)
+                else relative_ric_state_from_arrays(reference, target_reference, **geometry_options)
             )
         self.target_true_anomaly_deg = (
             _true_anomaly_deg_from_state(target) if self._uses_elliptic_prediction_model() else None
@@ -365,6 +367,9 @@ class DashboardStateMixin:
                 discontinuity=target_discontinuity,
                 authoritative_time_s=float(snapshot.time_s),
             )
+        if not self.t_s:
+            # The retained plotting window moves, but the mission clock does not.
+            self._mission_start_time_s = float(snapshot.time_s)
         self.t_s.append(float(snapshot.time_s))
         if not hasattr(self, "sample_wall_s"):
             self.sample_wall_s = []

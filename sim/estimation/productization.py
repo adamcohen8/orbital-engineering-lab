@@ -5,6 +5,9 @@ import json
 import os
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from fractions import Fraction
+from numbers import Integral
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -369,30 +372,93 @@ def check_od_evidence_freshness(
     }
 
 
+def _parity_number(value: Any, field: str) -> int | Fraction:
+    """Compare represented values without first rounding them or their difference."""
+    if isinstance(value, np.ndarray) and value.ndim == 0:
+        value = value.item()
+    if isinstance(value, Integral):
+        return int(value)
+    if isinstance(value, Fraction):
+        return value
+    try:
+        if isinstance(value, str):
+            value = Decimal(value)
+        if isinstance(value, Decimal):
+            # Avoid expanding unbounded decimal exponents into huge integers.
+            if not value.is_finite() or (value and (not np.isfinite(float(value)) or float(value) == 0)):
+                raise ValueError("unrepresentable decimal")
+            if not value:
+                return 0
+        numerator, denominator = value.as_integer_ratio()
+        return Fraction(int(numerator), int(denominator))
+    except (AttributeError, InvalidOperation, TypeError, ValueError, OverflowError, ZeroDivisionError) as exc:
+        raise ValueError(f"OD execution parity requires finite real numeric inputs for {field!r}.") from exc
+
+
+def _parity_delta(a: Any, b: Any, field: str) -> int | Fraction:
+    left, right = _parity_number(a, field), _parity_number(b, field)
+    delta = abs(left - right)
+    if isinstance(delta, int):
+        return delta
+    # Keep integral differences exact for mixed integer/float comparisons.
+    # A float-only overflow must still fail even if another component is larger.
+    if delta.denominator == 1 and (isinstance(left, int) or isinstance(right, int)):
+        return delta.numerator
+    try:
+        float(delta)
+    except OverflowError as exc:
+        raise ValueError(f"OD execution parity requires finite differences for {field!r}.") from exc
+    return delta
+
+
+def _parity_display(value: int | Fraction, name: str, field: str) -> dict[str, Any]:
+    if isinstance(value, int):
+        return {name: value}
+    try:
+        displayed = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"OD execution parity requires a finite {name} for {field!r}.") from exc
+    if value.denominator == 1:
+        return {name: value.numerator}
+    if displayed == value:
+        return {name: displayed}
+    # Explain a boundary verdict even if the rounded JSON numbers are equal.
+    return {name: displayed, f"{name}_exact": str(value)}
+
+
 def compare_od_execution_parity(
     left: Mapping[str, Any],
     right: Mapping[str, Any],
     *,
     fields: Mapping[str, float],
 ) -> dict[str, Any]:
+    if not fields:
+        raise ValueError("OD execution parity requires at least one field.")
     rows = []
     for field, tolerance in fields.items():
+        tolerance = _parity_number(tolerance, field)
+        if tolerance < 0:
+            raise ValueError(f"OD execution parity requires a finite nonnegative tolerance for {field!r}.")
         left_value = _nested_value(left, field)
         right_value = _nested_value(right, field)
-        if isinstance(left_value, (list, tuple)) or isinstance(right_value, (list, tuple)):
-            difference = float(
-                np.max(np.abs(np.asarray(left_value, dtype=float) - np.asarray(right_value, dtype=float)))
-            )
-        else:
-            difference = abs(float(left_value) - float(right_value))
+        # Keep integer components intact even within a mixed input vector.
+        lhs = np.asarray(left_value, dtype=object)
+        rhs = np.asarray(right_value, dtype=object)
+        # Broadcasting could otherwise compare a scalar with an entire vector.
+        if lhs.shape != rhs.shape or not lhs.size:
+            raise ValueError(f"OD execution parity requires equal, nonempty shapes for {field!r}.")
+        difference = max(
+            _parity_delta(a, b, field)
+            for a, b in zip(lhs.flat, rhs.flat, strict=True)
+        )
         rows.append(
             {
                 "field": field,
                 "left": left_value,
                 "right": right_value,
-                "absolute_max_difference": difference,
-                "tolerance": float(tolerance),
-                "passed": difference <= float(tolerance),
+                **_parity_display(difference, "absolute_max_difference", field),
+                **_parity_display(tolerance, "tolerance", field),
+                "passed": difference <= tolerance,
             }
         )
     return {
@@ -419,13 +485,30 @@ def write_standard_od_plots(report: Mapping[str, Any], output_dir: str | Path) -
         [float(np.trace(np.asarray(row.get("filtered_covariance", row.get("covariance")), dtype=float))) for row in records]
     )
     state_error = np.asarray([_record_position_error_m(row) for row in records])
-    maneuver = np.asarray([bool(row.get("maneuver_confirmed", False)) for row in records])
+    flags = [row.get("maneuver_confirmed") for row in records]
+    if any(flag is not None and not isinstance(flag, (bool, np.bool_)) for flag in flags):
+        raise ValueError("maneuver_confirmed must be a boolean or absent")
+    maneuver = np.asarray(flags, dtype=bool)
+    available = sum(flag is not None for flag in flags)
+    confirmed = int(maneuver.sum())
+    if available == 0:
+        title = "Maneuver flags unavailable"
+    elif confirmed:
+        title = f"{confirmed} confirmed sample{'s' if confirmed != 1 else ''}"
+        if available < len(flags):
+            title += " · Incomplete maneuver flags"
+    elif available < len(flags):
+        title = "Incomplete maneuver flags"
+    else:
+        title = "No confirmed maneuvers"
     paths = {}
 
     def save(name: str, ylabel: str, values: np.ndarray, *, markers: bool = False) -> None:
         fig, axis = plt.subplots(figsize=(8.0, 4.5), constrained_layout=True)
         axis.plot(time, values, color="#26c6da", linewidth=1.8)
-        if markers and np.any(maneuver):
+        if markers:
+            axis.set_title(title)
+        if markers and confirmed:
             axis.scatter(time[maneuver], values[maneuver], color="#ffb300", marker="x", s=65, label="confirmed")
             axis.legend(loc="best")
         axis.set_xlabel("Time (s)")

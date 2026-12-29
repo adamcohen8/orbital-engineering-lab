@@ -10,7 +10,6 @@ from threading import local
 import numpy as np
 
 from sim.acceleration.settings import acceleration_enabled_from_mode
-from sim.dynamics.orbit.epoch import datetime_to_julian_date, gmst_angle_rad_from_jd
 from sim.dynamics.orbit.msis86_coeff import PD, PDL_0, PDL_1, PDM, PS, PT, PTM, SW, SWC
 from sim.dynamics.orbit.space_weather_data import (
     _load_swdata as _load_swdata,
@@ -177,7 +176,7 @@ def _globe5_quiet_python(
         )
 
     t14 = f2 * (
-        (p[40] * plg33 + (p[94] * plg54 + p[47] * plg74) * cd14) * s3tloc
+        (p[40] * plg44 + (p[94] * plg54 + p[47] * plg74) * cd14) * s3tloc
         + (p[41] * plg44 + (p[95] * plg54 + p[49] * plg74) * cd14) * c3tloc
     )
     total = 0.0
@@ -231,7 +230,7 @@ class _Output:
     t: np.ndarray = field(default_factory=lambda: np.zeros(3, dtype=float))
 
 
-@lru_cache(maxsize=8)
+# Resolve each standalone request so retargeted links select a new parsed table.
 def _resolve_table_path(raw: str) -> str:
     p = Path(str(raw)).expanduser()
     if not p.is_absolute():
@@ -240,8 +239,8 @@ def _resolve_table_path(raw: str) -> str:
 
 
 def _day_of_year(dt_utc: datetime) -> float:
-    start = datetime(dt_utc.year, 1, 1, tzinfo=timezone.utc)
-    return 1.0 + (dt_utc - start).total_seconds() / 86400.0
+    # GTS5 separates the integer day in IYD from seconds of UT in SEC.
+    return float(dt_utc.timetuple().tm_yday)
 
 
 def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float, tuple[float, ...]]:
@@ -536,7 +535,7 @@ class _MSIS86:
             + (p[9] * plg[3, 3] + p[43] * plg[5, 3] + t82) * self.s2tloc
         )
         t[14] = f2 * (
-            (p[40] * plg[3, 3] + (p[94] * plg[5, 4] + p[47] * plg[7, 4]) * cd14 * self.swc[5]) * self.s3tloc
+            (p[40] * plg[4, 4] + (p[94] * plg[5, 4] + p[47] * plg[7, 4]) * cd14 * self.swc[5]) * self.s3tloc
             + (p[41] * plg[4, 4] + (p[95] * plg[5, 4] + p[49] * plg[7, 4]) * cd14 * self.swc[5]) * self.c3tloc
         )
         if self.sw[9] == -1.0 and p[52] != 0.0:
@@ -784,7 +783,7 @@ class _MSIS86:
         zh28 = PDM1[3, 3]
         zhm28 = PDM1[4, 3] * PDL11[6]
         _, b28 = dens(zh28, db28, 28.0 - xmm, -1.0)
-        if alt < altl[3] and self.sw[15] != 0.0:
+        if alt <= altl[3] and self.sw[15] != 0.0:
             _, dm28 = dens(alt, b28, xmm, 0.0)
             d[3] = self._dnet(d[3], dm28, zhm28, xmm, 28.0)
 
@@ -801,11 +800,11 @@ class _MSIS86:
         )
         db04 = PDM1[1, 1] * math.exp(g4) * PD1[1, 1]
         t[2], d[1] = dens(alt, db04, 4.0, -0.40)
-        if alt < altl[1] and self.sw[15] != 0.0:
+        if alt <= altl[1] and self.sw[15] != 0.0:
             t[2], b04 = dens(PDM1[3, 1], db04, 4.0 - xmm, -1.40)
             t[2], dm04 = dens(alt, b04, xmm, 0.0)
             d[1] = self._dnet(d[1], dm04, zhm28, xmm, 4.0)
-            d[1] *= self._ccor(alt, math.log(b28 * PDM1[2, 1] / b04), PDM1[6, 2] * PDL11[2], PDM1[5, 1] * PDL11[1])
+            d[1] *= self._ccor(alt, math.log(b28 * PDM1[2, 1] / b04), PDM1[6, 1] * PDL11[2], PDM1[5, 1] * PDL11[1])
 
         g16 = self.sw[21] * self._globe5(
             input_.doy,
@@ -912,7 +911,10 @@ class _MSIS86:
             d[8] *= self._ccor(alt, PDM1[4, 7] * PDL01[6], PDM1[8, 7] * PDL01[5], PDM1[7, 7] * PDL01[4])
 
         d[6] = 1.66e-24 * (4.0 * d[1] + 16.0 * d[2] + 28.0 * d[3] + 32.0 * d[4] + 40.0 * d[5] + d[7] + 14.0 * d[8])
-        return float(max(0.0, 1000.0 * d[6]))
+        density = 1000.0 * d[6]
+        if not math.isfinite(density):
+            raise ValueError("MSIS-86 returned non-finite density.")
+        return float(max(0.0, density))
 
 
 def _workspace_model() -> _MSIS86:
@@ -929,12 +931,15 @@ def msis86_density(alt_km: float, lat_deg: float, lon_deg: float, dt_utc: dateti
         dt_utc = dt_utc.replace(tzinfo=timezone.utc)
     dt_utc = dt_utc.astimezone(timezone.utc)
     f107a, f107, ap = _solar_geomagnetic_inputs(dt_utc, env)
-    jd_utc = datetime_to_julian_date(dt_utc)
     lst_hr = env.get("msis86_lst_hr")
     if lst_hr is None:
-        lst_hr = (
-            ((math.radians(float(lon_deg)) + gmst_angle_rad_from_jd(jd_utc)) % (2.0 * math.pi)) * 24.0 / (2.0 * math.pi)
-        )
+        # GTS5 needs apparent solar time. Reuse the same MSIS-86 convention
+        # as the compatibility path, which resolves this before angle conversion.
+        from sim.dynamics.orbit.atmosphere import _local_solar_time_hr
+
+        lst_hr = _local_solar_time_hr(lon_deg, dt_utc, env)
+    if not math.isfinite(float(lst_hr)):
+        raise ValueError("MSIS-86 local solar time must be finite.")
     sec = dt_utc.hour * 3600.0 + dt_utc.minute * 60.0 + dt_utc.second + dt_utc.microsecond * 1e-6
     input_ = _Input(
         doy=_day_of_year(dt_utc),

@@ -12,6 +12,8 @@ from sim.dynamics.orbit.epoch import TIME_DEPENDENT_ENV_CACHE_KEY
 from sim.execution.object_workers import ObjectStepInput, ObjectStepResult
 from sim.numeric_backend import normalize_numeric_backend
 
+_OVERLAP_TOLERANCE_KM = 1.0e-10
+
 
 class SphericalCollisionStepper:
     """Propagate a passive pair to first contact and resume after an elastic impulse."""
@@ -72,10 +74,12 @@ class SphericalCollisionStepper:
         dt_s: float,
         *,
         depth: int = 0,
+        end_states: dict[str, StateTruth] | None = None,
     ) -> tuple[float, dict[str, StateTruth]] | None:
         """Search a swept relative segment, refining curvature near possible contact."""
         start_rel = self._relative(states)
-        end_states = self._propagate(states, dt_s)
+        if end_states is None:
+            end_states = self._propagate(states, dt_s)
         end_rel = self._relative(end_states)
         chord = end_rel - start_rel
         if self.numeric_backend == "rust":
@@ -96,7 +100,9 @@ class SphericalCollisionStepper:
         near_contact = chord_miss <= self.radius_km + 2.0 * deviation
         uncertain = abs(chord_miss - self.radius_km) <= 2.0 * deviation + 1.0e-10
         if depth < 16 and dt_s > 1.0e-7 and (deviation > 0.1 * self.radius_km or uncertain):
-            first = self._first_contact_in_segment(states, 0.5 * dt_s, depth=depth + 1)
+            first = self._first_contact_in_segment(
+                states, 0.5 * dt_s, depth=depth + 1, end_states=midpoint_states,
+            )
             if first is not None:
                 return first
             second = self._first_contact_in_segment(midpoint_states, 0.5 * dt_s, depth=depth + 1)
@@ -110,22 +116,33 @@ class SphericalCollisionStepper:
         for candidate in candidates:
             if candidate <= 0.0:
                 continue
-            trial = self._propagate(states, candidate * dt_s)
-            if float(np.linalg.norm(self._relative(trial))) > self.radius_km:
+            if candidate == 0.5:
+                trial = midpoint_states
+            elif candidate == 1.0:
+                trial = end_states
+            else:
+                trial = self._propagate(states, candidate * dt_s)
+            trial_distance = float(np.linalg.norm(self._relative(trial)))
+            if trial_distance > self.radius_km:
                 continue
             lo, hi = 0.0, candidate * dt_s
             for _ in range(48):
-                if hi - lo <= max(1.0e-10, dt_s * 1.0e-10):
+                # Time convergence alone can leave a fast pair overlapped
+                # beyond the next step's entry tolerance.
+                if (
+                    hi - lo <= max(1.0e-10, dt_s * 1.0e-10)
+                    and trial_distance >= self.radius_km - _OVERLAP_TOLERANCE_KM
+                ):
                     break
                 mid = 0.5 * (lo + hi)
                 at_mid = self._propagate(states, mid)
-                if float(np.linalg.norm(self._relative(at_mid))) <= self.radius_km:
-                    hi = mid
+                mid_distance = float(np.linalg.norm(self._relative(at_mid)))
+                if mid_distance <= self.radius_km:
+                    hi, trial, trial_distance = mid, at_mid, mid_distance
                 else:
                     lo = mid
-            contact = self._propagate(states, hi)
-            if self._closing_speed(contact) > 0.0:
-                return hi, contact
+            if self._closing_speed(trial) > 0.0:
+                return hi, trial
         return None
 
     def _impact(self, states: dict[str, StateTruth], time_s: float) -> dict[str, Any]:
@@ -188,14 +205,19 @@ class SphericalCollisionStepper:
             raise RuntimeError("Collision objects must share one time interval.")
         states = {item.object_id: item.initial_truth.copy() for item in inputs}
         self.last_events = []
-        if float(np.linalg.norm(self._relative(states))) < self.radius_km - 1.0e-10:
+        separation = float(np.linalg.norm(self._relative(states)))
+        if separation < self.radius_km - _OVERLAP_TOLERANCE_KM:
             raise ValueError("Spherical collision objects begin overlapped.")
+        # A closing pair already at contact needs no interior search.
+        if t_next > t_s and separation <= self.radius_km and self._closing_speed(states) > 0.0:
+            self.last_events.append(self._impact(states, t_s))
         current_s = t_s
         while current_s < t_next - 1.0e-12:
             h = min(float(self.engine.sim_substep_s), t_next - current_s)
-            contact = self._first_contact_in_segment(states, h)
+            end_states = self._propagate(states, h)
+            contact = self._first_contact_in_segment(states, h, end_states=end_states)
             if contact is None:
-                states = self._propagate(states, h)
+                states = end_states
                 current_s += h
                 continue
             tau, states = contact
@@ -208,6 +230,14 @@ class SphericalCollisionStepper:
                 epsilon_s = min(1.0e-9, t_next - current_s)
                 states = self._propagate(states, epsilon_s)
                 current_s += epsilon_s
+        if current_s < t_next:
+            # A positive tail below the event-search tolerance still belongs
+            # to the owner interval. Its midpoint may not advance the clock.
+            states = self._propagate(states, t_next - current_s)
+            if np.linalg.norm(self._relative(states)) <= self.radius_km and self._closing_speed(states) > 0.0:
+                self.last_events.append(self._impact(states, t_next))
+                if len(self.last_events) > 8:
+                    raise RuntimeError("More than eight collisions occurred in one simulation step; reduce dt_s.")
         elapsed = (perf_counter() - started) / 2.0
         return [
             ObjectStepResult(

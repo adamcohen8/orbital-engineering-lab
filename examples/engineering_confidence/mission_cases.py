@@ -2,6 +2,7 @@
 
 import json
 import math
+from itertools import zip_longest
 from pathlib import Path
 
 import numpy as np
@@ -55,26 +56,37 @@ def scenario(path, name):
     return data
 
 
-def launch(scale, duration=600, *, step=2.0):
-    data = scenario(LAUNCH, "deployment")
-    data["simulator"]["dt_s"] = step
-    # Fixed design reference at t=472 s from the nominal development run.
+def _development_reference():
+    # Fixed design reference from the nominal 2 s development run.
     # Initialize the same passive target at liftoff for every realization.
+    nominal_separation_s = 474
     nominal = np.array(
         [
-            -3401.8483354371883,
-            4858.292378611088,
-            3101.005301032504,
-            -6.645615595471912,
-            -3.91318374505829,
-            -0.6951094715712808,
+            -3407.5445214637352,
+            4877.048487457709,
+            3110.779879564483,
+            -6.650095346531359,
+            -3.7918031627196864,
+            -0.6368522582578598,
         ]
     )
     target = ric_rect_state_to_eci(np.array([0.0, 2.0, 0.0, 0.0, 0.0, 0.0]), nominal[:3], nominal[3:])
-    for _ in range(236):
+    for _ in range(nominal_separation_s // 2):
         target = propagate_two_body_rk4(target, -2.0, EARTH_MU_KM3_S2, np.zeros(3))
+    return dict(position_eci_km=target[:3].tolist(), velocity_eci_km_s=target[3:].tolist())
+
+
+def launch(scale, duration=600, *, step=2.0, reference=None):
+    data = scenario(LAUNCH, "deployment")
+    data["simulator"]["dt_s"] = step
+    # The satellite substeps must fit inside the launch sample interval.
+    # The rocket calls the guidance stack once per launch step.
+    dynamics = data["simulator"]["dynamics"]
+    for kind in ("orbit", "attitude"):
+        key = f"{kind}_substep_s"
+        dynamics[kind][key] = min(step, dynamics[kind][key])
     obj = scenario(HOLD, "hold")["objects"]["target"]
-    obj["initial_state"] = dict(position_eci_km=target[:3].tolist(), velocity_eci_km_s=target[3:].tolist())
+    obj["initial_state"] = _development_reference() if reference is None else reference
     data["objects"]["target"] = obj
     data["objects"]["rocket"]["specs"]["thrust_scale"] = scale
     data["simulator"]["duration_s"] = duration
@@ -111,15 +123,34 @@ def requirements():
 def separation(producer):
     summary = json.loads((producer.directory / "master_run_summary.json").read_text())
     score = summary["orbital_delivery"]
-    rows = producer.rows("SELECT * FROM object_state WHERE object_id='payload' ORDER BY sample_index")
     dt = producer.config["simulator"]["dt_s"]
     samples = round(producer.config["simulator"]["duration_s"] / dt) + 1
-    expected_grid = [(i, i * dt) for i in range(samples)]
-    if [(r["sample_index"], r["time_s"]) for r in rows] != expected_grid or any(
-        sum(r[k] is None for k in COLUMNS) not in (0, 6) for r in rows
+    # Read the full history in bounded, indexed pages. A fine launch grid
+    # exceeds the review API's instruction budget in one wide query.
+    first = None
+    for start in range(0, samples, 1000):
+        stop = min(start + 1000, samples)
+        rows = producer.rows(
+            f"SELECT sample_index, time_s, {', '.join(COLUMNS)} FROM object_state "
+            f"WHERE object_id='payload' AND sample_index >= {start} AND sample_index < {stop} "
+            "ORDER BY sample_index"
+        )
+        if len(rows) != stop - start:
+            raise ValueError("Incomplete deployment history")
+        for i, row in enumerate(rows, start):
+            if (row["sample_index"], row["time_s"]) != (i, i * dt):
+                raise ValueError("Incomplete deployment history")
+            if first is None and all(row[k] is None for k in COLUMNS):
+                continue
+            if any(row[k] is None or not math.isfinite(row[k]) for k in COLUMNS):
+                raise ValueError("Incomplete deployment history")
+            if first is None:
+                first = row
+    if producer.rows(
+        "SELECT sample_index FROM object_state WHERE object_id='payload' "
+        f"AND (sample_index < 0 OR sample_index >= {samples}) LIMIT 1"
     ):
-        raise ValueError("Incomplete deployment history")
-    first = next((r for r in rows if all(r[k] is not None for k in COLUMNS)), None)
+        raise ValueError("Unexpected deployment samples")
     if first is None:
         if summary["rocket_insertion_time_s"] is not None or score.get("failure_reasons") != ["payload_not_delivered"]:
             raise ValueError("Unresolved delivery")
@@ -166,6 +197,28 @@ def waypoint(consumer):
     return last["range_km"], speed * 1000, rows
 
 
+def verify_recovery_clock(consumer, *, orbit_step=1.0):
+    invocations = consumer.rows("""SELECT invocation_time_ns FROM fsw_invocations
+        WHERE object_id='chaser' ORDER BY invocation_time_ns""")
+    intervals = consumer.rows("""SELECT interval_start_ns, interval_end_ns FROM actuator_realization
+        WHERE object_id='chaser' ORDER BY interval_start_ns""")
+    ticks = list(range(0, 901 * 10**9, 10**9))
+    # Each controller release terminates the current propagation interval.
+    # A smaller orbit substep can split the interval without adding commands.
+    step_ns = max(1, round(orbit_step * 10**9))
+    expected = (
+        (start, min(start + step_ns, end))
+        for tick, end in zip(ticks[:-1], ticks[1:], strict=True)
+        for start in range(tick, end, step_ns)
+    )
+    actual = ((r["interval_start_ns"], r["interval_end_ns"]) for r in intervals)
+    if [r["invocation_time_ns"] for r in invocations] != ticks or any(
+        a != b for a, b in zip_longest(actual, expected)
+    ):
+        raise ValueError("Unexpected recovery control cadence")
+    return len(intervals)
+
+
 def recover(producer, root, limit, seed, *, run, orbit_step=5.0, export_terminal=False):
     states, score = separation(producer)
     trace = dict(producer=producer.receipt, states=states, delivery=score)
@@ -174,10 +227,11 @@ def recover(producer, root, limit, seed, *, run, orbit_step=5.0, export_terminal
     if score.get("scored") is False:
         return evidence(requirements(), dict(deployed=1), {}) | trace
     data = initialize(recovery(limit, seed), states, PAIR)
-    # Preserve the 5 s flight software and measurement clocks during refinement.
+    # The 1 s controller splits propagation inside each 5 s simulator and measurement interval.
     data["simulator"]["dynamics"]["orbit"]["orbit_substep_s"] = orbit_step
     consumer = phase(root, data, run=run)
     verify_link(consumer, states, PAIR)
+    intervals = verify_recovery_clock(consumer, orbit_step=orbit_step)
     distance, speed, rows = waypoint(consumer)
     if export_terminal:
         trace["next_states"] = select_states(consumer, ["chaser"], rows[0]["sample_index"])
@@ -198,6 +252,7 @@ def recover(producer, root, limit, seed, *, run, orbit_step=5.0, export_terminal
             terminal=rows,
             initial_measured_range_m=first_range,
             measurement_count=len(measured),
+            actuator_interval_count=intervals,
         )
     )
 

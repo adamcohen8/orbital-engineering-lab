@@ -41,16 +41,21 @@ def _resolve_satellite_isp_s(specs: dict[str, Any]) -> float:
     thr = str(specs.get("thruster", "")).strip().upper()
     if thr in ("BASIC_CHEMICAL_BOTTOM_Z", "BASIC_CHEMICAL_Z_BOTTOM"):
         return float(BASIC_CHEMICAL_BOTTOM_Z.isp_s)
-    orbital = dict(dict(specs.get("actuators", {}) or {}).get("orbital", {}) or {})
-    electric = dict(orbital.get("electric_propulsion", {}) or {})
+    # Read the same preset and local overrides as the component factory.
+    # This supplies Isp only. The v2 profile still selects the hardware.
+    actuators = resolve_actuator_specs_from_satellite_specs(specs) or {}
+    orbital = dict(actuators.get("orbital") or {}) if actuators.get("enabled", True) else {}
+    electric = _enabled_device_mapping(orbital.get("electric_propulsion")) or {}
     if electric.get("isp_s") is not None:
         return float(electric["isp_s"])
-    rcs = dict(orbital.get("rcs_cluster", {}) or {})
+    rcs = _enabled_device_mapping(orbital.get("rcs_cluster")) or {}
     if rcs.get("isp_s") is not None:
         return float(rcs["isp_s"])
     thrusters = list(rcs.get("thrusters", []) or [])
     if thrusters and dict(thrusters[0] or {}).get("isp_s") is not None:
         return float(dict(thrusters[0] or {})["isp_s"])
+    if orbital.get("isp_s") is not None:
+        return float(orbital["isp_s"])
     # The ideal-wrench reference profile historically accepted a fuel load
     # without naming a propulsion preset.  Give that abstract force source the
     # same chemical-reference Isp used by the legacy actuator stack so fuel is

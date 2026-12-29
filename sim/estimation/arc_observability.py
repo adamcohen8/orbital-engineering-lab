@@ -82,11 +82,15 @@ def _scaled_columns(design: np.ndarray, parameter_scales: Sequence[float] | None
     return design * scales[None, :], scales
 
 
+def _rank_cutoff(matrix: np.ndarray, largest: float, rank_rtol: float) -> float:
+    return float(largest) * max(float(rank_rtol), np.finfo(float).eps * max(matrix.shape))
+
+
 def _rank_condition(matrix: np.ndarray, rank_rtol: float) -> tuple[int, np.ndarray, float | None]:
     if matrix.shape[1] == 0:
         return 0, np.empty(0, dtype=float), None
     singular = np.linalg.svd(matrix, compute_uv=False)
-    threshold = singular[0] * max(rank_rtol, np.finfo(float).eps * max(matrix.shape))
+    threshold = _rank_cutoff(matrix, singular[0], rank_rtol)
     rank = int(np.count_nonzero(singular > threshold))
     condition = float(singular[0] / singular[-1]) if rank == matrix.shape[1] else None
     return rank, singular, condition
@@ -96,7 +100,7 @@ def _projection_basis(matrix: np.ndarray, rank_rtol: float) -> np.ndarray:
     if matrix.shape[1] == 0:
         return np.empty((matrix.shape[0], 0), dtype=float)
     left, singular, _ = np.linalg.svd(matrix, full_matrices=False)
-    threshold = singular[0] * max(rank_rtol, np.finfo(float).eps * max(matrix.shape))
+    threshold = _rank_cutoff(matrix, singular[0], rank_rtol)
     return left[:, singular > threshold]
 
 
@@ -113,8 +117,11 @@ def _separation(matrix: np.ndarray, index: int, other_indices: Sequence[int], ra
     residual = _projection_residual(target, other, rank_rtol)
     norm = float(np.linalg.norm(target))
     residual_norm = float(np.linalg.norm(residual))
-    rank_without, _, _ = _rank_condition(other, rank_rtol)
-    rank_with, _, _ = _rank_condition(np.column_stack((other, target)), rank_rtol)
+    combined = np.column_stack((other, target))
+    rank_with, singular, _ = _rank_condition(combined, rank_rtol)
+    # Removing a strong column must not promote weak directions by lowering the cutoff.
+    threshold = _rank_cutoff(combined, singular[0], rank_rtol)
+    rank_without = int(np.count_nonzero(np.linalg.svd(other, compute_uv=False) > threshold))
     return norm, residual_norm, residual_norm / norm if norm else 0.0, rank_without, rank_with
 
 

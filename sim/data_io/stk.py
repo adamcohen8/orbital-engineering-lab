@@ -76,6 +76,8 @@ def read_stk(path, *, object_id: str) -> Trajectory:
     frame = FRAMES.get(metadata["CoordinateSystem"])
     if frame is None:
         raise DataIOError("Unsupported STK coordinate system; no frame inference is performed.")
+    if frame == "ITRF" and metadata["CentralBody"].upper() != "EARTH":
+        raise DataIOError("STK Fixed axes map to ITRF only for Earth.")
     scale = {"Kilometers": 1.0, "Meters": 0.001}.get(metadata["DistanceUnit"])
     if scale is None:
         raise DataIOError("STK DistanceUnit must be Meters or Kilometers.")
@@ -96,6 +98,8 @@ def encode_stk(trajectory: Trajectory) -> bytes:
     frames = {v: k for k, v in FRAMES.items()}
     if t.frame not in frames:
         raise DataIOError("STK output requires a supported named coordinate system.")
+    if t.frame == "ITRF" and t.center.upper() != "EARTH":
+        raise DataIOError("STK Fixed axes map to ITRF only for Earth.")
     if t.covariances is not None:
         raise DataIOError("The bounded STK .e profile cannot carry covariance; export OEM or trajectory JSON.")
     if t.metadata.get("discontinuity_sample_indices"):

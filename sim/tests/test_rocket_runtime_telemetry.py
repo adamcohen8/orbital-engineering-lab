@@ -64,3 +64,33 @@ def test_step_acceleration_field_and_missing_field_fallback(tmp_path, monkeypatc
         expected = state._last_step_thrust_accel_eci_km_s2
     np.testing.assert_array_equal(engine.thrust_hist["rocket"][1], expected)
     assert len(calls) == int(drop_telemetry)
+
+
+def test_final_stage_thrust_to_weight_uses_accelerated_stack():
+    from types import SimpleNamespace
+
+    from sim.presets.rockets import BASIC_TWO_STAGE_STACK
+    from sim.rocket import HoldAttitudeGuidance, RocketAscentSimulator, RocketSimConfig, RocketVehicleConfig
+
+    sim = RocketAscentSimulator(
+        RocketSimConfig(numeric_backend="python", attitude_mode="cheater"),
+        RocketVehicleConfig(BASIC_TWO_STAGE_STACK, payload_mass_kg=150.0),
+        HoldAttitudeGuidance(throttle=1.0),
+    )
+    state = sim.initial_state()
+    state.active_stage_index = 1
+    state.stage_prop_remaining_kg[:] = [0.0, 100.0]
+    state.mass_kg = BASIC_TWO_STAGE_STACK.stages[1].dry_mass_kg + 100.0 + sim.vehicle_cfg.payload_mass_kg
+    agent = SimpleNamespace(
+        rocket_state=state, rocket_sim=sim, rocket_guidance=sim.guidance,
+        truth=owner._rocket_state_to_truth(state), rocket_resources=None, belief=None,
+    )
+    engine = SimpleNamespace(
+        decision_contexts=SimpleNamespace(outer_context=lambda **kw: kw),
+        _run_agent_decision=lambda ctx: {}, zero3=np.zeros(3),
+    )
+    result = owner._RocketStepper(engine).step(agent=agent, world_truth_decision={}, t_s=0.0, t_next=1.0)
+    assert agent.rocket_state.mass_kg == sim.vehicle_cfg.payload_mass_kg
+    # For this one-second interval the applied delta-v in m/s also
+    # gives the acceleration in m/s². No thrust acted on the bare payload.
+    assert result.metrics["thrust_to_weight"] == pytest.approx(result.delta_v_m_s / 9.80665)

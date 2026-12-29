@@ -29,7 +29,7 @@ def test_request_resolves_timezone_and_normalizes_ids():
     assert request.start == "2024-01-10T00:00:00Z" and request.object_ids == (1, 2)
 
 
-@pytest.mark.parametrize("text", ['{"a":1,"a":2}', '{"x":NaN}', '{"x":Infinity}'])
+@pytest.mark.parametrize("text", ['{"a":1,"a":2}', '{"x":NaN}', '{"x":Infinity}', '{"x":1e999}', '{"x":-1e999}'])
 def test_duplicate_and_nonfinite_json_rejected(text):
     with pytest.raises(AcquisitionError):
         strict_json(text)

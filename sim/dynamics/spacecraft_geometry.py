@@ -345,10 +345,7 @@ class GeometryAreaProfile:
                 center_of_pressure_body_m=np.array(self.center_of_pressure_body_m[best], dtype=float),
             )
         k = int(max(1, min(nearest_neighbors, self.directions_body.shape[0])))
-        idx = np.argpartition(-dots, k - 1)[:k]
-        chord = np.linalg.norm(self.directions_body[idx] - u[None, :], axis=1)
-        weights = 1.0 / np.maximum(chord, 1e-12) ** float(max(distance_power, 1e-9))
-        weights = weights / np.sum(weights)
+        idx, weights = _profile_weights(self.directions_body, u, dots, k, distance_power)
         weighted_areas = self.projected_area_m2[idx] * weights
         area = float(np.sum(weighted_areas))
         if area_only:
@@ -392,6 +389,70 @@ class GeometryAreaProfile:
 
 
 _PROFILE_LOOKUP = GeometryAreaProfile.lookup
+_PROFILE_AREA = GeometryAreaProfile.projected_area_for_direction_m2
+_PROFILE_INTERPOLATE = GeometryAreaProfile._interpolate
+
+
+def _profile_weights(directions, u, dots, k, distance_power):
+    """Select and weight the same ordered neighbors for one direction or a stack."""
+    idx = np.argpartition(-dots, k - 1)[..., :k]
+    chord = np.linalg.norm(directions[idx] - u[..., None, :], axis=-1)
+    weights = 1.0 / np.maximum(chord, 1e-12) ** float(max(distance_power, 1e-9))
+    total = np.sum(weights) if weights.ndim == 1 else np.sum(weights, axis=-1, keepdims=True)
+    return idx, weights / total
+
+
+def _profile_ray_areas(profile, rays):
+    """Project an Earth-disk ray batch. Return None to keep scalar dispatch."""
+    if (type(profile) is not GeometryAreaProfile
+            or GeometryAreaProfile.lookup is not _PROFILE_LOOKUP
+            or GeometryAreaProfile.projected_area_for_direction_m2 is not _PROFILE_AREA
+            or GeometryAreaProfile._interpolate is not _PROFILE_INTERPOLATE
+            or vars(profile).keys() & {"lookup", "projected_area_for_direction_m2", "_interpolate"}
+            or type(rays) is not np.ndarray or rays.ndim != 2 or rays.shape[1] != 3 or len(rays) < 16):
+        return None
+    # A grouped ufunc reports underflow once for the batch instead of once
+    # per ray. Keep the original call order for observable underflow modes.
+    if np.geterr()["under"] != "ignore":
+        return None
+    directions = profile.directions_body
+    areas = profile.projected_area_m2
+    if not all(type(a) is np.ndarray and a.dtype == np.float64 and a.flags.c_contiguous
+               for a in (rays, directions, areas)):
+        return None
+    if (directions.ndim != 2 or directions.shape[1] != 3 or not len(directions)
+            or areas.shape != (len(directions),)
+            or not np.all(np.abs(directions) <= 1.0)
+            or not np.all(np.abs(areas) <= np.finfo(float).max / 4)):
+        return None
+    # Earth rays are unit vectors. Leave zero, invalid and extreme inputs to
+    # the scalar method, including its warnings and early returns.
+    largest = np.max(np.abs(rays), axis=1)
+    if not np.all((largest >= 0.5) & (largest <= 2.0)):
+        return None
+    count = len(directions)
+    k = min(_PROFILE_NEIGHBORS, count)
+    # Keep the dot and partition buffers bounded even at order 64 (8192 rays).
+    block = max(1, min(1024, 65536 // count))
+    result = np.empty(len(rays))
+    for first in range(0, len(rays), block):
+        out = result[first:first + block]
+        incident = -rays[first:first + block]
+        # Match the scalar linalg.norm dot reduction. Stack matrix-vector
+        # products as single columns, never turn them into a matrix product.
+        squared = np.fromiter((v.dot(v) for v in incident), dtype=float, count=len(incident))
+        u = incident / np.sqrt(squared)[:, None]
+        dots = (directions @ u[:, :, None])[:, :, 0]
+        best = np.argmax(dots, axis=1)
+        exact = dots[np.arange(len(dots)), best] >= 1.0 - 1e-12
+        if np.any(exact):
+            out[exact] = areas[best[exact]]
+            if np.all(exact):
+                continue
+            u, dots = u[~exact], dots[~exact]
+        idx, weights = _profile_weights(directions, u, dots, k, _PROFILE_DISTANCE_POWER)
+        out[~exact] = np.sum(areas[idx] * weights, axis=-1)
+    return result
 
 
 def fibonacci_sphere_directions(sample_count: int, *, include_body_axes: bool = True) -> np.ndarray:

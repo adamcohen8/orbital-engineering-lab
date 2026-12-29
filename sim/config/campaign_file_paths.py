@@ -15,7 +15,9 @@ _OBJECT_FIELDS = {"geometry_profile_path", "area_profile_path", "attitude_area_p
 
 
 def is_file_location_path(path: str) -> bool:
-    terminal = path.rsplit(".", 1)[-1].split("[", 1)[0]
+    # Campaign writes accept both field[0] and field.[0]. Classify the
+    # underlying field in either case, keeping the bundle allowlist exact.
+    terminal = path.replace(".[", "[").rsplit(".", 1)[-1].split("[", 1)[0]
     return terminal.endswith(("_path", "_file")) or terminal in {
         "output_dir", "summary_json", "prompt_file", "spice_kernels",
     }

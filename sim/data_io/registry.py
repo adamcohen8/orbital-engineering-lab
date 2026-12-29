@@ -4,12 +4,18 @@ from __future__ import annotations
 
 from importlib.util import find_spec
 
+from .requirements import READ_OPTIONS
+
 
 def formats():
     rows = []
 
     def add(ids, kind, profiles, *, read=True, write=True, options=(), dependency=None, limits=()):
         for identifier in ids:
+            required = list(options)
+            for key in READ_OPTIONS.get(identifier, ()):
+                if key not in required and f"{key} (read)" not in required:
+                    required.append(f"{key} (read)")
             rows.append(
                 {
                     "format": identifier,
@@ -17,7 +23,7 @@ def formats():
                     "read": read,
                     "write": write,
                     "profiles": profiles,
-                    "required_options": list(options),
+                    "required_options": required,
                     "optional_dependency": dependency,
                     "dependency_available": dependency is None or find_spec(dependency) is not None,
                     "limits": list(limits),

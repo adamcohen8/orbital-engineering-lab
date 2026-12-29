@@ -59,6 +59,43 @@ def _advance(model, state, dt):
     return end
 
 
+def test_native_control_config_snapshot_is_private_and_replacement_safe():
+    import gc
+    import pickle
+    import weakref
+    from dataclasses import replace
+
+    from sim.rust_spacecraft_backend import _control_config, _control_snapshots
+
+    cfg = _config(thermal_control={
+        "node_id": "payload", "maximum_temperature_k": 320.0,
+        "restart_temperature_k": 298.0, "response": "throttle", "tick_s": 2.0,
+    })
+    cfg["power"]["controlled_loads"].append({
+        "id": "radio", "baseline_load_w": 3.0, "heat_fraction": 0.0, "priority": -1,
+    })
+    model = SpacecraftResources.from_specs(cfg)
+    controls = model.control_set
+    serialized = pickle.dumps(controls)
+    first = _control_config(model)
+    expected = first.tobytes()
+    first[:] = 0.0
+    second = _control_config(model)
+    assert second.tobytes() == expected
+    assert second.base.shape == first.base.shape == (2, 10)
+    assert second.flags.writeable and not np.shares_memory(first, second)
+    assert pickle.dumps(controls) == serialized
+    # Equal under Python comparison but different bytes on the wire.
+    payload, radio = controls.loads
+    controls.loads = (payload, replace(radio, heat_fraction=-0.0))
+    assert np.signbit(_control_config(model)[18])
+    assert controls in _control_snapshots
+    ref = weakref.ref(controls)
+    del controls, model
+    gc.collect()
+    assert ref() is None
+
+
 def test_controlled_load_is_stateful_and_preserves_requested_vs_served_energy():
     model = SpacecraftResources.from_specs(_config(thermal_control={
         "node_id": "payload",
@@ -86,6 +123,32 @@ def test_controlled_load_is_stateful_and_preserves_requested_vs_served_energy():
     assert second["resource_load.payload.load_served_w"] == pytest.approx(0.0)
     assert second["resource_load.payload.requested_energy_j"] == pytest.approx(40.0)
     assert second["resource_load.payload.withheld_energy_j"] == pytest.approx(20.0)
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+@pytest.mark.parametrize("limit, action_time", [(299.0, 0.0), (300.1, 1.0)])
+def test_control_promotion_keeps_prior_events_and_emits_limit_once(backend, limit, action_time):
+    cfg = _config(thermal_control={
+        "node_id": "payload", "maximum_temperature_k": limit, "restart_temperature_k": 298.0,
+        "response": "suspend", "tick_s": 1.0,
+    })
+    cfg["numeric_backend"] = backend
+    model = SpacecraftResources.from_specs(cfg)
+    first = _advance(model, _truth(), 1.0)
+    second = _advance(model, first, 1.0)
+    third = _advance(model, second, 1.0)
+    if action_time == 1.0:
+        excursion = first.resource_state["resource_events"][0]
+        assert excursion["kind"] == "thermal_excursion"
+        assert 0.0 < excursion["time_s"] < 1.0
+    trip = second.resource_state["resource_events"][0]
+    assert trip["kind"] == "thermal_limit"
+    assert trip["time_s"] == action_time
+    assert third.resource_state["resource_events"] == [trip]
+    assert [
+        row["time_s"] for state in (first, second, third)
+        for row in state.resource_state.get("resource_limits", ())
+    ] == [action_time]
 
 
 def test_throttle_and_restart_hysteresis():
@@ -180,3 +243,27 @@ def test_base_and_controlled_load_schedule_boundaries():
             assert model.base_demand_at(time_s) == base
             assert load.nominal_load_w(time_s) == controlled
             assert model.demand_at(time_s) == base + controlled + 0.25
+
+
+@pytest.mark.parametrize("response", ["suspend", "throttle"])
+def test_default_resource_events_match_reference_through_restart(response):
+    control = dict(node_id="payload", maximum_temperature_k=300.1, restart_temperature_k=300.,
+                   response=response, tick_s=0.5)
+    if response == "throttle":
+        control["throttle_fraction"] = 0.25
+    cfg = _config(thermal_control=control)
+    reference = SpacecraftResources.from_specs(cfg)
+    del cfg["numeric_backend"]
+    selected = SpacecraftResources.from_specs(cfg)
+    assert selected.numeric_backend == "rust"
+    left, right = _truth(), _truth()
+    for i, dt in enumerate((0.5, 0.5, 1., 1.)):
+        if i == 2:
+            selected = SpacecraftResources.from_specs(cfg)
+            left.resource_state["thermal_node.payload.temperature_k"] = 299.
+            right.resource_state["thermal_node.payload.temperature_k"] = 299.
+        left, right = _advance(reference, left, dt), _advance(selected, right, dt)
+        assert right.resource_state.get("resource_events") == left.resource_state.get("resource_events")
+        for key in ("thermal_node.payload.temperature_k", "resource_control.payload.tripped",
+                    "resource_load.payload.load_served_w", "resource_load.payload.withheld_energy_j"):
+            assert right.resource_state[key] == pytest.approx(left.resource_state[key], rel=1e-13, abs=1e-13)

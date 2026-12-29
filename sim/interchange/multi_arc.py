@@ -23,6 +23,7 @@ from typing import Any
 import numpy as np
 
 from sim.dynamics.planetary.resources import semantic_digest
+from sim.numeric_backend import normalize_numeric_backend
 
 from .estimate_handoff import (
     ContinuationRejected,
@@ -362,8 +363,10 @@ def _check_history(nodes):
     return seen
 
 
-def fixed_interval_smooth(nodes: Sequence[ArcNode]) -> tuple[ArcNode, ...]:
+def fixed_interval_smooth(nodes: Sequence[ArcNode], *, numeric_backend: str = "rust") -> tuple[ArcNode, ...]:
     """Run RTS smoothing and retain cross-time covariance in each node."""
+
+    backend = normalize_numeric_backend(numeric_backend)
 
     values = tuple(nodes)
     if len(values) < 2:
@@ -379,6 +382,30 @@ def fixed_interval_smooth(nodes: Sequence[ArcNode]) -> tuple[ArcNode, ...]:
     smooth_states = [np.array(item.filtered.vector, copy=True) for item in values]
     smooth_covariances = [np.array(item.filtered.covariance, copy=True) for item in values]
     cross_terms: list[np.ndarray | None] = [None] * len(values)
+    if backend == "rust":
+        from sim.rust_estimation_backend import rts_rows, rts_smooth
+
+        following_nodes = values[1:]
+        if any(r.predicted is None or r.transition_from_previous is None for r in following_nodes):
+            raise EstimateHandoffError("smoothing requires transition and predicted distribution at every boundary")
+
+        def reject_singular(left, right):
+            raise EstimateHandoffError("predicted covariance is singular")
+
+        smooth_states, smooth_covariances, cross = rts_smooth(
+            rts_rows(smooth_states, smooth_covariances),
+            rts_rows([r.predicted.vector for r in following_nodes], [r.predicted.covariance for r in following_nodes]),
+            np.stack([r.transition_from_previous for r in following_nodes]),
+            [1] * len(following_nodes), lag=None, normalize=False, stabilize=lambda p: 0.5 * (p + p.T),
+            singular=reject_singular, with_cross=True,
+        )
+        cross_terms[:-1] = cross
+    else:
+        _reference_smooth(values, smooth_states, smooth_covariances, cross_terms)
+    return _smoothed_nodes(values, smooth_states, smooth_covariances, cross_terms)
+
+
+def _reference_smooth(values, smooth_states, smooth_covariances, cross_terms):
     for index in range(len(values) - 2, -1, -1):
         current, following = values[index], values[index + 1]
         transition = following.transition_from_previous
@@ -395,6 +422,9 @@ def fixed_interval_smooth(nodes: Sequence[ArcNode]) -> tuple[ArcNode, ...]:
         )
         smooth_covariances[index] = 0.5 * (smooth_covariances[index] + smooth_covariances[index].T)
         cross_terms[index] = gain @ smooth_covariances[index + 1]
+
+
+def _smoothed_nodes(values, smooth_states, smooth_covariances, cross_terms):
     result = []
     for index, node in enumerate(values):
         metadata = dict(node.filtered.metadata, smoother="rts", smoothed=True)
@@ -536,7 +566,8 @@ def replay_with_late_observation(
     """Create a child revision while preserving the prior issued forecast.
 
     When ``recompute`` is supplied it receives ``(nodes, epoch, id)`` and must
-    return the recomputed chronological node sequence.  The callback is the
+    return the recomputed chronological node sequence with existing
+    measurements at their original epochs.  The callback is the
     estimator owner, so a late observation causes real forward replay while
     this contract preserves the as-issued packet and revision ledger.
     """
@@ -564,6 +595,11 @@ def replay_with_late_observation(
             raise ContinuationRejected("replay changed the terminal epoch")
         if not any(n.epoch_tai_s == epoch and measurement_id in n.measurement_ids for n in nodes):
             raise ContinuationRejected("replay omitted the late measurement at its epoch")
+        original_epochs = {mid: n.epoch_tai_s for n in checkpoint.nodes for mid in n.measurement_ids}
+        for node in nodes:
+            for mid in node.measurement_ids:
+                if mid in original_epochs and original_epochs[mid] != node.epoch_tai_s:
+                    raise ContinuationRejected("replay changed an existing measurement epoch")
     forecasts = dict(checkpoint.as_issued_forecasts)
     if as_issued_forecast is not None:
         if measurement_id in forecasts:

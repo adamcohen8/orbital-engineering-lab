@@ -42,7 +42,7 @@ def load_cr3bp_history(workspace: ReviewWorkspace, object_id: str) -> tuple:
     if row["state_frame"] != "cr3bp_rotating" or row["propagator_family"] != "CR3BP":
         raise ValueError("Research plots require cr3bp_rotating evidence; ECI rows cannot be relabeled.")
     name = str(row["propagator_name"])
-    if not name.endswith(" CR3BP"):
+    if not name.endswith(" CR3BP") or not name.removesuffix(" CR3BP").strip():
         raise ValueError("Missing CR3BP system identity.")
     system = cr3bp_system(name.removesuffix(" CR3BP"))
     result = workspace.query(STATE_SQL, [object_id], max_rows=100000, max_vm_steps=10000000)

@@ -41,7 +41,7 @@ simulator:
       model: two_body
       propagation_method: special
       integrator: rk4
-      numeric_backend: python
+      numeric_backend: rust
       orbit_substep_s: 10.0
       earth_radiation:
         enabled: true

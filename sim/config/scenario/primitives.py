@@ -227,6 +227,18 @@ def _enforce_strict_booleans(value: Any, path: str = "root") -> None:
     if isinstance(value, dict):
         for key, child in value.items():
             child_path = f"{path}.{key}"
+            # These maps are keyed by user IDs, which can themselves be
+            # names such as "drag" or "J2". Still check the fields below.
+            if path in {
+                "root.objects",
+                "root.ground_stations",
+                "root.analysis.covariance.objects",
+                "root.simulator.collisions.radii_m",
+                "root.simulator.termination.by_object",
+                "root.simulator.dynamics.reentry.termination.by_object",
+            }:
+                _enforce_strict_booleans(child, child_path)
+                continue
             if (
                 child_path == "root.simulator.execution.object_parallelism.enabled"
                 and isinstance(child, str)
@@ -279,6 +291,16 @@ def _parse_optional_float(value: Any, field_name: str) -> float | None:
     if value is None:
         return None
     return _parse_float(value, field_name)
+
+
+def _rocket_guidance_stride(period_s: float, dt_s: float) -> int:
+    for name, value in (("period_s", period_s), ("dt_s", dt_s)):
+        if not isinstance(value, (int, float)) or _parse_float(value, name) <= 0:
+            raise ValueError(f"{name} must be finite and positive")
+    _validate_integer_multiple(
+        numerator=period_s, denominator=dt_s, numerator_name="period_s", denominator_name="simulator.dt_s"
+    )
+    return round(period_s / dt_s)
 
 
 def _validate_integer_multiple(

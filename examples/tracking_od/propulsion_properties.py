@@ -33,7 +33,7 @@ BASE_STATE = np.array([7000.0, 0.0, 0.0, 0.0, np.sqrt(EARTH_MU_KM3_S2 / 7000.0),
 def _propagate(parameter_values: Mapping[str, float] | None = None, *, event_s: float = EVENT_S) -> np.ndarray:
     values = {name: 0.0 for name in PARAMETERS}
     values.update(parameter_values or {})
-    propagator = OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="python")
+    propagator = OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="rust")
     mass_kg = 100.0 * max(1.0 + values["mass_scale"], 0.1)
     context = OrbitContext(EARTH_MU_KM3_S2, mass_kg)
     state = BASE_STATE.copy()

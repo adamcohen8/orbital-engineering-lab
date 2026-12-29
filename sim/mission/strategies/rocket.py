@@ -82,7 +82,7 @@ class RocketGoWhenPossibleExecution:
         target_state = _resolve_target_state(
             target_id=(None if target_id is None else str(target_id)),
             use_knowledge_for_targeting=True,
-            own_knowledge=dict(own_knowledge or {}),
+            own_knowledge=_knowledge_for_lookup(own_knowledge),
         )
         dv_needed = (
             np.inf
@@ -180,6 +180,7 @@ class RocketMissionStrategy:
                 ).update(
                     intent=out,
                     truth=truth,
+                    own_knowledge=kwargs.get("own_knowledge"),
                     rocket_state=rocket_state,
                     rocket_vehicle_cfg=rocket_vehicle_cfg,
                 )

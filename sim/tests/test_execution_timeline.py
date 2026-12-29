@@ -99,3 +99,37 @@ def test_timeline_rejects_nonfinite_epoch(start):
     timeline = SimulationTimeline(duration_s=2.0, dt_s=1.0)
     with pytest.raises(TimelineInputError, match="finite"):
         timeline.plan_step(sample_index=1, start_s=start, requested_dt_s=None)
+
+
+@pytest.mark.parametrize(("start", "width", "delay"), [(1e9, 1.0, 0.5), (0.0, 1e9, 0.5)])
+def test_deployment_tolerance_does_not_consume_interior_event(start, width, delay):
+    timeline = SimulationTimeline(duration_s=start + width, dt_s=width)
+    agent = SimpleNamespace(
+        kind="satellite", active=False, deploy_source="rocket_deployment", deploy_time_s=start + delay,
+    )
+    planned = timeline.plan_step(sample_index=0, start_s=start, requested_dt_s=width)
+    assert planned.boundary_epsilon_s < delay
+    assert timeline.deployment_split_dt(
+        start_s=start, end_s=planned.end_s, agents=[agent], rocket_present=True,
+    ) == delay
+
+
+@pytest.mark.parametrize("fixed_cadence", [False, True])
+def test_explicit_configured_cadence_uses_the_same_grid_as_implicit_steps(fixed_cadence) -> None:
+    timeline = SimulationTimeline(duration_s=10.0, dt_s=0.1)
+    start = 0.0
+    for index in range(100):
+        step = timeline.plan_step(
+            sample_index=index, start_s=start, requested_dt_s=0.1, fixed_cadence=fixed_cadence,
+        )
+        assert step is not None
+        assert step.end_s == (index + 1) * timeline.dt_s
+        assert step.dt_s == step.end_s - start
+        start = step.end_s
+    assert start == timeline.duration_s
+
+
+def test_explicit_configured_cadence_after_deployment_stays_off_grid() -> None:
+    timeline = SimulationTimeline(duration_s=10.0, dt_s=1.0)
+    step = timeline.plan_step(sample_index=1, start_s=0.25, requested_dt_s=1.0)
+    assert step is not None and (step.end_s, step.dt_s) == (1.25, 1.0)

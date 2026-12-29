@@ -139,6 +139,12 @@ class TestAttitudeActuatorDevices(unittest.TestCase):
         self.assertLess(float(out.torque_body_nm[0]), 0.0)
         self.assertAlmostEqual(float(np.linalg.norm(out.torque_body_nm)), 0.05, places=8)
 
+    def test_thruster_pulse_rejects_negative_limits(self):
+        with self.assertRaisesRegex(ValueError, "max_torque_nm.*non-negative"):
+            ThrusterPulseLimits(np.array([-0.5, 0.1, 0.2]))
+        with self.assertRaisesRegex(ValueError, "pulse_quantum_s.*non-negative"):
+            ThrusterPulseLimits(np.ones(3), pulse_quantum_s=-0.1)
+
     def test_thruster_pulse_quantization_never_exceeds_torque_limit(self):
         actuator = AttitudeActuator(
             thruster_pulse=ThrusterPulseLimits(

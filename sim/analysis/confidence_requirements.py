@@ -149,7 +149,40 @@ def _unknown(reason):
     return dict(status="inconclusive", reason=reason)
 
 
-def _evaluate(check, packet, indexed):
+def _rows_for_checks(checks, findings):
+    # Only index plain ledger records. Direct callers may supply malformed
+    # rows or one-shot iterables. Let the per-check scan handle those in
+    # the original order, including ignoring unrelated unhashable IDs.
+    if type(checks) is not list or type(findings) is not list:
+        return None
+    groups: dict[str, dict[int, Record]] = {}
+    for check in checks:
+        if type(check) is not dict:
+            return None
+        if "requirement" in check:
+            name = check["requirement"]
+            if type(name) is not str:
+                return None
+            groups[name] = {}
+    if not groups:
+        return groups
+    for finding in findings:
+        if (
+            type(finding) is not dict
+            or type(finding.get("iteration")) is not int
+            or type(finding.get("results")) is not list
+        ):
+            return None
+        for row in finding["results"]:
+            if type(row) is not dict or type(row.get("requirement_id")) is not str:
+                return None
+            group = groups.get(row["requirement_id"])
+            if group is not None:
+                group[finding["iteration"]] = row
+    return groups
+
+
+def _evaluate(check, packet, indexed, *, groups=None):
     plan = packet["plan"]
     kind = check["kind"]
     if kind == "statistical":
@@ -184,12 +217,15 @@ def _evaluate(check, packet, indexed):
             semantic_sha256=verified["semantic_sha256"],
         )
     req = next(r for r in plan["requirements"] if r["requirement_id"] == check["requirement"])
-    rows = {
-        f["iteration"]: row
-        for f in packet["findings"]
-        for row in f["results"]
-        if row["requirement_id"] == check["requirement"]
-    }
+    if groups is None:
+        rows = {
+            f["iteration"]: row
+            for f in packet["findings"]
+            for row in f["results"]
+            if row["requirement_id"] == check["requirement"]
+        }
+    else:
+        rows = groups[check["requirement"]]
     if kind == "deterministic":
         return rows.get(check["iteration"], _unknown("trial_unavailable"))
     if kind == "robust":
@@ -238,7 +274,9 @@ def _evaluate(check, packet, indexed):
 
 def evaluate_checks(packet: Record, indexed: dict[int, Record]) -> list[Record]:
     """Report separately scoped findings. No simultaneous confidence claim."""
+    checks = packet["plan"]["checks"]
+    groups = _rows_for_checks(checks, packet.get("findings")) if type(packet) is dict else None
     return [
-        {"id": check["id"], "kind": check["kind"], **_evaluate(check, packet, indexed)}
-        for check in packet["plan"]["checks"]
+        {"id": check["id"], "kind": check["kind"], **_evaluate(check, packet, indexed, groups=groups)}
+        for check in checks
     ]

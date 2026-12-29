@@ -56,3 +56,17 @@ def test_action_timeout_enters_stack_owned_recovery() -> None:
     assert resumed.progress.phase is ExecutivePhase.PRIMARY
     assert resumed.selected_mode == "ric_hold"
     assert executive.update(clock(5), ExecutiveObservation(True, False)).progress.phase is ExecutivePhase.PRIMARY
+
+
+@pytest.mark.parametrize("count", [1, 2, 3])
+def test_last_pulse_uses_the_action_mode_before_advancing(count: int) -> None:
+    actions = (
+        ActionDefinition("retreat", "passive_retreat", ActionKind.PULSED, pulse_count=count),
+        ActionDefinition("approach", "v_bar_approach", ActionKind.PULSED, pulse_count=1),
+    )
+    executive = ReferenceMissionExecutive(ReferenceExecutiveConfig(goal(dwell_s=10.0), "ric_hold", actions=actions))
+    modes = [
+        executive.update(clock(tick), ExecutiveObservation(True, False)).selected_mode
+        for tick in range(1, count + 3)
+    ]
+    assert modes == ["passive_retreat"] * count + ["v_bar_approach", "ric_hold"]

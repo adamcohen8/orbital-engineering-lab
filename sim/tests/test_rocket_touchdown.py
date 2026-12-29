@@ -99,6 +99,47 @@ def test_scenario_lands_at_elevated_contact_height_and_writes_review(tmp_path):
     }
 
 
+def test_touchdown_brackets_surface_instead_of_pad_tolerance(tmp_path):
+    scenario = _scenario(tmp_path, {"surface_altitude_m": 22.0, "max_normal_energy_j": 1.0e12})
+    sim = _SingleRunEngine(scenario_config_from_dict(scenario)).rocket.rocket_sim
+    start = sim.initial_state()
+    command = sim.guidance.command(start, sim.sim_cfg, sim.vehicle_cfg)
+    context = frame_context_from_environment(sim.sim_cfg.atmosphere_env)
+
+    def altitude_m(state):
+        position, _ = transform_state(
+            state.position_eci_km, state.velocity_eci_km_s, "eci", "ecef",
+            t_s=state.t_s, context=context,
+        )
+        return 1000.0 * ecef_to_geodetic_deg_km(position)[2]
+
+    # End the first trial half a micrometre above the surface.
+    trial = sim.step(start, command, dt_s=0.75)
+    surface = altitude_m(trial) - 0.5e-6
+    sim.sim_cfg = replace(sim.sim_cfg, touchdown=RocketTouchdownLimits(1.0e12, surface_altitude_m=surface))
+    assert sim.resolve_touchdown(start, trial, command) is None
+
+    # The following short step crosses the surface within the same tolerance.
+    after = sim.step(trial, command, dt_s=1.5e-7)
+    assert surface - 1.0e-6 < altitude_m(after) < surface
+    assert sim.resolve_touchdown(trial, after, command) is not None
+
+    event = sim.resolve_touchdown(start, sim.step(start, command, dt_s=1.0), command)
+    before = sim.step(start, command, dt_s=event.evidence["bracket_start_s"])
+    assert altitude_m(before) > surface >= altitude_m(event.state)
+    assert 0.0 < event.state.t_s - before.t_s <= 1e-7
+
+
+def test_small_initial_clearance_does_not_erase_impact_energy(tmp_path):
+    # The 25 m initial height leaves half a micrometre to fall.
+    scenario = _scenario(tmp_path, {"surface_altitude_m": 24.9999995, "max_normal_energy_j": 1.0})
+    sim = _SingleRunEngine(scenario_config_from_dict(scenario)).rocket.rocket_sim
+    result = sim.run()
+    assert result.termination_reason == "rocket_crash"
+    assert result.touchdown["failed_limits"] == ["normal_energy_j"]
+    assert result.touchdown["normal_energy_j"] > 1.0
+
+
 @pytest.mark.parametrize("backend", ["python", "rust"])
 def test_airborne_run_registers_each_exceeded_limit_and_uses_contact_mass(tmp_path, backend):
     if backend == "rust":
@@ -153,19 +194,62 @@ def test_touchdown_input_validation(tmp_path, limits, message):
         scenario_config_from_dict(_scenario(tmp_path, limits))
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(("scale", "stage_at_contact"), [(1e-5, 1), (6.6e-5, 0)])
+def test_powered_touchdown_uses_contact_interval_for_thrust_and_staging(tmp_path, backend, scale, stage_at_contact):
+    if backend == "rust":
+        pytest.importorskip("oel_rust_orbit")
+    scenario = _scenario(tmp_path, {"surface_altitude_m": 22.0, "max_normal_energy_j": 1.0e12})
+    article = scenario["objects"]["article"]
+    article["specs"] = {"propellant_mass_scale": scale}
+    article["base_guidance"]["params"]["throttle"] = 0.01
+    scenario["simulator"]["dynamics"]["rocket"].update(
+        numeric_backend=backend, tvc_pivot_offset_body_m=[0.0, 1.0, 0.0],
+    )
+    engine = _SingleRunEngine(scenario_config_from_dict(scenario))
+    sim = engine.rocket.rocket_sim
+    start = engine.rocket.rocket_state.copy()
+    cmd = sim.guidance.command(start, sim.sim_cfg, sim.vehicle_cfg)
+    trial = sim.step(start, cmd, dt_s=1.0)
+    contact = sim.resolve_touchdown(start, trial, cmd).state
+    assert 0.0 < contact.t_s < trial.t_s
+    assert trial.active_stage_index == 1
+    assert contact.active_stage_index == stage_at_contact
+
+    snapshot = engine.step()
+    payload = engine.build_run_payload()
+    expected = contact._last_step_thrust_accel_eci_km_s2
+    expected_torque = contact._last_step_torque_body_nm
+    np.testing.assert_allclose(snapshot["applied_thrust"]["article"], expected, rtol=1e-12)
+    np.testing.assert_allclose(snapshot["applied_torque"]["article"], expected_torque, rtol=1e-12)
+    np.testing.assert_allclose(payload["applied_thrust_by_object"]["article"][-1], expected, rtol=1e-12)
+    np.testing.assert_allclose(payload["applied_torque_by_object"]["article"][-1], expected_torque, rtol=1e-12)
+    acceleration = np.linalg.norm(expected) * 1e3
+    stats = payload["summary"]["thrust_stats"]["article"]
+    assert stats["total_dv_m_s"] == pytest.approx(acceleration * contact.t_s)
+    metrics = payload["rocket_metrics"]
+    assert metrics["thrust_to_weight"][-1] == pytest.approx(acceleration / 9.80665)
+    assert metrics["stage_index"][-1] == stage_at_contact
+    assert metrics["propellant_remaining_kg"][-1] == pytest.approx(contact.stage_prop_remaining_kg.sum())
+
+
 def test_touchdown_picks_first_contact_across_rockets(tmp_path):
     scenario = _scenario(tmp_path / "pair", {
         "surface_altitude_m": 21.0,
         "max_normal_energy_j": 1.0e20,
     })
     earlier = deepcopy(scenario["objects"]["article"])
+    earlier["specs"] = {"propellant_mass_scale": 0.5}
     earlier["initial_state"]["launch_alt_km"] = 0.023
     scenario["objects"]["second"] = earlier
     scenario["simulator"]["termination"]["by_object"]["second"] = {
         "touchdown": {"surface_altitude_m": 22.0, "max_normal_energy_j": 0.0},
     }
     engine = _SingleRunEngine(scenario_config_from_dict(scenario))
-    summary = engine.run()["summary"]
+    payload = engine.run()
+    summary = payload["summary"]
+    prop = payload["rocket_metrics"]["propellant_remaining_kg"]
+    assert prop[-1] == pytest.approx(prop[0])
     assert summary["termination_reason"] == "rocket_crash"
     assert summary["termination_object_id"] == "second"
     assert summary["rocket_touchdown"]["failed_limits"] == ["normal_energy_j"]

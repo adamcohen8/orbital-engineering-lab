@@ -1067,7 +1067,7 @@ def _measurement_jacobian(
             carrier_hz=float(row.metadata.get("carrier_hz", 8.4e9)),
             state_epoch_s=row.epoch_s,
         ).value
-        columns.append((yp - ym) / (2.0 * step))
+        columns.append(_measurement_error(row.kind, yp, ym) / (2.0 * step))
     return np.column_stack(columns), baseline
 
 
@@ -1139,7 +1139,8 @@ def filter_mars_tracking(
             points, wm, wc = _sigma_points(previous.state, previous.covariance)
             propagated = np.asarray([model.propagate(item, start, end) for item in points])
             x_pred = np.sum(wm[:, None] * propagated, axis=0)
-            p_pred = q_policy.covariance(dt).copy()
+            process_covariance = q_policy.covariance(dt)
+            p_pred = process_covariance.copy()
             cross = np.zeros((6, 6))
             for weight, point, propagated_point in zip(wc, points, propagated, strict=True):
                 dx = point - previous.state
@@ -1147,6 +1148,10 @@ def filter_mars_tracking(
                 p_pred += weight * np.outer(dy, dy)
                 cross += weight * np.outer(dx, dy)
             p_pred = _project_covariance(p_pred, 1e-20)
+            # The sensor sees the full prediction, including the process
+            # increment. Preserve the previous/current cross term above.
+            if np.any(process_covariance):
+                propagated, wm, wc = _sigma_points(x_pred, p_pred)
             measured = np.asarray(
                 [
                     predict_mars_observation(
@@ -1162,15 +1167,17 @@ def filter_mars_tracking(
                     for state in propagated
                 ]
             )
-            predicted_value = np.sum(wm[:, None] * measured, axis=0)
-            measurement_covariance = row.covariance.copy()
+            # Keep right ascension / azimuth on the branch of the central
+            # point before averaging. Wrapping only the final innovation
+            # would still leave false jumps in both covariance terms.
+            offsets = np.asarray([_measurement_error(row.kind, value, measured[0]) for value in measured])
+            predicted_value = measured[0] + np.sum(wm[:, None] * offsets, axis=0)
+            innovation = _measurement_error(row.kind, row.value, predicted_value)
+            innovation_covariance = row.covariance.copy()
             cross_measurement = np.zeros((6, row.dimension))
             for weight, state, measurement in zip(wc, propagated, measured, strict=True):
-                cross_measurement += weight * np.outer(state - x_pred, measurement - predicted_value)
-            innovation = row.value - predicted_value
-            innovation_covariance = measurement_covariance.copy()
-            for weight, measurement in zip(wc, measured, strict=True):
-                d = measurement - predicted_value
+                d = _measurement_error(row.kind, measurement, predicted_value)
+                cross_measurement += weight * np.outer(state - x_pred, d)
                 innovation_covariance += weight * np.outer(d, d)
             gain = np.linalg.solve(innovation_covariance.T, cross_measurement.T).T
             x_post = x_pred + gain @ innovation
@@ -1187,7 +1194,7 @@ def filter_mars_tracking(
             )
             h = None
         if estimator == "ekf":
-            innovation = row.value - prediction.value
+            innovation = _measurement_error(row.kind, row.value, prediction.value)
             innovation_covariance = h @ p_pred @ h.T + row.covariance
             gain = np.linalg.solve(innovation_covariance.T, (p_pred @ h.T).T).T
             x_post, p_post = joseph_update(x_pred, p_pred, innovation, h, row.covariance, gain=gain)

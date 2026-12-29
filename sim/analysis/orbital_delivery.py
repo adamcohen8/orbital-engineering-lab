@@ -6,7 +6,7 @@ from typing import Any
 
 import numpy as np
 
-from sim.dynamics.orbit.elements import coes_mapping_to_rv_eci, rv_to_coe_eci
+from sim.dynamics.orbit.elements import _projected_anomaly_deg, coes_mapping_to_rv_eci, rv_to_coe_eci
 from sim.utils.frames import eci_relative_to_ric_rect, ric_rect_state_to_eci
 
 
@@ -50,13 +50,10 @@ def _target_state(
         if float(coes["ecc"]) <= 1e-10:
             # A circular orbit has no unique periapsis. Match the payload's
             # direction in the target plane, independent of the chosen origin.
-            r0, v0 = coes_mapping_to_rv_eci(coes, true_anomaly_deg=0.0)
-            direction = actual_state[:3] / np.linalg.norm(actual_state[:3])
-            x = direction @ (r0 / np.linalg.norm(r0))
-            y = direction @ (v0 / np.linalg.norm(v0))
-            if np.hypot(x, y) <= 1e-12:
+            projected = _projected_anomaly_deg(coes, actual_state[:3])
+            if projected is None:
                 return None
-            actual_anomaly_deg = float(np.degrees(np.arctan2(y, x)))
+            actual_anomaly_deg = projected
         r_eci, v_eci = coes_mapping_to_rv_eci(coes, true_anomaly_deg=actual_anomaly_deg)
     else:
         r_eci, v_eci = coes_mapping_to_rv_eci(coes)

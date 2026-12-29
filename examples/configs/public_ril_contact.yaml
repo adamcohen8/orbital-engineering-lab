@@ -1,0 +1,111 @@
+scenario_name: public_ril_contact
+scenario_description: Can a ground station see a spacecraft while its attitude controller
+  corrects an initial error?
+metadata:
+  owner: public
+  public_surface: public-example
+  support_level: experimental
+  notes: Synthetic equatorial site and intermittent onboard sampling for multi-view
+    telemetry.
+objects:
+  bus:
+    kind: satellite
+    enabled: true
+    role: attitude_test_article
+    specs:
+      mass_kg: 120.0
+      mass_properties:
+        inertia_kg_m2:
+        - - 12.0
+          - 0.0
+          - 0.0
+        - - 0.0
+          - 10.0
+          - 0.0
+        - - 0.0
+          - 0.0
+          - 8.0
+        inertia_reference_point: center_of_mass
+      power:
+        enabled: true
+        panels:
+        - area_m2: 1.0
+          normal_body:
+          - 1
+          - 0
+          - 0
+          efficiency: 0.25
+        battery_capacity_wh: 60
+        initial_soc: 0.75
+        max_charge_w: 100
+        max_discharge_w: 100
+        baseline_load_w: 12
+    initial_state:
+      position_eci_km:
+      - 7000.0
+      - 0.0
+      - 0.0
+      velocity_eci_km_s:
+      - 0.0
+      - 7.5
+      - 0.0
+      attitude_quat_bn:
+      - 0.9063077870366499
+      - 0.0
+      - 0.42261826174069944
+      - 0.0
+      angular_rate_body_rad_s:
+      - 0.02
+      - -0.015
+      - 0.01
+    flight_software:
+      stack: fsw.attitude_reference
+      hardware_profile: hardware.ideal_wrench.v1
+      params:
+        measurement_stale_after_s: 2.0
+      task_period_s: 1.0
+    knowledge:
+      refresh_rate_s: 4.0
+      sensor_error:
+        pos_bias_km:
+        - 0.012
+        - 0.0
+        - 0.0
+        seed: 123
+simulator:
+  duration_s: 90.0
+  dt_s: 1.0
+  dynamics:
+    orbit:
+      model: two_body
+    attitude:
+      enabled: true
+      attitude_substep_s: 0.1
+      disturbance_torques:
+        gravity_gradient: true
+        magnetic: false
+        drag: false
+        srp: false
+    rocket:
+      enabled: false
+  plugin_validation:
+    strict: true
+  termination:
+    earth_impact_enabled: false
+  initial_jd_utc: 2460310.5
+outputs:
+  output_dir: outputs/examples/public_ril_contact
+  mode: save
+  plots:
+    enabled: false
+  animations:
+    enabled: false
+  review:
+    enabled: true
+    detail: standard
+ground_stations:
+- id: equator
+  lat_deg: 0.0
+  lon_deg: -100.0
+  alt_km: 0.0
+  min_elevation_deg: 60.0

@@ -222,6 +222,23 @@ class ReferenceMissionExecutive:
                     self._goal_state = GoalState.ACHIEVED
 
         selected_mode = self._selected_mode()
+        # Consume the pulse after selecting this release's mode. Completing
+        # the action earlier would replace its final pulse with the next mode.
+        action = self._active_action()
+        if (
+            self._phase is ExecutivePhase.PRIMARY
+            and not before_start
+            and constraints.command_interlocks_satisfied
+            and action is not None
+            and action.kind is ActionKind.PULSED
+            and self._action_state is not ActionState.TIMED_OUT
+        ):
+            if self._action_state is ActionState.PENDING:
+                self._action_started = now
+                self._action_state = ActionState.ACTIVE
+            self._action_pulses += 1
+            if self._action_pulses >= action.pulse_count:
+                self._complete_action()
         objective_role = ObjectiveRole.RECOVERY if self._phase is ExecutivePhase.RECOVERY else ObjectiveRole.PRIMARY
         objective_state = (
             ObjectiveState.SUSPENDED
@@ -270,6 +287,7 @@ class ReferenceMissionExecutive:
             selected_mode,
             constraints,
             observation.navigation_ready
+            and constraints.command_interlocks_satisfied
             and (not before_start or self._phase is ExecutivePhase.RECOVERY)
             and selected_mode is not None
             and (self._goal_state is GoalState.ACTIVE or self._phase is ExecutivePhase.RECOVERY),
@@ -358,17 +376,16 @@ class ReferenceMissionExecutive:
         completed = False
         if action.kind is ActionKind.TIMED:
             completed = action.duration_s is not None and elapsed >= action.duration_s
-        elif action.kind is ActionKind.PULSED:
-            self._action_pulses += 1
-            completed = self._action_pulses >= action.pulse_count
-        else:
+        elif action.kind is ActionKind.CONDITION:
             completed = action.condition_id in observation.action_conditions
         if completed:
-            self._action_state = ActionState.COMPLETED
-            self._action_index += 1
-            self._action_started = None
-            self._action_pulses = 0
-            self._action_state = ActionState.PENDING if self._active_action() is not None else None
+            self._complete_action()
+
+    def _complete_action(self) -> None:
+        self._action_index += 1
+        self._action_started = None
+        self._action_pulses = 0
+        self._action_state = ActionState.PENDING if self._active_action() is not None else None
 
     def _enter_recovery(self, now: ClockTag) -> None:
         if self._phase is not ExecutivePhase.RECOVERY:

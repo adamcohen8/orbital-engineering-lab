@@ -432,6 +432,23 @@ def test_public_agent_saved_review_query_cli_lists_queries() -> None:
     assert "[supported; tables=" in proc.stdout
 
 
+@pytest.mark.parametrize("example", [
+    "agents/examples/public_agent_rendezvous_lqr.yaml",
+    "examples/configs/public_closed_loop_rendezvous_lqr.yaml",
+])
+def test_public_lqr_examples_select_hcw_lqr(example: str) -> None:
+    import numpy as np
+
+    from sim.config.scenario_yaml import load_simulation_yaml
+    from sim.runtime.satellite_factory import _create_satellite_runtime
+
+    cfg = load_simulation_yaml(ROOT / example)
+    chaser = _create_satellite_runtime("chaser", cfg.objects["chaser"], cfg, np.random.default_rng(0))
+    control = chaser.flight_software_runtime.stack.config.control
+    assert control.default_mode.value == "ric_hold"
+    assert control.control_law.value == "hcw_lqr"
+
+
 def test_public_agent_relative_state_shape_fails_validate_only(tmp_path: Path) -> None:
     example_path = ROOT / "agents" / "examples" / "public_agent_rendezvous_lqr.yaml"
     config = yaml.safe_load(example_path.read_text(encoding="utf-8"))

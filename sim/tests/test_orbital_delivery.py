@@ -52,6 +52,25 @@ def test_delivery_scores_eci_target_and_feasibility() -> None:
     assert summary["feasible"] is True
 
 
+def test_escape_speed_payload_is_not_scored_as_a_feasible_elliptical_delivery():
+    from sim.orbital_calculator import escape_velocity_at_radius
+
+    radius = 6578.137
+    payload = [radius, 0, 0, 0, escape_velocity_at_radius(radius).escape_velocity_km_s, 0]
+    result = build_orbital_delivery_summary(
+        cfg=_cfg({
+            "enabled": True,
+            "deployed_object_id": "payload",
+            "target": {"frame": "eci", "state": [radius, 0, 0, 0, 7.5, 0]},
+            "feasibility": {"max_position_error_km": 1.0},
+        }),
+        t_s=np.array([0.0]),
+        truth_hist={"payload": np.array([payload])},
+    )
+    assert not result["scored"] and not result["feasible"]
+    assert result["failure_reasons"] == ["unsupported_payload_orbit"]
+
+
 def test_delivery_relative_ric_target_resolves_against_reference() -> None:
     chief = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0])
     payload = chief.copy()

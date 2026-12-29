@@ -1183,14 +1183,9 @@ def _semantic_sha256(value: Any) -> str:
 
 
 def _trajectory_resource_plan(problem: TrajectoryOptimizationProblem) -> dict[str, Any]:
-    duration_bound_s = sum(
-        float(segment.get("duration_s", dict(segment.get("stop", {}) or {}).get("max_duration_s", 0.0)))
-        for segment in problem.segments
-    )
     evaluation_budget = int(problem.solver.get("evaluation_budget", 0))
     robustness_samples = int(problem.robustness.get("sample_count", 0))
-    derived_steps = math.ceil(duration_bound_s / float(problem.propagation["step_s"]))
-    derived_steps *= evaluation_budget + robustness_samples + 1
+    derived_steps = problem.derived_propagation_steps
     action = (
         "proceed"
         if evaluation_budget <= 20_000 and derived_steps <= 20_000_000 and len(problem.variables) <= 128

@@ -1,5 +1,7 @@
 # A recorded rendezvous in Blender
 
+For an interactive local simulation, see [Live Blender observation](ril/blender.md).
+
 Start with the engineering question. How close did the chaser get in the
 recorded run, and does the final sample establish a rendezvous? Find the
 smallest sampled separation before choosing a view. A minimum on the last

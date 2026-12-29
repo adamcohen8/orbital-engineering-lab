@@ -98,6 +98,26 @@ def test_spk_type13_samples_center_and_coverage_cross_read_via_naif(tmp_path, ls
     assert sp.ktotal("ALL") == before
 
 
+def test_spk_import_cannot_substitute_an_auxiliary_kernel_for_the_selected_target(tmp_path, lsk):
+    epoch = parse_time("2024-01-01T00:00:00")
+    arc = Trajectory(
+        "TEST", "EARTH", "EME2000", epoch, [0, 30],
+        [[7000, 0, 0, 0, 7.5, 0], [7000, 225, 0, 0, 7.5, 0]],
+    )
+    first = tmp_path / "first.bsp"
+    second = tmp_path / "second.bsp"
+    first.write_bytes(encode_spk(arc, target_id=-1000, center_id=399, kernels=[lsk])[0])
+    second.write_bytes(encode_spk(arc, target_id=-2000, center_id=399, kernels=[lsk])[0])
+    options = dict(center_id=399, frame="EME2000", epochs=[epoch], object_id="TEST", kernels=[lsk, second])
+    before = sp.ktotal("ALL")
+    with pytest.raises(DataIOError, match="selected SPK"):
+        read_spk(first, target_id=-2000, **options)
+    with pytest.raises(DataIOError, match="target and center"):
+        read_spk(first, target_id=399, **options)
+    np.testing.assert_allclose(read_spk(first, target_id=-1000, **options).states, arc.states[:1])
+    assert sp.ktotal("ALL") == before
+
+
 def test_spice_center_translation_and_covariance_rotation_use_declared_kernels(tmp_path, lsk):
     epoch = parse_time("2024-01-01T00:00:00")
     earth = Trajectory("SOURCE", "EARTH", "EME2000", epoch, [0, 60], [[100, 0, 0, 0, 0, 0], [100, 0, 0, 0, 0, 0]])
@@ -149,6 +169,31 @@ def test_ck_orientation_and_rates_roundtrip_through_naif(tmp_path, lsk, clock):
     assert receipt["sample_readback"]
     np.testing.assert_allclose(np.abs(np.sum(result.quaternions * history.quaternions, axis=1)), 1, atol=1e-14)
     np.testing.assert_allclose(result.rates_rad_s, history.rates_rad_s, atol=1e-14)
+
+
+def test_ck_import_requires_rate_coverage_in_the_selected_file(tmp_path, lsk, clock):
+    epoch = parse_time("2024-01-01T00:00:00")
+    history = AttitudeHistory(
+        "TEST", "EME2000", "SC_BODY_1", epoch, [0, 30],
+        [[1, 0, 0, 0], [1, 0, 0, 0]], [[0, 0, 0], [0, 0, 0]],
+    )
+    first, second = tmp_path / "first.bc", tmp_path / "second.bc"
+    for path, instrument in ((first, -1000000), (second, -1000001)):
+        path.write_bytes(encode_ck(history, instrument_id=instrument, clock_id=-1000, kernels=[lsk, clock])[0])
+    options = dict(
+        clock_id=-1000, frame="EME2000", object_id="TEST", body_frame="SC_BODY_1", kernels=[lsk, clock, second]
+    )
+    before = sp.ktotal("ALL")
+    with pytest.raises(DataIOError, match="selected CK"):
+        read_ck(first, instrument_id=-1000001, epochs=[epoch], **options)
+    with pytest.raises(DataIOError, match="explicit sample epochs"):
+        read_ck(first, instrument_id=-1000000, epochs=[], **options)
+    result = read_ck(first, instrument_id=-1000000, epochs=[epoch], **options)
+    np.testing.assert_allclose(result.quaternions, history.quaternions[:1])
+    options["kernels"] = [lsk, clock, first]
+    repeated = read_ck(first, instrument_id=-1000000, epochs=[epoch], **options)
+    np.testing.assert_allclose(repeated.quaternions, result.quaternions)
+    assert sp.ktotal("ALL") == before
 
 
 def test_tdb_and_gps_epochs_remain_distinct_time_scales(lsk):

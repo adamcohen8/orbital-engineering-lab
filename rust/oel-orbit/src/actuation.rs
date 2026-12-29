@@ -350,10 +350,13 @@ impl ActuatorIntervalContext {
                     .bind(py)
                     .call1((self.axes.bind(py), &realized))?
                     .extract()?;
-                let saturated = request
-                    .iter()
-                    .zip(&realized)
-                    .any(|(a, b)| (a - b).abs() > 1e-15);
+                // Differencing momentum can amplify roundoff over short
+                // intervals. Require a physical clip on the same channel.
+                let saturated = request.iter().enumerate().any(|(i, &value)| {
+                    (value - realized[i]).abs() > 1e-15
+                        && (value.abs() > p[i]
+                            || (dt > 0.0 && (previous[i] + value * dt).abs() > p[n + i]))
+                });
                 Ok((
                     z.clone(),
                     requested.iter().map(|v| -v).collect(),

@@ -68,11 +68,20 @@ def _invert_curve(
     attenuation: np.ndarray,
     margin: float,
 ) -> tuple[float | None, float | None, str]:
-    if margin < float(attenuation[-1]):
+    if margin < np.min(attenuation):
         return None, None, "outside_envelope_outage_exceeds_5_percent"
-    if margin >= float(attenuation[0]):
+    if margin > np.max(attenuation):
         return None, None, "outside_envelope_outage_below_0.001_percent"
-    outage = float(np.exp(np.interp(margin, attenuation[::-1], np.log(percentages[::-1]))))
+    # The fitted curve can turn over at small percentages. A rising
+    # crossing or a plateau at the threshold has no unique decreasing inverse.
+    if np.any((attenuation[:-1] <= margin) & (attenuation[1:] >= margin)):
+        return None, None, "ambiguous_p618_attenuation_threshold"
+    right = int(np.flatnonzero(attenuation <= margin)[0])
+    if attenuation[right] == margin:
+        outage = float(percentages[right])
+    else:
+        bracket = [right, right - 1]
+        outage = float(np.exp(np.interp(margin, attenuation[bracket], np.log(percentages[bracket]))))
     return outage, 100.0 - outage, "interpolated_within_p618_promoted_percentage_envelope"
 
 
@@ -110,8 +119,7 @@ def evaluate_statistical_rain_availability(
         exceedance_percentage=percentages,
     )
     p837_bound = profile.provenance is not None and profile.provenance.source_id == "itu-r-p837-8-annex1-official-maps"
-    # Attenuation decreases with increasing exceedance percentage.  The root
-    # is interpolated in log(p), the same scale used to freeze the curve.
+    # Interpolate a unique crossing in log(p), the scale used to freeze the curve.
     outage, availability, disposition = _invert_curve(percentages, attenuation, margin)
     payload = {
         "contract_version": STATISTICAL_AVAILABILITY_CONTRACT_VERSION,

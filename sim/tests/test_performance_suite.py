@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -227,6 +228,24 @@ def test_drag_measurements_clear_only_trajectory_epoch_caches() -> None:
     assert _reset_scenario_measurement_caches(cases["zonal_rk4_accelerated"]) == "warm_process_state"
 
 
+def test_drag_cache_reset_covers_loaded_epoch_data_despite_profile_overrides() -> None:
+    from sim.dynamics.orbit import atmosphere
+
+    base = load_performance_manifest().cases[0]
+    model = "simulator.environment.atmosphere_model"
+    case = replace(
+        base, category="atmosphere", base_overrides={model: "msis86"},
+        profiles={"smoke": {"overrides": {model: "harris_priester"}}},
+    )
+    terms = atmosphere._local_solar_time_epoch_terms
+    terms(2451545.0, None, 0.0, 32.0, 64.184, 0.0, 0.0)
+    assert terms.cache_info().currsize > 0
+    with patch("sim.dynamics.orbit.harris_priester_backend.clear_trajectory_epoch_caches") as clear_harris:
+        assert _reset_scenario_measurement_caches(case) == "cold_trajectory_epoch_cache"
+    assert terms.cache_info().currsize == 0
+    clear_harris.assert_called_once_with()
+
+
 def test_physics_hash_ignores_timing_and_output_provenance() -> None:
     first = {
         "truth": {"satellite": [1.0, 2.0, 3.0]},
@@ -373,3 +392,52 @@ def test_ogp_case_reports_propagation_separately_from_end_to_end(tmp_path: Path)
         f"{case['median_propagation_elapsed_s']:.6f} | "
         f"{case['simulated_seconds_per_wall_second']:.1f}x | 0.0 | {expected_rate} | pass | pass |"
     )
+
+
+@pytest.mark.parametrize(
+    "value, rule, expected",
+    [
+        (float("nan"), {"truthy": True}, False),
+        (1, {"equals": True}, False),
+        (True, {"min": 1}, False),
+        (True, {"truthy": "false"}, False),
+        ("a", {"one_of": "abc"}, False),
+        (1, {"truthy": True}, True),
+        (np.bool_(True), {"equals": True}, True),
+        ("1.25", {"min": "1", "max": 2}, True),
+        (False, {"truthy": "false"}, True),
+        ("a", {"one_of": ["a", "b"]}, True),
+        ("001", {"equals": "1"}, False),
+        (1, {"max": True}, False),
+        (np.bool_(False), {"one_of": [0]}, False),
+        (np.array([True]), {"equals": 1}, False),
+        (0, {"truthy": "no"}, False),
+        ({"x": [True]}, {"equals": {"x": [1]}}, False),
+        ({"x": [np.inf]}, {"truthy": True}, False),
+        ("ok", {"one_of": ["ok", {"x": ["NaN"]}]}, False),
+        (np.array([np.nan]), {"truthy": True}, False),
+    ],
+)
+def test_performance_check_operands(value, rule, expected):
+    (row,) = performance_suite._evaluate_checks({"metric": value}, {"metric": rule})
+    assert row["passed"] is expected
+
+
+def test_performance_length_and_path_checks(tmp_path):
+    path = tmp_path / "output.md"
+    path.touch()
+    rows = performance_suite._evaluate_checks(
+        {"history": np.array([1, 2]), "path": str(path)},
+        {"history": {"min_length": 2}, "path": {"path_exists": True}},
+    )
+    assert all(row["passed"] for row in rows)
+    assert rows[0]["actual"] == 2
+
+
+def test_performance_checks_retain_first_failed_repeat():
+    case = replace(load_performance_manifest().cases[0], checks={"ok": {"truthy": True}})
+    checks = []
+    for value in [True, np.nan, False, True]:
+        checks = performance_suite._check_repeat({"ok": value}, case, checks)
+    assert not checks[0]["passed"]
+    assert "Nonfinite" in checks[0]["error"]

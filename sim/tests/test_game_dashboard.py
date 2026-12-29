@@ -403,6 +403,33 @@ def test_cr3bp_active_burn_projection_uses_smaller_point_budget() -> None:
     np.testing.assert_allclose(active[:6, 0], coast[:6, 0])
 
 
+def test_cr3bp_time_remaining_survives_dashboard_history_rollover() -> None:
+    dashboard = game_launcher._new_operator_preview_dashboard(None, None, font=None, small_font=None)
+    dashboard.max_history = 2
+    dashboard.relative_frame = "cislunar_l1"
+    dashboard.coast_prediction_model = "cr3bp"
+    dashboard.cr3bp_coast_prediction_horizon_mode = "time_remaining"
+    dashboard.mission_time_budget_s = 10.0
+    origin = cr3bp_l1_state_km_s()
+
+    def push(t_s):
+        dashboard.push_snapshot(SimulationSnapshot(
+            step_index=0, time_s=t_s, truth={"target": origin, "chaser": origin},
+            belief={}, applied_thrust={}, applied_torque={},
+        ))
+
+    push(100.0)
+    push(104.0)
+    assert dashboard._coast_prediction_from_cached("chaser", np.zeros(6), active_burn=False).size
+    push(110.0)
+    assert dashboard.t_s == [104.0, 110.0]
+    assert dashboard._mission_time_remaining_s() == 0.0
+    assert dashboard._coast_prediction_from_cached("chaser", np.zeros(6), active_burn=False).size == 0
+    dashboard.clear()
+    push(200.0)
+    assert dashboard._mission_time_remaining_s() == 10.0
+
+
 def test_cr3bp_time_remaining_horizon_overrides_local_orbit_fraction(monkeypatch: pytest.MonkeyPatch) -> None:
     dashboard = object.__new__(PygameRPODashboard)
     dashboard.coast_prediction_model = "cr3bp"

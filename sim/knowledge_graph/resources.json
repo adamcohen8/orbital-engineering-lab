@@ -1,0 +1,288 @@
+{
+  "cap:ground_access": {
+    "title": "Passive ground-station access",
+    "aliases": ["station visibility", "geometric visibility", "ground access", "station access", "contact windows", "AOS", "LOS"],
+    "summary": "Evaluate line-of-sight access between propagated object states and declared ground stations. The scenario runtime writes sampled access, range, elevation, windows, and no-access reasons to the result and review store.",
+    "source": "docs/python-api.md#Ground-Station Access",
+    "inputs": [
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds"},
+      {"product": "ground_station_spec", "unit": "degrees, km", "frame": "WGS84/geodetic", "time": "scenario seconds"},
+      {"product": "access_constraints", "unit": "degrees and km", "frame": "station local horizon", "time": "scenario seconds", "condition": "minimum elevation and optional range limits are declared"}
+    ],
+    "outputs": [
+      {"product": "ground_access", "unit": "boolean, km, degrees", "frame": "station local horizon", "time": "scenario seconds"},
+      {"product": "ground_access_windows", "unit": "seconds, km, degrees", "frame": "station local horizon", "time": "scenario seconds"}
+    ],
+    "requires": ["A scenario must declare a station and an object state source.", "Access is passive and geometric."],
+    "limits": ["It does not calculate RF link availability, scheduling, weather, or communications success.", "Sampled windows do not prove continuous access between retained samples.", "Access does not modify truth, belief, control, knowledge, or termination."],
+    "links": [
+      ["implemented_by", "module:sim.ground_stations", "docs/python-api.md#Ground-Station Access"],
+      ["implemented_by", "py:sim.sensors.access.AccessModel", "sim/sensors/access.py#class AccessModel"],
+      ["exposed_through", "config:ground_stations", "docs/scenario-yaml.md#Ground Stations"],
+      ["exposed_through", "product:ground_access", "docs/agent-review-queries.md#ground_access"],
+      ["tested_by", "test:test_ground_station_access_geometry_applies_los_elevation_and_range", "sim/tests/test_ground_stations.py#def test_ground_station_access_geometry_applies_los_elevation_and_range"],
+      ["composes_with", "cap:link_budget", "docs/agent-capability-routing.md#Routing Table", "link availability requires a separate link model"]
+    ]
+  },
+  "cap:link_budget": {
+    "title": "Directed free-space link analysis",
+    "aliases": ["radio communications", "radio link availability", "downlink margin", "link budget", "RF link", "communications link", "directed link", "link windows"],
+    "summary": "Evaluate a directed terminal-to-terminal free-space link over retained histories with Earth occultation, elevation, range, terminal patterns, and link-margin reasons. The analysis produces content-bound link samples and windows.",
+    "source": "docs/python-api.md#Coverage And Directed-Link Analysis",
+    "inputs": [
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds", "condition": "endpoint history has a declared UTC epoch and compatible samples"},
+      {"product": "link_terminal_spec", "unit": "dBi, radians", "frame": "body or ENU", "time": "scenario seconds"},
+      {"product": "link_thresholds", "unit": "dB, km, degrees", "frame": "terminal/link model", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "link_samples", "unit": "boolean, dB, km, seconds", "frame": "ECI-derived terminal geometry", "time": "scenario seconds"},
+      {"product": "link_windows", "unit": "bits, seconds, dB, km", "frame": "link endpoints", "time": "scenario seconds", "condition": "estimated_delivered_data_bits is the source capacity"}
+    ],
+    "requires": ["Both endpoint histories and terminal definitions must be available.", "A link result is an analysis product, not a command or packet-delivery confirmation."],
+    "limits": ["The model does not prove packet delivery, routing, weather availability, or hardware qualification.", "A link margin does not by itself establish a scheduler opportunity or delivered bytes.", "Earth occultation and geometric masks are evaluated from retained samples and refined transitions."],
+    "links": [
+      ["uses", "binding:oel_rust_orbit.link_free_space_ledger_bytes", "sim/rust_coverage_backend.py#link_free_space_ledger_bytes", "Native packed link ledger when available."],
+      ["implemented_by", "py:sim.analysis.directed_link.evaluate_directed_link", "sim/analysis/directed_link.py#def evaluate_directed_link"],
+      ["implemented_by", "py:sim.analysis.directed_link.free_space_link_ledger", "sim/analysis/directed_link.py#def free_space_link_ledger"],
+      ["exposed_through", "py:sim.analysis.evaluate_history_directed_link", "docs/python-api.md#Coverage And Directed-Link Analysis"],
+      ["exposed_through", "config:outputs.orbital_analysis", "docs/coverage-link-scenario-analysis.md#Completed-run analysis"],
+      ["tested_by", "test:test_access_chains_known_answer", "sim/tests/test_access_chains.py#def test_access_chains_known_answer"],
+      ["composes_with", "cap:downlink", "docs/collection-opportunity-analysis.md#Storage And Downlink", "capacity evidence can be supplied to a bounded collection screen"]
+    ]
+  },
+  "cap:imaging": {
+    "title": "Earth-imaging review",
+    "aliases": ["imagery", "collect imagery", "imaging", "EO", "SAR", "image quality", "imaging opportunities", "resolution"],
+    "summary": "Post-process a completed trajectory and evaluate a declared EO or SAR payload at literal WGS84 points or retained map cells. The result preserves opportunities, pointing, quality, scene assumptions, and source provenance in a derived review product.",
+    "source": "docs/imaging-coverage.md#Capability model",
+    "inputs": [
+      {"product": "completed_review_run", "unit": "km, km/s, quaternion", "frame": "canonical ECI and body attitude", "time": "scenario seconds and optional UTC epoch"},
+      {"product": "imaging_payload_spec", "unit": "m, radians, W, dB", "frame": "sensor/body and WGS84", "time": "scenario seconds"},
+      {"product": "imaging_target_set", "unit": "degrees or HEALPix cells", "frame": "WGS84", "time": "scenario seconds", "condition": "one point, regional cells, or an opted-in global grid"}
+    ],
+    "outputs": [
+      {"product": "imaging_evidence", "unit": "m, dB, seconds, status", "frame": "WGS84 target and sensor frame", "time": "scenario seconds and optional UTC epoch"},
+      {"product": "imaging_review_product", "unit": "m, dB, seconds", "frame": "WGS84 and payload frame", "time": "scenario seconds"}
+    ],
+    "requires": ["The source run must retain canonical ECI and attitude evidence required by the request.", "The payload mode, scene, pointing, and sensitivity assumptions must be explicit."],
+    "limits": ["It does not claim calibrated payload performance, weather availability, detection, tasking, or command execution.", "It preserves trajectory gaps and does not interpolate across untrusted history gaps.", "A qualifying opportunity is a performance result and is not evidence that an image was produced."],
+    "links": [
+      ["implemented_by", "py:sim.imaging.quality_api.derive_imaging_intervals", "sim/imaging/quality_api.py#def derive_imaging_intervals"],
+      ["implemented_by", "py:sim.analysis.optical_collection.evaluate_collection_sample", "sim/analysis/optical_collection.py#def evaluate_collection_sample"],
+      ["exposed_through", "cli:python -m sim.review imaging", "docs/imaging-coverage.md#Derived review store"],
+      ["exposed_through", "mcp:oel.derive_imaging.v1", "integrations/oel_mcp/imaging_tools.py#oel.derive_imaging.v1"],
+      ["tested_by", "test:test_imaging_scenario_output_is_typed_and_requires_review", "sim/tests/test_imaging_entrypoints.py#def test_imaging_scenario_output_is_typed_and_requires_review"],
+      ["tested_by", "test:test_framing_opportunity_returns_sliding_exposure_windows_and_provenance", "sim/tests/test_imaging_opportunities.py#def test_framing_opportunity_returns_sliding_exposure_windows_and_provenance"],
+      ["uses", "stage:imaging.optical", "sim/analysis/optical_collection.py#imaging_optical_quality_metrics", "Rust optical quality metrics are called when the native backend is selected"],
+      ["uses", "stage:imaging.sar", "sim/imaging/sar.py#imaging_sar_metrics_from_powers", "Rust SAR metrics are called by the SAR evaluator when the native backend is selected"],
+      ["uses", "stage:imaging.nesz", "sim/imaging/sar.py#imaging_sar_nesz_from_physics", "Rust SAR NESZ is called when admitted physical inputs are used"],
+      ["composes_with", "cap:collection", "docs/imaging-coverage.md#Capability model", "imaging review can characterize a declared acquisition or opportunity"]
+    ]
+  },
+  "cap:collection": {
+    "title": "Optical collection opportunity analysis",
+    "aliases": ["collection opportunity", "optical collection", "observation opportunity", "payload opportunity"],
+    "summary": "Evaluate when one declared optical payload can observe one WGS84 surface target during a bounded deterministic propagation. Geometry, lighting, pointing, resolution, optional storage, and supplied downlink evidence remain explicit in the evidence packet.",
+    "source": "docs/collection-opportunity-analysis.md#Problem Contract",
+    "inputs": [
+      {"product": "onp_propagation_problem", "unit": "km, km/s, seconds", "frame": "ECI", "time": "UTC epoch and scenario seconds"},
+      {"product": "optical_payload_spec", "unit": "m, radians, seconds", "frame": "body/sensor and WGS84", "time": "scenario seconds"},
+      {"product": "surface_target", "unit": "degrees, km", "frame": "WGS84", "time": "scenario seconds"},
+      {"product": "downlink_windows", "unit": "bytes, seconds", "frame": "link endpoints", "time": "scenario seconds", "condition": "optional and content-identified when resource screening is enabled; collection screening consumes delivered_data_bytes, not raw link bits"}
+    ],
+    "outputs": [
+      {"product": "collection_evidence", "unit": "m, km, degrees, seconds, bytes", "frame": "ECI, sensor frame, and WGS84", "time": "scenario seconds"},
+      {"product": "collection_opportunities", "unit": "seconds, bytes, status", "frame": "WGS84 target", "time": "scenario seconds"}
+    ],
+    "requires": ["Exactly one bounded deterministic propagation, one WGS84 target, and one declared optical payload are required.", "Resource screening is opt-in and supplied downlink evidence must be content-bound."],
+    "limits": ["The v1 resource screen evaluates each candidate independently and is not a multi-observation storage timeline or scheduler.", "It does not claim calibrated image quality, weather availability, actuator feasibility, collection authority, or successful collection.", "A coarse sample gap can hide a narrow opportunity; the evidence records discovery cadence and limits."],
+    "links": [
+      ["implemented_by", "py:sim.analysis.collection_opportunity.assess_collection_opportunities", "sim/analysis/collection_opportunity.py#def assess_collection_opportunities"],
+      ["implemented_by", "py:sim.analysis.collection_opportunity_resources.screen_collection_resources", "sim/analysis/collection_opportunity_resources.py#def screen_collection_resources"],
+      ["exposed_through", "cli:python -m sim.collection", "sim/collection.py#def main"],
+      ["exposed_through", "py:sim.collection.CollectionOpportunityProblem", "sim/collection.py#Stable public API and CLI for optical collection-opportunity analysis."],
+      ["tested_by", "test:test_equatorial_collection_builds_refined_resource_screened_opportunity", "sim/tests/test_optical_collection.py#def test_equatorial_collection_builds_refined_resource_screened_opportunity"],
+      ["tested_by", "test:test_resource_screen_fails_closed_for_storage_and_downlink", "sim/tests/test_optical_collection.py#def test_resource_screen_fails_closed_for_storage_and_downlink"],
+      ["uses", "stage:orbit.step", "sim/analysis/collection_opportunity.py#propagate_history(", "the bounded problem propagates a history before evaluating opportunities"],
+      ["uses", "stage:imaging.optical", "sim/analysis/optical_collection.py#imaging_optical_quality_metrics", "optical quality metrics are evaluated for candidate samples"],
+      ["composes_with", "cap:link_budget", "docs/collection-opportunity-analysis.md#Storage And Downlink", "a directed-link product must be converted to delivered_data_bytes and bound by source digest before it is supplied"],
+      ["composes_with", "cap:mission_scheduling", "docs/mission-scheduling.md#Build Directly From OEL Evidence", "collection evidence can be a verified scheduler source product"]
+    ]
+  },
+  "cap:storage": {
+    "title": "Declared onboard storage accounting",
+    "aliases": ["retain data", "onboard memory", "storage", "data volume", "onboard data", "storage limit", "buffer"],
+    "summary": "Account for generated data against an explicitly declared storage capacity in collection screening or mission scheduling. Storage is a constraint and ledger, not an implicit operational data system.",
+    "source": "docs/collection-opportunity-analysis.md#Storage And Downlink",
+    "inputs": [
+      {"product": "collection_candidate", "unit": "bytes, seconds", "frame": "payload/data product", "time": "scenario seconds"},
+      {"product": "storage_constraint", "unit": "bytes", "frame": "spacecraft storage", "time": "scenario seconds"},
+      {"product": "scheduled_observation_set", "unit": "bytes, seconds", "frame": "mission schedule", "time": "scenario seconds", "condition": "required for shared multi-observation accounting"}
+    ],
+    "outputs": [
+      {"product": "storage_ledger", "unit": "bytes, status", "frame": "spacecraft storage", "time": "scenario seconds"},
+      {"product": "stored_data", "unit": "bytes", "frame": "spacecraft storage", "time": "scenario seconds"}
+    ],
+    "requires": ["Capacity and generated data volume must be positive and explicit.", "Use the mission scheduler when multiple observations share one storage timeline."],
+    "limits": ["An independent collection resource screen is per-candidate and cannot represent a multi-observation timeline.", "Storage accounting does not prove memory hardware behavior, packet integrity, or successful downlink."],
+    "links": [
+      ["implemented_by", "py:sim.analysis.collection_opportunity_resources.screen_collection_resources", "sim/analysis/collection_opportunity_resources.py#def screen_collection_resources"],
+      ["uses", "binding:oel_rust_orbit.mission_schedule_search", "sim/rust_mission_schedule_backend.py#mission_schedule_search", "Native subset selection within the solver. Python constructs the ledger."],
+      ["implemented_by", "py:sim.analysis.mission_scheduling.solve_mission_schedule", "sim/analysis/mission_scheduling.py#def solve_mission_schedule", "shared timeline and resource ledger"],
+      ["exposed_through", "py:sim.analysis.mission_scheduling.AssetScheduleConstraints", "sim/analysis/mission_scheduling.py#class AssetScheduleConstraints", "shared scheduling interface"],
+      ["tested_by", "test:test_resource_screen_fails_closed_for_storage_and_downlink", "sim/tests/test_optical_collection.py#def test_resource_screen_fails_closed_for_storage_and_downlink"],
+      ["tested_by", "test:test_resource_constraints_are_enforced", "sim/tests/test_mission_scheduling.py#def test_resource_constraints_are_enforced"],
+      ["composes_with", "cap:downlink", "docs/mission-scheduling.md#Reading The Result", "delivery accounting consumes selected observations and downlink opportunities"]
+    ]
+  },
+  "cap:downlink": {
+    "title": "Downlink opportunity and delivery accounting",
+    "aliases": ["deliver data", "transmission", "downlink", "data delivery", "delivered bytes", "contact capacity", "transmit window"],
+    "summary": "Represent link-derived transmission windows and account for delivered, undelivered, and deadline-constrained data in a bounded schedule. Link geometry and schedule delivery remain separate facts.",
+    "source": "docs/mission-scheduling.md#Reading The Result",
+    "inputs": [
+      {"product": "link_windows", "unit": "bits, seconds, dB, km", "frame": "link endpoints", "time": "scenario seconds", "condition": "source product is verified and content-identified; a source-built schedule converts bits to bytes"},
+      {"product": "observation_data", "unit": "bytes", "frame": "spacecraft storage", "time": "scenario seconds"},
+      {"product": "delivery_requirements", "unit": "bytes, seconds", "frame": "mission schedule", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "downlink_delivery", "unit": "bytes, status, seconds", "frame": "station/spacecraft endpoints", "time": "scenario seconds"},
+      {"product": "delivery_ledger", "unit": "bytes, status", "frame": "mission schedule", "time": "scenario seconds"}
+    ],
+    "requires": ["A source-built link product must match declared endpoints, epoch, horizon, and identity before scheduling.", "A downlink opportunity has a station identity and positive capacity."],
+    "limits": ["A geometric link window does not itself prove packet delivery.", "The scheduler is bounded and exact for its supplied opportunity set, not a rolling-horizon or operational scheduler.", "Deadline misses and undelivered bytes remain explicit in evidence."],
+    "links": [
+      ["uses", "binding:oel_rust_orbit.mission_schedule_search", "sim/rust_mission_schedule_backend.py#mission_schedule_search", "Native subset selection within the solver. Python constructs the ledger."],
+      ["implemented_by", "py:sim.analysis.mission_scheduling.solve_mission_schedule", "sim/analysis/mission_scheduling.py#def solve_mission_schedule"],
+      ["implemented_by", "py:sim.analysis.mission_scheduling_sources.build_mission_scheduling_problem_from_sources", "sim/analysis/mission_scheduling_sources.py#def build_mission_scheduling_problem_from_sources"],
+      ["converts", "product:downlink_delivery", "sim/analysis/mission_scheduling_sources.py#downlink_capacity_bytes=bits / 8.0", "estimated_delivered_data_bits is converted to scheduler bytes"],
+      ["uses", "cap:link_budget", "docs/mission-scheduling.md#Build Directly From OEL Evidence", "verified directed-link products can supply opportunities"],
+      ["exposed_through", "cli:python -m sim.mission_scheduling build-solve", "sim/mission_scheduling.py#def main"],
+      ["tested_by", "test:test_observation_requires_a_later_downlink", "sim/tests/test_mission_scheduling.py#def test_observation_requires_a_later_downlink"],
+      ["tested_by", "test:test_delivery_deadline_miss_is_explicit_and_not_laundered", "sim/tests/test_scheduled_resources.py#def test_delivery_deadline_miss_is_explicit_and_not_laundered"],
+      ["composes_with", "cap:storage", "docs/mission-scheduling.md#Building A Problem", "selected observations consume storage before delivery"]
+    ]
+  },
+  "cap:spacecraft_power": {
+    "title": "Orbit-coupled spacecraft power",
+    "aliases": ["load timeline", "battery feasibility", "eclipse", "power", "battery", "solar array", "EPS", "power shortfall", "battery state"],
+    "summary": "Propagate a declared solar-array and battery model against a retained orbit and attitude history, preserving generation, loads, state of charge, energy accounting, events, and unmet demand.",
+    "source": "docs/spacecraft-power.md#Spacecraft Power Analysis",
+    "inputs": [
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds", "condition": "retained history, compatible epoch and attitude posture"},
+      {"product": "mission_schedule", "unit": "activities, bytes, seconds", "frame": "asset/station schedule", "time": "scenario seconds", "condition": "optional parent with matching digest, UTC epoch and explicit activity loads"},
+      {"product": "power_model", "unit": "W, Wh, m2, fractions", "frame": "body and spacecraft bus", "time": "scenario seconds"},
+      {"product": "power_activity_schedule", "unit": "W, seconds", "frame": "spacecraft bus", "time": "scenario seconds", "condition": "optional named loads or schedule are declared"}
+    ],
+    "outputs": [
+      {"product": "power_evidence", "unit": "W, Wh, fraction, seconds", "frame": "spacecraft bus/body", "time": "scenario seconds"},
+      {"product": "battery_history", "unit": "Wh, fraction", "frame": "spacecraft bus", "time": "scenario seconds"}
+    ],
+    "requires": ["Solar-array, battery, load, and initial-state fields must be explicit when the model is enabled.", "Bind the declared load timeline and retained history. Check the attitude posture used by the array."],
+    "limits": ["The result is simulation truth, not received telemetry, a sensor estimate, or operational power authority.", "Hardware validation requires separate electrical and temperature measurements.", "The model does not silently infer unlimited capacity or load service."],
+    "links": [
+      ["implemented_by", "py:sim.analysis.spacecraft_power.assess_spacecraft_power", "sim/analysis/spacecraft_power.py#def assess_spacecraft_power"],
+      ["exposed_through", "py:sim.analysis.spacecraft_power.assess_spacecraft_power", "sim/analysis/spacecraft_power.py#def assess_spacecraft_power"],
+      ["exposed_through", "cli:oel study execute", "sim/analysis/study_execution.py#def _power"],
+      ["tested_by", "test:test_discharge_limit_and_reserve_produce_explicit_unmet_load", "sim/tests/test_spacecraft_power.py#def test_discharge_limit_and_reserve_produce_explicit_unmet_load"],
+      ["uses", "py:sim.analysis.rust_numeric.AnalyticSunEvaluator", "sim/analysis/spacecraft_power.py#AnalyticSunEvaluator(problem.numeric_backend", "Native analytic Sun geometry when selected. Separate from the in-simulation battery model."],
+      ["composes_with", "cap:mission_scheduling", "sim/analysis/spacecraft_power.py#def problem_with_mission_schedule", "Optional verified schedule with loads per activity."]
+    ]
+  },
+  "cap:thermal": {
+    "title": "Spacecraft thermal and conductive resource models",
+    "aliases": ["thermal", "temperature", "heat balance", "thermal network", "heat flux"],
+    "summary": "Evaluate a declared one-node or conductive thermal resource model with solar, Earth infrared, albedo, internal loads, radiating areas, material links, and optional prescribed atmospheric heating.",
+    "source": "docs/models/spacecraft-resources.md#Thermal balance and environment",
+    "inputs": [
+      {"product": "eci_history", "unit": "km, km/s, quaternion", "frame": "ECI and body", "time": "scenario seconds"},
+      {"product": "thermal_model", "unit": "K, J/K, W, m2, fractions", "frame": "spacecraft body/network", "time": "scenario seconds"},
+      {"product": "material_network", "unit": "W/K, W, K", "frame": "thermal nodes", "time": "scenario seconds", "condition": "required for conductive network mode"}
+    ],
+    "outputs": [
+      {"product": "thermal_history", "unit": "K, W, J, seconds", "frame": "spacecraft body or thermal nodes", "time": "scenario seconds"},
+      {"product": "thermal_balance", "unit": "W, J", "frame": "spacecraft body/network", "time": "scenario seconds"}
+    ],
+    "requires": ["Thermal model fields, radiating area, heat capacity, and integration limits are explicit.", "A rocket thermal model requires its declared network; atmospheric heating coupling requires its separate dynamics diagnostic."],
+    "limits": ["The scalar model treats the body as isothermal and uses declared engineering assumptions.", "It does not model weather-resolved environments, ablation, catalytic chemistry, material loss, or hardware qualification.", "The stable first-order integration method requires convergence evidence for sensitive studies."],
+    "links": [
+      ["implemented_by", "py:sim.spacecraft_resources.SpacecraftResources", "sim/spacecraft_resources/model.py#class SpacecraftResources"],
+      ["implemented_by", "py:sim.spacecraft_resources.earth_radiation", "sim/spacecraft_resources/model.py#def earth_radiation"],
+      ["exposed_through", "config:specs.thermal", "docs/models/spacecraft-resources.md#Configuration"],
+      ["tested_by", "test:test_two_node_equilibrium_and_conservation", "sim/tests/test_thermal_network.py#def test_two_node_equilibrium_and_conservation"],
+      ["tested_by", "test:test_ten_node_solar_thermal_transient_against_dop853", "sim/tests/test_thermal_network.py#def test_ten_node_solar_thermal_transient_against_dop853"],
+      ["uses", "stage:resources.thermal", "sim/spacecraft_resources/network.py#thermal_network_step", "fixed-property conductive networks call the Rust thermal stage"],
+      ["uses", "stage:resources.atmosphere", "sim/numeric_capabilities.py#resource_atmospheric_transfer", "Only for configured atmospheric transfer to receiver patches."],
+      ["composes_with", "cap:spacecraft_resources", "docs/models/spacecraft-resources.md#Electrical balance and thermal coupling", "in-simulation power load heat can feed the thermal model"]
+    ]
+  },
+  "cap:mission_scheduling": {
+    "title": "Bounded exact mission scheduling",
+    "aliases": ["mission scheduling", "schedule observations", "select opportunities", "schedule downlinks", "exact subset search"],
+    "summary": "Select and replay a bounded exact subset of supplied observation and downlink opportunities under asset resources, station contention, pointing, slew, storage, delivery, and objective constraints.",
+    "source": "docs/mission-scheduling.md#Bounded Multi-Asset Mission Scheduling",
+    "inputs": [
+      {"product": "collection_evidence", "unit": "m, km, degrees, seconds, bytes", "frame": "ECI, sensor frame, and WGS84", "time": "scenario seconds", "condition": "optional source product is verified"},
+      {"product": "link_windows", "unit": "bits, seconds, dB, km", "frame": "link endpoints", "time": "scenario seconds", "condition": "optional source product is verified; the source adapter converts estimated_delivered_data_bits to downlink_capacity_bytes by dividing by eight"},
+      {"product": "mission_schedule_problem", "unit": "bytes, W, seconds, radians", "frame": "asset/station schedule", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "mission_schedule", "unit": "activities, bytes, seconds", "frame": "asset/station schedule", "time": "scenario seconds"},
+      {"product": "delivery_ledger", "unit": "bytes, status, seconds", "frame": "mission schedule", "time": "scenario seconds"},
+      {"product": "schedule_rejections", "unit": "status and reason", "frame": "asset/station schedule", "time": "scenario seconds"}
+    ],
+    "requires": ["The supplied opportunity set and bounded horizon must satisfy the public contract.", "Source products are validated before conversion and retain semantic identity.", "A scheduler selection is a plan and replayable evidence, not a spacecraft command."],
+    "limits": ["The public exact-search envelope is bounded and applies only to the supplied opportunities.", "It does not create opportunities, perform rolling-horizon replanning, or establish battery/thermal feasibility by itself.", "Operational-scale optimality and command execution are outside this capability."],
+    "links": [
+      ["uses", "binding:oel_rust_orbit.mission_schedule_search", "sim/rust_mission_schedule_backend.py#mission_schedule_search", "Native subset selection within the solver. Python constructs the ledger."],
+      ["implemented_by", "py:sim.analysis.mission_scheduling.solve_mission_schedule", "sim/analysis/mission_scheduling.py#def solve_mission_schedule"],
+      ["implemented_by", "py:sim.analysis.mission_scheduling.replay_mission_schedule", "sim/analysis/mission_scheduling.py#def replay_mission_schedule"],
+      ["exposed_through", "cli:python -m sim.mission_scheduling solve", "sim/mission_scheduling.py#def main"],
+      ["exposed_through", "cli:python -m sim.mission_scheduling build-solve", "docs/mission-scheduling.md#Build Directly From OEL Evidence"],
+      ["tested_by", "test:test_exact_result_matches_independent_exhaustive_oracle", "sim/tests/test_mission_scheduling.py#def test_exact_result_matches_independent_exhaustive_oracle"],
+      ["tested_by", "test:test_station_contention_is_cross_asset", "sim/tests/test_mission_scheduling.py#def test_station_contention_is_cross_asset"],
+      ["exposed_through", "py:sim.analysis.mission_scheduling.AssetScheduleConstraints", "sim/analysis/mission_scheduling.py#class AssetScheduleConstraints", "shared storage and energy constraints are declared on each scheduling asset"],
+      ["composes_with", "cap:spacecraft_power", "docs/mission-scheduling.md#Build Directly From OEL Evidence", "power feasibility is a separate optional assessment"],
+      ["composes_with", "cap:thermal", "docs/mission-scheduling.md#Build Directly From OEL Evidence", "thermal feasibility is a separate optional assessment"],
+      ["composes_with", "cap:collection", "docs/mission-scheduling.md#Build Directly From OEL Evidence", "verified collection products can supply observation opportunities"],
+      ["composes_with", "cap:link_budget", "docs/mission-scheduling.md#Build Directly From OEL Evidence", "verified link products can supply downlink opportunities"],
+      ["composes_with", "cap:storage", "docs/mission-scheduling.md#Building A Problem", "storage is represented in the shared resource ledger"]
+    ]
+  },
+  "cap:scheduled_resources": {
+    "title": "Fixed-schedule power and thermal assessment",
+    "aliases": ["interrupted observation", "assessment", "shortfall", "downlink", "downlinks", "collection", "missed contact", "actually finished", "partial observation", "battery", "battery shortfall", "thermal limits", "reschedule", "deadline", "realized deliveries", "schedule semantic digest", "delivered bytes", "power ran out"],
+    "summary": "Evaluate one verified fixed mission schedule against spacecraft power and thermal state, retaining planned versus realized activities, interruptions, resource limits, and delivered-data evidence. The assessment never silently credits an interrupted observation.",
+    "source": "docs/scheduled-resources.md#Scheduled spacecraft resources",
+    "inputs": [
+      {"product": "mission_schedule", "unit": "activities, bytes, seconds", "frame": "asset/station schedule", "time": "scenario seconds", "condition": "schedule semantic digest is verified"},
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds", "condition": "retain history identity and epoch, include attitude evidence or explicitly select identity attitude"},
+      {"product": "activity_loads", "unit": "watts and schedule intervals", "frame": "spacecraft", "time": "scenario seconds", "condition": "supply the load for each activity kind and identify the scheduled asset"},
+      {"product": "spacecraft_resource_specs", "unit": "W, Wh, K, J/K, m2", "frame": "spacecraft bus/body/network", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "scheduled_resource_evidence", "unit": "W, Wh, K, bytes, status, seconds", "frame": "spacecraft and mission schedule", "time": "scenario seconds"},
+      {"product": "resource_activities", "unit": "energy, bytes, status, seconds", "frame": "asset/station schedule", "time": "scenario seconds"},
+      {"product": "resource_deliveries", "unit": "bytes, status, seconds", "frame": "asset/station schedule", "time": "scenario seconds"}
+    ],
+    "requires": ["Exactly one verified parent schedule, one history identity, and one declared resource specification are required.", "The schedule is evaluated as supplied; no automatic replanning is performed."],
+    "limits": ["An interrupted observation does not receive credit for a complete product.", "Late downlinks miss their deadlines and remain explicit.", "The assessment does not qualify hardware, prove telemetry or navigation truth, or execute spacecraft commands."],
+    "links": [
+      ["implemented_by", "py:sim.analysis.scheduled_resources.assess_scheduled_resources", "sim/analysis/scheduled_resources.py#def assess_scheduled_resources"],
+      ["implemented_by", "py:sim.analysis.scheduled_resources.validate_scheduled_resource_inputs", "sim/analysis/scheduled_resources.py#def validate_scheduled_resource_inputs"],
+      ["exposed_through", "cli:oel study execute", "sim/study.py#execute"],
+      ["exposed_through", "cli:oel study resource-review", "docs/scheduled-resources.md#Query a completed assessment"],
+      ["tested_by", "test:test_power_shortfall_does_not_credit_interrupted_observation", "sim/tests/test_scheduled_resources.py#def test_power_shortfall_does_not_credit_interrupted_observation"],
+      ["tested_by", "test:test_delivery_deadline_miss_is_explicit_and_not_laundered", "sim/tests/test_scheduled_resources.py#def test_delivery_deadline_miss_is_explicit_and_not_laundered"],
+      ["requires", "cap:mission_scheduling", "docs/scheduled-resources.md#Scheduled spacecraft resources", "one verified mission schedule is required"],
+      ["composes_with", "cap:spacecraft_power", "sim/analysis/scheduled_resources.py#def assess_scheduled_resources", "resource specs may enable electrical power state as one part of the assessment"],
+      ["uses", "stage:resources.advance", "sim/spacecraft_resources/model.py#rust_advance", "the Rust resource owner advances each accepted interval"],
+      ["uses", "stage:resources.allocate", "sim/rust_spacecraft_backend.py#def _control_allocate", "Rust controlled-load allocation is used when controlled loads are enabled"],
+      ["uses", "stage:resources.thermal", "sim/spacecraft_resources/network.py#thermal_network_step", "fixed-property thermal networks call the Rust thermal stage"],
+      ["inspected_by", "cli:oel study resource-review", "sim/study.py#resource-review"],
+      ["reviewed_in", "table:resource_deliveries", "sim/review/scheduled_resources.py#CREATE TABLE resource_deliveries"],
+      ["reviewed_in", "table:resource_activities", "sim/spacecraft_resources/artifacts.py#def insert_resource_review"],
+      ["composes_with", "cap:mission_scheduling", "docs/scheduled-resources.md#Scheduled spacecraft resources", "the fixed schedule is supplied by a separate scheduler"]
+    ]
+  }
+}

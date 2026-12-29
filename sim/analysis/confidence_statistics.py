@@ -70,7 +70,9 @@ def lower_bound(successes: int, trials: int, confidence: float) -> float | None:
     For an all-success result the beta quantile has a closed form,
     ``alpha ** (1 / trials)``.  Evaluating that form explicitly avoids the
     loss of precision that can occur in a beta-quantile implementation at the
-    boundary and gives a stable calculation for large trial counts.
+    boundary and gives a stable calculation for large trial counts. Near
+    unit reliability, use the complementary bound when adjacent counts
+    risk rounding to the same success probability.
     """
 
     trials = _validate_count(trials, "trials")
@@ -83,16 +85,33 @@ def lower_bound(successes: int, trials: int, confidence: float) -> float | None:
     if successes == 0:
         return 0.0
 
-    log_alpha = math.log1p(-confidence)
-    if successes == trials:
-        bound = math.exp(log_alpha / trials)
+    failures = trials - successes
+    if failures == 0:
+        log_bound = math.log1p(-confidence) / trials
+        bound = math.exp(log_bound)
     else:
-        # Invert the exact lower-tail test.  The first shape is the number of
-        # successes and the second is one plus the number of failures.
-        bound = float(beta.ppf(math.exp(log_alpha), successes, trials - successes + 1))
-    if not math.isfinite(bound):
-        raise ArithmeticError("The exact confidence-bound calculation was not finite.")
-    return min(1.0, max(0.0, bound))
+        # Use confidence directly. Converting through exp(log(1 - c))
+        # can shift an exact threshold or lose a small positive c entirely.
+        bound = float(beta.isf(confidence, successes, failures + 1))
+    if not 0.0 <= bound <= 1.0:
+        raise ArithmeticError("The exact confidence-bound calculation was invalid.")
+
+    # At fixed failure count near unit reliability, the change per trial
+    # is about (1 - bound) / trials. Only resolve the complementary tail
+    # when that scale approaches the spacing of representable bounds.
+    # Otherwise a second, independently rounded quantile can spuriously
+    # demote a result that lands exactly on the target.
+    if bound >= 0.5 and 1.0 - bound <= trials * math.ulp(bound):
+        if failures == 0:
+            failure_bound = -math.expm1(log_bound)
+        else:
+            failure_bound = float(beta.ppf(confidence, failures + 1, successes))
+        if not 0.0 <= failure_bound <= 1.0:
+            raise ArithmeticError("The exact confidence-bound calculation was invalid.")
+        bound = 1.0 - failure_bound
+        if bound == 1.0 or 1.0 - bound < failure_bound:
+            bound = math.nextafter(bound, 0.0)
+    return bound
 
 
 def _minimum_successes_for_target(trials: int, target: float, confidence: float) -> int | None:
@@ -148,9 +167,9 @@ def minimum_trials(
     if high > _MAX_PLANNING_TRIALS:
         raise ValueError("The requested reliability plan exceeds the supported trial-count range.")
     while lower_bound(high - allowed_failures, high, confidence) < target:
-        if high > _MAX_PLANNING_TRIALS // 2:
+        if high == _MAX_PLANNING_TRIALS:
             raise ValueError("The requested reliability plan exceeds the supported trial-count range.")
-        high *= 2
+        high = min(2 * high, _MAX_PLANNING_TRIALS)
 
     while low < high:
         middle = (low + high) // 2

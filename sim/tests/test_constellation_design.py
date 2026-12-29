@@ -178,6 +178,51 @@ def test_solve_is_deterministic_and_retains_transparent_ranking_evidence() -> No
     assert len(candidate["generated_members"]) == 2
 
 
+def test_fixed_site_histories_reused_only_within_design(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sim.analysis import constellation_design
+
+    raw = _problem()
+    raw["ground_sites"].append(dict(raw["ground_sites"][0], site_id="east", longitude_deg=90.0))
+    raw["designs"][0]["ground_site_ids"] = ["east", "equator"]
+    sites = {site["site_id"]: site for site in raw["ground_sites"]}
+    build = constellation_design.fixed_wgs84_site_history
+    evaluate = constellation_design.evaluate_directed_link
+    builds = []
+    links = []
+
+    def record_build(**kwargs):
+        builds.append(kwargs["asset_id"])
+        return build(**kwargs)
+
+    def check_link(config, *, tx_history, rx_history, frame_context):
+        links.append((tx_history.asset_id, rx_history.asset_id))
+        site = sites[config.rx_terminal.asset_id]
+        fresh = build(
+            asset_id=site["site_id"],
+            state_provider_id="fixed_wgs84_site.v1",
+            times_s=tx_history.times_s,
+            geodetic_latitude_deg=site["geodetic_latitude_deg"],
+            longitude_deg=site["longitude_deg"],
+            ellipsoidal_height_km=site["ellipsoidal_height_km"],
+            frame_context=frame_context,
+        )
+        expected = evaluate(config, tx_history=tx_history, rx_history=fresh, frame_context=frame_context)
+        actual = evaluate(config, tx_history=tx_history, rx_history=rx_history, frame_context=frame_context)
+        assert actual.semantic_sha256 == expected.semantic_sha256
+        return actual
+
+    monkeypatch.setattr(constellation_design, "fixed_wgs84_site_history", record_build)
+    monkeypatch.setattr(constellation_design, "evaluate_directed_link", check_link)
+    for _ in range(2):
+        solve_constellation_design(raw)
+        raw["initial_jd_utc"] += 0.25
+
+    assert builds == ["east", "equator"] * 2
+    assert links == [
+        (f"delta_2_1_0.p01.s{slot:02d}", site) for slot in (1, 2) for site in ("east", "equator")
+    ] * 2
+
+
 def test_all_infeasible_trade_retains_ranking_without_a_recommendation() -> None:
     raw = _problem()
     raw["objective"]["minimum_coverage_fraction"] = 1.0
@@ -227,3 +272,27 @@ def test_normalization_is_order_independent_and_rejects_unknown_fields() -> None
     raw["unexpected"] = True
     with pytest.raises(ConstellationDesignError, match="unknown fields"):
         ConstellationDesignProblem.from_mapping(raw)
+
+
+def test_python_design_uses_reference_coverage_and_links(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sim import rust_coverage_backend
+
+    raw = _problem()
+    raw["propagation"]["numeric_backend"] = "python"
+    monkeypatch.setattr(rust_coverage_backend, "_extension", lambda: pytest.fail("unexpected native dispatch"))
+    assert solve_constellation_design(raw).evidence["status"] == "complete"
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    ["coverage_summarize_mask", "coverage_aggregate_multiplicity", "coverage_refine_transitions", "link_earth_occulted"],
+)
+def test_missing_coverage_or_link_kernel_fails_before_rollout(kernel: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    from sim.analysis import constellation_design
+
+    native = pytest.importorskip("oel_rust_orbit")
+    monkeypatch.delattr(native, kernel, raising=False)
+    monkeypatch.delattr(native, kernel + "_bytes", raising=False)
+    monkeypatch.setattr(constellation_design, "_propagate_member", lambda *args: pytest.fail("unexpected rollout"))
+    with pytest.raises(RuntimeError, match=kernel):
+        solve_constellation_design(_problem())

@@ -117,6 +117,10 @@ class AttitudeSolution:
 
 
 class AttitudeNavigator:
+    # Rust owns the shipped engine path.  A caller that needs the arithmetic
+    # reference must select ``numeric_backend="python"`` explicitly.
+    numeric_backend = "rust"
+
     def __init__(
         self,
         *,
@@ -125,7 +129,14 @@ class AttitudeNavigator:
         mountings: tuple[SensorMounting, ...] = (),
         calibrations: tuple[SensorCalibration, ...] = (),
         retain_full_provenance: bool = True,
+        numeric_backend: str | None = None,
     ) -> None:
+        if numeric_backend is not None:
+            if not isinstance(numeric_backend, str) or numeric_backend.strip().lower() not in {"python", "rust"}:
+                raise ValueError("numeric_backend must be python or rust")
+            self.numeric_backend = numeric_backend.strip().lower()
+        elif self.numeric_backend not in {"python", "rust"}:
+            raise ValueError("numeric_backend must be python or rust")
         self.body_frame = body_frame
         self.inertial_frame = inertial_frame
         self._mountings = {mounting.sensor_id: mounting for mounting in mountings}
@@ -145,6 +156,22 @@ class AttitudeNavigator:
         self._provenance: list[PacketId] = []
         self._degraded = False
 
+    def _quaternion_to_dcm(self, quaternion: np.ndarray) -> np.ndarray:
+        return self._rotation_function()(quaternion)
+
+    def _rotation_function(self):
+        """Return the backend function, keeping the navigator out of shared cache keys."""
+
+        if self.numeric_backend == "rust":
+            # This is deliberately a late import.  The Rust game wheel owns
+            # the fused frame conversion used by the native Trainer and by
+            # the native reference stacks; importing it here keeps the
+            # standalone Python reference usable without a native selection.
+            from sim.flight_software.rust_game_frames import quaternion_to_dcm_bn as native_dcm
+
+            return native_dcm
+        return quaternion_to_dcm_bn
+
     def ingest(
         self,
         events: tuple[InputEvent, ...],
@@ -153,6 +180,8 @@ class AttitudeNavigator:
         stale_after_s: float | None = None,
     ) -> None:
         for event in events:
+            if event.kind is InputKind.MODELED_FAULT_INDICATION and event.has_invalid_envelope:
+                continue
             if event.packet_id in self._seen:
                 continue
             self._seen.add(event.packet_id)
@@ -368,6 +397,8 @@ class AttitudeNavigator:
             if payload.attitude_quat_body_from_inertial is not None:
                 self._attitude = tuple(payload.attitude_quat_body_from_inertial)
                 self._attitude_epoch = measurement.sample_time
+            elif payload.angular_rate_body_rad_s is not None:
+                self._propagate_attitude(measurement.sample_time)
             if payload.angular_rate_body_rad_s is not None:
                 self._rate = tuple(payload.angular_rate_body_rad_s)
             if payload.position_m is not None:
@@ -381,10 +412,10 @@ class AttitudeNavigator:
         ):
             return False
         if mounting is None:
-            q_bs, c_bs = _default_mounting(measurement.sensor_id, quaternion_to_dcm_bn)
+            q_bs, c_bs = _default_mounting(measurement.sensor_id, self._rotation_function())
         else:
             q_bs = np.asarray(mounting.quat_body_from_sensor, dtype=float)
-            c_bs = quaternion_to_dcm_bn(q_bs)
+            c_bs = self._quaternion_to_dcm(q_bs)
         calibration = self._calibrations.get(measurement.sensor_id)
         if calibration is None:
             calibration = _default_calibration(measurement.sensor_id)
@@ -398,7 +429,8 @@ class AttitudeNavigator:
             self._attitude = tuple(
                 float(value)
                 for value in normalize_quaternion(
-                    quaternion_multiply(q_bs, np.asarray(payload.quat_sensor_from_inertial))
+                    # Passive DCMs compose as C_bn = C_bs @ C_sn.
+                    quaternion_multiply(np.asarray(payload.quat_sensor_from_inertial), q_bs)
                 )
             )
             self._attitude_epoch = measurement.sample_time
@@ -424,10 +456,17 @@ class AttitudeNavigator:
             return
         if elapsed_s == 0.0:
             return
-        increment = quaternion_delta_from_body_rate(np.asarray(self._rate), elapsed_s)
-        self._attitude = tuple(
-            float(value) for value in normalize_quaternion(quaternion_multiply(np.asarray(self._attitude), increment))
-        )
+        if self.numeric_backend == "rust":
+            from sim.flight_software.rust_game_backend import extension
+
+            propagated = extension().advance_attitude(self._attitude, self._rate, elapsed_s)
+            self._attitude = tuple(float(value) for value in propagated)
+        else:
+            increment = quaternion_delta_from_body_rate(np.asarray(self._rate), elapsed_s)
+            self._attitude = tuple(
+                float(value)
+                for value in normalize_quaternion(quaternion_multiply(np.asarray(self._attitude), increment))
+            )
         self._attitude_epoch = target
 
 
@@ -502,9 +541,23 @@ class AttitudeReferenceConfig:
 
 
 class AttitudeReferenceGenerator:
-    def __init__(self, config: AttitudeReferenceConfig, *, inertial_frame: FrameId) -> None:
+    numeric_backend = "rust"
+
+    def __init__(
+        self,
+        config: AttitudeReferenceConfig,
+        *,
+        inertial_frame: FrameId,
+        numeric_backend: str | None = None,
+    ) -> None:
         self.config = config
         self.inertial_frame = inertial_frame
+        if numeric_backend is not None:
+            if not isinstance(numeric_backend, str) or numeric_backend.strip().lower() not in {"python", "rust"}:
+                raise ValueError("numeric_backend must be python or rust")
+            self.numeric_backend = numeric_backend.strip().lower()
+        elif self.numeric_backend not in {"python", "rust"}:
+            raise ValueError("numeric_backend must be python or rust")
 
     def generate(self, solution: AttitudeSolution) -> GuidanceReference | None:
         direction: np.ndarray | None = None
@@ -556,8 +609,13 @@ class AttitudeReferenceGenerator:
         if mode is AttitudeReferenceMode.VELOCITY and solution.velocity_eci_m_s is not None:
             return _unit_or_none(np.asarray(solution.velocity_eci_m_s))
         if mode is AttitudeReferenceMode.SUN and solution.sun_vector_body is not None and solution.attitude_quat_bn:
+            dcm = quaternion_to_dcm_bn
+            if self.numeric_backend == "rust":
+                from sim.flight_software.rust_game_frames import quaternion_to_dcm_bn as native_dcm
+
+                dcm = native_dcm
             return _unit_or_none(
-                quaternion_to_dcm_bn(np.asarray(solution.attitude_quat_bn)).T @ solution.sun_vector_body
+                np.asarray(dcm(np.asarray(solution.attitude_quat_bn))).T @ solution.sun_vector_body
             )
         if (
             mode is AttitudeReferenceMode.TARGET
@@ -885,4 +943,4 @@ def _elapsed_seconds(start: ClockTag, end: ClockTag) -> float | None:
     identity_end = (end.clock_id, end.tick_period_ns, end.scale, end.reset_counter)
     if identity_start != identity_end:
         return None
-    return (end.ticks - start.ticks) * start.tick_period_ns * 1.0e-9
+    return (end.ticks - start.ticks) * start.tick_period_ns / 1_000_000_000

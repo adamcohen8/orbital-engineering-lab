@@ -152,6 +152,7 @@ def _try_adapt_explicit_optical_rows(
         "time_jd_utc",
         "station_metadata",
         "angular_covariance_deg2",
+        "sigma_arcsec",
         "ra_sigma_arcsec",
         "dec_sigma_arcsec",
         "observer_metadata",
@@ -320,6 +321,14 @@ def validate_optical_angle_packet(packet: Mapping[str, Any]) -> dict[str, Any]:
     if str(data.get("measurement_contract")) != OPTICAL_ANGLE_CONTRACT:
         raise ValueError(f"Optical packet requires measurement_contract={OPTICAL_ANGLE_CONTRACT!r}.")
     rows = list(data.get("observations", []) or [])
+    object_id = str(data.get("object_id") or "target")
+    for row in rows:
+        if "object_id" in row and str(row["object_id"]) != object_id:
+            raise ValueError("Optical observation object_id must match the packet.")
+        if row.get("measurement_contract", OPTICAL_ANGLE_CONTRACT) != OPTICAL_ANGLE_CONTRACT:
+            raise ValueError("Optical observation measurement_contract must match the packet.")
+        if row.get("measurement_type", "optical_ra_dec") != "optical_ra_dec":
+            raise ValueError("Optical observation measurement_type must be optical_ra_dec.")
     retained_context = data.get("frame_context")
     if retained_context is not None:
         if not isinstance(retained_context, Mapping):
@@ -330,7 +339,7 @@ def validate_optical_angle_packet(packet: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("Normalized optical packets with frame_context require explicit observer_eci_km.")
     normalized = adapt_optical_ra_dec_observations(
         rows,
-        object_id=str(data.get("object_id") or "target"),
+        object_id=object_id,
         initial_jd_utc=float(data["initial_jd_utc"]),
     )
     if retained_context is not None:
@@ -387,8 +396,11 @@ def _observer_eci(
         required = {"lat_deg", "lon_deg"}
         if not required.issubset(station):
             raise ValueError("Optical rows require observer_eci_km or station_metadata lat_deg/lon_deg.")
+        latitude = float(station["lat_deg"])
+        if not -90.0 <= latitude <= 90.0:
+            raise ValueError("Optical station lat_deg must be finite and within [-90, 90].")
         station_ecef = geodetic_to_ecef_km(
-            float(station["lat_deg"]),
+            latitude,
             float(station["lon_deg"]),
             float(station.get("alt_km", 0.0) or 0.0),
         )
@@ -412,8 +424,9 @@ def _angular_covariance(raw: Mapping[str, Any], *, default_sigma_deg: float) -> 
             dimension=2,
             field_name="optical angular_covariance_deg2",
         )
-    ra_sigma = float(raw.get("ra_sigma_arcsec", default_sigma_deg * 3600.0)) / 3600.0
-    dec_sigma = float(raw.get("dec_sigma_arcsec", default_sigma_deg * 3600.0)) / 3600.0
+    sigma_arcsec = raw.get("sigma_arcsec", default_sigma_deg * 3600.0)
+    ra_sigma = float(raw.get("ra_sigma_arcsec", sigma_arcsec)) / 3600.0
+    dec_sigma = float(raw.get("dec_sigma_arcsec", sigma_arcsec)) / 3600.0
     if not np.isfinite(ra_sigma) or not np.isfinite(dec_sigma) or ra_sigma <= 0.0 or dec_sigma <= 0.0:
         raise ValueError("Optical RA/Dec sigmas must be finite and positive.")
     return np.array(

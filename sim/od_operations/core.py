@@ -24,6 +24,7 @@ else:
     import fcntl
 
 from sim.estimation.augmented_dynamics import canonical_digest
+from sim.od_operations.quality import validate_policy
 from sim.pro_tracking_od.continuous import (
     _covariances_by_epoch,
     _published_revision,
@@ -70,6 +71,24 @@ def _operation_number(name: str) -> int:
         raise OperationError("invalid operation directory") from exc
 
 
+def _ephemeris_samples(source):
+    if source is None:
+        source = []
+    if not isinstance(source, Sequence) or isinstance(source, (str, bytes, Mapping)):
+        raise ValueError("operational ephemeris must be a sequence of samples")
+    quality_ephemeris = []
+    for row in source:
+        if (
+            not isinstance(row, Mapping)
+            or not all(key in row for key in ("time_s", "state", "covariance"))
+        ):
+            raise ValueError("operational ephemeris samples require time_s, state and covariance")
+        quality_ephemeris.append(
+            {"time_s": row["time_s"], "state": row["state"], "covariance": row["covariance"]}
+        )
+    return quality_ephemeris
+
+
 def _quality_disposition(
     result: Mapping[str, Any],
     policy: Mapping[str, Any],
@@ -89,20 +108,7 @@ def _quality_disposition(
     # be complete; dropping a malformed sample could turn missing evidence
     # into an accepted issue.
     source = result.get("holdout", []) if ephemeris is None else ephemeris
-    if source is None:
-        source = []
-    if not isinstance(source, Sequence) or isinstance(source, (str, bytes, Mapping)):
-        raise ValueError("operational ephemeris must be a sequence of samples")
-    quality_ephemeris = []
-    for row in source:
-        if (
-            not isinstance(row, Mapping)
-            or not all(key in row for key in ("time_s", "state", "covariance"))
-        ):
-            raise ValueError("operational ephemeris samples require time_s, state and covariance")
-        quality_ephemeris.append(
-            {"time_s": row["time_s"], "state": row["state"], "covariance": row["covariance"]}
-        )
+    quality_ephemeris = _ephemeris_samples(source)
     from sim.od_operations.quality import assess_solution
 
     raw = dict(assess_solution(result, policy, issued_at_s=issued_at_s, ephemeris=quality_ephemeris))
@@ -124,11 +130,7 @@ def _quality_disposition(
 
 def _make_ephemeris(problem: Mapping[str, Any], result: Mapping[str, Any], times_s: Sequence[float] | None):
     if times_s is None:
-        return [
-            {key: row[key] for key in ("time_s", "state", "covariance")}
-            for row in result.get("holdout", []) or []
-            if all(key in row for key in ("time_s", "state", "covariance"))
-        ]
+        return _ephemeris_samples(result.get("holdout", []))
     requested = [float(value) for value in times_s]
     from sim.od_operations.forecast import forecast_samples
 
@@ -206,9 +208,15 @@ def _estimator_parent(root: Path) -> dict[str, Any] | None:
 
 def _expected_estimator_problem(request: Mapping[str, Any], stage: Path) -> dict[str, Any]:
     """Recreate the estimator's normalized problem for crash recovery."""
-    candidate = copy.deepcopy(request["problem"])
     parent_path = stage / "estimator_parent.json"
     parent = _read(parent_path) if parent_path.exists() else None
+    candidate, _ = _validated_estimator_problem(request, parent)
+    return candidate
+
+
+def _validated_estimator_problem(request: Mapping[str, Any], parent: Mapping[str, Any] | None):
+    """Resolve an append delta and apply the estimator's editing rules before identifying fit epochs."""
+    candidate = copy.deepcopy(request["problem"])
     if request.get("action") == "issue" and request.get("append") and parent is not None:
         old = parent["problem"]
         old_rows, _ = normalize_rows(old["measurements"])
@@ -220,9 +228,9 @@ def _expected_estimator_problem(request: Mapping[str, Any], stage: Path) -> dict
         for key, value in _covariances_by_epoch(candidate.get("epoch_covariances", {})).items():
             merged[key] = value
         candidate["epoch_covariances"] = merged
-    rows, _groups, _dynamics, _measurement, _duplicates = validate_problem(candidate)
+    rows, groups, _dynamics, _measurement, _duplicates = validate_problem(candidate)
     candidate["measurements"] = rows
-    return candidate
+    return candidate, groups
 
 
 def _committed_estimator(request: Mapping[str, Any], stage: Path, estimation_root: Path):
@@ -480,6 +488,13 @@ class OperationLedger:
         operation = f"operation-{number:06d}"
         stage = self.operations_root / f"{operation}.building"
         parent = _estimator_parent(self.estimation_root)
+        # An issue before the fit boundary can be valid in a sampling gap or
+        # after editing. Check the actual filter epochs before journaling.
+        issued = request["issued_at_s"]
+        if issued < request["problem"]["fit_through_s"]:
+            problem, groups = _validated_estimator_problem(request, parent)
+            if any(issued < group["time_s"] <= problem["fit_through_s"] for group in groups):
+                raise OperationError("Filter epochs must increase and cannot exceed issue time")
         stage.mkdir(parents=True, exist_ok=False)
         payload = dict(request)
         if parent is not None:
@@ -536,6 +551,7 @@ class OperationLedger:
             raise OperationError("operation problem must be a mapping")
         if not isinstance(policy, Mapping):
             raise OperationError("an explicit quality policy is required")
+        validate_policy(policy)
         selected_policy = dict(policy)
         issue_epoch = float(problem["fit_through_s"] if issued_at_s is None else issued_at_s)
         request = {
@@ -560,7 +576,19 @@ class OperationLedger:
             if result is None:
                 result = run_continuous_tracking_od(payload, self.estimation_root, append=append)
                 _record_estimator_commit(result, stage, self.estimation_root)
-            ephemeris = _make_ephemeris(payload, result, request.get("forecast_times_s"))
+            # An append may contain just the new epochs. Forecast against
+            # the complete problem bound to this estimator commit, including
+            # when resuming after the estimator has already published.
+            forecast_problem = payload
+            if append and request["forecast_times_s"] is not None:
+                marker = _read(stage / "estimator.json")
+                published = _read(self.estimation_root / "current.json")
+                if canonical_digest(published) != marker["manifest_sha256"]:
+                    raise OperationError("estimator pointer changed before forecast")
+                forecast_problem = _read(self.estimation_root / published["revision"] / "problem.json")
+                if canonical_digest(forecast_problem) != published["problem_sha256"]:
+                    raise OperationError("forecast problem differs from estimator commit")
+            ephemeris = _make_ephemeris(forecast_problem, result, request.get("forecast_times_s"))
             disposition = _quality_disposition(result, selected_policy, issued_at_s=issue_epoch, ephemeris=ephemeris)
             product = dict(result, operational_ephemeris=ephemeris, operational_issue_epoch_s=issue_epoch)
             _write(stage / "result.json", product)
@@ -632,6 +660,7 @@ class OperationLedger:
             raise OperationError("revision reason is required")
         if not isinstance(policy, Mapping):
             raise OperationError("an explicit quality policy is required")
+        validate_policy(policy)
         selected_policy = dict(policy)
         issue_epoch = float(problem["fit_through_s"] if issued_at_s is None else issued_at_s)
         request = {
@@ -752,9 +781,20 @@ class OperationLedger:
         # that names the current vintage is intact.  Otherwise a replay could
         # report success while the issued/rejected product receipts are
         # already corrupted.
-        self.verify()
+        operation = self.verify()["current"]
+        if operation is None:
+            raise OperationError("no completed operation to replay")
+        # The estimator publishes before the operation journal. A crash or
+        # concurrent update can leave two valid but different current vintages.
+        revision = operation["revision"]
+        expected = canonical_digest(revision)
+        pointer = self.estimation_root / "current.json"
+        if canonical_digest(_read(pointer)) != expected:
+            raise OperationError("estimator revision differs from the completed operation")
         result = replay_continuous_tracking_od(self.estimation_root, replay_dir)
-        return {"status": "verified", "operation": self._parent(), "replay": result}
+        if canonical_digest(_read(pointer)) != expected or result.get("result_sha256") != revision["result_sha256"]:
+            raise OperationError("estimator revision changed during operation replay")
+        return {"status": "verified", "operation": operation, "replay": result}
 
 
 def verify_operation_ledger(root: str | Path) -> dict[str, Any]:

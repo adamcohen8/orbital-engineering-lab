@@ -4,8 +4,8 @@ build-backend = "maturin"
 
 [project]
 name = "oel-rust-orbit"
-version = "0.18.7"
-description = "Optional Rust numerical orbit engine for Orbital Engineering Lab"
+version = "0.18.10"
+description = "Primary Rust numerical orbit engine for Orbital Engineering Lab"
 requires-python = ">=3.10,<3.15"
 
 [tool.maturin]

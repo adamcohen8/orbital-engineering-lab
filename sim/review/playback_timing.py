@@ -39,6 +39,9 @@ def read_history(packet):
         caption(entry["disposition"])
         if meta["attempts"] is None or meta["receipt_s"] is None:
             raise ValueError("Each revision needs attempts and a completion receipt")
+        if previous is None and meta["parent"] is not None:
+            # An omitted ancestor cannot reappear later as a descendant.
+            seen.add(meta["parent"])
         if meta["revision"] in seen or previous and meta["parent"] != previous["revision"]:
             raise ValueError("Follow one explicit parent-linked branch without repeats")
         seen.add(meta["revision"])
@@ -62,7 +65,8 @@ def read_history(packet):
             raise ValueError("Require consistent branch metadata and increasing receipt times")
         # An experiment cannot use evidence newer than its completion receipt.
         for r in tables[meta["product"]].rows:
-            if r["available_s"] > meta["receipt_s"] or (r.get("scored_at_s") or 0) > meta["receipt_s"]:
+            scored = r.get("scored_at_s")
+            if r["available_s"] > meta["receipt_s"] or (scored is not None and scored > meta["receipt_s"]):
                 raise ValueError("Record postdates the experiment receipt")
         previous = dict(meta, resource=resource)
         out.append((previous, tables[meta["product"]]))

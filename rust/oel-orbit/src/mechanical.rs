@@ -17,6 +17,440 @@ pub struct MechanicalContext {
     pub magnetic_field_provided: bool,
 }
 
+// Docking owns a synchronized two-body state rather than two independent
+// object histories.  Keep the pair and mated kernels next to the maintained
+// mechanical owner so both paths use the same rigid-body derivative and
+// guardrail implementation as ordinary spacecraft dynamics.
+type DockingPairState = [f64; 26];
+type DockingMatedState = [f64; 13];
+type DockingMatrix = [[f64; 3]; 3];
+
+#[derive(Clone, Copy)]
+pub struct DockingPairContext {
+    pub mu: f64,
+    pub masses: [f64; 2],
+    pub inertias: [DockingMatrix; 2],
+}
+
+#[derive(Clone, Copy)]
+pub struct DockingMatedContext {
+    pub mu: f64,
+    pub masses: [f64; 2],
+    /// Object offsets expressed in the reference composite body frame.
+    pub offsets_m: [[f64; 3]; 2],
+    /// Object-body to reference-body rotation matrices.
+    pub body_axes: [DockingMatrix; 2],
+    pub inertia: DockingMatrix,
+}
+
+fn docking_transpose(matrix: DockingMatrix) -> DockingMatrix {
+    std::array::from_fn(|row| std::array::from_fn(|column| matrix[column][row]))
+}
+
+fn docking_mat_mul(left: DockingMatrix, right: DockingMatrix) -> DockingMatrix {
+    std::array::from_fn(|row| {
+        std::array::from_fn(|column| {
+            (0..3).map(|index| left[row][index] * right[index][column]).sum()
+        })
+    })
+}
+
+fn docking_mat_vec(matrix: DockingMatrix, value: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|row| {
+        (0..3).map(|column| matrix[row][column] * value[column]).sum()
+    })
+}
+
+fn docking_row_mat(value: [f64; 3], matrix: DockingMatrix) -> [f64; 3] {
+    std::array::from_fn(|column| {
+        (0..3).map(|row| value[row] * matrix[row][column]).sum()
+    })
+}
+
+fn docking_cross(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+    [
+        left[1] * right[2] - left[2] * right[1],
+        left[2] * right[0] - left[0] * right[2],
+        left[0] * right[1] - left[1] * right[0],
+    ]
+}
+
+fn docking_dot(value: [f64; 3], other: [f64; 3]) -> f64 {
+    value[0] * other[0] + value[1] * other[1] + value[2] * other[2]
+}
+
+fn docking_add(left: [f64; 3], right: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|index| left[index] + right[index])
+}
+
+fn docking_scale(value: [f64; 3], scale: f64) -> [f64; 3] {
+    std::array::from_fn(|index| value[index] * scale)
+}
+
+fn docking_identity() -> DockingMatrix {
+    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]
+}
+
+fn docking_solve3(matrix: DockingMatrix, rhs: [f64; 3]) -> Option<[f64; 3]> {
+    let determinant = matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1])
+        - matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0])
+        + matrix[0][2] * (matrix[1][0] * matrix[2][1] - matrix[1][1] * matrix[2][0]);
+    if !determinant.is_finite() || determinant == 0.0 {
+        return None;
+    }
+    let mut result = [0.0; 3];
+    for column in 0..3 {
+        let mut replaced = matrix;
+        for row in 0..3 {
+            replaced[row][column] = rhs[row];
+        }
+        let numerator = replaced[0][0]
+            * (replaced[1][1] * replaced[2][2] - replaced[1][2] * replaced[2][1])
+            - replaced[0][1]
+                * (replaced[1][0] * replaced[2][2] - replaced[1][2] * replaced[2][0])
+            + replaced[0][2]
+                * (replaced[1][0] * replaced[2][1] - replaced[1][1] * replaced[2][0]);
+        result[column] = numerator / determinant;
+    }
+    Some(result)
+}
+
+fn docking_validate_pair_context(context: DockingPairContext) -> Result<(), String> {
+    if !context.mu.is_finite() || context.mu <= 0.0 {
+        return Err("docking mu must be finite and positive".to_string());
+    }
+    if !context.masses.iter().all(|mass| mass.is_finite() && *mass > 0.0) {
+        return Err("docking masses must be finite and positive".to_string());
+    }
+    if !context
+        .inertias
+        .iter()
+        .flatten()
+        .flatten()
+        .all(|value| value.is_finite())
+    {
+        return Err("docking inertias must be finite".to_string());
+    }
+    Ok(())
+}
+
+fn docking_pair_derivative(
+    context: DockingPairContext,
+    stage: DockingPairState,
+    wrench: [f64; 12],
+) -> Result<(DockingPairState, [i64; 6]), String> {
+    if !stage.iter().all(|value| value.is_finite()) || !wrench.iter().all(|value| value.is_finite()) {
+        return Err("docking stage and wrench must be finite".to_string());
+    }
+    let mut derivative = [0.0; 26];
+    let mut counts = [0_i64; 6];
+    for object in 0..2 {
+        let offset = object * 13;
+        let position: [f64; 3] = stage[offset..offset + 3].try_into().unwrap();
+        let radius2 = docking_dot(position, position);
+        if !radius2.is_finite() || radius2 <= 0.0 {
+            return Err("docking position must be finite and nonzero".to_string());
+        }
+        let radius = radius2.sqrt();
+        let gravity = docking_scale(position, -context.mu / (radius * radius2));
+        let force = [wrench[object * 3], wrench[object * 3 + 1], wrench[object * 3 + 2]];
+        let applied = docking_scale(force, 1.0 / context.masses[object] / 1000.0);
+        let acceleration = docking_add(gravity, applied);
+        derivative[offset..offset + 3].copy_from_slice(&stage[offset + 3..offset + 6]);
+        derivative[offset + 3..offset + 6].copy_from_slice(&acceleration);
+        let quaternion: [f64; 4] = stage[offset + 6..offset + 10].try_into().unwrap();
+        let omega: [f64; 3] = stage[offset + 10..offset + 13].try_into().unwrap();
+        let torque: [f64; 3] = [
+            wrench[6 + object * 3],
+            wrench[6 + object * 3 + 1],
+            wrench[6 + object * 3 + 2],
+        ];
+        let (q_dot, omega_dot, stats) =
+            attitude::rigid_body_derivatives(quaternion, omega, context.inertias[object], torque);
+        for index in 0..6 {
+            counts[index] += stats[index];
+        }
+        derivative[offset + 6..offset + 10].copy_from_slice(&q_dot);
+        derivative[offset + 10..offset + 13].copy_from_slice(&omega_dot);
+    }
+    if !derivative.iter().all(|value| value.is_finite()) {
+        return Err("docking derivative is non-finite".to_string());
+    }
+    Ok((derivative, counts))
+}
+
+fn docking_pair_step<F>(
+    context: DockingPairContext,
+    state: DockingPairState,
+    start_time_s: f64,
+    dt_s: f64,
+    mut wrench_at: F,
+) -> Result<(DockingPairState, [i64; 6]), String>
+where
+    F: FnMut(f64, DockingPairState) -> Result<[f64; 12], String>,
+{
+    docking_validate_pair_context(context)?;
+    if !state.iter().all(|value| value.is_finite())
+        || !start_time_s.is_finite()
+        || !dt_s.is_finite()
+        || dt_s <= 0.0
+        || !(start_time_s + dt_s).is_finite()
+        || start_time_s + dt_s <= start_time_s
+    {
+        return Err("docking state and timestep must be finite and advance time".to_string());
+    }
+    let k1_wrench = wrench_at(start_time_s, state)?;
+    let (k1, mut counts) = docking_pair_derivative(context, state, k1_wrench)?;
+    let stage2 = std::array::from_fn(|index| state[index] + 0.5 * dt_s * k1[index]);
+    let k2_wrench = wrench_at(start_time_s + 0.5 * dt_s, stage2)?;
+    let (k2, stats) = docking_pair_derivative(context, stage2, k2_wrench)?;
+    for index in 0..6 {
+        counts[index] += stats[index];
+    }
+    let stage3 = std::array::from_fn(|index| state[index] + 0.5 * dt_s * k2[index]);
+    let k3_wrench = wrench_at(start_time_s + 0.5 * dt_s, stage3)?;
+    let (k3, stats) = docking_pair_derivative(context, stage3, k3_wrench)?;
+    for index in 0..6 {
+        counts[index] += stats[index];
+    }
+    let stage4 = std::array::from_fn(|index| state[index] + dt_s * k3[index]);
+    let k4_wrench = wrench_at(start_time_s + dt_s, stage4)?;
+    let (k4, stats) = docking_pair_derivative(context, stage4, k4_wrench)?;
+    for index in 0..6 {
+        counts[index] += stats[index];
+    }
+    let mut result = std::array::from_fn(|index| {
+        state[index] + (dt_s / 6.0) * (k1[index] + 2.0 * k2[index] + 2.0 * k3[index] + k4[index])
+    });
+    for object in 0..2 {
+        let offset = object * 13 + 6;
+        let quaternion: [f64; 4] = result[offset..offset + 4].try_into().unwrap();
+        result[offset..offset + 4].copy_from_slice(&attitude::normalize_quaternion(quaternion));
+    }
+    if !result.iter().all(|value| value.is_finite()) {
+        return Err("docking pair step produced a non-finite state".to_string());
+    }
+    Ok((result, counts))
+}
+
+fn docking_mated_derivative(
+    context: DockingMatedContext,
+    stage: DockingMatedState,
+    actuation: [f64; 12],
+) -> Result<(DockingMatedState, [i64; 6]), String> {
+    if !stage.iter().all(|value| value.is_finite()) || !actuation.iter().all(|value| value.is_finite()) {
+        return Err("mated stage and actuation must be finite".to_string());
+    }
+    let quaternion: [f64; 4] = stage[6..10].try_into().unwrap();
+    let q = attitude::normalize_quaternion(quaternion);
+    let c_bn = attitude::quaternion_to_dcm_bn(q);
+    let c_nb = docking_transpose(c_bn);
+    let mut accelerations = [[0.0; 3]; 2];
+    for object in 0..2 {
+        let offset_eci_m = docking_row_mat(context.offsets_m[object], c_bn);
+        let position = [
+            stage[0] + offset_eci_m[0] / 1000.0,
+            stage[1] + offset_eci_m[1] / 1000.0,
+            stage[2] + offset_eci_m[2] / 1000.0,
+        ];
+        let radius2 = docking_dot(position, position);
+        if !radius2.is_finite() || radius2 <= 0.0 {
+            return Err("mated position must be finite and nonzero".to_string());
+        }
+        let gravity = docking_scale(position, -context.mu / (radius2.sqrt() * radius2));
+        let applied = [
+            actuation[object * 3],
+            actuation[object * 3 + 1],
+            actuation[object * 3 + 2],
+        ];
+        accelerations[object] = docking_add(gravity, applied);
+    }
+    let total_mass = context.masses[0] + context.masses[1];
+    let net_acceleration = docking_scale(
+        docking_add(
+            docking_scale(accelerations[0], context.masses[0]),
+            docking_scale(accelerations[1], context.masses[1]),
+        ),
+        1.0 / total_mass,
+    );
+    let mut torque = [0.0; 3];
+    for object in 0..2 {
+        let differential_force_n = docking_scale(
+            docking_add(accelerations[object], docking_scale(net_acceleration, -1.0)),
+            context.masses[object] * 1000.0,
+        );
+        let differential_force_body = docking_row_mat(differential_force_n, c_nb);
+        torque = docking_add(torque, docking_cross(context.offsets_m[object], differential_force_body));
+        let body_torque = [
+            actuation[6 + object * 3],
+            actuation[6 + object * 3 + 1],
+            actuation[6 + object * 3 + 2],
+        ];
+        torque = docking_add(torque, docking_mat_vec(context.body_axes[object], body_torque));
+    }
+    let omega: [f64; 3] = stage[10..13].try_into().unwrap();
+    let (q_dot, omega_dot, counts) =
+        attitude::rigid_body_derivatives(q, omega, context.inertia, torque);
+    let mut derivative = [0.0; 13];
+    derivative[..3].copy_from_slice(&stage[3..6]);
+    derivative[3..6].copy_from_slice(&net_acceleration);
+    derivative[6..10].copy_from_slice(&q_dot);
+    derivative[10..13].copy_from_slice(&omega_dot);
+    if !derivative.iter().all(|value| value.is_finite()) {
+        return Err("mated derivative is non-finite".to_string());
+    }
+    Ok((derivative, counts))
+}
+
+fn docking_mated_step<F>(
+    context: DockingMatedContext,
+    state: DockingMatedState,
+    start_time_s: f64,
+    dt_s: f64,
+    mut actuation_at: F,
+) -> Result<(DockingMatedState, [i64; 6]), String>
+where
+    F: FnMut(f64, DockingMatedState) -> Result<[f64; 12], String>,
+{
+    if !context.mu.is_finite()
+        || context.mu <= 0.0
+        || !context.masses.iter().all(|mass| mass.is_finite() && *mass > 0.0)
+        || !context.offsets_m.iter().flatten().all(|value| value.is_finite())
+        || !context.body_axes.iter().flatten().flatten().all(|value| value.is_finite())
+        || !context.inertia.iter().flatten().all(|value| value.is_finite())
+    {
+        return Err("mated context must contain finite valid mass properties".to_string());
+    }
+    if !state.iter().all(|value| value.is_finite())
+        || !start_time_s.is_finite()
+        || !dt_s.is_finite()
+        || dt_s <= 0.0
+        || !(start_time_s + dt_s).is_finite()
+        || start_time_s + dt_s <= start_time_s
+    {
+        return Err("mated state and timestep must be finite and advance time".to_string());
+    }
+    let k1_actuation = actuation_at(start_time_s, state)?;
+    let (k1, mut counts) = docking_mated_derivative(context, state, k1_actuation)?;
+    let stage2 = std::array::from_fn(|index| state[index] + 0.5 * dt_s * k1[index]);
+    let k2_actuation = actuation_at(start_time_s + 0.5 * dt_s, stage2)?;
+    let (k2, stats) = docking_mated_derivative(context, stage2, k2_actuation)?;
+    for index in 0..6 {
+        counts[index] += stats[index];
+    }
+    let stage3 = std::array::from_fn(|index| state[index] + 0.5 * dt_s * k2[index]);
+    let k3_actuation = actuation_at(start_time_s + 0.5 * dt_s, stage3)?;
+    let (k3, stats) = docking_mated_derivative(context, stage3, k3_actuation)?;
+    for index in 0..6 {
+        counts[index] += stats[index];
+    }
+    let stage4 = std::array::from_fn(|index| state[index] + dt_s * k3[index]);
+    let k4_actuation = actuation_at(start_time_s + dt_s, stage4)?;
+    let (k4, stats) = docking_mated_derivative(context, stage4, k4_actuation)?;
+    for index in 0..6 {
+        counts[index] += stats[index];
+    }
+    let raw = std::array::from_fn(|index| {
+        state[index] + (dt_s / 6.0) * (k1[index] + 2.0 * k2[index] + 2.0 * k3[index] + k4[index])
+    });
+    let mut result = raw;
+    result[6..10].copy_from_slice(&attitude::normalize_quaternion(raw[6..10].try_into().unwrap()));
+    if !result.iter().all(|value| value.is_finite()) {
+        return Err("mated step produced a non-finite state".to_string());
+    }
+    Ok((result, counts))
+}
+
+fn docking_mated_lock_kernel(
+    pair: DockingPairState,
+    masses: [f64; 2],
+    inertias: [DockingMatrix; 2],
+) -> Result<([[f64; 3]; 2], [DockingMatrix; 2], DockingMatrix, DockingMatedState), String> {
+    if !pair.iter().all(|value| value.is_finite())
+        || !masses.iter().all(|mass| mass.is_finite() && *mass > 0.0)
+        || !inertias.iter().flatten().flatten().all(|value| value.is_finite())
+    {
+        return Err("mated lock inputs must be finite and valid".to_string());
+    }
+    let total_mass = masses[0] + masses[1];
+    let relative_m = docking_scale(
+        [pair[0] - pair[13], pair[1] - pair[14], pair[2] - pair[15]],
+        1000.0,
+    );
+    let offsets_eci = [
+        docking_scale(relative_m, masses[1] / total_mass),
+        docking_scale(relative_m, -masses[0] / total_mass),
+    ];
+    let com = [
+        pair[13] - offsets_eci[1][0] / 1000.0,
+        pair[14] - offsets_eci[1][1] / 1000.0,
+        pair[15] - offsets_eci[1][2] / 1000.0,
+    ];
+    let velocity = docking_scale(
+        docking_add(
+            docking_scale([pair[3], pair[4], pair[5]], masses[0]),
+            docking_scale([pair[16], pair[17], pair[18]], masses[1]),
+        ),
+        1.0 / total_mass,
+    );
+    let axes = [
+        docking_transpose(attitude::quaternion_to_dcm_bn(pair[6..10].try_into().unwrap())),
+        docking_transpose(attitude::quaternion_to_dcm_bn(pair[19..23].try_into().unwrap())),
+    ];
+    let reference = axes[1];
+    let reference_t = docking_transpose(reference);
+    let body_axes = [
+        docking_mat_mul(reference_t, axes[0]),
+        docking_mat_mul(reference_t, axes[1]),
+    ];
+    let mut total_inertia_eci = [[0.0; 3]; 3];
+    for object in 0..2 {
+        let spin_inertia = docking_mat_mul(docking_mat_mul(axes[object], inertias[object]), docking_transpose(axes[object]));
+        let offset = offsets_eci[object];
+        let offset_sq = docking_dot(offset, offset);
+        for row in 0..3 {
+            for column in 0..3 {
+                let parallel = masses[object]
+                    * (offset_sq * docking_identity()[row][column] - offset[row] * offset[column]);
+                total_inertia_eci[row][column] += spin_inertia[row][column] + parallel;
+            }
+        }
+    }
+    let total_inertia = docking_mat_mul(docking_mat_mul(reference_t, total_inertia_eci), reference);
+    let mut momentum = [0.0; 3];
+    for object in 0..2 {
+        let angular_momentum = docking_mat_vec(
+            axes[object],
+            docking_mat_vec(inertias[object], [pair[10 + object * 13], pair[11 + object * 13], pair[12 + object * 13]]),
+        );
+        let velocity_difference = docking_scale(
+            [
+                pair[3 + object * 13] - velocity[0],
+                pair[4 + object * 13] - velocity[1],
+                pair[5 + object * 13] - velocity[2],
+            ],
+            masses[object] * 1000.0,
+        );
+        momentum = docking_add(momentum, docking_add(angular_momentum, docking_cross(offsets_eci[object], velocity_difference)));
+    }
+    let omega = docking_solve3(total_inertia, docking_mat_vec(reference_t, momentum))
+        .ok_or_else(|| "mated inertia must be nonsingular".to_string())?;
+    let mut state = [0.0; 13];
+    state[..3].copy_from_slice(&com);
+    state[3..6].copy_from_slice(&velocity);
+    state[6..10].copy_from_slice(&pair[19..23]);
+    state[10..13].copy_from_slice(&omega);
+    Ok((
+        [
+            docking_row_mat(offsets_eci[0], reference),
+            docking_row_mat(offsets_eci[1], reference),
+        ],
+        body_axes,
+        total_inertia,
+        state,
+    ))
+}
+
 fn effective_substep(dt: f64, requested: Option<f64>) -> f64 {
     requested.map_or(dt, |value| value.max(MIN_MECHANICAL_SUBSTEP_S).min(dt))
 }
@@ -586,10 +1020,184 @@ fn coupled_integrate<E>(
 
 #[cfg(feature = "python")]
 pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResult<()> {
-    use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes};
+    use pyo3::{exceptions::PyValueError, prelude::*, types::PyBytes, wrap_pyfunction};
     fn fixed<const N: usize>(v: Vec<f64>) -> PyResult<[f64; N]> {
         v.try_into()
             .map_err(|_| PyValueError::new_err(format!("expected {N} values")))
+    }
+    fn matrix_pair(v: Vec<f64>) -> PyResult<[DockingMatrix; 2]> {
+        let values: [f64; 18] = v
+            .try_into()
+            .map_err(|_| PyValueError::new_err("expected 18 inertia values"))?;
+        Ok([
+            [
+                values[0..3].try_into().unwrap(),
+                values[3..6].try_into().unwrap(),
+                values[6..9].try_into().unwrap(),
+            ],
+            [
+                values[9..12].try_into().unwrap(),
+                values[12..15].try_into().unwrap(),
+                values[15..18].try_into().unwrap(),
+            ],
+        ])
+    }
+    fn matrix_pair_flat(values: [DockingMatrix; 2]) -> Vec<f64> {
+        values.into_iter().flatten().flatten().collect()
+    }
+    #[pyclass(name = "DockingPairContext")]
+    struct NativeDockingPairContext {
+        context: DockingPairContext,
+    }
+    #[pymethods]
+    impl NativeDockingPairContext {
+        #[new]
+        fn new(mu: f64, masses: Vec<f64>, inertias: Vec<f64>) -> PyResult<Self> {
+            let masses: [f64; 2] = fixed(masses)?;
+            let context = DockingPairContext {
+                mu,
+                masses,
+                inertias: matrix_pair(inertias)?,
+            };
+            docking_validate_pair_context(context).map_err(PyValueError::new_err)?;
+            Ok(Self { context })
+        }
+
+        fn step(
+            &self,
+            state: Vec<f64>,
+            start_time_s: f64,
+            dt_s: f64,
+            callback: &Bound<'_, PyAny>,
+        ) -> PyResult<(Vec<f64>, Vec<i64>)> {
+            let state: DockingPairState = fixed(state)?;
+            let callback_wrench = |time_s: f64, stage: DockingPairState| {
+                let values: Vec<f64> = callback
+                    .call1((time_s, stage.to_vec()))
+                    .map_err(|error| error.to_string())?
+                    .extract::<Vec<f64>>()
+                    .map_err(|error| error.to_string())?;
+                let values: [f64; 12] = values
+                    .try_into()
+                    .map_err(|_| "docking callback must return 12 finite values".to_string())?;
+                if !values.iter().all(|value| value.is_finite()) {
+                    return Err("docking callback must return 12 finite values".to_string());
+                }
+                Ok(values)
+            };
+            let (next, counts) = docking_pair_step(
+                self.context,
+                state,
+                start_time_s,
+                dt_s,
+                callback_wrench,
+            )
+            .map_err(PyValueError::new_err)?;
+            Ok((next.to_vec(), counts.to_vec()))
+        }
+    }
+
+    #[pyclass(name = "DockingMatedContext")]
+    struct NativeDockingMatedContext {
+        context: DockingMatedContext,
+    }
+    #[pymethods]
+    impl NativeDockingMatedContext {
+        #[new]
+        fn new(
+            mu: f64,
+            masses: Vec<f64>,
+            offsets_m: Vec<f64>,
+            body_axes: Vec<f64>,
+            inertia: Vec<f64>,
+        ) -> PyResult<Self> {
+            let masses: [f64; 2] = fixed(masses)?;
+            let offsets: [f64; 6] = offsets_m
+                .try_into()
+                .map_err(|_| PyValueError::new_err("expected 6 mated offsets"))?;
+            let axes: [f64; 18] = body_axes
+                .try_into()
+                .map_err(|_| PyValueError::new_err("expected 18 mated body-axis values"))?;
+            let inertia: [f64; 9] = fixed(inertia)?;
+            let context = DockingMatedContext {
+                mu,
+                masses,
+                offsets_m: [
+                    offsets[0..3].try_into().unwrap(),
+                    offsets[3..6].try_into().unwrap(),
+                ],
+                body_axes: [
+                    [
+                        axes[0..3].try_into().unwrap(),
+                        axes[3..6].try_into().unwrap(),
+                        axes[6..9].try_into().unwrap(),
+                    ],
+                    [
+                        axes[9..12].try_into().unwrap(),
+                        axes[12..15].try_into().unwrap(),
+                        axes[15..18].try_into().unwrap(),
+                    ],
+                ],
+                inertia: [
+                    inertia[0..3].try_into().unwrap(),
+                    inertia[3..6].try_into().unwrap(),
+                    inertia[6..9].try_into().unwrap(),
+                ],
+            };
+            Ok(Self { context })
+        }
+
+        fn step(
+            &self,
+            state: Vec<f64>,
+            start_time_s: f64,
+            dt_s: f64,
+            callback: &Bound<'_, PyAny>,
+        ) -> PyResult<(Vec<f64>, Vec<i64>)> {
+            let state: DockingMatedState = fixed(state)?;
+            let callback_actuation = |time_s: f64, stage: DockingMatedState| {
+                let values: Vec<f64> = callback
+                    .call1((time_s, stage.to_vec()))
+                    .map_err(|error| error.to_string())?
+                    .extract::<Vec<f64>>()
+                    .map_err(|error| error.to_string())?;
+                let values: [f64; 12] = values
+                    .try_into()
+                    .map_err(|_| "mated callback must return 12 finite values".to_string())?;
+                if !values.iter().all(|value| value.is_finite()) {
+                    return Err("mated callback must return 12 finite values".to_string());
+                }
+                Ok(values)
+            };
+            let (next, counts) = docking_mated_step(
+                self.context,
+                state,
+                start_time_s,
+                dt_s,
+                callback_actuation,
+            )
+            .map_err(PyValueError::new_err)?;
+            Ok((next.to_vec(), counts.to_vec()))
+        }
+    }
+
+    #[pyfunction]
+    fn docking_mated_lock(
+        pair: Vec<f64>,
+        masses: Vec<f64>,
+        inertias: Vec<f64>,
+    ) -> PyResult<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+        let pair: DockingPairState = fixed(pair)?;
+        let masses: [f64; 2] = fixed(masses)?;
+        let inertias = matrix_pair(inertias)?;
+        let (offsets, body_axes, inertia, state) =
+            docking_mated_lock_kernel(pair, masses, inertias).map_err(PyValueError::new_err)?;
+        Ok((
+            offsets.into_iter().flatten().collect(),
+            matrix_pair_flat(body_axes),
+            inertia.into_iter().flatten().collect(),
+            state.to_vec(),
+        ))
     }
     #[pyclass(name = "MechanicalContext")]
     struct NativeMechanicalContext {
@@ -946,5 +1554,8 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
         }
     }
     module.add_class::<NativeMechanicalContext>()?;
+    module.add_class::<NativeDockingPairContext>()?;
+    module.add_class::<NativeDockingMatedContext>()?;
+    module.add_function(wrap_pyfunction!(docking_mated_lock, module)?)?;
     Ok(())
 }

@@ -425,7 +425,7 @@ review directory. CR3BP tools are absent from frontier, sealed, and
 tandem profiles.
 
 The workflow resource now groups the tools registered in the active profile,
-including animation, task recipes, reports, handoffs, FSW, and available Pro
+including animation, task recipes, reports, handoffs, FSW, and available private
 workflows. Registration and route completeness do not establish input trust,
 entitlement, approval, or execution authority. The typed study planner remains
 a separate prototype connection.
@@ -501,7 +501,7 @@ private resource discovery are not supported.
 - Read and write paths remain inside separately configured roots.
 - Response, row, query-step, and review-store size budgets fail closed.
 - Tool discovery is deployment-specific; the resource catalog is public-safe
-  in every profile and never includes Pro resources.
+  in every profile and never includes private resources.
 - Workflow and glue tools are absent from `direct_frontier_restricted`.
 - MCP discovery and transport are not authorization or release policy.
 - Deployment-profile selection is trusted operator configuration, not

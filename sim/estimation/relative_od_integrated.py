@@ -13,6 +13,7 @@ from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.elements import rv_to_coe_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.propagator import OrbitPropagator
+from sim.estimation.covariance import validate_covariance
 from sim.estimation.relative_hcw_ekf import HCWRelativeEKFEstimator, SSJ2RelativeEKFEstimator
 from sim.estimation.relative_od import (
     compare_relative_od_models,
@@ -242,6 +243,15 @@ def run_integrated_relative_od(
         _require_positive_semidefinite(
             effective, f"effective measurement covariance at index {index} must be positive semidefinite."
         )
+        if chief_relative_cross_covariance is not None:
+            # A positive covariance for the difference alone does not imply
+            # that the supplied errors can have this cross covariance.
+            cross = cross_blocks[index]
+            validate_covariance(
+                np.block([[chief_relative, cross], [cross.T, sensor_blocks[index]]]),
+                12,
+                name=f"joint chief/sensor covariance at index {index}",
+            )
         chief_relative_covariances.append(_project_covariance(chief_relative, floor=0.0))
         effective_covariances.append(_project_covariance(effective))
     effective_array = np.asarray(effective_covariances)
@@ -250,7 +260,7 @@ def run_integrated_relative_od(
         times_s=times,
         measurements=measurements,
         measurement_model="relative_state",
-        noise_diag=np.diag(sensor_blocks[0]),
+        noise_diag=np.diag(effective_array[0]),
         covariance_blocks=effective_array,
     )
     elements = rv_to_coe_eci(chief0[:3], chief0[3:], mu_km3_s2=context.mu_km3_s2)
@@ -589,6 +599,16 @@ def _run_multi_arc(
             "status": "skipped_no_selected_model",
             "post_maneuver_policy": "not_applied_no_selected_model",
         }
+    if not breaks:
+        return {
+            "enabled": False,
+            "break_indices": [],
+            "arc_count": 0,
+            "arcs": [],
+            "model": model,
+            "status": "disabled",
+            "post_maneuver_policy": "not_applied_no_breaks",
+        }
     bounds = [0, *breaks, len(times)]
     arcs = []
     for arc_index, (start, stop) in enumerate(zip(bounds[:-1], bounds[1:], strict=True)):
@@ -677,6 +697,16 @@ def _propagate_state_and_covariance(
     return np.asarray(states), np.asarray(covariances)
 
 
+def _chief_difference_trials(state: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Use the actual trial displacements for both chief covariance maps."""
+    steps = np.array([1.0e-3] * 3 + [1.0e-6] * 3)
+    trials = state + np.diag(steps)
+    spans = trials.diagonal() - state
+    if not np.all(spans > 0.0):
+        raise ValueError("Forward difference perturbation is not representable at the nominal value.")
+    return trials, spans
+
+
 def _numerical_transition(
     propagator: OrbitPropagator,
     state: np.ndarray,
@@ -687,7 +717,7 @@ def _numerical_transition(
     environment: dict[str, Any],
     integration_substep_s: float,
 ) -> np.ndarray:
-    steps = np.array([1.0e-3] * 3 + [1.0e-6] * 3)
+    trials, spans = _chief_difference_trials(state)
     if propagator.numeric_backend == "rust":
         from sim.rust_relative_backend import try_orbit_trial_batch
 
@@ -697,13 +727,11 @@ def _numerical_transition(
             width = min(float(integration_substep_s), float(dt_s) - elapsed)
             widths.append(width)
             elapsed += width
-        trials = try_orbit_trial_batch(propagator, state + np.diag(steps), widths, context)
-        if trials is not None:
-            return ((trials - base) / steps[:, None]).T
+        propagated = try_orbit_trial_batch(propagator, trials, widths, context)
+        if propagated is not None:
+            return ((propagated - base) / spans[:, None]).T
     transition = np.zeros((6, 6))
-    for axis, step in enumerate(steps):
-        perturbed = state.copy()
-        perturbed[axis] += step
+    for axis, perturbed in enumerate(trials):
         transition[:, axis] = (
             _propagate_interval(
                 propagator,
@@ -715,7 +743,7 @@ def _numerical_transition(
                 integration_substep_s,
             )
             - base
-        ) / step
+        ) / spans[axis]
     return transition
 
 
@@ -739,11 +767,9 @@ def _relative_jacobian_wrt_chief(
         chief,
         chief_accel_eci_km_s2=chief_accel_eci_km_s2,
     )
-    steps = np.array([1.0e-3] * 3 + [1.0e-6] * 3)
+    trials, spans = _chief_difference_trials(chief)
     jacobian = np.zeros((6, 6))
-    for axis, step in enumerate(steps):
-        perturbed = chief.copy()
-        perturbed[axis] += step
+    for axis, perturbed in enumerate(trials):
         jacobian[:, axis] = (
             eci_relative_to_ric_rect(
                 deputy,
@@ -751,7 +777,7 @@ def _relative_jacobian_wrt_chief(
                 chief_accel_eci_km_s2=chief_accel_eci_km_s2,
             )
             - base
-        ) / step
+        ) / spans[axis]
     return jacobian
 
 

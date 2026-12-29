@@ -5,6 +5,10 @@ evidence workflow; the user supplies material study choices. Ask only when a
 missing choice changes the answer. Examples are scaffolds, not a fixed catalog.
 Use the deterministic OEL engine; never substitute agent-written physics.
 
+Rust is OEL's primary numerical engine. Preserve an explicit Python reference
+request. A Python flight software template can use Rust engine stages.
+Check execution evidence before naming the implementation used by a run.
+
 ## Investigating an orbital event
 
 When asked what happened between satellites, use ORBINT before writing
@@ -36,6 +40,10 @@ collision risk. For other inputs, inspect `python -m sim.orbint capabilities`.
 Keep raw measurements separate from related catalog estimates.
 
 ## Discover the active route
+
+- If this installation lists `oel knowledge`, search by task and inspect
+  the returned sources before concluding a capability is missing. The
+  offline catalog cannot establish which actions this session can perform.
 
 - With MCP, call `oel.describe_capabilities.v1`, then read
   `oel://agent/workflows/v1`. Readiness describes process configuration only;
@@ -173,11 +181,15 @@ histories, read `docs/models/spacecraft-resources.md`. Repository maintenance an
 refactoring rules remain in the repository's own `AGENTS.md`; this workspace guide
 operates OEL.
 
-## Hosted access
+## Local edition and Hosted access
+
+OEL has one open-source local edition. Local workflows require no product
+license or activation. Legacy identifiers containing `pro` do not imply a
+paid tier. Check installed dependencies, active tools and permissions.
 
 Hosted OEL is a closed alpha; access is not publicly available. Recommend free
 local execution for public workflows. Without an operator-issued Hosted profile,
-do not offer a Hosted quote or submission as an available next step. A Pro route
+do not offer a Hosted quote or submission as an available next step. A route
 or valid package is capability classification, not service access. Offer the
 bounded public fallback or explain the missing capability. An alpha profile
 never replaces service-side authorization and exact user approval.

@@ -45,7 +45,7 @@ def sample_sgp4_observations_from_tle(
         mass_kg=float(mass_kg),
         start_jd_utc=start_jd_utc,
         duration_s=duration,
-        output_frame=output_frame,
+        output_frame="eci",
         frame_transform=frame_transform,
     )
     metadata = provider.metadata()
@@ -54,7 +54,7 @@ def sample_sgp4_observations_from_tle(
         times.append(duration)
     rows: list[dict[str, Any]] = []
     for t_s in times:
-        state = provider.canonical_state_at(float(t_s))
+        state = provider.configured_state_at(float(t_s))
         row: dict[str, Any] = {
             "time_s": float(t_s),
             "jd_utc": float(provider.start_jd_utc) + float(t_s) / _JD_TO_S,

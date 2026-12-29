@@ -274,6 +274,7 @@ def validate_capability_graph(
     requested = None if requested_capabilities is None else set(str(item) for item in requested_capabilities)
     if requested is not None and {str(item.get("capability", "")) for item in steps} != requested:
         raise CapabilityGraphError("Study graph capabilities do not match the requested capability set.")
+    known_steps = set(step_by_id)
     dependencies: dict[str, set[str]] = {}
     for step_id, step in step_by_id.items():
         raw_dependencies = step.get("depends_on", ())
@@ -286,20 +287,12 @@ def validate_capability_graph(
             raise CapabilityGraphError(f"Study graph dependencies for {step_id!r} must be unique.")
         if step_id in dependencies[step_id]:
             raise CapabilityGraphError(f"Study graph step {step_id!r} cannot depend on itself.")
-        missing = sorted(dependencies[step_id] - set(step_by_id))
+        missing = sorted(dependencies[step_id] - known_steps)
         if missing:
             raise CapabilityGraphError(
                 f"Study graph step {step_id!r} has unknown dependencies: {', '.join(missing)}."
             )
-    pending = {step_id: set(items) for step_id, items in dependencies.items()}
-    order: list[str] = []
-    while pending:
-        ready = sorted(step_id for step_id, deps in pending.items() if deps <= set(order))
-        if not ready:
-            raise CapabilityGraphError("Study graph dependencies contain a cycle.")
-        order.extend(ready)
-        for step_id in ready:
-            pending.pop(step_id)
+    order = _capability_step_order(dependencies)
     for step_id, step in step_by_id.items():
         contract = _contract(catalog, str(step["capability"]))
         rules = {rule.upstream_capability: rule for rule in _dependency_rules(contract)}
@@ -311,6 +304,45 @@ def validate_capability_graph(
                     f"for {step['capability']!r}."
                 )
     return tuple(order)
+
+
+def _capability_step_order(dependencies: dict[str, set[str]]) -> list[str]:
+    # Custom str comparisons can tie distinct IDs. Preserve the input
+    # order of each ready layer before the original stable sort.
+    if any(type(step_id) is not str for step_id in dependencies):
+        pending = dependencies.copy()
+        order: list[str] = []
+        while pending:
+            resolved = set(order)
+            ready = sorted(step_id for step_id, deps in pending.items() if deps <= resolved)
+            if not ready:
+                raise CapabilityGraphError("Study graph dependencies contain a cycle.")
+            order.extend(ready)
+            for step_id in ready:
+                pending.pop(step_id)
+        return order
+
+    # Process a complete sorted layer at a time. A newly unblocked child
+    # must follow every step that was ready at the start of this layer.
+    remaining = {step_id: len(parents) for step_id, parents in dependencies.items()}
+    children: dict[str, list[str]] = {}
+    for step_id, parents in dependencies.items():
+        for parent in parents:
+            children.setdefault(parent, []).append(step_id)
+    ready = [step_id for step_id, count in remaining.items() if not count]
+    order = []
+    while ready:
+        layer = sorted(ready)
+        order.extend(layer)
+        ready = []
+        for parent in layer:
+            for child in children.get(parent, ()):
+                remaining[child] -= 1
+                if remaining[child] == 0:
+                    ready.append(child)
+    if len(order) != len(dependencies):
+        raise CapabilityGraphError("Study graph dependencies contain a cycle.")
+    return order
 
 
 def validate_semantic_dependencies(

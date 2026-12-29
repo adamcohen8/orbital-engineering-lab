@@ -265,6 +265,32 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
             Ok(Self { context })
         }
 
+        #[staticmethod]
+        #[allow(clippy::too_many_arguments)]
+        fn from_bytes(
+            times_s: &[u8],
+            reference_positions_km: &[u8],
+            reference_velocities_km_s: &[u8],
+            factors: &[u8],
+            dimensions: Vec<usize>,
+            mu_km3_s2: f64,
+            include_j2: bool,
+            step_widths_s: &[u8],
+            sample_end_indices: Vec<usize>,
+        ) -> PyResult<Self> {
+            Self::new(
+                decode_f64_bytes(times_s)?.into_owned(),
+                decode_f64_bytes(reference_positions_km)?.into_owned(),
+                decode_f64_bytes(reference_velocities_km_s)?.into_owned(),
+                decode_f64_bytes(factors)?.into_owned(),
+                dimensions,
+                mu_km3_s2,
+                include_j2,
+                decode_f64_bytes(step_widths_s)?.into_owned(),
+                sample_end_indices,
+            )
+        }
+
         #[getter]
         fn rows(&self) -> usize {
             self.context.rows()

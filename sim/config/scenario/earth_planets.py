@@ -83,7 +83,8 @@ def validate_selection(cfg, orbit, backend):
         sh = orbit.get("spherical_harmonics", {})
         if sh.get("enabled") and (
             sh.get("degree", 0) > native_harmonic_degree_limit()
-            or any(not t.get("normalized", True) for t in sh.get("terms", []))
+            or any(not t.get("normalized", sh.get("normalized", False)) for t in sh.get("terms", []))
+            or (sh.get("source") in {"hpop", "hpop_ggm03", "ggm03"} and not sh.get("normalized", True))
         ):
             raise ValueError("third_body_planets requires supported native normalized harmonics")
     from sim.dynamics.orbit.earth_planets import EarthPlanets

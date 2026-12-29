@@ -14,6 +14,7 @@ from sim.data_io.promotion import require_seed_eligible
 from sim.data_io.properties import specs_at_sample
 from sim.frame_time import epoch_julian_date
 from sim.scenarios import ScenarioArtifact
+from sim.trajectory import review_uses_ogp
 
 from .contracts import ImportedObject
 
@@ -106,10 +107,52 @@ def compose_object(scenario, imported: ImportedObject, *, object_id=None, replac
     Replacement updates orbital state and supplied physical fields while retaining
     the target's controllers, sensors, attitude and other configuration.
     """
+    return _compose(scenario, imported, object_id, replace, allow_model_change)
+
+
+_DEFAULT_COMPOSE = compose_object
+_DEFAULT_ORBITAL_ENTRY = orbital_entry
+
+
+def _compose_builder_object(root, imported, owned, *, object_id, replace, allow_model_change):
+    """Share only detached catalog subtrees across private builder appends."""
+    if (
+        compose_object is not _DEFAULT_COMPOSE
+        or orbital_entry is not _DEFAULT_ORBITAL_ENTRY
+        or replace is not False
+        or type(imported) is not ImportedObject
+        or type(imported.value) is not CatalogRecord
+    ):
+        doc = compose_object(
+            root, imported, object_id=object_id, replace=replace, allow_model_change=allow_model_change
+        )
+        return doc, []
+
+    doc = _compose(root, imported, object_id, replace, allow_model_change, owned)
+    imports = doc["metadata"]["object_imports"]
+    if type(imports) is not list:
+        # Metadata extensions need only support append, not indexing.
+        return doc, []
+    history = imports[-1]
+    target = history["object_id"]
+    reusable = owned.copy()
+    if type(target) is str:
+        entry = doc["objects"][target]
+        # orbital_entry constructs fresh dictionaries around these scalars.
+        # Leave user-defined fields and source receipts on normal deepcopy.
+        if all(type(item) in (int, float, str) for item in entry["initial_state"]["ogp_mean_elements"].values()):
+            reusable.append(entry)
+        if not history["sources"] and type(history["format"]) is str and type(history["sample_index"]) is int:
+            reusable.append(history)
+    return doc, reusable
+
+
+def _compose(scenario, imported, object_id, replace, allow_model_change, owned=()):
     imported.verify_sources()
     if not isinstance(replace, bool) or not isinstance(allow_model_change, bool):
         raise DataIOError("replace and allow_model_change must be booleans.")
-    doc = deepcopy(scenario.to_dict() if hasattr(scenario, "to_dict") else scenario)
+    root = scenario.to_dict() if hasattr(scenario, "to_dict") else scenario
+    doc = deepcopy(root, {id(node): node for node in owned}) if owned else deepcopy(root)
     objects = doc.setdefault("objects", {})
     target = object_id or imported.object_id
     if not isinstance(target, str) or not target.strip():
@@ -129,7 +172,7 @@ def compose_object(scenario, imported: ImportedObject, *, object_id=None, replac
             raise DataIOError("Attitude import requires an existing target orbital object.")
         if simulator.get("central_body", "earth") != "earth" or imported.value.reference_frame != "EME2000":
             raise DataIOError("Attitude attachment requires an Earth/EME2000 body-frame history.")
-        if objects[target].get("propagation_method") == "general":
+        if review_uses_ogp(doc, target):
             raise DataIOError("OGP does not realize achieved attitude; attach attitude to an ONP object.")
         index, history = imported.sample_index, imported.value
         state = objects[target].setdefault("initial_state", {})
@@ -182,11 +225,22 @@ def compose_object(scenario, imported: ImportedObject, *, object_id=None, replac
             existing["initial_state"] = state
             supplied = dict(entry["specs"])
             source = imported.value
-            if isinstance(source, CatalogRecord) or not any(
-                source.metadata.get(key) for key in ("physical", "object_specs", "mass_kg_by_sample")
-            ):
+            metadata = {} if isinstance(source, CatalogRecord) else source.metadata
+            has_total_mass = (
+                "MASS" in metadata.get("physical", {})
+                or "mass_kg" in metadata.get("object_specs", {})
+                or metadata.get("mass_kg_by_sample") is not None
+            )
+            if not has_total_mass and not metadata.get("oel_product_binding"):
                 supplied.pop("mass_kg", None)
-            existing.setdefault("specs", {}).update(supplied)
+            specs = existing.setdefault("specs", {})
+            # The runtime prioritizes a dry/fuel split over total mass.
+            # Replace mass as a unit so stale fields cannot override the new state.
+            mass_keys = {"mass_kg", "dry_mass_kg", "fuel_mass_kg"}
+            if mass_keys.intersection(supplied):
+                for key in mass_keys:
+                    specs.pop(key, None)
+            specs.update(supplied)
             existing["propagation_method"] = entry.get("propagation_method", "special")
             existing["general"] = entry.get("general", {})
         else:

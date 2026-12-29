@@ -301,12 +301,15 @@ class TemperatureService:
             for row in reversed(rows):
                 if row.temperature_c > self.policy.resume_below_c:
                     break
+                # Walking backwards, a lower preceding reading marks a rise.
+                # Keep the new high as the start of the next cooling window.
+                if cool and row.temperature_c < cool[-1].temperature_c:
+                    break
                 cool.append(row)
             cool.reverse()
             stable = (
                 len(cool) >= self.policy.minimum_samples
                 and cool[-1].source_time_s - cool[0].source_time_s >= self.policy.recovery_span_s
-                and all(b.temperature_c <= a.temperature_c for a, b in zip(cool, cool[1:]))
             )
             elapsed = self.history.last.source_time_s - baseline["source_time_s"]
             status = (

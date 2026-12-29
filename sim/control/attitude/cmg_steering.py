@@ -72,6 +72,10 @@ class CMGSteeringController(Controller):
         )
         torque = np.clip(torque, -cap, cap)
         mode_flags = dict(cmd.mode_flags or {})
+        if not np.array_equal(torque, cmd.torque_body_nm):
+            # The original wheel allocation would override the capped torque
+            # at the actuator. Let the actuator allocate the new request.
+            mode_flags.pop("wheel_torque_cmd_nm", None)
         mode_flags.update(
             {
                 "mode": "cmg_steering",

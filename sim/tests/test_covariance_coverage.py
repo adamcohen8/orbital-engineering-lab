@@ -246,3 +246,61 @@ def test_large_tail_miss_is_visible_even_when_all_interval_counts_agree():
     assert not result["mean_nees_test"]["consistent"]
     assert result["largest_nees"]["unit_id"] == packet["unit_ids"][7]
     assert result["verdict"] == "failed"
+
+
+def test_reference_covariance_preparation_preserves_strides_cross_terms_and_member_errors():
+    from sim.estimation.covariance_coverage import _arrays
+
+    n = 259
+    ids = [f"arc-{i}" for i in range(n)]
+    forecast = np.broadcast_to(np.diag([1.0, 2.0]), (n, 2, 2))
+    reference = np.repeat(np.eye(2)[None], n, axis=0)
+    cross = np.zeros((n, 2, 4))[:, :, ::2]
+    cross[:, 0, 1] = np.linspace(0.01, 0.1, n)
+    cross[:, 1, 0] = -0.03
+
+    def prepare():
+        return _arrays(
+            np.zeros((n, 2)), forecast, protocol(dimension=2), ids, reference, cross, "known_cross_covariance", ()
+        )
+
+    _, effective, _, retained, shared, _ = prepare()
+    expected = np.stack([a + b - c - c.T for a, b, c in zip(forecast, reference, cross, strict=True)])
+    assert effective.tobytes() == expected.tobytes()
+    assert retained is reference and shared is cross
+
+    # A zero-variance coordinate can be valid and must retain the scalar checks.
+    reference[1, 1, 1] = 0.0
+    cross[1, :, 1] = 0.0
+    assert prepare()[1][1, 1, 1] == 2.0
+    cross[142, 0, 0] = 2.0
+    cross[148, 1, 1] = 3.0
+    with pytest.raises(ValueError, match="joint covariance member arc-142 must be symmetric positive semidefinite"):
+        prepare()
+    reference[250, 0, 0] = -1.0
+    with pytest.raises(ValueError, match="reference covariance must have nonnegative diagonal"):
+        prepare()
+
+
+def test_coverage_validation_preserves_per_matrix_normalization_and_zero_variance_rules():
+    frozen = protocol(dimension=2)
+    matrices = np.repeat(np.diag([1e12, 1e-20])[None], 130, axis=0)
+    ids = [str(i) for i in range(len(matrices))]
+    errors = np.zeros((len(matrices), 2))
+    matrices[128, 0, 1] = matrices[128, 1, 0] = 2e-4
+    with pytest.raises(ValueError, match="forecast covariance must be symmetric positive semidefinite"):
+        assess_coverage(errors, matrices, protocol=frozen, unit_ids=ids)
+    matrices[128, 1, 1] = 0.0
+    with pytest.raises(ValueError, match="forecast covariance has a nonzero covariance with a zero-variance coordinate"):
+        assess_coverage(errors, matrices, protocol=frozen, unit_ids=ids)
+
+
+def test_coverage_digest_preserves_strided_float_arrays_and_rejects_nonfinite_entries():
+    from sim.estimation.covariance_coverage import _digest
+
+    values = np.array([[0.125, 3.5, -0.0], [1e-250, 1e250, 0.0]]).T
+    assert _digest(values) == _digest(values.tolist())
+    assert _digest(values) != _digest(np.abs(values))
+    values[1, 1] = np.inf
+    with pytest.raises(ValueError, match="coverage evidence cannot contain non-finite values"):
+        _digest(values)

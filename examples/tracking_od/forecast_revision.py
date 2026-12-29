@@ -31,7 +31,7 @@ def _vintage(cutoff):
     simulator = scene["simulator"]
     simulator.update(duration_s=86400.0, initial_jd_utc=epoch)
     simulator["dynamics"]["attitude"]["enabled"] = False
-    simulator["dynamics"]["orbit"]["numeric_backend"] = "python"
+    simulator["dynamics"]["orbit"]["numeric_backend"] = "rust"
     dynamics = OWNER["_dynamics"]()
     rows = [
         dict(
@@ -95,9 +95,13 @@ def _plan(case, *, issued_s, model, claim_id):
     rows = data["plan"]["rows"]
     components = data["candidates"][0]["attempts"][0]["components"]
     candidates = []
+    cadence_s = 60.0
     for h in case["horizons"]:
         i = next(i for i, r in enumerate(rows) if r["row_id"] == h["row_ids"][0])
         station = components[i]["provenance"]["station_id"]
+        # Forecast horizons include the last row. Reserve its entire cadence
+        # slot in the half-open tracking pass and charge for that slot too.
+        end_s = h["end_s"] + cadence_s
         candidates.append(
             dict(
                 id=h["id"],
@@ -106,10 +110,10 @@ def _plan(case, *, issued_s, model, claim_id):
                     pass_id=h["id"],
                     station_id=station,
                     start_s=h["start_s"],
-                    end_s=h["end_s"],
+                    end_s=end_s,
                     forecast_issue_s=issued_s,
-                    cadence_s=60.0,
-                    cost_station_minutes=(h["end_s"] - h["start_s"]) / 60.0,
+                    cadence_s=cadence_s,
+                    cost_station_minutes=(end_s - h["start_s"]) / 60.0,
                     quality_sigma_km=OWNER["RANGE_SIGMA_KM"],
                     sensor="range",
                     geometry_matrix=[
@@ -125,7 +129,7 @@ def _plan(case, *, issued_s, model, claim_id):
         objective="hypothesis_discrimination",
         budget=dict(max_cost=3.0, max_count=1),
         network=dict(
-            constraints=dict(horizon_start_s=issued_s, horizon_end_s=case["horizons"][-1]["end_s"]),
+            constraints=dict(horizon_start_s=issued_s, horizon_end_s=candidates[-1]["tracking_pass"]["end_s"]),
             candidates=candidates,
         ),
         seed=71,

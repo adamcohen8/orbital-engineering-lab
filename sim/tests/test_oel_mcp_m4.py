@@ -169,6 +169,11 @@ def test_plan_validate_and_run_require_external_approval_and_bound_identity(tmp_
     assert "trust approval" in safe_only["result"]["next_step"]
     assert "resource envelope" not in safe_only["result"]["next_step"]
     assert trusted["status"] == "completed"
+    estimate = trusted["result"]["resource_estimate"]
+    low, high = estimate["estimated_runtime_range_s"]
+    assert 0 < low < estimate["estimated_runtime_s"] < high
+    assert estimate["estimated_output_mb"] > estimate["estimated_review_mb"] >= 0
+    assert "projected_free_disk_mb" in estimate
     validation_id = trusted["result"]["identity"]["validation_id"]
     assert validation_id.startswith("oel-m4-validation-v1:")
     assert trusted["result"]["execution_authorized"] is False
@@ -442,6 +447,29 @@ def test_cancelled_run_is_partial_and_writes_unambiguous_manifest(tmp_path: Path
     assert manifest["artifacts_complete"] is False
 
 
+@pytest.mark.parametrize("truncated", [False, True])
+def test_comparison_reports_truncation_of_metric_source(tmp_path: Path, truncated: bool) -> None:
+    query = {
+        "name": "object_orbital_elements_first_last",
+        "status": "ok",
+        "truncated": truncated,
+        "rows": [{"object_id": "target", "time_s": 0.0, "a_km": 7000.0}],
+    }
+    inspection = {"status": "partial" if truncated else "completed", "review": {"queries": [query]}}
+    with patch("sim.agent_task.runner.inspect_output", return_value=inspection):
+        result = _handlers(tmp_path).compare_runs(
+            base_output_dir=tmp_path,
+            candidate_output_dir=tmp_path,
+            metric_names=["final_semi_major_axis_km"],
+            max_rows=1,
+            handling=HANDLING,
+        )
+
+    assert result["status"] == ("partial" if truncated else "completed")
+    assert result["evidence"]["truncated"] is truncated
+    assert result["evidence"]["complete"] is not truncated
+
+
 def test_supported_task_comparison_and_plot_flow(tmp_path: Path) -> None:
     handlers = _handlers(tmp_path)
     output = tmp_path / "task"
@@ -538,6 +566,43 @@ def test_sdk_plot_call_returns_image_content(tmp_path: Path) -> None:
     assert anyio.run(exercise) == ["text", "image"]
 
 
+def test_heat_flow_preflight_and_manifest_use_the_bound_sql(tmp_path):
+    import hashlib
+    import sqlite3
+    from contextlib import closing
+
+    from sim.agent_task.plot_recipes import get_plot_recipe, review_plot_spec
+    from sim.review.workspace import ReviewWorkspace
+    from sim.spacecraft_resources.artifacts import insert_resource_review
+
+    output = tmp_path / "run"
+    review = output / "review"
+    review.mkdir(parents=True)
+    with closing(sqlite3.connect(review / "run.sqlite")) as conn, conn:
+        insert_resource_review(conn, {
+            "objects": {"sat": [{"time_s": 1, "thermal_node.bus.temperature_k": 300, "thermal_node.bus.absorbed_heat_w": 5}]},
+            "resource_link_flows": [
+                {"object_id": "sat", "time_s": 1, "heat_energy_j": 3,
+                 "source_node_id": "bus", "target_node_id": "panel", "link_id": "transfer"}
+            ],
+        })
+    recipe = get_plot_recipe("spacecraft_thermal_heat_flow")
+    with patch("integrations.oel_mcp.public_handlers.create_plot", return_value={
+        "status": "error", "path_exists": False, "truncated": False,
+    }) as create:
+        result = _handlers(tmp_path).plot_evidence(
+            output_dir=output, recipe_id=recipe.recipe_id, artifact_id="heat",
+            approval=WRITE_APPROVAL, handling=HANDLING,
+        )
+    assert create.call_count == 1
+    assert result["status"] == "partial"
+    with ReviewWorkspace.open(output) as workspace:
+        sql = review_plot_spec(recipe, workspace=workspace).sql
+    assert "resource_link_flows" in sql
+    manifest = json.loads((review / "mcp_plots" / "heat.manifest.json").read_text())
+    assert manifest["query_sha256"] == hashlib.sha256(sql.encode()).hexdigest()
+
+
 def test_partial_plot_writes_incomplete_manifest(tmp_path: Path) -> None:
     output = tmp_path / "run"
     review = output / "review"
@@ -579,6 +644,36 @@ def test_unapproved_or_private_task_recipe_is_rejected(tmp_path: Path) -> None:
     assert result["status"] == "failed"
     assert result["result"] is None
     assert "Only supported public scenario-run" in result["error"]["message"]
+
+
+def test_agent_task_preflights_installed_recipe_in_both_output_roots(tmp_path: Path, monkeypatch) -> None:
+    from integrations.oel_mcp import public_handlers
+    from sim.agent_task import runner
+    from sim.installation import resources
+
+    site = tmp_path / "site-packages"
+    packaged = tmp_path / "share" / "oel" / "configs" / "quickstart_5min.yaml"
+    packaged.parent.mkdir(parents=True)
+    packaged.write_bytes((ROOT / "configs" / packaged.name).read_bytes())
+    monkeypatch.setattr(public_handlers, "__file__", str(site / "integrations/oel_mcp/public_handlers.py"))
+    monkeypatch.setattr(runner, "_repo_root", lambda: site)
+    monkeypatch.setattr(resources, "resource_path", lambda *parts: tmp_path / "share" / "oel" / Path(*parts))
+
+    with (
+        patch.object(public_handlers, "prepare_scenario", wraps=public_handlers.prepare_scenario) as prepare,
+        patch.object(public_handlers, "run_recipe", side_effect=public_handlers.AgentTaskCancelled) as run,
+    ):
+        result = _handlers(tmp_path).run_agent_task(
+            recipe_id="quickstart_review",
+            output_dir=tmp_path / "recipe-output",
+            resource_profile="laptop-safe",
+            approval=EXECUTION_APPROVAL,
+            handling=HANDLING,
+        )
+
+    assert [call.kwargs["config_path"] for call in prepare.call_args_list] == [packaged, packaged]
+    run.assert_called_once()
+    assert result["result"]["status"] == "cancelled"
 
 
 def test_failed_agent_task_packet_remains_failed_with_diagnostics(tmp_path: Path) -> None:

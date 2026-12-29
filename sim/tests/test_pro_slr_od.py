@@ -198,6 +198,30 @@ def _midnight_problem(year: int, *, inferred: bool) -> ProSlrOdProblem:
     return ProSlrOdProblem.from_mapping(raw)
 
 
+@pytest.mark.parametrize("ending", ["\n", "\r\n"])
+def test_crd_reparse_preserves_source_bytes_with_windows_newlines(monkeypatch, ending):
+    from sim.pro_slr_od.pooled_forecast import _observations
+    from sim.pro_slr_od.precision_fit import _bind_noise_epochs
+
+    raw = _midnight_problem(2018, inferred=False).to_dict()
+    raw["crd_text"] = raw["crd_text"].replace("\n", ending)
+    raw["crd_sha256"] = hashlib.sha256(raw["crd_text"].encode("utf-8")).hexdigest()
+    problem = ProSlrOdProblem.from_mapping(raw)
+    original_open = Path.open
+
+    def windows_open(path, mode="r", buffering=-1, encoding=None, errors=None, newline=None):
+        if path.suffix == ".crd" and mode == "w" and newline is None:
+            newline = "\r\n"
+        return original_open(path, mode, buffering, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "open", windows_open)
+    assert {row["source_sha256"] for row in _measurement_rows(problem)} == {problem.crd_sha256}
+    rows, omitted = _observations(problem)
+    assert not omitted
+    bound = _bind_noise_epochs(problem, rows)
+    assert {row["slr_noise_session_reference"]["source_sha256"] for row in bound} == {problem.crd_sha256}
+
+
 @pytest.mark.parametrize("inferred", [False, True])
 def test_slr_validation_and_run_reject_leap_crossing(tmp_path: Path, inferred: bool) -> None:
     problem = _midnight_problem(2017, inferred=inferred)
@@ -232,3 +256,27 @@ def test_slr_omitted_station_does_not_extend_arc_across_leap() -> None:
     rows, omitted = _observations(problem)
     assert len(rows) == 13
     assert [item["reason"] for item in omitted] == ["missing_station_metadata"]
+
+
+@pytest.mark.parametrize("target", ["9207002 0000 08820", "7603901 0000 22195"])
+def test_one_orbit_cannot_use_conflicting_crd_target_identifiers(target, tmp_path):
+    from sim.dynamics.orbit.tle import parse_tle_lines
+    from sim.estimation.slr_od import fit_ogp_mean_elements_to_slr_normal_points
+    from sim.pro_tracking_od.continuous import normalize_rows
+
+    raw = _midnight_problem(2018, inferred=False).to_dict()
+    del raw["crd_sha256"]
+    raw["crd_text"] = raw["crd_text"].replace("H8\nH4", f"H8\nH3 SECOND {target} 0 1 0\nH4")
+    problem = ProSlrOdProblem.from_mapping(raw)
+    with pytest.raises(ProSlrOdError, match="one SLR target"):
+        validate_problem(problem)
+    rows = _measurement_rows(_midnight_problem(2018, inferred=False))
+    rows[0]["target_metadata"] = dict(rows[0]["target_metadata"], ilrs_id="9207002")
+    with pytest.raises(ValueError, match="one SLR target"):
+        normalize_rows([dict(row, kind="slr") for row in rows])
+    with pytest.raises(ValueError, match="one SLR target"):
+        fit_ogp_mean_elements_to_slr_normal_points(
+            rows, template_elements=parse_tle_lines(problem.tle_line1, problem.tle_line2, require_checksum=False),
+            object_id=problem.object_id, output_dir=tmp_path / "fit",
+        )
+    assert not (tmp_path / "fit").exists()

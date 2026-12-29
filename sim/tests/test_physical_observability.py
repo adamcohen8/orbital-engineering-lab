@@ -167,6 +167,23 @@ def test_tight_prior_is_reported_as_prior_influence_not_data_identifiability():
     }
 
 
+@pytest.mark.parametrize(
+    "prior,full_rank",
+    [
+        ([[1.0, 0.0], [0.0, 0.0]], False),
+        ([[1.0, 1.0], [1.0, 1.0]], False),
+        ([[1.0, 0.0], [0.0, 1.0e-20]], True),
+    ],
+)
+def test_posterior_availability_is_distinct_from_support_rank(prior, full_rank):
+    result = analyze_physical_observability(
+        dict(design=[[1.0, 0.0], [0.0, 1.0]], row_ids=["a", "b"], parameter_names=["x", "y"], prior_covariance=prior)
+    )
+    assert result["data_only"]["full_parameter_rank"]
+    assert result["prior_influence"]["posterior_available"]
+    assert result["prior_influence"]["posterior_full_rank"] is full_rank
+
+
 def test_independent_constraints_are_bound_and_withholding_is_explicit():
     result = analyze_physical_observability(
         {
@@ -206,6 +223,23 @@ def test_independent_constraints_are_bound_and_withholding_is_explicit():
     }
     assert result["constrained_data"]["physical_rank_after_nuisance_projection"] == 2
     assert all(row["constraint_adds_physical_information"] for row in result["constraint_withholding"])
+
+
+@pytest.mark.parametrize("base", [None, np.array([1.0, 4.0])])
+def test_independent_constraint_variances_remain_compact(base):
+    from sim.estimation.physical_observability import _augment_with_constraints
+
+    blocks = [
+        dict(design=[[1.0], [2.0]], parameter_names=["x"], row_ids=["c", "d"], covariance=[2.0, 3.0]),
+        dict(design=[[1.0]], parameter_names=["y"], row_ids=["e"], covariance=[[5.0]]),
+    ]
+    _, variances, ids = _augment_with_constraints(np.eye(2), base, ["a", "b"], ["x", "y"], blocks)
+    assert ids == ["a", "b", "c", "d", "e"]
+    np.testing.assert_array_equal(variances, [1.0, 1.0 if base is None else 4.0, 2.0, 3.0, 5.0])
+    blocks[0]["covariance"] = [[2.0, 0.2], [0.2, 3.0]]
+    _, full, _ = _augment_with_constraints(np.eye(2), base, ["a", "b"], ["x", "y"], blocks)
+    np.testing.assert_array_equal(full.diagonal(), variances)
+    assert full[2, 3] == full[3, 2] == 0.2
 
 
 def test_constraint_kind_and_independent_flag_cannot_be_used_as_a_prior_alias():
@@ -293,3 +327,81 @@ def test_projection_cancellation_and_consistent_rank_threshold():
     for invalid in (True, "1", None):
         with pytest.raises(ValueError):
             analyze_physical_observability(dict(base, design=[[1.0, invalid], [2.0, 2.0], [3.0, 3.0]]))
+
+
+def test_constraint_and_force_withholding_keep_the_augmented_rank_cutoff():
+    result = analyze_physical_observability(
+        dict(
+            design=[[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            row_ids=["a", "b"],
+            parameter_names=["x", "y", "z"],
+            rank_rtol=0.01,
+            constraints=[dict(id="lab", parameter_names=["x"], design=[[1.0]], row_ids=["c"], covariance=[1e-6])],
+        )
+    )
+    # The augmented singular values are 1000, 1, 1. Only x clears the cutoff of 10.
+    assert result["data_only"]["individually_supported_parameters"] == ["y", "z"]
+    (row,) = result["constraint_withholding"]
+    assert row["physical_rank_with_constraint"] == 1
+    assert row["physical_rank_without_constraint"] == 0
+    assert row["physical_rank_loss"] == 1
+    assert row["individually_supported_without_constraint"] == []
+    assert row["constraint_adds_physical_information"]
+    force = result["constrained_data"]["arc_report"]["force_metrics"][0]
+    assert (force["name"], force["rank_with_force"], force["rank_without_force"]) == ("x", 1, 0)
+    assert force["separable"]
+
+
+def test_constraint_withholding_keeps_the_projection_floor_when_nuisance_vanishes():
+    result = analyze_physical_observability(
+        dict(
+            design=[[0.0, 1.0]],
+            row_ids=["a"],
+            parameter_names=["n", "s"],
+            nuisance_names=["n"],
+            rank_rtol=0.01,
+            constraints=[dict(id="lab", parameter_names=["n", "s"], design=[[1000.0, 1000.0]], row_ids=["c"])],
+        )
+    )
+    # The unit residual lies below the augmented cancellation floor in both comparisons.
+    assert result["data_only"]["individually_supported_parameters"] == ["s"]
+    (row,) = result["constraint_withholding"]
+    assert row["physical_rank_with_constraint"] == row["physical_rank_without_constraint"] == 0
+    assert row["physical_rank_loss"] == 0
+    assert not row["constraint_adds_physical_information"]
+
+
+def test_constraint_withholding_preserves_a_confounded_nuisance_direction():
+    result = analyze_physical_observability(
+        dict(
+            design=[[1000.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 0.0], [0.0, 0.0, 0.0, 0.001]],
+            parameter_names=["a", "b", "s", "t"],
+            nuisance_names=["a", "b"],
+            row_ids=["x", "y", "w"],
+            rank_rtol=0.01,
+            constraints=[dict(id="lab", parameter_names=["b", "s"], design=[[20.0, 20.0]], row_ids=["z"])],
+        )
+    )
+    # b and s are identical with or without the constraint. Removing
+    # the strong b+s row leaves the weaker b+s row and independent t.
+    (row,) = result["constraint_withholding"]
+    assert row["physical_rank_with_constraint"] == row["physical_rank_without_constraint"] == 1
+    assert row["individually_supported_without_constraint"] == ["t"]
+    assert row["physical_rank_loss"] == 0
+
+
+def test_withholding_a_strong_nuisance_constraint_recovers_exact_alias():
+    result = analyze_physical_observability(
+        dict(
+            design=[[1.0, 1.0], [2.0, 2.0]],
+            parameter_names=["offset", "signal"],
+            nuisance_names=["offset"],
+            row_ids=["x", "y"],
+            constraints=[dict(id="lab", parameter_names=["offset"], design=[[1e9]], row_ids=["z"])],
+        )
+    )
+    (row,) = result["constraint_withholding"]
+    assert row["physical_rank_with_constraint"] == 1
+    assert row["physical_rank_without_constraint"] == 0
+    assert row["individually_supported_without_constraint"] == []
+    assert row["constraint_adds_physical_information"]

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import math
 import os
 import subprocess
 import sys
@@ -46,6 +47,32 @@ def test_hand_case_selects_both_observations_and_noncontended_downlinks() -> Non
     assert result.resource_summary["SAT-A"]["final_storage_bytes"] == 0.0
     assert result.resource_summary["SAT-B"]["final_storage_bytes"] == 0.0
     assert "station_contention" in result.rejected_opportunity_reasons["B-DL-GS1-CONTENDED"]
+
+
+@pytest.mark.parametrize("delivery", [True, False])
+def test_native_interleaved_asset_masks_match_every_reference_field(delivery: bool) -> None:
+    problem = _problem()
+    # IDs interleave asset bits and place the downlinks before the observations.
+    tasks = tuple(
+        replace(item, opportunity_id=name)
+        for item, name in zip(problem.opportunities, ("4", "1", "5", "0", "2"), strict=True)
+    )
+    extra = (
+        replace(tasks[0], opportunity_id="3", start_s=17.0, end_s=21.0,
+                data_volume_bytes=51.0, objective_value=10.0),
+        replace(tasks[2], opportunity_id="6", start_s=55.0, end_s=60.0,
+                data_volume_bytes=60.0, objective_value=0.1),
+        replace(tasks[1], opportunity_id="7", start_s=76.0, end_s=85.0, station_id="GS-2"),
+    )
+    problem = replace(
+        problem, opportunities=(*tasks, *extra),
+        require_observation_delivery_by_horizon=delivery,
+        minimum_selected_observations=1,
+    )
+    for minimum in (1, 3, 5):
+        case = replace(problem, minimum_selected_observations=minimum)
+        native = solve_mission_schedule(case, numeric_backend="rust")
+        assert native == solve_mission_schedule(case, numeric_backend="python")
 
 
 def test_input_order_does_not_change_semantic_result() -> None:
@@ -122,6 +149,36 @@ def test_resource_constraints_are_enforced(mutation, reason: str) -> None:
     assert any(reason in value for value in result.rejected_opportunity_reasons.values())
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_mission_energy_checks_original_costs_against_horizon_budget(backend: str) -> None:
+    payload = _payload()
+    scale = 32768.0
+    budget = 0.9 * scale
+    payload["assets"] = payload["assets"][:1]
+    payload["assets"][0].update(
+        energy_budget_wh=budget, storage_capacity_bytes=3.0,
+        maximum_payload_duty_cycle=1.0, settling_time_s=0.0, maximum_slew_rate_rad_s=None,
+    )
+    payload["horizon_end_s"] = 3.0
+    payload["require_observation_delivery_by_horizon"] = False
+    payload["opportunities"] = [
+        dict(payload["opportunities"][0], opportunity_id=str(i), start_s=i, end_s=i + 1,
+             objective_value=1.0, data_volume_bytes=1.0, energy_cost_wh=cost * scale)
+        for i, cost in enumerate((0.2, 0.4, 0.3))
+    ]
+    result = solve_mission_schedule(payload, numeric_backend=backend)
+    assert result.objective_value == 3.0
+    assert result.activities[-1].cumulative_energy_wh == budget
+    assert result.resource_summary["SAT-A"]["energy_used_wh"] == budget
+    payload["assets"][0]["energy_budget_wh"] = math.nextafter(budget, 0.0)
+    assert solve_mission_schedule(payload, numeric_backend=backend).objective_value == 2.0
+    # Mission scheduling retains its existing absolute tolerance.
+    payload["assets"][0]["energy_budget_wh"] = 0.0
+    for item in payload["opportunities"]:
+        item["energy_cost_wh"] = 3e-13
+    assert solve_mission_schedule(payload, numeric_backend=backend).objective_value == 3.0
+
+
 def test_observation_requires_a_later_downlink() -> None:
     payload = _payload()
     payload["opportunities"] = [payload["opportunities"][0], payload["opportunities"][1]]
@@ -169,6 +226,51 @@ def test_slew_at_exact_settling_boundary(backend, first, second, expected) -> No
     payload["opportunities"][0].update(pointing_unit_eci=first)
     payload["opportunities"][1].update(start_s=12.0, pointing_unit_eci=second)
     assert solve_mission_schedule(payload, numeric_backend=backend).status == expected
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_station_overlap_compares_elapsed_time_to_tolerance(backend: str) -> None:
+    payload = _payload()
+    payload["horizon_end_s"] = 10100.0
+    payload["opportunities"] = payload["opportunities"][:4]
+    first, second = payload["opportunities"][1::2]
+    first.update(end_s=10000.0)
+    second.update(start_s=10000.0, end_s=10100.0)
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 1
+
+    # One step here exceeds the tolerance, but end_s - EPS rounds to that step.
+    second.update(start_s=math.nextafter(10000.0, 0.0))
+    assert first["end_s"] - second["start_s"] > 1e-12
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_transition_tolerance_applies_to_signed_shortfall(backend: str) -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 1
+    payload["opportunities"] = payload["opportunities"][:2]
+    payload["horizon_end_s"] = 10100.0
+    asset = payload["assets"][0]
+    asset.update(settling_time_s=10000.0)
+    observation, link = payload["opportunities"]
+    link.update(start_s=10010.0, end_s=10100.0)
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 1
+
+    # Adding EPS to a 10000 s gap rounds up by more than EPS.
+    asset.update(settling_time_s=math.nextafter(10000.0, math.inf))
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 0
+
+    # Subtracting the endpoints first would hide this shortfall entirely.
+    asset.update(settling_time_s=1000000.0)
+    payload["horizon_end_s"] = 1000100.0
+    link.update(start_s=1000010.0, end_s=1000100.0)
+    observation.update(end_s=10.0 + 2e-12)
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 0
+
+    # Likewise, a 2 ps slew cannot disappear into the settling time.
+    observation.update(end_s=10.0)
+    link.update(pointing_unit_eci=[1.0, 2e-13, 0.0])
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 0
 
 
 def test_typed_schedule_cannot_bypass_asset_bound() -> None:
@@ -511,3 +613,159 @@ def test_artifact_publication_refuses_existing_directories_and_is_atomic_on_fail
         write_mission_scheduling_artifacts(result, destination)
     assert not destination.exists()
     assert list(parent.iterdir()) == []
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_large_initial_fill_does_not_strand_fractional_bytes(backend: str) -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 1
+    payload["opportunities"] = payload["opportunities"][:2]
+    payload["assets"][0].update(initial_storage_bytes=1_000_000, storage_capacity_bytes=2_000_000)
+    payload["opportunities"][0].update(data_volume_bytes=100.1)
+    link = payload["opportunities"][1]
+    link.update(downlink_capacity_bytes=2_000_000)
+    result = solve_mission_schedule(payload, numeric_backend=backend)
+    assert result.status == "complete"
+    assert result.deliveries[0].delivered_bytes == 100.1
+    assert result.deliveries[0].undelivered_bytes == 0.0
+    assert result.resource_summary["SAT-A"]["final_storage_bytes"] == 0.0
+    assert result.resource_summary["SAT-A"]["data_downlinked_bytes"] == 1_000_100.1
+
+    link.update(downlink_capacity_bytes=1_000_100.09)
+    assert solve_mission_schedule(payload, numeric_backend=backend).status == "infeasible"
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_storage_capacity_uses_compensated_fifo_balance(backend: str) -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 3
+    asset = payload["assets"][0]
+    capacity = 1e12 + 300.9
+    asset.update(initial_storage_bytes=1e12, storage_capacity_bytes=capacity, energy_budget_wh=12.0)
+    observation, link = payload["opportunities"][:2]
+    link.update(downlink_capacity_bytes=2e12)
+    observations = [
+        dict(observation, opportunity_id=f"obs-{i}", start_s=10 * i, end_s=10 * i + 5, data_volume_bytes=100.3)
+        for i in range(3)
+    ]
+    payload["opportunities"] = [*observations, link]
+    result = solve_mission_schedule(payload, numeric_backend=backend)
+    assert result.status == "complete"
+    assert result.summary["feasible_subset_count"] == 1
+    assert result.resource_summary["SAT-A"]["peak_storage_bytes"] == capacity
+    assert result.activities[2].storage_after_bytes == capacity
+    assert result.activities[3].data_downlinked_bytes == capacity
+    assert result.resource_summary["SAT-A"]["final_storage_bytes"] == 0.0
+
+    if backend == "rust":
+        replay = replay_mission_schedule(
+            payload,
+            selected_opportunity_ids=result.selected_opportunity_ids,
+            expected_input_semantic_sha256=result.input_semantic_sha256,
+            expected_schedule_semantic_sha256=result.schedule_semantic_sha256,
+        )
+        assert replay["resource_summary"] == result.resource_summary
+
+    # A capacity one representable value smaller really is insufficient.
+    asset.update(storage_capacity_bytes=math.nextafter(capacity, -math.inf))
+    assert solve_mission_schedule(payload, numeric_backend=backend).status == "infeasible"
+
+    # This excess is smaller than half an ULP of the total. Comparing even
+    # a correctly rounded positive sum against capacity would miss it.
+    asset.update(storage_capacity_bytes=capacity)
+    observations[-1].update(data_volume_bytes=100.30003)
+    assert solve_mission_schedule(payload, numeric_backend=backend).status == "infeasible"
+
+    # Downlink totals also need one rounding when the large fill is
+    # drained separately from each small observation.
+    observations[-1].update(data_volume_bytes=100.3)
+    asset.update(energy_budget_wh=13.0)
+    link.update(downlink_capacity_bytes=1e12)
+    payload["opportunities"].extend(
+        dict(link, opportunity_id=f"dl-{i}", start_s=50 + 10 * i, end_s=55 + 10 * i, downlink_capacity_bytes=100.3)
+        for i in range(3)
+    )
+    result = solve_mission_schedule(payload, numeric_backend=backend)
+    assert result.resource_summary["SAT-A"]["data_downlinked_bytes"] == capacity
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_storage_after_split_downlinks_matches_fifo(backend: str) -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 1
+    payload["assets"][0].update(initial_storage_bytes=1e12, storage_capacity_bytes=2e12)
+    observation, link = payload["opportunities"][:2]
+    observation.update(data_volume_bytes=100.3)
+    link.update(downlink_capacity_bytes=1e12)
+    tail = dict(link, opportunity_id="tail", start_s=60, end_s=70, downlink_capacity_bytes=100.3)
+    payload["opportunities"] = [observation, link, tail]
+    result = solve_mission_schedule(payload, numeric_backend=backend)
+    assert result.status == "complete"
+    assert result.activities[1].storage_after_bytes == 100.3
+    assert result.activities[2].data_downlinked_bytes == 100.3
+    assert result.deliveries[0].undelivered_bytes == 0.0
+    assert result.resource_summary["SAT-A"]["final_storage_bytes"] == 0.0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("initial_fill", [True, False])
+@pytest.mark.parametrize("amount", [100.2, 100.3])
+def test_partial_fifo_debit_preserves_exact_capacity(backend: str, initial_fill: bool, amount: float) -> None:
+    payload = _payload()
+    payload["minimum_selected_observations"] = 1 if initial_fill else 2
+    payload["require_observation_delivery_by_horizon"] = False
+    asset = payload["assets"][0]
+    asset.update(initial_storage_bytes=1e12 if initial_fill else 0.0, storage_capacity_bytes=1e12)
+    observation, link = payload["opportunities"][:2]
+    link.update(downlink_capacity_bytes=amount)
+    refill = dict(observation, opportunity_id="refill", start_s=60, end_s=70, data_volume_bytes=amount)
+    observation.update(data_volume_bytes=1e12)
+    payload["opportunities"] = [link, refill] if initial_fill else [observation, link, refill]
+
+    result = solve_mission_schedule(payload, numeric_backend=backend)
+    assert result.status == "complete"
+    assert result.summary["feasible_subset_count"] == 1
+    assert result.resource_summary["SAT-A"]["final_storage_bytes"] == 1e12
+    assert result.resource_summary["SAT-A"]["data_downlinked_bytes"] == amount
+    if not initial_fill:
+        assert result.deliveries[0].delivered_bytes == amount
+        assert result.deliveries[0].undelivered_bytes == 1e12 - amount
+    assert result.deliveries[-1].undelivered_bytes == amount
+
+    # The excess is real but smaller than half an ULP at 1e12 bytes.
+    refill.update(data_volume_bytes=amount + 0.00001)
+    assert solve_mission_schedule(payload, numeric_backend=backend).status == "infeasible"
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_mission_exact_energy_prefixes_keep_signed_tolerance(backend: str) -> None:
+    payload = _payload()
+    payload["assets"] = payload["assets"][:1]
+    payload["assets"][0].update(
+        energy_budget_wh=1.125, storage_capacity_bytes=3.0, maximum_payload_duty_cycle=1.0,
+        settling_time_s=0.0, maximum_slew_rate_rad_s=None,
+    )
+    payload["horizon_end_s"] = 3.0
+    payload["minimum_selected_observations"] = 0
+    payload["require_observation_delivery_by_horizon"] = False
+    payload["opportunities"] = [
+        dict(payload["opportunities"][0], opportunity_id=str(i), start_s=i, end_s=i + 1,
+             objective_value=1.0, data_volume_bytes=1.0, energy_cost_wh=0.375)
+        for i in range(3)
+    ]
+    exact = solve_mission_schedule(payload, numeric_backend=backend)
+    assert exact.feasible_subset_count == 8
+    assert [row.cumulative_energy_wh for row in exact.activities] == [0.375, 0.75, 1.125]
+
+    # Adding EPS to this budget rounds back to 1.125, but the signed
+    # excess exceeds EPS. Keep the original objective tie-break as well.
+    payload["assets"][0]["energy_budget_wh"] = 1.125 - 1e-12
+    over = solve_mission_schedule(payload, numeric_backend=backend)
+    assert over.feasible_subset_count == 7
+    assert over.selected_opportunity_ids == ("0", "1")
+
+    # An excess of exactly EPS is feasible.
+    payload["opportunities"] = payload["opportunities"][:1]
+    payload["opportunities"][0]["energy_cost_wh"] = 2.0**-39
+    payload["assets"][0]["energy_budget_wh"] = 2.0**-39 - 1e-12
+    assert solve_mission_schedule(payload, numeric_backend=backend).feasible_subset_count == 2

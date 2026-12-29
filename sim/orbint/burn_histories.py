@@ -34,7 +34,7 @@ def _trajectory(initial, times, windows, isp, acceleration, mass):
         np.eye(3),
         propagate_attitude=False,
         orbit_substep_s=5.0,
-        orbit_propagator=OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="python"),
+        orbit_propagator=OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="rust"),
     )
     state = StateTruth(initial[:3].copy(), initial[3:].copy(), np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3), mass, 0.0)
     thrust = (0.0, mass * acceleration, 0.0)
@@ -223,9 +223,12 @@ def infer_burns(request):
         scales = (mass - radius, mass + radius)
         mass_interval = [bounds(s * r["mass_fraction"][i] for r in kept for s in scales) for i in range(len(times))]
         force_interval = bounds(s * r["initial_acceleration_m_s2"] for r in kept for s in scales)
+    from sim.numeric_backend import orbit_binary_identity
+
     return _seal(
         dict(
             schema=SCHEMA,
+            propagation=dict(model="two_body", integrator="rk4", backend="rust", binary=orbit_binary_identity()),
             source_sha256=digest,
             uncertainty=packet,
             observability=designs,

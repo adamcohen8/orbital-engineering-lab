@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass
 import numpy as np
 
 from sim.acceleration.optional import acceleration_backend_name
+from sim.acceleration.settings import acceleration_context
 from sim.acceleration.warmup import warmup_acceleration
 from sim.core.models import Measurement, StateBelief
 from sim.dynamics.orbit.accelerations import OrbitContext
@@ -64,25 +65,22 @@ def benchmark_orbit_kernel(iterations: int = 10_000, *, warmup: bool = True) -> 
     x0 = np.array([7000.0, -20.0, 30.0, 0.0, 7.5, 0.01], dtype=float)
     command = np.array([0.0, 1.0e-9, 0.0], dtype=float)
     ctx = OrbitContext(mu_km3_s2=EARTH_MU_KM3_S2, mass_kg=100.0)
-    baseline = OrbitPropagator(integrator="rk4", plugins=[j2_plugin], acceleration_mode="off")
-    accelerated = OrbitPropagator(integrator="rk4", plugins=[j2_plugin], acceleration_mode="auto")
 
-    baseline.propagate(x0, 1.0, 0.0, command, {}, ctx)
-    accelerated.propagate(x0, 1.0, 0.0, command, {}, ctx)
+    def measure(mode):
+        # Isolate the two arms even under an ambient OEL_ACCELERATION override.
+        with acceleration_context(mode):
+            prop = OrbitPropagator(
+                integrator="rk4", plugins=[j2_plugin], numeric_backend="python", acceleration_mode=mode,
+            )
+            prop.propagate(x0, 1.0, 0.0, command, {}, ctx)
+            state = x0.copy()
+            start = time.perf_counter()
+            for i in range(n):
+                state = prop.propagate(state, 1.0, float(i), command, {}, ctx)
+            return state, float(time.perf_counter() - start)
 
-    y = x0.copy()
-    t0 = time.perf_counter()
-    for i in range(n):
-        y = baseline.propagate(y, 1.0, float(i), command, {}, ctx)
-    t1 = time.perf_counter()
-
-    z = x0.copy()
-    for i in range(n):
-        z = accelerated.propagate(z, 1.0, float(i), command, {}, ctx)
-    t2 = time.perf_counter()
-
-    python_s = float(t1 - t0)
-    accelerated_s = float(t2 - t1)
+    y, python_s = measure("off")
+    z, accelerated_s = measure("auto")
     return OrbitKernelBenchmarkResult(
         iterations=n,
         backend=acceleration_backend_name(),
@@ -108,26 +106,22 @@ def benchmark_attitude_kernel(iterations: int = 100_000, *, warmup: bool = True)
     torque = np.array([0.001, -0.002, 0.003], dtype=float)
     dt_s = 0.1
 
-    propagate_attitude_exponential_map(q0, w0, inertia, torque, dt_s, acceleration_mode="off")
-    propagate_attitude_exponential_map(q0, w0, inertia, torque, dt_s, acceleration_mode="auto")
+    def measure(mode):
+        with acceleration_context(mode):
+            propagate_attitude_exponential_map(
+                q0, w0, inertia, torque, dt_s, acceleration_mode=mode, numeric_backend="python",
+            )
+            reset_attitude_guardrail_stats()
+            quat, rate = q0.copy(), w0.copy()
+            start = time.perf_counter()
+            for _ in range(n):
+                quat, rate = propagate_attitude_exponential_map(
+                    quat, rate, inertia, torque, dt_s, acceleration_mode=mode, numeric_backend="python",
+                )
+            return quat, rate, float(time.perf_counter() - start)
 
-    reset_attitude_guardrail_stats()
-    q = q0.copy()
-    w = w0.copy()
-    t0 = time.perf_counter()
-    for _ in range(n):
-        q, w = propagate_attitude_exponential_map(q, w, inertia, torque, dt_s, acceleration_mode="off")
-    t1 = time.perf_counter()
-
-    reset_attitude_guardrail_stats()
-    q_acc = q0.copy()
-    w_acc = w0.copy()
-    for _ in range(n):
-        q_acc, w_acc = propagate_attitude_exponential_map(q_acc, w_acc, inertia, torque, dt_s, acceleration_mode="auto")
-    t2 = time.perf_counter()
-
-    python_s = float(t1 - t0)
-    accelerated_s = float(t2 - t1)
+    q, w, python_s = measure("off")
+    q_acc, w_acc, accelerated_s = measure("auto")
     return AttitudeKernelBenchmarkResult(
         iterations=n,
         backend=acceleration_backend_name(),
@@ -147,20 +141,6 @@ def benchmark_estimation_kernel(iterations: int = 1_000, *, warmup: bool = True)
     orbit_state = np.array([7000.0, 1.0, -0.5, -0.001, 7.5460, 0.002], dtype=float)
     orbit_cov = np.eye(6) * 1e-3
     orbit_meas = Measurement(vector=orbit_state + np.array([1e-3, -2e-3, 1e-3, 1e-6, -1e-6, 2e-6]), t_s=1.0)
-    orbit_base = OrbitEKFEstimator(
-        mu_km3_s2=EARTH_MU_KM3_S2,
-        dt_s=1.0,
-        process_noise_diag=np.ones(6) * 1e-10,
-        meas_noise_diag=np.ones(6) * 1e-6,
-        acceleration_mode="off",
-    )
-    orbit_acc = OrbitEKFEstimator(
-        mu_km3_s2=EARTH_MU_KM3_S2,
-        dt_s=1.0,
-        process_noise_diag=np.ones(6) * 1e-10,
-        meas_noise_diag=np.ones(6) * 1e-6,
-        acceleration_mode="auto",
-    )
 
     attitude_state = np.hstack(
         (normalize_quaternion(np.array([1.0, 0.01, -0.02, 0.0])), np.array([0.01, -0.02, 0.03]))
@@ -173,21 +153,30 @@ def benchmark_estimation_kernel(iterations: int = 1_000, *, warmup: bool = True)
         t_s=1.0,
     )
     inertia = np.diag([10.0, 12.0, 8.0])
-    att_base = AttitudeEKFEstimator(
-        dt_s=1.0,
-        inertia_kg_m2=inertia,
-        process_noise_diag=np.ones(7) * 1e-8,
-        meas_noise_diag=np.ones(7) * 1e-6,
-        acceleration_mode="off",
-    )
-    att_acc = AttitudeEKFEstimator(
-        dt_s=1.0,
-        inertia_kg_m2=inertia,
-        process_noise_diag=np.ones(7) * 1e-8,
-        meas_noise_diag=np.ones(7) * 1e-6,
-        acceleration_mode="auto",
-    )
 
+    def estimators(mode):
+        # Both EKFs resolve and retain their acceleration settings at construction.
+        with acceleration_context(mode):
+            orbit = OrbitEKFEstimator(
+                mu_km3_s2=EARTH_MU_KM3_S2,
+                dt_s=1.0,
+                process_noise_diag=np.ones(6) * 1e-10,
+                meas_noise_diag=np.ones(6) * 1e-6,
+                acceleration_mode=mode,
+                numeric_backend="python",
+            )
+            attitude = AttitudeEKFEstimator(
+                dt_s=1.0,
+                inertia_kg_m2=inertia,
+                process_noise_diag=np.ones(7) * 1e-8,
+                meas_noise_diag=np.ones(7) * 1e-6,
+                acceleration_mode=mode,
+                numeric_backend="python",
+            )
+            return orbit, attitude
+
+    orbit_base, att_base = estimators("off")
+    orbit_acc, att_acc = estimators("auto")
     orbit_base._numerical_jacobian(orbit_state, dt_s=1.0)
     orbit_acc._numerical_jacobian(orbit_state, dt_s=1.0)
     att_base._numerical_jacobian(attitude_state, dt_s=1.0)

@@ -5,7 +5,7 @@ from typing import Any, Callable
 
 import numpy as np
 
-from machine_learning.gym_env import EnvFactory, VectorEnvConfig, make_env_fn
+from machine_learning.gym_env import EnvFactory, VectorEnvConfig, _stack_info_dicts, make_env_fn
 
 
 @dataclass(frozen=True)
@@ -96,12 +96,13 @@ def build_sb3_env_fns(vector_cfg: VectorEnvConfig) -> list[EnvFactory]:
 
 
 def _merge_rollout_infos(info_hist: list[dict[str, list[Any]]]) -> dict[str, list[Any]]:
-    if not info_hist:
-        return {}
-    out: dict[str, list[Any]] = {}
-    for info in info_hist:
-        for key, value in info.items():
-            out.setdefault(key, []).append(value)
+    # Retain time and environment indices even for fields present only
+    # on auto-reset steps, such as final_observation.
+    out = _stack_info_dicts(info_hist)
+    for key, rows in out.items():
+        if any(row is None for row in rows):
+            width = next((len(row) for row in rows if row is not None), 0)
+            out[key] = [row if row is not None else [None] * width for row in rows]
     return out
 
 
@@ -159,10 +160,4 @@ def collect_multi_agent_rollout(
 
 
 def _merge_multi_agent_infos(info_hist: list[dict[str, Any]]) -> dict[str, list[Any]]:
-    if not info_hist:
-        return {}
-    out: dict[str, list[Any]] = {}
-    for info in info_hist:
-        for key, value in info.items():
-            out.setdefault(key, []).append(value)
-    return out
+    return _stack_info_dicts(info_hist)

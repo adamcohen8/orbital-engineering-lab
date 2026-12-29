@@ -106,7 +106,7 @@ def relative_event(
     *,
     range_m: float = 1_000.0,
     range_rate_m_s: float = 0.0,
-    los: tuple[float, float, float] = (1.0, 0.0, 0.0),
+    los: tuple[float, float, float] | None = (1.0, 0.0, 0.0),
     angular_rate_rad_s: tuple[float, float, float] | None = None,
     sensor_id: str = "relative",
     frame: FrameId = RELATIVE_FRAME,

@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 import numpy as np
 
 from sim.dynamics.orbit.epoch import datetime_to_julian_date
+from sim.slr_tracking import _validate_crd_station_identity
 
 REFERENCE_JD = datetime_to_julian_date(datetime(2020, 1, 1, tzinfo=timezone.utc))
 
@@ -80,6 +81,7 @@ def apply_itrf2020_station_positions(rows, station_catalog, content, *, apply_sr
     Formal errors are retained as metadata, never used to rescale range noise.
     """
     from sim.observation_contracts import tracking_record_digest
+    from sim.pro_slr_od.timing import slr_table_epoch_jd
 
     product = parse_itrf2020_slr_ssc(content)
     digest = hashlib.sha256(content).hexdigest()
@@ -94,7 +96,10 @@ def apply_itrf2020_station_positions(rows, station_catalog, content, *, apply_sr
         # can select a wrong discontinuity or introduce a deterministic
         # velocity error.
         epoch = float(row["time_jd_utc"]) + float(row.get("epoch_offset_s", 0.0)) / 86400.0
-        matches = [r for r in product.get(pad, []) if r["domes_id"] == domes and r["start_jd"] <= epoch < r["end_jd"]]
+        table_epoch = slr_table_epoch_jd(row)
+        matches = [
+            r for r in product.get(pad, []) if r["domes_id"] == domes and r["start_jd"] <= table_epoch < r["end_jd"]
+        ]
         if len(matches) != 1:
             raise ValueError(f"No unique current ITRF station solution for {row['station_id']}")
         record = matches[0]
@@ -104,6 +109,15 @@ def apply_itrf2020_station_positions(rows, station_catalog, content, *, apply_sr
         # CRD rows in one session may share the same metadata dictionary.
         # Detach each row before applying its epoch and instrument tie.
         metadata = copy.deepcopy(row["station_metadata"])
+        # Replacing the ECEF position would erase previous displacements
+        # while leaving their receipts (and double-application guards) intact.
+        if not apply_srp_tie and (
+            metadata.get("srp_eccentricity_applied")
+            or row.get("corrections", {}).get("station_eccentricity", {}).get("status") == "applied"
+        ):
+            raise ValueError("ITRF station replacement would erase an applied station eccentricity")
+        if any(key in row for key in ("slr_station_displacement", "slr_station_loading", "slr_station_pole_tide")):
+            raise ValueError("ITRF station replacement would erase an applied station displacement")
         row["station_metadata"] = metadata
         metadata.update(
             ecef_km=(position / 1000).tolist(),
@@ -159,11 +173,4 @@ def validate_crd_station_identities(packet, station_catalog):
     for session in packet["sessions"]:
         station = session["station"]
         entry = station_catalog[station["code"]]
-        if str(entry["cdp_pad_id"]) != str(station["pad_id"]):
-            raise ValueError("CRD station pad disagrees with the governed station identity")
-        for crd_key, catalog_key in (
-            ("system_number", "srp_system_number"),
-            ("occupation_number", "srp_occupation_number"),
-        ):
-            if entry.get(catalog_key) is not None and int(station[crd_key]) != int(entry[catalog_key]):
-                raise ValueError("CRD system/occupation disagrees with the published instrument tie")
+        _validate_crd_station_identity(station, entry, require_pad=True)

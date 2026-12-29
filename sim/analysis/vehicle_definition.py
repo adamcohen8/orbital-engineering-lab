@@ -209,7 +209,7 @@ class VehicleDefinition:
                 from sim.spacecraft_resources.model import validate_resource_specs
 
                 validate_resource_specs(
-                    {"numeric_backend": "python", "thermal": thermal, "power": power},
+                    {"numeric_backend": "rust", "thermal": thermal, "power": power},
                     path="vehicle",
                 )
             except (TypeError, ValueError) as exc:
@@ -318,11 +318,10 @@ class VehicleDefinition:
         if self.components:
             mass_properties["components"] = copy.deepcopy(list(self.components))
         specs: dict[str, Any] = {
-            # The default thermal network includes the atmospheric-heating
-            # coupling, which is intentionally owned by the Python resource
-            # path.  Include the backend in the object-spec mapping so this
-            # returned mapping can be handed directly to the scenario parser.
-            "numeric_backend": "python",
+            # Include the native resource selector in the object-spec mapping
+            # so this returned mapping can be handed directly to the scenario
+            # parser. Explicit Python remains available for comparisons.
+            "numeric_backend": "rust",
             "vehicle_definition_id": self.vehicle_id,
             "vehicle_definition_sha256": self.content_sha256,
             "dry_mass_kg": self.dry_mass_kg,

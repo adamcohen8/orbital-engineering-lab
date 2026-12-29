@@ -166,12 +166,17 @@ clamped by `max_torque_nm`, optionally first-order lagged, and reduced by
 friction:
 
 ```text
-tau_friction = c_viscous omega + tau_coulomb sign(omega)
-tau_net = tau_motor - tau_friction
-omega_next = omega + dt * tau_net / J
+tau_friction = c_viscous omega + tau_coulomb sign(omega)  (while spinning)
+J d(omega)/dt = tau_motor - tau_friction
 h_wheel = J omega
-tau_body = -G tau_net
+tau_body = -G (h_next - h_now) / dt  (dt > 0)
 ```
+
+The actuator holds the lagged motor torque constant for each step and solves
+the speed equation analytically up to any stop. At rest, dry friction balances
+motor torque up to the Coulomb limit. A stronger command starts the wheel in
+the commanded direction for the remaining time. The body receives the average
+torque implied by the actual change in wheel momentum.
 
 The model prevents commands from driving farther into momentum or speed
 saturation. If inertia is not supplied, OEL infers it from

@@ -27,8 +27,24 @@ TABLE_FIELDS = ["BSRN", "ND", *[f"KP{i}" for i in range(1, 9)], "KP_SUM", *[f"AP
 QUALITIES = {"OBS", "INT", "PRD", "PRM", "PRF"}
 
 
+class _ConflictingWeather:
+    """Check only scalar cells requested by the three SW-All consumers."""
+
+    def __init__(self, values, conflicts):
+        self.values = values
+        self.conflicts = conflicts
+
+    def __getitem__(self, cell: tuple[int, int]):
+        day = self.conflicts.get(cell)
+        if day is not None:
+            raise ValueError(f"Conflicting SW-All values for {date(*day)} at column index {cell[1]}.")
+        return self.values[cell]
+
+
 @lru_cache(maxsize=4)
-def _load_swdata(path: str, version: tuple = ()) -> tuple[np.ndarray, dict[tuple[int, int, int], int]]:
+def _load_swdata(
+    path: str, version: tuple = (),
+) -> tuple[np.ndarray | _ConflictingWeather, dict[tuple[int, int, int], int]]:
     """Load one SW-All table and its date index as one bounded cache entry.
 
     The table and index must share a cache lifetime.  Keeping an index in a
@@ -46,14 +62,22 @@ def _load_swdata(path: str, version: tuple = ()) -> tuple[np.ndarray, dict[tuple
         raise ValueError(f"Unexpected SW-All shape {arr.shape} from {path}")
     arr.setflags(write=False)
     date_index: dict[tuple[int, int, int], int] = {}
+    conflicts = {}
     for row_index, row in enumerate(arr):
         components = tuple(float(value) for value in row[:3])
         if not all(math.isfinite(value) and value.is_integer() for value in components):
             continue
-        date_index.setdefault(tuple(int(value) for value in components), row_index)
+        day = tuple(int(value) for value in components)
+        first = date_index.setdefault(day, row_index)
+        if first != row_index:
+            # Keep explicit overrides, unused bins and unselected dates legal.
+            original = arr[first]
+            equal = (row == original) | (np.isnan(row) & np.isnan(original))
+            for column in np.flatnonzero(~equal):
+                conflicts[first, int(column)] = day
     if version and file_version(path) != version:
         raise RuntimeError(f"ONP resource changed while loading space weather: {path}")
-    return arr, date_index
+    return (_ConflictingWeather(arr, conflicts) if conflicts else arr), date_index
 
 
 class _HistoryWeather:
@@ -62,6 +86,8 @@ class _HistoryWeather:
     def __init__(self):
         self.signature = None
         self.table = None
+        self.earliest_day = None  # Lazily bound to this history's date index.
+        self.nrl_inputs = None  # Last validated table-only UTC bin, local to this history.
 
     def load(self, raw_path):
         if self.table is None:
@@ -132,9 +158,12 @@ def _msis_ap_history(
             )
         rows[day_offset] = index
 
+    ap_field = f"{model_name} three-hour Ap"
+
     def ap_at(bin_offset: int) -> float:
         day_offset, slot_index = divmod(slot + bin_offset, 8)
-        return float(sw_table[rows[-day_offset], 14 + slot_index])
+        # Reject invalid bins before a positive neighbor can mask them in a mean.
+        return _validate_weather_value(sw_table[rows[-day_offset], 14 + slot_index], ap_field)
 
     daily = float(sw_table[current_index, 22])
     current = ap_at(0)
@@ -186,6 +215,11 @@ def check_msis_coverage(rows, start: date, stop: date, *, allow_predictions=Fals
         row = by_date.get(day)
         if row is None or any(row[k] is None for k in required):
             raise ValueError(f"MSIS inputs missing on {day}; include three prior days and complete required indices.")
+        # Match both consumers' positive flux requirement on the sampled days.
+        if day >= start:
+            _validate_weather_value(row["F10.7_ADJ_CENTER81"], f"MSIS adjusted F10.7 on {day}", positive=True)
+            prior = day - timedelta(days=1)
+            _validate_weather_value(by_date[prior]["F10.7_OBS"], f"MSIS observed F10.7 on {prior}", positive=True)
         if not allow_predictions and row["F10.7_DATA_TYPE"] not in {"OBS", "INT"}:
             raise ValueError(f"Predicted weather on {day} requires allow_predictions=true.")
         day += timedelta(days=1)

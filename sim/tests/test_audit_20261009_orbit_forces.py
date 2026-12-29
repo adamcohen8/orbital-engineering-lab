@@ -39,11 +39,11 @@ def _write_jb2006_tables(root: Path, epoch: datetime) -> dict[str, str]:
 
 def _write_jb2008_tables(root: Path, epoch: datetime) -> dict[str, str]:
     jd_floor = int(np.floor(datetime_to_julian_date(epoch) - 1.0))
-    sol_row = [0.0, 0.0, float(jd_floor), 150.0, 150.0, 140.0, 140.0, 130.0, 130.0, 120.0, 120.0]
+    sol_rows = [[0, 0, jd_floor + i, 150, 150, 140, 140, 130, 130, 120, 120] for i in range(-4, 1)]
     dtc_row = [float(epoch.year), float(epoch.timetuple().tm_yday)] + [0.0] * 24
     sol_path = root / "SOLFSMY-2008.txt"
     dtc_path = root / "DTCFILE-2008.txt"
-    np.savetxt(sol_path, np.asarray([sol_row, sol_row]), fmt="%.6f")
+    np.savetxt(sol_path, sol_rows, fmt="%.6f")
     np.savetxt(dtc_path, np.asarray([dtc_row, dtc_row]), fmt="%.6f")
     return {"jb2008_sol_path": str(sol_path), "jb2008_dtc_path": str(dtc_path)}
 

@@ -8,7 +8,6 @@ observation-treatment comparison, and SGP4-derived observation packets.
 
 from __future__ import annotations
 
-import csv
 import hashlib
 import io
 import json
@@ -30,7 +29,7 @@ from integrations.oel_mcp.contracts import (
     object_schema,
 )
 from integrations.oel_mcp.execution import bounded_config_path_policy, cancellation_callback
-from sim.review.observation_comparison import compare_observations
+from sim.review.observation_comparison import compare_observations, iter_residual_observations
 
 SCIENCE_TOOL_IDS = (
     "oel.inspect_planetary_models.v1",
@@ -65,6 +64,8 @@ _PLANETARY_RESOURCE_PATH_KEYS = frozenset({"coeff_path", "data_path", "eop_path"
 _MAX_PLANETARY_RESOURCE_BYTES = 32 * 1024 * 1024
 _MAX_PLANETARY_RESOURCE_TOTAL_BYTES = 64 * 1024 * 1024
 _MAX_PLANETARY_RESOURCE_FILES = 64
+_MAX_TREATMENT_ROWS = 100_000
+_MAX_APSIS_SUBSTEPS = 100_000
 _MAX_SGP4_TLE_LINE_LENGTH = 256
 _MAX_SGP4_OBSERVATION_DURATION_S = 7 * 24 * 60 * 60.0
 _MAX_SGP4_OBSERVATION_SAMPLES = 512
@@ -223,7 +224,7 @@ SCIENCE_TOOL_CONTRACTS: tuple[ToolContract, ...] = (
             required=("left_path", "right_path", "handling"),
         ),
         result_schema=OBSERVATION_COMPARISON_RESULT_SCHEMA,
-        limits={"max_manifest_bytes": MAX_MANIFEST_BYTES, "max_observations": 100_000, "read_only": True},
+        limits={"max_manifest_bytes": MAX_MANIFEST_BYTES, "max_observations": _MAX_TREATMENT_ROWS, "read_only": True},
     ),
     ToolContract(
         tool_id=SCIENCE_TOOL_IDS[3],
@@ -443,24 +444,11 @@ def _load_treatment(handler: Any, path_value: str) -> dict[str, Any]:
                 candidate, maximum=MAX_MANIFEST_BYTES
             )
             try:
-                stream = io.StringIO(csv_payload.decode("utf-8"))
-                reader = csv.DictReader(stream)
-                if not {"observation_id", "partition"} <= set(reader.fieldnames or ()):
-                    raise ValueError("Expected residual CSV columns observation_id and partition.")
-                for row in reader:
-                    if len(rows) >= 100_000:
-                        raise ValueError("Observation treatment comparison is limited to 100,000 rows.")
-                    uncertainty: dict[str, float] = {}
-                    for key in ("position_sigma_km", "velocity_sigma_km_s"):
-                        if row.get(key):
-                            uncertainty[key] = _finite(row[key], key)
-                    rows.append(
-                        {
-                            "observation_id": row["observation_id"],
-                            "partition": row["partition"],
-                            "uncertainty": uncertainty,
-                        }
-                    )
+                stream = io.StringIO(csv_payload.decode("utf-8"), newline="")
+                for row in iter_residual_observations(stream):
+                    if len(rows) >= _MAX_TREATMENT_ROWS:
+                        raise ValueError(f"Observation treatment comparison is limited to {_MAX_TREATMENT_ROWS:,} rows.")
+                    rows.append(row)
             except UnicodeDecodeError as exc:
                 raise ValueError(f"Residual CSV is not valid UTF-8: {candidate}") from exc
         manifest = dict(manifest)
@@ -625,6 +613,50 @@ def _planetary_config_summary(config: Any) -> dict[str, Any]:
         "planetary": _public_config_value(planetary),
         "additional_gravity": _public_config_value(simulator.additional_gravity),
     }
+
+
+def _check_apsis_sampling_budget(
+    simulator: Any, object_id: str, start_s: float, end_s: float, tolerance_s: float
+) -> None:
+    """Bound configured substeps, separately from adaptive solver internals."""
+    ratio = (end_s - start_s) / tolerance_s
+    if ratio > 2**64:
+        raise ValueError("apsis bracket exceeds the bisection iteration budget")
+    iterations = math.ceil(math.log2(max(1.0, ratio)))
+    orbit = simulator.dynamics.get("orbit", {})
+    attitude = simulator.dynamics.get("attitude", {})
+    burns = simulator.planetary.get("propulsion", {}).get(object_id, {}).get("burns", [])
+    boundaries = {burn[key] for burn in burns for key in ("start_s", "end_s")}
+
+    def steps(duration: float, substep: float | str | None) -> int:
+        if substep is None:
+            return 1
+        count = duration / float(substep)
+        if count > _MAX_APSIS_SUBSTEPS:
+            raise ValueError("Configured substeps and bracket_s exceed the bounded sampling budget")
+        return max(1, math.ceil(count))
+
+    def trial_cost(t: float) -> int:
+        if t == 0.0:
+            return 0  # The checkpoint itself is returned without propagation.
+        orbit_steps = steps(t, orbit.get("orbit_substep_s"))
+        # Each interior burn edge can add a partial orbit step.
+        orbit_steps += sum(0.0 < edge < t for edge in boundaries)
+        if not attitude.get("enabled", False):
+            return orbit_steps
+        attitude_steps = steps(t, attitude.get("attitude_substep_s"))
+        if any(attitude.get("disturbance_torques", {}).values()):
+            # Validated attitude steps never exceed the orbit substep.
+            # Each coupled step propagates the orbit in two halves.
+            orbit_steps = 2 * attitude_steps
+        return attitude_steps + orbit_steps
+
+    # Every trial restarts at t=0. Charge both endpoints and bound each
+    # refinement and final sample (including right-end replay) by the end.
+    # Allow one extra halving for floating-point midpoint rounding.
+    trials_after_start = 2 + iterations + int(iterations > 0)
+    if trial_cost(start_s) + trials_after_start * trial_cost(end_s) > _MAX_APSIS_SUBSTEPS:
+        raise ValueError("Configured substeps and bracket_s exceed the bounded sampling budget")
 
 
 def _serialize_apsis_sample(event: Any) -> dict[str, Any] | None:
@@ -830,17 +862,7 @@ class ScienceMCPHandlers:
                 )
                 if not 0.0 < time_tolerance_s <= 1.0:
                     raise ValueError("time_tolerance_s must be in (0, 1] seconds")
-                bisection_iterations = 0 if width_s <= time_tolerance_s else math.ceil(
-                    math.log2(width_s / time_tolerance_s)
-                )
-                if bisection_iterations > 64:
-                    raise ValueError("apsis bracket exceeds the bisection iteration budget")
-                orbit_settings = dict(config.simulator.dynamics.get("orbit", {}) or {})
-                substep_s = orbit_settings.get("orbit_substep_s")
-                if substep_s is not None:
-                    substep_s = _finite(substep_s, "orbit_substep_s")
-                    if substep_s <= 0.0 or (width_s / substep_s + 1.0) * max(1, bisection_iterations) > 100_000:
-                        raise ValueError("orbit_substep_s and bracket_s exceed the bounded sampling budget")
+                _check_apsis_sampling_budget(config.simulator, object_id, start_s, end_s, time_tolerance_s)
                 nominal_time_s = arguments.get("nominal_time_s")
                 if nominal_time_s is not None:
                     nominal_time_s = _finite(nominal_time_s, "nominal_time_s")
@@ -1035,11 +1057,12 @@ class ScienceMCPHandlers:
     def _solve_lambert(self, contract: ToolContract, arguments: dict[str, Any]) -> dict[str, Any]:
         def operation() -> dict[str, Any]:
             from sim.dynamics.orbit import solve_lambert_universal_variable, solve_multi_revolution_lambert
+            from sim.earth_reference import EARTH_MU_KM3_S2
 
             r1 = np.asarray(_finite_vector(arguments["r1_km"], "r1_km", 3), dtype=float)
             r2 = np.asarray(_finite_vector(arguments["r2_km"], "r2_km", 3), dtype=float)
             tof = _finite(arguments["time_of_flight_s"], "time_of_flight_s")
-            mu = _finite(arguments.get("mu_km3_s2", 398600.4418), "mu_km3_s2")
+            mu = _finite(arguments.get("mu_km3_s2", EARTH_MU_KM3_S2), "mu_km3_s2")
             short_way = arguments.get("short_way", True)
             revolutions = int(arguments.get("revolutions", 0))
             if not 0 <= revolutions <= 20:
@@ -1081,6 +1104,7 @@ class ScienceMCPHandlers:
                     mu_km3_s2=mu,
                     short_way=short_way,
                     tolerance_s=tolerance,
+                    backend=str(arguments.get("backend", "rust")),
                 )
                 solution = {
                     "minimum_time_s": float(result.minimum_time_s),

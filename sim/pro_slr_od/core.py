@@ -41,6 +41,7 @@ from sim.pro_slr_od.timing import require_single_utc_offset
 from sim.slr_tracking import (
     C_LIGHT_KM_S,
     SLR_TWO_WAY_CONTRACT,
+    _require_single_slr_target,
     adapt_ilrs_crd_normal_points,
     parse_ilrs_crd_v2_normal_points,
     predict_slr_two_way_time_of_flight_s,
@@ -456,7 +457,7 @@ def _measurement_rows(problem: ProSlrOdProblem) -> list[dict[str, Any]]:
     # reader receives a path with no symlink components.
     with tempfile.TemporaryDirectory(prefix="oel-pro-slr-crd-", dir=Path(tempfile.gettempdir()).resolve()) as temp:
         path = Path(temp) / "input.crd"
-        path.write_text(problem.crd_text, encoding="utf-8")
+        path.write_bytes(problem.crd_text.encode("utf-8"))
         packet = parse_ilrs_crd_v2_normal_points(path)
     if packet["source_sha256"] != problem.crd_sha256:
         raise ProSlrOdError("Parsed CRD receipt does not match the normalized problem.")
@@ -469,6 +470,7 @@ def _measurement_rows(problem: ProSlrOdProblem) -> list[dict[str, Any]]:
     if len(rows) > MAX_NORMAL_POINTS:
         raise ProSlrOdError(f"CRD input exceeds the {MAX_NORMAL_POINTS}-normal-point bound.")
     try:
+        _require_single_slr_target(rows)
         require_single_utc_offset(packet, rows=rows)
     except ValueError as exc:
         raise ProSlrOdError(str(exc)) from exc

@@ -122,6 +122,77 @@ def _prepare_analysis_run_config(
     return cdict
 
 
+_COPY_BATCH_BYTES = 48 * 1024**2
+
+
+def _sensitivity_config_copier(root: dict[str, Any], count: int) -> Callable[[], dict[str, Any]]:
+    """Plan independent copies of a fixed, normalized root for this design only.
+
+    Explicit sweeps include the entire values array in every case. Copy plain
+    containers in bulk, then reconnect their mutable children. Leave aliases,
+    cycles, unusual nesting and custom copy protocols to deepcopy.
+    """
+
+    def generic() -> dict[str, Any]:
+        return deepcopy(root)
+
+    if type(root) is not dict:
+        return generic
+    containers: list[Any] = [root]
+    depths = [0]
+    seen = {id(root)}
+    links: list[tuple[int, str | int, int]] = []
+    # Breadth-first traversal. Each newly appended container is visited once.
+    for parent, container in enumerate(containers):
+        mapping = type(container) is dict
+        for key, value in (container.items() if mapping else enumerate(container)):
+            if mapping and type(key) is not str:
+                return generic
+            kind = type(value)
+            if value is None or kind is str or kind is int or kind is float or kind is bool:
+                continue
+            if kind is not list and kind is not dict:
+                return generic
+            if id(value) in seen or depths[parent] >= 64:
+                return generic
+            seen.add(id(value))
+            links.append((parent, key, len(containers)))
+            containers.append(value)
+            depths.append(depths[parent] + 1)
+
+    batch: list[dict[str, Any]] = []
+    # Allocate each bounded batch of containers before filling any lists.
+    # This avoids repeatedly scanning long scalar arrays during allocation.
+    from itertools import repeat
+    from sys import getsizeof
+
+    # Budget the cases under construction, including a reference per column.
+    # The returned design still owns every independent case.
+    copy_bytes = sum(getsizeof(node, 64 + 8 * len(node)) + 8 for node in containers)
+    block = max(1, _COPY_BATCH_BYTES // copy_bytes)
+
+    def copy_root() -> dict[str, Any]:
+        nonlocal count, batch
+        if not batch:
+            size = min(count, block)
+            count -= size
+            columns = [
+                list(map(dict.copy, repeat(node, size))) if type(node) is dict else [[] for _ in range(size)]
+                for node in containers
+            ]
+            for index, node in enumerate(containers):
+                if type(node) is list and node:
+                    for item in columns[index]:
+                        item.extend(node)
+            for parent, key, child in links:
+                for target, value in zip(columns[parent], columns[child]):
+                    target[key] = value
+            batch = columns[0]
+        return batch.pop()
+
+    return copy_root
+
+
 def _prepare_oaat_sensitivity_runs(
     *,
     cfg: SimulationScenarioConfig,
@@ -137,21 +208,22 @@ def _prepare_oaat_sensitivity_runs(
         values = list(param.values or [])
         if not values:
             raise ValueError(f"analysis.sensitivity.parameters[{parameter_path!r}] must provide at least one value.")
+        copy_root = _sensitivity_config_copier(root, len(values))
         for value_index, value in enumerate(values):
             cdict = _prepare_analysis_run_config(
-                deepcopy(root),
+                copy_root(),
                 outdir=outdir,
                 run_prefix="sensitivity_run",
                 iteration=iteration,
             )
-            set_parameter_path_value(cdict, parameter_path, value)
+            set_parameter_path_value(cdict, parameter_path, deepcopy(value))
             prepared.append(
                 {
                     "iteration": iteration,
                     "parameter_path": parameter_path,
-                    "parameter_value": value,
+                    "parameter_value": deepcopy(value),
                     "value_index": value_index,
-                    "sampled_parameters": {parameter_path: value},
+                    "sampled_parameters": {parameter_path: deepcopy(value)},
                     "config_dict": cdict,
                 }
             )
@@ -199,10 +271,11 @@ def _prepare_lhs_sensitivity_runs(
             dtype=float,
         )
 
+    copy_root = _sensitivity_config_copier(root, samples)
     prepared: list[dict[str, Any]] = []
     for iteration in range(samples):
         cdict = _prepare_analysis_run_config(
-            deepcopy(root),
+            copy_root(),
             outdir=outdir,
             run_prefix="sensitivity_lhs_run",
             iteration=iteration,
@@ -248,28 +321,29 @@ def _prepare_two_parameter_grid_runs(
     p0, p1 = params
     values0 = list(p0.values or [])
     values1 = list(p1.values or [])
+    copy_root = _sensitivity_config_copier(root, len(values0) * len(values1))
     prepared: list[dict[str, Any]] = []
     iteration = 0
     for i, value0 in enumerate(values0):
         for j, value1 in enumerate(values1):
             cdict = _prepare_analysis_run_config(
-                deepcopy(root),
+                copy_root(),
                 outdir=outdir,
                 run_prefix="sensitivity_grid_run",
                 iteration=iteration,
             )
             path0 = str(p0.parameter_path)
             path1 = str(p1.parameter_path)
-            set_parameter_path_value(cdict, path0, value0)
-            set_parameter_path_value(cdict, path1, value1)
+            set_parameter_path_value(cdict, path0, deepcopy(value0))
+            set_parameter_path_value(cdict, path1, deepcopy(value1))
             prepared.append(
                 {
                     "iteration": iteration,
                     "parameter_path": f"{path0}|{path1}",
-                    "parameter_value": {"x": value0, "y": value1},
+                    "parameter_value": {"x": deepcopy(value0), "y": deepcopy(value1)},
                     "value_index": iteration,
                     "grid_indices": [i, j],
-                    "sampled_parameters": {path0: value0, path1: value1},
+                    "sampled_parameters": {path0: deepcopy(value0), path1: deepcopy(value1)},
                     "config_dict": cdict,
                 }
             )
@@ -284,6 +358,9 @@ def prepare_sensitivity_runs(
     outdir: Any,
     sensitivity_method: str,
 ) -> list[dict[str, Any]]:
+    from sim.execution.metrics import normalize_study_metric_specs
+
+    normalize_study_metric_specs(cfg.analysis.metrics)
     method = str(sensitivity_method or "one_at_a_time").strip().lower()
     out_path = Path(outdir)
     validate_parameter_path_claims(
@@ -306,21 +383,15 @@ def prepare_sensitivity_runs(
     # direct Python callers receive the same identities as the loader path.
     from sim.receipts import campaign as campaign_receipts
 
-    existing_plan = dict(dict(root.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {})
-    if existing_plan.get("schema") == campaign_receipts.PREPARATION_SCHEMA:
-        campaign_plan = existing_plan
-    else:
-        frozen = campaign_receipts.prepare(root)
-        campaign_plan = dict(
-            dict(frozen.get("metadata", {}) or {}).get(campaign_receipts.PREPARATION_KEY, {}) or {}
-        )
+    campaign_plan = campaign_receipts.execution_plan(root)
     if campaign_plan:
         for item in prepared:
             iteration = int(item["iteration"])
-            item["case_id"] = campaign_receipts.case_id(campaign_plan, iteration)
+            context = campaign_receipts._case_context(campaign_plan, iteration)
+            item["case_id"] = context["case_id"]
             item["campaign_sha256"] = str(campaign_plan["campaign_sha256"])
             item["study_sha256"] = str(campaign_plan["study_sha256"])
-            item["case_seed"] = campaign_receipts.case_seed(campaign_plan, iteration)
+            item["case_seed"] = context["seed"]
     return prepared
 
 
@@ -720,6 +791,8 @@ def run_sensitivity_runs(
                         run_payload, completed[iteration], policy=policy, metric_paths=metric_paths,
                         output_dir=str(dict(prepared_run["config_dict"].get("outputs", {}) or {}).get("output_dir", "")),
                     )
+                # Do not pin the previous compacted history during the next run.
+                del run_payload
                 if checkpoint:
                     _write_sensitivity_checkpoint(
                         output_dir, iteration, completed[iteration], config_hash_by_idx.get(iteration, "")

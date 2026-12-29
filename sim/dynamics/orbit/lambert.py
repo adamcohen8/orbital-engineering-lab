@@ -41,10 +41,7 @@ def solve_lambert_universal_variable(
     to enumerate elliptic branches for a positive revolution count.
     """
 
-    if isinstance(revolutions, bool) or not isinstance(revolutions, Integral):
-        raise ValueError("Lambert revolutions must be an integer.")
-    if revolutions != 0:
-        raise ValueError("Only zero-revolution Lambert transfers are currently supported.")
+    _validate_zero_revolution_branch(revolutions, short_way)
     tof = float(time_of_flight_s)
     if not np.isfinite(tof) or tof <= 0.0:
         raise ValueError("Lambert time_of_flight_s must be finite and positive.")
@@ -87,12 +84,15 @@ def solve_lambert_universal_variable(
     if not bool(short_way):
         sin_dtheta = -sin_dtheta
     one_minus_cos = 1.0 - cos_dtheta
-    if one_minus_cos <= 1.0e-14 or abs(sin_dtheta) <= 1.0e-14:
+    # The half-angle branch avoids 1 - cos(theta), which may round to zero.
+    if abs(sin_dtheta) <= 1.0e-14:
         raise ValueError("Lambert transfer angle is singular for the current solver.")
     # Nearly parallel endpoints lose precision in both 1-cos(theta)
     # and y. Either orientation needs an accurate transfer parameter.
-    parallel = cos_dtheta > 0.99
-    if parallel:
+    # On long arcs, cancellation near the pole can also spoil flight-time
+    # precision at planetary scales. Use the gap solve for acute endpoint angles.
+    use_half_angle = cos_dtheta > 0.99 or (not short_way and cos_dtheta > 0.0)
+    if use_half_angle:
         half_angle = 0.5 * float(np.arctan2(abs(sin_dtheta), cos_dtheta))
         root1, root2 = np.sqrt(r1_norm), np.sqrt(r2_norm)
         k = 2.0 * root1 * root2 * np.cos(half_angle)
@@ -109,7 +109,7 @@ def solve_lambert_universal_variable(
         s = _stumpff_s(z)
         if c <= 0.0:
             return float("nan"), float("nan"), c, s
-        if parallel and short_way:
+        if use_half_angle and short_way:
             quarter = np.sqrt(abs(z)) / 4.0
             offset = np.sin(quarter) ** 2 if z >= 0.0 else -(np.sinh(quarter) ** 2)
             y = y_floor + 2.0 * k * offset
@@ -124,7 +124,7 @@ def solve_lambert_universal_variable(
     # Long-way solutions can approach the first pole so closely that
     # bisection in z loses the gap itself. Above phase pi, solve for the
     # negative gap directly. Time increases on [-pi, 0), with no extra turn.
-    use_gap = parallel and not short_way and tof >= time_for_z(np.pi**2)[0]
+    use_gap = use_half_angle and not short_way and tof >= time_for_z(np.pi**2)[0]
     if use_gap:
         lower, upper = -np.pi, 0.0
     else:
@@ -247,10 +247,7 @@ def solve_lambert_universal_variable_batch(
     singular candidate cannot corrupt the remaining sweep.
     """
 
-    if isinstance(revolutions, bool) or not isinstance(revolutions, Integral):
-        raise ValueError("Lambert revolutions must be an integer.")
-    if revolutions != 0:
-        raise ValueError("Only zero-revolution Lambert transfers are currently supported.")
+    _validate_zero_revolution_branch(revolutions, short_way)
     first = np.asarray(r1_km, dtype=float).reshape(-1, 3)
     second = np.asarray(r2_km, dtype=float).reshape(-1, 3)
     times = np.asarray(time_of_flight_s, dtype=float).reshape(-1)
@@ -325,6 +322,15 @@ def solve_lambert_universal_variable_batch(
     return tuple(values), tuple(raw_errors)
 
 
+def _validate_zero_revolution_branch(revolutions: int, short_way: bool) -> None:
+    if isinstance(revolutions, bool) or not isinstance(revolutions, Integral):
+        raise ValueError("Lambert revolutions must be an integer.")
+    if revolutions != 0:
+        raise ValueError("Only zero-revolution Lambert transfers are currently supported.")
+    if not isinstance(short_way, (bool, np.bool_)):
+        raise ValueError("short_way must be a boolean.")
+
+
 def _validated_endpoint(value: np.ndarray, name: str) -> np.ndarray:
     try:
         endpoint = np.asarray(value, dtype=float)
@@ -341,13 +347,9 @@ def _validated_endpoint(value: np.ndarray, name: str) -> np.ndarray:
 
 
 def _validated_max_iterations(value: int) -> int:
-    try:
-        iterations = int(value)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise ValueError("Lambert max_iterations must be a positive integer.") from exc
-    if iterations <= 0:
+    if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
         raise ValueError("Lambert max_iterations must be a positive integer.")
-    return iterations
+    return int(value)
 
 
 def _validated_tolerance(value: float) -> float:

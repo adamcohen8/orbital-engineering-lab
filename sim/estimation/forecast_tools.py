@@ -15,6 +15,7 @@ from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.frame_time import epoch_julian_date, tai_minus_utc
+from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.io import read_regular_file_nofollow
 
 from .augmented_dynamics import AugmentedONPDynamics, canonical_digest
@@ -100,7 +101,7 @@ def _ground(row, epoch, frame):
 
 def predict(request):
     """Predict an explicit schedule. The availability time is that of the plan."""
-    _fields(request, "epoch_utc issue_cutoff_s trajectory requests", "include_jacobian")
+    _fields(request, "epoch_utc issue_cutoff_s trajectory requests", "include_jacobian numeric_backend")
     trajectory = request["trajectory"]
     _fields(trajectory, "object_id frame times_s states")
     _id(trajectory["object_id"])
@@ -114,7 +115,7 @@ def predict(request):
     rows = [_ground(row, epoch, frame) for row in request["requests"]]
     model = TrackingMeasurementModel(
         AugmentedONPDynamics(
-            propagator=OrbitPropagator(numeric_backend="python"),
+            propagator=OrbitPropagator(numeric_backend=normalize_numeric_backend(request.get("numeric_backend"))),
             context=OrbitContext(EARTH_MU_KM3_S2, 100.0),
             environment={},
         ),

@@ -58,8 +58,10 @@ def _install_fake_runner(monkeypatch):
         counter["index"] += 1
         output.mkdir(parents=True, exist_ok=True)
         pointer = {"index": counter["index"], "revision": f"revision-{counter['index']:06d}"}
+        report = _report()
+        pointer["result_sha256"] = canonical_digest(report)
         (output / "current.json").write_text(json.dumps(pointer))
-        return _report()
+        return report
 
     monkeypatch.setattr(core, "run_continuous_tracking_od", fake_runner)
     monkeypatch.setattr(core, "source_identity", lambda: {"test": "fixed"})
@@ -108,6 +110,61 @@ def test_issue_preserves_accepted_pointer_when_later_operation_is_rejected(tmp_p
     assert state["current"]["operation"] == "operation-000001"
 
 
+def _edited_issue_problem(monkeypatch):
+    from sim.estimation.weighting import prepare_tracking_groups
+    from sim.pro_tracking_od.continuous import epoch_rows
+
+    def validate(problem):
+        rows, duplicates = core.normalize_rows(problem["measurements"])
+        groups = epoch_rows(rows, independent=True, epoch_covariances={})
+        groups, _, _ = prepare_tracking_groups(groups, problem.get("editing", {}), problem["fit_through_s"])
+        return rows, groups, None, None, duplicates
+
+    monkeypatch.setattr(core, "validate_problem", validate)
+    rows = [
+        dict(measurement_id=str(t), time_s=t, kind="slr", sigma_range_km=0.01, station_id="A")
+        for t in (0, 10, 20, 30)
+    ]
+    return dict(_problem(), fit_through_s=30.0, measurements=rows)
+
+
+@pytest.mark.parametrize("action", ["issue", "append", "revise"])
+def test_early_issue_does_not_journal_or_publish_an_estimator(tmp_path, monkeypatch, action):
+    counter = _install_fake_runner(monkeypatch)
+    ledger = OperationLedger(tmp_path / "ledger")
+    problem = _edited_issue_problem(monkeypatch)
+    monkeypatch.setattr(
+        core, "revise_continuous_tracking_od", lambda p, out, **kw: core.run_continuous_tracking_od(p, out)
+    )
+    if action == "append":
+        # The delta only contains data beyond the fit boundary. The parent
+        # contributes a filter epoch after the requested issue time.
+        monkeypatch.setattr(core, "_estimator_parent", lambda _: {"problem": problem})
+        problem_delta = dict(problem, measurements=[dict(problem["measurements"][0], measurement_id="40", time_s=40)])
+    with pytest.raises(OperationError, match="cannot exceed issue time"):
+        if action == "revise":
+            ledger.revise(problem, parent_sha256="a" * 64, reason="late", policy=POLICY, issued_at_s=10)
+        elif action == "append":
+            ledger.issue(problem_delta, append=True, policy=POLICY, issued_at_s=10)
+        else:
+            ledger.issue(problem, policy=POLICY, issued_at_s=10)
+    assert counter["index"] == -1
+    assert ledger.verify()["pending"] == []
+    assert not ledger.current_path.exists()
+
+
+def test_early_issue_allows_edited_terminal_epoch(tmp_path, monkeypatch):
+    _install_fake_runner(monkeypatch)
+    problem = _edited_issue_problem(monkeypatch)
+    problem["editing"] = {"rules": [
+        {"id": "late", "match": {"measurement_id": "30"}, "action": "predict_only", "reason": "diagnostic"}
+    ]}
+    ledger = OperationLedger(tmp_path / "ledger")
+    result = ledger.issue(problem, policy=POLICY, issued_at_s=20)
+    assert result["operation"] == "operation-000000"
+    assert ledger.verify()["pending"] == []
+
+
 def test_interrupted_operation_is_pending_and_can_resume(tmp_path, monkeypatch):
     counter = _install_fake_runner(monkeypatch)
     ledger = OperationLedger(tmp_path / "ledger")
@@ -153,6 +210,17 @@ def test_forecast_request_is_retained_in_operation_identity(tmp_path, monkeypatc
     request = json.loads((tmp_path / "ledger/operations/operation-000000/request.json").read_text())
     assert request["issued_at_s"] == 20.0
     assert canonical_digest(request["policy"]) == canonical_digest(POLICY)
+
+
+def test_issue_rejects_missing_default_forecast_covariance(tmp_path, monkeypatch):
+    _install_fake_runner(monkeypatch)
+    report = _report()
+    report["holdout"] = [{"time_s": 30.0, "state": [7000.0, 0, 0, 0, 7.5, 0]}]
+    monkeypatch.setitem(globals(), "_report", lambda: report)
+    ledger = OperationLedger(tmp_path / "ledger")
+    with pytest.raises(ValueError, match="ephemeris samples"):
+        ledger.issue(_problem(), policy=POLICY)
+    assert not ledger.issued_path.exists()
 
 
 def test_quality_disposition_does_not_drop_incomplete_or_implicit_forecasts():
@@ -336,3 +404,53 @@ def test_can_issue_flag_cannot_override_nonaccepted_status(tmp_path, monkeypatch
     review = json.loads(review_path.read_text())
     assert review["data"]["quality"]["disposition"] == "degraded"
     assert manifest["engineer_review_sha256"] == review["sha256"]
+
+
+@pytest.mark.parametrize("revision", [False, True])
+def test_invalid_policy_does_not_wedge_the_operations_ledger(tmp_path, monkeypatch, revision):
+    counter = _install_fake_runner(monkeypatch)
+    ledger = OperationLedger(tmp_path / "ledger")
+    with pytest.raises(ValueError, match="max_position_sigma_m"):
+        if revision:
+            ledger.revise(_problem(), policy={}, parent_sha256="0" * 64, reason="late arrival")
+        else:
+            ledger.issue(_problem(), policy={})
+    assert counter["index"] == -1
+    assert ledger.verify()["pending"] == []
+    assert ledger.issue(_problem(), policy=POLICY)["operation"] == "operation-000000"
+
+
+@pytest.mark.parametrize("advance", ["before", "during", "none"])
+def test_replay_requires_the_estimator_revision_recorded_by_the_operation(tmp_path, monkeypatch, advance):
+    _install_fake_runner(monkeypatch)
+    ledger = OperationLedger(tmp_path / "ledger")
+    first = ledger.issue(_problem(), policy=POLICY)
+
+    def interrupt(*args, **kwargs):
+        raise RuntimeError("after estimator commit")
+
+    def append():
+        with pytest.raises(RuntimeError, match="after estimator commit"):
+            ledger.issue(_problem(), append=True, policy=POLICY)
+
+    monkeypatch.setattr(core, "_make_ephemeris", interrupt)
+    replayed = []
+
+    def replay(root, output):
+        if advance == "during":
+            append()
+        current = json.loads((root / "current.json").read_text())
+        replayed.append(current["index"])
+        return {"status": "replay_verified", "result_sha256": current["result_sha256"]}
+
+    monkeypatch.setattr(core, "replay_continuous_tracking_od", replay)
+    if advance == "none":
+        assert ledger.replay(tmp_path / "replay")["operation"] == first["manifest"]
+        assert replayed == [0]
+        return
+    if advance == "before":
+        append()
+    with pytest.raises(OperationError, match="estimator revision"):
+        ledger.replay(tmp_path / "replay")
+    assert replayed == ([] if advance == "before" else [1])
+    assert ledger.verify()["pending"] == ["operation-000001"]

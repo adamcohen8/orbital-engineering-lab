@@ -10,7 +10,7 @@ import math
 import os
 import shutil
 import tempfile
-from bisect import bisect_right
+from bisect import bisect_right, insort
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
@@ -489,7 +489,13 @@ class SpacecraftPowerArtifacts:
     events_csv: Path
 
 
+def _check_history_size(sample_count: int) -> None:
+    if not 2 <= sample_count <= MAX_POWER_SAMPLES:
+        raise SpacecraftPowerError(f"History samples must contain between 2 and {MAX_POWER_SAMPLES} rows.")
+
+
 def power_history_to_dict(history: AnalysisHistory) -> dict[str, Any]:
+    _check_history_size(len(history.times_s))
     return trajectory_history_to_mapping(history, schema_version=SPACECRAFT_POWER_HISTORY_SCHEMA)
 
 
@@ -497,9 +503,7 @@ def power_history_from_mapping(value: Mapping[str, Any]) -> AnalysisHistory:
     try:
         if not isinstance(value, Mapping):
             raise ValueError("spacecraft-power history must be an object")
-        sample_count = len(value.get("samples", ()))
-        if not 2 <= sample_count <= MAX_POWER_SAMPLES:
-            raise ValueError(f"History samples must contain between 2 and {MAX_POWER_SAMPLES} rows.")
+        _check_history_size(len(value.get("samples", ())))
         return trajectory_history_from_mapping(value, error_type=SpacecraftPowerError)
     except (TypeError, ValueError) as exc:
         raise SpacecraftPowerError(f"Invalid spacecraft-power history: {exc}") from exc
@@ -521,6 +525,7 @@ def validate_spacecraft_power_inputs(
 
     parsed = problem if isinstance(problem, SpacecraftPowerProblem) else SpacecraftPowerProblem.from_mapping(problem)
     normalized_history = history if isinstance(history, AnalysisHistory) else power_history_from_mapping(history)
+    _check_history_size(len(normalized_history.times_s))
     if normalized_history.object_id != parsed.asset_id:
         raise SpacecraftPowerError("Power problem asset_id does not match the supplied history.")
     if abs(normalized_history.initial_jd_utc - parsed.epoch_jd_utc) > 1.0e-12:
@@ -589,6 +594,31 @@ class _PowerGeometryEvaluator:
                 running += delta
                 times.append(time_s)
                 loads.append(running)
+            self.activity_times = tuple(times)
+            self.activity_loads = tuple(loads)
+        elif (
+            len(problem.activities) > 32
+            and self.cache is not None
+            and type(problem) is SpacecraftPowerProblem
+            and all(type(item) is PowerActivity for item in problem.activities)
+        ):
+            # Fractional or wide-range loads cannot use signed updates.
+            # Re-sum only at boundaries, in the exact original index order.
+            # Include starts and exclude ends before storing the new load.
+            changes: dict[float, list[int]] = {}
+            for index, activity in enumerate(problem.activities):
+                changes.setdefault(activity.start_s, []).append(index)
+                changes.setdefault(activity.end_s, []).append(index)
+            active: list[int] = []
+            times = sorted(changes)
+            loads = []
+            for time_s in times:
+                for index in changes[time_s]:
+                    if problem.activities[index].start_s == time_s:
+                        insort(active, index)
+                    else:
+                        active.remove(index)
+                loads.append(sum(activity_loads[index] for index in active))
             self.activity_times = tuple(times)
             self.activity_loads = tuple(loads)
 
@@ -835,7 +865,9 @@ def _transition_probes(
 ) -> list[float]:
     """Find sampled and interior-extremum probes that expose whole sub-step shadow phases."""
 
-    probes = [left + (right - left) * index / 4.0 for index in range(5)]
+    # Reconstructing the right endpoint can round outside the retained history.
+    probes = [left, *(left + (right - left) * index / 4.0 for index in (1, 2, 3)), right]
+
     def metric(time_s: float) -> float:
         return _transition_metric(problem, history, time_s, boundary, geometry_evaluator)
 
@@ -929,6 +961,24 @@ def _illumination_intervals(
     )
 
 
+@dataclass
+class _EnergySum:
+    """Sum in joules with Kahan compensation. Convert only the totals to Wh."""
+
+    joules: float = 0.0
+    correction_j: float = 0.0
+
+    def add(self, delta_j: float) -> None:
+        adjusted = delta_j - self.correction_j
+        updated = self.joules + adjusted
+        self.correction_j = (updated - self.joules) - adjusted
+        self.joules = updated
+
+    @property
+    def wh(self) -> float:
+        return self.joules / 3600.0
+
+
 def assess_spacecraft_power(
     problem: SpacecraftPowerProblem | Mapping[str, Any],
     history: AnalysisHistory | Mapping[str, Any],
@@ -958,13 +1008,19 @@ def assess_spacecraft_power(
     maximum_energy = battery.maximum_soc_fraction * battery.capacity_wh
     stored = battery.initial_soc_fraction * battery.capacity_wh
     initial_energy = stored
-    cumulative_generated = 0.0
-    cumulative_load = 0.0
-    cumulative_served = 0.0
-    cumulative_unmet = 0.0
-    cumulative_curtailed = 0.0
-    charged_stored = 0.0
-    discharged_stored = 0.0
+    # Keep joules until reporting. Per-step hour conversion can shift an
+    # exactly sized battery across the absolute unmet-energy threshold.
+    maximum_j = maximum_energy * 3600.0
+    minimum_j = minimum_energy * 3600.0
+    storage = _EnergySum(stored * 3600.0)
+    cumulative_generated = _EnergySum()
+    cumulative_load = _EnergySum()
+    cumulative_served = _EnergySum()
+    cumulative_unmet = _EnergySum()
+    shortfall: tuple[PowerEvent, _EnergySum] | None = None
+    cumulative_curtailed = _EnergySum()
+    charged_stored = _EnergySum()
+    discharged_stored = _EnergySum()
     minimum_soc = stored / battery.capacity_wh
     maximum_soc = minimum_soc
     events: list[PowerEvent] = []
@@ -989,7 +1045,7 @@ def assess_spacecraft_power(
     ]
     for left, right in zip(times, times[1:]):
         midpoint = 0.5 * (left + right)
-        dt_hours = (right - left) / 3600.0
+        dt_s = right - left
         left_values = _instantaneous(parsed, normalized_history, left, geometry_evaluator)
         middle_values = _instantaneous(parsed, normalized_history, midpoint, geometry_evaluator)
         right_values = _instantaneous(parsed, normalized_history, right, geometry_evaluator)
@@ -1001,25 +1057,28 @@ def assess_spacecraft_power(
         else:
             generation_w = (left_values[2] + 4.0 * middle_values[2] + right_values[2]) / 6.0
         load_w = middle_values[3]
-        generated_wh = generation_w * dt_hours
-        load_wh = load_w * dt_hours
-        cumulative_generated += generated_wh
-        cumulative_load += load_wh
+        cumulative_generated.add(generation_w * dt_s)
+        cumulative_load.add(load_w * dt_s)
         before = stored
-        direct_power_w = min(generation_w, load_w)
-        direct_wh = direct_power_w * dt_hours
-        served_wh = direct_wh
-        curtailed_wh = 0.0
-        unmet_wh = 0.0
+        served_j = min(generation_w, load_w) * dt_s
+        curtailed_j = 0.0
+        unmet_j = 0.0
         if generation_w >= load_w:
             surplus_w = generation_w - load_w
             charge_power_w = min(surplus_w, battery.maximum_charge_power_w)
-            possible_stored_wh = charge_power_w * battery.charge_efficiency * dt_hours
-            actual_stored_wh = min(possible_stored_wh, max(0.0, maximum_energy - stored))
-            stored = min(maximum_energy, stored + actual_stored_wh)
-            charged_stored += actual_stored_wh
-            charge_input_wh = actual_stored_wh / battery.charge_efficiency
-            curtailed_wh = max(0.0, surplus_w * dt_hours - charge_input_wh)
+            possible_stored_j = charge_power_w * battery.charge_efficiency * dt_s
+            room_j = max(0.0, (maximum_j - storage.joules) + storage.correction_j)
+            actual_stored_j = min(possible_stored_j, room_j)
+            storage.add(actual_stored_j)
+            if actual_stored_j == room_j or storage.joules > maximum_j:
+                # A physical limit fixes the exact state and clears pending roundoff.
+                storage = _EnergySum(maximum_j)
+                stored = maximum_energy
+            else:
+                stored = max(before, min(maximum_energy, storage.wh))
+            charged_stored.add(actual_stored_j)
+            charge_input_j = actual_stored_j / battery.charge_efficiency
+            curtailed_j = max(0.0, surplus_w * dt_s - charge_input_j)
             if before < maximum_energy - 1.0e-12 and stored >= maximum_energy - 1.0e-12:
                 rate = charge_power_w * battery.charge_efficiency
                 event_time = right if rate <= 0.0 else min(right, left + 3600.0 * (maximum_energy - before) / rate)
@@ -1032,13 +1091,19 @@ def assess_spacecraft_power(
         else:
             deficit_w = load_w - generation_w
             discharge_bus_power_w = min(deficit_w, battery.maximum_discharge_power_w)
-            available_bus_wh = max(0.0, stored - minimum_energy) * battery.discharge_efficiency
-            delivered_bus_wh = min(discharge_bus_power_w * dt_hours, available_bus_wh)
-            removed_stored_wh = delivered_bus_wh / battery.discharge_efficiency
-            stored = max(minimum_energy, stored - removed_stored_wh)
-            discharged_stored += removed_stored_wh
-            served_wh += delivered_bus_wh
-            unmet_wh = max(0.0, deficit_w * dt_hours - delivered_bus_wh)
+            available_j = max(0.0, (storage.joules - minimum_j) - storage.correction_j)
+            available_bus_j = available_j * battery.discharge_efficiency
+            delivered_j = min(discharge_bus_power_w * dt_s, available_bus_j)
+            removed_j = delivered_j / battery.discharge_efficiency
+            storage.add(-removed_j)
+            if delivered_j == available_bus_j or storage.joules < minimum_j:
+                storage = _EnergySum(minimum_j)
+                stored = minimum_energy
+            else:
+                stored = min(before, max(minimum_energy, storage.wh))
+            discharged_stored.add(removed_j)
+            served_j += delivered_j
+            unmet_j = max(0.0, deficit_w * dt_s - delivered_j)
             if before > minimum_energy + 1.0e-12 and stored <= minimum_energy + 1.0e-12:
                 rate = discharge_bus_power_w / battery.discharge_efficiency
                 event_time = right if rate <= 0.0 else min(right, left + 3600.0 * (before - minimum_energy) / rate)
@@ -1048,26 +1113,36 @@ def assess_spacecraft_power(
                         "reserve_reached", "integrated", left, right, left, right, 0,
                     )
                 )
-            if unmet_wh > 1.0e-12 and cumulative_unmet <= 1.0e-12:
-                immediate_shortfall = deficit_w > battery.maximum_discharge_power_w + 1.0e-12
+            if unmet_j > 0.0:
+                immediate_shortfall = deficit_w > discharge_bus_power_w
                 if immediate_shortfall or before <= minimum_energy + 1.0e-12:
                     unmet_start_s = left
                 else:
-                    discharge_bus_power_w = min(deficit_w, battery.maximum_discharge_power_w)
                     stored_rate_wh_per_hour = discharge_bus_power_w / battery.discharge_efficiency
                     unmet_start_s = min(
                         right,
                         left + 3600.0 * (before - minimum_energy) / stored_rate_wh_per_hour,
                     )
-                events.append(
-                    PowerEvent(
+                # A lower demand can restore service at the left boundary
+                # even if the battery reaches reserve later in this interval.
+                if shortfall is None or unmet_start_s > left:
+                    onset = PowerEvent(
                         -1, unmet_start_s, "unmet_load_start", "served", "unmet",
                         "integrated", left, right, left, right, 0,
                     )
-                )
-        cumulative_served += served_wh
-        cumulative_unmet += unmet_wh
-        cumulative_curtailed += curtailed_wh
+                    shortfall = (onset, _EnergySum())
+                # Apply the event threshold once per uninterrupted outage.
+                # Retain its original onset bracket even on very fine grids.
+                onset, energy = shortfall
+                if energy.wh <= 1.0e-12:
+                    energy.add(unmet_j)
+                    if energy.wh > 1.0e-12:
+                        events.append(onset)
+        if unmet_j == 0.0:
+            shortfall = None
+        cumulative_served.add(served_j)
+        cumulative_unmet.add(unmet_j)
+        cumulative_curtailed.add(curtailed_j)
         soc = stored / battery.capacity_wh
         minimum_soc = min(minimum_soc, soc)
         maximum_soc = max(maximum_soc, soc)
@@ -1082,11 +1157,11 @@ def assess_spacecraft_power(
                 load_power_w=end_values[3],
                 battery_energy_wh=stored,
                 battery_soc_fraction=soc,
-                cumulative_generated_wh=cumulative_generated,
-                cumulative_load_wh=cumulative_load,
-                cumulative_served_load_wh=cumulative_served,
-                cumulative_unmet_load_wh=cumulative_unmet,
-                cumulative_curtailed_wh=cumulative_curtailed,
+                cumulative_generated_wh=cumulative_generated.wh,
+                cumulative_load_wh=cumulative_load.wh,
+                cumulative_served_load_wh=cumulative_served.wh,
+                cumulative_unmet_load_wh=cumulative_unmet.wh,
+                cumulative_curtailed_wh=cumulative_curtailed.wh,
             )
         )
 
@@ -1116,11 +1191,11 @@ def assess_spacecraft_power(
     history_payload = power_history_to_dict(normalized_history)
     history_hash = _digest(history_payload)
     problem_hash = _digest(parsed.to_dict())
-    battery_residual = initial_energy + charged_stored - discharged_stored - stored
-    bus_residual = cumulative_generated + discharged_stored * battery.discharge_efficiency - cumulative_served
-    bus_residual -= charged_stored / battery.charge_efficiency + cumulative_curtailed
-    load_residual = cumulative_load - cumulative_served - cumulative_unmet
-    feasible = cumulative_unmet <= 1.0e-9
+    battery_residual = initial_energy + charged_stored.wh - discharged_stored.wh - stored
+    bus_residual = cumulative_generated.wh + discharged_stored.wh * battery.discharge_efficiency - cumulative_served.wh
+    bus_residual -= charged_stored.wh / battery.charge_efficiency + cumulative_curtailed.wh
+    load_residual = cumulative_load.wh - cumulative_served.wh - cumulative_unmet.wh
+    feasible = cumulative_unmet.wh <= 1.0e-9
     result_hash = _digest(
         {
             "problem_sha256": problem_hash,
@@ -1144,13 +1219,13 @@ def assess_spacecraft_power(
         "illumination_interval_count": len(intervals),
         "event_count": len(ordered_events),
         "totals": {
-            "generated_energy_wh": cumulative_generated,
-            "load_energy_wh": cumulative_load,
-            "served_load_energy_wh": cumulative_served,
-            "unmet_load_energy_wh": cumulative_unmet,
-            "curtailed_energy_wh": cumulative_curtailed,
-            "charged_battery_energy_wh": charged_stored,
-            "discharged_battery_energy_wh": discharged_stored,
+            "generated_energy_wh": cumulative_generated.wh,
+            "load_energy_wh": cumulative_load.wh,
+            "served_load_energy_wh": cumulative_served.wh,
+            "unmet_load_energy_wh": cumulative_unmet.wh,
+            "curtailed_energy_wh": cumulative_curtailed.wh,
+            "charged_battery_energy_wh": charged_stored.wh,
+            "discharged_battery_energy_wh": discharged_stored.wh,
         },
         "battery": {
             "initial_energy_wh": initial_energy,
@@ -1254,9 +1329,18 @@ def write_spacecraft_power_artifacts(
 ) -> SpacecraftPowerArtifacts:
     """Atomically write one exact, replayable spacecraft-power evidence directory."""
 
-    supplied_history_hash = _digest(power_history_to_dict(history))
+    history_payload = power_history_to_dict(history)
+    supplied_history_hash = _digest(history_payload)
     if supplied_history_hash != result.history_semantic_sha256:
         raise SpacecraftPowerError("Artifact history does not match the assessed spacecraft-power result.")
+
+    # A custom evaluator can supply states between retained samples that
+    # the portable Hermite/SLERP history cannot reproduce. Preserve custom
+    # in-memory assessments, but never promote such a result as replayable.
+    if type(history) is not AnalysisHistory or history.evaluator_at_time is not None:
+        replay = assess_spacecraft_power(result.problem, power_history_from_mapping(history_payload))
+        if replay != result:
+            raise SpacecraftPowerError("Custom history result cannot be replayed from retained samples.")
 
     destination_input = Path(output_dir).expanduser()
     if destination_input.is_symlink():
@@ -1269,7 +1353,7 @@ def write_spacecraft_power_artifacts(
     try:
         files = {
             "normalized_problem.json": _json_bytes(result.problem.to_dict()),
-            "normalized_history.json": _json_bytes(power_history_to_dict(history)),
+            "normalized_history.json": _json_bytes(history_payload),
             "spacecraft_power_summary.json": _json_bytes(result.summary),
             "spacecraft_power_timeseries.csv": _csv_bytes(
                 result.samples, tuple(PowerSample.__dataclass_fields__)

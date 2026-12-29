@@ -104,7 +104,7 @@ def _propagate_passive(
     *,
     origin_s: float | None = None,
 ) -> np.ndarray:
-    dynamics = RelativeLinearDynamics.hcw(mean_motion_rad_s, numeric_backend="python")
+    dynamics = RelativeLinearDynamics.hcw(mean_motion_rad_s)
     origin = float(times[0]) if origin_s is None else _number(origin_s, "origin_s")
     if np.any(times < origin):
         raise ValueError("Forecast precedes its state epoch")
@@ -161,7 +161,7 @@ def _propagate_events(
     origin_s: float | None = None,
 ) -> np.ndarray:
     """Propagate a relative state through declared instantaneous impulses."""
-    dynamics = RelativeLinearDynamics.hcw(mean_motion_rad_s, numeric_backend="python")
+    dynamics = RelativeLinearDynamics.hcw(mean_motion_rad_s)
     origin = float(times[0]) if origin_s is None else _number(origin_s, "origin_s")
     if np.any(times < origin):
         raise ValueError("Forecast precedes its state epoch")
@@ -213,7 +213,7 @@ def _feedback(
     from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
     from sim.utils.frames import ric_rect_to_curv
 
-    dynamics = RelativeLinearDynamics.hcw(mean_motion_rad_s, numeric_backend="python")
+    dynamics = RelativeLinearDynamics.hcw(mean_motion_rad_s)
     radius = (EARTH_MU_KM3_S2 / mean_motion_rad_s**2) ** (1.0 / 3.0)
     chief = np.array([radius, 0.0, 0.0, 0.0, mean_motion_rad_s * radius, 0.0])
     controller = HCWPDController(max_accel_km_s2=max_accel_km_s2, mean_motion_rad_s=mean_motion_rad_s)
@@ -688,7 +688,7 @@ def attribute_event(
     tail = _number(min_upper_tail, "min_upper_tail")
     if margin <= 0 or not 0 < tail < 1:
         raise ValueError("Require positive margin and an upper-tail probability between zero and one")
-    transition = RelativeLinearDynamics.hcw(n, numeric_backend="python").state_transition_matrix(dt)
+    transition = RelativeLinearDynamics.hcw(n).state_transition_matrix(dt)
     if not isinstance(event, Mapping):
         raise ValueError("Expected a formation event")
     individual = "chief_delta_v_ric" in event or "deputy_delta_v_ric" in event

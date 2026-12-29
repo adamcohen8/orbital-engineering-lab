@@ -192,3 +192,23 @@ def test_scale_only_postfit_increments_and_keep_legacy_identity():
     calibrated = SlrPooledCovariance.from_mapping(dict(old.to_mapping(), forecast_process_multiplier=0.1))
     assert calibrated.digest != old.digest
     assert SlrPooledCovariance.from_mapping(calibrated.to_mapping()) == calibrated
+
+
+def test_pooled_replay_preserves_old_station_policy_and_rejects_wheel_drift():
+    from sim.pro_slr_od.pooled_forecast import PooledSlrOdError, _replay_backend
+
+    model = {"force": {"numeric_backend": "python"}, "measurement": {}}
+    assert _replay_backend({"equation_model": model}) == ("python", True)
+    from sim.numeric_backend import DEFAULT_RUST, orbit_binary_identity, stage_receipt
+
+    stage = stage_receipt("pooled_slr.orbit", None, "rust", [], binary=orbit_binary_identity())
+    model["force"] = {"numeric_backend": "rust", "numeric_stage": stage}
+    model["measurement"]["station_epoch"] = "jd_plus_seconds.v1"
+    assert _replay_backend({"equation_model": model})[0] is DEFAULT_RUST
+    for invalid in ({}, {"measurement": []}, {**model, "force": {"numeric_backend": "rust"}},
+                    {**model, "force": {**model["force"], "numeric_stage": dict(stage, requested="python")}}):
+        with pytest.raises(PooledSlrOdError, match="implementation"):
+            _replay_backend({"equation_model": invalid})
+    stage["binary"] = {}
+    with pytest.raises(PooledSlrOdError, match="implementation"):
+        _replay_backend({"equation_model": model})

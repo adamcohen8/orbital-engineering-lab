@@ -218,6 +218,14 @@ def test_clock_file(tmp_path):
         read_rinex_clocks(file, time_system="GPS")
 
 
+def test_normalized_gnss_clock_flag_must_be_boolean():
+    rows, product, orbit, _ = fixture(("G",))
+    for row in rows:
+        row["receiver_clock_applied"] = "false"
+    with pytest.raises(ValueError, match="receiver_clock_applied"):
+        recover(rows, product, orbit, rotation, fit_count=13)
+
+
 def test_uncorrected_clock_step_moves_receiver_at_physical_reception():
     rows, product, orbit, truth = fixture(("G",), clock_step=True)
     for i, row in enumerate(rows):

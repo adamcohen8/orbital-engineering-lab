@@ -1,0 +1,32 @@
+{
+  "id": "decision:propagator-boundary-v1",
+  "revision": 1,
+  "state": "active",
+  "scope": "OEL propagator terminology",
+  "effective_from": "1.9.0",
+  "owner": "OEL engineering maintainers",
+  "supersedes": [],
+  "facts": {
+    "ogp_product_name": "OEL General Propagator",
+    "onp_product_name": "OEL Numerical Propagator",
+    "ogp_catalog_family": "TLE and mean-element general-perturbations products",
+    "onp_numerical_family": "configurable two-body and special-perturbation studies",
+    "hpop_role": "external reference or validation comparison, or legacy command name"
+  },
+  "aliases": [
+    "OGP",
+    "OGP-SGP4",
+    "OGP-SDP4",
+    "ONP",
+    "HPOP"
+  ],
+  "summary": "Use OGP for catalog-style TLE or mean-element general-perturbations products and ONP for configurable numerical propagation studies. Reserve HPOP for external reference or validation comparisons and legacy command names.",
+  "sources": [
+    "AGENTS.md",
+    "docs/runtime-architecture.md",
+    "docs/knowledge-graph.md"
+  ],
+  "rules": [
+    "KG006"
+  ]
+}

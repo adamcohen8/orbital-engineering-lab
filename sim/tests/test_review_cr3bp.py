@@ -60,7 +60,10 @@ def test_movie_timing_and_contact_sheet(workspace):
     assert receipt["movie_qa"]["automated_status"] == "passed"
 
 
-@pytest.mark.parametrize("field,value", [("state_frame", "eci"), ("propagator_name", "sun_earth CR3BP")])
+@pytest.mark.parametrize(
+    "field,value",
+    [("state_frame", "eci"), ("propagator_name", "sun_earth CR3BP"), ("propagator_name", " CR3BP")],
+)
 def test_reject_wrong_frame_or_system(workspace, field, value):
     with sqlite3.connect(workspace.db_path) as conn:
         table = "object_state_frame" if field == "state_frame" else "object_propagation"

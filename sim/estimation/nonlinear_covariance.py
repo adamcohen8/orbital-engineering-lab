@@ -31,6 +31,7 @@ from sim.dynamics.orbit.cr3bp import (
 )
 
 from .covariance import correlation_from_covariance, validate_covariance
+from .orbit_ukf import _load_rust_estimation_backend, _recombine_sigma_points, _symmetric_sigma_points
 
 
 class ForecastDynamics(Protocol):
@@ -134,7 +135,7 @@ class OELCR3BPForecastModel:
     integrator: str = "dopri5"
     adaptive_atol: float = 1.0e-11
     adaptive_rtol: float = 1.0e-11
-    numeric_backend: str = "python"
+    numeric_backend: str = "rust"
 
     def __post_init__(self) -> None:
         duration = _finite(self.duration_s, "duration_s")
@@ -363,26 +364,32 @@ def forecast_stm(
     )
 
 
-def _sigma_points(state: np.ndarray, covariance: np.ndarray, alpha: float, beta: float, kappa: float):
+def _sigma_points(
+    state: np.ndarray, covariance: np.ndarray, alpha: float, beta: float, kappa: float, *, numeric_backend="python"
+):
     dimension = state.size
     alpha, beta, kappa = _finite(alpha, "alpha"), _finite(beta, "beta"), _finite(kappa, "kappa")
     if alpha <= 0.0 or beta < 0.0 or dimension + kappa <= 0.0:
         raise ValueError("invalid scaled unscented parameters")
     lam = alpha * alpha * (dimension + kappa) - dimension
     scale = dimension + lam
+    if not np.isfinite(scale) or scale <= 0.0:
+        raise ValueError("invalid scaled unscented parameters")
+    if numeric_backend == "rust":
+        return _load_rust_estimation_backend().ukf_sigma_points(
+            state, covariance, alpha=alpha, beta=beta, kappa=kappa
+        )
     matrix = covariance * scale
     try:
         root = np.linalg.cholesky(matrix)
     except np.linalg.LinAlgError as exc:
         raise ValueError("UKF sigma-point covariance is not positive definite") from exc
-    points = [state.copy()]
-    for axis in range(dimension):
-        points.extend((state + root[:, axis], state - root[:, axis]))
+    points = _symmetric_sigma_points(state, root.T)
     mean_weights = np.full(2 * dimension + 1, 1.0 / (2.0 * scale))
     covariance_weights = mean_weights.copy()
     mean_weights[0] = lam / scale
     covariance_weights[0] = mean_weights[0] + 1.0 - alpha * alpha + beta
-    return np.asarray(points), mean_weights, covariance_weights
+    return points, mean_weights, covariance_weights
 
 
 def forecast_unscented(
@@ -405,7 +412,8 @@ def forecast_unscented(
     if policy not in {"raise", "record"}:
         raise ValueError("failure_policy must be 'raise' or 'record'")
     process = _process_covariance(process_noise, len(times))
-    points, mean_weights, covariance_weights = _sigma_points(x0, p0, alpha, beta, kappa)
+    backend = getattr(model, "numeric_backend", "python")
+    points, mean_weights, covariance_weights = _sigma_points(x0, p0, alpha, beta, kappa, numeric_backend=backend)
     nominal = np.full((len(times), 6), np.nan)
     means = np.full_like(nominal, np.nan)
     covariances = np.full((len(times), 6, 6), np.nan)
@@ -415,10 +423,14 @@ def forecast_unscented(
         try:
             nominal_state = _state(model.propagate(x0, 0.0, float(time)), "UT nominal state")
             propagated = np.asarray([_state(model.propagate(point, 0.0, float(time)), "UT sigma state") for point in points])
-            mean = np.sum(mean_weights[:, None] * propagated, axis=0)
-            covariance = process[index].copy()
-            for weight, sample in zip(covariance_weights, propagated, strict=True):
-                covariance += float(weight) * np.outer(sample - mean, sample - mean)
+            if time == 0.0 and np.array_equal(propagated, points):
+                # No evolution. Do not reconstruct the prior from rounded
+                # displacements, but retain any explicit per-epoch noise.
+                mean, covariance = x0, p0 + process[index]
+            else:
+                mean, covariance = _recombine_sigma_points(
+                    propagated, mean_weights, covariance_weights, process[index], numeric_backend=backend
+                )
             covariance = _symmetrize_covariance(covariance)
             validate_covariance(covariance, 6, name="UT forecast covariance")
             nominal[index], means[index], covariances[index] = nominal_state, mean, covariance

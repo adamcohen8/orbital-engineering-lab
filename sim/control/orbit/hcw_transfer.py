@@ -85,6 +85,25 @@ def solve_linear_position_rendezvous(
     transfer_time_s: float,
     singularity_tol: float = 1e-10,
 ) -> HCWPositionTransferSolution:
+    return _solve_linear_position_transfer(
+        initial_rel_state_ric,
+        target_delta_v_ric_km_s,
+        dynamics,
+        transfer_time_s,
+        singularity_tol=singularity_tol,
+        arrival_position_ric_km=None,
+    )
+
+
+def _solve_linear_position_transfer(
+    initial_rel_state_ric: np.ndarray,
+    target_delta_v_ric_km_s: np.ndarray,
+    dynamics: RelativeLinearDynamics,
+    transfer_time_s: float,
+    *,
+    arrival_position_ric_km: np.ndarray | None,
+    singularity_tol: float = 1e-10,
+) -> HCWPositionTransferSolution:
     x0 = np.asarray(initial_rel_state_ric, dtype=float).reshape(6)
     dv_target = np.asarray(target_delta_v_ric_km_s, dtype=float).reshape(3)
     if transfer_time_s <= 0.0:
@@ -99,7 +118,10 @@ def solve_linear_position_rendezvous(
         raise ValueError(
             "Transfer time is near a linear-relative-dynamics singularity; choose a time with invertible Phi_rv."
         )
-    required_postburn_velocity = np.linalg.solve(phi_rv, -(phi_rr @ x_post_target[:3]))
+    rhs = -(phi_rr @ x_post_target[:3])
+    if arrival_position_ric_km is not None:
+        rhs += arrival_position_ric_km
+    required_postburn_velocity = np.linalg.solve(phi_rv, rhs)
     required_delta_v = required_postburn_velocity - x_post_target[3:]
     x_post_chaser = np.hstack((x_post_target[:3], required_postburn_velocity))
     return HCWPositionTransferSolution(
@@ -109,6 +131,22 @@ def solve_linear_position_rendezvous(
         required_post_chaser_rel_velocity_ric_km_s=required_postburn_velocity,
         required_delta_v_ric_km_s=required_delta_v,
         rendezvous_state_ric=dynamics.propagate(x_post_chaser, transfer_time_s),
+    )
+
+
+def _solve_hcw_waypoint_transfer(
+    initial_rel_state_ric: np.ndarray,
+    mean_motion_rad_s: float,
+    transfer_time_s: float,
+    arrival_position_ric_km: np.ndarray,
+) -> HCWPositionTransferSolution:
+    """Target a fixed RIC waypoint with no independent target impulse."""
+    return _solve_linear_position_transfer(
+        initial_rel_state_ric,
+        np.zeros(3),
+        RelativeLinearDynamics.hcw(mean_motion_rad_s),
+        transfer_time_s,
+        arrival_position_ric_km=arrival_position_ric_km,
     )
 
 

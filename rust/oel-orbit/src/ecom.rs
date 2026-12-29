@@ -33,12 +33,18 @@ pub fn acceleration(state: [f64; 6], sun: [f64; 3], c: [f64; 7]) -> Result<[f64;
     let d = unit(delta)?;
     let radial = unit(r)?;
     let n = unit(cross(r, v))?;
+    let shadow = crate::force_plan::spherical_conical_shadow(
+        r, delta, rn, distance, crate::EARTH_RADIUS_KM, 695700.,
+    );
+    // In full umbra the force is zero even on the axis where D × R vanishes.
+    if rn > crate::EARTH_RADIUS_KM && shadow == 0.0 {
+        return Ok([0.0; 3]);
+    }
     let y = unit(cross(d, radial))?;
     let b = cross(d, y);
     let projected = unit(std::array::from_fn(|i| d[i] - dot(d, n) * n[i]))?;
     let cs = dot(radial, projected);
     let sn = dot(radial, cross(n, projected));
-    let shadow = crate::force_plan::spherical_conical_shadow(r, delta, rn, distance, 6378.137, 695700.);
     let scale = (149597870.7 / distance).powi(2) * shadow;
     Ok(std::array::from_fn(|i| {
         scale

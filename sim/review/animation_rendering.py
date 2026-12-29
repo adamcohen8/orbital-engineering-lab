@@ -23,12 +23,13 @@ from sim.plotting.animation_quality import (
 from sim.plotting.style import artifact_metadata, oel_plot_context
 from sim.review.animation_planning import (
     ReviewAnimationSpec,
+    _atmospheric_burn_arrays,
     _finite_atmospheric_sample,
     _finite_ric_sample,
     review_animation_frame_plan,
 )
 from sim.review.animation_recipes import ReviewAnimationRecipe
-from sim.review.plotting import _lexical_relative_path, _logical_artifact_path
+from sim.review.plotting import _lexical_relative_path, _logical_artifact_path, _relative_pair_label
 from sim.review.workspace import ReviewQueryResult, ReviewWorkspace
 from sim.runtime_environment import configure_headless_runtime
 from sim.utils.figure_size import cap_figsize
@@ -350,6 +351,8 @@ def _render_atmospheric_pass_artifact(
     if times.size < 2:
         raise ValueError("Atmospheric-pass evidence requires two distinct state times.")
     frame_indices = np.asarray(frame_plan["source_frame_indices"], dtype=int)
+    decimal_places = animation_time_decimal_places(frame_times)
+    time_width = fixed_time_text_width(frame_times, decimal_places=decimal_places)
     # One orbital-plane basis makes the small plane rotation visible while
     # preserving the ECI state in the source evidence.
     r = states["position"]
@@ -469,8 +472,10 @@ def _render_atmospheric_pass_artifact(
             drag_line.set_data([center[0], center[0] + drag[0] * pos_scale * 1.7],
                                 [center[1], center[1] + drag[1] * pos_scale * 1.7])
             if burn[j]:
-                plume_line.set_data([center[0] - nose[0] * pos_scale, center[0] - nose[0] * pos_scale * 2.8],
-                                     [center[1] - nose[1] * pos_scale, center[1] - nose[1] * pos_scale * 2.8])
+                nozzle = center - nose * pos_scale
+                exhaust = _project_exhaust(states["force_eci_n"][j], nose, x_basis, y_basis)
+                tip = nozzle + exhaust * pos_scale * 1.8
+                plume_line.set_data([nozzle[0], tip[0]], [nozzle[1], tip[1]])
             else:
                 plume_line.set_data([], [])
             alt_cursor.set_data([time_now], [altitude[j]])
@@ -481,8 +486,9 @@ def _render_atmospheric_pass_artifact(
             mass_text = "n/a" if not np.isfinite(mass[j]) else f"{mass[j]:,.2f} kg"
             heat_text = "n/a" if not np.isfinite(heating[j]) else f"{heating[j] / 1000.0:,.2f} kW/m²"
             engine_text = ("ON" if burn[j] else "OFF") if burn_known[j] else "n/a"
+            time_value = format_animation_time(time_now, decimal_places=decimal_places, width=time_width)
             state_text.set_text(
-                f"t + {time_now:,.1f} s    ALT {altitude[j]:,.2f} km    Δplane {plane_change[j]:.3f}°    "
+                f"t + {time_value} s    ALT {altitude[j]:,.2f} km    Δplane {plane_change[j]:.3f}°    "
                 f"e {eccentricity[j]:.6f}    q̇ {heat_text}    "
                 f"T {temp_text}    m {mass_text}    ENGINE {engine_text}"
             )
@@ -570,6 +576,8 @@ def _atmospheric_state_arrays(rows: list[dict[str, Any]]) -> dict[str, np.ndarra
     def arr(name: str, default: Any = np.nan) -> np.ndarray:
         return np.asarray([row.get(name, default) if row.get(name, default) is not None else default for row in rows], dtype=float)
 
+    burn, force = _atmospheric_burn_arrays(rows)
+
     return {
         "time_s": arr("time_s"),
         "position": np.asarray([[float(row["pos_x_eci_km"]), float(row["pos_y_eci_km"]), float(row["pos_z_eci_km"])] for row in rows]),
@@ -580,7 +588,8 @@ def _atmospheric_state_arrays(rows: list[dict[str, Any]]) -> dict[str, np.ndarra
         "dynamic_pressure_pa": arr("dynamic_pressure_pa"),
         "temperature_k": arr("temperature_k", np.nan),
         "mass_kg": arr("mass_kg", np.nan),
-        "burn_active": arr("burn_active"),
+        "burn_active": burn,
+        "force_eci_n": force,
         "altitude_km": arr("altitude_km", np.nan),
         "eccentricity": arr("eccentricity", np.nan),
         "plane_change_deg": arr("plane_change_deg", np.nan),
@@ -614,6 +623,15 @@ def _series_limits(values: np.ndarray, *, minimum_span: float) -> tuple[float, f
     center = 0.5 * (low + high)
     half = max(0.5 * (high - low) * 1.18, 0.5 * minimum_span)
     return center - half, center + half
+
+
+def _project_exhaust(
+    force: np.ndarray, nose: np.ndarray, x_basis: np.ndarray, y_basis: np.ndarray,
+) -> np.ndarray:
+    if not np.isfinite(force).all():
+        # Keep the body-axis symbol for flag-only review histories.
+        return -nose
+    return -np.array([force @ x_basis, force @ y_basis]) / max(float(np.linalg.norm(force)), 1.0e-12)
 
 
 def _project_body_vectors(states: dict[str, np.ndarray], index: int, x_basis: np.ndarray, y_basis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -728,7 +746,8 @@ def _group_ric_evidence(result: ReviewQueryResult) -> dict[str, np.ndarray]:
         sample = _finite_ric_sample(row)
         if sample is None:
             continue
-        grouped.setdefault(str(row.get("pair_id") or "relative trajectory"), []).append(sample)
+        label = _relative_pair_label(row, str(row.get("pair_id") or "relative trajectory"))
+        grouped.setdefault(label, []).append(sample)
     return {
         pair_id: np.asarray(sorted(rows, key=lambda row: row[0]), dtype=float)
         for pair_id, rows in sorted(grouped.items())
@@ -743,6 +762,16 @@ def _camera_plan(
     planes: tuple[tuple[int, int, str, str, str], ...],
     camera_policy: str,
 ) -> dict[str, Any]:
+    if camera_policy == "follow" and len(frame_times) and planes:
+        # Batching changes the order and count of floating-point diagnostics.
+        # Trap them locally and replay the original per-plane, per-frame
+        # operations under the caller's policy if any arithmetic is exceptional.
+        try:
+            with np.errstate(all="raise"):
+                return _follow_camera_plan(grouped, frame_times, planes)
+        except FloatingPointError:
+            pass
+
     all_points = np.concatenate([values[:, 1:4] for values in grouped.values()], axis=0)
     format_limits: list[tuple[tuple[float, float], tuple[float, float]]] = []
     limits_by_plane: list[list[tuple[tuple[float, float], tuple[float, float]]]] = []
@@ -765,7 +794,10 @@ def _camera_plan(
         for time_now in frame_times:
             points: list[tuple[float, float]] = []
             for pair in grouped.values():
-                index = max(int(np.searchsorted(pair[:, 0], time_now, side="right")) - 1, 0)
+                index = int(np.searchsorted(pair[:, 0], time_now, side="right")) - 1
+                if index < 0:
+                    # The renderer hides this pair until its first sample.
+                    continue
                 points.append((float(pair[index, 1 + x_index]), float(pair[index, 1 + y_index])))
             current_by_frame.append(np.asarray(points, dtype=float))
         x_span = max((float(np.ptp(points[:, 0])) for points in current_by_frame), default=0.0)
@@ -787,6 +819,39 @@ def _camera_plan(
                 )
             )
         limits_by_plane.append(dynamic)
+    return {"format_limits": format_limits, "limits": limits_by_plane}
+
+
+def _follow_camera_plan(
+    grouped: dict[str, np.ndarray],
+    frame_times: np.ndarray,
+    planes: tuple[tuple[int, int, str, str, str], ...],
+) -> dict[str, Any]:
+    # Each frame comes from at least one finite sample. Accumulate the
+    # visible RIC extrema once for all projections, one pair at a time.
+    minimum = np.full((len(frame_times), 3), np.inf)
+    maximum = np.full_like(minimum, -np.inf)
+    for pair in grouped.values():
+        indices = np.searchsorted(pair[:, 0], frame_times, side="right") - 1
+        visible = indices >= 0
+        points = pair[indices[visible], 1:4]
+        minimum[visible] = np.minimum(minimum[visible], points)
+        maximum[visible] = np.maximum(maximum[visible], points)
+
+    # A fixed span centered on the extent keeps outlying markers visible.
+    ranges = maximum - minimum
+    centers = minimum + 0.5 * ranges
+    half_span = [0.5 * max(float(span) * 1.24, 1.0) for span in np.max(ranges, axis=0)]
+    lower = centers - half_span
+    upper = centers + half_span
+    format_limits = []
+    limits_by_plane = []
+    for x, y, _title, _x_label, _y_label in planes:
+        dx, dy = half_span[x], half_span[y]
+        format_limits.append(((-dx, dx), (-dy, dy)))
+        limits_by_plane.append([
+            ((lo[x], hi[x]), (lo[y], hi[y])) for lo, hi in zip(lower, upper, strict=True)
+        ])
     return {"format_limits": format_limits, "limits": limits_by_plane}
 
 

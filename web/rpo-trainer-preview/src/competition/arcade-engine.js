@@ -674,22 +674,19 @@ export function runPursuitReplay(config = DEFAULT_PURSUIT_CHALLENGE, replay = {}
     const relSpeedKmS = Math.hypot(rel.rd_km_s, rel.id_km_s, rel.cd_km_s);
     closestRangeKm = Math.min(closestRangeKm, rangeKm);
     finalRelativeSpeedKmS = relSpeedKmS;
-    if (tick % sampleStrideTicks === 0 || tick === maxTicks) {
-      history.push(historySample(sim, rel, activeControls, pulseControls));
-    }
     const speedOk = cfg.goal_speed_km_s === null || cfg.goal_speed_km_s === undefined || relSpeedKmS <= cfg.goal_speed_km_s;
     if (rangeKm <= cfg.goal_range_km && speedOk) {
       passed = true;
       achievedTimeS = sim.time_s;
       achievedRangeKm = rangeKm;
       achievedRelSpeedKmS = relSpeedKmS;
-      break;
-    }
-    if (sim.player_delta_v_m_s > cfg.max_delta_v_m_s + 1.0e-9) {
+    } else if (sim.player_delta_v_m_s > cfg.max_delta_v_m_s + 1.0e-9 || sim.time_s >= cfg.max_time_s - 1.0e-9) {
       failed = true;
-      break;
     }
-    if (tick >= maxTicks) break;
+    if (tick % sampleStrideTicks === 0 || tick === maxTicks || passed || failed) {
+      history.push(historySample(sim, rel, activeControls, pulseControls));
+    }
+    if (passed || failed || tick >= maxTicks) break;
     const controls = controlsFromActive(activeControls, pulseControls);
     const controlMagnitude = Math.hypot(controls.r, controls.i, controls.c);
     if (controlMagnitude > 0) {

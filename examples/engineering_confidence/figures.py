@@ -272,7 +272,7 @@ def render_mission_audit_outputs(audit_root: str | Path, output_dir: str | Path)
             "step": i,
             "value": row["separation_s"],
             "decision": "passed" if row["status"] == "passed" else "failed",
-            "axis_label": "Thrust scale · launch step (s) · recovery step (s)",
+            "axis_label": "Thrust scale · launch step (s) · recovery substep limit (s)",
         }
         for i, row in enumerate(rows)
     ]

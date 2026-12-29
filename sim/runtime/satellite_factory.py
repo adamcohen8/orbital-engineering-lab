@@ -38,6 +38,7 @@ from sim.runtime.actuator_factory import (
 )
 from sim.runtime.models import AgentRuntime
 from sim.runtime.state_initialization import _default_truth_from_agent
+from sim.utils.quaternion import normalize_quaternion
 
 
 def _geometry_profile_path_from_specs(specs: dict[str, Any]) -> str | None:
@@ -240,6 +241,15 @@ def _create_satellite_runtime(
         from sim.dynamics.planetary.runtime import create_runtime
         return create_runtime(object_id, agent_cfg, cfg, planetary_environment)
     initial_state = dict(agent_cfg.initial_state or {})
+    # An empty state normally requests a circular geocentric orbit. The
+    # rotating model has no implicit alignment to that inertial frame.
+    if not initial_state:
+        orbit = cfg.simulator.dynamics.get("orbit", {}) or {}
+        if str(orbit.get("model", "")).strip().lower() == "cr3bp":
+            raise ValueError(
+                f"objects.{object_id}.initial_state is required for model=cr3bp. "
+                "Use cr3bp_rotating or cr3bp_halo."
+            )
     general_cfg = dict(getattr(agent_cfg, "general", {}) or {})
     if "numeric_backend" in general_cfg:
         initial_numeric_backend_value = general_cfg["numeric_backend"]
@@ -285,6 +295,14 @@ def _create_satellite_runtime(
     orbit_cfg = dict(cfg.simulator.dynamics.get("orbit", {}) or {})
     att_cfg = dict(cfg.simulator.dynamics.get("attitude", {}) or {})
     attitude_enabled = bool(att_cfg.get("enabled", True))
+    if attitude_enabled and "attitude_quat_bn" in initial_state:
+        # Config accepts non-unit quaternions. Start coupled stages and
+        # initial observations from the same unit attitude as a coast.
+        q = truth.attitude_quat_bn
+        if q.shape != (4,) or not np.all(np.isfinite(q)) or not np.any(q):
+            raise ValueError("attitude_quat_bn must be a finite, nonzero length-4 quaternion.")
+        # Keep even large finite inputs out of the identity fallback.
+        truth.attitude_quat_bn = normalize_quaternion(q / max(1.0, float(np.max(np.abs(q)))))
     dist_cfg = dict(att_cfg.get("disturbance_torques", {}) or {})
     attitude_numeric_backend = normalize_numeric_backend(
         att_cfg.get("numeric_backend", "rust"),
@@ -298,7 +316,9 @@ def _create_satellite_runtime(
         "use_srp": bool(dist_cfg.get("srp", False)),
         "center_of_mass_body_m": center_of_mass_body_m,
     }
-    if drag_area_specified or area_specified:
+    # With orbital drag active the torque must use the same area even when
+    # the satellite relies on the default reference area.
+    if drag_area_specified or area_specified or orbit_cfg.get("drag", False):
         disturbance_config_kwargs["drag_area_m2"] = drag_area_m2
     if cd_specified:
         disturbance_config_kwargs["drag_cd"] = cd

@@ -49,6 +49,27 @@ def test_ch11_budget_order_and_gap(tmp_path):
     assert len(day["rows"]) == 1
 
 
+@pytest.mark.parametrize("order", ["global", "local", "chronological"])
+@pytest.mark.parametrize("width", [0.0, float(STEP), STEP + 0.5, 3 * STEP])
+def test_catalog_cluster_matches_ranked_scan(tmp_path, order, width):
+    t = trends(profile(tmp_path), cluster_s=width)
+    pool = [r for r in t["data"]["rows"] if order != "local" or r["local_score"] is not None]
+    if order != "chronological":
+        pool.sort(key=lambda r: r[order + "_rank"])
+    shown = []
+    omitted = []
+    for row in pool:
+        if len(shown) >= 13:
+            omitted.append(dict(id=row["id"], reason="limit"))
+        elif order != "chronological" and any(abs(r["end_s"] - row["end_s"]) < width for r in shown):
+            omitted.append(dict(id=row["id"], reason="cluster"))
+        else:
+            shown.append(row)
+    view = catalog_selection(t, order=order, limit=13, **pin(t))["data"]
+    assert view["rows"] == shown
+    assert [r for r in view["omitted"] if r["reason"] != "insufficient_baseline"] == omitted
+
+
 def test_ch12_sparse_and_isolated(tmp_path):
     h = profile(tmp_path, [0] * 8 + [15] + [0] * 6)
     t = trends(h, context=[dict(id=h["data"]["epochs"][8]["id"], label="storm", available_s=10 * STEP)])

@@ -64,6 +64,26 @@ def layer(state):
     return state["panels"]["history"][0]
 
 
+def test_current_plan_matches_replay_for_unordered_arrivals_and_secondary():
+    packet = samples([(1, 4.0, 1), (0, 0, 4), (1, 4, 2), (3, 3, 7), (2, 4, 9)])
+    spec = view(packet, ticks=[0, 1, 3, 4])
+    spec["playback"].update(direction="reverse", secondary=dict(field="time_s", value=1))
+    spec["panels"][0]["sync"]["show"] = "current"
+    frames = run(spec, packet)  # Replay independently checks every compiled state digest.
+    assert layer(frames[0])["rows"] == [[0, 1, 1], [1, 1, 2]]
+    assert layer(frames[0])["active"] == [0, 1]
+    assert all(not layer(frame)["rows"] for frame in frames[1:])
+
+
+def test_current_plan_validates_unselected_clock_rows():
+    packet = samples([(0, 0, 1), (1, 1, 2), (None, 2, 3)], release=False)
+    spec = view(packet, field="simulation_time", ticks=[0, 1])
+    spec["clock"]["mode"] = "retrospective"
+    spec["panels"][0]["sync"]["show"] = "current"
+    with pytest.raises(ValueError, match="Expected finite numbers"):
+        plan(spec, dict(arc=packet))
+
+
 def test_exact_arrivals_gaps_rewind_hold_and_visibility():
     src = samples()
     spec = view(src)
@@ -267,6 +287,42 @@ def test_reject_invalid_playback(bad):
         run(spec, packet)
 
 
+def test_branch_cannot_revisit_omitted_ancestor():
+    branch = entries()
+    branch[0]["snapshot"] = snapshot(1, parent="r0")
+    revision_history(branch)
+    branch[0]["snapshot"] = snapshot(1, parent="r2")
+    with pytest.raises(ValueError, match="without repeats"):
+        revision_history(branch)
+
+
+def test_receipt_before_time_origin_distinguishes_pending_from_zero_score_time():
+    def history(scored):
+        row = dict(candidate_id="A", family="test", available_s=-1, horizon_s=1, scored_at_s=scored, scored_error_km=1)
+        snap = make_snapshot(
+            product="forecast_comparison",
+            revision="r1",
+            frame=FRAME,
+            constants={"distance_km": 384400},
+            issued_s=-2,
+            receipt_s=-1,
+            cutoff_s=0,
+            attempts=2,
+            rows=[row],
+        )
+        return revision_history([dict(entries()[0], snapshot=snap)])
+
+    packet = history(None)
+    spec = view(packet, "investigation_time", [-2, -1, 0], "forecast_comparison", "horizon_s", "scored_error_km")
+    spec["playback"].update(direction="reverse", pauses=[dict(at=-1, frames=1)])
+    frames = run(spec, packet)
+    assert [layer(frame)["pending"] for frame in frames] == [1, 1, 1, 0]
+    assert frames[1] == frames[2] and frames[3]["vintage"] == {}
+    assert history(-1)
+    with pytest.raises(ValueError, match="postdates"):
+        history(0)
+
+
 def test_branch_integrity():
     for change in (dict(failed=3), dict(wall_s=-1), dict(cost_unit="other"), dict(snapshot=snapshot(2, parent="r0"))):
         bad = entries()
@@ -387,3 +443,29 @@ def test_fractional_time_labels_keep_precision_without_negative_zero():
     packet = samples()
     spec = view(packet, ticks=[-0.0, 0.000125, 1, 5.5])
     assert [s["tick_text"] for s in run(spec, packet)] == ["0.000000", "0.000125", "1.000000", "5.500000"]
+
+
+def test_fractional_tick_format_is_local_to_each_playback_and_tracks_edits(monkeypatch):
+    from sim.review import visual_playback
+
+    packets = dict(arc=samples())
+    spec = view(packets["arc"], ticks=[-0.0, 0.125, 1, 5.5])
+    spec["playback"].update(direction="reverse", pauses=[dict(at=1, frames=1)])
+    calls = []
+    original = visual_playback.fixed_time_text_width
+
+    def width(ticks, *, decimal_places):
+        calls.append(decimal_places)
+        return original(ticks, decimal_places=decimal_places)
+
+    monkeypatch.setattr(visual_playback, "fixed_time_text_width", width)
+    saved = plan(spec, packets)
+    assert calls == [3]
+    assert [s["tick_text"] for s in states(saved, packets)] == ["5.500", "1.000", "1.000", "0.125", "0.000"]
+    assert calls == [3, 3]
+    sequence = states(saved, packets)
+    next(sequence)
+    saved["data"]["spec"]["playback"]["ticks"][1] = 0.0625
+    with pytest.raises(ValueError, match="no longer reproduces"):
+        next(sequence)
+    assert calls == [3, 3, 3, 4]

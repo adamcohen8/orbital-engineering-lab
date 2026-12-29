@@ -24,6 +24,7 @@ import json
 import math
 import tempfile
 from collections.abc import Mapping, Sequence
+from operator import is_
 from pathlib import Path
 from typing import Any, Callable
 
@@ -151,7 +152,7 @@ def _estimate_simulation_budget(
     orbit_s = _finite(orbit.get("orbit_substep_s", outer_s), "orbit_substep_s")
     attitude_s = (
         _finite(attitude.get("attitude_substep_s"), "attitude_substep_s")
-        if bool(attitude.get("enabled", False)) and attitude.get("attitude_substep_s") is not None
+        if bool(attitude.get("enabled", True)) and attitude.get("attitude_substep_s") is not None
         else None
     )
     solver_s = min(value for value in (orbit_s, attitude_s) if value is not None)
@@ -161,6 +162,14 @@ def _estimate_simulation_budget(
     resource_limits = _resource_max_steps(raw) if thermal else ()
     if resource_limits:
         resource_steps = max(1, int(math.ceil(outer_s / min(resource_limits) - 1.0e-12)))
+        # Each satellite dynamics call starts a fresh resource subdivision.
+        # Estimate this on the validated integer grid without walking an
+        # unbounded number of steps before enforcing the budget.
+        trajectory_limits = _resource_max_steps(raw, trajectory_only=True)
+        if trajectory_limits:
+            parent_s = min(outer_s, max(1e-9, solver_s))
+            parents = max(1, round(outer_s / parent_s))
+            resource_steps = max(resource_steps, parents * math.ceil(parent_s / min(trajectory_limits)))
     step_count = max(solver_steps, outer_steps * resource_steps)
     objects = raw.get("objects", {})
     object_count = len(objects) if isinstance(objects, Mapping) else 1
@@ -417,7 +426,9 @@ def _resource_parameter_owner(parameter: str) -> str | None:
     return None
 
 
-def _resource_max_steps(raw: Mapping[str, Any], *, object_id: str | None = None) -> tuple[float, ...]:
+def _resource_max_steps(
+    raw: Mapping[str, Any], *, object_id: str | None = None, trajectory_only: bool = False,
+) -> tuple[float, ...]:
     objects = raw.get("objects", {})
     if not isinstance(objects, Mapping):
         return ()
@@ -426,6 +437,11 @@ def _resource_max_steps(raw: Mapping[str, Any], *, object_id: str | None = None)
         if object_id is not None and name != object_id:
             continue
         if not isinstance(object_config, Mapping) or not object_config.get("enabled", True):
+            continue
+        if trajectory_only and (
+            object_config.get("kind", "satellite") != "satellite"
+            or object_config.get("runtime_profile") != "trajectory_only"
+        ):
             continue
         specs = object_config.get("specs", {})
         if not isinstance(specs, Mapping):
@@ -454,25 +470,67 @@ def _scenario_resolution(
     times = np.asarray(payload.get("time_s", []), dtype=float).reshape(-1)
     differences = np.diff(times) if times.size > 1 else np.array([], dtype=float)
     differences = differences[np.isfinite(differences) & (differences > 0.0)]
+    minimum = float(np.min(differences)) if differences.size else None
+    maximum = float(np.max(differences)) if differences.size else None
     declared_outer = simulator.get("dt_s")
     declared_orbit = orbit.get("orbit_substep_s", declared_outer)
-    attitude_enabled = bool(attitude.get("enabled", False))
+    attitude_enabled = bool(attitude.get("enabled", True))
     declared_attitude = attitude.get("attitude_substep_s") if attitude_enabled else None
     candidates = [value for value in (declared_orbit, declared_attitude) if value is not None]
     declared = min((_finite(value, "declared simulator resolution") for value in candidates), default=None)
 
     resource_steps = _resource_max_steps(raw, object_id=resource_object_id) if thermal else ()
     resource_interval_count = 0
-    resource_effective_steps: list[float] = []
-    if resource_steps and differences.size:
+    resource_step_max = 0.0
+    trajectory_grid = False
+    if resource_steps and minimum is not None and maximum is not None:
         resource_limit = min(resource_steps)
-        for interval in differences:
-            count = max(1, int(math.ceil(float(interval) / resource_limit - 1.0e-12)))
-            resource_interval_count += count
-            resource_effective_steps.append(float(interval) / count)
-    if resource_effective_steps:
-        effective_solver_step = max(resource_effective_steps)
-        effective_source = "resource_interval_count"
+        # Trajectory-only satellites split output intervals before calling
+        # OrbitalAttitudeDynamics.step. Reuse those exact parent widths and
+        # the owner's ceiling on each width, including a shortened final one.
+        trajectory_grid = declared is not None and resource_steps == _resource_max_steps(
+            raw, object_id=resource_object_id, trajectory_only=True,
+        )
+        intervals = differences
+        if trajectory_grid:
+            from sim.execution.passive_history import (
+                _ORIGINAL_TRAJECTORY_ONLY_INTERVAL_WIDTHS,
+                _trajectory_only_interval_widths,
+            )
+
+            # A positive width no longer than the parent step is emitted
+            # unchanged. Keep the owner for split grids, filtered timestamps
+            # (including their subtraction warnings), and custom splitters.
+            parent_step = max(1e-9, declared)
+            if (
+                _trajectory_only_interval_widths is not _ORIGINAL_TRAJECTORY_ONLY_INTERVAL_WIDTHS
+                or differences.size != times.size - 1
+                or maximum > parent_step
+            ):
+                intervals = (
+                    width
+                    for start, stop in zip(times[:-1], times[1:], strict=True)
+                    if math.isfinite(stop - start) and stop > start
+                    for width in _trajectory_only_interval_widths(start, stop, parent_step)
+                )
+
+        def subdivisions(interval: float) -> int:
+            ratio = interval / resource_limit
+            return max(1, math.ceil(ratio if trajectory_grid else ratio - 1.0e-12))
+
+        # Counts are monotone for positive finite widths. Equal counts at
+        # both extrema imply a common divisor and an exact integer total.
+        if intervals is differences and (count := subdivisions(maximum)) == subdivisions(minimum):
+            resource_interval_count = count * int(differences.size)
+            resource_step_max = maximum / count
+        else:
+            for interval in intervals:
+                count = subdivisions(float(interval))
+                resource_interval_count += count
+                resource_step_max = max(resource_step_max, float(interval) / count)
+    if resource_interval_count:
+        effective_solver_step = resource_step_max
+        effective_source = "trajectory_resource_interval_count" if trajectory_grid else "resource_interval_count"
     elif declared is not None:
         effective_solver_step = declared
         effective_source = "onp_substep_control"
@@ -485,15 +543,15 @@ def _scenario_resolution(
         # Output cadence is not the integrator cadence.  Thermal intervals are
         # reconstructed from the owner's declared max_step subdivision count.
         "effective_step_s": effective_solver_step,
-        "observed_output_step_min_s": float(np.min(differences)) if differences.size else None,
-        "observed_output_step_max_s": float(np.max(differences)) if differences.size else None,
+        "observed_output_step_min_s": minimum,
+        "observed_output_step_max_s": maximum,
         "sample_count": int(times.size),
         "outer_step_s": None if declared_outer is None else _finite(declared_outer, "simulator.dt_s"),
         "orbit_substep_s": None if declared_orbit is None else _finite(declared_orbit, "orbit_substep_s"),
         "attitude_substep_s": None if declared_attitude is None else _finite(declared_attitude, "attitude_substep_s"),
         "resource_max_step_s": min(resource_steps) if resource_steps else None,
         "resource_interval_count": resource_interval_count if resource_steps else None,
-        "resource_effective_step_max_s": max(resource_effective_steps) if resource_effective_steps else None,
+        "resource_effective_step_max_s": resource_step_max if resource_interval_count else None,
         "effective_step_source": effective_source,
     }
 
@@ -539,17 +597,36 @@ def _resource_scalar(payload: Mapping[str, Any], name: str, *, peak: bool = Fals
     resources = payload.get("spacecraft_resources", {})
     if not isinstance(resources, Mapping) or (not peak and len(resources) > 1):
         return None
-    values: list[float] = []
+    result: float | None = None
     names = {name}
     if name in {"peak_temperature_k", "peak_temp_k"}:
         # Scalar resource histories expose instantaneous node temperatures;
         # the peak is the maximum retained row when no dedicated peak field
         # is present.
         names.add("temperature_k")
+    suffixes = tuple(f".{candidate}" for candidate in names)
+    layout: tuple[str, ...] | None = None
+    selected: tuple[str, ...] = ()
     for rows in resources.values():
         if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
             continue
         for row in rows:
+            if peak and type(row) is dict:
+                # Resource histories copy the previous state. Reuse only
+                # the selected columns when every key is identical and
+                # in the same order, preserving first-equal maximum ties.
+                if layout is None or len(row) != len(layout) or not all(map(is_, row, layout)):
+                    layout = tuple(row) if all(type(key) is str for key in row) else None
+                    if layout is not None:
+                        selected = tuple(key for key in layout if key in names or key.endswith(suffixes))
+                # Arbitrary conversions can affect later fields. Keep the
+                # original item iterator for anything except plain floats.
+                if layout is not None and all(type(row[key]) is float for key in selected):
+                    for key in selected:
+                        number = row[key]
+                        if math.isfinite(number) and (result is None or number > result):
+                            result = number
+                    continue
             if not isinstance(row, Mapping):
                 continue
             # Face heat load is absorbed energy per face area. Only the
@@ -562,11 +639,9 @@ def _resource_scalar(payload: Mapping[str, Any], name: str, *, peak: bool = Fals
                         number = float(value)
                     except (TypeError, ValueError):
                         continue
-                    if math.isfinite(number):
-                        values.append(number)
-    if not values:
-        return None
-    return max(values) if peak else values[-1]
+                    if math.isfinite(number) and (not peak or result is None or number > result):
+                        result = number
+    return result
 
 
 def _simulation_metrics(
@@ -678,6 +753,19 @@ def _stable_simulation_events(payload: Mapping[str, Any]) -> list[dict[str, Any]
                     identity = event.get("event_id", event.get("kind", index))
                     object_id = event.get("object_id", "")
                     append("resource", f"{object_id}:{identity}", event)
+    docking = payload.get("docking") or {}
+    if isinstance(docking, Mapping):
+        pair = docking.get("summary") or {}
+        for event in docking.get("events") or []:
+            if isinstance(event, Mapping):
+                append("docking", event["event"], {
+                    **event, "object_ids": [pair.get("probe_id"), pair.get("receiver_id")],
+                })
+    summary = payload.get("summary") or {}
+    if isinstance(summary, Mapping) and summary.get("terminated_early"):
+        append("termination", summary.get("termination_reason"), {
+            "object_id": summary.get("termination_object_id"), "time_s": summary.get("termination_time_s"),
+        })
     if all("time_s" in event for event in events):
         events.sort(key=lambda event: float(event["time_s"]))
     return events
@@ -1012,6 +1100,22 @@ def run_refinement(
                 _physical_base_sha256(base_config, validated),
                 domain=name,
             )
+            if name == "thermal":
+                raw = base_config.to_dict()
+                owner = _resource_parameter_owner(validated.parameter)
+                steps = _resource_max_steps(raw, object_id=owner)
+                if steps and steps == _resource_max_steps(raw, object_id=owner, trajectory_only=True):
+                    for record in resume_from["records"]:
+                        if not isinstance(record, Mapping) or record.get("status") != "completed":
+                            continue
+                        resolution = record.get("effective_resolution")
+                        if (
+                            isinstance(resolution, Mapping)
+                            and resolution.get("effective_step_source") == "resource_interval_count"
+                        ):
+                            raise RefinementExecutionError(
+                                "Resume evidence predates trajectory resource subdivision. Rerun the refinement."
+                            )
         elif name == "atmospheric":
             physical_problem = _json_copy(_as_mapping(problem, "atmospheric case"))
             _mask_path(physical_problem, "step_scale")

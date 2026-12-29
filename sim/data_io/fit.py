@@ -9,6 +9,7 @@ import numpy as np
 from sim.dynamics.orbit.tle import ogp_mean_elements_from_mapping
 from sim.estimation.ogp_od import fit_ogp_mean_elements_to_observations
 from sim.frame_time import epoch_julian_date
+from sim.numeric_backend import DEFAULT_RUST
 
 from .catalog import CatalogRecord, encode_catalog, from_elements, parse_catalog
 from .common import json_bytes, publish
@@ -31,6 +32,8 @@ def fit_review_catalog(
     eop_series=None,
     max_nfev=120,
     estimate_bstar=False,
+    bstar_prior_sigma=None,
+    propagation_backend=DEFAULT_RUST,
 ):
     """Fit saved PV through the existing OGP estimator, then check encoded output.
 
@@ -61,8 +64,9 @@ def fit_review_catalog(
         # first holdout epoch. Bind the solver to the last selected sample.
         fit_until_jd_utc=float(times[fit][-1]),
         estimate_bstar=estimate_bstar,
+        bstar_prior_sigma=bstar_prior_sigma,
         max_nfev=int(max_nfev),
-        propagation_backend="scalar_reference",
+        propagation_backend=propagation_backend,
     )
     if report["holdout_sample_count"] != np.count_nonzero(~fit):
         raise DataIOError("OGP fitting changed the requested holdout partition.")
@@ -77,6 +81,8 @@ def fit_review_catalog(
     encoded_metrics, prepared = {}, {}
     gates = report["quality_gates"]
     accepted = all(gates[key] for key in ("solver_success", "data_full_rank", "regime_stable"))
+    if estimate_bstar and not report["optional_parameter_decisions"]["bstar"]["estimated"]:
+        accepted = False
     for format in formats:
         data = encode_catalog([record], format=format)
         encoded_elements = parse_catalog(data.decode(), format=format)[0].elements
@@ -100,6 +106,7 @@ def fit_review_catalog(
         "fit_until_s": fit_until_s,
         "limits": {"position_rms_m": max_position_rms_m, "velocity_rms_m_s": max_velocity_rms_m_s},
         "estimator": report,
+        "encoded_product_backend": "ogp_scalar_reference",
         "encoded_product_metrics": encoded_metrics,
         "status": "accepted" if accepted else "rejected",
         "simulation_executed": False,

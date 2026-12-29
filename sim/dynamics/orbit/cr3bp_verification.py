@@ -117,7 +117,7 @@ class CR3BPCatalogOrbit:
             "period_nd": self.period_nd,
             "period_s": self.period_s,
             "stability": self.stability,
-            "system": canonical_earth_moon_constants(system=self.system),
+            "system": {"name": self.system.name, **canonical_earth_moon_constants(system=self.system)},
         }
 
 
@@ -245,7 +245,7 @@ def load_cr3bp_catalog_orbit(
         raise ValueError("CR3BP catalog state_nd must contain six finite values")
     jacobi = _catalog_number(selected, ("jacobi",), "Jacobi constant")
     period_nd = _catalog_number(selected, ("period_nd", "period"), "period")
-    stability = _catalog_number(selected, ("stability",), "stability", required=False)
+    stability = None if selected.get("stability") is None else _catalog_number(selected, ("stability",), "stability")
     if period_nd <= 0.0:
         raise ValueError("CR3BP catalog period must be positive")
     signature = record.get("signature")

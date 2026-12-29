@@ -216,6 +216,36 @@ def test_large_activity_schedule_preserves_half_open_loads() -> None:
         assert sample.load_power_w == pytest.approx(expected)
 
 
+def test_fractional_activity_index_matches_ordered_scan(monkeypatch) -> None:
+    from sim.analysis import spacecraft_power as power
+
+    payload = _problem(horizon_s=180.0)
+    payload.update(base_load_w=10.1, integration_step_s=5.0, shadow_model="conical")
+    payload["activities"] = [
+        {
+            "activity_id": f"payload-{index}",
+            "category": "payload",
+            "start_s": float(index * 3),
+            "end_s": float(index * 3 + 36),
+            "load_power_w": (0.1, 0.3, 13.7, 1.0e-12)[index % 4],
+            "source_product_sha256": None,
+        }
+        for index in reversed(range(48))
+    ]
+    problem = SpacecraftPowerProblem.from_mapping(payload)
+    history = _constant_history(horizon_s=180.0)
+    indexed = power._PowerGeometryEvaluator(problem, history)
+    for time_s in (0.0, 35.999, 36.0, 36.001, 75.0, 176.999, 177.0, 180.0):
+        expected = problem.base_load_w + sum(
+            item.load_power_w for item in problem.activities if item.start_s <= time_s < item.end_s
+        )
+        assert indexed.load_at(problem, time_s).hex() == expected.hex()
+
+    actual = assess_spacecraft_power(problem, history)
+    monkeypatch.setattr(power._PowerGeometryEvaluator, "load_at", lambda self, problem, time_s: None)
+    assert actual == assess_spacecraft_power(problem, history)
+
+
 def test_large_dynamic_range_schedule_keeps_small_overlapping_load() -> None:
     payload = _problem(horizon_s=12.0)
     payload["integration_step_s"] = 6.0
@@ -302,6 +332,21 @@ def test_unmet_load_onset_uses_reserve_depletion_time() -> None:
 
     assert reserve.time_s == pytest.approx(18.0)
     assert unmet.time_s == pytest.approx(reserve.time_s)
+
+
+@pytest.mark.parametrize("shadow_model", ("conical", "cylindrical"))
+@pytest.mark.parametrize("numeric_backend", ("rust", "python"))
+def test_eclipse_probes_respect_exact_fractional_history_end(shadow_model: str, numeric_backend: str) -> None:
+    # Reconstructing the final probe as 0.7 + (2.9 - 0.7) overshoots the retained history.
+    payload = _problem(horizon_s=2.9)
+    payload.update(
+        horizon_start_s=0.7, integration_step_s=30.0, shadow_model=shadow_model, numeric_backend=numeric_backend,
+    )
+    result = assess_spacecraft_power(payload, _constant_history(horizon_s=2.9))
+
+    assert [sample.time_s for sample in result.samples] == [0.7, 2.9]
+    assert [interval.illumination_class for interval in result.intervals] == ["sunlight"]
+    assert result.summary["totals"]["generated_energy_wh"] == pytest.approx(200.0 * 2.2 / 3600.0)
 
 
 def test_real_two_body_history_resolves_sunlight_penumbra_and_umbra() -> None:
@@ -452,6 +497,25 @@ def test_body_fixed_orientation_requires_attitude_and_respects_array_normal() ->
     payload["solar_array"]["normal_body"] = list(sun / np.linalg.norm(sun))
     result = assess_spacecraft_power(payload, history)
     assert result.samples[0].incidence_cosine > 0.999999
+
+
+def test_power_history_limit_applies_to_direct_input_outside_short_horizon(monkeypatch) -> None:
+    from dataclasses import replace
+
+    import sim.analysis.spacecraft_power as power
+
+    history = _constant_history(horizon_s=60.0)
+    extended = replace(
+        history, times_s=np.array([0.0, 60.0, 120.0, 180.0]),
+        position_eci_km=np.tile(history.position_eci_km, (2, 1)),
+        velocity_eci_km_s=np.tile(history.velocity_eci_km_s, (2, 1)),
+    )
+    # The analysis grid fits, but all four samples must be retained for replay.
+    monkeypatch.setattr(power, "MAX_POWER_SAMPLES", 3)
+    with pytest.raises(SpacecraftPowerError, match="between 2 and 3"):
+        power.validate_spacecraft_power_inputs(_problem(horizon_s=60.0), extended)
+    with pytest.raises(SpacecraftPowerError, match="between 2 and 3"):
+        power_history_to_dict(extended)
 
 
 def test_history_round_trip_is_semantically_exact() -> None:
@@ -671,3 +735,31 @@ def test_cli_analyze_schedule_replay_and_error_paths(tmp_path: Path, capsys) -> 
         ["analyze", str(problem_path), str(history_path), "--output-dir", str(tmp_path / "bad")]
     ) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "error"
+
+
+def test_power_writer_requires_custom_evaluator_to_replay_from_samples(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    history = _constant_history(horizon_s=60.0, attitude=True)
+    problem = _problem(horizon_s=60.0)
+    problem.update(orientation_mode="history_body_fixed", base_load_w=20.0)
+    problem["battery"]["initial_soc_fraction"] = 0.0
+
+    def custom_attitude(time_s):
+        state = history.state_at(time_s)
+        if time_s in (15.0, 45.0):
+            state.attitude_quat_bn[:] = [0.0, 0.0, 0.0, 1.0]
+        return state
+
+    custom = replace(history, evaluator_at_time=custom_attitude)
+    result = assess_spacecraft_power(problem, custom)
+    assert result.summary["feasibility"] == "infeasible"
+    destination = tmp_path / "power"
+    with pytest.raises(SpacecraftPowerError, match="retained samples"):
+        write_spacecraft_power_artifacts(result, custom, destination)
+    assert not destination.exists()
+
+    equivalent = replace(history, evaluator_at_time=history.state_at)
+    replayable = assess_spacecraft_power(problem, equivalent)
+    write_spacecraft_power_artifacts(replayable, equivalent, destination)
+    assert verify_spacecraft_power_artifacts(destination)["feasibility"] == "feasible"

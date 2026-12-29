@@ -3,6 +3,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
+from sim.core.models import StateTruth
 from sim.dynamics.attitude.disturbances import DisturbanceTorqueConfig, DisturbanceTorqueModel
 from sim.dynamics.attitude.rigid_body import propagate_attitude_exponential_map
 
@@ -47,6 +48,31 @@ def test_rust_exponential_map_matches_python_reference() -> None:
         actual = (-actual[0], actual[1])
     np.testing.assert_allclose(actual[0], expected[0], rtol=0.0, atol=2.0e-12)
     np.testing.assert_allclose(actual[1], expected[1], rtol=0.0, atol=2.0e-12)
+
+
+def _scalar_disturbance_substeps(python_model: DisturbanceTorqueModel, kwargs: dict) -> StateTruth:
+    # Both compiled routes share input staging. Check the scalar torque
+    # evaluation at each evolving attitude independently of that staging.
+    state = StateTruth(
+        position_eci_km=kwargs["position_eci_km"],
+        velocity_eci_km_s=np.zeros(3),  # Relative flow is supplied in env.
+        attitude_quat_bn=kwargs["quat_bn"],
+        angular_rate_body_rad_s=kwargs["omega_body_rad_s"],
+        mass_kg=120.0,
+        t_s=kwargs["t_s"],
+    )
+    for dt_s in kwargs["substeps_s"]:
+        disturbance = python_model.total_torque_body_nm(state, kwargs["env"])
+        state.attitude_quat_bn, state.angular_rate_body_rad_s = propagate_attitude_exponential_map(
+            state.attitude_quat_bn,
+            state.angular_rate_body_rad_s,
+            python_model.inertia_kg_m2,
+            kwargs["command_torque_body_nm"] + disturbance,
+            dt_s,
+            acceleration_mode="off",
+            numeric_backend="python",
+        )
+    return state
 
 
 def test_rust_builtin_disturbance_substeps_match_python_reference() -> None:
@@ -95,8 +121,52 @@ def test_rust_builtin_disturbance_substeps_match_python_reference() -> None:
         "acceleration_mode": "auto",
         "acceleration_enabled": True,
     }
+    state = _scalar_disturbance_substeps(python_model, kwargs)
     expected = python_model.try_propagate_compiled(**kwargs)
     actual = rust_model.try_propagate_compiled(**kwargs)
     assert expected is not None and actual is not None
     np.testing.assert_allclose(actual[0], expected[0], rtol=0.0, atol=2.0e-11)
     np.testing.assert_allclose(actual[1], expected[1], rtol=0.0, atol=2.0e-12)
+    np.testing.assert_allclose(actual[0], state.attitude_quat_bn, rtol=0.0, atol=2.0e-11)
+    np.testing.assert_allclose(actual[1], state.angular_rate_body_rad_s, rtol=0.0, atol=2.0e-12)
+
+
+@pytest.mark.parametrize("method", ["propagate_attitude_exponential_map", "rigid_body_derivatives"])
+@pytest.mark.parametrize("layout", ["plain", "strided", "transposed", "readonly", "list", "float32", "big_endian"])
+def test_attitude_kernel_receives_little_endian_row_major_values(monkeypatch, method, layout):
+    import struct
+    from types import SimpleNamespace
+
+    from sim import rust_attitude_backend as backend
+
+    inputs = [np.array([1., 0., -0., 0.]), np.array([0.1, -0.2, 0.3]),
+              np.arange(9, dtype=float).reshape(3, 3), np.array([1., 2., 3.])]
+    if layout == "strided":
+        inputs = [x[::-1] for x in inputs]
+    elif layout == "transposed":
+        inputs[2] = inputs[2].T
+    elif layout == "readonly":
+        for x in inputs:
+            x.setflags(write=False)
+    elif layout == "list":
+        inputs = [x.tolist() for x in inputs]
+    elif layout in ("float32", "big_endian"):
+        inputs = [x.astype(">f8" if layout == "big_endian" else "f4") for x in inputs]
+    flat = [float(x) for part in inputs for x in np.asarray(part).flat]
+    captured = []
+
+    def packed(data, dt):
+        captured.append((data, dt))
+        return struct.pack("<7d", *range(7)), [0] * 6
+
+    monkeypatch.setattr(backend, "_extension", lambda: SimpleNamespace(attitude_step_packed=packed))
+    step = method == "propagate_attitude_exponential_map"
+    invoke = getattr(backend, method)
+    args = [0.125] if step else []
+    result = invoke(*inputs, *args)
+    assert captured == [(struct.pack("<19d", *flat), 0.125 if step else None)]
+    np.testing.assert_array_equal(result[0], np.arange(4))
+    np.testing.assert_array_equal(result[1], np.arange(4, 7))
+    with pytest.raises(ValueError, match="inertia must have shape"):
+        invoke(inputs[0], inputs[1], np.zeros(9), inputs[3], *args)
+    assert len(captured) == 1

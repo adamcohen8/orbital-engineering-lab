@@ -194,7 +194,6 @@ def _scheduled_resources(raw: dict, parents: dict[str, _Step]) -> _Step:
     if not isinstance(specs, Mapping):
         raise StudyLifecycleError("scheduled-resources resource_specs must be an object.")
     normalized_specs = json.loads(_encode(dict(specs)))
-    normalized_specs.setdefault("numeric_backend", "python")
     try:
         _, power = validate_resource_specs(normalized_specs)
     except (TypeError, ValueError, OverflowError) as exc:
@@ -261,6 +260,10 @@ def _scheduled_resources(raw: dict, parents: dict[str, _Step]) -> _Step:
             if opportunity is None:
                 raise StudyLifecycleError(
                     f"scheduled-resources delivery deadline names unknown opportunity {opportunity_id!r}."
+                )
+            if opportunity.asset_id != selected_asset_id:
+                raise StudyLifecycleError(
+                    f"scheduled-resources delivery deadline for {opportunity_id!r} belongs to a different asset."
                 )
             if (
                 isinstance(deadline, bool) or not isinstance(deadline, (int, float))

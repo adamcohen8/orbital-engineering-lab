@@ -71,18 +71,16 @@ def select_intercept_action(
 
     actions = _candidate_actions(state, max_acceleration_m_s2, acceleration_fractions)
     _require_work_budget(len(actions), horizon_s=horizon_s, step_s=step_s)
-    predictions = [
-        _predict(
-            state,
-            action - target_action,
-            mean_motion_rad_s=mean_motion_rad_s,
-            horizon_s=horizon_s,
-            step_s=step_s,
-            pulse_duration_s=pulse_duration_s,
-            capture_radius_m=capture_radius_m,
-        )
-        for action in actions
-    ]
+    predictions = _action_predictions(
+        state,
+        actions,
+        (target_action,),
+        mean_motion_rad_s=mean_motion_rad_s,
+        horizon_s=horizon_s,
+        step_s=step_s,
+        pulse_duration_s=pulse_duration_s,
+        capture_radius_m=capture_radius_m,
+    )
     passive = predictions[0]
     passive_threshold = max(capture_radius_m - capture_margin_m, 0.0)
     if passive.closest_range_m <= passive_threshold:
@@ -158,22 +156,21 @@ def select_evasion_action(
         horizon_s=horizon_s,
         step_s=step_s,
     )
-    outcomes: list[tuple[int, _Prediction]] = []
-    for target_index, target_action in enumerate(target_actions):
-        responses = [
-            _predict(
-                state,
-                target_action - pursuer_action,
-                mean_motion_rad_s=mean_motion_rad_s,
-                horizon_s=horizon_s,
-                step_s=step_s,
-                pulse_duration_s=pulse_duration_s,
-                capture_radius_m=capture_radius_m,
-            )
-            for pursuer_action in pursuer_actions
-        ]
-        pursuer_best = min(responses, key=_pursuer_outcome_key)
-        outcomes.append((target_index, pursuer_best))
+    responses = _action_predictions(
+        state,
+        target_actions,
+        pursuer_actions,
+        mean_motion_rad_s=mean_motion_rad_s,
+        horizon_s=horizon_s,
+        step_s=step_s,
+        pulse_duration_s=pulse_duration_s,
+        capture_radius_m=capture_radius_m,
+    )
+    width = len(pursuer_actions)
+    outcomes = [
+        (index, min(responses[start : start + width], key=_pursuer_outcome_key))
+        for index, start in enumerate(range(0, len(responses), width))
+    ]
 
     target_index, prediction = max(
         outcomes,
@@ -195,6 +192,87 @@ class _Prediction:
     capture_time_s: float | None
 
 
+def _action_predictions(
+    state: np.ndarray,
+    actions: tuple[np.ndarray, ...],
+    opponents: tuple[np.ndarray, ...],
+    **params: float,
+) -> list[_Prediction]:
+    # The work budget has already bounded both axes. Keep action-major
+    # order so a tied response always selects the original first candidate.
+    # Keep narrow clocks on the scalar path. Widen them after dispatch.
+    if (
+        len(actions) * len(opponents) >= 8
+        and all(type(params[key]) in (float, int, np.float64) for key in ("step_s", "horizon_s", "pulse_duration_s"))
+        and type(params["capture_radius_m"]) in (float, np.float64)
+        and all(a.dtype == np.float64 for a in (*actions, *opponents))
+    ):
+        try:
+            with np.errstate(all="raise"):
+                relative = np.asarray(actions)[:, None, :] - np.asarray(opponents)
+                return _predict_batch(state, relative.reshape(-1, 3), **params)
+        except FloatingPointError:
+            # Replay exceptional numeric inputs in the original order under
+            # the caller's error policy, including scalar dot semantics.
+            pass
+    return [
+        _predict(state, action - opponent, **params)
+        for action in actions
+        for opponent in opponents
+    ]
+
+
+def _predict_batch(
+    state: np.ndarray,
+    accelerations: np.ndarray,
+    *,
+    mean_motion_rad_s: float,
+    horizon_s: float,
+    step_s: float,
+    pulse_duration_s: float,
+    capture_radius_m: float,
+) -> list[_Prediction]:
+    count = len(accelerations)
+    current = np.broadcast_to(state.copy(), (count, 6))
+    closest = np.full(count, float(np.linalg.norm(current[0, :3])))
+    # Store only the winning clock values per candidate. Object arrays
+    # retain the scalar clock type (Python float or numpy.float64).
+    closest_time = np.full(count, 0.0, dtype=object)
+    captured = closest <= capture_radius_m
+    capture_time = np.full(count, None, dtype=object)
+    capture_time[captured] = 0.0
+    coast = np.zeros(3)
+    elapsed = 0.0
+    while elapsed < horizon_s - 1.0e-12:
+        dt = min(step_s, horizon_s - elapsed)
+        if elapsed < pulse_duration_s < elapsed + dt:
+            dt = pulse_duration_s - elapsed
+        ad, bd = _discrete_matrices(float(mean_motion_rad_s), float(dt))
+        # Use independent matrix-vector products and length-three dots,
+        # as in _predict and the one-vector np.linalg.norm. A single matrix
+        # multiply or axis-wise sum can round differently near a tie.
+        action = accelerations if elapsed < pulse_duration_s - 1.0e-12 else coast
+        current = (ad @ current[..., None] + bd @ action[..., None])[..., 0]
+        elapsed += dt
+        position = current[:, :3]
+        ranges = np.sqrt((position[:, None, :] @ position[..., None])[:, 0, 0])
+        improved = ranges < closest
+        closest[improved] = ranges[improved]
+        closest_time[improved] = elapsed
+        within = ranges <= capture_radius_m
+        capture_time[within & ~captured] = elapsed
+        captured |= within
+    return [
+        _Prediction(float(distance), when, capture)
+        for distance, when, capture in zip(closest, closest_time, capture_time, strict=True)
+    ]
+
+
+def _clock_seconds(value: float) -> float:
+    # Preserve the observable np.float64 clock type of the batch path.
+    return value if type(value) is np.float64 else float(value)
+
+
 def _predict(
     state: np.ndarray,
     relative_acceleration: np.ndarray,
@@ -205,6 +283,11 @@ def _predict(
     pulse_duration_s: float,
     capture_radius_m: float,
 ) -> _Prediction:
+    # NumPy can keep elapsed in float16 after adding a narrow scalar,
+    # where a one-second step stops advancing at 2048 seconds.
+    horizon_s = _clock_seconds(horizon_s)
+    step_s = _clock_seconds(step_s)
+    pulse_duration_s = _clock_seconds(pulse_duration_s)
     current = np.asarray(state, dtype=float).copy()
     elapsed = 0.0
     closest_range = float(np.linalg.norm(current[:3]))
@@ -326,6 +409,7 @@ def _validate_policy_inputs(
         if not isfinite(value) or (value <= 0.0 if positive else value < 0.0):
             qualifier = "positive" if positive else "nonnegative"
             raise ValueError(f"{name} must be finite and {qualifier}")
+    horizon_s, step_s, pulse_duration_s = float(horizon_s), float(step_s), float(pulse_duration_s)
     if step_s > pulse_duration_s:
         raise ValueError("step_s must be no greater than pulse_duration_s")
     if pulse_duration_s > horizon_s:
@@ -340,7 +424,7 @@ def _validate_policy_inputs(
         raise ValueError(
             f"acceleration_fractions may contain at most {MAX_ACCELERATION_FRACTIONS} values"
         )
-    steps = int(np.ceil(horizon_s / step_s)) + 1
+    steps = np.ceil(horizon_s / step_s) + 1
     if steps > MAX_PREDICTION_STEPS:
         raise ValueError(f"predictive horizon requires more than {MAX_PREDICTION_STEPS} propagation steps")
 

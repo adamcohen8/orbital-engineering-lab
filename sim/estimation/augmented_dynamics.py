@@ -1,7 +1,7 @@
 """Augmented ONP transitions for the shared sequential OD estimator.
 
 Physics remains in OrbitPropagator. Sensitivities differentiate that owner;
-continuous noise is discretized locally with Van Loan's block exponential.
+continuous noise uses the local generator and integrated spectral density.
 Noise discretization is refined with the integration grid, not measurement cadence.
 """
 
@@ -16,7 +16,8 @@ from typing import Any
 import numpy as np
 from scipy.linalg import expm
 
-from sim.estimation.covariance import validate_covariance
+from sim.estimation.covariance import validate_central_steps, validate_covariance
+from sim.numeric_backend import normalize_numeric_backend
 
 ORBIT_NAMES = ("x_km", "y_km", "z_km", "vx_km_s", "vy_km_s", "vz_km_s")
 
@@ -125,13 +126,18 @@ class AugmentedParameter:
         return 1.0 / self.correlation_time_s if self.model == "gauss_markov" else 0.0
 
 
-def discrete_noise(generator, spectral_density, dt_s):
+def discrete_noise(generator, spectral_density, dt_s, *, numeric_backend="rust"):
     """Exact integral for this locally frozen linear generator, including cross terms."""
     a, q = np.asarray(generator), np.asarray(spectral_density)
     n = len(a)
     if a.shape != (n, n) or not np.all(np.isfinite(a)) or not np.isfinite(dt_s) or dt_s < 0:
         raise ValueError("invalid continuous-noise generator or interval")
     validate_covariance(q, n, name="spectral density")
+    if normalize_numeric_backend(numeric_backend) == "rust":
+        from sim.rust_estimation_backend import stochastic_integrals
+
+        integrated, _ = stochastic_integrals(a, q[None], dt_s)
+        return integrated[0]
     block = np.block([[a, q], [np.zeros_like(a), -a.T]]) * dt_s
     e = expm(block)
     result = e[:n, n:] @ e[:n, :n].T
@@ -170,6 +176,9 @@ class AugmentedONPDynamics:
         maneuver_control=None,
     ):
         self.propagator, self.context = propagator, context
+        self.last_numeric_path = None
+        self.last_numeric_paths = set()
+        self.last_noise_path = None
         self.environment = copy.deepcopy(dict(environment))
         self.parameters = tuple(parameters)
         self.step_s = float(step_s)
@@ -256,7 +265,14 @@ class AugmentedONPDynamics:
                 raise ValueError("An integrated drift requires a non-decaying offset")
 
     def identity(self):
+        backend = getattr(self.propagator, "numeric_backend", None)
+        implementation = {}
+        if backend == "rust":
+            from sim.numeric_backend import orbit_binary_identity
+            implementation["orbit_binary"] = orbit_binary_identity()
         return {
+            "numeric_backend": backend,
+            **implementation,
             "owner": __name__,
             **({"maneuver_control": self.schedule.control} if self.schedule else {}),
             "state_names": list(self.state_names),
@@ -264,7 +280,8 @@ class AugmentedONPDynamics:
             "events": self.events,
             "step_s": self.step_s,
             "acceleration_spectral_density": self.spectral_density.tolist(),
-            "noise_model": "substep_local_continuous_Van_Loan",
+            "noise_model": ("substep_local_continuous_Van_Loan" if backend == "python"
+                            else "substep_local_continuous_Lyapunov"),
             "deterministic_adaptive_sensitivity": "whole_interval_for_constant_zero_noise_states",
             "model": self.model_identity,
         }
@@ -324,7 +341,17 @@ class AugmentedONPDynamics:
                     ctx = replace(ctx, cr=self.context.cr * value)
         return ctx, env
 
+    def _active_slots(self, parameters, epoch):
+        offsets = {i: j for j, i in self.drift_pairs}
+        return [(i, p.mean, p.rate, p.spectral_density, offsets.get(i))
+                for i, p in enumerate(parameters, 6) if p.active(epoch)]
+
     def _map(self, state, t, h, parameters):
+        if parameters and getattr(self.propagator, "numeric_backend", None) == "rust":
+            from sim.rust_estimation_backend import augmented_trials
+
+            mid, end = augmented_trials(state, (), h, self._active_slots(parameters, t + h / 2))[0]
+            return self._advance_trial(mid, end, t, h)
         middle, end = state.copy(), state.copy()
         for i, p in enumerate(parameters, 6):
             if not p.active(t + h / 2):
@@ -337,22 +364,90 @@ class AugmentedONPDynamics:
                 continue
             integral = h if not p.rate else -np.expm1(-p.rate * h) / p.rate
             end[j] += p.mean * h + (state[i] - p.mean) * integral
+        return self._advance_trial(middle, end, t, h)
+
+    def _advance_trial(self, middle, end, t, h):
         ctx, env = self.force_inputs(middle)
         # Adaptive step history must not leak from a preceding sensitivity trial.
         prop = copy.copy(self.propagator)
         prop._rkf78_h_next = prop._rkf78_last_t_s = None
         end[:6] = prop.propagate(
-            x_eci=state[:6].copy(),
+            x_eci=middle[:6].copy(),
             dt_s=h,
             t_s=t,
             command_accel_eci_km_s2=self.schedule.acceleration(middle, t + h / 2) if self.schedule else np.zeros(3),
             env=env,
             ctx=ctx,
         )
+        self.last_numeric_path = getattr(prop, "last_numeric_path", None)
+        if self.last_numeric_path:
+            self.last_numeric_paths.add(self.last_numeric_path)
         return end
+
+    def _transition_step(self, x, t, h, parameters):
+        validate_central_steps(x, self.steps)
+        if len(x) == 6 and self.schedule is None and getattr(self.propagator, "numeric_backend", None) == "rust":
+            from sim.rust_relative_backend import finite_difference_stm, try_orbit_trial_batch
+
+            rows = np.vstack([x, *[x + sign * dx for dx in np.diag(self.steps) for sign in (1, -1)]])
+            trials = try_orbit_trial_batch(self.propagator, rows, [h], self.context)
+            if trials is not None:
+                self.last_numeric_path = self.propagator.last_numeric_path
+                self.last_numeric_paths.add(self.last_numeric_path)
+                return trials[0], finite_difference_stm(trials[1:].reshape(6, 12), self.steps)
+            # Full force plans and adaptive propagators must evaluate each
+            # perturbation with its own reset integration history.
+            nominal = self._map(x, t, h, parameters)
+            samples = np.array([self._map(row, t, h, parameters) for row in rows[1:]])
+            return nominal, finite_difference_stm(samples.reshape(6, 12), self.steps)
+        if getattr(self.propagator, "numeric_backend", None) == "rust":
+            from sim.rust_estimation_backend import augmented_transition, augmented_trials
+
+            trials = augmented_trials(x, self.steps, h, self._active_slots(parameters, t + h / 2))
+            # Clock and station states do not affect the force model.
+            batch = None
+            if not self.schedule and not any(p.kind in {"cd_scale", "srp_scale"} for p in parameters):
+                from sim.rust_relative_backend import try_orbit_trial_batch
+
+                batch = try_orbit_trial_batch(self.propagator, trials[:13, 0, :6], [h], self.context)
+            if batch is None:
+                for mid, end in trials:
+                    self._advance_trial(mid, end, t, h)
+            else:
+                trials[:13, 1, :6] = batch
+                trials[13:, 1, :6] = batch[0]
+                self.last_numeric_path = self.propagator.last_numeric_path
+                self.last_numeric_paths.add(self.last_numeric_path)
+            return trials[0, 1].copy(), augmented_transition(self.steps, trials[1:, 1])
+        nominal = self._map(x, t, h, parameters)
+        phi = np.empty((len(x), len(x)))
+        for i, step in enumerate(self.steps):
+            plus, minus = x.copy(), x.copy()
+            plus[i] += step
+            minus[i] -= step
+            phi[:, i] = (self._map(plus, t, h, parameters) - self._map(minus, t, h, parameters)) / (2 * step)
+        return nominal, phi
 
     def _generator(self, state, t, parameters):
         n = len(state)
+        # Noise is linearized at a different state. Only the Cartesian
+        # and force-scale slots are differenced for acceleration.
+        axes = [*range(6), *(i for i, p in enumerate(parameters, 6) if p.kind in {"cd_scale", "srp_scale"})]
+        validate_central_steps(state[axes], self.steps[axes])
+        if getattr(self.propagator, "numeric_backend", None) == "rust":
+            from sim.rust_estimation_backend import augmented_generator, augmented_trials
+
+            samples = np.zeros((n, 2, 3))
+            trials = augmented_trials(state, self.steps, 0., ())[1:, 0].reshape(n, 2, n)
+            for i, pair in enumerate(trials):
+                if i >= 6 and parameters[i - 6].kind not in {"cd_scale", "srp_scale"}:
+                    continue
+                for j, trial in enumerate(pair):
+                    ctx, env = self.force_inputs(trial)
+                    samples[i, j] = self.propagator.acceleration_at(
+                        t_s=t, x_eci=trial[:6], command_accel_eci_km_s2=np.zeros(3), env=env, ctx=ctx
+                    )
+            return augmented_generator(self.steps, samples, self.spectral_density, self._active_slots(parameters, t))
         a, q = np.zeros((n, n)), np.zeros((n, n))
         a[:3, 3:6] = np.eye(3)
         q[3:6, 3:6] = np.diag(self.spectral_density)
@@ -466,6 +561,11 @@ class AugmentedONPDynamics:
         ):
             raise ValueError("invalid augmented prediction state or interval")
         n = len(x)
+        self.last_numeric_paths.clear()
+        self.last_numeric_path = None
+        self.last_noise_path = None
+        backend = normalize_numeric_backend(getattr(self.propagator, "numeric_backend", None))
+        noise_path = "rust_stochastic_integrals" if backend == "rust" else "python_van_loan"
         transition, noise = np.eye(n), np.zeros((n, n))
         if resolve_rtn:
             from sim.estimation.forecast_verification import _rtn_matrix
@@ -486,37 +586,51 @@ class AugmentedONPDynamics:
                 and all(p.rate == 0 and p.spectral_density == 0 for p in parameters)
             )
             h = boundary - t if adaptive_interval else min(self.step_s, boundary - t)
-            nominal = self._map(x, t, h, parameters)
-            phi = np.empty((n, n))
-            for i, step in enumerate(self.steps):
-                plus, minus = x.copy(), x.copy()
-                plus[i] += step
-                minus[i] -= step
-                phi[:, i] = (self._map(plus, t, h, parameters) - self._map(minus, t, h, parameters)) / (2 * step)
+            nominal, phi = self._transition_step(x, t, h, parameters)
             if resolve_rtn:
                 middle = self._map(x, t, h / 2, parameters)
                 a, _ = self._generator(middle, t + h / 2, parameters)
                 axes = _rtn_matrix(middle)
                 injection = np.zeros((6, 3))
                 injection[3:] = axes.T
-                # Integrate the forcing with the same midpoint linearization
-                # as Van Loan. Transport earlier increments with the ONP STM.
-                augmented = np.zeros((9, 9))
-                augmented[:6, :6] = a
-                augmented[:6, 6:] = injection
-                sensitivity = phi @ sensitivity + expm(augmented * h)[:6, 6:]
-                for i, direction in enumerate(injection.T):
-                    local = discrete_noise(a, np.outer(direction, direction), h)
-                    kernels[i] = phi @ kernels[i] @ phi.T + local
+                # The ONP transition carries earlier increments. Integrate
+                # all three new channels on the same frozen midpoint grid.
+                channels = np.stack([np.outer(v, v) for v in injection.T])
+                if backend == "rust":
+                    from sim.rust_estimation_backend import stochastic_integrals
+
+                    local, response = stochastic_integrals(a, channels, h, injection)
+                else:
+                    augmented = np.zeros((9, 9))
+                    augmented[:6, :6] = a
+                    augmented[:6, 6:] = injection
+                    response = expm(augmented * h)[:6, 6:]
+                    local = np.stack([discrete_noise(a, q, h, numeric_backend=backend) for q in channels])
+                self.last_noise_path = noise_path
             elif np.any(self.spectral_density) or any(p.spectral_density for p in parameters):
                 midpoint = self._map(x, t, h / 2, parameters)
                 a, q = self._generator(midpoint, t + h / 2, parameters)
-                local_noise = discrete_noise(a, q, h)
+                local_noise = discrete_noise(a, q, h, numeric_backend=backend)
+                self.last_noise_path = noise_path
             else:
                 local_noise = np.zeros_like(noise)
-            if not resolve_rtn:
-                noise = phi @ noise @ phi.T + local_noise
-            transition, x, t = phi @ transition, nominal, t + h
+            if backend == "rust":
+                from sim.rust_estimation_backend import augmented_accumulate
+
+                if resolve_rtn:
+                    transition, sensitivity, kernels = augmented_accumulate(
+                        phi, transition, kernels, local, sensitivity=sensitivity, response=response
+                    )
+                else:
+                    transition, noise = augmented_accumulate(phi, transition, noise, local_noise)
+            else:
+                if resolve_rtn:
+                    sensitivity = phi @ sensitivity + response
+                    kernels = phi @ kernels @ phi.T + local
+                else:
+                    noise = phi @ noise @ phi.T + local_noise
+                transition = phi @ transition
+            x, t = nominal, t + h
             self._impulse(x, t, 1, transition, noise)
         if resolve_rtn:
             return x, transition, sensitivity, np.stack([self.stabilize(k) for k in kernels])

@@ -96,12 +96,13 @@ def run_onp_refinement_queue(
     selected_ids = resolve_selected_object_ids(cfg)
     cases = load_onp_refinement_cases(cfg.store_path, object_ids=selected_ids)
     validated_cases = [case for case in cases if case.status == "validated" and case.validation_status == "ok"]
+    # The store treats an empty case_ids tuple as an unrestricted recovery.
     recovered = (
         recover_incomplete_onp_refinement_runs(
             cfg.store_path,
             case_ids=tuple(case.case_id for case in validated_cases),
         )
-        if recover_incomplete
+        if recover_incomplete and validated_cases
         else 0
     )
     packet_by_id = {

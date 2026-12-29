@@ -30,6 +30,13 @@ _DISPOSITIONS = {"accepted", "degraded", "review_required", "rejected", "stale",
 
 
 def _canonical(value: Any) -> Any:
+    # Dense retained covariances contain mostly plain JSON numbers. Keep
+    # subclasses on the original conversion path, including NumPy scalars.
+    kind = type(value)
+    if kind is float and math.isfinite(value):
+        return value
+    if kind is int or kind is str or kind is bool or value is None:
+        return value
     if isinstance(value, Mapping):
         return {str(k): _canonical(v) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
@@ -963,13 +970,16 @@ def build_engineer_review(
         state_keys=(("state", "covariance"), ("predicted_state", "predicted_covariance")),
         parameter_names=names,
     )
+    # The normalized result is read-only for the remainder of this review.
+    # Its digest can differ from both the raw input and a producer's binding.
+    normalized_digest = _digest(result)
     expected_bindings = [
         str(value)
         for value in (
             source_sha256,
             result.get("result_sha256"),
             raw_solution_digest,
-            _digest(result),
+            normalized_digest,
             None if operation_metadata is None else operation_metadata.get("result_sha256"),
         )
         if value
@@ -1062,8 +1072,9 @@ def build_engineer_review(
         for key, value in (operation_metadata or {}).items()
         if key in stable_operation_keys
     }
+    solution_digest = str(result.get("result_sha256", normalized_digest))
     if operation_binding:
-        operation_binding.setdefault("result_sha256", str(result.get("result_sha256", _digest(result))))
+        operation_binding.setdefault("result_sha256", solution_digest)
     current_for_comparison = {
         "operation": operation_binding.get("operation"),
         "disposition": evaluated_quality,
@@ -1073,8 +1084,8 @@ def build_engineer_review(
     data = {
         "schema": SCHEMA,
         "object_id": object_id,
-        "source_sha256": source_sha256 or str(result.get("result_sha256", _digest(result))),
-        "solution_sha256": str(result.get("result_sha256", _digest(result))),
+        "source_sha256": source_sha256 or solution_digest,
+        "solution_sha256": solution_digest,
         "metrics": flat_metrics,
         "measurement": flat_metrics["measurement"],
         "innovation": flat_metrics["innovation"],

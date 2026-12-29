@@ -156,6 +156,30 @@ def test_slice_uses_fractional_nanosecond_bounds_for_points_and_intervals(tmp_pa
     assert query_review_slice(exact, "SELECT invocation_id FROM fsw_invocations").rows == [{"invocation_id": 11}]
 
 
+def test_slice_keeps_device_fields_for_overlapping_realization_intervals(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.executemany(
+            "INSERT INTO actuator_realization (object_id, actuator_id, interval_start_ns, interval_end_ns) "
+            "VALUES (?, ?, ?, ?)",
+            [
+                ("chaser", "wheel", 10**9, 2 * 10**9),
+                ("chaser", "wheel", 0, 10**9),
+                ("chaser", "jet", 10**9, 1_500_000_000),
+                ("target", "wheel", 10**9, 1_500_000_000),
+            ],
+        )
+        db.execute(
+            "INSERT INTO actuator_device_state (object_id, actuator_id, interval_start_ns, field_name) "
+            "SELECT object_id, actuator_id, interval_start_ns, 'reading' FROM actuator_realization"
+        )
+    target = tmp_path / "slice"
+    receipt = create_review_slice(run, target, start_s=1.5000000004, end_s=1.75, families=["fsw"])
+    assert receipt["row_counts_after"]["actuator_realization"] == 1
+    result = query_review_slice(target, "SELECT object_id, actuator_id, interval_start_ns FROM actuator_device_state")
+    assert result.rows == [{"object_id": "chaser", "actuator_id": "wheel", "interval_start_ns": 10**9}]
+
+
 def test_slice_rejects_manifest_scope_tampering(tmp_path: Path) -> None:
     run = _run(tmp_path)
     target = tmp_path / "slice"
@@ -509,6 +533,18 @@ def test_planetary_review_closes_sqlite_before_publishing(tmp_path: Path, monkey
     assert not (Path(outputs["sqlite"]).parent / "run.sqlite.tmp").exists()
 
 
+def test_local_planetary_review_keeps_previous_pair_on_schema_failure(tmp_path: Path) -> None:
+    payload, context = _planetary_review_inputs(tmp_path)
+    outputs = write_single_run_review_store(payload=payload, context=context, artifacts={})
+    previous = {path: Path(path).read_bytes() for path in outputs.values()}
+    (tmp_path / "review" / "schema.json.tmp").mkdir()
+    payload["summary"]["generated_utc"] = "2026-01-02T00:00:00Z"
+    with pytest.raises(OSError):
+        write_single_run_review_store(payload=payload, context=context, artifacts={})
+    assert {path: Path(path).read_bytes() for path in outputs.values()} == previous
+    assert not (tmp_path / "review" / "run.sqlite.tmp").exists()
+
+
 def test_protected_planetary_review_publishes_logical_paths_and_digest(tmp_path: Path) -> None:
     run = tmp_path / "planetary-run"
     db = run / "review" / "run.sqlite"
@@ -777,6 +813,27 @@ def test_slice_scopes_analysis_rows_to_selected_objects(tmp_path: Path) -> None:
     ]
     assert query_review_slice(target, "SELECT candidate_id FROM mission_recovery_burns").rows == [
         {"candidate_id": "candidate-chaser"}
+    ]
+
+
+def test_slice_preserves_recovery_candidate_matching(tmp_path: Path) -> None:
+    run = _run(tmp_path)
+    with sqlite3.connect(run / "review" / "run.sqlite") as db:
+        db.execute("DROP TABLE mission_recovery_candidates")
+        db.execute("CREATE TABLE mission_recovery_candidates (candidate_id TEXT COLLATE NOCASE, object_id TEXT)")
+        db.executemany(
+            "INSERT INTO mission_recovery_candidates VALUES (?, ?)",
+            [("A", "target"), ("A", "chaser"), ("A", "chaser"), ("B", "target"), (None, "chaser")],
+        )
+        db.executemany(
+            "INSERT INTO mission_recovery_burns (candidate_id, burn_index, start_time_s, duration_s) "
+            "VALUES (?, ?, ?, 0.5)",
+            [("a", 0, 0.5), ("A", 1, 2), ("A", 2, 3), ("b", 3, 1), ("orphan", 4, 1), (None, 5, 1)],
+        )
+    target = tmp_path / "recovery-slice"
+    create_review_slice(run, target, start_s=1, end_s=2, object_ids=["chaser"], families=["global_metrics"])
+    assert query_review_slice(target, "SELECT burn_index FROM mission_recovery_burns ORDER BY burn_index").rows == [
+        {"burn_index": 0}, {"burn_index": 1},
     ]
 
 

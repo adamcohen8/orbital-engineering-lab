@@ -20,7 +20,7 @@ def _extension() -> Any:
     except ImportError as exc:  # pragma: no cover - depends on optional wheel
         raise RuntimeError(
             "Rust control backend requested but oel_rust_orbit is unavailable; "
-            "install the optional oel_rust_orbit wheel first"
+            "install the compatible oel_rust_orbit wheel first"
         ) from exc
 
 

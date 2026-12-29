@@ -39,17 +39,20 @@ class JointStateEstimator(Estimator):
             raise ValueError("JointStateEstimator expects 13-state belief [r,v,q,w].")
         if measurement is not None and measurement.vector.size not in {6, 13}:
             raise ValueError("JointStateEstimator measurements must contain 6 orbit states or 13 joint states.")
+        # Validate before normalization can replace a bad quaternion with identity
+        # and before the orbit estimator can advance recovery state.
+        if measurement is not None and not np.all(np.isfinite(measurement.vector[6:13])):
+            raise ValueError("attitude measurement vector must contain finite values.")
 
         x = belief.state
         p = belief.covariance
-        if p.shape == (13, 13) and (
-            np.any(np.abs(p[:6, 6:13]) > 1.0e-15) or np.any(np.abs(p[6:13, :6]) > 1.0e-15)
+        if p.shape == (13, 13) and not (
+            np.all(np.abs(p[:6, 6:13]) <= 1.0e-15) and np.all(np.abs(p[6:13, :6]) <= 1.0e-15)
         ):
             raise ValueError("JointStateEstimator does not support orbit-attitude cross covariance.")
 
         orb_belief = StateBelief(state=x[:6], covariance=p[:6, :6], last_update_t_s=belief.last_update_t_s)
         orb_meas = None if measurement is None else Measurement(vector=measurement.vector[:6], t_s=measurement.t_s)
-        orb_upd = self.orbit_estimator.update(orb_belief, orb_meas, t_s)
 
         att_state = np.hstack((normalize_quaternion(x[6:10]), np.array(x[10:13], dtype=float)))
         att_cov = p[6:13, 6:13] if p.shape == (13, 13) else np.eye(7) * self.attitude_meas_var
@@ -61,7 +64,9 @@ class JointStateEstimator(Estimator):
             )
             att_meas = Measurement(vector=att_meas_vec, t_s=measurement.t_s)
         assert self.attitude_estimator is not None
+        # Finish the independent attitude update before consuming a pending orbit innovation.
         att_upd = self.attitude_estimator.update(att_belief, att_meas, t_s)
+        orb_upd = self.orbit_estimator.update(orb_belief, orb_meas, t_s)
 
         x_upd = np.hstack((orb_upd.state, normalize_quaternion(att_upd.state[:4]), att_upd.state[4:7]))
 

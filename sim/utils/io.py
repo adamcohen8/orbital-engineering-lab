@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import sqlite3
 import stat
 from collections.abc import Callable
@@ -261,8 +262,8 @@ def canonical_evidence_artifact_bytes(
             return content
 
     evidence_root = Path(root).absolute()
-    artifact_paths = _unique_artifact_reference_suffixes(
-        tuple(item.relative_to(evidence_root).as_posix() for item in evidence_root.rglob("*") if item.is_file())
+    artifact_paths = frozenset(
+        item.relative_to(evidence_root).as_posix() for item in evidence_root.rglob("*") if item.is_file()
     )
     normalize = _evidence_root_normalizer(evidence_root, artifact_paths)
     if suffix == ".sqlite":
@@ -301,16 +302,6 @@ def _canonical_sqlite_bytes(content: bytes, normalize: Callable[[Any], Any]) -> 
         connection.close()
 
 
-def _unique_artifact_reference_suffixes(artifact_paths: tuple[str, ...]) -> tuple[str, ...]:
-    counts: dict[str, int] = {}
-    for relative in artifact_paths:
-        parts = relative.split("/")
-        for index in range(len(parts)):
-            suffix = "/".join(parts[index:])
-            counts[suffix] = counts.get(suffix, 0) + 1
-    return tuple(sorted((suffix for suffix, count in counts.items() if count == 1), key=len, reverse=True))
-
-
 def _reject_duplicate_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     value: dict[str, Any] = {}
     for key, item in pairs:
@@ -343,19 +334,53 @@ def _normalize_nested_manifest_receipts(value: Any) -> Any:
     return {**value, "files": [{"path": item["path"]} for item in files]}
 
 
-def _evidence_root_normalizer(root: Path, artifact_paths: tuple[str, ...]) -> Callable[[Any], Any]:
+_STAGED_EVIDENCE_DIR = re.compile(r"\.(.+)\.building-[a-z0-9_]{8}")
+
+
+def _evidence_root_normalizer(root: Path, artifact_paths: frozenset[str]) -> Callable[[Any], Any]:
     prefix = str(root)
     descendant_prefix = prefix + os.sep
     atomic_prefix = str(root.parent / f".{root.name}.building-")
-    suffixes = tuple((os.sep + relative.replace("/", os.sep), relative) for relative in artifact_paths)
+    parent_prefix = str(root.parent.parent / f".{root.parent.name}.building-")
+
+    def staged_as(component: str, expected: str) -> bool:
+        match = _STAGED_EVIDENCE_DIR.fullmatch(component)
+        return match is not None and match[1] == expected
 
     def normalize(value: Any) -> Any:
         if isinstance(value, str):
-            is_root_path = value == prefix or value.startswith(descendant_prefix)
-            if (is_root_path or value.startswith(atomic_prefix)) and os.path.isabs(value):
-                for suffix, relative in suffixes:
-                    if value.endswith(suffix):
-                        return "$EVIDENCE_ROOT/" + relative
+            # Keep literal placeholders distinct from canonicalized paths.
+            if value.startswith("$"):
+                return "$" + value
+            if value == prefix:
+                return "$EVIDENCE_ROOT"
+            is_root_path = value.startswith(descendant_prefix)
+            if not (is_root_path or value.startswith((atomic_prefix, parent_prefix))):
+                return value
+            # Path would silently turn a trailing separator or '/.' into a file.
+            if os.path.normpath(value) != value:
+                return value
+            # A campaign and its child runs publish independently via mkdtemp.
+            # Match the full retained path, since sibling batches can write
+            # identically named files. Never infer identity from a suffix.
+            if value.startswith(parent_prefix) and not is_root_path:
+                # The child can also be replayed after its parent is published.
+                parent, *parts = Path(value).relative_to(root.parent.parent).parts
+                if not staged_as(parent, root.parent.name):
+                    return value
+            else:
+                parts = Path(value).relative_to(root.parent).parts
+            if len(parts) < 2 or (parts[0] != root.name and not staged_as(parts[0], root.name)):
+                return value
+            relative = "/".join(parts[1:])
+            if relative not in artifact_paths and ".building-" in relative:
+                parents = [
+                    match[1] if (match := _STAGED_EVIDENCE_DIR.fullmatch(part)) else part
+                    for part in parts[1:-1]
+                ]
+                relative = "/".join([*parents, parts[-1]])
+            if relative in artifact_paths:
+                return "$EVIDENCE_ROOT/" + relative
             if is_root_path:
                 return "$EVIDENCE_ROOT" + value[len(prefix) :]
             return value

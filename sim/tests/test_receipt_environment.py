@@ -127,3 +127,92 @@ def test_compatibility_rejects_source_installed_version_mismatch() -> None:
     }
 
     assert environment.compatibility(expected, expected) == "unsupported"
+
+
+def test_receipt_versions_rediscover_packages_and_reread_identically_sized_metadata(tmp_path, monkeypatch):
+    import os
+    from importlib import metadata
+
+    paths = [tmp_path / s / "demo-1.dist-info" for s in ("first", "second")]
+    for version, path in zip(("1.0", "2.0"), paths, strict=True):
+        path.mkdir(parents=True)
+        (path / "METADATA").write_text(f"Metadata-Version: 2.1\nName: demo\nVersion: {version}\n", encoding="utf-8")
+    selected = paths[0]
+    monkeypatch.setattr(metadata, "distribution", lambda name: metadata.PathDistribution(selected))
+    reads = []
+    read_text = metadata.PathDistribution.read_text
+
+    def counted(dist, filename):
+        reads.append(filename)
+        return read_text(dist, filename)
+
+    monkeypatch.setattr(metadata.PathDistribution, "read_text", counted)
+    cache = environment._parsed_metadata
+    cache.cache_clear()
+    try:
+        assert environment._distribution_version("demo") == "1.0"
+        assert environment._distribution_version("demo") == "1.0"
+        assert cache.cache_info().hits == 1
+        file = selected / "METADATA"
+        previous = file.stat()
+        file.write_text("Metadata-Version: 2.1\nName: demo\nVersion: 3.0\n", encoding="utf-8")
+        os.utime(file, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        assert environment._distribution_version("demo") == "3.0"
+        selected = paths[1]
+        assert environment._distribution_version("demo") == "2.0"
+        (selected / "METADATA").unlink()
+        (selected / "PKG-INFO").write_text("Name: demo\nVersion: 4.0\n", encoding="utf-8")
+        reads.clear()
+        assert environment._distribution_version("demo") == "4.0"
+        assert reads == ["METADATA", "PKG-INFO"]
+    finally:
+        cache.cache_clear()
+
+
+def test_receipt_versions_respect_custom_metadata_providers(monkeypatch):
+    from importlib import metadata
+
+    class Custom(metadata.PathDistribution):
+        @property
+        def version(self):
+            return "  5.0  "
+
+    monkeypatch.setattr(metadata, "distribution", lambda name: Custom(None))
+    assert environment._distribution_version("example") == "5.0"
+    monkeypatch.setattr(metadata, "version", lambda name: "6.0")
+    assert environment._distribution_version("example") == "6.0"
+
+
+def test_receipt_versions_support_zip_distributions_without_a_filename(monkeypatch):
+    import io
+    import zipfile
+    from importlib import metadata
+
+    with zipfile.ZipFile(io.BytesIO(), "w") as archive:
+        archive.writestr("demo-1.dist-info/METADATA", "Name: demo\nVersion: 1.0\n")
+        selected = metadata.PathDistribution(zipfile.Path(archive, "demo-1.dist-info/"))
+        monkeypatch.setattr(metadata, "distribution", lambda name: selected)
+        assert environment._distribution_version("demo") == "1.0"
+
+
+def test_receipt_versions_replay_missing_version_warnings(tmp_path, monkeypatch):
+    import warnings
+    from importlib import metadata
+
+    path = tmp_path / "demo-1.dist-info"
+    path.mkdir()
+    (path / "METADATA").write_text("Name: demo\n", encoding="utf-8")
+    monkeypatch.setattr(metadata, "distribution", lambda name: metadata.PathDistribution(path))
+
+    def probe(read):
+        with warnings.catch_warnings(record=True) as observed:
+            warnings.simplefilter("always")
+            values = []
+            for _ in range(2):
+                try:
+                    values.append(read("demo"))
+                except KeyError:
+                    values.append(None)
+            return values, [(w.category, str(w.message), w.filename, w.lineno) for w in observed]
+
+    assert probe(lambda name: str(metadata.version(name)).strip() or None) == probe(environment._distribution_version)

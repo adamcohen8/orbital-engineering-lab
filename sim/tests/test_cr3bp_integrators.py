@@ -85,14 +85,20 @@ def test_rkf78_forced_state_and_stm_finite_difference():
     duration = 21600.0
     opts = dict(integrator="rkf78", adaptive_atol=1e-13, adaptive_rtol=1e-12)
     command = np.array([1e-7, -2e-7, 3e-7])
-    reference = solve_ivp(
-        lambda t, x: cr3bp_derivative_physical(x, command_accel_km_s2=command),
-        (0.0, duration),
-        state,
-        method="DOP853",
-        rtol=3e-14,
-        atol=1e-13,
-    ).y[:, -1]
+
+    def reference_endpoint(initial, acceleration=None):
+        solution = solve_ivp(
+            lambda t, x: cr3bp_derivative_physical(x, command_accel_km_s2=acceleration),
+            (0.0, duration),
+            initial,
+            method="DOP853",
+            rtol=3e-14,
+            atol=1e-13,
+        )
+        assert solution.success
+        return solution.y[:, -1]
+
+    reference = reference_endpoint(state, command)
     result = propagate_cr3bp_state(state, duration, 0.0, command, **opts)
     np.testing.assert_allclose(result, reference, rtol=1e-11, atol=1e-8)
     reference, phi, info = propagate_cr3bp_reference_stm(state, np.eye(6), duration, 0.0, return_info=True, **opts)
@@ -104,6 +110,13 @@ def test_rkf78_forced_state_and_stm_finite_difference():
         plus = propagate_cr3bp_state(state + delta, duration, 0.0, **opts)
         minus = propagate_cr3bp_state(state - delta, duration, 0.0, **opts)
         np.testing.assert_allclose(phi[:, axis], (plus - minus) / (2 * delta[axis]), rtol=2e-5, atol=2e-5)
+
+        # The reference STM is unforced. Compare physical perturbations so
+        # the position tolerance cannot mask small velocity responses.
+        change = (reference_endpoint(state + delta) - reference_endpoint(state - delta)) / 2
+        predicted = phi @ delta
+        np.testing.assert_allclose(predicted[:3], change[:3], rtol=1e-7, atol=3e-10)
+        np.testing.assert_allclose(predicted[3:], change[3:], rtol=1e-7, atol=3e-15)
 
 
 @pytest.mark.parametrize("function", [propagate_cr3bp_state, propagate_cr3bp_reference_stm])

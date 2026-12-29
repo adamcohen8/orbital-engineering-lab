@@ -6,6 +6,8 @@ import hashlib
 import math
 import re
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
+from numbers import Real
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -21,25 +23,30 @@ MAX_CDM_LINES = 100_000
 _UNIT_VALUE = re.compile(r"^(?P<value>.*?)\s*\[(?P<unit>[^\]]+)\]\s*$")
 _NUMBER = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?$")
 _HEADER_KEYS = ("CCSDS_CDM_VERS", "CREATION_DATE", "ORIGINATOR", "MESSAGE_FOR", "MESSAGE_ID")
-_RELATIVE_KEYS = (
-    "TCA",
-    "MISS_DISTANCE",
-    "RELATIVE_SPEED",
-    "RELATIVE_POSITION_R",
-    "RELATIVE_POSITION_T",
-    "RELATIVE_POSITION_N",
-    "RELATIVE_VELOCITY_R",
-    "RELATIVE_VELOCITY_T",
-    "RELATIVE_VELOCITY_N",
-    "COLLISION_PROBABILITY",
-    "COLLISION_PROBABILITY_METHOD",
-    "SCREEN_START",
+_POSITION_KEYS = ("RELATIVE_POSITION_R", "RELATIVE_POSITION_T", "RELATIVE_POSITION_N")
+_VELOCITY_KEYS = ("RELATIVE_VELOCITY_R", "RELATIVE_VELOCITY_T", "RELATIVE_VELOCITY_N")
+_SCREEN_KEYS = (
+    "START_SCREEN_PERIOD",
+    "STOP_SCREEN_PERIOD",
+    "SCREEN_START",  # Legacy OEL spellings.
     "SCREEN_STOP",
     "SCREEN_VOLUME_FRAME",
     "SCREEN_VOLUME_SHAPE",
     "SCREEN_VOLUME_X",
     "SCREEN_VOLUME_Y",
     "SCREEN_VOLUME_Z",
+    "SCREEN_ENTRY_TIME",
+    "SCREEN_EXIT_TIME",
+)
+_RELATIVE_KEYS = (
+    "TCA",
+    "MISS_DISTANCE",
+    "RELATIVE_SPEED",
+    *_POSITION_KEYS,
+    *_VELOCITY_KEYS,
+    *_SCREEN_KEYS,
+    "COLLISION_PROBABILITY",
+    "COLLISION_PROBABILITY_METHOD",
 )
 _OBJECT_METADATA_KEYS = (
     "OBJECT",
@@ -86,6 +93,35 @@ _ADDITIONAL_KEYS = (
     "THRUST_ACCELERATION",
     "SEDR",
 )
+# CCSDS 508.0-B-1 Tables 3-2 and 3-4. Keep values in the existing
+# metadata maps unit-free and use the same unit table on input and output.
+_OPTIONAL_UNITS = {
+    "SCREEN_VOLUME_X": "m",
+    "SCREEN_VOLUME_Y": "m",
+    "SCREEN_VOLUME_Z": "m",
+    "RECOMMENDED_OD_SPAN": "d",
+    "ACTUAL_OD_SPAN": "d",
+    "RESIDUALS_ACCEPTED": "%",
+    "AREA_PC": "m**2",
+    "AREA_DRG": "m**2",
+    "AREA_SRP": "m**2",
+    "MASS": "kg",
+    "CD_AREA_OVER_MASS": "m**2/kg",
+    "CR_AREA_OVER_MASS": "m**2/kg",
+    "THRUST_ACCELERATION": "m/s**2",
+    "SEDR": "W/kg",
+}
+_OPTIONAL_DATES = {
+    "START_SCREEN_PERIOD",
+    "STOP_SCREEN_PERIOD",
+    "SCREEN_START",
+    "SCREEN_STOP",
+    "SCREEN_ENTRY_TIME",
+    "SCREEN_EXIT_TIME",
+    "TIME_LASTOB_START",
+    "TIME_LASTOB_END",
+}
+_COUNTS = {"OBS_AVAILABLE", "OBS_USED", "TRACKS_AVAILABLE", "TRACKS_USED"}
 _STATE_KEYS = ("X", "Y", "Z", "X_DOT", "Y_DOT", "Z_DOT")
 _COVARIANCE_KEYS = (
     "CR_R",
@@ -153,9 +189,9 @@ class CdmHeader:
 class CdmRelativeMetadata:
     tca: str
     miss_distance_m: float
-    relative_speed_m_s: float
-    relative_position_rtn_m: tuple[float, float, float]
-    relative_velocity_rtn_m_s: tuple[float, float, float]
+    relative_speed_m_s: float | None = None
+    relative_position_rtn_m: tuple[float, float, float] | None = None
+    relative_velocity_rtn_m_s: tuple[float, float, float] | None = None
     collision_probability: float | None = None
     collision_probability_method: str | None = None
     optional: Mapping[str, str] | None = None
@@ -193,21 +229,29 @@ def _assignment(line: str, line_number: int) -> tuple[str, str, str | None]:
     unit = match.group("unit").strip() if match else None
     if not value:
         raise CcsdsCdmError(f"line {line_number}: {key} requires a value.")
+    # User-defined fields are stored and serialized as opaque strings.
+    # Keep any bracketed unit with the value for semantic comparison.
+    if key.startswith("USER_DEFINED_"):
+        return key, raw_value, None
     return key, value, unit
 
 
 def _normalized_unit(unit: str) -> str:
-    return unit.lower().replace(" ", "").replace("^", "**")
+    return unit.replace(" ", "").replace("^", "**")
 
 
 def _validate_unit(key: str, unit: str | None, line_number: int) -> None:
     if unit is None:
         return
     expected: set[str] | None = None
-    if key in {"MISS_DISTANCE", "RELATIVE_POSITION_R", "RELATIVE_POSITION_T", "RELATIVE_POSITION_N"}:
+    if key in _OPTIONAL_UNITS:
+        expected = {_OPTIONAL_UNITS[key]}
+    elif key == "MISS_DISTANCE" or key in _POSITION_KEYS:
         expected = {"m"}
-    elif key in {"RELATIVE_SPEED", "RELATIVE_VELOCITY_R", "RELATIVE_VELOCITY_T", "RELATIVE_VELOCITY_N"}:
+    elif key == "RELATIVE_SPEED" or key in _VELOCITY_KEYS:
         expected = {"m/s", "m*s**-1"}
+    elif key in _RELATIVE_KEYS or key in _OD_KEYS:
+        raise CcsdsCdmError(f"line {line_number}: {key} does not accept a unit.")
     elif key in _STATE_KEYS[:3]:
         expected = {"km"}
     elif key in _STATE_KEYS[3:]:
@@ -234,6 +278,17 @@ def _finite(values: Mapping[str, str], key: str) -> float:
     result = float(value)
     if not math.isfinite(result):
         raise CcsdsCdmError(f"CDM keyword {key} must be finite.")
+    # Binary rounding can turn a nonzero variance into zero or an invalid
+    # probability into exactly one. Check the source digits at those boundaries.
+    if result == 0.0 or (key == "COLLISION_PROBABILITY" and result == 1.0):
+        try:
+            exact = Decimal(value)
+        except InvalidOperation as exc:
+            raise CcsdsCdmError(f"CDM keyword {key} is outside the supported numeric range.") from exc
+        if result == 0.0 and not exact.is_zero():
+            raise CcsdsCdmError(f"CDM keyword {key} underflows to zero.")
+        if key == "COLLISION_PROBABILITY" and exact > 1:
+            raise CcsdsCdmError("COLLISION_PROBABILITY must be finite and lie in [0, 1].")
     return result
 
 
@@ -242,6 +297,28 @@ def _date(value: str, key: str) -> None:
         parse_epoch(value, TimeScale.UTC)
     except (FrameTimeError, ValueError) as exc:
         raise CcsdsCdmError(f"{key} must be a valid UTC CCSDS epoch: {exc}") from exc
+
+
+def _validate_optional(values: Mapping[str, str]) -> None:
+    for key, value in values.items():
+        if not isinstance(value, str):
+            raise CcsdsCdmError(f"CDM keyword {key} must contain text.")
+        if key in _OPTIONAL_DATES:
+            _date(value, key)
+        elif key in _COUNTS:
+            if not re.fullmatch(r"[+]?[0-9]+", value) or _finite(values, key) > 2147483647:
+                raise CcsdsCdmError(f"{key} must be a nonnegative 32-bit integer.")
+        elif key in _OPTIONAL_UNITS or key == "WEIGHTED_RMS":
+            number = _finite(values, key)
+            if key == "RESIDUALS_ACCEPTED" and not 0.0 <= number <= 100.0:
+                raise CcsdsCdmError("RESIDUALS_ACCEPTED must be a percentage in [0, 100].")
+
+
+def _optional_vector(values: Mapping[str, str], keys: tuple[str, str, str]) -> tuple[float, float, float] | None:
+    # Each reported vector is optional. Never fill a partial vector with zero.
+    if not any(key in values for key in keys):
+        return None
+    return tuple(_finite(values, key) for key in keys)
 
 
 def _covariance(values: Mapping[str, str]) -> tuple[tuple[float, ...], ...]:
@@ -288,6 +365,9 @@ def parse_cdm_kvn(text: str, *, source_sha256: str | None = None) -> CdmMessage:
         raise CcsdsCdmError("CDM input must be NUL-free Unicode text.")
     if len(text.encode("utf-8")) > MAX_CDM_BYTES:
         raise CcsdsCdmError(f"CDM input exceeds the {MAX_CDM_BYTES}-byte limit.")
+    # Other splitlines() separators could promote comment text to a report.
+    if re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+        raise CcsdsCdmError("CDM records require CR or LF line breaks.")
     lines = text.splitlines()
     if len(lines) > MAX_CDM_LINES:
         raise CcsdsCdmError(f"CDM input exceeds the {MAX_CDM_LINES} line limit.")
@@ -344,7 +424,7 @@ def parse_cdm_kvn(text: str, *, source_sha256: str | None = None) -> CdmMessage:
     for key in ("CCSDS_CDM_VERS", "CREATION_DATE", "ORIGINATOR"):
         if not preamble.get(key, "").strip():
             raise CcsdsCdmError(f"CDM is missing required header keyword {key}.")
-    required_relative = _RELATIVE_KEYS[:9]
+    required_relative = ("TCA", "MISS_DISTANCE")
     missing_relative = [key for key in required_relative if not preamble.get(key, "").strip()]
     if missing_relative:
         raise CcsdsCdmError(f"CDM relative metadata is missing: {missing_relative}.")
@@ -359,14 +439,14 @@ def parse_cdm_kvn(text: str, *, source_sha256: str | None = None) -> CdmMessage:
         relative=CdmRelativeMetadata(
             tca=preamble["TCA"],
             miss_distance_m=_finite(preamble, "MISS_DISTANCE"),
-            relative_speed_m_s=_finite(preamble, "RELATIVE_SPEED"),
-            relative_position_rtn_m=tuple(_finite(preamble, key) for key in _RELATIVE_KEYS[2 + 1 : 6]),
-            relative_velocity_rtn_m_s=tuple(_finite(preamble, key) for key in _RELATIVE_KEYS[6:9]),
+            relative_speed_m_s=_finite(preamble, "RELATIVE_SPEED") if "RELATIVE_SPEED" in preamble else None,
+            relative_position_rtn_m=_optional_vector(preamble, _POSITION_KEYS),
+            relative_velocity_rtn_m_s=_optional_vector(preamble, _VELOCITY_KEYS),
             collision_probability=_finite(preamble, "COLLISION_PROBABILITY")
             if "COLLISION_PROBABILITY" in preamble
             else None,
             collision_probability_method=preamble.get("COLLISION_PROBABILITY_METHOD"),
-            optional={key: preamble[key] for key in _RELATIVE_KEYS[11:] if key in preamble},
+            optional={key: preamble[key] for key in _SCREEN_KEYS if key in preamble},
         ),
         objects=(_object(object_values[0], "OBJECT1"), _object(object_values[1], "OBJECT2")),
         user_defined={key: value for key, value in preamble.items() if key.startswith("USER_DEFINED_")},
@@ -391,44 +471,77 @@ def read_cdm_kvn(path: str | Path, *, max_bytes: int = MAX_CDM_BYTES) -> CdmMess
     return parse_cdm_kvn(text, source_sha256=hashlib.sha256(raw).hexdigest())
 
 
+def _validate_text_fields(*values: str | None) -> None:
+    for value in values:
+        if value is not None and (
+            not isinstance(value, str) or re.search(r"[\x00\r\n\v\f\x1c-\x1e\x85\u2028\u2029]", value)
+        ):
+            raise CcsdsCdmError("CDM fields and comments must be single-line, NUL-free text.")
+
+
+def _validate_user_defined(fields: Mapping[str, str]) -> None:
+    # These keys are written verbatim. They must never become standard fields.
+    for key, value in fields.items():
+        if not isinstance(key, str) or not re.fullmatch(r"USER_DEFINED_[A-Z0-9_]*", key):
+            raise CcsdsCdmError("CDM user fields require a USER_DEFINED_ keyword.")
+        _validate_text_fields(value)
+
+
 def validate_cdm(message: CdmMessage) -> None:
+    from sim.analysis.conjunction_probability import ConjunctionProbabilityError, validate_covariance
+
     if message.header.version != "1.0":
         raise CcsdsCdmError(f"{CCSDS_CDM_PROFILE} supports CCSDS CDM version 1.0 only.")
+    if len(message.objects) != 2 or tuple(item.object.upper() for item in message.objects) != ("OBJECT1", "OBJECT2"):
+        raise CcsdsCdmError("The bounded CDM profile requires exactly OBJECT1 then OBJECT2.")
+    _validate_text_fields(
+        message.header.creation_date,
+        message.header.originator,
+        message.header.message_for,
+        message.header.message_id,
+        message.relative.tca,
+        message.relative.collision_probability_method,
+        *(message.relative.optional or {}).values(),
+        *message.comments,
+    )
+    _validate_user_defined(message.user_defined or {})
     _date(message.header.creation_date, "CREATION_DATE")
     _date(message.relative.tca, "TCA")
-    scalar_values = (
-        ("MISS_DISTANCE", message.relative.miss_distance_m),
-        ("RELATIVE_SPEED", message.relative.relative_speed_m_s),
-    )
+    _validate_optional(message.relative.optional or {})
+    scalar_values = [("MISS_DISTANCE", message.relative.miss_distance_m)]
+    if message.relative.relative_speed_m_s is not None:
+        scalar_values.append(("RELATIVE_SPEED", message.relative.relative_speed_m_s))
+    if message.relative.collision_probability is not None:
+        scalar_values.append(("COLLISION_PROBABILITY", message.relative.collision_probability))
     for label, value in scalar_values:
+        # Assessment subtracts computed values directly from the supplied scalars.
+        if isinstance(value, bool) or not isinstance(value, Real):
+            raise CcsdsCdmError(f"{label} must be finite numeric data.")
         try:
             finite_value = float(value)
         except (TypeError, ValueError, OverflowError) as exc:
             raise CcsdsCdmError(f"{label} must be finite numeric data.") from exc
         if not math.isfinite(finite_value):
             raise CcsdsCdmError(f"{label} must be finite numeric data.")
-    try:
-        relative_position = np.asarray(message.relative.relative_position_rtn_m, dtype=float)
-        relative_velocity = np.asarray(message.relative.relative_velocity_rtn_m_s, dtype=float)
-    except (TypeError, ValueError, OverflowError) as exc:
-        raise CcsdsCdmError("CDM relative position and velocity must contain finite length-3 vectors.") from exc
-    if (
-        relative_position.shape != (3,)
-        or relative_velocity.shape != (3,)
-        or not np.all(np.isfinite(relative_position))
-        or not np.all(np.isfinite(relative_velocity))
-    ):
-        raise CcsdsCdmError("CDM relative position and velocity must contain finite length-3 vectors.")
-    if float(message.relative.miss_distance_m) < 0.0 or float(message.relative.relative_speed_m_s) < 0.0:
-        raise CcsdsCdmError("MISS_DISTANCE and RELATIVE_SPEED must be nonnegative.")
-    if message.relative.collision_probability is not None:
+        if label == "COLLISION_PROBABILITY":
+            if not 0.0 <= value <= 1.0:
+                raise CcsdsCdmError("COLLISION_PROBABILITY must be finite and lie in [0, 1].")
+        elif finite_value < 0.0:
+            raise CcsdsCdmError("MISS_DISTANCE and RELATIVE_SPEED must be nonnegative.")
+    for vector in (message.relative.relative_position_rtn_m, message.relative.relative_velocity_rtn_m_s):
+        if vector is None:
+            continue
         try:
-            probability = float(message.relative.collision_probability)
+            components = np.asarray(vector, dtype=float)
         except (TypeError, ValueError, OverflowError) as exc:
-            raise CcsdsCdmError("COLLISION_PROBABILITY must be finite numeric data.") from exc
-        if not math.isfinite(probability) or not 0.0 <= probability <= 1.0:
-            raise CcsdsCdmError("COLLISION_PROBABILITY must be finite and lie in [0, 1].")
+            raise CcsdsCdmError("CDM relative position and velocity must contain finite length-3 vectors.") from exc
+        if components.shape != (3,) or not np.all(np.isfinite(components)):
+            raise CcsdsCdmError("CDM relative position and velocity must contain finite length-3 vectors.")
     for item in message.objects:
+        _validate_text_fields(*item.metadata.values(), *item.od_parameters.values(), *item.additional_parameters.values())
+        _validate_user_defined(item.user_defined)
+        _validate_optional(item.od_parameters)
+        _validate_optional(item.additional_parameters)
         try:
             state = np.asarray(item.state_eci_km_km_s, dtype=float)
             covariance = np.asarray(item.covariance_rtn_si, dtype=float)
@@ -441,13 +554,21 @@ def validate_cdm(message: CdmMessage) -> None:
         scale = max(1.0, float(np.max(np.abs(covariance))))
         if float(np.max(np.abs(covariance - covariance.T))) > 1.0e-12 * scale:
             raise CcsdsCdmError(f"{item.object} covariance must be symmetric.")
-        minimum = float(np.min(np.linalg.eigvalsh(covariance)))
-        if minimum < -1.0e-12 * scale:
-            raise CcsdsCdmError(f"{item.object} covariance is not positive semidefinite; minimum eigenvalue={minimum}.")
+        # Use the same mixed-unit checks as Pc. Large position variances
+        # must not hide impossible velocity correlations or negative variances.
+        try:
+            validate_covariance(covariance, dimension=6)
+        except ConjunctionProbabilityError as exc:
+            raise CcsdsCdmError(f"{item.object} covariance is not positive semidefinite: {exc}") from exc
 
 
 def _format_number(value: float) -> str:
     return format(float(value), ".17g")
+
+
+def _optional_assignment(key: str, value: str) -> str:
+    unit = _OPTIONAL_UNITS.get(key)
+    return f"{key} = {value} [{unit}]" if unit else f"{key} = {value}"
 
 
 def serialize_cdm_kvn(message: CdmMessage) -> str:
@@ -468,20 +589,23 @@ def serialize_cdm_kvn(message: CdmMessage) -> str:
         (
             f"TCA = {relative.tca}",
             f"MISS_DISTANCE = {_format_number(relative.miss_distance_m)} [m]",
-            f"RELATIVE_SPEED = {_format_number(relative.relative_speed_m_s)} [m/s]",
         )
     )
-    for key, value in zip(_RELATIVE_KEYS[3:6], relative.relative_position_rtn_m, strict=True):
-        lines.append(f"{key} = {_format_number(value)} [m]")
-    for key, value in zip(_RELATIVE_KEYS[6:9], relative.relative_velocity_rtn_m_s, strict=True):
-        lines.append(f"{key} = {_format_number(value)} [m/s]")
+    if relative.relative_speed_m_s is not None:
+        lines.append(f"RELATIVE_SPEED = {_format_number(relative.relative_speed_m_s)} [m/s]")
+    if relative.relative_position_rtn_m is not None:
+        for key, value in zip(_POSITION_KEYS, relative.relative_position_rtn_m, strict=True):
+            lines.append(f"{key} = {_format_number(value)} [m]")
+    if relative.relative_velocity_rtn_m_s is not None:
+        for key, value in zip(_VELOCITY_KEYS, relative.relative_velocity_rtn_m_s, strict=True):
+            lines.append(f"{key} = {_format_number(value)} [m/s]")
+    for key in _SCREEN_KEYS:
+        if relative.optional and key in relative.optional:
+            lines.append(_optional_assignment(key, relative.optional[key]))
     if relative.collision_probability is not None:
         lines.append(f"COLLISION_PROBABILITY = {_format_number(relative.collision_probability)}")
     if relative.collision_probability_method is not None:
         lines.append(f"COLLISION_PROBABILITY_METHOD = {relative.collision_probability_method}")
-    for key in _RELATIVE_KEYS[11:]:
-        if relative.optional and key in relative.optional:
-            lines.append(f"{key} = {relative.optional[key]}")
     for item in message.objects:
         lines.append("")
         lines.append(f"OBJECT = {item.object}")
@@ -491,7 +615,7 @@ def serialize_cdm_kvn(message: CdmMessage) -> str:
         for collection, keys in ((item.od_parameters, _OD_KEYS), (item.additional_parameters, _ADDITIONAL_KEYS)):
             for key in keys:
                 if key in collection:
-                    lines.append(f"{key} = {collection[key]}")
+                    lines.append(_optional_assignment(key, collection[key]))
         for key, value, unit in zip(
             _STATE_KEYS, item.state_eci_km_km_s, ("km", "km", "km", "km/s", "km/s", "km/s"), strict=True
         ):
@@ -513,12 +637,22 @@ def write_cdm_kvn(message: CdmMessage, path: str | Path) -> Path:
 
 
 def inspect_cdm(message_or_path: CdmMessage | str | Path) -> dict[str, Any]:
-    message = read_cdm_kvn(message_or_path) if not isinstance(message_or_path, CdmMessage) else message_or_path
-    reported_position_norm = float(np.linalg.norm(message.relative.relative_position_rtn_m))
+    if isinstance(message_or_path, CdmMessage):
+        message = message_or_path
+        validate_cdm(message)
+    else:
+        message = read_cdm_kvn(message_or_path)
+    reported_position = message.relative.relative_position_rtn_m
+    reported_position_norm = None if reported_position is None else float(np.linalg.norm(reported_position))
     ready_issues: list[str] = []
     for item in message.objects:
         if item.metadata.get("REF_FRAME", "").upper() not in {"EME2000", "GCRF"}:
             ready_issues.append(f"{item.object} REF_FRAME is not EME2000 or GCRF.")
+    # The assessment subtracts the two Cartesian states directly. Matching
+    # axes do not establish a common origin. An omitted center defaults to Earth.
+    centers = {item.metadata.get("ORBIT_CENTER", "EARTH").upper() for item in message.objects}
+    if len(centers) != 1:
+        ready_issues.append("OBJECT1 and OBJECT2 ORBIT_CENTER values differ; a common origin is required.")
     frames = {item.metadata.get("REF_FRAME", "").upper() for item in message.objects}
     if len(frames) != 1:
         ready_issues.append("OBJECT1 and OBJECT2 REF_FRAME values differ; explicit frame conversion is required.")
@@ -545,7 +679,9 @@ def inspect_cdm(message_or_path: CdmMessage | str | Path) -> dict[str, Any]:
         },
         "semantic_checks": {
             "relative_position_norm_m": reported_position_norm,
-            "miss_distance_minus_position_norm_m": message.relative.miss_distance_m - reported_position_norm,
+            "miss_distance_minus_position_norm_m": None
+            if reported_position_norm is None
+            else message.relative.miss_distance_m - reported_position_norm,
         },
         "source_sha256": message.source_sha256,
         "limitations": [

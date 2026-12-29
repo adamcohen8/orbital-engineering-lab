@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -9,6 +8,7 @@ import numpy as np
 
 from sim.config import SimulationScenarioConfig, iter_object_sections, object_parameter_prefix
 from sim.execution.metrics import evaluate_study_metric_gates, pearson_correlation
+from sim.execution.provenance import source_git_output
 from sim.presets.thrusters import BASIC_CHEMICAL_BOTTOM_Z
 
 
@@ -62,16 +62,7 @@ def coerce_numeric_map(value: Any) -> dict[str, float]:
 
 
 def get_git_commit_sha(repo_root: Path) -> str | None:
-    try:
-        out = subprocess.check_output(
-            ["git", "rev-parse", "HEAD"],
-            cwd=str(repo_root),
-            stderr=subprocess.DEVNULL,
-            text=True,
-        ).strip()
-    except (subprocess.SubprocessError, FileNotFoundError, OSError):
-        return None
-    return out or None
+    return source_git_output(repo_root, "rev-parse", "HEAD") or None
 
 
 def infer_model_profile(root_cfg: dict[str, Any]) -> str:
@@ -229,7 +220,7 @@ def build_parameter_sensitivity_rankings(run_details: list[dict[str, Any]]) -> l
     rankings: list[dict[str, Any]] = []
     pass_arr = np.array([1.0 if bool(d.get("pass", False)) else 0.0 for d in run_details], dtype=float)
     ca_arr = np.array([safe_float(d.get("closest_approach_km")) for d in run_details], dtype=float)
-    dv_arr = np.array([safe_float(d.get("total_dv_m_s_total"), default=0.0) for d in run_details], dtype=float)
+    dv_arr = np.array([safe_float(d.get("total_dv_m_s_total")) for d in run_details], dtype=float)
     gate_metric_names = sorted(
         {
             str(name)

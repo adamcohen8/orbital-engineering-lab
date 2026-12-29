@@ -1,0 +1,1208 @@
+<!doctype html>
+<html lang="en">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+  />
+  <title>OEL · Knowledge graph</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      color: #182f37;
+      background: #f4f7f6;
+      font:
+        14px/1.48 -apple-system,
+        BlinkMacSystemFont,
+        Arial,
+        sans-serif;
+      --jade: #087662;
+      --ink: #112e36;
+      --line: #dce4e4;
+      --muted: #516975;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+      color: inherit;
+    }
+    button,
+    select {
+      cursor: pointer;
+    }
+    button {
+      background: transparent;
+      border: 0;
+      text-align: left;
+      border-radius: 6px;
+      padding: 8px 10px;
+    }
+    button:hover {
+      background: #edf5f3;
+    }
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible,
+    a:focus-visible {
+      outline: 3px solid #e49237;
+      outline-offset: 1px;
+    }
+    header,
+    nav,
+    .row,
+    .stats,
+    .tools,
+    footer {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+    header {
+      background: var(--ink);
+      color: white;
+      height: 68px;
+      padding: 0 23px;
+    }
+    header svg {
+      width: 39px;
+    }
+    header strong {
+      font-size: 21px;
+      letter-spacing: 1px;
+    }
+    h1 {
+      font-size: 17px;
+      font-weight: 500;
+      margin: 0 0 0 5px;
+      border-left: 1px solid #557079;
+      padding-left: 19px;
+    }
+    header small {
+      font:
+        12px ui-monospace,
+        monospace;
+      color: #bcd5d6;
+    }
+    header b {
+      font-size: 11px;
+      letter-spacing: 1px;
+      color: #a8e6cf;
+      border: 1px solid #48726d;
+      padding: 4px 8px;
+      border-radius: 4px;
+    }
+    .push {
+      margin-left: auto;
+    }
+    nav {
+      background: white;
+      border-bottom: 1px solid var(--line);
+      padding: 0 16px;
+      gap: 3px;
+      min-height: 50px;
+      overflow: auto;
+    }
+    nav button {
+      font-weight: 560;
+      white-space: nowrap;
+      color: var(--muted);
+      border-radius: 0;
+      padding: 14px;
+      border-bottom: 3px solid transparent;
+    }
+    nav .on {
+      color: var(--jade);
+      border-color: var(--jade);
+    }
+    .stats {
+      margin-left: auto;
+      color: var(--muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .stats strong {
+      color: var(--ink);
+    }
+    main {
+      display: grid;
+      grid-template-columns: clamp(225px, 21vw, 300px) minmax(450px, 1fr) clamp(
+          290px,
+          24vw,
+          390px
+        );
+      height: calc(100vh - 119px);
+    }
+    aside,
+    article {
+      background: white;
+      overflow: auto;
+      padding: 20px;
+      border-right: 1px solid var(--line);
+    }
+    article {
+      border-left: 1px solid var(--line);
+      border-right: 0;
+    }
+    h2,
+    h3,
+    p {
+      margin: 0 0 12px;
+    }
+    h2 {
+      font-size: 21px;
+      line-height: 1.25;
+      letter-spacing: -0.4px;
+      overflow-wrap: anywhere;
+    }
+    h3,
+    .eyebrow {
+      font-size: 11px;
+      font-weight: 680;
+      letter-spacing: 1.2px;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin: 17px 0 9px;
+    }
+    input,
+    select {
+      border: 1px solid #bbcaca;
+      border-radius: 7px;
+      padding: 9px;
+      width: 100%;
+      min-width: 0;
+      background: white;
+    }
+    input {
+      padding: 11px;
+    }
+    select {
+      margin: 8px 0;
+    }
+    #items button,
+    #details button {
+      display: block;
+      width: 100%;
+      overflow-wrap: anywhere;
+      border-bottom: 1px solid #eef2f1;
+      padding: 11px 8px;
+    }
+    #items .on {
+      background: #dff2eb;
+      color: #006452;
+      box-shadow: inset 3px 0 #14977b;
+    }
+    small {
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+    }
+    code,
+    a {
+      overflow-wrap: anywhere;
+      font:
+        12px/1.6 ui-monospace,
+        monospace;
+      color: var(--jade);
+    }
+    a {
+      display: block;
+      margin: 5px 0;
+    }
+    section {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      overflow: auto;
+      padding: 22px;
+      background: radial-gradient(#ccdad8 0.8px, transparent 0.85px) 0 0/17px
+        17px;
+    }
+    .tools {
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .tools button,
+    .tools select,
+    .plain {
+      border: 1px solid #ccd8d7;
+      background: white;
+      font-size: 12px;
+      padding: 7px 9px;
+      width: auto;
+      margin: 0;
+    }
+    .tools button:hover,
+    .plain:hover {
+      border-color: #137765;
+    }
+    .tools .on,
+    .plain.on {
+      background: #e3f3ef;
+      color: var(--jade);
+      border-color: #70ad9a;
+    }
+    #canvas {
+      flex: 1;
+      min-height: 420px;
+      position: relative;
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 4%;
+      align-items: center;
+    }
+    #lines {
+      position: absolute;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+    .stack {
+      display: flex;
+      flex-direction: column;
+      gap: 17px;
+      min-width: 0;
+      position: relative;
+    }
+    .card {
+      position: relative;
+      border: 1px solid #bed1d0;
+      border-left: 4px solid #439584;
+      background: white;
+      padding: 11px;
+      border-radius: 9px;
+      box-shadow: 0 3px 8px #1734380d;
+      overflow-wrap: anywhere;
+      line-height: 1.27;
+      font-size: 13px;
+      font-weight: 570;
+      min-height: 68px;
+      width: 100%;
+    }
+    .card small {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.5px;
+      margin-bottom: 6px;
+      color: #377468;
+    }
+    .card.conditional {
+      border-left-color: #d28635;
+    }
+    .card.inferred {
+      border-left-color: #7087a6;
+    }
+    .card.focus {
+      color: white;
+      background: #154e50;
+      border-color: #154e50;
+      box-shadow: 0 6px 16px #224a4826;
+      font-size: 15px;
+      padding: 14px;
+    }
+    .focus small {
+      color: #a6e3ce;
+    }
+    footer {
+      font-size: 11px;
+      color: var(--muted);
+      flex-wrap: wrap;
+      margin-top: 12px;
+    }
+    footer i {
+      width: 19px;
+      border-top: 2px solid #489582;
+      display: inline-block;
+      vertical-align: middle;
+    }
+    footer .cond {
+      border-top: 2px dashed #bb7223;
+    }
+    footer .inf {
+      border-top: 2px dotted #647ea2;
+    }
+    .tag {
+      display: inline-block;
+      font-size: 11px;
+      padding: 4px 8px;
+      color: var(--jade);
+      background: #e1f3eb;
+      border-radius: 4px;
+      margin: 0 0 12px;
+      font-weight: 600;
+    }
+    .note {
+      background: #f2f6f5;
+      padding: 12px;
+      font-size: 13px;
+      border-radius: 6px;
+      overflow-wrap: anywhere;
+      margin-top: 14px;
+    }
+    .note.warn {
+      background: #fff1de;
+      color: #754908;
+    }
+    .card:hover {
+      border-color: #137765;
+    }
+    #details p {
+      overflow-wrap: anywhere;
+      font-size: 14px;
+      line-height: 1.6;
+    }
+    #details small {
+      margin-bottom: 3px;
+    }
+    #trace {
+      padding: 10px;
+      background: white;
+      border: 1px solid var(--line);
+      margin-top: 10px;
+      border-radius: 7px;
+      max-height: 180px;
+      overflow: auto;
+    }
+    #trace button {
+      color: var(--jade);
+      font-size: 13px;
+    }
+    #trace[hidden] {
+      display: none;
+    }
+    #notice {
+      font-size: 12px;
+      color: var(--muted);
+      margin: 8px 0;
+      overflow-wrap: anywhere;
+    }
+    @media (max-width: 1000px) {
+      main {
+        grid-template-columns: 230px 1fr;
+        height: auto;
+      }
+      aside,
+      section {
+        height: 650px;
+      }
+      article {
+        grid-column: 1/-1;
+      }
+      .stats {
+        display: none;
+      }
+    }
+    @media (max-width: 680px) {
+      header {
+        padding: 0 10px;
+        gap: 6px;
+      }
+      header small,
+      header svg {
+        display: none;
+      }
+      h1 {
+        font-size: 15px;
+        padding-left: 10px;
+      }
+      main {
+        display: block;
+      }
+      aside {
+        height: 230px;
+        padding: 12px;
+      }
+      section {
+        height: auto;
+        padding: 12px;
+      }
+      #canvas {
+        gap: 2%;
+        min-height: 510px;
+      }
+      .card,
+      .card.focus {
+        padding: 7px;
+        font-size: 12px;
+      }
+      .card small {
+        font-size: 9px;
+      }
+      nav button {
+        padding: 11px 8px;
+      }
+      article {
+        padding: 16px;
+      }
+    }
+  </style>
+  <header>
+    <svg viewBox="0 0 42 42" aria-hidden="true">
+      <g stroke="#84d9bb" fill="none" stroke-width="1.6">
+        <circle cx="21" cy="21" r="14" />
+        <ellipse cx="21" cy="21" rx="22" ry="7" transform="rotate(-38 21 21)" />
+      </g>
+      <circle cx="33" cy="10" r="3.2" fill="#f6be70" /></svg
+    ><strong>OEL</strong>
+    <h1>Knowledge graph</h1>
+    <b class="push" id="scope"></b><small id="revision"></small>
+  </header>
+  <nav aria-label="Views" id="views"></nav>
+  <main>
+    <aside>
+      <label for="search"><strong>Find a capability or owner</strong></label
+      ><input
+        id="search"
+        placeholder="Try “downlink” or “TLE”"
+        type="search"
+        autocomplete="off"
+      />
+      <select aria-label="Subsystem" id="family"></select>
+      <div class="eyebrow" id="count"></div>
+      <div id="items"></div>
+      <button class="plain" id="more">Show more</button>
+    </aside>
+    <section aria-label="Graph neighborhood">
+      <div class="tools">
+        <button id="back">← Back</button><button id="home">Overview</button
+        ><select class="push" id="direction" aria-label="Direction">
+          <option value="both">Both directions</option>
+          <option value="in">Incoming</option>
+          <option value="out">Outgoing</option></select
+        ><button id="traceBtn">Trace path</button
+        ><button id="impact">Impact</button>
+      </div>
+      <div id="trace" hidden></div>
+      <div class="eyebrow" id="crumb"></div>
+      <h2 id="heading"></h2>
+      <small id="notice" aria-live="polite"></small>
+      <div id="canvas">
+        <svg id="lines" aria-hidden="true"></svg>
+        <div id="left" class="stack"></div>
+        <div class="stack" id="center"></div>
+        <div id="right" class="stack"></div>
+      </div>
+      <footer>
+        <span><i></i> Declared</span
+        ><span><i class="cond"></i> Conditional</span
+        ><span><i class="inf"></i> Static lead</span
+        ><button class="plain push" id="prev">Previous</button
+        ><button class="plain" id="next">Next</button>
+      </footer>
+    </section>
+    <article id="details" aria-label="Details and connections"></article>
+  </main>
+  <script id="data" type="application/json">
+    <!--DATA-->
+  </script>
+  <script>
+    "use strict";
+    const D = JSON.parse(document.getElementById("data").textContent),
+      N = D.nodes,
+      E = D.edges,
+      keys = Object.keys(N),
+      $ = (id) => document.getElementById(id);
+    const el = (tag, text, cls) => {
+      let n = document.createElement(tag);
+      n.textContent = text;
+      if (cls) n.className = cls;
+      return n;
+    };
+    const btn = (label, action, cls) => {
+      let b = el("button", label, cls);
+      b.onclick = action;
+      return b;
+    };
+    const pretty = (s) => s.replaceAll("_", " "),
+      kind = (k) => N[k]?.kind || "removed",
+      name = (k) => k.slice(k.indexOf(":") + 1),
+      short = (k) =>
+        pretty(
+          name(k)
+            .split("/")
+            .pop()
+            .split("#")
+            .pop()
+            .replace(/\.py$/, "")
+            .split(".")
+            .pop(),
+        ),
+      title = (k) => N[k]?.title || short(k);
+    const types = {
+      Overview: ["area", "overview"],
+      Capabilities: ["interface",
+        "gnc",
+        "stack",
+        "orbint",
+        "cap",
+        "product",
+        "io",
+        "cli",
+        "mcp",
+      ],
+      Software: [
+        "module",
+        "py",
+        "field",
+        "native",
+        "feature",
+        "native_fn",
+        "function",
+        "stage",
+        "binding",
+        "route",
+        "dynamic",
+        "template",
+        "command",
+      ],
+      Evidence: ["test", "test_file", "validation", "doc", "example", "table"],
+      Decisions: ["decision"],
+      Changes: [],
+    };
+    // Group the same file inventory for navigation without adding synthetic dependencies.
+    const initial = keys.filter(k => N[k].atomic).sort()[0],
+      home = "overview:architecture";
+    const families = D.coverage.families || {};
+    N[home] = {
+      kind: "overview",
+      title: "OEL architecture",
+      summary:
+        "Explore " +
+        Object.keys(families).length +
+        " subsystems and source groups. Select a group for its files, or search across the graph by task, owner or product.",
+      sources: [],
+    };
+    for (const [group, counts] of Object.entries(families)) {
+      const key = "area:" + group;
+      N[key] = {
+        kind: "area",
+        title: group,
+        family: group,
+        summary:
+          counts.declared +
+          " indexed files · " +
+          (counts.module || 0) +
+          " modules · " +
+          (counts.dynamic_sites || 0) +
+          " dynamic sites · " +
+          (counts.without_direct_test_import || 0) +
+          " modules without a direct test import.",
+        sources: [],
+      };
+      E.push({ start: home, end: key, relation: "contains" });
+    }
+    const nodeCount = keys.length,
+      edgeCount = D.coverage.edges;
+    for (const k of keys)
+      if (families[N[k].family])
+        E.push({ start: "area:" + N[k].family, relation: "contains", end: k });
+    keys.push(home, ...Object.keys(families).map((f) => "area:" + f));
+    const adj = new Map(keys.map((k) => [k, []]));
+    for (let e of E) {
+      adj.get(e.start).push(e);
+      if (e.end !== e.start) adj.get(e.end).push(e);
+    }
+    let focus = home,
+      view = "Overview",
+      page = 0,
+      limit = 35,
+      historyStack = [],
+      currentLinks = [],
+      filter = "",
+      query = "";
+    const other = (e) => (e.start === focus ? e.end : e.start);
+    const style = (e) =>
+      e.conditions?.length || e.binding
+        ? "conditional"
+        : e.basis || e.relation === "imports"
+          ? "inferred"
+          : "declared";
+    const clean = (s) =>
+      s
+        .toLowerCase()
+        .split(/[^a-z0-9]+/)
+        .filter(
+          (t) =>
+            t.length > 1 &&
+            ![
+              "the",
+              "can",
+              "what",
+              "from",
+              "does",
+              "with",
+              "how",
+              "for",
+              "and",
+              "should",
+              "use",
+              "this",
+              "are",
+            ].includes(t),
+        );
+    const terms = new Map(
+      keys.map((k) => [
+        k,
+        new Set(
+          clean(
+            [k, title(k), ...(N[k].aliases || []), N[k].summary || ""].join(
+              " ",
+            ),
+          ),
+        ),
+      ]),
+    );
+    $("scope").textContent =
+      D.audience === "public" ? "PUBLIC · OFFLINE" : "PRIVATE · OFFLINE";
+    $("revision").textContent = D.revision.slice(0, 12);
+    for (let v of Object.keys(types))
+      $("views").append(btn(v, () => switchView(v)));
+    $("views").append(
+      el(
+        "div",
+        nodeCount.toLocaleString() +
+          " nodes   /   " +
+          edgeCount.toLocaleString() +
+          " links",
+        "stats",
+      ),
+    );
+    $("family").append(new Option("All subsystems", ""));
+    for (let f of Object.keys(D.coverage.families || {}).sort())
+      $("family").append(new Option(f, f));
+    function switchView(v) {
+      view = v;
+      query = "";
+      filter = "";
+      limit = 35;
+      $("search").value = "";
+      $("family").value = "";
+      $("trace").hidden = true;
+      $("direction").value = "both";
+      let first = {
+        Overview: home,
+        Capabilities: initial,
+        Software: keys.find(k => kind(k) === "stage"),
+        Evidence: keys.find(k => kind(k) === "test_file"),
+        Decisions: "decision:local-edition-v1",
+        Changes: D.delta?.changed[0] || D.delta?.added[0],
+      }[v];
+      if (first && N[first]) choose(first);
+      else render();
+    }
+    function list() {
+      let words = clean(query),
+        pool =
+          view === "Changes"
+            ? [
+                ...(D.delta?.added || []),
+                ...(D.delta?.changed || []),
+                ...(D.delta?.removed || []),
+              ]
+            : keys;
+      let results = [];
+      for (let k of pool) {
+        let n = N[k];
+        if (filter && n?.family !== filter) continue;
+        if (
+          view !== "Changes" &&
+          !words.length &&
+          !filter &&
+          !types[view].includes(kind(k))
+        )
+          continue;
+        const score = words.filter((t) => terms.get(k)?.has(t)).length;
+        if (
+          words.length &&
+          !score &&
+          !k.toLowerCase().includes(query.toLowerCase())
+        )
+          continue;
+        let rank =
+          (query.toLowerCase() === k.toLowerCase() ? 1000 : 0) +
+          score * 10 +
+          (kind(k) === "cap"
+            ? 5
+            : kind(k) === "decision"
+              ? 4
+              : n?.summary
+                ? 3
+                : 0);
+        if (!words.length && view === "Overview")
+          rank = k === home ? 50 : /^area:[A-Z]/.test(k) ? 20 : 0;
+        results.push([k, rank]);
+      }
+      results.sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      $("count").textContent = results.length + " results";
+      $("items").replaceChildren();
+      for (let [k] of results.slice(0, limit)) {
+        let b = btn(title(k), () => choose(k), k === focus ? "on" : "");
+        b.title = k;
+        b.disabled = !N[k];
+        b.append(
+          el(
+            "small",
+            kind(k) === "area"
+              ? families[N[k].family].declared + " files"
+              : view === "Changes"
+                ? ["added", "changed", "removed"].find((t) =>
+                    D.delta?.[t].includes(k),
+                  )
+                : N[k]?.family || kind(k),
+          ),
+        );
+        $("items").append(b);
+      }
+      $("more").hidden = results.length <= limit;
+      if (!results.length)
+        $("items").append(
+          el(
+            "p",
+            view === "Changes" && !D.delta
+              ? "Export with --compare and an earlier snapshot to inspect changes."
+              : "No matches in this snapshot. Check other source catalogs.",
+            "note",
+          ),
+        );
+    }
+    function choose(k, push = true) {
+      if (!N[k]) return;
+      if (push && focus !== k) historyStack.push(focus);
+      focus = k;
+      page = 0;
+      render();
+    }
+    function trace() {
+      let box = $("trace");
+      box.dataset.panel = "trace";
+      box.replaceChildren();
+      box.hidden = false;
+      let from = el("select", ""),
+        to = el("select", "");
+      from.ariaLabel = "From";
+      to.ariaLabel = "To";
+      for (let k of keys
+        .filter((k) => ["product", "cap"].includes(kind(k)))
+        .sort()) {
+        from.append(new Option(k, k));
+        to.append(new Option(k, k));
+      }
+      if (["product", "cap"].includes(kind(focus))) from.value = focus;
+      const adjacent = adj.get(from.value).find(e => e.relation === "produces" && e.start === from.value
+        || e.relation === "consumes" && e.end === from.value);
+      if (adjacent) to.value = adjacent.start === from.value ? adjacent.end : adjacent.start;
+      let output = el("div", "");
+      function run() {
+        let q = [[from.value]],
+          seen = new Set([from.value]);
+        output.replaceChildren();
+        while (q.length) {
+          let path = q.shift(),
+            k = path.at(-1);
+          if (k === to.value) {
+            output.append(
+              el(
+                "small",
+                "Candidate path · inspect all inputs and acceptance conditions.",
+              ),
+            );
+            for (let part of path)
+              output.append(btn(short(part), () => choose(part)));
+            return;
+          }
+          if (path.length > 6) continue;
+          for (let e of adj.get(k)) {
+            let next =
+              e.relation === "consumes" && e.end === k
+                ? e.start
+                : e.relation === "produces" && e.start === k
+                  ? e.end
+                  : null;
+            if (next && !seen.has(next)) {
+              seen.add(next);
+              q.push([...path, next]);
+            }
+          }
+        }
+        output.textContent = "No declared product path within six hops.";
+      }
+      from.onchange = to.onchange = run;
+      box.append(from, to, output);
+      run();
+    }
+    function impact() {
+      let box = $("trace");
+      box.dataset.panel = "impact";
+      box.replaceChildren(
+        el("strong", "Review impact · " + short(focus)),
+        el("small", "Static dependency leads. Recheck affected evidence."),
+      );
+      box.hidden = false;
+      let seen = new Set([focus]),
+        q = [[focus, 0]],
+        results = [];
+      while (q.length) {
+        let [k, d] = q.shift();
+        if (d >= 3) continue;
+        for (let e of adj.get(k)) {
+          let next =
+            e.end === k &&
+            [
+              "imports",
+              "uses",
+              "depends_on",
+              "consumes",
+              "implemented_by",
+              "requires",
+            ].includes(e.relation)
+              ? e.start
+              : e.start === k &&
+                  [
+                    "tested_by",
+                    "checked_by",
+                    "produces",
+                    "implemented_by",
+                    "defined_in",
+                  ].includes(e.relation)
+                ? e.end
+                : null;
+          if (next && !seen.has(next)) {
+            seen.add(next);
+            q.push([next, d + 1]);
+            results.push(next);
+          }
+        }
+      }
+      results.sort(
+        (a, b) =>
+          Number(!["test", "test_file", "validation"].includes(kind(a))) -
+          Number(!["test", "test_file", "validation"].includes(kind(b))),
+      );
+      for (const k of results.slice(0, 40))
+        box.append(btn(pretty(kind(k)) + " · " + short(k), () => choose(k)));
+      if (results.length > 40)
+        box.append(
+          el(
+            "small",
+            "First 40 of " +
+              results.length +
+              " leads. Narrow the selection or run impact for details.",
+          ),
+        );
+      if (seen.size === 1) box.append(el("p", "No recorded dependents."));
+    }
+    function draw() {
+      const svg = $("lines"),
+        offset = svg.getBoundingClientRect(),
+        mid = $("center").getBoundingClientRect();
+      svg.replaceChildren();
+      for (let c of document.querySelectorAll(".stack .card[data-side]")) {
+        let r = c.getBoundingClientRect(),
+          l = c.dataset.side === "left",
+          x = (l ? r.right : r.left) - offset.left,
+          y = r.top + r.height / 2 - offset.top,
+          X = (l ? mid.left : mid.right) - offset.left,
+          Y = mid.top + mid.height / 2 - offset.top;
+        let p = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        p.setAttribute(
+          "d",
+          "M" +
+            x +
+            " " +
+            y +
+            " C" +
+            (x + X) / 2 +
+            " " +
+            y +
+            "," +
+            (x + X) / 2 +
+            " " +
+            Y +
+            "," +
+            X +
+            " " +
+            Y,
+        );
+        p.setAttribute("fill", "none");
+        p.setAttribute(
+          "stroke",
+          c.classList.contains("conditional")
+            ? "#ba7529"
+            : c.classList.contains("inferred")
+              ? "#738aae"
+              : "#499786",
+        );
+        p.setAttribute("stroke-width", "1.7");
+        p.setAttribute(
+          "stroke-dasharray",
+          c.classList.contains("conditional")
+            ? "6 3"
+            : c.classList.contains("inferred")
+              ? "2 3"
+              : "none",
+        );
+        svg.append(p);
+      }
+    }
+    function render() {
+      Array.from($("views").querySelectorAll("button")).forEach((b) =>
+        b.classList.toggle("on", b.textContent === view),
+      );
+      list();
+      let row = N[focus],
+        d = $("details"),
+        dir = $("direction").value;
+      $("heading").textContent = title(focus);
+      $("back").disabled = !historyStack.length;
+      $("crumb").textContent = focus === home ? "Subsystems" : view + " / " + kind(focus);
+      const priority = [
+        "consumes",
+        "produces",
+        "implemented_by",
+        "reviewed_in",
+        "inspected_by",
+        "governed_by",
+        "tested_by",
+      ];
+      const rank = (e) =>
+        e.relation === "contains"
+          ? e.end === focus
+            ? 30
+            : focus === home && !/^area:[A-Z]/.test(e.end)
+              ? 20
+              : 15
+          : priority.includes(e.relation)
+            ? priority.indexOf(e.relation)
+            : 10;
+      currentLinks = adj
+        .get(focus)
+        .filter(
+          (e) => dir === "both" || (dir === "out" ? e.start : e.end) === focus,
+        )
+        .sort((a, b) => rank(a) - rank(b));
+      let visible = currentLinks.slice(page * 8, page * 8 + 8);
+      $("notice").textContent = currentLinks.length
+        ? page * 8 +
+          1 +
+          "–" +
+          (page * 8 + visible.length) +
+          " of " +
+          currentLinks.length +
+          " connections · Select a node to follow it"
+        : "No recorded connections in this direction.";
+      $("prev").disabled = !page;
+      $("next").disabled = (page + 1) * 8 >= currentLinks.length;
+      for (let id of ["left", "right", "center"]) $(id).replaceChildren();
+      let center = el(
+        "div",
+        focus === home ? "OEL" : short(focus),
+        "card focus",
+      );
+      center.prepend(el("small", kind(focus)));
+      $("center").append(center);
+      for (let [i, e] of visible.entries()) {
+        let k = other(e),
+          side = i % 2 ? "right" : "left",
+          card = btn(short(k), () => choose(k), "card " + style(e));
+        card.dataset.side = side;
+        card.prepend(
+          el("small", (e.start === focus ? "→ " : "← ") + pretty(e.relation)),
+        );
+        card.title = k;
+        $(side).append(card);
+      }
+      d.replaceChildren(
+        el("span", row.family || kind(focus), "tag"),
+        el("h2", title(focus)),
+        el("code", focus),
+      );
+      if (row.summary) d.append(el("h3", "What it does"), el("p", row.summary));
+      if (row.declared_maturity)
+        d.append(
+          el(
+            "p",
+            "Declared maturity · " +
+              row.declared_maturity +
+              " · Check current qualification separately.",
+            "note",
+          ),
+        );
+      for (const field of ["assumptions", "limits", "required", "requires"])
+        if (row[field]?.length)
+          d.append(el("h3", pretty(field)), el("p", row[field].join(" · ")));
+      if (row.unresolved_dynamic_sites)
+        d.append(
+          el(
+            "p",
+            row.unresolved_dynamic_sites +
+              " dynamic sites need source inspection.",
+            "note warn",
+          ),
+        );
+      if (D.delta?.recheck.includes(focus))
+        d.append(
+          el(
+            "p",
+            "A linked source changed. Recheck this evidence before use.",
+            "note warn",
+          ),
+        );
+      if (row.evidence) d.append(el("p", row.evidence, "note warn"));
+      if (view === "Decisions")
+        d.append(
+          el(
+            "p",
+            "Policy applies to local OEL. Check the active session separately.",
+            "note",
+          ),
+        );
+      if (view === "Changes" && D.delta)
+        d.append(
+          el(
+            "p",
+            "Compared with " +
+              D.delta.revision.slice(0, 12) +
+              " · " +
+              D.delta.added.length +
+              " added · " +
+              D.delta.changed.length +
+              " changed · " +
+              D.delta.removed.length +
+              " removed",
+            "note",
+          ),
+        );
+      if (view === "Changes" && D.delta?.recheck.length) {
+        d.append(el("h3", "Recheck evidence · " + D.delta.recheck.length));
+        for (const k of D.delta.recheck.slice(0, 6))
+          if (N[k]) d.append(btn(title(k), () => choose(k)));
+      }
+      if (focus === home) {
+        d.append(el("h3", "Start with a question"));
+        for (const [label, k] of [
+          ["Who owns docking dynamics?", "cap:docking"],
+          ["What does ground access tell me?", "cap:ground_access"],
+          ["Did low power cost a downlink?", "cap:scheduled_resources"],
+          ["Can I fit a TLE from a saved run?", "cap:fit_review"],
+          ["Do I need a license?", "decision:local-edition-v1"],
+        ])
+          if (N[k]) d.append(btn(label, () => choose(k)));
+      }
+      if (row.sources.length) d.append(el("h3", "Sources"));
+      for (let src of row.sources) {
+        let href = D.sources[src.split("#")[0]],
+          a = el(href ? "a" : "code", src);
+        if (href) {
+          a.href = href;
+          a.target = "_blank";
+          a.rel = "noopener";
+        }
+        d.append(a);
+        if (!href) d.append(el("br", ""));
+      }
+      d.append(el("h3", "Connections on this page"));
+      for (let e of visible) {
+        let k = other(e),
+          b = btn(k, () => choose(k));
+        b.prepend(
+          el(
+            "small",
+            (e.start === focus ? "Outgoing · " : "Incoming · ") +
+              pretty(e.relation) +
+              " · " +
+              style(e),
+          ),
+        );
+        if (e.dimensions)
+          b.append(el("small", [e.dimensions.unit, e.dimensions.frame, e.dimensions.time].join(" · ")));
+        if (e.conditions?.length)
+          b.append(el("small", e.conditions.join(" · ")));
+        if (e.binding)
+          b.append(
+            el(
+              "small",
+              "Required identity: " + e.binding.upstream_digest_pointer,
+            ),
+          );
+        d.append(b);
+      }
+      d.append(el("h3", "Coverage and limits"));
+      for (let text of D.coverage.limits) d.append(el("p", text, "note"));
+      for (let field of [
+        "unresolved_module_paths",
+        "unresolved_registrations",
+        "unmapped_maps",
+        "excluded_roots",
+      ])
+        if (D.coverage[field]?.length)
+          d.append(
+            el(
+              "p",
+              pretty(field) + " · " + D.coverage[field].join(", "),
+              "note warn",
+            ),
+          );
+      if (D.coverage.legacy_labels_for_review) {
+        for (let [file, lines] of Object.entries(
+          D.coverage.legacy_labels_for_review,
+        ))
+          d.append(
+            el(
+              "p",
+              file + " · " + lines.length + " legacy labels for review",
+              "note warn",
+            ),
+          );
+      }
+      d.append(el("small", "Snapshot " + D.digest.slice(0, 16)));
+      d.scrollTop = 0;
+      requestAnimationFrame(draw);
+    }
+    $("search").oninput = (e) => {
+      query = e.target.value;
+      limit = 35;
+      list();
+    };
+    $("family").onchange = (e) => {
+      filter = e.target.value;
+      list();
+    };
+    $("search").onkeydown = (e) => {
+      if (e.key === "Enter") $("items").querySelector("button")?.click();
+    };
+    $("more").onclick = () => {
+      limit += 35;
+      list();
+    };
+    $("prev").onclick = () => {
+      page--;
+      render();
+    };
+    $("next").onclick = () => {
+      page++;
+      render();
+    };
+    $("traceBtn").onclick = () => {
+      $("trace").hidden || $("trace").dataset.panel !== "trace"
+        ? trace()
+        : ($("trace").hidden = true);
+    };
+    $("impact").onclick = impact;
+    $("back").onclick = () => {
+      if (historyStack.length) choose(historyStack.pop(), false);
+    };
+    $("home").onclick = () => switchView("Overview");
+    $("direction").onchange = () => {
+      page = 0;
+      render();
+    };
+    new ResizeObserver(draw).observe($("canvas"));
+    render();
+  </script>
+</html>

@@ -31,12 +31,17 @@ from sim.analysis.spacecraft_power import SpacecraftPowerProblem  # noqa: E402
 
 
 def _resource_specs() -> dict[str, Any]:
-    """Load the public resource-owner fixture and use its Python backend."""
+    """Load the fixture on the Rust-primary controlled-resource path.
+
+    The thermal-stress case installs a controlled load with a thermal
+    operating limit.  The native event port owns controller state transitions,
+    priority allocation, hysteresis, and event evidence.
+    """
 
     specs = SimulationConfig.from_yaml(ROOT / "configs" / "spacecraft_resources_demo.yaml").to_dict()[
         "objects"
     ]["spacecraft"]["specs"]
-    specs["numeric_backend"] = "python"
+    specs["numeric_backend"] = "rust"
     return specs
 
 

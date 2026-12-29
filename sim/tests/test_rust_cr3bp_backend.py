@@ -65,7 +65,7 @@ def test_adaptive_state_and_evidence_parity(native, method):
     state = cr3bp_halo_seed_state_km_s(family="nrho")
     command = np.array([1e-8, -2e-8, 3e-8])
     options = dict(integrator=method, adaptive_atol=1e-12, adaptive_rtol=1e-11, h_init=3600.0, return_info=True)
-    expected, py_info = propagate_cr3bp_state(state, 3600.0, 100.0, command, **options)
+    expected, py_info = propagate_cr3bp_state(state, 3600.0, 100.0, command, numeric_backend="python", **options)
     actual, info = propagate_cr3bp_state(state, 3600.0, 100.0, command, numeric_backend="rust", **options)
     np.testing.assert_allclose(actual, expected, rtol=0, atol=2e-8)
     assert info.method == py_info.method
@@ -81,7 +81,9 @@ def test_reference_stm_nonidentity_matrix_and_composition(native, method):
     state = cr3bp_halo_seed_state_km_s(family="nrho")
     initial_phi = np.eye(6) + np.arange(36).reshape(6, 6) * 1e-5
     opts = dict(integrator=method, adaptive_atol=1e-12, adaptive_rtol=1e-11, return_info=True)
-    expected, phi_expected, py_info = propagate_cr3bp_reference_stm(state, initial_phi, 600.0, 0.0, **opts)
+    expected, phi_expected, py_info = propagate_cr3bp_reference_stm(
+        state, initial_phi, 600.0, 0.0, numeric_backend="python", **opts
+    )
     actual, phi, info = propagate_cr3bp_reference_stm(state, initial_phi, 600.0, 0.0, numeric_backend="rust", **opts)
     np.testing.assert_allclose(actual, expected, rtol=0, atol=1e-8)
     np.testing.assert_allclose(phi, phi_expected, rtol=2e-10, atol=2e-9)
@@ -97,11 +99,19 @@ def test_reference_stm_nonidentity_matrix_and_composition(native, method):
 def test_native_accuracy_against_dop853_and_variational_finite_difference(native, method):
     state = cr3bp_halo_seed_state_km_s(family="nrho")
     duration = 3600.0
-    reference = solve_ivp(lambda t, x: cr3bp_derivative_physical(x), (0, duration), state, method="DOP853", rtol=3e-14, atol=1e-13)
-    assert reference.success
+
+    def reference_endpoint(initial):
+        solution = solve_ivp(
+            lambda t, x: cr3bp_derivative_physical(x), (0, duration), initial,
+            method="DOP853", rtol=3e-14, atol=1e-13,
+        )
+        assert solution.success
+        return solution.y[:, -1]
+
+    reference = reference_endpoint(state)
     opts = dict(integrator=method, adaptive_atol=1e-13, adaptive_rtol=1e-12, numeric_backend="rust")
     actual, phi = propagate_cr3bp_reference_stm(state, np.eye(6), duration, 0.0, **opts)
-    np.testing.assert_allclose(actual, reference.y[:, -1], rtol=0.0, atol=1e-8)
+    np.testing.assert_allclose(actual, reference, rtol=0.0, atol=1e-8)
     for axis in range(6):
         delta = np.zeros(6)
         # Resolve small cross terms when subtracting ~100,000 km positions;
@@ -110,6 +120,13 @@ def test_native_accuracy_against_dop853_and_variational_finite_difference(native
         plus = propagate_cr3bp_state(state + delta, duration, 0.0, **opts)
         minus = propagate_cr3bp_state(state - delta, duration, 0.0, **opts)
         np.testing.assert_allclose(phi[:, axis], (plus - minus) / (2 * delta[axis]), rtol=3e-5, atol=3e-5)
+
+        # Independent DOP853 differences in physical units. A single absolute
+        # tolerance on mixed-unit STM entries can hide the entire dv/dr block.
+        change = (reference_endpoint(state + delta) - reference_endpoint(state - delta)) / 2
+        predicted = phi @ delta
+        np.testing.assert_allclose(predicted[:3], change[:3], rtol=1e-7, atol=3e-10)
+        np.testing.assert_allclose(predicted[3:], change[3:], rtol=1e-7, atol=3e-15)
 
 
 def test_unforced_jacobi_conservation(native):
@@ -134,7 +151,7 @@ def test_zero_duration_and_barycentric_origin(native, method):
 
 def test_native_rk4_reverse_step_is_preserved(native):
     state = cr3bp_halo_seed_state_km_s()
-    expected = propagate_cr3bp_state(state, -60.0, 100.0)
+    expected = propagate_cr3bp_state(state, -60.0, 100.0, numeric_backend="python")
     np.testing.assert_allclose(propagate_cr3bp_state(state, -60.0, 100.0, numeric_backend="rust"), expected, rtol=0, atol=1e-10)
 
 
@@ -204,8 +221,8 @@ def test_validated_scenario_session_uses_rust_cr3bp(native):
             snap = session.step()
             rows.append(snap.truth["vehicle"])
         histories[backend] = np.array(rows)
-        if backend == "rust":
-            assert session._engine.agents["vehicle"].dynamics.orbit_propagator.last_numeric_path == "rust_native_cr3bp"
+        expected_path = "rust_native_cr3bp" if backend == "rust" else "python"
+        assert session._engine.agents["vehicle"].dynamics.orbit_propagator.last_numeric_path == expected_path
     np.testing.assert_allclose(histories["rust"], histories["python"], rtol=0, atol=1e-8)
 
 

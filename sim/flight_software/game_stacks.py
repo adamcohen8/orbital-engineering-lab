@@ -194,6 +194,7 @@ class GamePilotReferenceFlightSoftwareStack(ReferenceStackBase):
             inertial_frame=config.inertial_frame,
             relative_frame=config.relative_frame,
             retain_full_provenance=not self._live_navigation_fast_path,
+            numeric_backend=self.numeric_backend,
         )
         self._translation_allocator = TranslationAllocator(config.translation_allocator)
         self._attitude_allocator = (
@@ -466,6 +467,7 @@ class GamePilotReferenceFlightSoftwareStack(ReferenceStackBase):
                     validity_ticks=self.config.validity_ticks,
                 ),
                 inertial_frame=self.config.inertial_frame,
+                numeric_backend=self.numeric_backend,
             ).generate(attitude)
         if reference is None:
             return ()
@@ -562,6 +564,7 @@ class GamePilotReferenceFlightSoftwareStack(ReferenceStackBase):
             inertial_frame=self.config.inertial_frame,
             relative_frame=self.config.relative_frame,
             retain_full_provenance=not self._live_navigation_fast_path,
+            numeric_backend=self.numeric_backend,
         )
         navigator.restore_state(navigation)
         axes = {str(key): float(value) for key, value in dict(state.get("axes", {})).items()}
