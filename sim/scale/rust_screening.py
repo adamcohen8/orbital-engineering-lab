@@ -1,4 +1,4 @@
-"""Optional native numeric pair discovery for Scale's sampled-distance screen."""
+"""Rust pair discovery for Scale's sampled-distance screen."""
 
 from __future__ import annotations
 

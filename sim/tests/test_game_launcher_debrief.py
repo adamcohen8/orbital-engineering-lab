@@ -1589,6 +1589,7 @@ def test_game_debrief_writer_exports_summary_and_replay(tmp_path: Path) -> None:
     assert "## Event Timeline" not in out.read_text(encoding="utf-8")
     assert "![Mission Timeline](plots/mission_timeline.png)" in out.read_text(encoding="utf-8")
     assert "![2D RIC Plots](plots/ric_2d_plots.png)" in out.read_text(encoding="utf-8")
+    assert payload["replay"]["aerodynamic_drag_area_m2"] == [None]
     assert payload["replay"]["time_s"] == [0.0]
     assert payload["replay"]["relative_ric"][0][:3] == pytest.approx([0.0, -0.2, 0.0])
 
@@ -2464,3 +2465,35 @@ def test_recording_controller_restart_does_not_delete_saved_recording(tmp_path: 
     assert saved_recorder.discarded is False
     assert starts == [2]
     assert controller.attempt_index == 2
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_debrief_counts_only_controlled_vehicle_burns(backend):
+    from types import SimpleNamespace
+
+    cfg = RPOTrainingConfig(enabled=True, target_object_id="evader")
+    tracker = RPOTrainingTracker(cfg, numeric_backend=backend)
+    target = np.array([7000., 0., 0., 0., 7.5, 0.])
+    chaser = target + np.array([0., -1., 0., 0., 0., 0.])
+    for time_s in (0., 1., 3.):
+        tracker.record(SimpleNamespace(
+            time_s=time_s, truth={"evader": target, "chaser": chaser},
+            applied_thrust={
+                "evader": np.array([1.5e-5 if time_s == 1. else 0., 0., 0.]),
+                "chaser": np.zeros(3),
+            },
+        ))
+    replay = tracker_replay_history(tracker)
+    for controlled in (None, "chaser", "evader"):
+        if controlled is not None:
+            replay["controlled_object_id"] = controlled
+        payload = game_debrief.game_debrief_payload(
+            config=cfg, score=tracker.score(), difficulty="easy", replay_history=replay,
+        )
+        metrics = payload["metrics"]
+        expected = int(controlled == "evader")
+        assert metrics["burn_count"] == expected
+        assert metrics["active_control_time_s"] == expected
+        assert metrics["largest_command_accel_m_s2"] == pytest.approx(0.015 * expected)
+        inputs = [event for event in payload["event_timeline"] if event["label"] == "Control input"]
+        assert [(event["start_time_s"], event["end_time_s"]) for event in inputs] == ([(0., 1.)] if expected else [])

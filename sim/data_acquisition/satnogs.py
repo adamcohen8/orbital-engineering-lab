@@ -17,6 +17,13 @@ INDEX_LIMIT = 4 * 1024**2
 MANIFEST_LIMIT = 8 * 1024**2
 SESSION_LIMIT = 128 * 1024**2
 SCOPE = "public-satnogs-optical"
+# The index can span many dates. Keep the session as data so each night
+# does not require compiling a separate regular expression.
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+_MANIFEST = re.compile(
+    r"products/session_date=(?P<session>[0-9]{4}-[0-9]{2}-[0-9]{2})/"
+    r"generations/(?P<generation>[a-f0-9]{64})/manifest\.json"
+)
 
 
 def require(condition, message, code="OPTICAL_SCHEMA"):
@@ -32,18 +39,18 @@ def _reader_available():
 
 
 def _hash(value):
-    require(isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value), "Expected a SHA-256 pin.")
+    require(isinstance(value, str) and _SHA256.fullmatch(value), "Expected a SHA-256 pin.")
     return value
 
 
 def _entry(row):
     session = row["session"]
     require(date.fromisoformat(session).isoformat() == session, "Expected YYYY-MM-DD.")
-    match = re.fullmatch(rf"products/session_date={session}/generations/([a-f0-9]{{64}})/manifest\.json", row["manifest"])
-    require(match and row["url"] == BASE + row["manifest"][9:],
+    match = _MANIFEST.fullmatch(row["manifest"])
+    require(match and match["session"] == session and row["url"] == BASE + row["manifest"][9:],
             "Unexpected generation URL.")
     require(type(row["bytes"]) is int and row["bytes"] > 0, "Invalid archive size.")
-    return dict(session=session, generation=match[1], manifest_sha256=_hash(row["manifest_sha256"]),
+    return dict(session=session, generation=match["generation"], manifest_sha256=_hash(row["manifest_sha256"]),
                 published_at=stamp(epoch(row["published_at"])), bytes=row["bytes"],
                 correlation_run_id=row["correlation_run_id"], url=row["url"])
 

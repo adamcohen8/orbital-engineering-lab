@@ -12,6 +12,7 @@ from __future__ import annotations
 import base64
 import json
 from dataclasses import dataclass, field, replace
+from functools import partial
 from hashlib import sha256
 from time import perf_counter_ns
 from typing import Any, Callable, Iterable, Mapping
@@ -38,6 +39,9 @@ from sim.flight_software.contracts import (
     ActuatorTelemetryPayload,
     AerodynamicEffectorPositionCommand,
     BootEvent,
+    CameraFrame,
+    CameraFrameDigest,
+    CameraSample,
     ClockScale,
     ClockTag,
     CmgGimbalRateCommand,
@@ -249,7 +253,7 @@ class SatelliteFlightSoftwareRuntime:
         self._native_evidence_encoder = None
         self._validate_boundary = assert_truth_free
         self._quaternion_to_dcm_bn = quaternion_to_dcm_bn
-        self._relative_ric_state = eci_relative_to_ric_rect
+        self._relative_ric_state = partial(eci_relative_to_ric_rect, numeric_backend="python")
         if getattr(stack, "numeric_backend", "rust") == "rust":
             from sim.flight_software.rust_game_frames import quaternion_to_dcm_bn as native_dcm
             from sim.flight_software.rust_game_frames import relative_ric_state
@@ -257,9 +261,13 @@ class SatelliteFlightSoftwareRuntime:
 
             self._native_evidence_encoder = getattr(stack, "_native_packet_encoder", None) or trusted_evidence_encoder()
             self._validate_boundary = (getattr(stack, "_native_packet_validator", None) or boundary_validator()).check
-            if not getattr(stack, "_native_actuator_pipeline", False):
-                self._quaternion_to_dcm_bn = native_dcm
-                self._relative_ric_state = relative_ric_state
+            # Frame conversion is an engine-owned boundary independent of
+            # whether the stack also uses the Rust actuator context.  The old
+            # guard left native stacks on Python DCM/RIC arithmetic whenever
+            # the allocator was native, which made the selected backend a
+            # label rather than the actual transform owner.
+            self._quaternion_to_dcm_bn = native_dcm
+            self._relative_ric_state = relative_ric_state
         self.inertial_frame = inertial_frame
         self.body_frame = body_frame
         self.task_period_ns = int(task_period_ns)
@@ -283,7 +291,10 @@ class SatelliteFlightSoftwareRuntime:
         self._target_access = (
             None
             if sensor_conditions is None
-            else ObjectDetectionGate(sensor_conditions, np.random.default_rng(int(sensor_seed)))
+            else ObjectDetectionGate(
+                sensor_conditions,
+                np.random.default_rng(np.random.SeedSequence(int(sensor_seed)).spawn(1)[0]),
+            )
         )
         self.command_bus = ActuatorCommandBus(devices)
         self.hardware = dict(hardware)
@@ -295,6 +306,13 @@ class SatelliteFlightSoftwareRuntime:
                 enable_hardware(model)
         self.inputs = InputDeliveryQueue()
         self.evidence = FlightSoftwareRuntimeEvidence()
+        self._live_history = False
+        self._retired_counts: dict[str, int] = {}
+        self._prior_own_measurement = None
+        # Append-only evidence is authoritative. Keep references to the latest
+        # published records so per-step reads never rescan the entire run.
+        self._telemetry_by_topic = {}
+        self._telemetry_by_actuator = {}
         checkpoint_snapshot, checkpoint_state, checkpoint_identity_hash = self._decode_initial_checkpoint(initial_checkpoint)
         self._clock_offset_ns = int(checkpoint_state.get("checkpoint_time_ns", 0))
         self._invocation_id = 0
@@ -309,6 +327,7 @@ class SatelliteFlightSoftwareRuntime:
         self._requested_release_ns: set[int] = set()
         self._publisher_poll_requested_ns: int | None = None
         self._input_publishers: list[InputPublisher] = []
+        self._camera_sequences: dict[str, tuple[str, int, int]] = {}
         self._runtime_owned_input_ids: set[int] = set()
         self.aerodynamic_config: dict[str, float] | None = None
         self.max_delta_v_m_s: float | None = None
@@ -383,7 +402,48 @@ class SatelliteFlightSoftwareRuntime:
         self._publisher_poll_requested_ns = onboard_time_ns if pending is None else min(pending, onboard_time_ns)
 
     def enqueue(self, event: InputEvent) -> None:
+        measurement = event.payload
+        if not isinstance(measurement, MeasurementEvent) or not isinstance(
+            measurement.payload, (CameraFrame, CameraFrameDigest)
+        ):
+            self.inputs.enqueue(event)
+            return
+        sensor = measurement.sensor_id
+        name = sensor.removeprefix(f"{self.satellite_id}/")
+        identity = self.stack.identity
+        if callable(identity):
+            identity = identity()
+        cameras = getattr(self.stack, "camera_inputs", ())
+        if (
+            not isinstance(cameras, (tuple, frozenset))
+            or name not in cameras
+            or getattr(self.stack, "external_measurements_only", False) is not True
+            or self._native_evidence_encoder is not None
+            or self._clock_offset_ns
+            or identity.checkpointable
+        ):
+            raise ValueError("camera requires an opted-in external-only Python stack without checkpoints")
+        delivery_ns = event.delivery_time.ticks * event.delivery_time.tick_period_ns
+        CameraSample.from_event(event, self.satellite_id, self.clock_tag(delivery_ns))
+        if self._last_invocation_ns is not None and delivery_ns <= self._last_invocation_ns:
+            raise ValueError("camera delivery boundary already passed")
+        packet = event.packet_id
+        last = self._camera_sequences.get(sensor)
+        if last is not None and (
+            packet.boot_id != last[0] or packet.sequence <= last[1] or event.source_time.ticks <= last[2]
+        ):
+            raise ValueError("duplicate, stale or cross-generation camera input")
         self.inputs.enqueue(event)
+        self._camera_sequences[sensor] = (packet.boot_id, packet.sequence, event.source_time.ticks)
+
+    @staticmethod
+    def _input_evidence(event: InputEvent) -> InputEvent:
+        measurement = event.payload
+        if isinstance(measurement, MeasurementEvent) and isinstance(measurement.payload, CameraFrame):
+            image = measurement.payload
+            summary = CameraFrameDigest(image.width, image.height, sha256(image.pixels).hexdigest())
+            return replace(event, payload=replace(measurement, measurement_type=summary.schema, payload=summary))
+        return event
 
     def _enqueue_runtime_owned(self, event: InputEvent) -> None:
         """Queue one immutable packet constructed by this boundary adapter."""
@@ -502,7 +562,11 @@ class SatelliteFlightSoftwareRuntime:
         delivery = self.inputs.next_delivery_time_ns_for(_TASK_RELEASING_INPUT_KINDS)
         if delivery is not None:
             candidates.append(delivery)
-        candidates.extend(self.command_bus.hard_event_times_ns(after_time_ns=onboard_after_ns))
+        # Later command events cannot win the minimum, even when the first
+        # one is already beyond the owner interval.
+        command_event = self.command_bus._next_hard_event_ns(after_time_ns=onboard_after_ns)
+        if command_event is not None:
+            candidates.append(command_event)
         future = [value for value in candidates if onboard_after_ns < value <= onboard_before_ns]
         return min(future, default=onboard_before_ns) - self._clock_offset_ns
 
@@ -555,7 +619,8 @@ class SatelliteFlightSoftwareRuntime:
                 positions.append((actuator_id, float(hardware.position)))
 
         force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
-        if self.max_delta_v_m_s is not None and interval_s > 0.0:
+        budgeted = self.max_delta_v_m_s is not None and interval_s > 0.0
+        if budgeted:
             mass_kg = max(float(truth.mass_kg), 1.0e-12)
             dcm_bn = self._quaternion_to_dcm_bn(np.asarray(truth.attitude_quat_bn, dtype=float))
             requested_delta_v = float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * interval_s
@@ -564,6 +629,7 @@ class SatelliteFlightSoftwareRuntime:
             if scale < 1.0:
                 realization_records = _scale_translational_realizations(realization_records, scale)
                 force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
+        fuel_scale = 1.0
         if interval_s > 0.0 and mass_flow_kg_s > 0.0:
             available_mass_kg = max(float(truth.mass_kg) - self.dry_mass_kg, 0.0)
             requested_mass_kg = mass_flow_kg_s * interval_s
@@ -575,10 +641,15 @@ class SatelliteFlightSoftwareRuntime:
                     propellant_only=True,
                 )
                 force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
-        if self.max_delta_v_m_s is not None and interval_s > 0.0:
-            mass_kg = max(float(truth.mass_kg), 1.0e-12)
-            dcm_bn = self._quaternion_to_dcm_bn(np.asarray(truth.attitude_quat_bn, dtype=float))
-            self.used_delta_v_m_s += float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * interval_s
+        if budgeted:
+            # A fuel cutoff can remove an opposing force while leaving a
+            # zero-flow device active. Bound the resulting net effort too.
+            charge = float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * interval_s
+            if fuel_scale < 1.0 and charge > remaining:
+                realization_records = _scale_translational_realizations(realization_records, remaining / charge)
+                force, force_body, torque, mass_flow_kg_s = _aggregate_realizations(realization_records)
+                charge = float(np.linalg.norm(force + dcm_bn.T @ force_body)) / mass_kg * interval_s
+            self.used_delta_v_m_s += charge
         _synchronize_stateful_realizations(realization_records)
         realizations = [item for _, item in realization_records]
         telemetry_time = self.clock_tag(end_time_ns)
@@ -651,6 +722,10 @@ class SatelliteFlightSoftwareRuntime:
         docking_measurement: DockingPortMeasurement | None = None,
     ) -> None:
         now = self.clock_tag(time_ns)
+        # A stack supplied exclusively by external instruments must never
+        # receive parallel ideal pose, port or tracked state observations.
+        if getattr(self.stack, "external_measurements_only", False) is True:
+            sample_sensors = False
         if sample_sensors:
             if docking_measurement is not None:
                 self._enqueue_runtime_owned(self._measurement_input(
@@ -685,7 +760,10 @@ class SatelliteFlightSoftwareRuntime:
             self.enqueue_all(publisher(now))
         onboard_time_ns = self._clock_offset_ns + time_ns
         events = self.inputs.deliver_due(onboard_time_ns)
-        self.evidence.input_events.extend(events)
+        if self._camera_sequences:
+            self.evidence.input_events.extend(self._input_evidence(event) for event in events)
+        else:
+            self.evidence.input_events.extend(events)
         self._invocation_id += 1
         batch = FlightSoftwareInputBatch(self.satellite_id, self._invocation_id, now, events)
         # Runtime-owned sensor/receipt records are immutable boundary types
@@ -701,6 +779,11 @@ class SatelliteFlightSoftwareRuntime:
             for event in untrusted:
                 self._validate_boundary(event)
         self._runtime_owned_input_ids.difference_update(id(event) for event in events)
+        for event in events:
+            if isinstance(event.payload, ActuatorTelemetryPayload):
+                key = event.payload.actuator_id
+                self._telemetry_by_actuator.pop(key, None)
+                self._telemetry_by_actuator[key] = event
         execution_started_ns = perf_counter_ns()
         try:
             if self._builtin_reference_stack_base is None:
@@ -799,6 +882,11 @@ class SatelliteFlightSoftwareRuntime:
             }
         )
         self.evidence.outputs.append(output)
+        # Preserve newest invocation first, then forward packet order within
+        # each invocation, including the first occurrence of a repeated topic.
+        for record in reversed(output.telemetry):
+            self._telemetry_by_topic.pop(record.topic, None)
+            self._telemetry_by_topic[record.topic] = record
         self.evidence.receipts.extend(receipts)
         for receipt in receipts:
             self._enqueue_runtime_owned(self._receipt_event(receipt, now))
@@ -828,16 +916,41 @@ class SatelliteFlightSoftwareRuntime:
             raise ValueError("requested next invocation must use the runtime onboard clock domain")
         return int(release_at.ticks * release_at.tick_period_ns)
 
+    def evidence_count(self, name: str) -> int:
+        return self._retired_counts.get(name, 0) + len(getattr(self.evidence, name))
+
+    def retire_live_history(self, time_ns: int) -> None:
+        """Keep current observations and absolute cursors between live steps."""
+        self._live_history = True
+        self.command_bus.retire_before(self._clock_offset_ns + time_ns)
+        for name, keep in (("invocations", 1), ("outputs", 1), ("input_events", 256),
+                           ("receipts", 1), ("realizations", 1), ("sensor_access", 1)):
+            rows = getattr(self.evidence, name)
+            n = len(rows) - keep
+            if n > 0:
+                if name == "input_events":
+                    # Navigation may be slower than all other sensors. The
+                    # star tracker independently reads the last 256 events.
+                    for event in reversed(rows[:n]):
+                        if self._own_measurement(event):
+                            self._prior_own_measurement = event
+                            break
+                self._retired_counts[name] = self._retired_counts.get(name, 0) + n
+                del rows[:n]
+
     def realizations_since(self, index: int) -> tuple[tuple[ActuatorRealization, ...], int]:
         """Return each physical realization once without rescanning prior history."""
 
-        start = max(int(index), 0)
-        return tuple(self.evidence.realizations[start:]), len(self.evidence.realizations)
+        start = max(int(index), 0) - self._retired_counts.get("realizations", 0)
+        if start < 0:
+            raise IndexError("Realization cursor precedes retained live history.")
+        return tuple(self.evidence.realizations[start:]), self.evidence_count("realizations")
 
     def shutdown(self, *, time_ns: int, reason: str = "simulation_complete") -> None:
         if self._shutdown:
             return
-        self._record_snapshot(invocation_id=self._invocation_id, run_time_ns=time_ns)
+        if not self._live_history:
+            self._record_snapshot(invocation_id=self._invocation_id, run_time_ns=time_ns)
         self.stack.shutdown(ShutdownEvent(self.satellite_id, self.clock_tag(time_ns), reason))
         self._shutdown = True
 
@@ -1060,6 +1173,8 @@ class SatelliteFlightSoftwareRuntime:
 
     def review_evidence(self) -> dict[str, object]:
         """Return JSON-safe typed boundary evidence for reporting owners."""
+        if self._live_history:
+            raise RuntimeError("Live history cannot produce full flight software evidence.")
 
         records = [
             ("invocations", self.evidence.invocations),
@@ -1083,22 +1198,19 @@ class SatelliteFlightSoftwareRuntime:
             evidence["bridge_transport"] = to_primitive(transport_evidence())
         return evidence
 
+    def latest_observations(self):
+        """Immutable boundary records in the original newest-first order."""
+        return (tuple(reversed(self._telemetry_by_topic.values())),
+                tuple(reversed(self._telemetry_by_actuator.values())))
+
     def onboard_state_vector(self) -> np.ndarray | None:
         """Report published navigation; preserve legacy widths with NaN for gaps."""
         measured = self.onboard_measurement_vector()
         unavailable = None if measured is None else np.full(measured.shape, np.nan)
         if not self.evidence.outputs:
             return unavailable
-        fields = None
-        for output in reversed(self.evidence.outputs):
-            for record in output.telemetry:
-                if record.topic == "oel.navigation_state.v1":
-                    # An invocation may publish diagnostics without a new
-                    # navigation packet. Hold the latest published packet.
-                    fields = {item.name: item.value for item in record.fields}
-                    break
-            if fields is not None:
-                break
+        record = self._telemetry_by_topic.get("oel.navigation_state.v1")
+        fields = {item.name: item.value for item in record.fields} if record is not None else None
         if (
             not fields
             or fields.get("frame_id") != self.inertial_frame.name
@@ -1110,22 +1222,26 @@ class SatelliteFlightSoftwareRuntime:
         values = [np.nan if value is None else float(value) / 1000 for value in (*position, *velocity)]
         quaternion = [fields.get(f"q_{axis}") for axis in "wxyz"]
         rate = [fields.get(f"omega_{axis}_rad_s") for axis in "xyz"]
-        if any(value is not None for value in quaternion) or (measured is not None and measured.size >= 10):
+        include_rate = any(value is not None for value in rate) or (measured is not None and measured.size >= 13)
+        if include_rate or any(value is not None for value in quaternion) or (measured is not None and measured.size >= 10):
             values.extend(np.nan if value is None else float(value) for value in quaternion)
-            if any(value is not None for value in rate) or (measured is not None and measured.size >= 13):
-                values.extend(np.nan if value is None else float(value) for value in rate)
+        if include_rate:
+            values.extend(np.nan if value is None else float(value) for value in rate)
         return np.asarray(values, dtype=float)
+
+    @staticmethod
+    def _own_measurement(event: InputEvent) -> bool:
+        return isinstance(event.payload, MeasurementEvent) and isinstance(
+            event.payload.payload, (IdealOwnStateMeasurement, GnssOwnStateMeasurement)
+        )
 
     def onboard_measurement_vector(self) -> np.ndarray | None:
         """Return the latest onboard own-state measurement for reporting only."""
 
-        for event in reversed(self.evidence.input_events):
-            measurement = event.payload
-            if not isinstance(measurement, MeasurementEvent) or not isinstance(
-                measurement.payload, (IdealOwnStateMeasurement, GnssOwnStateMeasurement)
-            ):
-                continue
-            payload = measurement.payload
+        event = next((row for row in reversed(self.evidence.input_events) if self._own_measurement(row)),
+                     self._prior_own_measurement)
+        if event is not None:
+            payload = event.payload.payload
             if isinstance(payload, IdealOwnStateMeasurement) and (
                 payload.position_m is None or payload.velocity_m_s is None
             ):
@@ -1249,16 +1365,20 @@ class SatelliteFlightSoftwareRuntime:
             * 1.0e3,
         )
         range_m = float(np.linalg.norm(position_m))
-        los = position_m / max(range_m, 1.0e-15)
-        range_rate = float(los @ velocity_m_s)
-        angular_rate = np.cross(los, velocity_m_s) / max(range_m, 1.0e-15)
-        payload = RelativeObservationMeasurement(
-            range_m=range_m,
-            range_rate_m_s=range_rate,
-            los_unit=tuple(float(value) for value in los),
-            angular_rate_rad_s=tuple(float(value) for value in angular_rate),
-            target_track_id=target_id,
-        )
+        if range_m <= 1.0e-15:
+            # At coincidence there is no line of sight to define either rate.
+            payload = RelativeObservationMeasurement(range_m=range_m, target_track_id=target_id)
+        else:
+            los = position_m / range_m
+            range_rate = float(los @ velocity_m_s)
+            angular_rate = np.cross(los, velocity_m_s) / range_m
+            payload = RelativeObservationMeasurement(
+                range_m=range_m,
+                range_rate_m_s=range_rate,
+                los_unit=tuple(float(value) for value in los),
+                angular_rate_rad_s=tuple(float(value) for value in angular_rate),
+                target_track_id=target_id,
+            )
         packet = PacketId(f"{self.satellite_id}/relative/{target_id}", self.boot_id, self._sensor_sequence)
         self._sensor_sequence += 1
         relative_frame = FrameId(f"OEL/RIC/{target_id}", "frames-v1")

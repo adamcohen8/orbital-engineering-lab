@@ -68,7 +68,7 @@ simulator:
     orbit:
       model: two_body
       integrator: rk4
-      numeric_backend: python
+      numeric_backend: rust
       orbit_substep_s: 0.25
       drag: true
       j2: false
@@ -77,7 +77,7 @@ simulator:
       srp: false
     attitude:
       enabled: true
-      numeric_backend: python
+      numeric_backend: rust
       attitude_substep_s: 0.25
       disturbance_torques:
         gravity_gradient: false

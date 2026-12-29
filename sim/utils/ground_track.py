@@ -93,16 +93,27 @@ def _split_ground_track_dateline(
         raise ValueError("lon_deg and lat_deg must have same length.")
     if lon.size == 0:
         return lon, lat, np.array([], dtype=int)
-    out_lon = [float(lon[0])]
-    out_lat = [float(lat[0])]
-    sample_indices = np.empty(lon.size, dtype=int)
-    sample_indices[0] = 0
     thr = float(abs(jump_threshold_deg))
-    for k in range(1, lon.size):
-        if abs(float(lon[k] - lon[k - 1])) > thr:
-            out_lon.append(np.nan)
-            out_lat.append(np.nan)
-        sample_indices[k] = len(out_lon)
-        out_lon.append(float(lon[k]))
-        out_lat.append(float(lat[k]))
-    return np.array(out_lon, dtype=float), np.array(out_lat, dtype=float), sample_indices
+    try:
+        with np.errstate(invalid="raise", over="raise"):
+            jumps = np.abs(np.diff(lon)) > thr
+    except FloatingPointError:
+        # Replay exceptional inputs (e.g. inf - inf) with the caller's
+        # original scalar warning and error policy.
+        jumps = np.fromiter(
+            (abs(float(lon[k] - lon[k - 1])) > thr for k in range(1, lon.size)),
+            dtype=bool,
+            count=lon.size - 1,
+        )
+
+    sample_indices = np.arange(lon.size, dtype=int)
+    if not jumps.any():
+        return lon.copy(), lat.copy(), sample_indices
+
+    # Each preceding jump inserts one extra slot before the sample.
+    sample_indices[1:] += np.cumsum(jumps, dtype=int)
+    out_lon = np.full(sample_indices[-1] + 1, np.nan)
+    out_lat = np.full_like(out_lon, np.nan)
+    out_lon[sample_indices] = lon
+    out_lat[sample_indices] = lat
+    return out_lon, out_lat, sample_indices

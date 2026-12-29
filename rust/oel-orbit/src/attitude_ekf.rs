@@ -89,6 +89,65 @@ impl Context {
         ]
     }
 
+    /// Linearized Euler map for the exact-orientation update only. The first
+    /// four rows must be left-multiplied by the nominal quaternion's tangent
+    /// basis, which removes the radial term from differentiating normalization.
+    pub fn constraint_transition(
+        &self,
+        state: [f64; 7],
+        dt: f64,
+    ) -> Result<[[f64; 7]; 7], &'static str> {
+        let raw: [f64; 4] = state[..4].try_into().unwrap();
+        let norm_sq = raw.iter().map(|v| v * v).sum::<f64>();
+        if !norm_sq.is_normal() {
+            return Err("constraint transition requires a regular quaternion norm");
+        }
+        let norm = norm_sq.sqrt();
+        let [a, b, c, d] = raw.map(|v| v / norm);
+        let w: [f64; 3] = state[4..].try_into().unwrap();
+        let h = 0.5 * dt;
+        let [x, y, z] = w.map(|v| h * v);
+        let scale = (1.0 + x * x + y * y + z * z).sqrt();
+        if !scale.is_finite() {
+            return Err("constraint transition requires a finite Euler step");
+        }
+        // (I + h Omega(w)) q_raw, divided by its norm.
+        let step = [
+            [1.0, -x, -y, -z],
+            [x, 1.0, z, -y],
+            [y, -z, 1.0, x],
+            [z, y, -x, 1.0],
+        ];
+        let directions = [[-b, -c, -d], [a, -d, c], [d, a, -b], [-c, b, a]];
+        let mut f = [[0.0; 7]; 7];
+        for i in 0..4 {
+            for j in 0..4 {
+                f[i][j] = step[i][j] / scale / norm;
+            }
+            for j in 0..3 {
+                f[i][4 + j] = directions[i][j] * (h / scale);
+            }
+        }
+        // d(-w x Iw) = -(dw x Iw + w x I dw).
+        let iw: [f64; 3] = std::array::from_fn(|i| {
+            self.inertia[i][0] * w[0] + self.inertia[i][1] * w[1] + self.inertia[i][2] * w[2]
+        });
+        for j in 0..3 {
+            let mut e = [0.0; 3];
+            e[j] = 1.0;
+            let column = self.solve(std::array::from_fn(|i| {
+                let u = (i + 1) % 3;
+                let v = (i + 2) % 3;
+                -(e[u] * iw[v] - e[v] * iw[u] + w[u] * self.inertia[v][j]
+                    - w[v] * self.inertia[u][j])
+            }));
+            for i in 0..3 {
+                f[i + 4][j + 4] = e[i] + dt * column[i];
+            }
+        }
+        Ok(f)
+    }
+
     pub fn predict(
         &self,
         state: [f64; 7],
@@ -144,6 +203,22 @@ pub fn register(module: &pyo3::Bound<'_, pyo3::types::PyModule>) -> pyo3::PyResu
                 return Err(PyValueError::new_err("attitude EKF dt must be finite"));
             }
             output_bytes(py, &self.core.propagate(state, dt))
+        }
+        fn constraint_transition(
+            &self,
+            py: Python<'_>,
+            data: &[u8],
+            dt: f64,
+        ) -> PyResult<Py<PyBytes>> {
+            let initial = state(data)?;
+            if !dt.is_finite() {
+                return Err(PyValueError::new_err("attitude EKF dt must be finite"));
+            }
+            let transition = self
+                .core
+                .constraint_transition(initial, dt)
+                .map_err(PyValueError::new_err)?;
+            output_bytes(py, &transition.into_iter().flatten().collect::<Vec<_>>())
         }
         #[pyo3(signature = (data, dt, base=None))]
         fn predict(

@@ -130,6 +130,11 @@ def _write_serial_run_manifest(
         "non_claims": _serial_non_claims(propagate_sgp4=propagate_sgp4),
     }
     manifest["run"]["numeric_backend"] = str(numeric_backend).strip().lower()
+    manifest["run"]["propagation_backend"] = cfg.propagation_backend
+    if "rust" in (cfg.propagation_backend, manifest["run"]["numeric_backend"], sgp4_batch_backend):
+        from sim.numeric_backend import orbit_binary_identity
+
+        manifest["run"]["native_binary"] = orbit_binary_identity()
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest_path
 def _write_serial_run_summary(

@@ -103,8 +103,11 @@ def validate_scenario(cfg):
     oldest_prior = min((float(p["epoch_s"]) for p in ground["priors"].values()), default=0.0)
     if (dt - oldest_prior) / ground["prediction_step_s"] > MAX_PREDICTION_STEPS:
         raise ValueError("ground_segment prediction_step_s requires too many steps from the prior or across one simulation step")
-    cadences = [ground["cadence_s"]] + [
+    # Convert every enabled station as before, then check each distinct station
+    # interval once in first-seen order against the shared simulation step.
+    cadences = [ground["cadence_s"]]
+    cadences.extend(dict.fromkeys(
         float(s.measurements.get("update_cadence_s", 1.0)) for s in cfg.ground_stations if s.measurements.get("enabled")
-    ]
+    ))
     if any(c < dt or not np.isclose(c / dt, round(c / dt), atol=1e-9, rtol=0) for c in cadences):
         raise ValueError("ground_segment and station measurement cadences must be integer multiples of simulator.dt_s")

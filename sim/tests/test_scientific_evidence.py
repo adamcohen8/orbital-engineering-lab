@@ -40,6 +40,69 @@ def request(operation, **values):
     return {"operation": operation, "quantity_ids": ["pos_x_eci_km"], **values}
 
 
+@pytest.mark.parametrize("spec", [request("describe"), request("exact", sample_index=1)])
+def test_one_database_column_inventory_per_scientific_request(saved, monkeypatch, spec):
+    # Even a stale sidecar cannot replace the frozen database inventory.
+    path = saved / "review/schema.json"
+    sidecar = json.loads(path.read_text(encoding="utf-8"))
+    sidecar["columns"] = {"object_state": []}
+    path.write_text(json.dumps(sidecar), encoding="utf-8")
+    with ReviewWorkspace.open(saved) as workspace:
+        reads = 0
+        original = workspace._read_table_columns
+
+        def counted():
+            nonlocal reads
+            reads += 1
+            return original()
+
+        monkeypatch.setattr(workspace, "_read_table_columns", counted)
+        result = scientific_evidence(workspace, spec)
+        assert result["status"] == "available"
+        assert result["quantities"]["pos_x_eci_km"]["recorded_unit"] == "km"
+        if spec["operation"] == "exact":
+            assert result["rows"][0]["pos_x_eci_km"] == -4.0
+        assert reads == 1
+
+
+def test_provenance_failure_precedes_malformed_schema_metadata(saved):
+    with sqlite3.connect(saved / "review/run.sqlite") as conn:
+        conn.execute("DELETE FROM run_metadata")
+    (saved / "review/schema.json").write_text("null", encoding="utf-8")
+    result = read_scientific_evidence(saved, request("exact", sample_index=1))
+    assert result["blocker"]["code"] == "run_provenance_unavailable"
+
+
+@pytest.mark.parametrize("raw", [
+    b"", b"{", bytes([255]), b"null", b"[]", b'{"tables":null}',
+    b'{"tables":{"object_state":null}}',
+    b'{"tables":{"object_state":{"columns":{}}}}',
+    b'{"tables":{"object_state":{"columns":[{}]}}}',
+    b'{"tables":{"object_state":{"columns":[{"name":"pos_x_eci_km"},{"name":"pos_x_eci_km"}]}}}',
+    b'{"tables":{"object_state":{"columns":[{"name":"pos_x_eci_km","unit_corrected":"false"}]}}}',
+    b'{"tables":{"object_state":{"columns":[{"name":"pos_x_eci_km","unit":[]}]}}}',
+])
+def test_malformed_scientific_sidecar_returns_bound_blocker(saved, raw):
+    (saved / "review/schema.json").write_bytes(raw)
+    result = read_scientific_evidence(saved, request("exact", sample_index=1))
+    assert result["status"] == "unavailable"
+    assert result["blocker"]["code"] == "invalid_schema_metadata"
+    assert result["rows"] == []
+    assert result["source"]["schema_file"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    receipt = result.pop("receipt_sha256")
+    encoded = json.dumps(result, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    assert receipt == hashlib.sha256(encoded).hexdigest()
+
+
+def test_missing_scientific_sidecar_still_uses_recorded_samples(saved):
+    (saved / "review/schema.json").unlink()
+    result = read_scientific_evidence(saved, request("exact", sample_index=1))
+    assert result["status"] == "available"
+    assert result["rows"][0]["pos_x_eci_km"] == -4.0
+    assert result["source"]["schema_file"] is None
+    assert result["quantities"]["pos_x_eci_km"]["recorded_unit"] is None
+
+
 def test_brackets_ties_and_scope(saved):
     exact = read_scientific_evidence(saved, request("exact", time_s=10))
     assert exact["blocker"]["code"] == "epoch_not_recorded"
@@ -196,6 +259,24 @@ def test_scientific_evidence_reads_resource_quantities_without_sample_index(save
     )
     assert by_index["status"] == "unavailable"
     assert by_index["blocker"]["code"] == "sample_index_unavailable"
+
+
+def test_exact_thermal_read_does_not_inventory_every_sample(saved):
+    with sqlite3.connect(saved / "review/run.sqlite") as conn:
+        conn.execute(
+            "CREATE TABLE spacecraft_thermal_nodes (object_id TEXT, time_s REAL, node_id TEXT, "
+            "temperature_k REAL, PRIMARY KEY(object_id, time_s, node_id))"
+        )
+        conn.executemany(
+            "INSERT INTO spacecraft_thermal_nodes VALUES ('target', ?, 'bus', 300)",
+            ((i,) for i in range(30_000)),
+        )
+    result = read_scientific_evidence(saved, {
+        "operation": "exact", "quantity_ids": ["thermal_node_temperature_k"],
+        "component_id": "bus", "time_s": 29_999,
+    })
+    assert result["status"] == "available"
+    assert result["rows"][0]["temperature_k"] == 300
 
 
 def test_scientific_evidence_selects_thermal_component_ledgers_by_identity(saved):
@@ -406,14 +487,87 @@ def test_atmospheric_heating_quantity_remains_unavailable_on_legacy_resource_tab
             assert all(row[field] is None for row in rows for field in fields)
 
 
-def test_scientific_evidence_keeps_external_unit_conflicts_visible(saved):
+@pytest.mark.parametrize("units", [
+    '"unit":"m","effective_unit":null',
+    '"unit":"m","effective_unit":""',
+    '"unit":"m","effective_unit":"km"',
+    '"unit":"km","stored_unit":"m","unit_corrected":true',
+    '"unit":"m","unit":"km"',
+])
+def test_ambiguous_external_units_cannot_hide_a_conflict(saved, units):
+    column = '{"name":"pos_x_eci_km",' + units + '}'
+    sidecar = '{"format":"external","tables":{"object_state":{"columns":[' + column + ']}}}'
+    (saved / "review/schema.json").write_text(sidecar, encoding="utf-8")
+    result = read_scientific_evidence(saved, request("exact", sample_index=1))
+    assert result["status"] == "unavailable"
+    assert result["blocker"]["code"] == "invalid_schema_metadata"
+    assert result["rows"] == []
+
+
+def test_scientific_units_accept_matching_declarations(saved):
+    schema_path = saved / "review/schema.json"
+    column = {"name": "pos_x_eci_km", "unit": "km", "stored_unit": "km", "effective_unit": "km"}
+    schema_path.write_text(json.dumps({"tables": {"object_state": {"columns": [column]}}}), encoding="utf-8")
+    assert read_scientific_evidence(saved, request("exact", sample_index=1))["status"] == "available"
+
+
+@pytest.mark.parametrize("source", ["external", None])
+@pytest.mark.parametrize(("declarations", "blocker"), [
+    ({"unit": "km", "stored_unit": "m"}, "invalid_schema_metadata"),
+    ({"unit": "km", "effective_unit": "m", "unit_corrected": True}, "invalid_schema_metadata"),
+    ({"stored_unit": "m"}, "quantity_unavailable"),
+    ({"effective_unit": "m"}, "quantity_unavailable"),
+])
+def test_legacy_reader_preserves_raw_scientific_unit_conflicts(saved, source, declarations, blocker):
+    column = {"name": "pos_x_eci_km", **declarations}
+    if source:
+        column["source"] = source
+    schema_path = saved / "review/schema.json"
+    raw = json.dumps({
+        "format": "sqlite", "database": "run.sqlite", "schema_version": "0.14",
+        "compatibility": {"policy": "stable_1_x_additive"},
+        "tables": {"object_state": {"columns": [column]}},
+    }).encode()
+    schema_path.write_bytes(raw)
+    result = read_scientific_evidence(saved, request("exact", sample_index=1))
+    assert result["status"] == "unavailable"
+    assert result["blocker"]["code"] == blocker
+    assert result["rows"] == []
+    assert result["source"]["schema_file"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    if blocker == "quantity_unavailable":
+        item = result["quantities"]["pos_x_eci_km"]
+        assert item["recorded_unit"] == "m"
+        assert item["availability"] == "metadata_conflict"
+
+
+def test_scientific_units_accept_real_legacy_repairs(saved):
+    schema_path = saved / "review/schema.json"
+    with sqlite3.connect(saved / "review/run.sqlite") as conn:
+        conn.execute("CREATE TABLE spacecraft_resources (object_id TEXT, time_s REAL, temperature_k REAL)")
+        conn.execute("INSERT INTO spacecraft_resources VALUES ('target', 0, 290)")
+    schema_path.write_text(json.dumps({
+        "format": "sqlite", "database": "run.sqlite", "schema_version": "0.14",
+        "compatibility": {"policy": "stable_1_x_additive"},
+        "tables": {"spacecraft_resources": {"columns": [{"name": "temperature_k", "unit": None}]}},
+    }), encoding="utf-8")
+    result = read_scientific_evidence(saved, request("exact", time_s=0, quantity_ids=["resource_temperature_k"]))
+    assert result["rows"][0]["temperature_k"] == 290
+    quantity = result["quantities"]["resource_temperature_k"]
+    assert quantity["unit_corrected"] is True
+    assert quantity["stored_unit"] is None
+    assert quantity["effective_unit"] == "K"
+
+
+@pytest.mark.parametrize("field", ["unit", "stored_unit"])
+def test_scientific_evidence_keeps_external_unit_conflicts_visible(saved, field):
     schema_path = saved / "review/schema.json"
     schema = json.loads(schema_path.read_text(encoding="utf-8"))
     schema["format"] = "external"
     column = next(
         item for item in schema["tables"]["object_state"]["columns"] if item["name"] == "pos_x_eci_km"
     )
-    column["unit"] = "furlong"
+    column.pop("unit")
+    column[field] = "furlong"
     schema_path.write_text(json.dumps(schema), encoding="utf-8")
 
     result = read_scientific_evidence(saved, request("exact", sample_index=1))

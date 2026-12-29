@@ -82,7 +82,7 @@ def radio_problem(one_way=False):
     sim = scene["simulator"]
     sim.update(initial_jd_utc=JD, duration_s=360.0)
     sim["dynamics"]["attitude"]["enabled"] = False
-    sim["dynamics"]["orbit"]["numeric_backend"] = "python"
+    sim["dynamics"]["orbit"]["numeric_backend"] = "rust"
     params = (
         [dict(name="rx_clock_correction", kind="clock_offset", station_id="A", unit="s", step=1e-8)] if one_way else []
     )

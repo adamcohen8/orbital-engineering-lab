@@ -1,0 +1,215 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OEL RIL local scene v1",
+  "oneOf": [
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": "oel.ril.scene.v1"
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        },
+        "tick": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        },
+        "action": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{0,96}$"
+        }
+      },
+      "required": [
+        "v",
+        "session",
+        "generation",
+        "tick",
+        "action"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": "oel.ril.scene.v1"
+        },
+        "session": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{32}$"
+        },
+        "generation": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        },
+        "tick": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]{0,18})$"
+        },
+        "config_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "time_s": {
+          "type": "number"
+        },
+        "dt_s": {
+          "type": "number",
+          "exclusiveMinimum": 0
+        },
+        "origin": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{0,96}$"
+        },
+        "vehicle": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{0,96}$"
+        },
+        "actions": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9_.-]{1,96}$"
+          },
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true
+        },
+        "objects": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9_.-]{1,96}$"
+              },
+              "m": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 3,
+                "maxItems": 3
+              },
+              "bn": {
+                "type": "array",
+                "items": {
+                  "type": "number"
+                },
+                "minItems": 4,
+                "maxItems": 4
+              },
+              "mps": {
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 0,
+                    "maxItems": 0
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "number"
+                    },
+                    "minItems": 3,
+                    "maxItems": 3
+                  }
+                ]
+              }
+            },
+            "required": [
+              "id",
+              "m",
+              "bn",
+              "mps"
+            ]
+          },
+          "minItems": 1,
+          "maxItems": 64
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]+/[a-zA-Z0-9_.-]+$"
+          },
+          "minItems": 0,
+          "maxItems": 64
+        },
+        "phase": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_.-]{0,96}$"
+        },
+        "command": {
+          "oneOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]{0,18})$"
+            },
+            {
+              "const": ""
+            }
+          ]
+        },
+        "receipt": {
+          "enum": [
+            "",
+            "released_to_stack"
+          ]
+        },
+        "status": {
+          "enum": [
+            "running",
+            "completed"
+          ]
+        }
+      },
+      "required": [
+        "v",
+        "session",
+        "generation",
+        "tick",
+        "config_sha256",
+        "time_s",
+        "dt_s",
+        "origin",
+        "vehicle",
+        "actions",
+        "objects",
+        "events",
+        "phase",
+        "command",
+        "receipt",
+        "status"
+      ]
+    },
+    {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "v": {
+          "const": "oel.ril.scene.v1"
+        },
+        "error": {
+          "const": "rejected"
+        }
+      },
+      "required": [
+        "v",
+        "error"
+      ]
+    }
+  ]
+}

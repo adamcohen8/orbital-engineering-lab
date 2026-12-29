@@ -61,7 +61,7 @@ def _dynamics(step_s: float, *, impulse: bool) -> AugmentedONPDynamics:
         else []
     )
     return AugmentedONPDynamics(
-        propagator=OrbitPropagator(numeric_backend="python"),
+        propagator=OrbitPropagator(numeric_backend="rust"),
         context=OrbitContext(EARTH_MU_KM3_S2, 100.0),
         environment={},
         step_s=step_s,

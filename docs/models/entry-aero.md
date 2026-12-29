@@ -24,6 +24,8 @@ vehicle qualification data.
 The table path uses the same air-relative velocity convention as atmospheric
 heating. It computes dynamic pressure, force in ECI, aerodynamic moment in the
 body frame, angle telemetry, Mach and Knudsen metadata at each dynamics stage.
+The moment arm runs from `specs.mass_properties.center_of_mass_body_m`
+(defaulting to the body origin) to the table's `reference_body_m`.
 The table owns the object's aerodynamic loads. Its angle of attack is
 `atan2(-vz, vx)` for the air-relative vehicle velocity in body axes.
 Sideslip is `asin(vy / speed)`. Zero density or speed produces zero loads.

@@ -10,6 +10,7 @@ from typing import Any
 from sim.scale._output import bind_output_writer, staged_sqlite_store, store_read_path
 from sim.scale.planner import (
     _expected_propagation_windows,
+    _planned_propagation_windows,
     enforce_scale_planner_limits,
     load_scale_planner_config,
     resolve_selected_object_ids,
@@ -29,6 +30,7 @@ from sim.scale.store import (
     write_propagation_products,
     write_screening_results,
 )
+from sim.scale.store_connection import _id_bindings
 from sim.scale.store_propagation import _superseded_propagation_product_ids
 from sim.security.output_writes import OutputWriter
 
@@ -461,6 +463,7 @@ def run_recompute_screening(
             windows=windows,
             candidates=candidates,
             supersede_prior_candidates=True,
+            current_product_ids=frozenset(p.propagation_product_id for pair in product_pairs for p in pair),
         )
         # The private writer snapshot is removed as soon as this block exits.
         selected_ids = resolve_selected_object_ids(replace(cfg, store_path=store_path))
@@ -610,8 +613,9 @@ def _load_open_invalidations(path: Path, *, object_ids: tuple[str, ...]) -> list
     params: list[Any] = list(OPEN_INVALIDATION_STATUSES)
     where = f"WHERE status IN ({', '.join('?' for _ in OPEN_INVALIDATION_STATUSES)})"
     if object_ids:
-        where += f" AND object_id IN ({', '.join('?' for _ in object_ids)})"
-        params.extend(object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
+        where += f" AND object_id IN ({placeholders})"
+        params.extend(bindings)
     with sqlite3.connect(path) as conn:
         rows = conn.execute(
             f"""
@@ -651,7 +655,7 @@ def _load_latest_ground_measurement_quality(
 ) -> dict[str, dict[str, Any]]:
     if not measurement_ids:
         return {}
-    placeholders = ", ".join("?" for _ in measurement_ids)
+    placeholders, bindings = _id_bindings(measurement_ids)
     with sqlite3.connect(path) as conn:
         rows = conn.execute(
             f"""
@@ -663,7 +667,7 @@ def _load_latest_ground_measurement_quality(
             WHERE measurement_id IN ({placeholders})
             ORDER BY measurement_id, created_utc ASC, rowid ASC
             """,
-            list(measurement_ids),
+            bindings,
         ).fetchall()
     latest: dict[str, dict[str, Any]] = {}
     for row in rows:
@@ -743,7 +747,8 @@ def _load_propagation_products_for_objects(
     backend: str,
     output_frame: str,
 ) -> list[dict[str, Any]]:
-    params: list[Any] = [model, backend, output_frame, *object_ids]
+    placeholders, bindings = _id_bindings(object_ids)
+    params: list[Any] = [model, backend, output_frame, *bindings]
     with sqlite3.connect(path) as conn:
         rows = conn.execute(
             f"""
@@ -754,7 +759,7 @@ def _load_propagation_products_for_objects(
             WHERE model = ?
               AND backend = ?
               AND output_frame = ?
-              AND object_id IN ({', '.join('?' for _ in object_ids)})
+              AND object_id IN ({placeholders})
             ORDER BY object_id, start_jd_utc, end_jd_utc, propagation_product_id
             """,
             params,
@@ -780,51 +785,94 @@ def _load_recompute_screening_product_pairs(cfg: Any) -> list[tuple[PropagationP
         return []
     current_by_object_window = _load_current_products_by_object_window(cfg)
     pairs: dict[tuple[str, str], tuple[PropagationProductSummary, PropagationProductSummary]] = {}
-    examined: set[tuple[str, str]] = set()
+    # A rollback can select the first product in a chain. It has no
+    # predecessor, and its historical screen is present but inactive.
+    by_id = {product.propagation_product_id: product for product in current_by_object_window.values()}
+    with sqlite3.connect(cfg.store_path) as conn:
+        for (sources,) in conn.execute(
+            """
+            SELECT sw.source_product_ids_json FROM conjunction_candidates cc
+            JOIN screening_windows sw ON sw.screening_window_id = cc.screening_window_id
+            WHERE cc.promotion_status = 'superseded' AND sw.method = ?
+            """,
+            (cfg.screening_mode,),
+        ):
+            ids = _loads(sources, default=[])
+            if len(ids) == 2 and all(pid in by_id for pid in ids):
+                pairs[tuple(sorted(ids))] = (by_id[ids[0]], by_id[ids[1]])
+    # A refresh can replace both sides of many pairs. Read each interval
+    # once, then emit in the original replacement and screening-window order.
+    active: list[PropagationProductSummary] = []
+    intervals: dict[tuple[float, float], list[PropagationProductSummary]] = {}
     for replacement in replacements:
         left = current_by_object_window.get((
             replacement["object_id"], replacement["start_jd_utc"], replacement["end_jd_utc"], replacement["step_s"],
         ))
         if left is None or left.propagation_product_id != replacement["propagation_product_id"]:
             continue
-        old_windows = _load_screening_windows_for_source_product(
-            cfg.store_path,
-            source_product_id=left.propagation_product_id,
-            start_jd_utc=float(replacement["start_jd_utc"]),
-            end_jd_utc=float(replacement["end_jd_utc"]),
-        )
-        for window in old_windows:
-            other_object_id = (
-                str(window["chief_id"])
-                if str(window["deputy_id"]) == replacement["object_id"]
-                else str(window["deputy_id"])
-            )
-            other = current_by_object_window.get(
-                (
-                    other_object_id,
-                    float(replacement["start_jd_utc"]),
-                    float(replacement["end_jd_utc"]),
-                    float(replacement["step_s"]),
-                )
-            )
-            if other is None:
-                continue
+        active.append(left)
+        intervals.setdefault((left.start_jd_utc, left.end_jd_utc), []).append(left)
+
+    pending: dict[str, dict[str, PropagationProductSummary]] = {}
+    with sqlite3.connect(cfg.store_path) as conn:
+        for (start, end), products in intervals.items():
+            pending.update(_pending_screening_neighbors(
+                conn, products=products, current=current_by_object_window,
+                start=start, end=end, method=cfg.screening_mode,
+            ))
+    for left in active:
+        for other in pending[left.propagation_product_id].values():
             key = tuple(sorted((left.propagation_product_id, other.propagation_product_id)))
-            # Multiple ancestors or simultaneous updates on both sides
-            # can identify the same current pair. Check its store row once.
-            if key in examined:
-                continue
-            examined.add(key)
-            if _screening_window_exists_for_product_pair(
-                cfg.store_path,
-                product_ids=key,
-                start_jd_utc=float(replacement["start_jd_utc"]),
-                end_jd_utc=float(replacement["end_jd_utc"]),
-                method=cfg.screening_mode,
-            ):
-                continue
-            pairs[key] = (left, other)
+            pairs.setdefault(key, (left, other))
     return list(pairs.values())
+
+
+def _pending_screening_neighbors(
+    conn: sqlite3.Connection,
+    *,
+    products: list[PropagationProductSummary],
+    current: dict[tuple[str, float, float, float], PropagationProductSummary],
+    start: float,
+    end: float,
+    method: str,
+) -> dict[str, dict[str, PropagationProductSummary]]:
+    # Keep the full lineage and elapsed-grid checks, including legacy chains.
+    descendants: dict[str, list[PropagationProductSummary]] = {}
+    pending: dict[str, dict[str, PropagationProductSummary]] = {}
+    for product in products:
+        pid = product.propagation_product_id
+        pending[pid] = {}
+        for ancestor in _superseded_propagation_product_ids(conn, product_ids=(pid,)):
+            descendants.setdefault(ancestor, []).append(product)
+
+    rows = conn.execute(
+        """
+        SELECT deputy_id, chief_id, source_product_ids_json, method = ?
+        FROM screening_windows
+        WHERE window_start_jd_utc = ? AND window_end_jd_utc = ?
+        ORDER BY screening_window_id
+        """,
+        (method, start, end),
+    )
+    screened: set[tuple[str, str]] = set()
+    for deputy, chief, sources, same_method in rows:
+        ids = [str(item) for item in _loads(sources, default=[])]
+        # Any historical method can identify a dependency. Only this
+        # method and the exact current source pair discharge it.
+        if same_method and len(ids) == 2 and (ids[0] in pending or ids[1] in pending):
+            screened.add((ids[0], ids[1]))
+        for source in ids:
+            for left in descendants.get(source, ()):
+                other_id = str(chief) if str(deputy) == left.object_id else str(deputy)
+                other = current.get((other_id, start, end, left.step_s))
+                if other is not None:
+                    pending[left.propagation_product_id][other.propagation_product_id] = other
+    for first, second in screened:
+        if first in pending:
+            pending[first].pop(second, None)
+        if second in pending:
+            pending[second].pop(first, None)
+    return pending
 
 
 def _load_current_replacement_products(cfg: Any) -> list[dict[str, Any]]:
@@ -832,7 +880,8 @@ def _load_current_replacement_products(cfg: Any) -> list[dict[str, Any]]:
     if not object_ids:
         return []
     expected_windows = {(float(start), float(end), float(step)) for start, end, step in _expected_propagation_windows(cfg)}
-    params: list[Any] = [cfg.propagation_model, cfg.propagation_backend, cfg.output_frame, *object_ids]
+    placeholders, bindings = _id_bindings(object_ids)
+    params: list[Any] = [cfg.propagation_model, cfg.propagation_backend, cfg.output_frame, *bindings]
     with sqlite3.connect(cfg.store_path) as conn:
         rows = conn.execute(
             f"""
@@ -849,7 +898,7 @@ def _load_current_replacement_products(cfg: Any) -> list[dict[str, Any]]:
               AND pp.model = ?
               AND pp.backend = ?
               AND pp.output_frame = ?
-              AND pp.object_id IN ({', '.join('?' for _ in object_ids)})
+              AND pp.object_id IN ({placeholders})
             ORDER BY pp.object_id, pp.start_jd_utc, pp.end_jd_utc, pp.propagation_product_id
             """,
             params,
@@ -869,78 +918,13 @@ def _load_current_products_by_object_window(
     if not object_ids:
         return {}
     products = load_matching_current_propagation_products(
-        cfg.store_path, object_ids=object_ids, windows=_expected_propagation_windows(cfg),
+        cfg.store_path, object_ids=object_ids, windows=_planned_propagation_windows(cfg),
         model=cfg.propagation_model, backend=cfg.propagation_backend, output_frame=cfg.output_frame,
     )
     return {
         (item.object_id, item.start_jd_utc, item.end_jd_utc, item.step_s): item
         for item in products
     }
-
-
-def _load_screening_windows_for_source_product(
-    path: Path,
-    *,
-    source_product_id: str,
-    start_jd_utc: float,
-    end_jd_utc: float,
-) -> list[dict[str, Any]]:
-    with sqlite3.connect(path) as conn:
-        superseded = _superseded_propagation_product_ids(conn, product_ids=(source_product_id,))
-        rows = conn.execute(
-            """
-            SELECT screening_window_id, deputy_id, chief_id, window_start_jd_utc,
-                   window_end_jd_utc, source_product_ids_json
-            FROM screening_windows
-            WHERE window_start_jd_utc = ?
-              AND window_end_jd_utc = ?
-            ORDER BY screening_window_id
-            """,
-            (start_jd_utc, end_jd_utc),
-        ).fetchall()
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        source_product_ids = [str(item) for item in _loads(row[5], default=[])]
-        if superseded.isdisjoint(source_product_ids):
-            continue
-        out.append(
-            {
-                "screening_window_id": str(row[0]),
-                "deputy_id": str(row[1]),
-                "chief_id": str(row[2]),
-                "window_start_jd_utc": float(row[3]),
-                "window_end_jd_utc": float(row[4]),
-                "source_product_ids": source_product_ids,
-            }
-        )
-    return out
-
-
-def _screening_window_exists_for_product_pair(
-    path: Path,
-    *,
-    product_ids: tuple[str, str],
-    start_jd_utc: float,
-    end_jd_utc: float,
-    method: str,
-) -> bool:
-    expected = tuple(sorted(str(item) for item in product_ids))
-    with sqlite3.connect(path) as conn:
-        rows = conn.execute(
-            """
-            SELECT source_product_ids_json
-            FROM screening_windows
-            WHERE window_start_jd_utc = ?
-              AND window_end_jd_utc = ?
-              AND method = ?
-            """,
-            (start_jd_utc, end_jd_utc, method),
-        ).fetchall()
-    for row in rows:
-        observed = tuple(sorted(str(item) for item in _loads(row[0], default=[])))
-        if observed == expected:
-            return True
-    return False
 
 
 def _product_row(row: Any) -> dict[str, Any]:
@@ -971,7 +955,8 @@ def _load_affected_screening_windows(
     if not object_ids:
         return []
     expected_windows = {(float(start), float(end)) for start, end, _ in windows}
-    params: list[Any] = [*object_ids, *object_ids]
+    placeholders, bindings = _id_bindings(object_ids)
+    params: list[Any] = [*bindings, *bindings]
     with sqlite3.connect(path) as conn:
         rows = conn.execute(
             f"""
@@ -981,8 +966,8 @@ def _load_affected_screening_windows(
                 min_sample_distance_km, min_sample_time_jd_utc,
                 relative_speed_km_s, pruning_reason, status
             FROM screening_windows
-            WHERE deputy_id IN ({', '.join('?' for _ in object_ids)})
-               OR chief_id IN ({', '.join('?' for _ in object_ids)})
+            WHERE deputy_id IN ({placeholders})
+               OR chief_id IN ({placeholders})
             ORDER BY window_start_jd_utc, window_end_jd_utc, deputy_id, chief_id
             """,
             params,
@@ -1021,14 +1006,16 @@ def _load_affected_candidates(
     clauses: list[str] = []
     params: list[Any] = []
     if screening_window_ids:
-        clauses.append(f"screening_window_id IN ({', '.join('?' for _ in screening_window_ids)})")
-        params.extend(screening_window_ids)
+        placeholders, bindings = _id_bindings(screening_window_ids)
+        clauses.append(f"screening_window_id IN ({placeholders})")
+        params.extend(bindings)
     if object_ids:
+        placeholders, bindings = _id_bindings(object_ids)
         clauses.append(
-            f"(deputy_id IN ({', '.join('?' for _ in object_ids)}) OR chief_id IN ({', '.join('?' for _ in object_ids)}))"
+            f"(deputy_id IN ({placeholders}) OR chief_id IN ({placeholders}))"
         )
-        params.extend(object_ids)
-        params.extend(object_ids)
+        params.extend(bindings)
+        params.extend(bindings)
     if not clauses:
         return []
     with sqlite3.connect(path) as conn:
@@ -1063,15 +1050,16 @@ def _load_affected_candidates(
 def _load_affected_hpop_packets(path: Path, *, candidate_ids: tuple[str, ...]) -> list[dict[str, Any]]:
     if not candidate_ids:
         return []
+    placeholders, bindings = _id_bindings(candidate_ids)
     with sqlite3.connect(path) as conn:
         rows = conn.execute(
             f"""
             SELECT packet_id, candidate_id, refinement_id, status, packet_path
             FROM hpop_handoff_packets
-            WHERE candidate_id IN ({', '.join('?' for _ in candidate_ids)})
+            WHERE candidate_id IN ({placeholders})
             ORDER BY candidate_id, packet_id
             """,
-            list(candidate_ids),
+            bindings,
         ).fetchall()
     return [
         {

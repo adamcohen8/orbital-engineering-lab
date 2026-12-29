@@ -54,7 +54,7 @@ def fit_formation(times, states, noise, future, mean_motion_rad_s):
     n = float(array(mean_motion_rad_s, ()))
     if n <= 0:
         raise ValueError("Positive chief mean motion required")
-    dynamics = RelativeLinearDynamics.hcw(n, numeric_backend="python")
+    dynamics = RelativeLinearDynamics.hcw(n)
     history = np.vstack([dynamics.state_transition_matrix(t) for t in times])
     forecast = np.vstack([dynamics.state_transition_matrix(t) for t in future])
     factor = np.linalg.cholesky(noise)
@@ -277,7 +277,7 @@ def predict_formation_policy(initial, mean_motion_rad_s, times_s, *, target_ric,
     from sim.utils.frames import ric_rect_to_curv
 
     n = float(array(mean_motion_rad_s, ()))
-    dynamics = RelativeLinearDynamics.hcw(n, numeric_backend="python")
+    dynamics = RelativeLinearDynamics.hcw(n)
     radius = (EARTH_MU_KM3_S2 / n**2) ** (1 / 3)
     # For a circular reference the controller's local RIC basis is identical at every tick.
     chief = [radius, 0, 0, 0, n * radius, 0]
@@ -305,7 +305,7 @@ def predict_formation_policy(initial, mean_motion_rad_s, times_s, *, target_ric,
 
 
 def policy_candidate(free, n, cutoff, future, policy):
-    dynamics = RelativeLinearDynamics.hcw(n, numeric_backend="python")
+    dynamics = RelativeLinearDynamics.hcw(n)
     initial = dynamics.state_transition_matrix(cutoff) @ free["initial_state"]
 
     def path(x):

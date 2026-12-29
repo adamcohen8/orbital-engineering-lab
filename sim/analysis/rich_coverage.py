@@ -30,6 +30,7 @@ from sim.analysis.sensor_footprint_geometry import (
     PRIMARY_REASON_NAMES,
     HardFOVPattern,
     SurfaceServiceConstraints,
+    WGS84RayIntersections,
     evaluate_rich_surface_targets_ecef,
     fov_boundary_rays_sensor,
     intersect_rays_wgs84,
@@ -317,27 +318,25 @@ def _footprint_boundary(
     disposition = np.empty(sample_count, dtype=np.uint8)
     for sample_index in range(sample_count):
         directions_ecef = rays_sensor @ sensor_from_ecef[sample_index]
-        intersections = intersect_rays_wgs84(
+        computational, reference = _boundary_intersections(
             positions_ecef[sample_index],
             directions_ecef,
-            # Ray arithmetic remains the product-hash reference owner.
-            numeric_backend="python",
+            numeric_backend=numeric_backend,
         )
-        hits[sample_index] = intersections.hit
-        indices = np.flatnonzero(intersections.hit)
-        geodetic = None
-        if numeric_backend == "rust":
-            from sim.rust_environment_backend import try_geodetic_batch
-
-            geodetic = try_geodetic_batch(intersections.point_ecef_km[indices])
-        for row_index, ray_index in enumerate(indices):
+        # The Rust classification is the normal computational route.  The
+        # reference points are retained for geodetic coordinates because those
+        # coordinates enter the rich-coverage semantic hash; Rust and NumPy
+        # can differ by one ULP in the quadratic reduction while still making
+        # the same hit decision.
+        hits[sample_index] = computational.hit
+        indices = np.flatnonzero(computational.hit)
+        for ray_index in indices:
             latitude, longitude, _ = (
-                geodetic[row_index] if geodetic is not None
-                else ecef_to_geodetic_deg_km(intersections.point_ecef_km[ray_index])
+                ecef_to_geodetic_deg_km(reference.point_ecef_km[ray_index])
             )
             latitudes[sample_index, ray_index] = latitude
             longitudes[sample_index, ray_index] = (longitude + 180.0) % 360.0 - 180.0
-        hit_count = int(np.count_nonzero(intersections.hit))
+        hit_count = int(np.count_nonzero(computational.hit))
         if hit_count == ray_count:
             disposition[sample_index] = 0
         elif hit_count:
@@ -353,6 +352,47 @@ def _footprint_boundary(
         boundary_longitude_deg=longitudes,
         boundary_disposition_code=disposition,
     )
+
+
+def _boundary_intersections(
+    observer_ecef_km: np.ndarray,
+    directions_ecef: np.ndarray,
+    *,
+    numeric_backend: str,
+) -> tuple[WGS84RayIntersections, WGS84RayIntersections]:
+    """Return computational hits and stable reference coordinates.
+
+    Rich coverage stores boundary geodetic coordinates in its semantic
+    identity.  The native WGS84 ray kernel is numerically equivalent to the
+    reference implementation, but its reduction order can change a distance
+    by one ULP on a hit.  Keep the reference point arithmetic as the explicit
+    hash owner while still exercising the selected native classifier.  Any
+    native hit-mask drift is rejected rather than silently changing a product.
+    """
+
+    if numeric_backend != "rust":
+        reference = intersect_rays_wgs84(
+            observer_ecef_km,
+            directions_ecef,
+            numeric_backend=numeric_backend,
+        )
+        return reference, reference
+    computational = intersect_rays_wgs84(
+        observer_ecef_km,
+        directions_ecef,
+        numeric_backend="rust",
+    )
+    reference = intersect_rays_wgs84(
+        observer_ecef_km,
+        directions_ecef,
+        numeric_backend="python",
+    )
+    if not np.array_equal(computational.hit, reference.hit):
+        raise ValueError(
+            "Rust WGS84 boundary ray classification diverged from the "
+            "reference product contract."
+        )
+    return computational, reference
 
 
 def _normalized_scientific_config(config: RichCoverageConfig) -> dict[str, Any]:

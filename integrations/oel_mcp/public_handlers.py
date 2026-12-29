@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,6 +56,7 @@ from sim.agent_task.recipes import get_recipe, is_public_mcp_recipe
 from sim.agent_task.runner import (
     AgentTaskCancelled,
     _partial_output_artifacts,
+    _recipe_config_path,
     compare_outputs,
     create_plot,
     inspect_output,
@@ -1029,7 +1031,10 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
             evidence=lambda result: {
                 "complete": result["status"] == "completed",
                 "empty": not bool(result["metric_names"]),
-                "truncated": False,
+                "truncated": any(
+                    "truncated" in row.get("query_status_by_label", {}).values()
+                    for row in result["metric_status"]
+                ),
             },
         )
 
@@ -1044,12 +1049,6 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                 raise ValueError("Only supported allowlisted plot recipes are available.")
             artifact_id = safe_artifact_id(str(arguments["artifact_id"]))
             file_format = str(arguments.get("format", "png"))
-            preflight_spec = review_plot_spec(
-                recipe,
-                style_name=str(arguments.get("style", "oel_dark")),
-                file_format=file_format,
-                artifact_id=artifact_id,
-            )
             metrics = _review_input_metrics(self.path_policy, output)
             target = output / "review" / "mcp_plots" / f"{artifact_id}.{file_format}"
             suffix = 2
@@ -1058,7 +1057,21 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                 suffix += 1
             artifact_id = safe_artifact_id(target.stem)
             target = self.path_policy.resolve_write(target)
+            query_sql = recipe.sql
             try:
+                with (
+                    ReviewWorkspace.open(output, protected=True)
+                    if recipe.recipe_id.startswith("spacecraft_thermal_")
+                    else nullcontext(None)
+                ) as workspace:
+                    preflight_spec = review_plot_spec(
+                        recipe,
+                        style_name=str(arguments.get("style", "oel_dark")),
+                        file_format=file_format,
+                        artifact_id=artifact_id,
+                        workspace=workspace,
+                    )
+                query_sql = preflight_spec.sql
                 preflight = plan_review_plot(output, preflight_spec, protected=True)
             except (ReviewQueryError, ReviewStoreNotFoundError) as exc:
                 # Preserve a durable partial record when a trusted review
@@ -1075,7 +1088,7 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                     {
                         "recipe_id": recipe_id,
                         "recipe_version": int(getattr(recipe, "recipe_version", 1)),
-                        "query_sha256": hashlib.sha256(recipe.sql.encode("utf-8")).hexdigest(),
+                        "query_sha256": hashlib.sha256(query_sql.encode("utf-8")).hexdigest(),
                         "error": str(exc),
                     }
                 )
@@ -1138,6 +1151,8 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                     record=False,
                     protected=True,
                 )
+                if artifact.get("spec", {}).get("sql", query_sql) != query_sql:
+                    raise ValueError("The resolved plot query changed after preflight.")
                 provenance = _execution_provenance(output)
                 summary_complete = False
                 summary_path = output / "master_run_summary.json"
@@ -1177,7 +1192,7 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                     {
                         "recipe_id": recipe_id,
                         "recipe_version": int(getattr(recipe, "recipe_version", 1)),
-                        "query_sha256": hashlib.sha256(recipe.sql.encode("utf-8")).hexdigest(),
+                        "query_sha256": hashlib.sha256(query_sql.encode("utf-8")).hexdigest(),
                         "qa": qa,
                     }
                 )
@@ -1489,8 +1504,9 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
             if not is_public_mcp_recipe(recipe):
                 raise ValueError("Only supported public scenario-run task recipes are available.")
             output = self.path_policy.resolve_write(arguments["output_dir"])
+            config_path = _recipe_config_path(recipe)
             prepared = prepare_scenario(
-                config_path=Path(__file__).resolve().parents[2] / recipe.config_path,
+                config_path=config_path,
                 output_dir=output,
                 resource_profile=str(arguments["resource_profile"]),
                 path_policy=self.path_policy,
@@ -1514,7 +1530,7 @@ class PublicOELMCPHandlers(LocalAnalyticsMCPHandlers, BaseOELMCPHandlers):
                 # for packet comparison because the packet retains the
                 # logical output namespace.
                 prepare_scenario(
-                    config_path=Path(__file__).resolve().parents[2] / recipe.config_path,
+                    config_path=config_path,
                     output_dir=transaction.staging_path,
                     resource_profile=str(arguments["resource_profile"]),
                     path_policy=staged_policy,

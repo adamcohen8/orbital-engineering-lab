@@ -278,6 +278,32 @@ def test_peak_memory_respects_dependencies_and_worker_bound() -> None:
     assert serial.issues == ()
 
 
+def test_peak_memory_filters_ranked_peers_per_anchor() -> None:
+    chain = [
+        _operation("finish", depends_on=("middle",), memory_mb=1900.0),
+        _operation("start", memory_mb=2000.0),
+        _operation("middle", depends_on=("start",), memory_mb=1800.0),
+    ]
+    assert account_plan_resources(chain, {"max_parallel_workers": 3}).peak_memory_mb == 2000.0
+
+    # The conservative bound allows a parent and child as peers if both
+    # are incomparable with the anchor. The best anchor is outside the chain.
+    mixed = [*chain, _operation("low", memory_mb=10.5), _operation("high", memory_mb=40.25)]
+    assert account_plan_resources(mixed, {"max_parallel_workers": 3}).peak_memory_mb == 3940.25
+    assert account_plan_resources(mixed, {"max_parallel_workers": 2}).peak_memory_mb == 2040.25
+
+
+def test_serial_memory_still_rejects_invalid_dependencies() -> None:
+    for dependency, code in (
+        ("unknown", "resource.memory_dependency_invalid"),
+        ("a", "resource.memory_dependency_cycle"),
+    ):
+        operation = _operation("a", depends_on=(dependency,), memory_mb=1.0)
+        result = account_plan_resources([operation], {"max_parallel_workers": 1})
+        assert result.peak_memory_mb is None
+        assert [issue.code for issue in result.issues] == [code]
+
+
 def test_peak_memory_does_not_assume_max_duration_overlap() -> None:
     operations = [
         _operation("long-memory", wall_time_s=10.0, memory_mb=100.0),

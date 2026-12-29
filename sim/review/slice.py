@@ -243,6 +243,17 @@ def _object_predicate(
                 list(selected),
             )
         if endpoint_kind == "candidate_id":
+            # Candidate IDs have no index. Materialize the selected keys once
+            # so SQLite can index them for all burns without changing the store.
+            # Keep the parent on the left for legacy column collations.
+            if sqlite3.sqlite_version_info >= (3, 35, 0):
+                return (
+                    "EXISTS (WITH retained AS MATERIALIZED ("
+                    f"SELECT scope.candidate_id FROM {summary_table} AS scope "
+                    f"WHERE scope.object_id IN {ids}) "
+                    f'SELECT 1 FROM retained WHERE retained.candidate_id = "{table}".candidate_id)',
+                    list(selected),
+                )
             return (
                 f"EXISTS (SELECT 1 FROM {summary_table} AS scope "
                 f"WHERE scope.candidate_id = \"{table}\".candidate_id "
@@ -319,9 +330,22 @@ def _time_predicate(
         )
     if "time_s" in columns:
         return "time_s >= ? AND time_s <= ?", [start, end]
-    if table == "actuator_realization":
+    if table in {"actuator_realization", "actuator_device_state"}:
         start_ns, end_ns = _nanosecond_bounds(start, end)
-        return "interval_start_ns <= ? AND interval_end_ns >= ?", [end_ns, start_ns]
+        overlap = "interval_start_ns <= ? AND interval_end_ns >= ?"
+        if table == "actuator_realization":
+            return overlap, [end_ns, start_ns]
+        # Device fields belong to the realization interval, even when it
+        # started before the slice. Match full keys in one parent scan.
+        parent = (schema_columns or {}).get("actuator_realization", set())
+        keys = {"object_id", "actuator_id", "interval_start_ns"}
+        if keys <= columns and (keys | {"interval_end_ns"}) <= parent:
+            return (
+                "(object_id, actuator_id, interval_start_ns) IN ("
+                "SELECT object_id, actuator_id, interval_start_ns "
+                f"FROM actuator_realization WHERE {overlap})",
+                [end_ns, start_ns],
+            )
     if "time_ns" in columns:
         return "time_ns >= ? AND time_ns <= ?", list(_nanosecond_bounds(start, end))
     for name in ("invocation_time_ns", "delivery_time_ns", "received_time_ns", "interval_start_ns"):

@@ -19,11 +19,18 @@ def _cadence_due(t_s: float, last_update_t_s: float, cadence_s: float) -> bool:
         return True
     if elapsed <= 0.0 or not math.isfinite(elapsed):
         return False
+    current_ulp, previous_ulp = math.ulp(t_s), math.ulp(last_update_t_s)
     tolerance = min(
         cadence_s * 1.0e-9,
-        4.0 * max(math.ulp(t_s), math.ulp(last_update_t_s), math.ulp(cadence_s)),
+        4.0 * max(current_ulp, previous_ulp, math.ulp(cadence_s)),
     )
-    return cadence_s - elapsed <= tolerance
+    # At long elapsed times even a correctly rounded timestamp can have
+    # coarser resolution than the cadence-relative cap. Each endpoint can
+    # contribute half a clock step. This extra allowance must stay below
+    # a full step when both timestamps share the same spacing.
+    endpoint_roundoff = 0.5 * (current_ulp + previous_ulp)
+    shortfall = cadence_s - elapsed
+    return shortfall <= tolerance or shortfall < endpoint_roundoff
 
 
 @dataclass(frozen=True)
@@ -166,16 +173,19 @@ class AccessModel:
         if fov_half_angle_rad is None:
             fov_half_angle_rad = _solid_angle_to_half_angle_rad(self.cfg.solid_angle_sr)
         if fov_half_angle_rad is not None and rng > 0.0:
-            if boresight_eci is None:
-                boresight = observer / max(np.linalg.norm(observer), 1e-12)
+            axis = observer if boresight is None else boresight
+            if boresight is None and np.linalg.norm(observer) < 1.0e-12:
+                # Preserve the default-axis denominator floor, including at the origin.
+                cosine = np.dot(observer / 1.0e-12, los / rng)
+                separation = math.acos(float(np.clip(cosine, -1.0, 1.0)))
             else:
-                boresight = np.array(boresight_eci, dtype=float).reshape(3)
-                bn = float(np.linalg.norm(boresight))
-                if bn <= 0.0:
+                scale = float(np.max(np.abs(axis)))
+                if scale == 0.0:
                     return False, "boresight"
-                boresight = boresight / bn
-            cosang = np.clip(np.dot(boresight, los / rng), -1.0, 1.0)
-            if np.arccos(cosang) > fov_half_angle_rad:
+                direction = axis / scale
+                ray = los / np.max(np.abs(los))
+                separation = math.atan2(np.linalg.norm(np.cross(direction, ray)), np.dot(direction, ray))
+            if separation > fov_half_angle_rad:
                 return False, "solid_angle"
 
         if self.cfg.require_ground_visibility:
@@ -304,5 +314,6 @@ def _solid_angle_to_half_angle_rad(solid_angle_sr: float | None) -> float | None
         return 0.0
     if omega >= (4.0 * np.pi - 1e-12):
         return None
-    cos_half = float(np.clip(1.0 - omega / (2.0 * np.pi), -1.0, 1.0))
-    return float(np.arccos(cos_half))
+    # Invert omega = 4*pi*sin(half_angle/2)^2 without subtracting a
+    # tiny solid angle from unity and rounding a narrow cone to zero.
+    return 2.0 * math.atan2(math.sqrt(omega), math.sqrt(4.0 * math.pi - omega))

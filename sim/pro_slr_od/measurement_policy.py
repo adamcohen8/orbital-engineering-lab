@@ -31,7 +31,13 @@ def require_measurement_policy(rows, solution):
 
 def require_complete_measurement_models(rows):
     """Freeze admission check, independent of the numerical residual gates."""
+    rows = tuple(rows)
     row_measurement_policy(rows)
+    loading_requested = any("slr_station_loading" in row for row in rows)
     for row in rows:
+        # Loading may use different station-specific sources, but a partial
+        # development treatment cannot be admitted as a complete model.
+        if "slr_station_loading_unresolved" in row or (loading_requested and not row.get("slr_station_loading")):
+            raise ValueError("Unresolved station loading coverage blocks candidate qualification.")
         if row.get("slr_center_of_mass", {}).get("status") == "unresolved_development_only":
             raise ValueError("Unresolved center-of-mass coverage blocks candidate qualification.")

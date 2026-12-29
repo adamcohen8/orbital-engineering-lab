@@ -33,12 +33,13 @@ simulator:
   duration_s: 5
   dt_s: 0.1
   dynamics:
-    orbit: {model: two_body, integrator: rk4, numeric_backend: python}
-    attitude: {enabled: true, numeric_backend: python}
-    rocket: {numeric_backend: python}
-    reentry: {numeric_backend: python}
+    orbit: {model: two_body, integrator: rk4, numeric_backend: rust}
+    attitude: {enabled: true, numeric_backend: rust}
+    rocket: {numeric_backend: rust}
+    reentry: {numeric_backend: rust}
   docking:
     enabled: true
+    numeric_backend: rust
     probe: {object_id: chaser, offset_body_m: [0, 0, 0.5], radius_m: 0.20}
     receiver: {object_id: target, offset_body_m: [0, 0, 0.5], radius_m: 0.25}
     max_step_s: 0.005

@@ -8,9 +8,8 @@ inertial axes are nonrotating but their origins accelerate with the primary.
 from __future__ import annotations
 
 import numpy as np
-from scipy.optimize import brentq
 
-from sim.dynamics.orbit.cr3bp import EARTH_MOON_CR3BP, CR3BPSystem, _collinear_equilibrium_f
+from sim.dynamics.orbit.cr3bp import EARTH_MOON_CR3BP, CR3BPSystem, _collinear_libration_x
 
 
 def _system(system: CR3BPSystem) -> None:
@@ -122,18 +121,10 @@ def cr3bp_libration_points(*, system: CR3BPSystem = EARTH_MOON_CR3BP) -> dict[st
     _system(system)
     mu = system.mu
 
-    def f(x: float) -> float:
-        return _collinear_equilibrium_f(x, mu)
-
-    # For highly unequal masses the scaled offset can round back onto a
-    # singular primary near |x|=1. Keep both bracket endpoints distinct.
-    eps = max(float(np.finfo(float).eps), min(mu, 1 - mu) * 1e-8)
-    roots = {
-        "L1": brentq(f, -mu + eps, 1 - mu - eps),
-        "L2": brentq(f, 1 - mu + eps, 3.0),
-        "L3": brentq(f, -3.0, -mu - eps),
+    points = {
+        key: np.array([_collinear_libration_x(mu, point=key), 0.0, 0.0]) * system.distance_km
+        for key in ("L1", "L2", "L3")
     }
-    points = {key: np.array([x, 0.0, 0.0]) * system.distance_km for key, x in roots.items()}
     points.update(
         {
             "L4": np.array([0.5 - mu, np.sqrt(3) / 2, 0.0]) * system.distance_km,

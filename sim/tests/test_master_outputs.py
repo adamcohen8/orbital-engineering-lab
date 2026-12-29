@@ -629,6 +629,23 @@ def test_thrust_alignment_plot_uses_object_thruster_direction() -> None:
     assert np.allclose(directions["chaser"], np.array([0.0, 0.0, 1.0]))
 
 
+def test_rocket_alignment_uses_positive_nominal_thrust_axis() -> None:
+    from sim.plotting.single_run_math import _thrust_alignment_error_deg_series as summary_error
+
+    truth = _truth_hist([[7000., 0., 0.]])
+    for specs, acceleration in [({}, [1., 0., 0.]), ({"thrust_axis_body": [0., 2., 0.]}, [0., 1., 0.])]:
+        cfg = scenario_config_from_dict({"objects": {"booster": {"kind": "rocket", "specs": specs}}})
+        axis = _thruster_direction_body_by_object(cfg).get("booster", np.array([1., 0., 0.]))
+        thrust = np.array([acceleration]) * 1.e-3
+        values = _thrust_alignment_error_deg_series(
+            t_s=np.array([1.]), truth_hist=truth, thrust_hist=thrust, thruster_direction_body=axis,
+        )
+        np.testing.assert_allclose(values, [0.])
+        np.testing.assert_allclose(
+            summary_error(truth_hist=truth, thrust_hist=thrust, thrust_axis_body=axis, n_s=1), [0.]
+        )
+
+
 def test_thrust_alignment_error_series_uses_resolved_thruster_axis() -> None:
     t_s = np.array([0.0, 1.0], dtype=float)
     truth = _truth_hist([[7000.0, 0.0, 0.0], [7000.0, 0.0, 0.0]])
@@ -650,6 +667,41 @@ def test_thrust_alignment_error_series_uses_resolved_thruster_axis() -> None:
     assert np.isclose(err_z[0], 0.0)
     assert np.isclose(err_x[0], 90.0)
     assert np.isnan(err_z[1])
+
+
+def test_alignment_sparse_coasts_preserve_scalar_results_and_sample_positions() -> None:
+    from sim.plotting.single_run_math import _thrust_alignment_error_deg_series as summary_error
+
+    thrust = np.zeros((513, 6))[:, ::2]
+    thrust[:, 1] = -0.0
+    thrust[0] = [-1e-6, 0, 0]
+    thrust[17] = [0, 1e-15, 0]
+    thrust[19] = [0, np.nextafter(1e-15, np.inf), 0]
+    thrust[21] = [0, np.nan, 0]
+    thrust[23] = [0, np.inf, 0]
+    thrust[27] = [-1e-6, 0, 0]
+    thrust[-1] = [2e-6, -3e-6, 4e-6]
+    truth = _truth_hist([[7000., 0., 0.]] * len(thrust))
+    truth[27, 6] = np.nan
+    axis = np.array([1., 0., 0.])
+
+    def evaluate(commands):
+        return (
+            _thrust_alignment_error_deg_series(
+                t_s=np.arange(len(commands) + 2), truth_hist=truth, thrust_hist=commands, thruster_direction_body=axis,
+            ),
+            summary_error(truth_hist=truth, thrust_hist=commands, thrust_axis_body=axis, n_s=len(commands)),
+        )
+
+    # An object array exercises the original per-row float conversion path.
+    for result, scalar in zip(evaluate(thrust), evaluate(thrust.astype(object)), strict=True):
+        assert result.tobytes() == scalar.tobytes()
+        assert np.flatnonzero(np.isfinite(result)).tolist() == [0, 19, 512]
+        assert result[0] == 0.0
+        assert result[19] == 90.0
+
+    with np.testing.assert_raises(IndexError):
+        summary_error(truth_hist=truth, thrust_hist=thrust, thrust_axis_body=axis, n_s=len(thrust) + 1)
 
 
 def test_axis_window_from_values_expands_independently() -> None:

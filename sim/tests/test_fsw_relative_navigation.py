@@ -1,8 +1,12 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import numpy as np
+import pytest
 
 from sim.flight_software import (
+    ClockTag,
     FrameId,
     GnssOwnStateMeasurement,
     IdealOwnStateMeasurement,
@@ -20,12 +24,16 @@ from sim.tests.fsw_v2_orbit_helpers import RELATIVE_FRAME, fault_event, relative
 
 
 def _ideal_target_event(
-    *, position_m: tuple[float, float, float], velocity_m_s: tuple[float, float, float]
+    *,
+    position_m: tuple[float, float, float],
+    velocity_m_s: tuple[float, float, float],
+    time: ClockTag | None = None,
+    sequence: int = 0,
 ) -> InputEvent:
-    time = clock(1)
+    time = time or clock(1)
     payload = IdealTrackedObjectStateMeasurement("target", position_m, velocity_m_s)
     measurement = MeasurementEvent("ideal_track/target", payload.schema, time, INERTIAL_FRAME, payload)
-    return InputEvent(PacketId("ideal-track", "boot", 0), InputKind.MEASUREMENT, time, time, Quality(), measurement)
+    return InputEvent(PacketId("ideal-track", "boot", sequence), InputKind.MEASUREMENT, time, time, Quality(), measurement)
 
 
 def _navigator() -> OrbitNavigator:
@@ -42,6 +50,64 @@ def _gnss_event(sequence: int, tick: int) -> InputEvent:
     payload = GnssOwnStateMeasurement((7_000_000.0, 0.0, 0.0), (0.0, 7_500.0, 0.0))
     measurement = MeasurementEvent("gnss", payload.schema, time, INERTIAL_FRAME, payload)
     return InputEvent(PacketId("gnss", "boot", sequence), InputKind.MEASUREMENT, time, time, Quality(), measurement)
+
+
+def test_navigation_provenance_retains_own_then_track_insertion_order() -> None:
+    first = relative_event(0, 1)
+    other = relative_event(1, 2)
+    alpha = replace(other.payload.payload, target_track_id="alpha")
+    other = replace(other, payload=replace(other.payload, payload=alpha))
+    second = relative_event(2, 3)
+    own = _gnss_event(0, 1)
+    later = _gnss_event(1, 4)
+    for full in (True, False):
+        navigator = OrbitNavigator(
+            initialization=NavigationInitializationMode.IDEAL,
+            body_frame=BODY_FRAME,
+            inertial_frame=INERTIAL_FRAME,
+            relative_frame=RELATIVE_FRAME,
+            retain_full_provenance=full,
+        )
+        navigator.ingest((first, own, other, first))
+        earlier = navigator.solution(clock(2))
+        navigator.ingest((own, second, later))
+        current = navigator.solution(clock(4))
+        assert [track.target_id for track in current.relative_tracks] == ["alpha", "target"]
+        expected = (own, later, first, second, other) if full else (later, second, other)
+        assert current.belief.provenance == tuple(event.packet_id for event in expected)
+        assert earlier.belief.provenance == (own.packet_id, first.packet_id, other.packet_id)
+
+
+def test_navigation_provenance_is_a_fresh_tuple_for_one_track() -> None:
+    navigator = _navigator()
+    relative, own = relative_event(0, 1), _gnss_event(0, 1)
+    navigator.ingest((relative,))
+    initial = navigator.solution(clock(1)).belief
+    assert initial.provenance == (relative.packet_id,)
+    assert initial.provenance is not initial.tracked_objects[0].source_packets
+    navigator.ingest((own, relative))
+    current = navigator.solution(clock(1)).belief
+    assert current.provenance == (own.packet_id, relative.packet_id)
+    assert current.provenance[0] is own.packet_id
+    assert current.provenance[1] is relative.packet_id
+
+
+def test_restored_navigation_provenance_keeps_first_occurrence_with_incomplete_seen() -> None:
+    navigator = _navigator()
+    own, tracked = _gnss_event(0, 1), relative_event(0, 1)
+    navigator.ingest((own, tracked))
+    snapshot = navigator.snapshot_state()
+    snapshot["seen"] = []
+    snapshot["own_packets"] *= 2
+    snapshot["tracks"][0]["source_packets"].append(snapshot["own_packets"][0])
+    navigator.restore_state(snapshot)
+    navigator.ingest((tracked, own))
+    belief = navigator.solution(clock(1)).belief
+    assert belief.own_state is not None
+    assert belief.own_state.source_packets == (own.packet_id,) * 3
+    assert belief.tracked_objects[0].source_packets == (tracked.packet_id, own.packet_id, tracked.packet_id)
+    assert belief.provenance == (own.packet_id, tracked.packet_id)
+    assert belief.provenance[0] is belief.own_state.source_packets[0]
 
 
 def test_range_rate_los_and_angular_rate_reconstruct_typed_relative_state() -> None:
@@ -132,6 +198,9 @@ def test_partial_ideal_own_state_does_not_refresh_orbit_epoch() -> None:
     after = navigator.solution(clock(40))
 
     assert after.own_state_epoch == before.own_state_epoch == clock(0)
+    assert after.belief.generated_at == clock(40)
+    assert after.belief.own_state is not None
+    assert after.belief.own_state.epoch == after.own_state_epoch
     assert after.position_eci_m == before.position_eci_m
     assert after.velocity_eci_m_s == before.velocity_eci_m_s
 
@@ -160,6 +229,12 @@ def test_relative_sensor_frame_is_transformed_with_onboard_believed_mounting() -
     track = navigator.solution(clock(1)).relative_track("target")
     assert track is not None
     np.testing.assert_allclose(track.position_m, (0.0, -1_000.0, 0.0), atol=1.0e-10)
+
+    # A range-only update carries forward the same relative direction.
+    navigator.ingest((relative_event(1, 2, range_m=900.0, frame=sensor_frame, los=None),))
+    updated = navigator.solution(clock(2)).relative_track("target")
+    assert updated is not None
+    np.testing.assert_allclose(updated.position_m, (0.0, -900.0, 0.0), atol=1.0e-10)
     assert track.frame == RELATIVE_FRAME
 
 
@@ -197,7 +272,54 @@ def test_alpha_beta_filter_smooths_relative_measurement_updates_onboard() -> Non
         beta=0.0,
     )
     navigator.ingest((ideal_event(0, 1), relative_event(0, 1, range_m=1_000.0)))
-    navigator.ingest((ideal_event(1, 2), relative_event(1, 2, range_m=1_200.0)))
+    navigator.ingest((ideal_event(1, 2), relative_event(1, 2, range_m=1_200.0, range_rate_m_s=4.0)))
     track = navigator.solution(clock(2)).relative_track("target")
     assert track is not None
     assert track.position_m[0] == 1_100.0
+    assert track.velocity_m_s[0] == 2.0
+    assert track.range_m == 1_100.0
+    assert track.range_rate_m_s == 2.0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("filter_kind", [OrbitFilterKind.SAMPLE_HOLD, OrbitFilterKind.EKF])
+def test_ideal_track_requires_a_simultaneous_own_orbit(backend, filter_kind) -> None:
+    navigator = OrbitNavigator(
+        initialization=NavigationInitializationMode.IDEAL,
+        body_frame=BODY_FRAME,
+        inertial_frame=INERTIAL_FRAME,
+        relative_frame=RELATIVE_FRAME,
+        filter_kind=filter_kind,
+        numeric_backend=backend,
+    )
+
+    def target(sequence, time):
+        return _ideal_target_event(
+            position_m=(7_000_000.0, (time.ticks - 1) * 750.0, 0.0),
+            velocity_m_s=(0.0, 7_500.0, 0.0),
+            time=time,
+            sequence=sequence,
+        )
+
+    navigator.ingest((target(0, clock(1)), ideal_event(0, 1, position_m=(7_000_100.0, 0.0, 0.0))))
+    assert navigator.solution(clock(1)).relative_track("target") is None
+    for sequence, time in enumerate(
+        (clock(0), replace(clock(1), clock_id="other"), replace(clock(1), reset_counter=1)), start=1
+    ):
+        navigator.ingest((target(sequence, time),))
+        assert navigator.solution(clock(1)).relative_track("target") is None
+
+    navigator.ingest((target(4, clock(1)),))
+    before = navigator.solution(clock(1)).relative_track("target")
+    assert before is not None and before.range_m == pytest.approx(100.0)
+    navigator.ingest((target(5, clock(11)),))
+    assert navigator.solution(clock(1)).relative_track("target") == before
+
+    # A matching measured or already propagated orbit permits a fresh pair.
+    if filter_kind is OrbitFilterKind.SAMPLE_HOLD:
+        navigator.ingest((ideal_event(1, 2, position_m=(7_000_100.0, 750.0, 0.0)),))
+    assert navigator.solution(clock(2)).own_state_epoch == clock(2)
+    navigator.ingest((target(6, clock(2)),))
+    updated = navigator.solution(clock(2)).relative_track("target")
+    assert updated is not None and updated.epoch == clock(2)
+    assert updated.source_packets == (*before.source_packets, PacketId("ideal-track", "boot", 6))

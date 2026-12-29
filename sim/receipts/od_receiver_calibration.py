@@ -39,6 +39,7 @@ import numpy as np
 
 from sim.estimation.receiver_calibration import (
     CausalReceiverCalibrationModel,
+    _receiver_horizons,
     build_matured_receiver_proxies,
     fit_causal_receiver_calibration,
 )
@@ -255,6 +256,10 @@ def _source_payload(
     required: bool = True,
     fallback: str | None = None,
 ) -> tuple[Any, str | None, Path | None]:
+    # Only an omitted history may default to another archive. An explicit
+    # null selector or payload must never change which observations are used.
+    if history and any(settings.get(field, _MISSING) is None for field in ("history_data", *_HISTORY_FIELDS)):
+        raise ValueError("receiver calibration prediction history cannot be null")
     inline = _inline_records(settings, history=history)
     if inline is not _MISSING:
         return inline, None, None
@@ -270,7 +275,10 @@ def _source_payload(
     if selected is None:
         return None, None, None
     name, path = selected
-    return _read_source(path), name, path
+    payload = _read_source(path)
+    if history and payload is None:
+        raise ValueError("receiver calibration prediction history cannot be null")
+    return payload, name, path
 
 
 def _model_payload(settings: Mapping[str, Any], sources: Mapping[str, Path]) -> tuple[Any, str | None, Path | None]:
@@ -400,10 +408,7 @@ def _horizons(settings: Mapping[str, Any]) -> tuple[int, ...]:
     value = _settings_value(settings, "horizon_days", (1, 2, 3))
     if not isinstance(value, Sequence) or isinstance(value, (str, bytes, bytearray)):
         raise ValueError("horizon_days must be a non-empty list of distinct positive integers")
-    horizons = tuple(int(item) for item in value)
-    if not horizons or len(set(horizons)) != len(horizons) or any(item <= 0 for item in horizons):
-        raise ValueError("horizon_days must be a non-empty list of distinct positive integers")
-    return horizons
+    return _receiver_horizons(value)
 
 
 def _time_step(settings: Mapping[str, Any]) -> float:
@@ -438,7 +443,7 @@ def _proxy_transform(settings: Mapping[str, Any]):
         return None
     if name in {"position_difference", "position_error"}:
         if name == "position_error":
-            # This named transform is the public, dependency-free equivalent
+            # This named transform is the public equivalent
             # of the retained operations packet's position-error convention:
             # ECI difference -> local RIC rectangular -> curvilinear meters.
             # Import lazily so identity/state-only receipts do not pay for
@@ -452,7 +457,7 @@ def _proxy_transform(settings: Mapping[str, Any]):
                     raise ValueError("position_error requires six-component Cartesian states")
                 if float(chief[:3] @ other[:3]) <= 0.0:
                     raise ValueError("position_error requires states in the same local chart")
-                difference = eci_relative_to_ric_rect(other, chief, numeric_backend="python")
+                difference = eci_relative_to_ric_rect(other, chief)
                 return (-ric_rect_to_curv(difference, float(np.linalg.norm(chief[:3])))[:3] * 1000.0).tolist()
 
             return position_error
@@ -468,7 +473,13 @@ def _proxy_transform(settings: Mapping[str, Any]):
     raise AssertionError(name)
 
 
-def _prepared_rows(settings: Mapping[str, Any], payload: Any, *, for_fit: bool) -> list[dict[str, Any]]:
+def _prepared_rows(
+    settings: Mapping[str, Any],
+    payload: Any,
+    *,
+    for_fit: bool,
+    model: CausalReceiverCalibrationModel | None = None,
+) -> list[dict[str, Any]]:
     rows = _record_list(payload)
     # A mature row is intentionally recognized by the presence of ``proxy``;
     # its value may be None only for prediction startup rows.
@@ -486,6 +497,20 @@ def _prepared_rows(settings: Mapping[str, Any], payload: Any, *, for_fit: bool) 
     # Named transforms are deliberately limited at the YAML boundary.  The
     # owner always computes forecast minus receiver state; richer coordinate
     # transforms belong in the input packet or Python API.
+    # Raw history must mature on the same grid and in the same feature order
+    # as the frozen model, including when the caller omits those settings.
+    if model is not None:
+        if (
+            _settings_value(settings, "horizon_days", _MISSING) is not _MISSING
+            and _horizons(settings) != model.horizon_days
+        ):
+            raise ValueError("horizon_days must match the frozen receiver model")
+        if (
+            _settings_value(settings, "time_step_s", _MISSING) is not _MISSING
+            and _time_step(settings) != model.time_step_s
+        ):
+            raise ValueError("time_step_s must match the frozen receiver model")
+        settings = {**settings, "horizon_days": model.horizon_days, "time_step_s": model.time_step_s}
     transform = _proxy_transform(settings)
     return build_matured_receiver_proxies(
         rows,
@@ -543,7 +568,7 @@ def _model_from_payload(payload: Any) -> CausalReceiverCalibrationModel:
     return CausalReceiverCalibrationModel.from_mapping(candidate)
 
 
-def _fit_model(settings: Mapping[str, Any], payload: Any, logical_name: str | None) -> CausalReceiverCalibrationModel:
+def _fit_rows(settings: Mapping[str, Any], payload: Any) -> list[dict[str, Any]]:
     rows = _prepared_rows(settings, payload, for_fit=True)
     fit_ids = _settings_value(settings, "fit_issue_ids")
     if fit_ids is not None:
@@ -557,6 +582,11 @@ def _fit_model(settings: Mapping[str, Any], payload: Any, logical_name: str | No
         rows = [row for row in rows if _time_seconds(row.get("issue_time_s", row.get("issue_time"))) <= cutoff]
     if not rows:
         raise ValueError("fit selection contains no receiver records")
+    return rows
+
+
+def _fit_model(settings: Mapping[str, Any], payload: Any, logical_name: str | None) -> CausalReceiverCalibrationModel:
+    rows = _fit_rows(settings, payload)
     estimator = _settings_value(settings, "residual_estimator", "sample")
     if not isinstance(estimator, str):
         raise ValueError("residual_estimator must be sample, leave_one_issue_out or purged")
@@ -580,13 +610,17 @@ def _history_for_prediction(
     *,
     source: str | None,
     latest_time_s: float | None = None,
+    same_fit_input: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    rows = _prepared_rows(settings, payload, for_fit=False)
+    rows = _prepared_rows(settings, payload, for_fit=False, model=model)
     if model.source and source is None:
         source = model.source
     if source is not None and model.source and source != model.source:
         raise ValueError("receiver calibration source does not match the frozen model")
     training_ids = set(model.training_issue_ids)
+    # Mature raw histories before splitting. Only the archive used in this fit
+    # can contain its training rows, and only at their original issue times.
+    fitted = dict(zip(model.training_issue_ids, model.training_times_s, strict=True)) if same_fit_input else {}
     cutoff = model.training_end_s + max(model.horizon_days) * model.time_step_s
     selected: list[dict[str, Any]] = []
     for row in rows:
@@ -594,6 +628,8 @@ def _history_for_prediction(
         issue_time = _time_seconds(row.get("issue_time_s", row.get("issue_time")))
         if latest_time_s is not None and issue_time > latest_time_s + 1.0e-9:
             raise ValueError("receiver calibration history contains a future issue record")
+        if fitted.get(issue_id) == issue_time:
+            continue
         if issue_id in training_ids:
             raise ValueError("receiver calibration history overlaps frozen training IDs")
         if issue_time <= cutoff:
@@ -601,6 +637,9 @@ def _history_for_prediction(
             # frozen purge interval.  Dropping them is safe and lets a full
             # archive be supplied without accidentally reusing development
             # observations.
+            continue
+        # Keep the model owner's exclusions when projecting mature rows to proxies.
+        if str(row.get("status", "scored")).lower() in {"unavailable", "omitted", "rejected"}:
             continue
         selected.append(
             {
@@ -652,6 +691,10 @@ def apply_receiver_calibration_forecast(
     if issue_time_s is None:
         raise ValueError("forecast requires forecast_origin_s or issue_time_s")
     origin = _time_seconds(issue_time_s, name="forecast_origin_s")
+    if forecast.get("forecast_origin_s") is not None and origin != _time_seconds(
+        forecast["forecast_origin_s"], name="forecast_origin_s"
+    ):
+        raise ValueError("issue_time_s must match forecast_origin_s")
     times = forecast.get("times_s")
     if times is not None:
         if not isinstance(times, Sequence) or isinstance(times, (str, bytes, bytearray)):
@@ -674,7 +717,6 @@ def apply_receiver_calibration_forecast(
     # receipt adapter.  A direct callable receives mature rows most often,
     # but accepting raw daily rows keeps precision-Earth integration simple.
     history_payload: Any = matured_history if isinstance(matured_history, Mapping) else list(matured_history)
-    prepared = _prepared_rows({}, history_payload, for_fit=False)
     chosen_id = issue_id or forecast.get("issue_id") or forecast.get("forecast_issue_id")
     if chosen_id is None:
         chosen_id = f"precision-{origin:.9f}"
@@ -682,7 +724,7 @@ def apply_receiver_calibration_forecast(
     history, source = _history_for_prediction(
         normalized_model,
         {},
-        {"records": prepared},
+        history_payload,
         source=source,
         latest_time_s=origin,
     )
@@ -740,10 +782,11 @@ def _validate_settings(settings: Mapping[str, Any], sources: Mapping[str, Path])
     _source_manifest(sources)
     mode = _mode(config)
     if mode in {"fit", "fit_and_predict"}:
+        _horizons(config)
         payload, _, _ = _source_payload(config, sources, required=True)
         # This performs structural normalization and catches missing target
         # errors before a run can create a partial receipt.
-        rows = _prepared_rows(config, payload, for_fit=True)
+        rows = _fit_rows(config, payload)
         if any("target_error" not in row and "error" not in row for row in rows):
             raise ValueError("receiver calibration fit records require target_error")
         _transform_name(config)
@@ -757,9 +800,7 @@ def _validate_settings(settings: Mapping[str, Any], sources: Mapping[str, Path])
             required=True,
             fallback=None,
         )
-        if history_payload is None:
-            history_payload, _, _ = _source_payload(config, sources, required=True)
-        _prepared_rows(config, history_payload, for_fit=False)
+        _prepared_rows(config, history_payload, for_fit=False, model=model)
         declared = _settings_value(config, "source_id", _settings_value(config, "source_identity"))
         if model.source and declared is not None and str(declared) != model.source:
             raise ValueError("source_id does not match the frozen receiver model")
@@ -770,7 +811,9 @@ def validate(method: str, settings: Mapping[str, Any], sources: Mapping[str, Pat
     """Validate a receiver-calibration receipt without writing or running it."""
 
     canonical = _canonical_method(method)
-    _validate_settings(settings, sources)
+    config = _validate_settings(settings, sources)
+    if _mode(config) == "fit_and_predict":
+        _source_payload(config, sources, history=True, required=False)
     assert canonical == METHODS[0]
 
 
@@ -791,9 +834,11 @@ def _run_predictions(
     payload: Any,
     *,
     source: str | None,
+    same_fit_input: bool = False,
 ) -> dict[str, Any]:
-    rows = _prepared_rows(settings, payload, for_fit=False)
-    history, source = _history_for_prediction(model, settings, {"records": rows}, source=source)
+    history, source = _history_for_prediction(
+        model, settings, payload, source=source, same_fit_input=same_fit_input
+    )
     if not history:
         raise ValueError("no receiver issue records remain after the frozen training/purge interval")
     return model.predict(
@@ -837,21 +882,18 @@ def run(method: str, settings: Mapping[str, Any], sources: Mapping[str, Path], o
 
     if mode == "fit_and_predict":
         history_payload, history_name, _ = _source_payload(config, sources, history=True, required=False)
-        if history_payload is None:
-            history_payload, history_name, _ = _source_payload(config, sources, required=True)
+        same_fit_input = history_payload is None or (history_name is not None and history_name == model_source_name)
+        if same_fit_input:
+            history_payload, history_name = records_payload, model_source_name
         result["forecasts"] = _run_predictions(
             config,
             model,
             history_payload,
             source=_prediction_binding(config, history_payload, history_name, model),
+            same_fit_input=same_fit_input,
         )
     elif mode == "apply":
-        history_payload, history_name, _ = _source_payload(config, sources, history=True, required=False)
-        if history_payload is None:
-            # If the model source is the only declared source, this fallback
-            # is intentionally unavailable; validation requires a history
-            # source in that case.
-            history_payload, history_name, _ = _source_payload(config, sources, required=True)
+        history_payload, history_name, _ = _source_payload(config, sources, history=True, required=True)
         result["forecasts"] = _run_predictions(
             config,
             model,

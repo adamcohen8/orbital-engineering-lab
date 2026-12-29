@@ -330,6 +330,42 @@ pub fn transfer_control(
     maximum: f64,
     deadband: f64,
 ) -> Result<(V3, V3, V3, V3, f64, u8), String> {
+    transfer_control_with_drift(
+        state,
+        state,
+        target,
+        planned,
+        gain,
+        drift,
+        remaining,
+        terminal,
+        final_brake,
+        failed,
+        brake_start,
+        tau,
+        maximum,
+        deadband,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transfer_control_with_drift(
+    drift_state: [f64; 6],
+    state: [f64; 6],
+    target: V3,
+    planned: V3,
+    gain: Vec<f64>,
+    drift: Vec<f64>,
+    remaining: f64,
+    terminal: bool,
+    final_brake: bool,
+    failed: bool,
+    brake_start: f64,
+    tau: f64,
+    maximum: f64,
+    deadband: f64,
+) -> Result<(V3, V3, V3, V3, f64, u8), String> {
+    finite(&drift_state)?;
     finite(&state)?;
     finite(&target)?;
     finite(&planned)?;
@@ -355,7 +391,7 @@ pub fn transfer_control(
             let mut natural = 0.0;
             for j in 0..6 {
                 feedback += gain[i * 6 + j] * state[j];
-                natural += drift[i * 6 + j] * state[j]
+                natural += drift[i * 6 + j] * drift_state[j]
             }
             pre[i] = -feedback - natural;
         }
@@ -516,6 +552,8 @@ mod python {
             .map_err(error)
     }
     #[pyfunction(name = "transfer_control")]
+    #[pyo3(signature=(state, target, planned, gain, drift, remaining, terminal, final_brake,
+                     failed, brake_start, tau, maximum, deadband, drift_state=None))]
     #[allow(clippy::too_many_arguments)]
     fn py_transfer(
         state: [f64; 6],
@@ -531,8 +569,10 @@ mod python {
         tau: f64,
         maximum: f64,
         deadband: f64,
+        drift_state: Option<[f64; 6]>,
     ) -> PyResult<(V3, V3, V3, V3, f64, u8)> {
-        transfer_control(
+        transfer_control_with_drift(
+            drift_state.unwrap_or(state),
             state,
             target,
             planned,

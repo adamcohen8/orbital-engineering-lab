@@ -24,7 +24,9 @@ objects:
     kind: satellite
     runtime_profile: trajectory_only
     specs:
-      numeric_backend: python
+      # Controlled-load thermal policy and resource arithmetic are both
+      # evaluated by the Rust-primary resource backend.
+      numeric_backend: rust
       mass_kg: 2500.0
       thermal:
         enabled: true

@@ -475,4 +475,7 @@ def quiet_thermosphere_density_kernel(
         + 14.0 * densities[8]
         + 16.0 * densities[9]
     )
-    return max(0.0, 1000.0 * total)
+    density = 1000.0 * total
+    if not math.isfinite(density):
+        raise ValueError("NRLMSISE-00 returned non-finite density.")
+    return max(0.0, density)

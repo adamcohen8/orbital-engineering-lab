@@ -72,10 +72,12 @@ class SatelliteEventKernel:
         self.current_time_ns = int(start_time_ns)
         self._queue: list[_QueuedEvent] = []
         self._insertion = 0
+        self._advancing_to_ns: int | None = None
         self._active_phase: SatelliteEventPhase | None = None
 
     def schedule(self, event: SatelliteEvent) -> None:
-        if event.time_ns < self.current_time_ns:
+        floor_ns = self.current_time_ns if self._advancing_to_ns is None else self._advancing_to_ns
+        if event.time_ns < floor_ns:
             raise ValueError("cannot schedule an event in the processed past")
         if (
             event.time_ns == self.current_time_ns
@@ -111,23 +113,26 @@ class SatelliteEventKernel:
             raise ValueError("end_time_ns must not precede current time")
         end_time_ns = int(end_time_ns)
         trace: list[EventTraceEntry] = []
-        while self._queue and self._queue[0].event.time_ns <= end_time_ns:
-            event_time = self._queue[0].event.time_ns
+        while self.current_time_ns < end_time_ns or (self._queue and self._queue[0].event.time_ns <= end_time_ns):
+            event_time = min(self._queue[0].event.time_ns, end_time_ns) if self._queue else end_time_ns
             if event_time > self.current_time_ns:
-                advance_physics(self.current_time_ns, event_time)
+                self._advancing_to_ns = event_time
+                try:
+                    advance_physics(self.current_time_ns, event_time)
+                finally:
+                    self._advancing_to_ns = None
+                self._active_phase = None
                 trace.append(EventTraceEntry(event_time, SatelliteEventPhase.PHYSICS_ADVANCE, "physics.advance"))
                 self.current_time_ns = event_time
+            # A physics callback may have scheduled work at the final boundary.
+            if self.next_event_time_ns != event_time:
+                continue
             trace.append(EventTraceEntry(event_time, SatelliteEventPhase.PHYSICAL_COMMIT, "physics.commit"))
             while self._queue and self._queue[0].event.time_ns == event_time:
                 queued = heapq.heappop(self._queue)
                 self._active_phase = queued.event.phase
                 handle_event(queued.event)
                 trace.append(EventTraceEntry(event_time, queued.event.phase, queued.event.event_id))
-            self._active_phase = None
-        if end_time_ns > self.current_time_ns:
-            advance_physics(self.current_time_ns, end_time_ns)
-            trace.append(EventTraceEntry(end_time_ns, SatelliteEventPhase.PHYSICS_ADVANCE, "physics.advance"))
-            self.current_time_ns = end_time_ns
         return tuple(trace)
 
 

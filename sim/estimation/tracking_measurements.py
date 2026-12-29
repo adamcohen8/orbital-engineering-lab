@@ -12,11 +12,28 @@ import numpy as np
 from scipy.linalg import block_diag
 
 from sim.dynamics.orbit.frames import FRAME_MODEL_SIMPLE_GMST, simple_gmst_offset_rotation
-from sim.estimation.covariance import validate_covariance
+from sim.estimation.covariance import validate_central_steps, validate_covariance
 from sim.estimation.measurement_evidence import correction as term
 from sim.estimation.measurement_evidence import evidence, record, verify_observation
-from sim.pro_tracking_od.core import _angular_difference, _measurement_vectors
+from sim.pro_tracking_od.core import _angular_difference, _ground_trials, _measurement_vectors
 from sim.slr_tracking import C_LIGHT_KM_S, predict_slr_two_way_time_of_flight_s
+
+
+def _tracking_offset(prop, state, offset, time_s, env, context):
+    """Keep backwards light-time queries out of the forward history API."""
+    from sim.dynamics.orbit.propagator import OrbitPropagator
+
+    if (offset < 0 and type(prop) is OrbitPropagator and prop.numeric_backend == "rust"
+            and prop.integrator == "rk4" and prop.model == "two_body" and prop.state_frame == "eci"
+            and prop.plugins):
+        from sim.dynamics.orbit.rust_force_plan import make_plan, native_force_plan_codes
+
+        if native_force_plan_codes(prop, env) is not None:
+            *_, stages, force = make_plan(prop, state, time_s, env, context)
+            if not hasattr(force, "rk4_tracking_offset"):
+                raise RuntimeError("Signed tracking offsets require the Rust rk4_tracking_offset method")
+            return np.asarray(force.rk4_tracking_offset(state.tolist(), time_s, offset, stages))
+    return prop.propagate(state, offset, time_s, np.zeros(3), env, context)
 
 
 class TrackingMeasurementModel:
@@ -60,7 +77,7 @@ class TrackingMeasurementModel:
                         state[:6], row["time_s"], abs(offset), self.dynamics.propagator, ctx, env, self.dynamics.step_s
                     )
                     if offset > 0
-                    else self.dynamics.propagator.propagate(state[:6], offset, row["time_s"], np.zeros(3), env, ctx)
+                    else _tracking_offset(self.dynamics.propagator, state[:6], offset, row["time_s"], env, ctx)
                 )
             )
             state = state.copy()
@@ -79,7 +96,7 @@ class TrackingMeasurementModel:
         verify_observation(source, self.inertial_frame)
         return self._vectors(source, np.asarray(state, dtype=float))
 
-    def _vectors(self, source, state):
+    def _vectors(self, source, state, *, ground_prediction=None, optical_prediction=None, prepared=None):
         if source["kind"] == "gnss":
             from sim.estimation.mixed_gnss import gnss_vectors
 
@@ -88,7 +105,11 @@ class TrackingMeasurementModel:
             from sim.estimation.radiometric import radio_vectors
 
             return radio_vectors(self, source, np.asarray(state, dtype=float))
-        row, state = self._clock_state(source, np.asarray(state, dtype=float))
+        if prepared is None:
+            row, state = self._clock_state(source, np.asarray(state, dtype=float))
+        else:
+            row, state = prepared
+            state = np.asarray(state, dtype=float)
         kind = row["kind"]
         audit = {
             "measurement_id": row["measurement_id"],
@@ -131,7 +152,14 @@ class TrackingMeasurementModel:
                 tag = source
                 rotation = simple_gmst_offset_rotation(0.0, source["time_jd_utc"], row["clock_offset_s"])
                 target = (rotation @ target.reshape(2, 3).T).T.ravel()
-            observed, predicted, covariance = _measurement_vectors(model, tag, target, self.frame_context)
+            observed, predicted, covariance = _measurement_vectors(
+                model,
+                tag,
+                target,
+                self.frame_context,
+                ground_prediction=ground_prediction,
+                optical_prediction=optical_prediction,
+            )
             angular = (
                 {0} if kind == "optical" else {i for i, name in enumerate(row["components"]) if name == "azimuth_deg"}
             )
@@ -195,6 +223,30 @@ class TrackingMeasurementModel:
         validate_covariance(covariance, len(observed), name="measurement covariance")
         np.linalg.cholesky(covariance)  # Measurement noise must be strictly PD.
         return observed, predicted, covariance, angular, audit
+
+    def _optical_trials(self, source, state, steps):
+        """Prepare clock-adjusted optical trials and evaluate their LOS natively.
+
+        Clock states alter the target epoch before the measurement geometry is
+        evaluated.  Prepare each trial through the existing clock owner first,
+        then send the resulting relative positions to the Rust optical kernel
+        in one batch.  Bias states are measurement-only and therefore remain in
+        the Python-owned evidence/offset layer below.
+        """
+        from sim.rust_estimation_backend import optical_radec_predictions
+
+        observer_rows = []
+        prepared = []
+        candidates = np.vstack([state, *[state + sign * dx for dx in np.diag(steps) for sign in (1, -1)]])
+        for candidate in candidates:
+            row, shifted = self._clock_state(source, candidate)
+            observer = np.asarray(row["observer_eci_km"], dtype=float)
+            if observer.shape != (3,) or not np.all(np.isfinite(observer)):
+                raise ValueError("optical observer_eci_km must contain three finite values")
+            prepared.append((row, shifted))
+            observer_rows.append(observer)
+        relative = np.asarray([shifted[:3] - observer for (_, shifted), observer in zip(prepared, observer_rows)])
+        return optical_radec_predictions(relative), prepared
 
     def slr_prediction(self, row, state):
         from sim.pro_slr_od.media import two_way_optical_media_correction, two_way_station_geometry
@@ -286,10 +338,11 @@ class TrackingMeasurementModel:
             # A light-time leg is short, signed and uses the same ONP owner.
             prop = copy.copy(self.dynamics.propagator)
             prop._rkf78_h_next = prop._rkf78_last_t_s = None
-            return prop.propagate(state[:6].copy(), float(offset), float(row["time_s"]), np.zeros(3), env, ctx)
+            return _tracking_offset(prop, state[:6].copy(), float(offset), float(row["time_s"]), env, ctx)
 
         geometry = predict_slr_two_way_time_of_flight_s(
             epoch_jd_utc=row.get("frame_epoch_jd_utc", epoch),
+            epoch_offset_s=row.get("epoch_offset_s", 0.0),
             clock_offset_s=row.get("clock_offset_s", 0.0),
             epoch_event=row["epoch_event"],
             station_ecef_km=station,
@@ -449,15 +502,67 @@ class TrackingMeasurementModel:
                 "jacobian": np.vstack([v["jacobian"] for v in values]),
                 "covariance": full_covariance,
             }
-        observed, predicted, covariance, angular, audit = self.vectors(row, state)
+        if with_jacobian:
+            validate_central_steps(state, self.dynamics.steps)
+        # A six-state reduced ground row has no clock or nuisance-state
+        # perturbations. The full augmented route retains the per-trial policy.
+        trials = None
+        prepared_trials = None
+        if (row.get("kind") in {"ground", "optical"} and len(state) == 6 and not row.get("clock_offset_s")
+                and getattr(getattr(self.dynamics, "propagator", None), "numeric_backend", None) == "rust"):
+            verify_observation(row, self.inertial_frame)
+            if row.get("kind") == "ground":
+                trials = _ground_trials(row, state, self.frame_context, self.dynamics.steps if with_jacobian else [])
+                observed, predicted, covariance, angular, audit = self._vectors(
+                    row, state, ground_prediction=trials[0]
+                )
+            else:
+                trials, prepared_trials = self._optical_trials(
+                    row, state, self.dynamics.steps if with_jacobian else []
+                )
+                observed, predicted, covariance, angular, audit = self._vectors(
+                    row, state, optical_prediction=trials[0]
+                )
+        elif (
+            row.get("kind") == "optical"
+            and getattr(getattr(self.dynamics, "propagator", None), "numeric_backend", None) == "rust"
+        ):
+            verify_observation(row, self.inertial_frame)
+            trials, prepared_trials = self._optical_trials(
+                row, state, self.dynamics.steps if with_jacobian else []
+            )
+            observed, predicted, covariance, angular, audit = self._vectors(
+                row,
+                state,
+                optical_prediction=trials[0],
+                prepared=prepared_trials[0],
+            )
+        else:
+            observed, predicted, covariance, angular, audit = self.vectors(row, state)
         if records is not None:
             records.append(record(row, audit, observed, angular, frame=self.inertial_frame, target=self.target))
         jacobian = np.zeros((len(observed), len(state)))
         for i, step in enumerate(self.dynamics.steps if with_jacobian else []):
-            plus, minus = state.copy(), state.copy()
-            plus[i] += step
-            minus[i] -= step
-            high, low = self._vectors(row, plus)[1], self._vectors(row, minus)[1]
+            if trials is not None:
+                high, low = trials[1 + 2 * i:3 + 2 * i]
+                if prepared_trials is not None:
+                    high = self._vectors(
+                        row,
+                        state,
+                        optical_prediction=high,
+                        prepared=prepared_trials[1 + 2 * i],
+                    )[1]
+                    low = self._vectors(
+                        row,
+                        state,
+                        optical_prediction=low,
+                        prepared=prepared_trials[2 + 2 * i],
+                    )[1]
+            else:
+                plus, minus = state.copy(), state.copy()
+                plus[i] += step
+                minus[i] -= step
+                high, low = self._vectors(row, plus)[1], self._vectors(row, minus)[1]
             jacobian[:, i] = _angular_difference(high, low, angular) / (2 * step)
         if not np.isfinite(jacobian).all():
             raise ValueError("Nonfinite measurement derivative")

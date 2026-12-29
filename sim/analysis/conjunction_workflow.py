@@ -26,6 +26,7 @@ from sim.analysis.conjunction_probability import (
 from sim.analysis.trajectory_targeting import PropagationSettings, solve_trajectory_target
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin, j3_plugin, j4_plugin
+from sim.numeric_backend import normalize_numeric_backend
 
 CONJUNCTION_ASSESSMENT_PROBLEM_SCHEMA = "oel.conjunction_assessment_problem.v1"
 CONJUNCTION_ASSESSMENT_EVIDENCE_SCHEMA = "oel.conjunction_assessment_evidence.v1"
@@ -221,7 +222,9 @@ class AvoidanceCandidate:
                 "Avoidance terminal_quantity must be one Cartesian position or velocity component."
             )
         finite_positive = (item.tolerance, item.perturbation_m_s, item.max_abs_delta_v_m_s)
-        if item.burn_time_s < 0.0 or not all(math.isfinite(value) and value > 0.0 for value in finite_positive):
+        if not math.isfinite(item.burn_time_s) or item.burn_time_s < 0.0 or not all(
+            math.isfinite(value) and value > 0.0 for value in finite_positive
+        ):
             raise ConjunctionAssessmentError("Avoidance timing and solver magnitudes are invalid.")
         if not math.isfinite(item.target_offset) or not math.isfinite(item.initial_delta_v_m_s):
             raise ConjunctionAssessmentError("Avoidance candidate values must be finite.")
@@ -291,11 +294,17 @@ class ConjunctionAssessmentProblem:
         }
 
 
-def _propagator(settings: PropagationSettings) -> OrbitPropagator:
+def _propagator(settings: PropagationSettings, *, numeric_backend: str = "rust") -> OrbitPropagator:
+    backend = normalize_numeric_backend(
+        numeric_backend,
+        field_name="numeric_backend",
+        error_message="numeric_backend must be python or rust.",
+    )
     return OrbitPropagator(
         model="two_body",
         integrator=settings.integrator,
         plugins=[_FORCE_PLUGINS[name] for name in settings.force_model],
+        numeric_backend=backend,
     )
 
 
@@ -344,18 +353,31 @@ def propagate_history(
     burn_time_s: float | None = None,
     burn_frame: str = "eci",
     delta_v_m_s: Sequence[float] | None = None,
+    numeric_backend: str = "rust",
 ) -> StateHistory:
     """Propagate one authoritative OEL history, optionally with one impulse."""
 
+    # Direct callers can construct PropagationSettings without from_mapping.
+    settings.validate()
+    if not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ConjunctionAssessmentError("duration_s must be positive and finite.")
     state = np.asarray(initial_state, dtype=float).copy()
     time_s = 0.0
     incoming_velocities = [state[3:].copy()]
     burn_applied = burn_time_s is None
-    propagator = _propagator(settings)
+    propagator = _propagator(settings, numeric_backend=numeric_backend)
     context = OrbitContext(mu_km3_s2=settings.mu_km3_s2, mass_kg=settings.mass_kg)
     burn_vector = np.asarray(delta_v_m_s if delta_v_m_s is not None else [0.0, 0.0, 0.0], dtype=float)
-    if burn_time_s is not None and not 0.0 <= burn_time_s <= duration_s:
-        raise ConjunctionAssessmentError("burn_time_s must lie inside the propagation horizon.")
+    if burn_vector.shape != (3,) or not np.all(np.isfinite(burn_vector)):
+        raise ConjunctionAssessmentError("delta_v_m_s must be a finite three-vector.")
+    if burn_time_s is None and np.any(burn_vector):
+        raise ConjunctionAssessmentError("A nonzero impulse requires burn_time_s.")
+    if burn_time_s is not None:
+        burn_frame = str(burn_frame).strip().lower()
+        if burn_frame not in {"eci", "ric"}:
+            raise ConjunctionAssessmentError("burn_frame must be ECI or RIC.")
+        if not 0.0 <= burn_time_s <= duration_s:
+            raise ConjunctionAssessmentError("burn_time_s must lie inside the propagation horizon.")
     if burn_time_s == 0.0:
         if burn_frame == "ric":
             basis = _ric_basis(state)
@@ -370,6 +392,8 @@ def propagate_history(
         if not burn_applied and burn_time_s is not None and time_s < burn_time_s < next_boundary:
             next_boundary = float(burn_time_s)
         step = next_boundary - time_s
+        if step <= 0.0:
+            raise ConjunctionAssessmentError("propagation.step_s cannot advance the history time.")
         state = propagator.propagate(state, step, time_s, _ZERO_ACCELERATION, {}, context)
         time_s = next_boundary
         incoming_velocity = state[3:].copy()
@@ -418,6 +442,18 @@ def assess_histories(
                 "Encounter-plane covariance and Pc are withheld because the supplied window does not bracket TCA."
             ],
         }
+    # A knot can be the closest point solely because of an impulse.
+    # Extending either one-sided velocity through it can invent a crossing.
+    # Equal impulses leave the relative velocity continuous.
+    tca = closest["time_s"]
+    if tca in (closest["interval_start_s"], closest["interval_end_s"]):
+        other_side = "right" if tca == closest["interval_end_s"] else "left"
+        other_velocity = (
+            interpolate_history(primary_history, tca, side=other_side)[3:]
+            - interpolate_history(secondary_history, tca, side=other_side)[3:]
+        )
+        if not np.array_equal(other_velocity, closest["relative_velocity_eci_km_s"]):
+            raise ConjunctionAssessmentError("2D Pc is undefined because relative velocity is discontinuous at TCA.")
     frame = encounter_frame(closest["relative_position_eci_km"], closest["relative_velocity_eci_km_s"])
     projected = project_combined_covariance(
         primary.covariance_eci_km_at_tca, secondary.covariance_eci_km_at_tca, frame["basis_rows_eci"]
@@ -488,7 +524,9 @@ def assess_cdm_message(message_or_path: Any, *, primary_radius_m: float, seconda
         },
         "reported_minus_computed": {
             "miss_distance_m": message.relative.miss_distance_m - computed_miss_m,
-            "relative_speed_m_s": message.relative.relative_speed_m_s - computed_speed_m_s,
+            "relative_speed_m_s": None
+            if message.relative.relative_speed_m_s is None
+            else message.relative.relative_speed_m_s - computed_speed_m_s,
             "collision_probability": None
             if reported_pc is None
             else reported_pc - probability["collision_probability"],
@@ -571,9 +609,14 @@ def _require_probability_backend(backend: str) -> None:
 def assess_conjunction(problem: ConjunctionAssessmentProblem | Mapping[str, Any], *,
                        numeric_backend: str = "rust", probability_numeric_backend: str = "rust") -> dict[str, Any]:
     _require_probability_backend(probability_numeric_backend)
-    numeric_backend = str(numeric_backend).strip().lower()
-    if numeric_backend not in {"python", "rust"}:
-        raise ConjunctionAssessmentError("numeric_backend must be 'python' or 'rust'.")
+    try:
+        numeric_backend = normalize_numeric_backend(
+            numeric_backend,
+            field_name="numeric_backend",
+            error_message="numeric_backend must be 'python' or 'rust'.",
+        )
+    except ValueError as exc:
+        raise ConjunctionAssessmentError(str(exc)) from exc
     if numeric_backend == "rust":
         from sim.rust_conjunction_backend import _kernels
 
@@ -581,12 +624,25 @@ def assess_conjunction(problem: ConjunctionAssessmentProblem | Mapping[str, Any]
     parsed = ConjunctionAssessmentProblem.from_mapping(
         problem.to_dict() if isinstance(problem, ConjunctionAssessmentProblem) else problem
     )
-    primary_history = propagate_history(parsed.primary.initial_state_eci_km_km_s, parsed.duration_s, parsed.propagation)
+    primary_history = propagate_history(
+        parsed.primary.initial_state_eci_km_km_s,
+        parsed.duration_s,
+        parsed.propagation,
+        numeric_backend=numeric_backend,
+    )
     secondary_history = propagate_history(
-        parsed.secondary.initial_state_eci_km_km_s, parsed.duration_s, parsed.propagation
+        parsed.secondary.initial_state_eci_km_km_s,
+        parsed.duration_s,
+        parsed.propagation,
+        numeric_backend=numeric_backend,
     )
     screening_histories = {
-        item.object_id: propagate_history(item.initial_state_eci_km_km_s, parsed.duration_s, parsed.propagation)
+        item.object_id: propagate_history(
+            item.initial_state_eci_km_km_s,
+            parsed.duration_s,
+            parsed.propagation,
+            numeric_backend=numeric_backend,
+        )
         for item in parsed.screening_objects
     }
     baseline = assess_histories(parsed.primary, parsed.secondary, primary_history, secondary_history, numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend)
@@ -651,6 +707,7 @@ def assess_conjunction(problem: ConjunctionAssessmentProblem | Mapping[str, Any]
                 burn_time_s=candidate.burn_time_s,
                 burn_frame=candidate.frame,
                 delta_v_m_s=burn_vector,
+                numeric_backend=numeric_backend,
             )
             assessment = assess_histories(parsed.primary, parsed.secondary, maneuvered_history, secondary_history, numeric_backend=numeric_backend, probability_numeric_backend=probability_numeric_backend)
             targeter_final = np.asarray(

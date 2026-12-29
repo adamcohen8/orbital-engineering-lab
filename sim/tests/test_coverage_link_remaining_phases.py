@@ -11,6 +11,7 @@ import pytest
 from sim.analysis.communications_coverage import (
     CommunicationsCoverageConfig,
     EarthTerminalProfile,
+    estimate_communications_coverage_resources,
     evaluate_communications_coverage,
     write_communications_coverage_artifacts,
 )
@@ -39,6 +40,7 @@ from sim.analysis.directed_link import (
     LinkEndpointHistory,
     LinkTerminal,
     TerminalPattern,
+    _link_windows,
     evaluate_directed_link,
     evaluate_directed_link_sample,
     fixed_wgs84_site_history,
@@ -216,6 +218,17 @@ def test_free_space_ledger_has_expected_power_loss_temperature_and_rate_monotoni
     assert free_space_link_ledger(**{**common, "data_rate_bps": 2.0e6}).margin_db[0] < baseline
 
 
+def test_directed_link_requires_distinct_assets_even_with_different_terminals() -> None:
+    tx = _identity_terminal("a.tx", "sat")
+    rx = _identity_terminal("a.rx", " sat ")
+    with pytest.raises(ValueError, match="different assets"):
+        _link_config(tx, rx)
+
+    # Scenario object and station identifiers occupy separate namespaces.
+    config = _link_config(tx, replace(rx, parent_frame="enu"))
+    assert config.rx_terminal.asset_id == config.tx_terminal.asset_id == "sat"
+
+
 def test_directed_link_spacecraft_geometry_directional_mounting_and_occultation() -> None:
     identity_attitudes = np.tile([1.0, 0.0, 0.0, 0.0], (3, 1))
     body_from_terminal = np.array(
@@ -298,6 +311,40 @@ def test_directed_link_resolves_small_angle_near_boresight(backend: str) -> None
     )
     np.testing.assert_allclose(result.samples.tx_off_axis_rad, 5e-9, atol=1e-12)
     np.testing.assert_array_equal(result.samples.tx_pattern_pass, False)
+
+
+def test_directed_link_window_sample_boundaries_and_nearest_fallback() -> None:
+    times = np.array([0.0, 1.0, 2.0, 3.0 - 1.0e-12, 3.0, 4.0, 5.0])
+    available = np.array([True, False, True, True, False, True, True])
+    reasons = tuple("available" if ok else "earth_occulted" for ok in available)
+    intervals = availability_intervals(times, available, reasons)
+    samples = SimpleNamespace(
+        time_s=times,
+        available=available,
+        margin_db=np.array([8.0, 99.0, 3.0, 77.0, 99.0, 4.0, 6.0]),
+        range_km=np.array([22.0, 1.0, 15.0, 8.0, 1.0, 14.0, 11.0]),
+        fixed_site_elevation_rad=np.array([np.nan, 1.0, 0.3, 0.9, 1.0, np.nan, 0.4]),
+    )
+    first, middle, final = _link_windows(samples, intervals, 10.0)
+    assert first.start_censored and math.isnan(first.maximum_fixed_site_elevation_rad)
+    # The epoch exactly at end - epsilon is excluded from an uncensored pass.
+    assert middle.mean_margin_db == 3.0
+    assert middle.minimum_range_km == 15.0
+    assert middle.maximum_fixed_site_elevation_rad == 0.3
+    assert final.end_censored and final.maximum_fixed_site_elevation_rad == 0.4
+    assert (final.minimum_margin_db, final.mean_margin_db, final.maximum_margin_db) == (4.0, 5.0, 6.0)
+    assert final.minimum_range_km == 11.0
+
+    # A refined loss can leave a window with no available samples. Use the earliest nearest
+    # sample on ties without mutating the parent availability mask.
+    gap = replace(intervals[1], start_s=0.75, end_s=1.25, duration_s=0.5)
+    (fallback,) = _link_windows(samples, (gap,), 10.0)
+    assert fallback.mean_margin_db == 8.0
+    assert fallback.estimated_delivered_data_bits == 5.0
+    assert not available[1]
+    empty = SimpleNamespace(time_s=times, available=np.zeros_like(available))
+    with pytest.raises(RuntimeError, match="no supporting available sample"):
+        _link_windows(empty, (gap,), 10.0)
 
 
 def test_directed_link_scalar_runtime_and_batch_samples_have_exact_parity() -> None:
@@ -420,6 +467,15 @@ def test_directed_link_fixed_site_zenith_elevation_boundary() -> None:
     np.testing.assert_array_equal(result.samples.available, True)
     np.testing.assert_allclose(result.samples.fixed_site_elevation_rad, 0.5 * np.pi, atol=1.0e-10)
 
+    # The same relative samples twelve hours later need a new inertial site history.
+    with pytest.raises(ValueError, match="UTC epoch"):
+        evaluate_directed_link(
+            result.config,
+            tx_history=spacecraft,
+            rx_history=site,
+            frame_context=FrameContext(jd_utc_start=2451545.5),
+        )
+
 
 def test_event_refinement_converges_and_sample_bounded_fallback_is_explicit() -> None:
     times = np.array([0.0, 10.0])
@@ -464,6 +520,28 @@ def test_event_refinement_provider_failure_preserves_sample_bounded_evidence(bac
     assert transitions[0].bracket_start_s == 0.0
     assert transitions[0].bracket_end_s == 10.0
     assert transitions[0].iterations == 0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("pair", [tuple, list])
+def test_event_refinement_normalizes_provider_pairs(backend: str, pair) -> None:
+    def evaluator(time_s: float):
+        available = np.bool_(time_s >= 4.0)
+        return pair((available, " available " if available else " blocked "))
+
+    transition, = refine_availability_transitions(
+        np.array([0.0, 10.0]),
+        np.array([False, True]),
+        ("initially_blocked", "finally_available"),
+        evaluator_at_time=evaluator,
+        time_tolerance_s=0.1,
+        max_iterations=16,
+        numeric_backend=backend,
+    )
+    assert transition.disposition == "provider_refined"
+    assert transition.bracket_start_s < 4.0 <= transition.bracket_end_s
+    assert transition.bracket_end_s - transition.bracket_start_s <= 0.1
+    assert (transition.reason_before, transition.reason_after) == ("blocked", "available")
 
 
 @pytest.mark.parametrize("backend", ["python", "rust"])
@@ -688,6 +766,22 @@ def test_runtime_monitor_rejects_unbound_or_inconsistent_link_evidence() -> None
         )
 
 
+def test_runtime_link_margin_agrees_with_primary_reason() -> None:
+    boundary = -1.0e-10
+    below = np.nextafter(boundary, -np.inf)
+    for available, margin, reason in (
+        (True, -20.0, "available"),
+        (True, below, "available"),
+        (False, boundary, "negative_margin"),
+        (False, 3.0, "negative_margin"),
+    ):
+        with pytest.raises(ValueError, match="margin_db"):
+            RuntimeLinkEvaluation(available, margin, reason, "b" * 64, "c" * 64)
+    assert RuntimeLinkEvaluation(True, boundary, "available", "b" * 64, "c" * 64).available
+    assert not RuntimeLinkEvaluation(False, below, "negative_margin", "b" * 64, "c" * 64).available
+    assert not RuntimeLinkEvaluation(False, 3.0, "earth_occulted", "b" * 64, "c" * 64).available
+
+
 def _communications_config(
     *,
     analysis_id: str = "comm_a",
@@ -723,6 +817,41 @@ def _communications_config(
         required_eb_n0_db=required_eb_n0_db,
         chunk_size=chunk_size,
     )
+
+
+def test_native_communications_tile_respects_memory_budget(monkeypatch) -> None:
+    from sim import rust_coverage_backend
+
+    config = replace(_communications_config(chunk_size=8192), numeric_backend="rust")
+    estimate = estimate_communications_coverage_resources(config, 1000)
+    # Even the native ledger alone exceeds the default budget at 8192 cells.
+    assert estimate["chunk_size"] * 1000 * 81 <= estimate["estimated_peak_working_bytes"]
+    assert estimate["estimated_peak_working_bytes"] <= config.max_working_memory_bytes
+
+    times = np.arange(4.0)
+    context, positions, attitudes = _fixed_ecef_spacecraft_evidence(
+        times, position_ecef=np.array([WGS84_A_KM + 500.0, 0.0, 0.0]),
+        boresight_ecef=np.array([-1.0, 0.0, 0.0]),
+    )
+    config = replace(config, max_working_memory_bytes=5 * 1024**2)
+    estimate = estimate_communications_coverage_resources(config, len(times))
+    assert 0 < estimate["chunk_size"] < config.chunk_size
+    seen = []
+    original = rust_coverage_backend.try_communications_geometry_tile
+
+    def capture_tile(sources, rotations, centers, normals, **kwargs):
+        seen.append(len(centers))
+        return original(sources, rotations, centers, normals, **kwargs)
+
+    monkeypatch.setattr(rust_coverage_backend, "try_communications_geometry_tile", capture_tile)
+    result = evaluate_communications_coverage(
+        config, times_s=times, positions_eci_km=positions,
+        attitudes_quat_bn=attitudes, frame_context=context,
+    )
+    assert max(seen) == estimate["chunk_size"]
+    assert sum(seen) == healpix_npix(config.order)
+    assert result.resource_estimate == estimate
+    assert result.interval_semantic_sha256
 
 
 def test_global_communications_coverage_requires_rf_closure_and_query_compatibility() -> None:
@@ -979,13 +1108,15 @@ def test_cadence_sensitivity_packet_is_source_bound_and_limit_gated(tmp_path) ->
         )
 
 
-def _synthetic_coverage(analysis_id: str, mask: np.ndarray) -> object:
+def _synthetic_coverage(analysis_id: str, mask: np.ndarray, times: np.ndarray | None = None) -> object:
     order = 5
     centers = healpix_wgs84_centers(order)
-    metrics = summarize_sampled_coverage_mask(mask, np.array([0.0, 10.0, 20.0]))
+    if times is None:
+        times = np.array([0.0, 10.0, 20.0])
+    metrics = summarize_sampled_coverage_mask(mask, times)
     return SimpleNamespace(
         config=SimpleNamespace(analysis_id=analysis_id, order=order),
-        times_s=np.array([0.0, 10.0, 20.0]),
+        times_s=times,
         covered_cell_count=np.count_nonzero(mask, axis=1),
         instantaneous_covered_fraction=np.count_nonzero(mask, axis=1) / mask.shape[1],
         cell_geodetic_latitude_deg=np.rad2deg(centers.geodetic_latitude_rad),
@@ -997,12 +1128,136 @@ def _synthetic_coverage(analysis_id: str, mask: np.ndarray) -> object:
             "analysis_id": analysis_id,
             "grid_identity": "healpix_nest_wgs84_authalic_v1",
             "order": order,
-            "sample_count": 3,
-            "horizon_start_s": 0.0,
-            "horizon_end_s": 20.0,
+            "sample_count": times.size,
+            "horizon_start_s": float(times[0]),
+            "horizon_end_s": float(times[-1]),
         },
         interval_semantic_sha256=("1" if analysis_id == "member_a" else "2") * 64,
     )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_constellation_and_query_durations_promote_narrow_epochs(backend: str) -> None:
+    config = ConstellationCoverageConfig(
+        analysis_id="baseline",
+        member_analysis_ids=("member_a", "member_b"),
+        order=5,
+        service_definition_id="synthetic_geometric_coverage_v1",
+        numeric_backend=backend,
+    )
+
+    def aggregate(name, times):
+        mask = np.zeros((times.size, healpix_npix(5)), dtype=bool)
+        mask[(times < 75) | (times == 100)] = True
+        return evaluate_constellation_coverage(
+            replace(config, analysis_id=name),
+            [_synthetic_coverage(member, mask, times) for member in config.member_analysis_ids],
+        )
+
+    # All epochs fit in int8, but the 200 s horizon and 175 s first step do not.
+    # The last acquisition closes a complete gap and contributes no dwell.
+    baseline = aggregate("baseline", np.array([-100, 75, 100], dtype=np.int8))
+    refined = aggregate("refined", np.array([-100.0, 0.0, 75.0, 100.0]))
+    region = CoverageRegionMask(
+        region_id="cell", mask_version="v1", provenance="synthetic", cell_indices=(0,)
+    )
+    query = evaluate_coverage_queries(baseline, region_masks=[region]).regions[0]
+    comparison = evaluate_coverage_sensitivity(
+        comparison_id="integer_epochs",
+        comparison_kind="cadence",
+        baseline=baseline,
+        refined=refined,
+        criteria=CoverageSensitivityCriteria(0.0, 0.0, 0.0),
+    )
+    assert baseline.summary["sampled_dwell_s"]["mean"] == 175.0
+    assert baseline.summary["max_complete_revisit_gap_s"]["mean"] == 25.0
+    assert baseline.summary["time_weighted_mean_covered_fraction"] == 0.875
+    assert query.summary["horizon_duration_s"] == 200.0
+    assert query.summary["time_weighted_mean_covered_fraction"] == 0.875
+    assert comparison.passed
+
+
+@pytest.mark.parametrize("sparse", [False, True])
+def test_constellation_mask_recovers_exact_sample_bytes(sparse: bool) -> None:
+    from sim.analysis.coverage_aggregation import _dense_mask
+
+    # Multiple blocks, skipped cells, repeated visits, both censored edges,
+    # final-only samples and always/never covered cells.
+    times = np.arange(51, dtype=float)
+    cells = np.arange(healpix_npix(5))
+    mask = (times[:, None] + cells) % 9 < 3
+    mask[:, ::5] = False
+    mask[:, 1] = True
+    mask[:, 2] = False
+    mask[-1, 2] = True
+    if sparse:
+        mask[:, 3:] = False
+    metrics = summarize_sampled_coverage_mask(mask, times)
+    intervals = metrics.intervals
+    intervals = replace(
+        intervals,
+        interval_offset=intervals.interval_offset.astype(np.uint64),
+        start_sample_index=intervals.start_sample_index.astype(np.uint32),
+        end_sample_index_exclusive=intervals.end_sample_index_exclusive.astype(np.uint64),
+    )
+    member = SimpleNamespace(
+        config=SimpleNamespace(order=5),
+        times_s=times,
+        cell_metrics=replace(metrics, intervals=intervals),
+    )
+    actual = _dense_mask(member)
+    assert actual.dtype == mask.dtype
+    assert actual.shape == mask.shape
+    assert actual.tobytes() == mask.tobytes()
+    intervals.end_sample_index_exclusive[-1] = times.size + 1
+    with pytest.raises(ValueError, match="invalid sparse interval"):
+        _dense_mask(member)
+
+
+@pytest.mark.parametrize("field", ["interval_offset", "start_sample_index", "end_sample_index_exclusive"])
+def test_constellation_sparse_masked_index_retains_scalar_error(field: str) -> None:
+    from sim.analysis.coverage_aggregation import _dense_mask
+
+    mask = np.zeros((3, healpix_npix(5)), dtype=bool)
+    mask[1, :64] = True
+    member = _synthetic_coverage("member_a", mask)
+    intervals = member.cell_metrics.intervals
+    assert 64 <= intervals.interval_count < mask.size // 512
+    values = np.ma.array(getattr(intervals, field), copy=True)
+    values[1] = np.ma.masked
+    member.cell_metrics = replace(member.cell_metrics, intervals=replace(intervals, **{field: values}))
+    with pytest.raises(np.ma.MaskError):
+        _dense_mask(member)
+
+
+def test_constellation_sparse_short_visits_reconstruct_half_open_ranges() -> None:
+    from sim.analysis.coverage_aggregation import _dense_mask
+
+    times = np.arange(64, dtype=float)
+    mask = np.zeros((times.size, healpix_npix(5)), dtype=bool)
+    # Separated, variable-length visits, including first and last samples.
+    for i, cell in enumerate(range(1, 1500, 7)):
+        mask[: 1 + i % 5, cell] = True
+        mask[10 + i % 8 : 22, cell] = True
+        mask[-1, cell] = True
+    metrics = summarize_sampled_coverage_mask(mask, times)
+    intervals = metrics.intervals
+    assert 64 <= intervals.interval_count < mask.size // 512
+    intervals = replace(
+        intervals,
+        interval_offset=intervals.interval_offset.astype(np.uint64),
+        start_sample_index=intervals.start_sample_index.astype(np.uint16),
+        end_sample_index_exclusive=intervals.end_sample_index_exclusive.astype(np.uint32),
+    )
+    member = SimpleNamespace(
+        config=SimpleNamespace(order=5), times_s=times, cell_metrics=replace(metrics, intervals=intervals)
+    )
+    actual = _dense_mask(member)
+    assert actual.dtype == mask.dtype and actual.shape == mask.shape
+    assert actual.tobytes() == mask.tobytes()
+    intervals.end_sample_index_exclusive[10] = intervals.start_sample_index[10]
+    with pytest.raises(ValueError, match="invalid sparse interval"):
+        _dense_mask(member)
 
 
 def test_constellation_aggregation_has_exact_union_overlap_and_failed_cells(tmp_path) -> None:
@@ -1192,6 +1447,150 @@ def test_tasking_resolves_identical_and_nearby_pointings(backend: str) -> None:
     assert result.selected_opportunity_ids == ("b",)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_tasking_resource_limits_preserve_signed_prefixes(backend: str) -> None:
+    constraints = TaskingConstraints(0.0, 4.0, None, 0.0, 1.0, 0.9, 0.0, 0.9)
+    tasks = [
+        replace(
+            _opportunity(str(i), "observation", i, i + 1, 1.0, cost, (1.0, 0.0, 0.0)),
+            energy_cost_wh=cost,
+        )
+        for i, cost in enumerate((0.2, 0.4, 0.3))
+    ]
+
+    def solve(limits: TaskingConstraints, opportunities: list[TaskOpportunity]):
+        config = CoverageTaskingConfig("limits", "spacecraft", limits)
+        return optimize_coverage_tasking(config, opportunities, numeric_backend=backend)
+
+    # Exact binary sum is 0.9. Sequential addition gives 0.9000000000000001.
+    result = solve(constraints, tasks)
+    assert result.objective_value == 3.0
+    assert result.final_storage_bytes == result.energy_used_wh == 0.9
+    assert result.selected_tasks[-1].cumulative_energy_wh == 0.9
+    assert result.selected_tasks[-1].storage_after_bytes == 0.9
+    lower = math.nextafter(0.9, 0.0)
+    assert solve(replace(constraints, energy_budget_wh=lower), tasks).objective_value == 2.0
+    assert solve(replace(constraints, storage_capacity_bytes=lower), tasks).objective_value == 2.0
+
+    # The exact excess is nonzero even if a correctly rounded total equals its limit.
+    small = replace(tasks[0], storage_delta_bytes=1.0, energy_cost_wh=1.0)
+    tail = replace(tasks[1], storage_delta_bytes=2.0**-54, energy_cost_wh=2.0**-54)
+    limits = replace(constraints, storage_capacity_bytes=1.0, energy_budget_wh=2.0)
+    assert solve(limits, [small, tail]).objective_value == 1.0
+    limits = replace(constraints, storage_capacity_bytes=2.0, energy_budget_wh=1.0)
+    assert solve(limits, [small, tail]).objective_value == 1.0
+
+    # A rounded balance alone would accept a debit one unit too large.
+    large = 2.0**54
+    limits = replace(constraints, initial_storage_bytes=large, storage_capacity_bytes=large)
+    debits = [
+        replace(task, kind="downlink", storage_delta_bytes=delta)
+        for task, delta in zip(tasks[:2], (-1.0, -large), strict=True)
+    ]
+    assert solve(limits, debits).objective_value == 1.0
+    credit = replace(tasks[2], start_s=1.0, end_s=2.0, storage_delta_bytes=1.0)
+    last = replace(debits[1], start_s=2.0, end_s=3.0)
+    drained = solve(limits, [debits[0], credit, last])
+    assert drained.objective_value == 3.0
+    assert drained.final_storage_bytes == 0.0
+
+
+@pytest.mark.parametrize("cost, limit", [(0.375, 1.125), (0.1, 0.35)])
+def test_tasking_skips_unambiguous_resource_resums(cost, limit, monkeypatch) -> None:
+    from sim.analysis import coverage_tasking
+
+    config = CoverageTaskingConfig(
+        "guard", "spacecraft", TaskingConstraints(0.0, 6.0, None, 0.0, 1.0, limit, 0.0, limit),
+    )
+    tasks = [
+        TaskOpportunity(str(i), "0" * 64, "spacecraft", "other", i, i + 1, 1.0, cost, cost)
+        for i in range(6)
+    ]
+    original = math.fsum
+    residuals = []
+
+    def record(values):
+        terms = tuple(values)
+        if terms and terms[0] == -limit:
+            residuals.append(terms)
+        return original(terms)
+
+    monkeypatch.setattr(coverage_tasking.math, "fsum", record)
+    result = optimize_coverage_tasking(config, tasks, numeric_backend="python")
+    assert result.selected_opportunity_ids == ("0", "1", "2")
+    assert not residuals
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_tasking_fractional_prefixes_preserve_extremes_and_near_ties(backend: str) -> None:
+    # Ten 0.1 charges round down in a running sum, but exceed one exactly.
+    limits = TaskingConstraints(0.0, 10.0, None, 0.0, 1.0, 1.0, 0.0, 1.0)
+    tasks = [
+        TaskOpportunity(str(i), "0" * 64, "spacecraft", "other", i, i + 1, 1.0, 0.1, 0.1)
+        for i in range(10)
+    ]
+    config = CoverageTaskingConfig("rounded", "spacecraft", limits)
+    result = optimize_coverage_tasking(config, tasks, numeric_backend=backend)
+    assert result.selected_opportunity_ids == tuple(str(i) for i in range(9))
+
+    tiny = math.ulp(0.0)
+    largest = math.nextafter(math.inf, 0.0)
+    for limit, first, second in (
+        (1.0, 1.0, 2.0**-53),  # half the upward spacing at a power of two
+        (0.3, 0.1, 0.2),
+        (tiny, tiny, tiny),
+        (largest, largest, tiny),
+        (largest, largest, largest),
+    ):
+        for storage in (False, True):
+            limits = TaskingConstraints(0.0, 2.0, None, 0.0, 1.0, limit, 0.0, limit)
+            tasks = [
+                TaskOpportunity(
+                    str(i), "0" * 64, "spacecraft", "other", i, i + 1,
+                    1.0 if i == 0 else math.nextafter(1.0, math.inf),
+                    cost if storage else 0.0, 0.0 if storage else cost,
+                )
+                for i, cost in enumerate((first, second))
+            ]
+            config = CoverageTaskingConfig("boundary", "spacecraft", limits)
+            result = optimize_coverage_tasking(config, tasks, numeric_backend=backend)
+            assert result.selected_opportunity_ids == ("1",)
+            assert result.final_storage_bytes + result.energy_used_wh == second
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_tasking_reuses_pointing_pairs_only_within_one_solve(backend, monkeypatch) -> None:
+    from sim.analysis import coverage_tasking
+
+    config = CoverageTaskingConfig(
+        "slew", "spacecraft", TaskingConstraints(0.0, 60.0, 1.0, 0.0, 1.0, 12.0, 0.0, 8.0),
+    )
+    vectors = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+    tasks = [
+        _opportunity(str(i), "observation", 5 * i, 5 * i + 1, 1.0, 1.0, vectors[i % 2])
+        for i in range(8)
+    ]
+    original = coverage_tasking._transition_required_s
+    calls = []
+
+    def record(previous, following, constraints):
+        calls.append((previous.pointing_unit_eci, following.pointing_unit_eci))
+        return original(previous, following, constraints)
+
+    monkeypatch.setattr(coverage_tasking, "_transition_required_s", record)
+    for rate in (1.0, 0.01):
+        case = replace(config, constraints=replace(config.constraints, maximum_slew_rate_rad_s=rate))
+        with np.errstate(under="warn"):
+            reference = optimize_coverage_tasking(case, tasks, numeric_backend=backend)
+        assert len(calls) > 4
+        calls.clear()
+        with np.errstate(under="ignore"):
+            result = optimize_coverage_tasking(case, tasks, numeric_backend=backend)
+        assert result == reference
+        assert len(calls) == len(set(calls)) == 4
+        calls.clear()
+
+
 def test_tasking_uses_exact_objective_and_resource_inequalities() -> None:
     config = CoverageTaskingConfig(
         analysis_id="exact_inequalities",
@@ -1293,3 +1692,21 @@ def test_validation_fails_closed_for_ambiguous_profiles_resources_and_opportunit
             attitudes_quat_bn=np.tile([1.0, 0.0, 0.0, 0.0], (2, 1)),
             frame_context=FrameContext(jd_utc_start=2451545.0),
         )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_tasking_does_not_lose_small_objectives_or_prune_a_tie(backend: str) -> None:
+    config = CoverageTaskingConfig(
+        "accurate", "spacecraft", TaskingConstraints(0.0, 3.0, None, 0.0, 1.0, 1.0, 0.0, 6.0),
+    )
+    pointing = (1.0, 0.0, 0.0)
+    chain = [
+        _opportunity("a", "observation", 0.0, 1.0, 1e16, 0.0, pointing),
+        _opportunity("b", "observation", 1.0, 2.0, 1.0, 0.0, pointing),
+        _opportunity("c", "observation", 2.0, 3.0, 1.0, 0.0, pointing),
+    ]
+    alternate = _opportunity("z", "observation", 0.0, 3.0, 1e16 + 2.0, 0.0, pointing)
+    for options in (chain, [*chain, alternate]):
+        result = optimize_coverage_tasking(config, options, numeric_backend=backend)
+        assert result.selected_opportunity_ids == ("a", "b", "c")
+        assert result.objective_value == 1e16 + 2.0

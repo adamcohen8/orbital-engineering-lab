@@ -148,6 +148,40 @@ class TestRocketAero(unittest.TestCase):
         self.assertAlmostEqual(disturbance_cfg.drag_cd, 2.1)
         self.assertTrue(np.allclose(disturbance_cfg.drag_cp_offset_body_m, np.array([0.1, -0.2, 0.3])))
 
+    def test_default_satellite_drag_area_is_shared_by_force_and_torque(self):
+        from sim.dynamics.orbit.propagator import OrbitContext, drag_plugin
+
+        cfg = scenario_config_from_dict({
+            "chaser": {
+                "enabled": True,
+                "specs": {"mass_kg": 100.0, "aero": {"cp_offset_body_m": [1.0, 0.0, 0.0]}},
+                "initial_state": {
+                    "position_eci_km": [7000.0, 0.0, 0.0],
+                    "velocity_eci_km_s": [0.0, 7.5, 0.0],
+                },
+            },
+            "target": {"enabled": False},
+            "rocket": {"enabled": False},
+            "simulator": {
+                "duration_s": 1.0,
+                "dt_s": 1.0,
+                "environment": {"density_kg_m3": 1e-8},
+                "dynamics": {
+                    "orbit": {"drag": True},
+                    "attitude": {"enabled": True, "disturbance_torques": {"drag": True}},
+                },
+            },
+        })
+        runtime = _create_satellite_runtime("chaser", cfg.objects["chaser"], cfg, np.random.default_rng(123))
+        model, state = runtime.dynamics, runtime.truth
+        ctx = OrbitContext(model.mu_km3_s2, state.mass_kg, model.area_m2, model.cd, model.cr)
+        env = {"density_kg_m3": 1e-8, "drag_earth_rotation_rad_s": 0.0}
+        x = np.concatenate((state.position_eci_km, state.velocity_eci_km_s))
+        force = drag_plugin(0.0, x, env, ctx) * state.mass_kg * 1000.0
+        torque = model.disturbance_model.total_torque_body_nm(state, env)
+        self.assertLess(force[1], 0.0)
+        np.testing.assert_allclose(torque, np.cross([1.0, 0.0, 0.0], force), atol=1e-14)
+
     def test_state_zero_relative_speed(self):
         s = compute_aero_state(
             rho_kg_m3=1.225,

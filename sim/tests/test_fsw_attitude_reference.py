@@ -35,6 +35,7 @@ from sim.flight_software import (
     ReactionWheelTorqueCommand,
     StarTrackerMeasurement,
     SunVectorMeasurement,
+    TaskReleaseRequest,
     TelemetryField,
     canonical_json_bytes,
 )
@@ -123,6 +124,14 @@ def test_reference_modes_produce_typed_actuator_commands(
     assert output.commands[0].satellite_id == SATELLITE_ID
 
 
+def test_attitude_stack_accepts_measurement_exactly_at_decimal_age_limit() -> None:
+    stack = AttitudeReferenceFlightSoftwareStack(replace(attitude_config(), measurement_stale_after_s=0.3))
+    stack.boot(boot_event())
+    rate = (0.01, 0.02, 0.03)
+    stack.step(batch(4, ideal_event(1, 1, rate=rate)))
+    assert stack._navigator.solution(clock(4)).angular_rate_body_rad_s == pytest.approx(rate)
+
+
 def test_attitude_stack_rejects_future_stale_and_out_of_order_measurements() -> None:
     stack = AttitudeReferenceFlightSoftwareStack(attitude_config())
     stack.boot(boot_event())
@@ -143,6 +152,21 @@ def test_direct_reaction_wheel_allocator_requires_unit_axes() -> None:
             kind=AttitudeAllocatorKind.REACTION_WHEEL,
             axes_body=((2.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
         )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_coarse_sun_initiates_a_turn_at_opposition_but_holds_alignment(backend: str) -> None:
+    config = attitude_config(reference=AttitudeReferenceConfig(AttitudeReferenceMode.SUN))
+    stack = AttitudeReferenceFlightSoftwareStack(config, numeric_backend=backend)
+    stack.boot(boot_event())
+
+    opposite = stack.step(batch(1, _measurement_event(0, 1, "sun", SunVectorMeasurement((-1.0, 0.0, 0.0)))))
+    torque = opposite.commands[0].payload.torque_n_m
+    assert torque[0] == 0.0
+    assert 0.0 < np.linalg.norm(torque) <= config.controller.max_torque_n_m
+
+    aligned = stack.step(batch(2, _measurement_event(1, 2, "sun", SunVectorMeasurement((1.0, 0.0, 0.0)))))
+    assert aligned.commands[0].payload.torque_n_m == pytest.approx((0.0, 0.0, 0.0))
 
 
 def test_coarse_sun_acquisition_commands_without_attitude_quaternion() -> None:
@@ -221,6 +245,29 @@ def test_reference_loss_rate_damps_and_reacquires_without_invalid_commands(
     assert fields(recovered)["reference_available"] is True
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_undefined_target_direction_damps_rates_until_reacquisition(backend: str) -> None:
+    reference = AttitudeReferenceConfig(
+        AttitudeReferenceMode.TARGET, target_position_eci_m=(7_000_000.0, 0.0, 0.0)
+    )
+    stack = AttitudeReferenceFlightSoftwareStack(attitude_config(reference=reference), numeric_backend=backend)
+    stack.boot(boot_event())
+
+    lost = stack.step(batch(1, ideal_event(0, 1, rate=(0.01, 0.0, 0.0))))
+    fields = {field.name: field.value for field in lost.telemetry[0].fields}
+    assert fields["navigation_valid"] is True
+    assert fields["reference_available"] is False
+    assert fields["adcs_operational_mode"] == "degraded"
+    assert "attitude_error_rad" not in fields
+    assert lost.commands[0].payload.torque_n_m == pytest.approx((-0.01, 0.0, 0.0))
+
+    recovered = stack.step(batch(2, ideal_event(1, 2, position_m=(7_000_000.0, 100.0, 0.0))))
+    fields = {field.name: field.value for field in recovered.telemetry[0].fields}
+    assert fields["reference_available"] is True
+    assert fields["adcs_operational_mode"] == "nominal"
+    assert recovered.commands[0].payload.torque_n_m[2] < 0.0
+
+
 def test_scheduled_target_change_is_exactly_once_and_snapshot_replay_safe() -> None:
     stack = AttitudeReferenceFlightSoftwareStack(
         attitude_config(
@@ -253,10 +300,12 @@ def test_scheduled_target_change_is_exactly_once_and_snapshot_replay_safe() -> N
 
     stack.step(batch(1, ideal_event(0, 1)))
     queued = stack.step(batch(2, ideal_event(1, 2), event))
+    assert queued.requested_next_invocations == (TaskReleaseRequest("stored_ground_command", clock(3)),)
     assert {field.name: field.value for field in queued.telemetry[0].fields}["target_update_count"] == 0
     snapshot = stack.snapshot()
 
     expected = stack.step(batch(3, ideal_event(2, 3)))
+    assert expected.requested_next_invocations == ()
     stack.restore(snapshot)
     replay = stack.step(batch(3, ideal_event(2, 3)))
     assert canonical_json_bytes(replay) == canonical_json_bytes(expected)
@@ -306,6 +355,20 @@ def test_ideal_attitude_navigation_skips_unused_sensor_frame_rotation(
     assert solution.attitude_quat_bn == (1.0, 0.0, 0.0, 0.0)
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_cached_default_mounting_does_not_retain_attitude_history(backend: str) -> None:
+    import gc
+    import weakref
+
+    navigator = AttitudeNavigator(body_frame=BODY_FRAME, inertial_frame=INERTIAL_FRAME, numeric_backend=backend)
+    navigator.ingest((_measurement_event(0, 1, "gyro", GyroMeasurement((0.1, 0.2, 0.3))),))
+    assert navigator.control_solution(clock(1)).angular_rate_body_rad_s == (0.1, 0.2, 0.3)
+    reference = weakref.ref(navigator)
+    del navigator
+    gc.collect()
+    assert reference() is None
+
+
 def test_attitude_navigator_reuses_stable_sensor_transform(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = 0
     original = attitude_v2.quaternion_to_dcm_bn
@@ -316,12 +379,30 @@ def test_attitude_navigator_reuses_stable_sensor_transform(monkeypatch: pytest.M
         return original(value)
 
     monkeypatch.setattr(attitude_v2, "quaternion_to_dcm_bn", count_transform)
-    navigator = AttitudeNavigator(body_frame=BODY_FRAME, inertial_frame=INERTIAL_FRAME)
+    navigator = AttitudeNavigator(body_frame=BODY_FRAME, inertial_frame=INERTIAL_FRAME, numeric_backend="python")
     navigator.ingest((_measurement_event(0, 1, "gyro", GyroMeasurement((0.1, 0.2, 0.3))),))
     navigator.ingest((_measurement_event(1, 2, "gyro", GyroMeasurement((0.2, 0.3, 0.4))),))
     navigator.ingest((_measurement_event(2, 3, "gyro", StarTrackerMeasurement((1.0, 0.0, 0.0, 0.0))),))
 
     assert calls == 1
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_star_tracker_composes_sensor_and_mount_rotations_in_frame_order(backend: str) -> None:
+    half = 0.5**0.5
+    q_bs = (half, half, 0.0, 0.0)
+    q_sn = (half, 0.0, 0.0, half)
+    navigator = AttitudeNavigator(
+        body_frame=BODY_FRAME,
+        inertial_frame=INERTIAL_FRAME,
+        mountings=(attitude_v2.SensorMounting("star", q_bs),),
+        numeric_backend=backend,
+    )
+    navigator.ingest((_measurement_event(0, 1, "star", StarTrackerMeasurement(q_sn)),))
+    q_bn = navigator.solution(clock(1)).attitude_quat_bn
+    assert q_bn is not None
+    expected = quaternion_to_dcm_bn(np.asarray(q_bs)) @ quaternion_to_dcm_bn(np.asarray(q_sn))
+    np.testing.assert_allclose(quaternion_to_dcm_bn(np.asarray(q_bn)), expected, atol=1e-14)
 
 
 def test_attitude_navigator_does_not_cache_mutable_sensor_definitions() -> None:
@@ -417,6 +498,42 @@ def test_dual_actuator_fault_does_not_command_the_isolated_backup() -> None:
     assert output.commands == ()
     assert fields["health_state"] == "recovery"
     assert fields["adcs_operational_mode"] == "degraded"
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_coarse_recovery_does_not_steer_on_an_isolated_sun_sensor(backend: str) -> None:
+    stack = AttitudeReferenceFlightSoftwareStack(attitude_config(), numeric_backend=backend)
+    stack.boot(boot_event())
+    acquired = stack.step(
+        batch(
+            1,
+            _measurement_event(0, 1, "sun", SunVectorMeasurement((0.0, 1.0, 0.0))),
+            _measurement_event(0, 1, "gyro", GyroMeasurement((0.01, 0.0, 0.0))),
+        )
+    )
+    assert acquired.commands[0].payload.torque_n_m[2] > 0.0
+    isolated = stack.step(batch(2, _fault_event(0, 2, "sun", True)))
+    fields = {field.name: field.value for field in isolated.telemetry[0].fields}
+    assert fields["adcs_operational_mode"] == "degraded"
+    assert fields["reference_available"] is False
+    assert isolated.commands[0].payload.torque_n_m == pytest.approx((-0.01, 0.0, 0.0))
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_rate_only_ideal_update_matches_gyro_at_sample_epoch(backend: str) -> None:
+    from sim.flight_software import IdealOwnStateMeasurement
+
+    def attitude_after_stop(payload: object):
+        nav = AttitudeNavigator(body_frame=BODY_FRAME, inertial_frame=INERTIAL_FRAME, numeric_backend=backend)
+        nav.ingest((ideal_event(0, 0, rate=(0.0, 0.0, 1.0)), _measurement_event(1, 10, "rate", payload)))
+        solution = nav.solution(clock(20))
+        assert solution.angular_rate_body_rad_s == (0.0, 0.0, 0.0)
+        return solution.attitude_quat_bn
+
+    stopped = (0.0, 0.0, 0.0)
+    expected = attitude_after_stop(GyroMeasurement(stopped))
+    actual = attitude_after_stop(IdealOwnStateMeasurement(angular_rate_body_rad_s=stopped))
+    np.testing.assert_allclose(actual, expected, atol=1e-14)
 
 
 def test_gyro_rate_propagates_attitude_between_absolute_updates() -> None:

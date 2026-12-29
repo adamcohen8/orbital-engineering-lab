@@ -106,3 +106,22 @@ def test_workflow_evidence_requires_boolean_artifact_flags(
     path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="must be booleans"):
         load_workflow_evidence(path)
+
+
+@pytest.mark.parametrize("present", [True, False])
+def test_workflow_evidence_rejects_self_reference(tmp_path: Path, present: bool) -> None:
+    artifact = tmp_path / "result.json"
+    if present:
+        artifact.write_bytes(b"{}")
+    payload = build_workflow_evidence(
+        workflow_id="self_reference",
+        status="completed",
+        disposition="ready",
+        artifacts=[artifact_reference(artifact, artifact_id="result", media_type="application/json")],
+    )
+    with pytest.raises(ValueError, match="referenced artifact"):
+        write_workflow_evidence(artifact, payload)
+    if present:
+        assert artifact.read_bytes() == b"{}"
+    else:
+        assert not artifact.exists()

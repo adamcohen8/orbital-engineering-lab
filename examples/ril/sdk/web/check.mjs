@@ -1,0 +1,16 @@
+import {strict as assert} from "node:assert";
+import {readFileSync} from "node:fs";
+import {decode, bodyX} from "./client.mjs";
+const read = file => readFileSync(new URL("../"+file, import.meta.url),"utf8").trim();
+const a = decode(read("axes.json"));
+assert.equal(a.tick,"9007199254740993");
+assert.equal(a.time_ns,"18446744073709551615");
+assert.deepEqual(a.m,[1,2,3]);
+assert.ok(Math.abs(bodyX(a.bn)[1]-1)<1e-8);
+assert.throws(()=>decode(JSON.stringify({...a,tick:1})));
+const rows=read("golden.jsonl").split("\n").map(decode);
+assert.equal(rows.length,161);
+assert.deepEqual(rows.flatMap(f=>f.events), ["1/first_contact","2/soft_capture","3/hard_mate"]);
+assert.equal(rows.filter(f=>f.receipt==="released_to_stack").length,108);
+assert.ok(rows.every((f,i)=>f.tick===String(i) && f.id==="chaser"));
+console.log("JS profile passed");

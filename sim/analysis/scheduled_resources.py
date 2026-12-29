@@ -19,6 +19,7 @@ import math
 import os
 import shutil
 import tempfile
+from collections import OrderedDict
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Mapping
@@ -361,7 +362,9 @@ def _activity_rows(
         elif raw_deadline is None and default_delivery_deadline_s is not None and kind == "observation":
             raw_deadline = default_delivery_deadline_s
         deadline = None if raw_deadline is None else _finite(raw_deadline, f"{activity_id}.delivery_deadline_s")
-        if deadline is not None and deadline < end - _EPS:
+        # Compare elapsed times. Adding 1 ps to a large timestamp can round
+        # the allowed slack up to a whole representable step larger than 1 ps.
+        if deadline is not None and end - deadline > _EPS:
             raise ScheduledResourceError(
                 f"Activity {activity_id!r} delivery_deadline_s must not precede its end_s."
             )
@@ -415,7 +418,7 @@ def _activity_rows(
     if len({item["opportunity_id"] for item in normalized}) != len(normalized):
         raise ScheduledResourceError("Opportunity IDs must be unique for one asset.")
     for previous, following in zip(normalized, normalized[1:]):
-        if following["start_s"] < previous["end_s"] - _EPS:
+        if previous["end_s"] - following["start_s"] > _EPS:
             raise ScheduledResourceError(
                 f"Activities {previous['activity_id']!r} and {following['activity_id']!r} overlap."
             )
@@ -680,7 +683,6 @@ def validate_scheduled_resource_inputs(
         if loads[key] < 0.0:
             raise ScheduledResourceError(f"activity_power_w.{key} must be nonnegative.")
     specs = copy.deepcopy(dict(_mapping(resource_specs, "resource_specs")))
-    specs["numeric_backend"] = specs.get("numeric_backend", "python")
     try:
         _, power = validate_resource_specs(specs)
     except (ValueError, TypeError) as exc:
@@ -715,10 +717,10 @@ def validate_scheduled_resource_inputs(
     history_end = float(history.times_s[-1])
     if (
         any(
-            item["start_s"] < history_start - _EPS or item["end_s"] > history_end + _EPS
+            history_start - item["start_s"] > _EPS or item["end_s"] - history_end > _EPS
             for item in activities
         )
-        or end > history_end + _EPS
+        or end - history_end > _EPS
     ):
         raise ScheduledResourceError("Schedule activities lie outside the retained history.")
     return payload, activities, {
@@ -821,7 +823,11 @@ def assess_scheduled_resources(
     if environment is not None and not isinstance(environment, Mapping):
         raise ScheduledResourceError("environment must be an object when supplied.")
     environment_value = copy.deepcopy(dict(environment or {}))
-    environment_value.setdefault("sun_pos_eci_km", [AU_KM, 0.0, 0.0])
+    # A fixed position overrides both the epoch provider and a declared
+    # direction in the shared Sun resolver. Retain the legacy default (and
+    # evidence identity) only when neither input has been supplied.
+    if not {"jd_utc", "jd_utc_start", "sun_dir_eci", "sun_dir_eci_unit"}.intersection(environment_value):
+        environment_value.setdefault("sun_pos_eci_km", [AU_KM, 0.0, 0.0])
     if sun_pos_eci_km is not None:
         environment_value["sun_pos_eci_km"] = list(sun_pos_eci_km)
     environment_value.setdefault("srp_shadow_model", "none")
@@ -829,6 +835,7 @@ def assess_scheduled_resources(
     initial_storage = _finite(initial_storage_bytes, "initial_storage_bytes")
     if initial_storage < 0.0:
         raise ScheduledResourceError("initial_storage_bytes must be nonnegative.")
+    schedule_capacity = math.inf
     schedule_resources = payload.get("resource_summary")
     if isinstance(schedule_resources, Mapping):
         schedule_asset_resources = schedule_resources.get(options["asset_id"])
@@ -956,6 +963,16 @@ def assess_scheduled_resources(
             else:
                 provided = min(requested, remaining)
                 remaining -= provided
+            # Allocating a fractional load after a large baseline can lose
+            # a bus-scale rounding bit on either the named or aggregate path.
+            # Preserve genuine bus shortfalls and thermal withholding.
+            if (
+                0.0 < provided < requested
+                and requested - provided <= math.ulp(total_served)
+                and row["unmet_load_w"] == 0.0
+                and (load_id is None or row[f"resource_load.{load_id}.withheld_load_w"] == 0.0)
+            ):
+                provided = requested
             value = aggregate[item["activity_id"]]
             value["requested_energy_wh"] += requested * duration / 3600.0
             value["served_energy_wh"] += provided * duration / 3600.0
@@ -982,12 +999,9 @@ def assess_scheduled_resources(
                         )
                         value["limiting_reason"] = f"thermal_{response}"
                         value["limiting_event"] = event
-                        value["limiting_time_s"] = float(
-                            row.get(
-                                control_prefix + "crossing_time_s",
-                                row.get(control_prefix + "last_event_time_s", left),
-                            )
-                        )
+                        # The observed threshold crossing can precede the
+                        # controller action, or refer to a pending restart.
+                        value["limiting_time_s"] = float(row.get(control_prefix + "last_event_time_s", left))
                 if value["limiting_reason"] is None:
                     value["limiting_reason"] = "unmet_power"
                     value["limiting_event"] = "electrical_shortfall"
@@ -996,6 +1010,12 @@ def assess_scheduled_resources(
         value = aggregate[item["activity_id"]]
         duration = item["end_s"] - item["start_s"]
         requested_energy = value["requested_energy_wh"]
+        # The timeline covers every in-bounds activity window. If all of its
+        # intervals received full service, use the original endpoints. Summing
+        # rounded subintervals can otherwise strand a fraction of a byte in
+        # the recorder and block a later product at exact capacity.
+        if value["limiting_reason"] is None and start <= item["start_s"] and item["end_s"] <= end:
+            value["served_duration_s"] = duration
         fraction = 1.0 if duration <= 0 else min(1.0, max(0.0, value["served_duration_s"] / duration))
         complete = fraction >= 1.0 - 1.0e-10 and value["unmet_energy_wh"] <= 1.0e-9
         data_planned = item["data_produced_bytes"] if item["kind"] == "observation" else 0.0
@@ -1030,8 +1050,26 @@ def assess_scheduled_resources(
     initial_storage_id = _initial_storage_id({item["opportunity_id"] for item in activities})
     storage_peak = initial_storage
     packets: list[dict[str, Any]] = []
+    # The evidence ledger is append-only. Storage includes even expired
+    # packets, whereas a future link need only visit the transferable suffix.
+    stored: OrderedDict[int, dict[str, Any]] = OrderedDict()
+    first_transferable = 0
+    whole_bytes: float | None = 0.0
+
+    def enqueue(packet: dict[str, Any]) -> None:
+        nonlocal whole_bytes
+        size = packet["remaining_bytes"]
+        if size != 0.0:
+            stored[len(packets)] = packet
+            # Incremental accounting is exact for bounded whole bytes only.
+            # On any fraction or large total, fall back until the next drain.
+            if whole_bytes is not None:
+                total = whole_bytes + size
+                whole_bytes = total if size.is_integer() and total < 2.0**53 else None
+        packets.append(packet)
+
     if initial_storage > _EPS:
-        packets.append({
+        enqueue({
             "opportunity_id": initial_storage_id,
             "produced_bytes": initial_storage,
             "remaining_bytes": initial_storage,
@@ -1039,9 +1077,27 @@ def assess_scheduled_resources(
             "delivery_deadline_s": None,
             "delivery_time_s": None,
         })
-    for record, item in zip(records, activities, strict=True):
+    for index, (record, item) in enumerate(zip(records, activities, strict=True)):
         if record.kind == "observation":
-            packets.append({
+            if record.data_realized_bytes > _EPS:
+                # Planned downlinks can fail or expire. Check actual FIFO occupancy
+                # at observation completion before admitting a whole product.
+                occupied = whole_bytes
+                if occupied is None:
+                    # Keep the original order and every nonzero balance, even
+                    # those smaller than the delivery reporting tolerance.
+                    occupied = sum(float(packet["remaining_bytes"]) for packet in stored.values())
+                after = occupied + record.data_realized_bytes
+                if after > schedule_capacity + _EPS:
+                    record = replace(
+                        record, data_realized_bytes=0.0, disposition="interrupted",
+                        limiting_reason="storage_capacity", limiting_event="storage_capacity",
+                        limiting_time_s=record.end_s,
+                    )
+                    records[index] = record
+                else:
+                    storage_peak = max(storage_peak, after)
+            enqueue({
                 "opportunity_id": record.opportunity_id,
                 "produced_bytes": record.data_realized_bytes,
                 "remaining_bytes": record.data_realized_bytes,
@@ -1049,25 +1105,40 @@ def assess_scheduled_resources(
                 "delivery_deadline_s": record.delivery_deadline_s,
                 "delivery_time_s": None,
             })
-            if record.data_realized_bytes > _EPS:
-                storage_peak = max(storage_peak, sum(float(packet["remaining_bytes"]) for packet in packets))
             continue
         available = max(0.0, item["data_downlinked_bytes"] * record.service_fraction)
-        for packet in packets:
-            if available <= _EPS:
+        allocated = 0.0
+        for slot in range(first_transferable, len(packets)):
+            if available - allocated <= _EPS:
                 break
+            packet = packets[slot]
             deadline = packet.get("delivery_deadline_s")
-            if deadline is not None and record.end_s > float(deadline) + _EPS:
+            if deadline is not None and record.end_s - float(deadline) > _EPS:
                 # This packet has missed its declared deadline.  Retaining it
                 # as undelivered prevents a later downlink from laundering the
-                # miss into a successful delivery.
+                # miss into a successful delivery. Only starts are guaranteed
+                # monotone when adjacent windows overlap within tolerance.
+                if slot == first_transferable and record.start_s - float(deadline) > _EPS:
+                    first_transferable += 1
                 continue
-            amount = min(available, float(packet["remaining_bytes"]))
-            packet["remaining_bytes"] = float(packet["remaining_bytes"]) - amount
+            # Compare packet boundaries on the original link scale. Deducting
+            # a large initial fill first can strand a fractional byte even
+            # when the retained transfer exactly matches the queued volume.
+            remaining = float(packet["remaining_bytes"])
+            amount = remaining if allocated + remaining <= available else available - allocated
+            packet["remaining_bytes"] = remaining - amount
             packet["delivered_bytes"] = float(packet["delivered_bytes"]) + amount
             if amount > _EPS:
                 packet["delivery_time_s"] = float(record.end_s)
-            available -= amount
+            allocated += amount
+            if whole_bytes is not None:
+                whole_bytes = whole_bytes - amount if amount.is_integer() else None
+            if packet["remaining_bytes"] == 0.0:
+                stored.pop(slot, None)
+                if slot == first_transferable:
+                    first_transferable += 1
+        if not stored:
+            whole_bytes = 0.0
     final_deliveries = tuple(
         ScheduledDeliveryResult(
             opportunity_id=str(packet["opportunity_id"]), asset_id=options["asset_id"],
@@ -1076,7 +1147,7 @@ def assess_scheduled_resources(
             undelivered_bytes=max(0.0, float(packet["remaining_bytes"])),
             fully_delivered=(
                 float(packet["produced_bytes"]) > _EPS
-                and float(packet["remaining_bytes"]) <= 1.0e-9
+                and float(packet["remaining_bytes"]) <= _EPS
             ),
             delivery_deadline_s=(
                 None
@@ -1102,7 +1173,7 @@ def assess_scheduled_resources(
     delivery_deadline_misses = sum(
         item.produced_bytes > _EPS
         and item.delivery_deadline_s is not None
-        and float(item.delivery_deadline_s) <= end + _EPS
+        and float(item.delivery_deadline_s) - end <= _EPS
         and item.undelivered_bytes > _EPS
         for item in final_deliveries
     )
@@ -1113,7 +1184,7 @@ def assess_scheduled_resources(
             item.opportunity_id != initial_storage_id
             and item.produced_bytes > _EPS
             and item.delivery_deadline_s is not None
-            and float(item.delivery_deadline_s) <= end + _EPS
+            and float(item.delivery_deadline_s) - end <= _EPS
             and item.undelivered_bytes > _EPS
         )
     }
@@ -1284,6 +1355,27 @@ def write_scheduled_resource_artifacts(result: ScheduledResourceResult, output_d
     return destination
 
 
+def _check_delivery_deadlines(evidence: Mapping[str, Any], by_opportunity: dict[str, dict[str, Any]]) -> None:
+    """Check explicit overrides without substituting defaults for inline deadlines."""
+    for key in ("delivery_deadlines_s", "default_delivery_deadline_s"):
+        if evidence.get(key) != evidence["summary"].get(key):
+            raise ScheduledResourceError(f"Scheduled-resource summary {key} disagrees with the problem.")
+    overrides = evidence.get("delivery_deadlines_s")
+    if overrides is None:
+        return
+    for opportunity_id, value in _mapping(overrides, "delivery_deadlines_s").items():
+        activity = by_opportunity.get(opportunity_id)
+        if activity is None or activity["delivery_deadline_s"] is None or not math.isclose(
+            _finite(activity["delivery_deadline_s"], "delivery_deadline_s"),
+            _finite(value, f"delivery_deadlines_s.{opportunity_id}"),
+            abs_tol=_EPS,
+            rel_tol=0.0,
+        ):
+            raise ScheduledResourceError(
+                f"Scheduled-resource deadline override for {opportunity_id!r} disagrees with the activity."
+            )
+
+
 def inspect_scheduled_resource_artifacts(output_dir: str | Path) -> dict[str, Any]:
     """Verify an evidence packet without rerunning the resource model."""
 
@@ -1402,7 +1494,8 @@ def inspect_scheduled_resource_artifacts(output_dir: str | Path) -> dict[str, An
         "data_undelivered_bytes",
     }
     try:
-        if summary.get("planned_activity_count") != len(activities):
+        planned = summary.get("planned_activity_count")
+        if type(planned) is not int or planned != len(activities):
             raise ScheduledResourceError("Scheduled-resource summary activity count disagrees with evidence.")
         if not summary_fields.issubset(summary):
             missing = ", ".join(sorted(summary_fields - set(summary)))
@@ -1421,7 +1514,88 @@ def inspect_scheduled_resource_artifacts(output_dir: str | Path) -> dict[str, An
             actual = sum(float(item[name]) for item in activities)
             if not math.isclose(actual, float(summary[f"total_{name}"]), rel_tol=1.0e-10, abs_tol=1.0e-10):
                 raise ScheduledResourceError(f"Scheduled-resource summary {name} does not reconcile.")
-        initial_storage_id = _initial_storage_id({item["opportunity_id"] for item in activities})
+        by_opportunity = {item["opportunity_id"]: item for item in activities}
+        if len(by_opportunity) != len(activities):
+            raise ScheduledResourceError("Scheduled-resource delivery source IDs must be unique.")
+        _check_delivery_deadlines(evidence, by_opportunity)
+        initial_storage_id = _initial_storage_id(set(by_opportunity))
+        # The FIFO ledger credits a transfer at the served link's exact endpoint.
+        served_links = [
+            item["end_s"] for item in activities
+            if item["kind"] == "downlink" and float(item["service_fraction"]) > 0.0
+        ]
+        link_ends = set(served_links)
+        sources = {
+            item["opportunity_id"]: (item["data_realized_bytes"], item["delivery_deadline_s"])
+            for item in activities if item["kind"] == "observation"
+        }
+        initial_storage = _finite(summary["initial_storage_bytes"], "initial_storage_bytes")
+        if initial_storage < 0.0:
+            raise ScheduledResourceError("Scheduled-resource initial_storage_bytes must be nonnegative.")
+        if initial_storage > _EPS:
+            sources[initial_storage_id] = (initial_storage, None)
+        missed_packets = set()
+        for packet in deliveries:
+            source = sources.pop(packet["opportunity_id"], None)
+            deadline = packet["delivery_deadline_s"]
+            if source != (packet["produced_bytes"], deadline) or packet["asset_id"] != evidence["asset_id"]:
+                raise ScheduledResourceError("Scheduled-resource delivery disagrees with its source.")
+            produced = _finite(packet["produced_bytes"], "produced_bytes")
+            delivered = _finite(packet["delivered_bytes"], "delivered_bytes")
+            remaining = _finite(packet["undelivered_bytes"], "undelivered_bytes")
+            if min(produced, delivered, remaining) < 0.0:
+                raise ScheduledResourceError("Scheduled-resource packet balance must be nonnegative.")
+            # Each served link can add to delivered and subtract from remaining
+            # once. Allow a combined unit of rounding at packet scale per link.
+            tolerance = len(served_links) * math.ulp(max(produced, delivered, remaining))
+            if abs(math.fsum((-produced, delivered, remaining))) > tolerance:
+                raise ScheduledResourceError("Scheduled-resource packet balance does not reconcile.")
+            time_s = packet["delivery_time_s"]
+            transferred = delivered > _EPS
+            if (time_s is not None) != transferred:
+                raise ScheduledResourceError("Scheduled-resource delivery time disagrees with transferred bytes.")
+            if time_s is not None:
+                time_s = _finite(time_s, "delivery_time_s")
+                if deadline is not None and time_s - _finite(deadline, "delivery_deadline_s") > _EPS:
+                    raise ScheduledResourceError("Scheduled-resource packet was delivered after its deadline.")
+                observation = by_opportunity.get(packet["opportunity_id"])
+                if observation is not None and float(observation["end_s"]) - time_s > _EPS:
+                    raise ScheduledResourceError("Scheduled-resource packet was delivered before production.")
+                if time_s not in link_ends:
+                    raise ScheduledResourceError("Scheduled-resource delivery time must match a served downlink end.")
+            if packet["fully_delivered"] is not (produced > _EPS and remaining <= _EPS):
+                raise ScheduledResourceError("Scheduled-resource fully_delivered disagrees with packet balance.")
+            # Every declared deadline is included in the assessment horizon.
+            if deadline is not None and produced > _EPS and remaining > _EPS:
+                missed_packets.add(packet["opportunity_id"])
+        if sources:
+            raise ScheduledResourceError("Scheduled-resource delivery records are missing for packet sources.")
+        missed_activities = {
+            item["opportunity_id"] for item in activities
+            if item["kind"] == "observation" and item["disposition"] == "missed"
+        }
+        dispositions = [item["disposition"] for item in activities]
+        if not activities or not history or set(dispositions) - {"completed", "interrupted", "missed"}:
+            raise ScheduledResourceError("Scheduled-resource assessment has missing or invalid outcomes.")
+        if missed_packets != missed_activities or len(missed_packets) != dispositions.count("missed"):
+            raise ScheduledResourceError("Scheduled-resource missed opportunities disagree with deliveries.")
+        counts = {
+            "completed_activity_count": dispositions.count("completed"),
+            "interrupted_activity_count": dispositions.count("interrupted"),
+            "missed_activity_count": dispositions.count("missed"),
+            "delivery_deadline_miss_count": len(missed_packets),
+            "resource_sample_count": len(history),
+        }
+        for name, expected_count in counts.items():
+            count = summary.get(name)
+            if type(count) is not int or count != expected_count:
+                raise ScheduledResourceError(f"Scheduled-resource summary {name} does not reconcile.")
+        feasible = (
+            counts["completed_activity_count"] == len(activities)
+            and sum(float(item["unmet_energy_wh"]) for item in activities) <= 1.0e-9
+        )
+        if summary.get("feasibility") != ("feasible" if feasible else "infeasible"):
+            raise ScheduledResourceError("Scheduled-resource summary feasibility does not reconcile.")
         delivery_totals = {
             "data_produced_bytes": sum(
                 float(item["produced_bytes"])
@@ -1431,8 +1605,14 @@ def inspect_scheduled_resource_artifacts(output_dir: str | Path) -> dict[str, An
             "data_delivered_bytes": sum(float(item["delivered_bytes"]) for item in deliveries),
             "data_undelivered_bytes": sum(float(item["undelivered_bytes"]) for item in deliveries),
         }
+        delivery_totals["final_storage_bytes"] = delivery_totals["data_undelivered_bytes"]
+        delivery_totals["initial_storage_delivered_bytes"] = sum(
+            float(item["delivered_bytes"]) for item in deliveries
+            if item["opportunity_id"] == initial_storage_id
+        )
         for name, actual in delivery_totals.items():
-            if not math.isclose(actual, float(summary[name]), rel_tol=1.0e-10, abs_tol=1.0e-10):
+            reported = _finite(summary[name], name)
+            if reported < 0.0 or not math.isclose(actual, reported, rel_tol=1.0e-10, abs_tol=1.0e-10):
                 raise ScheduledResourceError(f"Scheduled-resource summary {name} does not reconcile.")
     except ScheduledResourceError:
         raise

@@ -33,7 +33,7 @@ from sim.estimation.weighting import (
     whiten_residual_with_factor,
 )
 from sim.ground_stations import _ground_measurement_physical_validity
-from sim.numeric_backend import normalize_numeric_backend
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
 from sim.review import write_workflow_review
 from sim.scenarios import ScenarioArtifact
 from sim.security.output_writes import mkdir_output, staged_output_file, write_output_text
@@ -162,8 +162,9 @@ def solve_ground_station_measurement_od(
     exclude_station_ids: Sequence[str] = (),
     holdout_station_ids: Sequence[str] = (),
     scenario_name: str = "ground_station_sensor_od",
-    numeric_backend: str = "rust",
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
+    requested_backend = numeric_backend
     numeric_backend = normalize_numeric_backend(numeric_backend, error_message="numeric_backend must be 'python' or 'rust'.")
     if numeric_backend not in {"python", "rust"}:
         raise ValueError("numeric_backend must be 'python' or 'rust'.")
@@ -392,6 +393,8 @@ def solve_ground_station_measurement_od(
         plus_states = _states_at_epochs(sim_t, sim_x, row_times + clock_fd_step_s) if clock_enabled else None
         return nominal_states, plus_states
 
+    whiteners = set()
+
     def residual(native_values: np.ndarray) -> np.ndarray:
         fit_states, fit_states_plus = evaluate_rows(
             native_values,
@@ -399,7 +402,7 @@ def solve_ground_station_measurement_od(
             duration_s=fit_duration,
             scratch_name="fit",
         )
-        return _measurement_residual_vector(
+        vector = _measurement_residual_vector(
             fit_rows,
             fit_states,
             epoch_jd_utc=epoch_jd_utc,
@@ -412,6 +415,9 @@ def solve_ground_station_measurement_od(
             geometry_cache=geometry_cache,
             numeric_backend=numeric_backend,
         )
+
+        whiteners.add(numeric_backend)
+        return vector
 
     prefit_states, prefit_states_plus = evaluate_rows(
         parameters.initial_native(),
@@ -543,7 +549,14 @@ def solve_ground_station_measurement_od(
     }
     if numeric_backend == "rust":
         estimation_policy["numeric_backend"] = numeric_backend
+    from sim.numeric_backend import orbit_binary_identity, stage_receipt
+
     report = {
+        "numeric_stage": stage_receipt(
+            "ground.whiten", requested_backend, numeric_backend, whiteners,
+            binding="measurement_whiten_variable_rows" if "rust" in whiteners else None,
+            binary=orbit_binary_identity() if "rust" in whiteners else None,
+        ),
         "method": "ground_station_sensor_dynamics_least_squares",
         "object_id": object_id,
         "scenario_name": scenario_name,
@@ -809,20 +822,38 @@ def _normalize_measurements(measurements: Sequence[Mapping[str, Any]]) -> list[d
             raise ValueError(f"measurement row {idx} sigma must match the measurement dimension.")
         sigmas = _sigma_by_component(components, sigma_values, raw)
         raw_uncertainty = dict(raw.get("uncertainty", {}) or {})
-        raw_covariance = raw.get(
-            "covariance",
-            raw.get("covariance_matrix", raw_uncertainty.get("matrix")),
-        )
+        raw_covariance = raw.get("covariance")
         if raw_covariance is None:
+            raw_covariance = raw.get("covariance_matrix")
+        if raw_covariance is None:
+            raw_covariance = raw_uncertainty.get("matrix")
+        representation = raw_uncertainty.get("representation")
+        if raw_covariance is None:
+            if representation == "covariance":
+                raise ValueError(f"measurement row {idx} covariance requires a matrix.")
             covariance = covariance_from_sigmas([sigmas[component] for component in components])
             covariance_source = "diagonal_sigmas"
+            sigma_transform = (
+                "zero_as_unspecified_default_by_component"
+                if any(value == 0.0 for value in sigma_values)
+                else "identity_or_default_when_absent"
+            )
         else:
+            if representation not in (None, "covariance"):
+                raise ValueError(f"measurement row {idx} uncertainty matrix requires covariance representation.")
+            # Whitening consumes both covariance axes in the observation vector's order.
+            if "components" in raw_uncertainty and _jsonable(raw_uncertainty["components"]) != components:
+                raise ValueError(f"measurement row {idx} covariance components must be ordered as {components}.")
             covariance = validate_covariance_block(
                 raw_covariance,
                 dimension=len(components),
                 field_name=f"measurement row {idx} covariance",
             )
             covariance_source = str(raw_uncertainty.get("source", "provided_covariance"))
+            # The selected block governs whitening. Report its marginal sigmas
+            # even when the source also supplied scalar fallback values.
+            sigmas = {name: float(np.sqrt(covariance[i, i])) for i, name in enumerate(components)}
+            sigma_transform = "sqrt_covariance_diagonal"
         measurement_id = str(raw.get("measurement_id", f"measurement:{idx}") or "").strip()
         if not measurement_id:
             raise ValueError(f"measurement row {idx} measurement_id must be non-empty.")
@@ -862,9 +893,7 @@ def _normalize_measurements(measurements: Sequence[Mapping[str, Any]]) -> list[d
                 "normalization": {
                     "epoch_transform": "jd_utc_to_seconds_from_earliest_measurement",
                     "value_transform": "identity",
-                    "sigma_transform": "zero_as_unspecified_default_by_component"
-                    if any(value == 0.0 for value in sigma_values)
-                    else "identity_or_default_when_absent",
+                    "sigma_transform": sigma_transform,
                     "station_frame": "ecef_from_geodetic_wgs84",
                 },
             }
@@ -1724,14 +1753,22 @@ def _station_comparison(
     excluded = set(excluded_station_ids)
     held_out = set(holdout_station_ids)
     metadata_by_station = {str(item.get("station_id", "")): dict(item) for item in station_catalog}
+
+    def by_station(rows: Sequence[Mapping[str, Any]]) -> dict[str, list[Mapping[str, Any]]]:
+        # Retain input order within each station so the metric reductions are unchanged.
+        groups: dict[str, list[Mapping[str, Any]]] = {}
+        for row in rows:
+            groups.setdefault(str(row.get("station_id")), []).append(row)
+        return groups
+
+    prefit = by_station(prefit_rows)
+    fit = by_station(fit_rows)
+    holdout = by_station(holdout_rows)
     stations: list[dict[str, Any]] = []
     for station_id in station_ids:
-        station_prefit = [row for row in prefit_rows if str(row.get("station_id")) == station_id]
-        station_fit = [row for row in fit_rows if str(row.get("station_id")) == station_id]
-        station_holdout = [row for row in holdout_rows if str(row.get("station_id")) == station_id]
-        prefit_metrics = _sensor_residual_metrics(station_prefit)
-        fit_metrics = _sensor_residual_metrics(station_fit)
-        holdout_metrics = _sensor_residual_metrics(station_holdout)
+        prefit_metrics = _sensor_residual_metrics(prefit.get(station_id, []))
+        fit_metrics = _sensor_residual_metrics(fit.get(station_id, []))
+        holdout_metrics = _sensor_residual_metrics(holdout.get(station_id, []))
         station_decisions = decisions_by_station.get(station_id, [])
         rejected_count = sum(not bool(item.get("accepted", True)) for item in station_decisions)
         decision_count = len(station_decisions)

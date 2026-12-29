@@ -188,7 +188,8 @@ def apply_solid_earth_station_tides(rows, *, environment, eop_path, tide_system)
             delaunay=args,
             tide_system=tide_system,
         )
-        row["station_metadata"]["ecef_km"] = ((station + delta) / 1000.0).tolist()
+        # A CRD session may share one station dictionary across observations.
+        row["station_metadata"] = {**row["station_metadata"], "ecef_km": ((station + delta) / 1000.0).tolist()}
         row["slr_station_displacement"] = dict(
             model="iers2010_solid_earth.v1",
             tide_system=tide_system,

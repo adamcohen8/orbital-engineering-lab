@@ -35,10 +35,14 @@ fn lexicographically_before(left: usize, right: usize, count: usize) -> bool {
         .unwrap_or(false)
 }
 
-// The bounded nonnegative objective values use the same compensated partials
+// Bounded objectives and storage balances use the same compensated partials
 // and final half-even correction as Python math.fsum.
-fn objective_fsum(values: impl Iterator<Item = f64>) -> f64 {
-    let mut partials: Vec<f64> = Vec::new();
+pub(crate) fn objective_fsum(values: impl Iterator<Item = f64>) -> f64 {
+    compensated_sum(values, &mut Vec::new())
+}
+
+pub(crate) fn compensated_sum(values: impl Iterator<Item = f64>, partials: &mut Vec<f64>) -> f64 {
+    partials.clear();
     for mut value in values {
         let mut used = 0;
         for index in 0..partials.len() {
@@ -120,27 +124,87 @@ pub fn search(
             })
             .then_with(|| left.cmp(&right))
     });
-    for mask in 0..(1_usize << count) {
-        let observations = opportunities
+    // Valid integer prefixes below 2^53 need no compensated arithmetic.
+    let integer_energy = opportunities.iter().all(|item| item.energy.fract() == 0.0)
+        && assets.iter().all(|asset| {
+            asset.energy_budget < 9_007_199_254_740_992.0 && asset.energy_budget.fract() == 0.0
+        });
+    // At most 18 nonnegative costs. Values on the binary grid at 32
+    // times the largest cost have exactly representable prefix sums.
+    // Keep the compensated path for overflow and malformed direct inputs.
+    let exact_energy = integer_energy || {
+        let maximum = opportunities
             .iter()
-            .enumerate()
-            .filter(|(index, opportunity)| mask & (1 << index) != 0 && opportunity.kind == 0)
-            .count();
-        if observations < minimum_observations {
+            .map(|item| item.energy)
+            .fold(0.0, f64::max);
+        let scale = 32.0 * maximum;
+        if scale < f64::MAX
+            && asset_orders.iter().all(|order| order.len() <= count)
+            && assets.iter().all(|asset| asset.energy_budget >= 0.0)
+        {
+            let spacing = f64::from_bits(scale.to_bits() + 1) - scale;
+            opportunities
+                .iter()
+                .all(|item| item.energy >= 0.0 && item.energy % spacing == 0.0)
+        } else {
+            false
+        }
+    };
+    // Reuse bounded signed ledgers for every subset and asset.
+    let mut costs = Vec::with_capacity(count + 1);
+    let mut held = Vec::with_capacity(count + 1);
+    let mut partials = Vec::with_capacity(count + 2);
+    let mut observation_mask = 0_usize;
+    let mut asset_masks = vec![0_usize; assets.len()];
+    let mut station_checks = Vec::new();
+    for (index, item) in opportunities.iter().enumerate() {
+        let bit = 1_usize << index;
+        if item.kind == 0 {
+            observation_mask |= bit;
+        }
+        if let Some(bits) = asset_masks.get_mut(item.asset) {
+            *bits |= bit;
+        }
+        if station_conflicts[index] != 0 {
+            station_checks.push((bit, station_conflicts[index]));
+        }
+    }
+    let subset_count = 1_usize << count;
+    // Each asset's ledger and transitions depend only on its selected bits.
+    // Nonempty masks identify their asset uniquely. Give empty selections
+    // distinct slots so even malformed orders are checked when first reached.
+    // One byte per subset (at most 2^18), plus one per asset, per call.
+    let mut asset_feasible = vec![None::<bool>; subset_count + assets.len()];
+    for mask in 0..subset_count {
+        if ((mask & observation_mask).count_ones() as usize) < minimum_observations {
             continue;
         }
-        if (0..count)
-            .any(|index| mask & (1 << index) != 0 && (mask & station_conflicts[index]) != 0)
+        if station_checks
+            .iter()
+            .any(|&(bit, conflicts)| mask & bit != 0 && mask & conflicts != 0)
         {
             continue;
         }
         let mut valid = true;
         for (asset_index, asset) in assets.iter().enumerate() {
-            let mut storage = asset.initial_storage;
-            let mut initial_remaining = asset.initial_storage;
+            let local = mask & asset_masks[asset_index];
+            let key = if local == 0 {
+                subset_count + asset_index
+            } else {
+                local
+            };
+            if let Some(feasible) = asset_feasible[key] {
+                if !feasible {
+                    valid = false;
+                    break;
+                }
+                continue;
+            }
+            held.clear();
+            held.push(asset.initial_storage);
             let mut energy = 0.0;
+            costs.clear();
             let mut observation_duration = 0.0;
-            let mut generated: Vec<(usize, f64)> = Vec::new();
             let mut previous = None;
             for &index in &asset_orders[asset_index] {
                 if index >= count || opportunities[index].asset != asset_index {
@@ -157,8 +221,16 @@ pub fn search(
                 }
                 previous = Some(index);
                 let item = opportunities[index];
-                energy += item.energy;
-                if energy > asset.energy_budget + EPS {
+                let over_budget = if exact_energy {
+                    energy += item.energy;
+                    // Round the signed excess once, never budget + EPS.
+                    energy - asset.energy_budget > EPS
+                } else {
+                    costs.push(item.energy);
+                    let terms = std::iter::once(-asset.energy_budget).chain(costs.iter().copied());
+                    compensated_sum(terms, &mut partials) > EPS
+                };
+                if over_budget {
                     valid = false;
                     break;
                 }
@@ -168,30 +240,39 @@ pub fn search(
                         valid = false;
                         break;
                     }
-                    storage += item.data;
-                    generated.push((index, item.data));
-                    if storage > asset.storage_capacity + EPS {
+                    held.push(item.data);
+                    let excess = compensated_sum(
+                        std::iter::once(-asset.storage_capacity).chain(held.iter().copied()),
+                        &mut partials,
+                    );
+                    if excess > EPS {
                         valid = false;
                         break;
                     }
                 } else if item.kind == 1 {
-                    let transferred = item.downlink.min(storage);
-                    storage -= transferred;
-                    let mut remaining = transferred - initial_remaining.min(transferred);
-                    initial_remaining -= initial_remaining.min(transferred);
-                    for (_, amount) in &mut generated {
-                        let consumed = amount.min(remaining);
-                        *amount -= consumed;
-                        remaining -= consumed;
-                        if remaining <= EPS {
-                            break;
-                        }
+                    // Preserve the full debit until the FIFO drains. Never
+                    // round a partial withdrawal against a large head entry.
+                    held.push(-item.downlink);
+                    if compensated_sum(held.iter().copied(), &mut partials) <= 0.0 {
+                        held.clear();
+                        held.push(0.0);
                     }
                 }
             }
-            if valid && require_delivery && generated.iter().any(|(_, amount)| *amount > EPS) {
-                valid = false;
+            if valid && require_delivery {
+                // FIFO leaves the newest data first. Ignore the initial
+                // fill and peel off any individually negligible tail lots.
+                for index in (1..held.len()).rev() {
+                    if held[index] > EPS {
+                        valid = compensated_sum(held.iter().copied(), &mut partials) <= EPS;
+                        break;
+                    }
+                    if held[index] > 0.0 {
+                        held[index] = 0.0;
+                    }
+                }
             }
+            asset_feasible[key] = Some(valid);
             if !valid {
                 break;
             }
@@ -298,7 +379,43 @@ pub use python::register;
 
 #[cfg(test)]
 mod tests {
-    use super::objective_fsum;
+    use super::{objective_fsum, search, Asset, Opportunity};
+
+    #[test]
+    fn empty_selection_checks_each_order_only_when_reached() {
+        let asset = Asset {
+            storage_capacity: 1.0,
+            initial_storage: 0.0,
+            energy_budget: 1.0,
+            maximum_duty: 1.0,
+        };
+        let item = Opportunity {
+            asset: 0,
+            kind: 0,
+            start: 0.0,
+            end: 1.0,
+            objective: 1.0,
+            energy: 2.0,
+            data: 1.0,
+            downlink: 0.0,
+        };
+        let solve = |minimum| {
+            search(
+                &[asset, asset],
+                &[item],
+                &[vec![0], vec![0]],
+                &[0],
+                &[0],
+                minimum,
+                false,
+                1.0,
+            )
+        };
+        assert_eq!(solve(0).unwrap_err(), "invalid asset order");
+        // Only the nonempty subset gets through the observation minimum.
+        // Its energy violation prevents reaching the invalid second order.
+        assert_eq!(solve(1).unwrap(), (None, 0));
+    }
 
     #[test]
     fn compensated_objective_preserves_small_terms() {

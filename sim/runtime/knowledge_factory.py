@@ -52,6 +52,19 @@ def _knowledge_maneuver_detection_config(value: Any) -> EKFManeuverDetectionConf
     )
 
 
+def _knowledge_numeric_backend(observer_id: str, knowledge: dict[str, Any]) -> str:
+    """Resolve the tracking backend for both runtime observations and evidence."""
+    estimation = knowledge.get("estimation") or {}
+    ekf_cfg = estimation.get("ekf", knowledge.get("ekf", {})) or {}
+    return normalize_numeric_backend(
+        estimation.get(
+            "numeric_backend",
+            ekf_cfg.get("numeric_backend", knowledge.get("numeric_backend", "rust")),
+        ),
+        field_name=f"objects.{observer_id}.knowledge.numeric_backend",
+    )
+
+
 def _build_knowledge_base(
     observer_id: str, agent_cfg: Any, dt_s: float, rng: np.random.Generator
 ) -> ObjectKnowledgeBase | None:
@@ -74,13 +87,7 @@ def _build_knowledge_base(
         if "ekf" in estimation
         else f"objects.{observer_id}.knowledge.ekf"
     )
-    numeric_backend = normalize_numeric_backend(
-        estimation.get(
-            "numeric_backend",
-            ekf_cfg.get("numeric_backend", knowledge.get("numeric_backend", "rust")),
-        ),
-        field_name=f"objects.{observer_id}.knowledge.numeric_backend",
-    )
+    numeric_backend = _knowledge_numeric_backend(observer_id, knowledge)
     maneuver_detection_cfg = dict(
         estimation.get("maneuver_detection", ekf_cfg.get("maneuver_detection", knowledge.get("maneuver_detection", {})))
         or {}

@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from hashlib import sha256
 from numbers import Real
@@ -332,7 +333,7 @@ def _segments(rows: Sequence[Mapping[str, Any]], policy: Mapping[str, Any]) -> l
             else sum((time - mean_t) * (value - mean_v) for time, value in zip(times, values)) / denominator
         )
         intercept = None if slope is None else mean_v - slope * mean_t
-        fitted = values if slope is None else [intercept + slope * time for time in times]
+        fitted = [mean_v] * len(values) if slope is None else [intercept + slope * time for time in times]
         errors = [value - estimate for value, estimate in zip(values, fitted)]
         rms = math.sqrt(sum(error * error for error in errors) / len(errors))
         result.append(
@@ -583,14 +584,29 @@ def _recurrence(
     return result
 
 
+def _spacecraft(rows, metadata=None):
+    """A detector packet has a single timeline and a single coverage record."""
+    target = metadata.get("spacecraft_id") if isinstance(metadata, Mapping) else None
+    for row in rows:
+        label = row.get("spacecraft_id")
+        if label is not None:
+            if target is not None and label != target:
+                raise ValueError("Conflicting spacecraft_id values require separate change timelines")
+            target = label
+    return target
+
+
 def _core(rows: Sequence[Mapping[str, Any]], cutoff_s: float, policy: Mapping[str, Any]) -> dict[str, Any]:
     eligible, withheld = _eligible(rows, cutoff_s)
+    # Withheld measurements cannot change the target at an earlier cutoff.
+    target = _spacecraft(eligible)
     coverage = _coverage(eligible, policy)
     scored = _threshold_rows(eligible, policy)
     clusters = _clusters(scored, policy)
     events = [_event_from_cluster(cluster, scored, policy, coverage, i) for i, cluster in enumerate(clusters)]
     segments = _segments(eligible, policy)
     return {
+        "spacecraft_id": target,
         "eligible": eligible,
         "withheld": withheld,
         "coverage": coverage,
@@ -628,18 +644,24 @@ def _source_drop(
     filtered = [row for row in rows if row["source"] not in dropped]
     comparison = _core(filtered, cutoff_s, policy)
     affected = []
-    tolerance = float(policy["event_merge_gap_s"])
+    # A rerun only removes rows. A nearby but unrelated cluster cannot
+    # corroborate an event whose threshold hits were all dropped.
+    surviving_hits = {
+        measurement_id: other["event_id"]
+        for other in comparison["events"] if other["supported"]
+        for measurement_id in other["measurement_ids"]
+    }
     for event in primary["events"]:
-        survivors = [
-            other for other in comparison["events"] if other["supported"] and _overlap(event, other, tolerance)
-        ]
+        survivors = list(dict.fromkeys(
+            surviving_hits[mid] for mid in event["measurement_ids"] if mid in surviving_hits
+        ))
         survives = bool(survivors)
         if not survives:
             affected.append(event["event_id"])
         event["source_drop"] = {
             "survives": survives,
             "attribution": "source_independent" if survives else "source_dependent",
-            "matching_event_ids": [other["event_id"] for other in survivors],
+            "matching_event_ids": survivors,
         }
         if not survives and event["supported"]:
             event["supported"] = False
@@ -785,6 +807,7 @@ def detect_changes(request: Mapping[str, Any]) -> dict[str, Any]:
     }
     metadata = request.get("metadata", request.get("metadata_breakdown", {}))
     metadata = _copy_json(metadata, name="metadata")
+    target = _spacecraft([primary], metadata)
     result = {
         "schema": SCHEMA,
         "status": "abstain"
@@ -818,6 +841,10 @@ def detect_changes(request: Mapping[str, Any]) -> dict[str, Any]:
             "Cadence controls can disqualify a recurrence claim but cannot establish a cycle by themselves.",
         ],
     }
+    if target is not None:
+        result["spacecraft_id"] = target
+        for event in result["events"]:
+            event["spacecraft_id"] = target
     result["result_sha256"] = _digest(result)
     return result
 
@@ -878,6 +905,7 @@ def _truth_windows(value: Any) -> list[dict[str, Any]]:
         result.append(
             {
                 "window_id": identifier,
+                "spacecraft_id": raw.get("spacecraft_id"),
                 "start_s": start,
                 "end_s": end,
                 "observable": observable,
@@ -914,6 +942,7 @@ def _detected_events(value: Any) -> list[dict[str, Any]]:
         result.append(
             {
                 "event_id": event_id,
+                "spacecraft_id": raw.get("spacecraft_id"),
                 "start_s": start,
                 "end_s": end,
                 "first_alert_s": None if alert is None else _number(alert, name="first_alert_s"),
@@ -942,7 +971,13 @@ def _observable(window: Mapping[str, Any], observed: Sequence[Mapping[str, Any]]
         return False
     # A bare event list may carry evaluator visibility labels alone.
     # An explicit empty coverage record means nothing was observed.
-    return observed is None or any(_intersects(window, item) for item in observed)
+    if observed is None:
+        return True
+    # _observed_intervals returns a sorted disjoint union. The first interval
+    # ending at or after the window starts is the only one we need to check:
+    # if it starts too late, so does every subsequent interval.
+    index = bisect_left(observed, window["start_s"], key=lambda item: item["end_s"])
+    return index < len(observed) and _intersects(window, observed[index])
 
 
 def _maximum_cardinality_matches(
@@ -961,6 +996,9 @@ def _maximum_cardinality_matches(
     candidates: dict[tuple[int, int], tuple[float, float]] = {}
     for event_index, event in enumerate(events):
         for window_index, window in enumerate(windows):
+            if event.get("spacecraft_id") is not None and window.get("spacecraft_id") is not None:
+                if event["spacecraft_id"] != window["spacecraft_id"]:
+                    continue
             overlap = _overlap(event, window)
             centers = abs((event["start_s"] + event["end_s"]) / 2.0 - (window["start_s"] + window["end_s"]) / 2.0)
             if _intersects(event, window) or centers <= tolerance:
@@ -972,7 +1010,12 @@ def _maximum_cardinality_matches(
         from scipy.optimize import linear_sum_assignment  # type: ignore
     except ImportError:
         linear_sum_assignment = None
-    if linear_sum_assignment is not None:
+    # If every edge shares an endpoint, only one match is possible.
+    # Use the exact ordered keys below. A compressed overlap reward can
+    # let distance outweigh extra overlap, even on day-long intervals.
+    first_event, first_window = next(iter(candidates))
+    single_match = all(i == first_event for i, _ in candidates) or all(j == first_window for _, j in candidates)
+    if linear_sum_assignment is not None and not single_match:
         import numpy as np
 
         event_count = len(events)
@@ -980,11 +1023,13 @@ def _maximum_cardinality_matches(
         size = event_count + window_count
         reward = np.zeros((size, size), dtype=float)
         reward[:event_count, :window_count] = -1.0e9
-        # The cardinality term dominates any overlap tie-break.  The bounded
-        # term keeps very large time units from changing that ordering.
+        # Each secondary reward lies in [-1, 1]. The smallest sufficient
+        # cardinality bonus preserves ordinary second-scale timing differences
+        # that round away when added to a fixed billion-point bonus.
+        bonus = 2.0 * min(event_count, window_count) + 1.0
         for (event_index, window_index), (overlap, centers) in candidates.items():
             bounded_overlap = overlap / (1.0 + abs(overlap))
-            reward[event_index, window_index] = 1.0e9 + bounded_overlap - centers * 1.0e-12
+            reward[event_index, window_index] = bonus + bounded_overlap - min(1.0, centers * 1.0e-12)
         row_indices, column_indices = linear_sum_assignment(-reward)
         for row_index, column_index in zip(row_indices, column_indices):
             if row_index < event_count and column_index < window_count and (row_index, column_index) in candidates:
@@ -1014,7 +1059,11 @@ def _maximum_cardinality_matches(
                     return True
             return False
 
-        for event_index in sorted(adjacency):
+        def best_edge(event_index):
+            overlap, distance = candidates[event_index, adjacency[event_index][0]]
+            return -overlap, distance, events[event_index]["event_id"]
+
+        for event_index in sorted(adjacency, key=best_edge):
             augment(event_index, set())
         matches = [(event_index, window_index) for window_index, event_index in window_to_event.items()]
     return [
@@ -1047,12 +1096,23 @@ def score_changes(request: Mapping[str, Any]) -> dict[str, Any]:
     all_events = _detected_events(detected_input)
     detected = [event for event in all_events if event["supported"] or bool(request.get("include_abstained", False))]
     truth = _truth_windows(request["truth_windows"])
+    if isinstance(detected_input, Mapping):
+        # Detector coverage is specific to the spacecraft that was observed.
+        _spacecraft([detected_input, *all_events, *truth], detected_input.get("metadata"))
+    elif any(item["spacecraft_id"] is None for item in (*detected, *truth)):
+        # An unlabeled item is ambiguous when a list spans several targets.
+        _spacecraft([*detected, *truth])
     observed = _observed_intervals(request, detected_input)
     tolerance = _number(request.get("match_tolerance_s", 0.0), name="match_tolerance_s")
     if tolerance < 0.0:
         raise ValueError("match_tolerance_s must be non-negative")
-    observable_truth = [window for window in truth if _observable(window, observed)]
-    unobservable = [window for window in truth if not _observable(window, observed)]
+    observable_truth = []
+    unobservable = []
+    for window in truth:
+        if _observable(window, observed):
+            observable_truth.append(window)
+        else:
+            unobservable.append(window)
     matched_pairs = _maximum_cardinality_matches(detected, observable_truth, tolerance)
     used_events = {event["event_id"] for event, _window, _overlap_s in matched_pairs}
     used_truth = {window["window_id"] for _event, window, _overlap_s in matched_pairs}

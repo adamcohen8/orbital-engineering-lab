@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest.mock import patch
 
 import numpy as np
 
+from sim import rust_attitude_backend
 from sim.core.models import Command, StateTruth
 from sim.dynamics import model as dynamics_model_module
 from sim.dynamics.attitude.disturbances import DisturbanceTorqueConfig, DisturbanceTorqueModel
@@ -354,7 +356,11 @@ class TestAttitudeDisturbances(unittest.TestCase):
         python_dynamics = OrbitalAttitudeDynamics(
             mu_km3_s2=398600.4418,
             inertia_kg_m2=inertia,
-            disturbance_model=DisturbanceTorqueModel(398600.4418, inertia, config),
+            disturbance_model=DisturbanceTorqueModel(
+                398600.4418, inertia, replace(config, numeric_backend="python")
+            ),
+            orbit_propagator=OrbitPropagator(numeric_backend="python", acceleration_mode="off"),
+            attitude_numeric_backend="python",
             orbit_substep_s=1.0,
             attitude_substep_s=0.2,
             acceleration_mode="off",
@@ -368,8 +374,21 @@ class TestAttitudeDisturbances(unittest.TestCase):
             acceleration_mode="auto",
         )
 
-        expected = python_dynamics.step(state.copy(), Command.zero(), env=env, dt_s=1.0)
-        actual = compiled_dynamics.step(state.copy(), Command.zero(), env=env, dt_s=1.0)
+        with (
+            patch.object(
+                DisturbanceTorqueModel, "total_torque_body_nm",
+                autospec=True, side_effect=DisturbanceTorqueModel.total_torque_body_nm,
+            ) as scalar,
+            patch.object(
+                rust_attitude_backend, "propagate_builtin_disturbances",
+                wraps=rust_attitude_backend.propagate_builtin_disturbances,
+            ) as native,
+        ):
+            expected = python_dynamics.step(state.copy(), Command.zero(), env=env, dt_s=1.0)
+            self.assertEqual(scalar.call_count, 5)
+            native.assert_not_called()
+            actual = compiled_dynamics.step(state.copy(), Command.zero(), env=env, dt_s=1.0)
+            native.assert_called_once()
 
         np.testing.assert_allclose(actual.attitude_quat_bn, expected.attitude_quat_bn, rtol=1e-12, atol=1e-12)
         np.testing.assert_allclose(

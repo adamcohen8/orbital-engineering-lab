@@ -24,7 +24,7 @@ def _extension():
     except ImportError as exc:  # pragma: no cover - depends on optional wheel
         raise RuntimeError(
             "Rust relative backend requested but oel_rust_orbit is unavailable; "
-            "install the optional oel_rust_orbit wheel first"
+            "install the compatible oel_rust_orbit wheel first"
         ) from exc
 
 
@@ -52,26 +52,42 @@ def try_covariance_orbit_trials(
     return np.frombuffer(raw, dtype="<f8").copy().reshape(6, 12)
 
 
+def _orbit_trial_plan(propagator):
+    """Resolve the optional native kernel only for unmodified RK4 dynamics."""
+    from sim.dynamics.orbit.propagator import _uses_builtin_rk4, j2_plugin, j3_plugin, j4_plugin
+
+    if not _uses_builtin_rk4(propagator) or propagator.state_frame != "eci":
+        return None
+    codes = ((j2_plugin, 2), (j3_plugin, 3), (j4_plugin, 4))
+    force_codes = []
+    for plugin in propagator.plugins:
+        for known, code in codes:
+            if plugin is known:
+                force_codes.append(code)
+                break
+        else:
+            return None
+    function = getattr(_extension(), "orbit_trial_batch_bytes", None)
+    return None if function is None else (function, force_codes)
+
+
+def _can_batch_orbit_trials(propagator) -> bool:
+    return _orbit_trial_plan(propagator) is not None
+
+
 def try_orbit_trial_batch(propagator, states, widths_s, context, command=None):
     """Batch eligible native RK4 flows; unsupported owners keep their scalar path."""
-    from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin, j3_plugin, j4_plugin
-
-    codes = {j2_plugin: 2, j3_plugin: 3, j4_plugin: 4}
-    if (type(propagator) is not OrbitPropagator or propagator.numeric_backend != "rust"
-            or propagator.integrator != "rk4" or propagator.model != "two_body"
-            or propagator.state_frame != "eci"
-            or any(not any(plugin is known for known in codes) for plugin in propagator.plugins)):
+    plan = _orbit_trial_plan(propagator)
+    if plan is None:
         return None
-    function = getattr(_extension(), "orbit_trial_batch_bytes", None)
-    if function is None:
-        return None
+    function, codes = plan
     values = np.asarray(states, dtype="<f8")
     if values.ndim != 2 or values.shape[1] != 6:
         raise ValueError("orbit trial states must have shape (N, 6)")
     widths = np.asarray(widths_s, dtype="<f8").reshape(-1)
     acceleration = np.zeros(3) if command is None else np.asarray(command, dtype=float).reshape(3)
     raw = function(values.tobytes(), widths.tobytes(), float(context.mu_km3_s2),
-                   [codes[plugin] for plugin in propagator.plugins], acceleration.tolist())
+                   codes, acceleration.tolist())
     propagator.last_numeric_path = "rust_native_orbit_trial_batch"
     return np.frombuffer(raw, dtype="<f8").copy().reshape(values.shape)
 
@@ -210,6 +226,26 @@ def th_finite_difference_transition_matrix(
         ),
         "TH finite-difference STM",
     )
+
+
+def try_direct_relative_stms(
+    model: str,
+    epochs_s: np.ndarray,
+    chief_state_eci_km_s: np.ndarray,
+    *,
+    mu_km3_s2: float,
+    max_step_s: float,
+) -> np.ndarray | None:
+    """Direct TH or YA matrices in ascending epoch order, if available."""
+    function = getattr(_extension(), "relative_direct_stms_bytes", None)
+    if function is None:
+        return None
+    epochs = np.asarray(epochs_s, dtype="<f8").reshape(-1)
+    raw = function(
+        model, epochs.tobytes(), _state(chief_state_eci_km_s, "chief_state_eci_km_s"),
+        float(mu_km3_s2), float(max_step_s),
+    )
+    return np.frombuffer(raw, dtype="<f8").reshape(epochs.size, 6, 6)
 
 
 def th_variational_propagate_relative_state_and_stm(

@@ -9,7 +9,10 @@ model during refinement.
 from __future__ import annotations
 
 import math
+import weakref
+from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any, Sequence
 
 import numpy as np
@@ -113,14 +116,51 @@ class StateHistory:
             raise ConjunctionGeometryError(
                 "Incoming state-history velocities must have shape (sample_count, 3) and contain only finite values."
             )
-        return cls(
+        history = cls(
             times_s=tuple(float(value) for value in times),
             states_eci_km_km_s=tuple(tuple(float(value) for value in row) for row in values),
             incoming_velocities_eci_km_s=tuple(tuple(float(value) for value in row) for row in incoming),
         )
+        if cls is StateHistory and len(history.times_s) > 2:
+            _register_factory_history(history)
+        return history
 
     def arrays(self) -> tuple[np.ndarray, np.ndarray]:
         return np.asarray(self.times_s, dtype=float), np.asarray(self.states_eci_km_km_s, dtype=float)
+
+
+# Only from_arrays guarantees sorted epochs and rectangular data. Avoid
+# hashing whole histories or transferring trust via equality, copy or pickle.
+# The three tuples contain only tuples and floats, so holding their identities
+# cannot retain the history. Drop the entry with its weakly referenced owner.
+_FACTORY_HISTORIES: dict[int, tuple[weakref.ReferenceType[StateHistory], tuple, tuple, tuple]] = {}
+
+
+def _register_factory_history(history: StateHistory) -> None:
+    # np.asarray can alias a caller's array during conversion of the other
+    # inputs. Verify the bracket assumptions on the final immutable rows.
+    times = history.times_s
+    if not (
+        len(times) == len(history.states_eci_km_km_s) == len(history.incoming_velocities_eci_km_s)
+        and math.isfinite(times[0]) and math.isfinite(times[-1])
+        and all(a < b for a, b in pairwise(times))
+        and all(len(row) == 6 for row in history.states_eci_km_km_s)
+        and all(len(row) == 3 for row in history.incoming_velocities_eci_km_s)
+    ):
+        return
+    key = id(history)
+
+    def discard(reference: weakref.ReferenceType[StateHistory]) -> None:
+        current = _FACTORY_HISTORIES.get(key)
+        if current is not None and current[0] is reference:
+            _FACTORY_HISTORIES.pop(key, None)
+
+    _FACTORY_HISTORIES[key] = (
+        weakref.ref(history, discard),
+        times,
+        history.states_eci_km_km_s,
+        history.incoming_velocities_eci_km_s,
+    )
 
 
 def _hermite_state(left: np.ndarray, right: np.ndarray, dt_s: float, fraction: float) -> np.ndarray:
@@ -143,6 +183,30 @@ def interpolate_history(history: StateHistory, time_s: float, *, side: str = "ri
     and the default ``side='right'`` returns the post-impulse state.
     """
 
+    entry = _FACTORY_HISTORIES.get(id(history))
+    if (
+        entry is not None
+        and entry[0]() is history
+        and type(history) is StateHistory
+        # Custom coercion, hashing or comparisons may change history fields
+        # after the full path takes its snapshots. Preserve that call order.
+        and (type(time_s) is float or type(time_s) is int or type(time_s) is np.float64)
+        and type(side) is str
+        and entry[1] is history.times_s
+        and entry[2] is history.states_eci_km_km_s
+        and entry[3] is history.incoming_velocities_eci_km_s
+    ):
+        # Keep the bracketing rows on the same local indices, including
+        # incoming velocities. Out-of-range queries retain the nearest end
+        # so the prepared implementation still handles all query errors.
+        time_s = float(time_s)
+        upper = bisect_left(history.times_s, time_s)
+        start = max(0, min(upper - 1, len(history.times_s) - 2))
+        history = StateHistory(
+            history.times_s[start:start + 2],
+            history.states_eci_km_km_s[start:start + 2],
+            history.incoming_velocities_eci_km_s[start:start + 2],
+        )
     times, states = history.arrays()
     return _interpolate_prepared(history, times, states, time_s, side=side)
 
@@ -168,52 +232,81 @@ def _interpolate_prepared(history: StateHistory, times: np.ndarray, states: np.n
     return _interpolate_interval(history, states, index, fraction)
 
 
-def _stationary_fractions(left_relative: np.ndarray, right_relative: np.ndarray, dt_s: float) -> list[float]:
-    """Return every real stationary point of squared separation in [0, 1]."""
+def _stationary_fractions_and_trends(
+    left_relative: np.ndarray, right_relative: np.ndarray, dt_s: float
+) -> tuple[list[float], list[int]]:
+    """Return distinct candidates and the sign of the range change between each pair."""
 
-    position_left = left_relative[:3]
-    velocity_left = left_relative[3:]
-    position_right = right_relative[:3]
-    velocity_right = right_relative[3:]
-    # Squaring the cubic coefficients can overflow even when every supplied
-    # state component is finite.  The stationary roots are invariant under a
-    # common scale of the relative position polynomial, so normalize before
-    # forming the derivative convolution.
-    scaled_velocity_left = dt_s * velocity_left
-    scaled_velocity_right = dt_s * velocity_right
-    coefficient_scale = float(
-        np.max(np.abs(np.vstack((position_left, scaled_velocity_left, position_right, scaled_velocity_right))))
-    )
-    if not math.isfinite(coefficient_scale):
+    # A companion matrix can split a multiple root into a spurious interior
+    # minimum and complex roots. Isolate roots by the signs of the degree-five
+    # Bernstein coefficients instead. Binary64 inputs share a power-of-two
+    # denominator, so a common integer scale preserves exact zero coefficients
+    # (including repeated roots at impulses) and avoids squaring large floats.
+    values = (*left_relative, *right_relative)
+    if not all(math.isfinite(value) for value in values) or not all(
+        math.isfinite(dt_s * float(v)) for v in (*left_relative[3:], *right_relative[3:])
+    ):
         raise ConjunctionGeometryError("Relative history scale overflowed during TCA refinement.")
-    if coefficient_scale == 0.0:
-        return [0.0, 1.0]
-    position_left = position_left / coefficient_scale
-    velocity_left = scaled_velocity_left / coefficient_scale
-    position_right = position_right / coefficient_scale
-    velocity_right = scaled_velocity_right / coefficient_scale
-    coefficients = np.vstack(
-        (
-            position_left,
-            velocity_left,
-            -3.0 * position_left - 2.0 * velocity_left + 3.0 * position_right - velocity_right,
-            2.0 * position_left + velocity_left - 2.0 * position_right + velocity_right,
-        )
-    )
-    derivative = np.vstack((coefficients[1], 2.0 * coefficients[2], 3.0 * coefficients[3]))
-    distance_derivative = np.zeros(6, dtype=float)
+    ratios = [float(value).as_integer_ratio() for value in values]
+    scale = max(denominator for _, denominator in ratios)
+    scaled = [numerator * (scale // denominator) for numerator, denominator in ratios]
+    dt_num, dt_den = dt_s.as_integer_ratio()
+    weighted = [0] * 6
     for axis in range(3):
-        distance_derivative += np.convolve(coefficients[:, axis], derivative[:, axis])
-    # Keep root selection invariant under rescaling of the relative history.
-    scale = float(np.max(np.abs(distance_derivative)))
-    while distance_derivative.size > 1 and abs(float(distance_derivative[-1])) <= 1.0e-14 * scale:
-        distance_derivative = distance_derivative[:-1]
-    roots = np.polynomial.polynomial.polyroots(distance_derivative)
-    fractions = [0.0, 1.0]
-    for root in roots:
-        if abs(float(root.imag)) <= 1.0e-9 and -1.0e-12 <= float(root.real) <= 1.0 + 1.0e-12:
-            fractions.append(min(max(float(root.real), 0.0), 1.0))
-    return sorted({round(value, 15) for value in fractions})
+        p0, p1 = scaled[axis] * dt_den, scaled[axis + 6] * dt_den
+        w0, w1 = scaled[axis + 3] * dt_num, scaled[axis + 9] * dt_num
+        # Hermite position and its fraction derivative, with the Bernstein
+        # binomial weights included. Their dot product is half d|r|²/du.
+        position = (p0, 3 * p0 + w0, 3 * p1 - w1, p1)
+        middle = 6 * (p1 - p0) - 2 * (w0 + w1)
+        for i, p in enumerate(position):
+            weighted[i] += p * w0
+            weighted[i + 1] += p * middle
+            weighted[i + 2] += p * w1
+    # Positive rescaling preserves signs. Every Bernstein basis function
+    # is positive in the open interval, so the first subdivision test also
+    # determines the trend here, including the identically zero polynomial.
+    if min(weighted) >= 0:
+        return [0.0, 1.0], [int(any(weighted))]
+    if max(weighted) <= 0:
+        return [0.0, 1.0], [-1]
+    # Remove the quintic weights, multiplying everything by ten to stay integral.
+    controls = [c * weight for c, weight in zip(weighted, (10, 2, 1, 1, 2, 10), strict=True)]
+    fractions = {0.0, 1.0}
+    pending = [(0.0, 1.0, controls)]
+    while pending:
+        lo, hi, row = pending.pop()
+        if min(row) >= 0 or max(row) <= 0:
+            # Strictly one sign in the open interval, or constant separation.
+            continue
+        mid = (lo + hi) / 2
+        if mid in (lo, hi) or round(lo, 15) == round(hi, 15):
+            fractions.add(round(mid, 15))
+            continue
+        # Midpoint de Casteljau subdivision. Each row of pairwise sums omits
+        # a division by two; shifts put both children on the same integer scale.
+        # The polynomial is always degree at most five. Keep the triangle
+        # in locals rather than allocating and slicing a list at each level.
+        a, b, c, d, e, f = row
+        a1, b1, c1, d1, e1 = a + b, b + c, c + d, d + e, e + f
+        a2, b2, c2, d2 = a1 + b1, b1 + c1, c1 + d1, d1 + e1
+        a3, b3, c3 = a2 + b2, b2 + c2, c2 + d2
+        a4, b4 = a3 + b3, b3 + c3
+        center = a4 + b4
+        if center == 0:
+            fractions.add(round(mid, 15))
+        pending.append((lo, mid, [a << 5, a1 << 4, a2 << 3, a3 << 2, a4 << 1, center]))
+        pending.append((mid, hi, [center, b4 << 1, c3 << 2, d2 << 3, e1 << 4, f << 5]))
+    # Between adjacent roots the derivative has constant sign. Evaluate it
+    # at the midpoint using the original weighted coefficients, retaining
+    # the sign even if both endpoint norms round to exactly the same value.
+    ordered = sorted(fractions)
+    trends = []
+    for lo, hi in zip(ordered[:-1], ordered[1:], strict=True):
+        n, d = ((lo + hi) / 2).as_integer_ratio()
+        slope = sum(c * n**i * (d - n)**(5 - i) for i, c in enumerate(weighted))
+        trends.append((slope > 0) - (slope < 0))
+    return ordered, trends
 
 
 def refine_time_of_closest_approach(primary: StateHistory, secondary: StateHistory, *,
@@ -255,6 +348,7 @@ def refine_time_of_closest_approach(primary: StateHistory, secondary: StateHisto
     cases = []
     candidates: list[tuple[float, float, bool, int, int, str]] = []
     evaluations = 0
+    nonminima: set[float] = set()
     for index, (left, right) in enumerate(zip(breakpoints[:-1], breakpoints[1:], strict=True)):
         duration = float(right - left)
         if backend == "rust":
@@ -266,9 +360,26 @@ def refine_time_of_closest_approach(primary: StateHistory, secondary: StateHisto
             secondary_right = _interpolate_prepared(secondary, secondary_times, secondary_states, float(right), side="left")
             relative_left = primary_left - secondary_left
             relative_right = primary_right - secondary_right
-        fractions = _stationary_fractions(relative_left, relative_right, duration)
-        for fraction in fractions:
-            time_s = float(left) + fraction * duration
+        fractions, trends = _stationary_fractions_and_trends(relative_left, relative_right, duration)
+        previous_time = float(left)
+        for k, fraction in enumerate(fractions):
+            # Reconstructing the right endpoint as left + (right - left)
+            # can move it inside or outside the search window by one ulp.
+            # Preserve exact knots, including the side and state for a
+            # stationary root that rounds onto an endpoint.
+            time_s = float(right) if fraction == 1.0 else float(left) + fraction * duration
+            if time_s <= left:
+                time_s, fraction = float(left), 0.0
+            elif time_s >= right:
+                time_s, fraction = float(right), 1.0
+            # Mark both copies of a shared knot by epoch. If consecutive
+            # candidates collapse to one representable time, keep that time.
+            if previous_time < time_s:
+                if trends[k - 1] < 0:
+                    nonminima.add(previous_time)
+                elif trends[k - 1] > 0:
+                    nonminima.add(time_s)
+            previous_time = time_s
             evaluations += 1
             # A breakpoint has two physically meaningful velocity states.  The
             # left endpoint is post-impulse (the right side of the preceding
@@ -288,7 +399,9 @@ def refine_time_of_closest_approach(primary: StateHistory, secondary: StateHisto
         for relative, descriptor in zip(hermite_batch(cases), pending, strict=True):
             candidates.append((_stable_norm3(relative[:3]), *descriptor))
     distance, time_s, boundary, interval_index, stationary_roots, winner_side = min(
-        candidates, key=lambda item: item[0]
+        # A signed descent toward a neighbor rules out a minimum even if
+        # Hermite evaluation rounds its range below the true minimum.
+        candidates, key=lambda item: (item[1] in nonminima, item[0])
     )
     primary_state = _interpolate_prepared(
         primary, primary_times, primary_states, time_s, side=winner_side

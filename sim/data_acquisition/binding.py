@@ -96,6 +96,13 @@ def verify_bindings(config, *, path_policy=None):
         field = entry["field"]
         expected = field_value(config, field)
         if field in FILE_FIELDS:
+            # The engine flattens atmosphere_env with top-level values winning.
+            # Recheck the effective path even if the nested field is unchanged.
+            if field.startswith("simulator.environment.atmosphere_env."):
+                key = field.rsplit(".", 1)[1]
+                effective = config["simulator"]["environment"].get(key, expected)
+                if str(effective) != entry["path"]:
+                    raise AcquisitionError("BINDING_CHANGED", "Top-level environment overrides the bound weather path.")
             if str(expected) != entry["path"]:
                 raise AcquisitionError("BINDING_CHANGED", "Bound file path changed.")
         elif isinstance(field, str) and field.startswith("objects.") and field.endswith(".initial_state.ogp_mean_elements"):

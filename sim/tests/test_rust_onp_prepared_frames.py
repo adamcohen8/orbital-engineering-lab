@@ -141,6 +141,49 @@ def test_prepared_frame_rejects_dat_crossing(native_context, eop_path):
         prepared.rotation(86400.)
 
 
+def test_prepared_and_native_stage_reject_rounded_dat_knots(native_context, eop_path):
+    from sim.dynamics.orbit.propagator import spherical_harmonics_plugin
+    from sim.dynamics.orbit.rust_force_plan import make_plan
+    from sim.dynamics.orbit.spherical_harmonics import SphericalHarmonicTerm
+
+    eop_path.write_text(eop_path.read_text().replace("0 0 37\n", "0 0 36\n", 1))
+    state = np.array([7000., 300., 900., 0.1, 7.4, 0.8])
+    for start, offsets in ((2459669.5, (1e-5, 86400.0 - 1e-5, 86400.0)), (2459670.5, (-1e-7,))):
+        frame = FrameContext(model="iau76_80_eop", jd_utc_start=start, eop_path=str(eop_path))
+        prepared = PreparedFrameEvaluator(frame, native_context)
+        env = {
+            "spherical_harmonics_terms": [SphericalHarmonicTerm(2, 0, -4.84e-4, 0.0, True)],
+            "spherical_harmonics_frame_model": frame.model,
+            "spherical_harmonics_eop_path": str(eop_path),
+            "jd_utc_start": start,
+        }
+        prop = OrbitPropagator(numeric_backend="rust", plugins=[spherical_harmonics_plugin])
+        context = OrbitContext(398600.4418, 300., 1., 2.2, 1.2)
+        stage = make_plan(prop, state, 0., env, context)[5]
+        np.testing.assert_allclose(stage(0., state.tolist())[:9], prepared.rotation(0.).ravel(), atol=3e-14, rtol=0.)
+        for elapsed in offsets:
+            with pytest.raises(ValueError, match="DAT"):
+                prepared.rotation(elapsed)
+            with pytest.raises(ValueError, match="DAT"):
+                stage(elapsed, state.tolist())
+
+
+def test_analytic_native_stage_does_not_interpolate_unused_frame_dat(native_context, eop_path):
+    from sim.dynamics.orbit.propagator import third_body_sun_plugin
+    from sim.dynamics.orbit.rust_force_plan import make_plan
+
+    eop_path.write_text(eop_path.read_text().replace("0 0 37\n", "0 0 36\n", 1))
+    env = {"jd_utc_start": 2459669.5, "ephemeris_mode": "analytic_enhanced",
+           "spherical_harmonics_frame_model": "iau76_80_eop", "spherical_harmonics_eop_path": str(eop_path)}
+    state = np.array([7000., 300., 900., 0.1, 7.4, 0.8])
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[third_body_sun_plugin])
+    context = OrbitContext(398600.4418, 300., 1., 2.2, 1.2)
+    stage = make_plan(prop, state, 0., env, context)[5]
+    np.testing.assert_array_equal(stage(1e-5, state.tolist())[13:16], stage(0., state.tolist())[13:16])
+    with pytest.raises(ValueError, match="crosses a DAT"):
+        stage(86400., state.tolist())
+
+
 def test_same_stage_time_different_states_recompute_density_and_drag(native_context):
     from sim.dynamics.orbit.rust_force_plan import make_plan
 
@@ -302,3 +345,43 @@ def test_speculative_signature_binds_state_independent_inputs_and_excludes_callb
     env.pop('nrlmsise00_density_callable')
     prop.plugins.append(lambda *_: np.zeros(3))
     assert immutable_builtin_plan_signature(prop, env, ctx) is None
+
+
+def test_passive_ephemeris_signature_matches_raw_bytes_after_mutation_and_replacement():
+    import pickle
+
+    from sim.dynamics.orbit.propagator import srp_plugin, third_body_moon_plugin
+    from sim.dynamics.orbit.rust_force_plan import _table_signature, immutable_builtin_plan_signature
+
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[srp_plugin, third_body_moon_plugin])
+    ctx = OrbitContext(398600.4418, 300., 1., 2.2, 1.2)
+    env = {
+        "sun_ephemeris_time_s": np.arange(1024.),
+        "sun_ephemeris_eci_km": np.tile([149597870.7, 0., 0.], (1024, 1)),
+        "moon_ephemeris_time_s": np.arange(1024.),
+        "moon_ephemeris_eci_km": np.tile([384400., 0., 0.], (1024, 1)),
+    }
+
+    def signature():
+        result = immutable_builtin_plan_signature(prop, env, ctx)
+        assert result is not None
+        assert result[-3] == tuple(sorted((k, _table_signature(v)) for k, v in env.items()))
+        return result
+
+    original = signature()
+    assert signature() == original
+    key = "sun_ephemeris_eci_km"
+    env[key][-1, 2] = -0.0
+    changed = signature()
+    assert changed != original
+    env[key] = env[key].copy()
+    assert signature() == changed
+    env[key] = env[key][::-1]
+    assert signature() != changed
+    env[key] = env[key].copy().reshape(-1)
+    signature()
+    env[key] = env[key].view(np.uint64)
+    signature()
+    env["moon_ephemeris_time_s"][500] += 0.5
+    signature()
+    assert "_rust_table_signature_cache" not in vars(pickle.loads(pickle.dumps(prop)))

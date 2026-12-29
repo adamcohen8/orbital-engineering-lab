@@ -3,7 +3,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from sim.utils.quaternion import dcm_to_quaternion_bn, normalize_quaternion, quaternion_to_dcm_bn
+from sim.utils.quaternion import (
+    _sign_continuous_quaternion_history,
+    dcm_to_quaternion_bn,
+    normalize_quaternion,
+    quaternion_to_dcm_bn,
+    quaternion_to_dcm_bn_batch,
+)
 
 
 def _reference_quaternion_to_dcm_bn(q_bn: np.ndarray) -> np.ndarray:
@@ -83,3 +89,74 @@ def test_normalization_preserves_signed_zero_and_division_bits() -> None:
     actual = normalize_quaternion(q.reshape(2, 2))
     np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
     assert not np.shares_memory(q, actual)
+
+
+def test_native_quaternion_history_sign_continuity_matches_reference_and_copy_contract() -> None:
+    native = pytest.importorskip("oel_rust_orbit")
+    if not hasattr(native, "attitude_quaternion_history_sign_continuous_bytes"):
+        pytest.skip("quaternion history kernel unavailable")
+    history = np.array(
+        [
+            [1.0, 0.0, 0.0, 0.0],
+            [-0.99, 0.1, 0.0, 0.0],
+            [0.98, -0.2, 0.0, 0.0],
+            [-0.97, 0.25, 0.0, 0.0],
+        ],
+        dtype=float,
+    )
+    expected = _sign_continuous_quaternion_history(history, numeric_backend="python")
+    actual = _sign_continuous_quaternion_history(history, numeric_backend="rust")
+    np.testing.assert_array_equal(actual.view(np.uint64), expected.view(np.uint64))
+
+    mutable = history.copy()
+    returned = _sign_continuous_quaternion_history(mutable, copy=False, numeric_backend="rust")
+    assert returned is mutable
+    np.testing.assert_array_equal(returned.view(np.uint64), expected.view(np.uint64))
+
+
+def test_native_quaternion_dcm_batch_matches_reference_and_rejects_invalid_rows() -> None:
+    native = pytest.importorskip("oel_rust_orbit")
+    if not hasattr(native, "attitude_quaternion_to_dcm_bn_batch_bytes"):
+        pytest.skip("quaternion DCM history kernel unavailable")
+    history = np.array(
+        [[1.0, 0.0, 0.0, 0.0], [2.0, -3.0, 4.0, -5.0], [0.1, 0.2, -0.3, 0.4]],
+        dtype=float,
+    )
+    expected = quaternion_to_dcm_bn_batch(history, numeric_backend="python")
+    actual = quaternion_to_dcm_bn_batch(history, numeric_backend="rust")
+    np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-15)
+    assert actual.shape == (3, 3, 3)
+
+    for bad in (np.zeros((1, 4)), np.array([[np.nan, 0.0, 0.0, 0.0]]), np.zeros((1, 3))):
+        with pytest.raises(ValueError, match="finite|nonzero|shape"):
+            quaternion_to_dcm_bn_batch(bad, numeric_backend="rust")
+
+
+def test_native_quaternion_wire_format_and_strided_input() -> None:
+    import oel_rust_orbit as native
+
+    for kernel in (native.attitude_quaternion_history_sign_continuous_bytes,
+                   native.attitude_quaternion_to_dcm_bn_batch_bytes):
+        assert kernel(b"") == b""
+        with pytest.raises(ValueError, match="complete float64"):
+            kernel(b"x")
+        with pytest.raises(ValueError, match="multiple of four"):
+            kernel(bytes(24))
+
+    rows = np.arange(32, dtype=">f8").reshape(4, 8)[:, ::2]
+    actual = quaternion_to_dcm_bn_batch(rows)
+    assert actual.flags.writeable
+    np.testing.assert_allclose(
+        actual, quaternion_to_dcm_bn_batch(rows, numeric_backend="python"), rtol=0, atol=2e-15
+    )
+
+
+def test_quaternion_sequence_and_buffer_exports_share_the_same_kernel() -> None:
+    import oel_rust_orbit as native
+
+    rows = np.array([1., 0., 0., 0., -1., 0., 0., 0.], dtype="<f8")
+    for name in ("attitude_quaternion_history_sign_continuous", "attitude_quaternion_to_dcm_bn_batch"):
+        sequence = getattr(native, name)(rows.tolist())
+        packed = getattr(native, name + "_bytes")(rows.tobytes())
+        assert isinstance(sequence, list)
+        assert np.asarray(sequence, dtype="<f8").tobytes() == packed

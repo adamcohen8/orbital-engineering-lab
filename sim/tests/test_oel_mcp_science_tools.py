@@ -61,6 +61,48 @@ def test_observation_treatment_comparison_uses_authorized_paths(tmp_path: Path) 
     assert comparison["treatment_comparison"]["uncertainty"]["changed"]
 
 
+def test_residual_stream_validation_and_mcp_limits(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    from integrations.oel_mcp import science_tools
+
+    root = tmp_path / "authorized"
+    root.mkdir()
+    harness = _ScienceHarness(root)
+    manifest = root / "fit.json"
+    payload = {"schema": "oel.observation_treatment.v1", "source": "fit", "id_namespace": "test"}
+
+    def compare(*files):
+        manifest.write_text(json.dumps({**payload, "residual_csv": files}), encoding="utf-8")
+        return harness._compare_observation_treatments(
+            SCIENCE_TOOL_CONTRACTS[2], {"left_path": str(manifest), "right_path": str(manifest)}
+        )["comparison"]
+
+    header = "observation_id,partition,position_sigma_km"
+    fit = root / "fit.csv"
+    for content, error in [
+        (f"{header},position_sigma_km\na,fit,42,0.05\n", "Duplicate"),
+        (f"{header}\na,fit,0.05,42\n", "column count"),
+        (f"{header}\na,fit,0.05\nb\n", "column count"),
+        (f'{header}\na,fit,"0.05', "Invalid residual CSV"),
+        (f"{header}\na,fit,NaN\n", "must be finite"),
+    ]:
+        fit.write_text(content, encoding="utf-8")
+        with pytest.raises(ValueError, match=error):
+            compare("fit.csv")
+
+    fit.write_text(f"{header}\na,fit,0.05\n", encoding="utf-8")
+    (root / "holdout.csv").write_text(f"{header}\nb,holdout,\n", encoding="utf-8")
+    monkeypatch.setattr(science_tools, "_MAX_TREATMENT_ROWS", 2)
+    report = compare("fit.csv", "holdout.csv")
+    assert report["left"]["reported_treatments"] == {"a": {"uncertainty": {"position_sigma_km": 0.05}}, "b": {}}
+    with pytest.raises(ValueError, match="limited to 2 rows"):
+        compare("fit.csv", "holdout.csv", "fit.csv")
+    (tmp_path / "outside.csv").write_text(f"{header}\nc,fit,1\n", encoding="utf-8")
+    with pytest.raises(PermissionError):
+        compare("../outside.csv")
+
+
 def test_zero_and_multi_revolution_lambert_are_delegated() -> None:
     harness = _ScienceHarness(Path("/tmp"))
     zero = harness._solve_lambert(
@@ -93,6 +135,52 @@ def test_zero_and_multi_revolution_lambert_are_delegated() -> None:
     assert {branch["branch"] for branch in multi["solution"]["branches"]} == {"lower_phase", "higher_phase"}
 
 
+def test_lambert_uses_the_engine_earth_default_at_the_feasibility_boundary(tmp_path: Path) -> None:
+    from sim.dynamics.orbit import solve_lambert_universal_variable, solve_multi_revolution_lambert
+
+    harness = _ScienceHarness(tmp_path)
+    contract = SCIENCE_TOOL_CONTRACTS[3]
+    endpoints = {"r1_km": [7000.0, 0.0, 0.0], "r2_km": [0.0, 7000.0, 0.0]}
+    zero = {**endpoints, "time_of_flight_s": 3600.0}
+    branch = harness._solve_lambert(contract, zero)["solution"]["branches"][0]
+    assert branch["v1_km_s"] == solve_lambert_universal_variable(**zero).v1_km_s.tolist()
+
+    multi = {**endpoints, "revolutions": 1}
+    minimum = solve_multi_revolution_lambert(**multi, time_of_flight_s=1.0).minimum_time_s
+    for offset, count in [(-1e-6, 0), (0.0, 1), (1e-6, 2)]:
+        args = {**multi, "time_of_flight_s": minimum + offset}
+        solution = harness._solve_lambert(contract, args)["solution"]
+        assert solution["minimum_time_s"] == minimum
+        assert len(solution["branches"]) == count
+
+    # An explicit alternative GM must still move the minimum.
+    override = {**multi, "time_of_flight_s": minimum, "mu_km3_s2": 398600.4418}
+    explicit = harness._solve_lambert(contract, override)["solution"]
+    assert explicit["minimum_time_s"] == solve_multi_revolution_lambert(**override).minimum_time_s
+    assert len(explicit["branches"]) == 2
+
+
+def test_multi_revolution_lambert_respects_explicit_python_backend(tmp_path: Path, monkeypatch) -> None:
+    from sim import rust_lambert_backend
+
+    def unexpected_native():
+        raise AssertionError("An explicit Python request probed the native Lambert backend")
+
+    monkeypatch.setattr(rust_lambert_backend, "_extension", unexpected_native)
+    result = _ScienceHarness(tmp_path)._solve_lambert(
+        SCIENCE_TOOL_CONTRACTS[3],
+        {
+            "r1_km": [1.0, 0.0, 0.0],
+            "r2_km": [0.0, 0.8, 0.6],
+            "time_of_flight_s": 1.25 * math.tau,
+            "mu_km3_s2": 1.0,
+            "revolutions": 1,
+            "backend": "python",
+        },
+    )
+    assert [branch["branch"] for branch in result["solution"]["branches"]] == ["lower_phase", "higher_phase"]
+
+
 def test_planetary_config_summary_redacts_resource_paths(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[2]
     config_path = tmp_path / "mars.yaml"
@@ -113,6 +201,63 @@ def test_planetary_config_summary_redacts_resource_paths(tmp_path: Path) -> None
         "gravity_frame": "IAU1991_MARS",
         "atmosphere_frame": "IAU2000_MARS",
     }
+
+
+def test_planetary_apsis_budget_accounts_for_checkpoint_replays(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+    import yaml
+
+    from sim.dynamics.planetary import runtime
+    from sim.tests.test_planetary_attitude import rotating
+
+    class RuntimeRequested(Exception):
+        pass
+
+    def stop_before_propagation(*args):
+        raise RuntimeRequested
+
+    monkeypatch.setattr(runtime, "create_runtime", stop_before_propagation)
+    harness = _ScienceHarness(tmp_path)
+    config_path = tmp_path / "probe.yaml"
+
+    def request(raw, tolerance=1e-6):
+        raw["outputs"]["output_dir"] = str(tmp_path / "outputs")
+        config_path.write_text(yaml.safe_dump(raw), encoding="utf-8")
+        return harness._sample_planetary_apsis(
+            SCIENCE_TOOL_CONTRACTS[5],
+            {"config_path": str(config_path), "object_id": "probe", "kind": "apoapse",
+             "bracket_s": [119.0, 120.0], "time_tolerance_s": tolerance},
+        )
+
+    root = Path(__file__).resolve().parents[2]
+    raw = yaml.safe_load((root / "configs/mars_reference_drag.yaml").read_text(encoding="utf-8"))
+    orbit = raw["simulator"]["dynamics"]["orbit"]
+    orbit["orbit_substep_s"] = 0.001
+    # The two endpoints alone cost 239,000 substeps from the initial state.
+    with pytest.raises(ValueError, match="bounded sampling budget"):
+        request(raw)
+    orbit["orbit_substep_s"] = 0.0025
+    # Even with no bisection, the final trial takes the cost over 100,000.
+    with pytest.raises(ValueError, match="bounded sampling budget"):
+        request(raw, tolerance=1.0)
+    orbit["orbit_substep_s"] = 0.004
+    with pytest.raises(RuntimeRequested):
+        request(raw, tolerance=1.0)
+    orbit["orbit_substep_s"] = "0.05"  # Numeric strings are accepted by the loader.
+    with pytest.raises(RuntimeRequested):
+        request(raw)
+    with pytest.raises(ValueError, match="bisection iteration budget"):
+        request(raw, tolerance=5e-324)
+
+    raw = rotating(duration=120.0)
+    attitude = raw["simulator"]["dynamics"]["attitude"]
+    attitude["attitude_substep_s"] = 0.05
+    with pytest.raises(RuntimeRequested):
+        request(raw)
+    # Disturbance torques add two orbit propagations per attitude step.
+    attitude["disturbance_torques"] = {"gravity_gradient": True}
+    with pytest.raises(ValueError, match="bounded sampling budget"):
+        request(raw)
 
 
 def test_planetary_apsis_sampling_delegates_to_native_runtime(tmp_path: Path) -> None:

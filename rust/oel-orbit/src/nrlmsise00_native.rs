@@ -35,6 +35,9 @@ pub(crate) fn density(values: [f64; 16]) -> Result<f64, String> {
     {
         return Err("native NRLMSISE-00 requires finite nonnegative-altitude inputs".into());
     }
+    if values[6] <= 0.0 || values[7] <= 0.0 || values[8..].iter().any(|value| *value < 0.0) {
+        return Err("native NRLMSISE-00 requires positive solar flux and nonnegative Ap".into());
+    }
     let input = &mut NrlmsiseInput {
         year: 2000,
         doy: values[0] as i32,
@@ -50,11 +53,11 @@ pub(crate) fn density(values: [f64; 16]) -> Result<f64, String> {
     };
     let mut output = NrlmsiseOutput::default();
     gtd7d_selected(input, &NATIVE_FLAGS, &mut output);
-    let result = (output.d[5] * 1000.0).max(0.0);
+    let result = output.d[5] * 1000.0;
     if !result.is_finite() {
         return Err("native NRLMSISE-00 returned non-finite density".into());
     }
-    Ok(result)
+    Ok(result.max(0.0))
 }
 
 #[cfg(feature = "python")]

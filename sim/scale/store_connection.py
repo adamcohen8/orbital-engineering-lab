@@ -108,6 +108,19 @@ def _utc_stamp() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
 
 
+def _id_bindings(ids: tuple[str, ...]) -> tuple[str, tuple[str, ...]]:
+    """Build the contents of an IN clause and its bound arguments.
+
+    Recompute can combine three ID predicates in one statement. Keep even
+    that case below SQLite's historical 999-variable ceiling. Using a single
+    JSON array for large selections preserves global ordering, limits and
+    deduplication for pairs where both participants match.
+    """
+    if len(ids) <= 256:
+        return ", ".join("?" for _ in ids), ids
+    return "SELECT value FROM json_each(?)", (_json(ids),)
+
+
 def _json(value: Any) -> str:
     return json.dumps(value, sort_keys=True)
 

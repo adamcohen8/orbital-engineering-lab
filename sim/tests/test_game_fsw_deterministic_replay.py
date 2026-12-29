@@ -97,3 +97,26 @@ def test_live_adapter_scales_timed_firing_throttle_and_publishes_release() -> No
     assert fired_axes[config.profile.throttle_axis] == -0.8
     assert released is not None
     assert released.payload.released_actions == (config.profile.firing_action,)
+
+
+def test_aerodynamic_replay_tracks_sampled_input_and_release() -> None:
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from sim.game.training import RPOTrainingConfig, RPOTrainingTracker
+
+    config = game_stack_config(GamePilotMode.AERODYNAMIC)
+    adapter = GamePilotInputAdapter(config.profile, source_id="keyboard", boot_id="boot-wp4")
+    tracker = RPOTrainingTracker(RPOTrainingConfig(enabled=True, relative_frame="cislunar"))
+    truth = {"target": np.zeros(14), "chaser": np.zeros(14)}
+    truth["chaser"][13] = 200.0
+    for tick, pitch in enumerate((0.0, 1.0, 1.0, 0.0)):
+        state = KeyboardCommandState(pitch=pitch)
+        adapter.sample_control_interval_if_changed(state, at=clock(tick), control_interval_s=1.0)
+        state.reset_axes()
+        tracker.record(
+            SimpleNamespace(time_s=float(tick), truth=truth, applied_thrust={}),
+            control_telemetry_provider=adapter,
+        )
+    assert tracker.replay_history()["aerodynamic_control_active"].tolist() == [False, True, True, False]

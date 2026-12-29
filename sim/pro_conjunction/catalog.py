@@ -10,6 +10,7 @@ import json
 import sqlite3
 from pathlib import Path
 
+from sim.numeric_backend import normalize_numeric_backend
 from sim.pro_conjunction.assessment import assess
 from sim.pro_conjunction.contracts import digest, validate_problem
 from sim.pro_conjunction.evidence import inspect_bundle, write_bundle
@@ -84,16 +85,72 @@ def snapshot(store, candidate_id):
     }
 
 
-def assess_catalog(problem, store, candidate_id, state_bindings, ledger):
-    return _catalog_workflow(problem, store, candidate_id, state_bindings, ledger)
+def assess_catalog(
+    problem,
+    store,
+    candidate_id,
+    state_bindings,
+    ledger,
+    *,
+    numeric_backend="rust",
+    probability_numeric_backend="rust",
+):
+    return _catalog_workflow(
+        problem,
+        store,
+        candidate_id,
+        state_bindings,
+        ledger,
+        numeric_backend=numeric_backend,
+        probability_numeric_backend=probability_numeric_backend,
+    )
 
 
-def optimize_catalog(problem, trade, store, candidate_id, state_bindings, ledger):
+def optimize_catalog(
+    problem,
+    trade,
+    store,
+    candidate_id,
+    state_bindings,
+    ledger,
+    *,
+    numeric_backend="rust",
+    probability_numeric_backend="rust",
+):
     """Constrained trade bound to a complete current-state Scale snapshot."""
-    return _catalog_workflow(problem, store, candidate_id, state_bindings, ledger, trade=trade)
+    return _catalog_workflow(
+        problem,
+        store,
+        candidate_id,
+        state_bindings,
+        ledger,
+        trade=trade,
+        numeric_backend=numeric_backend,
+        probability_numeric_backend=probability_numeric_backend,
+    )
 
 
-def _catalog_workflow(problem, store, candidate_id, state_bindings, ledger, *, trade=None):
+def _catalog_workflow(
+    problem,
+    store,
+    candidate_id,
+    state_bindings,
+    ledger,
+    *,
+    trade=None,
+    numeric_backend="rust",
+    probability_numeric_backend="rust",
+):
+    numeric_backend = normalize_numeric_backend(
+        numeric_backend,
+        field_name="numeric_backend",
+        error_message="numeric_backend must be python or rust.",
+    )
+    probability_numeric_backend = normalize_numeric_backend(
+        probability_numeric_backend,
+        field_name="probability_numeric_backend",
+        error_message="probability_numeric_backend must be python or rust.",
+    )
     p = validate_problem(problem)
     before = snapshot(store, candidate_id)
     ids = {o["object_id"] for o in p["objects"]}
@@ -105,17 +162,32 @@ def _catalog_workflow(problem, store, candidate_id, state_bindings, ledger, *, t
     if not p["epoch_jd_utc"] <= c["tca_jd_utc"] <= p["epoch_jd_utc"] + p["duration_s"] / 86400:
         raise ValueError("candidate TCA outside declared assessment horizon")
     if trade is None:
-        result = assess(p)
+        result = assess(
+            p,
+            numeric_backend=numeric_backend,
+            probability_numeric_backend=probability_numeric_backend,
+        )
         operation = "assess"
     else:
         from sim.pro_conjunction.trades import optimize
 
-        result = optimize(p, trade)
+        result = optimize(
+            p,
+            trade,
+            numeric_backend=numeric_backend,
+            probability_numeric_backend=probability_numeric_backend,
+        )
         operation = "optimize"
     after = snapshot(store, candidate_id)
     if after["snapshot_sha256"] != before["snapshot_sha256"]:
         raise ValueError("Scale inputs changed during assessment; result cannot be promoted")
-    inputs = {"problem": p, "catalog": before, "candidate_id": candidate_id}
+    inputs = {
+        "problem": p,
+        "catalog": before,
+        "candidate_id": candidate_id,
+        "numeric_backend": numeric_backend,
+        "probability_numeric_backend": probability_numeric_backend,
+    }
     if trade is not None:
         inputs["trade"] = trade
     destination = Path(ledger) / digest(inputs)

@@ -7,45 +7,13 @@ import math
 import numpy as np
 
 from sim.acceleration.optional import njit_or_identity
+from sim.dynamics.orbit.eclipse import _cylindrical_shadow as _cylindrical_shadow_python
+from sim.dynamics.orbit.eclipse import _disc_separation as _disc_separation_python
+from sim.dynamics.orbit.eclipse import _finite_disc_illumination as _finite_disc_illumination_python
 
-
-@njit_or_identity(cache=True, fastmath=False)
-def _finite_disc_illumination(alpha: float, beta: float, gamma: float) -> float:
-    """Return solar-disc illumination from the apparent-disc overlap area."""
-
-    if beta <= 0.0:
-        return 1.0
-    if gamma >= alpha + beta:
-        return 1.0
-    if alpha > beta and gamma <= alpha - beta:
-        return 0.0
-    if beta > alpha and gamma <= beta - alpha:
-        return max(0.0, 1.0 - (alpha * alpha) / (beta * beta))
-    if gamma <= 0.0:
-        return 0.0 if alpha >= beta else max(0.0, 1.0 - (alpha * alpha) / (beta * beta))
-
-    denominator_earth = 2.0 * gamma * alpha
-    denominator_sun = 2.0 * gamma * beta
-    earth_argument = (gamma * gamma + alpha * alpha - beta * beta) / denominator_earth
-    sun_argument = (gamma * gamma + beta * beta - alpha * alpha) / denominator_sun
-    earth_argument = max(-1.0, min(1.0, earth_argument))
-    sun_argument = max(-1.0, min(1.0, sun_argument))
-    earth_angle = math.acos(earth_argument)
-    sun_angle = math.acos(sun_argument)
-    radicand = (
-        (-gamma + alpha + beta)
-        * (gamma + alpha - beta)
-        * (gamma - alpha + beta)
-        * (gamma + alpha + beta)
-    )
-    radicand = max(0.0, radicand)
-    overlap = (
-        alpha * alpha * earth_angle
-        + beta * beta * sun_angle
-        - 0.5 * math.sqrt(radicand)
-    )
-    illumination = 1.0 - overlap / (math.pi * beta * beta)
-    return max(0.0, min(1.0, illumination))
+_cylindrical_shadow = njit_or_identity(cache=True, fastmath=False)(_cylindrical_shadow_python)
+_disc_separation = njit_or_identity(cache=True, fastmath=False)(_disc_separation_python)
+_finite_disc_illumination = njit_or_identity(cache=True, fastmath=False)(_finite_disc_illumination_python)
 
 
 @njit_or_identity(cache=True, fastmath=False)
@@ -85,18 +53,16 @@ def srp_acceleration_kernel(
     if shadow_model != 0:
         if r_norm <= earth_radius_km:
             shadow = 0.0
-        elif shadow_model == 1 and sun_norm > 0.0:
-            along = float(np.dot(r_sc_eci_km, sun_pos_eci_km / sun_norm))
-            if along < 0.0 and r_norm2 - along * along < earth_radius_km * earth_radius_km:
-                shadow = 0.0
-        elif shadow_model != 1 and rho_norm >= r_norm:
+        elif shadow_model == 1:
+            shadow = _cylindrical_shadow(r_sc_eci_km, sun_pos_eci_km, sun_norm, earth_radius_km)
+        elif rho_norm >= r_norm:
             earth_ratio = earth_radius_km / r_norm
             sun_ratio = sun_radius_km / rho_norm
             cosine = float(-np.dot(r_sc_eci_km / r_norm, sun_dir_sc_eci))
             if cosine > 0.0 or earth_ratio**2 + sun_ratio**2 > 1.0:
                 alpha = math.asin(max(-1.0, min(1.0, earth_ratio)))
                 beta = math.asin(max(-1.0, min(1.0, sun_ratio)))
-                gamma = math.acos(max(-1.0, min(1.0, cosine)))
+                gamma = _disc_separation(r_sc_eci_km, sun_dir_sc_eci)
                 shadow = _finite_disc_illumination(alpha, beta, gamma)
 
     if mass_kg <= 0.0 or area_m2 <= 0.0 or shadow <= 0.0:

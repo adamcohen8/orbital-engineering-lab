@@ -7,7 +7,7 @@ import os
 import tempfile
 import time
 import uuid
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -219,9 +219,31 @@ class StateLock(AbstractContextManager["StateLock"]):
             if age > self.stale_after_s:
                 hint = " The lock appears stale; run `oel update recover-lock` after confirming no update process is active."
             raise RuntimeError(f"Another OEL state transaction is active: {existing}.{hint}") from exc
-        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+        created = None
+        stream = None
+        try:
+            created = os.fstat(descriptor)
+            stream = os.fdopen(descriptor, "w", encoding="utf-8", closefd=False)
             json.dump(payload, stream, sort_keys=True)
             stream.write("\n")
+            stream.close()
+            # A failed close can still release the descriptor. Never retry it.
+            closing, descriptor = descriptor, None
+            os.close(closing)
+        except BaseException:
+            # Context entry failed, so __exit__ will never run. Close our
+            # handle before unlinking, including on Windows.
+            if descriptor is not None:
+                if stream is not None:
+                    with suppress(OSError):
+                        stream.close()
+                with suppress(OSError):
+                    os.close(descriptor)
+            if created is not None and created.st_ino:
+                with suppress(OSError):
+                    if os.path.samestat(created, self.path.lstat()):
+                        self.path.unlink()
+            raise
         self._owned = True
         return self
 

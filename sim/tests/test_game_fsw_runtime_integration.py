@@ -20,13 +20,14 @@ def test_game_session_uses_stack_commands_and_physical_realization() -> None:
         command_state=KeyboardCommandState(firing=True),
         training_cfg=RPOTrainingConfig(enabled=False),
         controlled_object_id="chaser",
-        attitude_rate_deg_s=8.0,
+        attitude_rate_deg_s=17.0,
         control_mode="attitude_thrust",
         ric_reference_object_id="target",
     )
     snapshot = session.step(dt_s=0.1)
     runtime = session._engine.agents["chaser"].flight_software_runtime
     assert runtime is not None
+    assert runtime.stack.config.maximum_attitude_rate_rad_s == pytest.approx(np.deg2rad(17.0))
     assert runtime.evidence.outputs[-1].commands
     assert runtime.evidence.receipts
     assert runtime.evidence.realizations

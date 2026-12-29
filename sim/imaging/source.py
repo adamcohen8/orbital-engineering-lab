@@ -72,7 +72,7 @@ def load_source(run_dir: str | Path, object_id: str) -> ImagingSource:
             if "impulsive_maneuvers" in workspace.tables():
                 event_rows = _rows(
                     workspace,
-                    f"SELECT {', '.join(REVIEW_IMPULSE_COLUMNS)} FROM impulsive_maneuvers WHERE object_id = ? ORDER BY sample_index, maneuver_id",
+                    f"SELECT {', '.join(REVIEW_IMPULSE_COLUMNS)} FROM impulsive_maneuvers WHERE object_id = ? ORDER BY sample_index, rowid",
                     (object_id,), limit=MAX_EVENTS,
                 )
             events = tuple(TrajectoryEvent.from_review_row(row) for row in event_rows)

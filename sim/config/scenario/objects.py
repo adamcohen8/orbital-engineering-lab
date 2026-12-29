@@ -96,6 +96,20 @@ def _parse_bridge_pointer(value: Any) -> BridgePointer | None:
     )
 
 
+def _onboard_period_ns(period_s: float, path: str) -> int:
+    if period_s <= 0.0:
+        raise ValueError(f"{path} must be positive.")
+    # Match the runtime's nanosecond rounding without silently clamping a
+    # zero-tick interval to a one-nanosecond schedule.
+    scaled = period_s * 1e9
+    if not math.isfinite(scaled):
+        raise ValueError(f"{path} must be finite in nanoseconds.")
+    ticks = round(scaled)
+    if ticks < 1:
+        raise ValueError(f"{path} must round to at least one nanosecond.")
+    return ticks
+
+
 def _parse_flight_software_section(value: Any, role: str) -> FlightSoftwareSection | None:
     if value is None:
         return None
@@ -121,8 +135,9 @@ def _parse_flight_software_section(value: Any, role: str) -> FlightSoftwareSecti
     module = str(d.get("module", "") or "").strip() or None
     class_name = str(d.get("class_name", "") or "").strip() or None
     task_period = _parse_optional_float(d.get("task_period_s"), f"{path}.task_period_s")
-    if task_period is not None and task_period <= 0.0:
-        raise ValueError(f"{path}.task_period_s must be positive.")
+    # The runtime writes the task period to fsw_task_timing.execution_budget_ns.
+    if task_period is not None and _onboard_period_ns(task_period, f"{path}.task_period_s") >= 2**63:
+        raise ValueError(f"{path}.task_period_s must fit a signed 64-bit task budget in nanoseconds.")
     hardware_profile = str(d.get("hardware_profile", "") or "").strip() or None
     params = dict(d.get("params", {}) or {})
     if profile is not None:
@@ -291,8 +306,17 @@ def _parse_agent_section(
         raise ValueError(f"{role}: spacecraft resources require an ONP satellite")
     enabled = _parse_bool(d.get("enabled", resolved_default_enabled), f"{role}.enabled")
     initial_state = _parse_initial_state_section(d.get("initial_state"), role)
+    if enabled and resolved_kind == "rocket" and initial_state and "launch_lat_deg" not in initial_state:
+        raise ValueError(
+            f"{role}.initial_state requires launch_lat_deg, launch_lon_deg and launch_alt_km "
+            "for rocket initialization. Omit initial_state to use the default launch site."
+        )
     if enabled and resolved_kind != "rocket" and "launch_lat_deg" in initial_state:
         raise ValueError(f"{role}.initial_state.launch_lat_deg requires a rocket object.")
+    knowledge = dict(d.get("knowledge", {}) or {})
+    if "refresh_rate_s" in knowledge:
+        path = f"{role}.knowledge.refresh_rate_s"
+        _onboard_period_ns(_parse_float(knowledge["refresh_rate_s"], path), path)
     return AgentSection(
         object_id=resolved_object_id,
         kind=resolved_kind,
@@ -315,7 +339,7 @@ def _parse_agent_section(
         mission_objectives=[p for p in (_parse_algorithm_pointer(x) for x in objectives) if p is not None],
         force_models=[_parse_algorithm_pointer(x) for x in force_models],
         bridge=_parse_bridge_pointer(d.get("bridge")),
-        knowledge=dict(d.get("knowledge", {}) or {}),
+        knowledge=knowledge,
     )
 
 

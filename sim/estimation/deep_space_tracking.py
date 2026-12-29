@@ -1634,7 +1634,9 @@ def integrate_deep_space_doppler(
             or end_frequency <= 0.0
         ):
             raise ValueError("Invalid Doppler frequency segment")
-        if normalized and not np.isclose(normalized[-1][1], left, rtol=0.0, atol=1.0e-12):
+        # A picosecond gap or overlap changes the integrated phase at GHz
+        # carriers. Require one shared boundary for adjacent ramp segments.
+        if normalized and normalized[-1][1] != left:
             raise ValueError("Doppler frequency segments must be contiguous")
         normalized.append((left, right, frequency, rate))
     if not normalized:

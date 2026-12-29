@@ -240,12 +240,12 @@ def _request_findings(request: Mapping[str, Any]) -> list[PlanningFinding]:
     unanswered = [
         str(item["clarification_id"])
         for item in request["clarifications"]
-        if item["material"] and item["answer"] is None
+        if item["material"] and not (item["answer"] or "").strip()
     ]
     proposed = [
         str(item["choice_id"])
         for item in request["required_choices"]
-        if item["material"] and item["source"] == "agent_proposal"
+        if item["material"] and item["source"] != "user"
     ]
     if unanswered:
         findings.append(
@@ -265,7 +265,7 @@ def _request_findings(request: Mapping[str, Any]) -> list[PlanningFinding]:
                 "request.material_choice_not_user_selected",
                 "error",
                 "clarification",
-                "One or more material choices are still agent proposals rather than user selections.",
+                "One or more material choices still require user selection.",
                 ("$.request.required_choices",),
                 {"choice_ids": proposed},
                 "Present the choices to the user and record the selected value with source=user.",
@@ -388,6 +388,19 @@ def _compile_plan(
                 )
             )
         elif (
+            {"scenario_config", "validated_scenario"} & set(capability.input_kinds)
+            and not any(ref["kind"] in {"scenario_config", "validated_scenario"} for ref in operation["input_refs"])
+        ):
+            findings.append(
+                PlanningFinding(
+                    "config.input_required",
+                    "blocker",
+                    "missing_data",
+                    f"Capability {capability_id!r} requires a scenario input bound to its config_ref.",
+                    (f"$.plan.operations[{index}].input_refs",),
+                )
+            )
+        elif (
             not ({"scenario_config", "validated_scenario"} & set(capability.input_kinds))
             and operation["config_ref"] is not None
         ):
@@ -416,7 +429,7 @@ def _compile_plan(
                         "Revise the proposal using the parameter_schema published with this capability.",
                     )
                 )
-            declared_cases = _declared_cases(capability_id, operation["parameters"])
+            declared_cases = None if parameter_issues else _declared_cases(capability_id, operation["parameters"])
             if declared_cases is not None and declared_cases > int(operation["bounds"].get("max_cases", 1)):
                 findings.append(
                     PlanningFinding(
@@ -462,6 +475,23 @@ def _compile_plan(
             if source_kind is None:
                 missing_inputs.append(ref_id)
                 continue
+            if source_kind == "validated_scenario":
+                producer = output_producers.get(ref_id)
+                if (
+                    producer is None
+                    or producer[0] not in operation["depends_on"]
+                    or operation_by_id[producer[0]]["config_ref"] != operation["config_ref"]
+                ):
+                    findings.append(
+                        PlanningFinding(
+                            "config.producer_reference_mismatch",
+                            "blocker",
+                            "intent_parity",
+                            f"Validated scenario {ref_id!r} must come from a direct producer for the same config_ref.",
+                            (f"$.plan.operations[{index}].input_refs", f"$.plan.operations[{index}].config_ref"),
+                            {"ref_id": ref_id, "config_ref": operation["config_ref"]},
+                        )
+                    )
             if source_kind != declared_kind:
                 findings.append(
                     PlanningFinding(
@@ -526,7 +556,7 @@ def _compile_plan(
                     ("$.plan.transfers",),
                 )
             )
-        elif request_input["content_sha256"] != transfer["content_sha256"]:
+        elif request_input.get("content_sha256") != transfer["content_sha256"]:
             findings.append(
                 PlanningFinding(
                     "transfer.digest_mismatch",
@@ -670,7 +700,7 @@ def _config_findings(
                 )
             )
         for input_id in sorted(bound_input_ids):
-            requested_digest = request_input_by_id[input_id]["content_sha256"]
+            requested_digest = request_input_by_id[input_id].get("content_sha256")
             if requested_digest is None or requested_digest != receipt.get("source_sha256"):
                 findings.append(
                     PlanningFinding(

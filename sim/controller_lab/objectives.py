@@ -8,14 +8,14 @@ from .diagnostics import *
 from .engineering import write_minimal_reproducer, write_run_engineering_artifacts
 
 def _dedupe_metrics(metrics: list[ControllerBenchMetric]) -> tuple[ControllerBenchMetric, ...]:
-    seen: set[str] = set()
-    out: list[ControllerBenchMetric] = []
+    seen: dict[str, ControllerBenchMetric] = {}
     for metric in metrics:
-        if metric.name in seen:
-            continue
-        seen.add(metric.name)
-        out.append(metric)
-    return tuple(out)
+        if seen.setdefault(metric.name, metric) != metric:
+            raise ValueError(
+                f"Conflicting definitions for metric '{metric.name}'. "
+                "Use distinct objective or metric names."
+            )
+    return tuple(seen.values())
 
 
 def _objective_specifications(
@@ -28,6 +28,10 @@ def _objective_specifications(
     if objective.kind == "attitude_hold":
         if not objective.object_id:
             raise ValueError("attitude_hold objective requires object_id.")
+        if objective.desired_quat_bn is None and (
+            objective.max_final_attitude_error_deg is not None or objective.max_rms_attitude_error_deg is not None
+        ):
+            raise ValueError("attitude_hold attitude error limits require desired_quat_bn.")
         if objective.desired_quat_bn is not None:
             final_name = _metric_name(prefix, "final_attitude_error_deg")
             rms_name = _metric_name(prefix, "rms_attitude_error_deg")
@@ -218,6 +222,8 @@ def _objective_specifications(
                 ),
             ]
         )
+        if objective.max_time_inside_keepout_s is not None and objective.keepout_radius_km is None:
+            raise ValueError("relative_rendezvous max_time_inside_keepout_s requires keepout_radius_km.")
         if objective.keepout_radius_km is not None:
             keepout_name = _metric_name(prefix, "time_inside_keepout_s")
             metrics.append(
@@ -459,6 +465,10 @@ def _objective_specifications(
     elif objective.kind == "orbital_element_tracking":
         if not objective.object_id:
             raise ValueError("orbital_element_tracking objective requires object_id.")
+        if objective.max_semimajor_axis_error_km is not None and objective.target_semimajor_axis_km is None:
+            raise ValueError("orbital_element_tracking max_semimajor_axis_error_km requires target_semimajor_axis_km.")
+        if objective.max_eccentricity_error is not None and objective.target_eccentricity is None:
+            raise ValueError("orbital_element_tracking max_eccentricity_error requires target_eccentricity.")
         if objective.target_semimajor_axis_km is not None:
             sma_name = _metric_name(prefix, "final_semimajor_axis_error_km")
             metrics.append(

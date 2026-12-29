@@ -147,6 +147,14 @@ def poll_pygame_input(
     held_pitch = opposing_key_axis(keys, positive_key=pygame.K_w, negative_key=pygame.K_s)
     held_yaw = opposing_key_axis(keys, positive_key=pygame.K_d, negative_key=pygame.K_a)
     held_roll = opposing_key_axis(keys, positive_key=pygame.K_RIGHT, negative_key=pygame.K_LEFT)
+    # A keydown pulse bridges a tap between polls. It must not override
+    # cancellation when the opposite key was already held.
+    if keys[pygame.K_w] and keys[pygame.K_s]:
+        pulse_pitch = 0.0
+    if keys[pygame.K_d] and keys[pygame.K_a]:
+        pulse_yaw = 0.0
+    if keys[pygame.K_RIGHT] and keys[pygame.K_LEFT]:
+        pulse_roll = 0.0
     held_firing = bool(keys[pygame.K_SPACE])
     state.pitch = _combine_axis_pulse(held_pitch, pulse_pitch)
     state.yaw = in_track_input_sign * _combine_axis_pulse(held_yaw, pulse_yaw)

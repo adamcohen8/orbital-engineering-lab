@@ -55,6 +55,16 @@ def test_mixed_links_match_direct_conditioning_and_leave_one_out():
         assert result.conditional_z[i] == pytest.approx(expected)
 
 
+def test_conditional_residual_native_backend_matches_explicit_reference():
+    p = _packet()
+    native = forecast_tracking_arc(**p, numeric_backend="rust")
+    reference = forecast_tracking_arc(**p, numeric_backend="python")
+    np.testing.assert_allclose(native.conditional_z, reference.conditional_z, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(native.added_variance, reference.added_variance, rtol=0.0, atol=0.0)
+    np.testing.assert_allclose(native.forecast.correction, reference.forecast.correction, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(native.forecast.covariance, reference.forecast.covariance, rtol=1.0e-12, atol=1.0e-12)
+
+
 def test_arc_length_recovers_common_mode_and_ignores_unavailable_rows():
     p = _packet()
     p["design"][3:] = [[-1, 1], [-1, 1]]

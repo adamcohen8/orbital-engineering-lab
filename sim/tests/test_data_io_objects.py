@@ -143,6 +143,32 @@ def test_state_product_preserves_specs_and_force_assumptions(tmp_path):
     assert not (tmp_path / "run").exists()
 
 
+@pytest.mark.parametrize("format", ["stk-ephemeris", "oem-kvn"])
+def test_saved_mass_survives_external_ephemeris_import_and_sample_conversion(tmp_path, format):
+    run = make_review(tmp_path / "run")
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute("UPDATE object_state SET mass_kg=1000-time_s")
+    path = tmp_path / "history"
+    export_review(run, path, format=format)
+    selected = import_object(path, format=format, object_id="SAT", sample_index=1)
+    assert compose_object({}, selected)["objects"]["SAT"]["specs"]["mass_kg"] == 970
+    output = tmp_path / "state.opm"
+    convert(path, output, input_format=format, output_format="opm-kvn", options={"object_id": "SAT", "sample_index": 2})
+    assert float(read_data(output, format="opm-kvn").physical["MASS"]) == 940
+    single = import_object(output, format="opm-kvn")
+    assert compose_object({}, single)["objects"]["SAT"]["specs"]["mass_kg"] == 940
+
+
+def test_stk_conversion_preserves_physical_fields_in_bound_receipt(tmp_path):
+    source = tmp_path / "source.opm"
+    source.write_text((EXAMPLES / "oel_earth_eme2000_utc_v3.opm").read_text().split("COV_REF_FRAME")[0])
+    path = tmp_path / "history.e"
+    convert(source, path, input_format="opm-kvn", output_format="stk-ephemeris")
+    selected = import_object(path, format="stk-ephemeris", object_id="SAT")
+    specs = compose_object({}, selected)["objects"]["SAT"]["specs"]
+    assert specs == {"mass_kg": 1000, "drag_area_m2": 12, "cd": 2.2}
+
+
 def test_opm_properties_and_current_review_mass_survive_export_reimport(tmp_path):
     run = make_review(tmp_path / "run")
     with sqlite3.connect(run / "review/run.sqlite") as conn:
@@ -178,6 +204,29 @@ def test_explicit_source_object_id_must_match_single_object_document(selector):
 @pytest.fixture
 def orbital():
     return Trajectory("SAT", "EARTH", "EME2000", parse_time("2024-01-01T00:00:00"), [0], [[7000, 0, 0, 0, 7.5, 0]])
+
+
+@pytest.mark.parametrize(
+    "selection",
+    [("--sample-index", "1"), ("--start-epoch", "2024-01-02T00:00:00"), ("--object-id", "OTHER")],
+)
+def test_materialize_rejects_selectors_it_cannot_honor(tmp_path, orbital, selection):
+    from sim.data_io.cli import main
+
+    if selection[0] == "--object-id":
+        source = EXAMPLES / "oel_sgp4_mean_elements_v3.omm"
+        format = "omm-kvn"
+    else:
+        source = tmp_path / "trajectory.json"
+        format = "trajectory-json"
+        arc = replace(orbital, times_s=[0, 30], states=[orbital.states[0], [7000, 225, 0, 0, 7.5, 0]])
+        source.write_bytes(encode_data(arc, format=format)[0])
+    output = tmp_path / "out.yaml"
+    assert main([
+        "materialize", str(source), str(output), "--format", format, "--scenario-name", "seed",
+        "--run-output", str(tmp_path / "run"), "--duration-s", "60", "--step-s", "10", *selection,
+    ]) == 2
+    assert not output.exists()
 
 
 def test_explicit_source_object_id_can_label_unlabeled_stk_ephemeris(tmp_path, orbital):
@@ -217,6 +266,116 @@ def test_composition_preserves_features_and_requires_explicit_replacement(orbita
     assert obj["knowledge"] == before["objects"]["target"]["knowledge"]
     assert obj["initial_state"]["attitude_quat_bn"] == [1, 0, 0, 0] and "coes" not in obj["initial_state"]
     assert result["ground_stations"] == before["ground_stations"] and original == before
+
+
+@pytest.mark.parametrize("metadata", [{"physical": {"DRAG_AREA": "12"}}, {"object_specs": {"drag_area_m2": 12}}])
+def test_orbit_replacement_with_drag_only_preserves_existing_mass(orbital, metadata):
+    doc = {"objects": {"SAT": {"specs": {"mass_kg": 250}}}, "simulator": {"initial_jd_utc": 2460310.5}}
+    imported = ImportedObject(replace(orbital, metadata=metadata), "normalized")
+    result = compose_object(doc, imported, replace=True)
+    assert result["objects"]["SAT"]["specs"] == {"mass_kg": 250, "drag_area_m2": 12}
+
+
+def test_replacement_mass_cannot_be_shadowed_by_old_dry_and_fuel_mass(orbital):
+    doc = {
+        "objects": {"SAT": {"specs": {"dry_mass_kg": 200, "fuel_mass_kg": 50, "cd": 2.2}}},
+        "simulator": {"initial_jd_utc": 2460310.5},
+    }
+    imported = ImportedObject(replace(orbital, metadata={"mass_kg_by_sample": [220]}), "normalized")
+    result = compose_object(doc, imported, replace=True)
+    assert result["objects"]["SAT"]["specs"] == {"mass_kg": 220, "cd": 2.2}
+    assert doc["objects"]["SAT"]["specs"]["fuel_mass_kg"] == 50
+
+
+def test_catalog_builder_matches_ordinary_composition_including_mixed_objects():
+    from sim.data_io.catalog import from_gp_fields, read_catalog
+    from sim.scenarios import ScenarioBuilder
+
+    base = read_catalog(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")[0]
+    labels = ["first"]
+    builder = ScenarioBuilder("catalog").duration(600, dt_s=10, initial_jd_utc=base.elements.epoch_jd_utc)
+    builder.metadata(labels=labels).satellite(
+        "target", position_eci_km=[7000, 0, 0], velocity_eci_km_s=[0, 7.5, 0], specs={"labels": labels}
+    )
+    expected = builder.to_dict()
+    for index in range(6):
+        item = ImportedObject(
+            from_gp_fields(dict(base.fields, NORAD_CAT_ID=90000 + index, BSTAR=-0.0)), "gp-json"
+        )
+        expected = compose_object(expected, item)
+        assert builder.import_object(item) is builder
+        if index == 0:
+            labels.append("detached")
+        snap = builder.to_dict()
+        assert json.dumps(snap) == json.dumps(expected)
+        assert snap["metadata"]["labels"] is snap["objects"]["target"]["specs"]["labels"]
+        snap["objects"][item.object_id]["specs"]["mass_kg"] = 555
+        snap["metadata"]["object_imports"][-1]["disposition"]["omitted"].clear()
+
+    with pytest.raises(DataIOError, match="already exists"):
+        builder.import_object(item)
+    assert builder.to_dict() == expected
+    builder.import_object(item, object_id="90000", replace=True)
+    assert builder.to_dict() == compose_object(expected, item, object_id="90000", replace=True)
+
+
+def test_catalog_builder_isolates_receipts_controllers_and_shallow_copies(tmp_path):
+    from copy import copy
+
+    from sim.scenarios import ScenarioBuilder
+
+    source = tmp_path / "catalog.omm"
+    source.write_bytes((EXAMPLES / "oel_sgp4_mean_elements_v3.omm").read_bytes())
+    first = import_object(source, format="omm-kvn")
+    second = ImportedObject(first.value, "gp-json")
+    original = ScenarioBuilder("catalog").import_object(first, object_id="one")
+    other = copy(original)
+    other.import_object(second, object_id="two")
+    before = other.to_dict()
+    original.orbit_controller("one", module="example", function="control")
+    first.sources[0]["size_bytes"] += 1
+    assert original.to_dict()["metadata"]["object_imports"][0]["sources"] == list(first.sources)
+    with pytest.raises(DataIOError, match="source/resource changed"):
+        other.import_object(first, object_id="changed")
+    assert other.to_dict() == before
+
+    labels = ["first"]
+    other.orbit_controller("two", module="example", function="control", params={"labels": labels})
+    expected = compose_object(other.to_dict(), second, object_id="three")
+    other.import_object(second, object_id="three")
+    labels.append("later")
+    assert other.to_dict() == expected
+
+
+def test_catalog_builder_accepts_append_only_import_metadata():
+    from collections import deque
+
+    from sim.scenarios import ScenarioBuilder
+
+    record = import_object(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")
+    builder = ScenarioBuilder("catalog").import_object(record, object_id="one")
+    builder.metadata(object_imports=deque(maxlen=0))
+    builder.import_object(record, object_id="two")
+    doc = builder.to_dict()
+    assert list(doc["objects"]) == ["one", "two"]
+    assert not doc["metadata"]["object_imports"]
+
+
+def test_catalog_builder_preserves_composition_override(monkeypatch):
+    from sim.data_io.objects import composition
+    from sim.scenarios import ScenarioBuilder
+
+    record = import_object(EXAMPLES / "oel_sgp4_mean_elements_v3.omm", format="omm-kvn")
+    builder = ScenarioBuilder("catalog").import_object(record, object_id="one")
+
+    def overridden(*args, **kwargs):
+        doc = compose_object(*args, **kwargs)
+        doc["metadata"]["overridden"] = True
+        return doc
+
+    monkeypatch.setattr(composition, "compose_object", overridden)
+    builder.import_object(record, object_id="two")
+    assert builder.to_dict()["metadata"]["overridden"] is True
 
 
 def test_builder_import_and_epoch_mismatch(orbital):
@@ -572,3 +731,18 @@ def test_missing_destination_model_context_requires_explicit_choice(orbital):
     result = compose_object(destination, imported, object_id="new", allow_model_change=True)
     assert "environment" not in result["simulator"]
     assert result["metadata"]["object_imports"][-1]["disposition"]["model_change_explicit"] is True
+
+
+@pytest.mark.parametrize("override", ["", "  "])
+def test_attitude_attachment_resolves_inherited_propagation_method(orbital, override):
+    history = AttitudeHistory("ATT", "EME2000", "SC_BODY_1", orbital.epoch, [0], [[1, 0, 0, 0]])
+    imported = ImportedObject(history, "normalized")
+    doc = compose_object({}, ImportedObject(orbital, "normalized"))
+    doc["simulator"].setdefault("dynamics", {})["orbit"] = {"propagation_method": "general"}
+    doc["objects"]["SAT"]["propagation_method"] = override
+    with pytest.raises(DataIOError, match="OGP"):
+        compose_object(doc, imported, object_id="SAT")
+
+    doc["objects"]["SAT"]["propagation_method"] = "special"
+    attached = compose_object(doc, imported, object_id="SAT")
+    assert attached["objects"]["SAT"]["initial_state"]["attitude_quat_bn"] == [1, 0, 0, 0]

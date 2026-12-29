@@ -1,0 +1,296 @@
+{
+  "cap:onp": {
+    "title": "Earth-centered numerical propagation",
+    "aliases": ["orbit propagation", "propagated state history", "ONP", "numerical propagator", "force-model propagation", "ECI propagation"],
+    "summary": "Propagate a Cartesian Earth-centered state through the configured ONP force model and integrator. The default numerical owner is Rust when the selected native contract is available. Python retains force-plan policy, callbacks, configuration and explicit reference paths.",
+    "source": "docs/models/orbit-dynamics.md#Numerical Propagation",
+    "inputs": [
+      {"product": "eci_state", "unit": "km, km/s", "frame": "ECI", "time": "absolute epoch plus scenario seconds"},
+      {"product": "onp_force_model", "unit": "model parameters", "frame": "Earth-centered", "time": "scenario seconds"},
+      {"product": "propagation_settings", "unit": "seconds and tolerances", "frame": "n/a", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds"},
+      {"product": "propagation_receipt", "unit": "metadata", "frame": "n/a", "time": "run interval"}
+    ],
+    "requires": ["Select exactly one compatible orbital-state form.", "Validate the trusted scenario before execution.", "Use an absolute epoch when a time-dependent frame or ephemeris model is selected."],
+    "limits": ["ONP is a deterministic simulation model and does not establish flight qualification or mission-operations authority.", "Adaptive and callback paths have different native envelopes and need their declared evidence.", "A Rust symbol or declared route does not prove that a particular run used it without a matching stage receipt."],
+    "links": [
+      ["implemented_by", "py:sim.dynamics.orbit.propagator.OrbitPropagator", "sim/dynamics/orbit/propagator.py#class OrbitPropagator"],
+      ["uses", "stage:orbit.step", "sim/numeric_capabilities.py#register(\"orbit.step\""],
+      ["uses", "stage:orbit.callback", "sim/numeric_capabilities.py#register(\"orbit.callback\""],
+      ["tested_by", "test_file:sim/tests/test_coupled_satellite_stage_consistency.py", "sim/tests/test_coupled_satellite_stage_consistency.py#test_each_rk_stage_receives_matching_time_state_and_attitude"],
+      ["tested_by", "test_file:sim/tests/test_ogp_backend_accuracy.py", "sim/tests/test_ogp_backend_accuracy.py#test_archived_cases_score_backends_separately"],
+      ["exposed_through", "cli:run_simulation.py", "docs/models/orbit-dynamics.md#Numerical Propagation"]
+    ]
+  },
+  "cap:ogp": {
+    "title": "Catalog-style general perturbations propagation",
+    "aliases": ["OGP", "OGP-SGP4", "OGP-SDP4", "TLE propagation", "mean-element propagation"],
+    "summary": "Propagate TLE or mean-element products through the OEL General Propagator. OGP selects the supported near-Earth SGP4 or deep-space SDP4 regime from the element period. Continuous OGP produces TEME history; TLE initialization for a normal ONP scenario is a separate composition.",
+    "source": "sim/dynamics/orbit/ogp.py#def ogp_propagate_teme",
+    "inputs": [
+      {"product": "tle", "unit": "catalog elements", "frame": "TEME", "time": "UTC epoch", "condition": "one accepted catalog representation, alternatively supply parsed mean elements"},
+      {"product": "mean_elements", "unit": "catalog elements", "frame": "TEME", "time": "UTC epoch", "condition": "alternative to a TLE"},
+      {"product": "time_offsets", "unit": "minutes", "frame": "TEME propagation convention", "time": "relative to element epoch"}
+    ],
+    "outputs": [
+      {"product": "teme_history", "unit": "km, km/s", "frame": "TEME", "time": "element epoch plus time offsets"},
+      {"product": "ogp_propagation_receipt", "unit": "backend and regime metadata", "frame": "n/a", "time": "sample epochs"}
+    ],
+    "requires": ["Supply a valid TLE or mean-element product.", "Resolve the OGP regime from the elements rather than inventing an SDP4 input model.", "Use the current installed native interface when selecting Rust."],
+    "limits": ["OGP does not provide achieved attitude.", "Catalog freshness, covariance and operational custody are outside this atomic propagator.", "An OGP history and ONP initialization have different frames and provenance and must not be conflated."],
+    "links": [
+      ["implemented_by", "py:sim.dynamics.orbit.ogp.ogp_propagate_teme", "sim/dynamics/orbit/ogp.py#def ogp_propagate_teme"],
+      ["implemented_by", "py:sim.rust_ogp_backend.RustOGPContext", "sim/rust_ogp_backend.py#class RustOGPContext"],
+      ["consumes", "product:tle", "docs/agent-capability-routing.md#Use a TLE", "one accepted catalog representation"],
+      ["uses", "stage:ogp.standalone", "sim/numeric_capabilities.py#for distribution, key in"],
+      ["uses", "stage:ogp.batch", "sim/numeric_capabilities.py#for distribution, key in"],
+      ["tested_by", "test_file:sim/tests/test_ogp_backend_accuracy.py", "sim/tests/test_ogp_backend_accuracy.py#test_archived_cases_score_backends_separately"],
+      ["tested_by", "test_file:sim/tests/test_ogp_sensitivity_batch.py", "sim/tests/test_ogp_sensitivity_batch.py#test_mixed_native_status_axes_and_partial_final_block"],
+      ["exposed_through", "cli:run_simulation.py", "docs/agent-capability-routing.md#Continuous passive OGP-SGP4"]
+    ]
+  },
+  "cap:attitude": {
+    "title": "Attitude and rigid-body propagation",
+    "aliases": ["attitude dynamics", "quaternion propagation", "body rate", "attitude hold"],
+    "summary": "Advance scalar-first body-from-inertial quaternion and body angular-rate state, including configured rigid-body torques and the coupled Earth dynamics path. Rust owns the maintained attitude kernels when selected. Controllers and disturbance policy remain composable host components.",
+    "source": "docs/models/attitude-dynamics.md#State, Frames, And Units",
+    "inputs": [
+      {"product": "attitude_state", "unit": "unit quaternion and rad/s", "frame": "body-from-ECI quaternion, body rates", "time": "scenario seconds"},
+      {"product": "inertia_and_torque", "unit": "kg*m^2 and N*m", "frame": "body", "time": "stage time"},
+      {"product": "eci_state", "unit": "km, km/s", "frame": "ECI", "time": "stage time"}
+    ],
+    "outputs": [
+      {"product": "attitude_history", "unit": "scalar-first quaternion and rad/s", "frame": "body-from-ECI quaternion, body rates", "time": "scenario seconds"},
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds", "condition": "when coupled translation is enabled"}
+    ],
+    "requires": ["Provide a finite nonzero quaternion and body-frame inertia.", "Declare whether attitude propagation is enabled.", "Treat the bn convention as an inertial-to-body DCM convention."],
+    "limits": ["An attitude history does not imply controller, actuator or hardware qualification.", "The coupled native mechanical envelope excludes unsupported force models, bridges and resource combinations.", "OGP products do not acquire achieved attitude implicitly."],
+    "links": [
+      ["implemented_by", "py:sim.dynamics.model.OrbitalAttitudeDynamics", "sim/dynamics/model.py#class OrbitalAttitudeDynamics"],
+      ["implemented_by", "py:sim.rust_attitude_backend.propagate_attitude_exponential_map", "sim/rust_attitude_backend.py#def propagate_attitude_exponential_map"],
+      ["uses", "stage:attitude.continuity", "sim/numeric_capabilities.py#register(\"attitude.continuity\""],
+      ["uses", "stage:attitude.dcm", "sim/numeric_capabilities.py#register(\"attitude.dcm\""],
+      ["tested_by", "test_file:sim/tests/test_quaternion.py", "sim/tests/test_quaternion.py#test_native_quaternion_history_sign_continuity_matches_reference_and_copy_contract"],
+      ["tested_by", "test_file:sim/tests/test_rust_attitude_backend.py", "sim/tests/test_rust_attitude_backend.py#test_rust_exponential_map_matches_python_reference"],
+      ["exposed_through", "cli:run_simulation.py", "docs/models/attitude-dynamics.md#Coupled Propagation"]
+    ]
+  },
+  "cap:maneuver": {
+    "title": "Maneuver command and realization models",
+    "aliases": ["delta-v", "impulsive burn", "thrust-limited burn", "maneuver execution"],
+    "summary": "Represent and apply an explicitly declared impulsive or thrust-limited delta-v while preserving attitude-alignment checks, available delta-v and realized-command evidence. The maneuver model is an atomic command/realization component and does not choose a mission plan.",
+    "source": "sim/control/orbit/impulsive.py#class DeltaVManeuver",
+    "inputs": [
+      {"product": "eci_state", "unit": "km, km/s", "frame": "ECI", "time": "maneuver epoch"},
+      {"product": "delta_v_command", "unit": "km/s", "frame": "ECI or body-derived direction", "time": "maneuver epoch"},
+      {"product": "delta_v_budget", "unit": "km/s", "frame": "scalar", "time": "maneuver epoch"}
+    ],
+    "outputs": [
+      {"product": "post_maneuver_eci_state", "unit": "km, km/s", "frame": "ECI", "time": "maneuver epoch"},
+      {"product": "maneuver_result", "unit": "execution and residual metadata", "frame": "n/a", "time": "maneuver epoch"}
+    ],
+    "requires": ["Declare the maneuver frame and finite command values.", "Supply an available delta-v budget for the selected realization model.", "Request attitude alignment checks when thruster geometry is part of the study."],
+    "limits": ["An impulsive maneuver is an idealized realization and does not model detailed propulsion hardware.", "Maneuver execution does not select a targeting solution or validate a mission plan.", "Requested and realized impulses must be read from separate evidence fields."],
+    "links": [
+      ["implemented_by", "py:sim.control.orbit.impulsive.AttitudeAgnosticImpulsiveManeuverer", "sim/control/orbit/impulsive.py#class AttitudeAgnosticImpulsiveManeuverer"],
+      ["implemented_by", "py:sim.control.orbit.impulsive.ThrustLimitedDeltaVManeuver", "sim/control/orbit/impulsive.py#class ThrustLimitedDeltaVManeuver"],
+      ["tested_by", "test_file:sim/tests/test_fsw_rpo_reference.py", "sim/tests/test_fsw_rpo_reference.py#test_requested_and_realized_impulse_are_separate_review_fields"],
+      ["tested_by", "test_file:sim/tests/test_trajectory_targeting.py", "sim/tests/test_trajectory_targeting.py#test_execute_multisegment_coast_burn_coast_uses_onp_and_records_resources"],
+      ["exposed_through", "cli:run_simulation.py", "docs/agent-capability-routing.md#Rendezvous"]
+    ]
+  },
+  "cap:sequential_od": {
+    "title": "Sequential orbit determination",
+    "aliases": ["sequential OD", "EKF orbit determination", "UKF orbit determination", "RTS smoother"],
+    "summary": "Run a replayable EKF or UKF over a normalized ordered ECI observation packet and optionally produce the fixed-interval RTS smoother. The legacy six-state sequential EKF/UKF filter and its measurement, maneuver and pseudoinverse callbacks remain Python host/reference policy, while augmented dynamics and declared native update, process-noise and RTS kernels use Rust when their contracts are selected.",
+    "source": "sim/estimation/sequential_od.py#def run_sequential_orbit_od",
+    "inputs": [
+      {"product": "eci_observation_packet", "unit": "km, km/s or declared measurement units", "frame": "ECI normalized contract", "time": "strictly increasing observation epochs"},
+      {"product": "prior_eci_state_and_covariance", "unit": "km, km/s and covariance", "frame": "ECI", "time": "first observation epoch"},
+      {"product": "sequential_od_config", "unit": "probabilities, intervals and backend selectors", "frame": "n/a", "time": "observation arc"}
+    ],
+    "outputs": [
+      {"product": "filtered_eci_state_history", "unit": "km, km/s", "frame": "ECI", "time": "observation epochs"},
+      {"product": "state_covariance_history", "unit": "native state units squared", "frame": "ECI", "time": "observation epochs"},
+      {"product": "smoothed_eci_state_history", "unit": "km, km/s", "frame": "ECI", "time": "observation epochs", "condition": "when RTS smoothing is requested"}
+    ],
+    "requires": ["Supply at least three ordered observations in the normalized ECI contract.", "Declare a valid EKF or UKF configuration and prior covariance.", "Keep custom nonlinear measurement models within their supported estimator and maneuver-reset restrictions."],
+    "limits": ["An estimator result is a knowledge product and does not replace truth state or establish calibrated operational accuracy.", "The legacy six-state sequential EKF/UKF arithmetic, measurement model, maneuver decision and singular-solve callback remain Python-owned reference/policy paths; augmented dynamics have a separate Rust route.", "Measurement, dynamics and maneuver assumptions control the result and require independent review."],
+    "links": [
+      ["implemented_by", "py:sim.estimation.sequential_od.run_sequential_orbit_od", "sim/estimation/sequential_od.py#def run_sequential_orbit_od"],
+      ["uses", "stage:sequential.noise", "sim/numeric_capabilities.py#register(\"sequential.noise\""],
+      ["uses", "stage:sequential.update", "sim/numeric_capabilities.py#register(\"sequential.update\""],
+      ["uses", "stage:estimation.rts", "sim/numeric_capabilities.py#register(\"estimation.rts\"", "when fixed-interval RTS smoothing is selected"],
+      ["uses", "stage:tracking.masked", "sim/numeric_capabilities.py#register(\"tracking.masked\"", "for masked augmented state updates"],
+      ["tested_by", "test_file:sim/tests/test_sequential_od_native.py", "sim/tests/test_sequential_od_native.py#test_process_noise_native_matches_explicit_reference"],
+      ["tested_by", "test_file:sim/tests/test_receipt_od_sequential.py", "sim/tests/test_receipt_od_sequential.py#test_sequential_receipt_preserves_direct_fit_and_withholds_future_rows"],
+      ["exposed_through", "py:sim.estimation.sequential_od.run_sequential_orbit_od", "sim/estimation/sequential_od.py#def run_sequential_orbit_od"]
+    ]
+  },
+  "cap:docking": {
+    "title": "Cooperative docking dynamics",
+    "aliases": ["docking", "soft capture", "hard mate", "mated rigid body"],
+    "summary": "Advance a synchronized pair through contact, compliant capture and optional hard mate. Rust integrates the pair and mated rigid-body states. Python supplies the already-authorized contact and flight-software wrench callbacks and retains event policy.",
+    "source": "docs/models/docking.md#Scenario configuration",
+    "inputs": [
+      {"product": "docking_pair_state", "unit": "km, km/s, quaternion and rad/s", "frame": "ECI and body", "time": "scenario seconds"},
+      {"product": "docking_interface_parameters", "unit": "m, N/m, N*s/m and angular limits", "frame": "port/body", "time": "contact interval"},
+      {"product": "flight_software_wrench_callback", "unit": "N and N*m", "frame": "body", "time": "RK4 stage time"}
+    ],
+    "outputs": [
+      {"product": "docking_pair_history", "unit": "km, km/s, quaternion and rad/s", "frame": "ECI and body", "time": "scenario seconds"},
+      {"product": "docking_events", "unit": "phase and event metadata", "frame": "n/a", "time": "event epochs"},
+      {"product": "mated_rigid_body_history", "unit": "km, km/s, quaternion and rad/s", "frame": "ECI and body", "time": "scenario seconds", "condition": "after hard mate"}
+    ],
+    "requires": ["Use two enabled Earth-centered spacecraft with explicit Cartesian states and port geometry.", "Use serial RK4 with the supported docking force envelope.", "Provide contact or actuation callbacks that return finite stage wrench values."],
+    "limits": ["The ring-and-face interface is illustrative and does not represent detailed hardware, friction, flexible structures or damage.", "The supported paired integrator excludes bridges, alternate force models, resource coupling and individual API impulses.", "Contact loads and hard-mate events require convergence checks at the selected physics substep."],
+    "links": [
+      ["implemented_by", "py:sim.execution.docking.DockingStepper._stage_wrench", "sim/execution/docking.py#def _stage_wrench", "Python stage callback collects contact and commanded wrenches."],
+      ["implemented_by", "py:sim.dynamics.docking.DockingInterface.wrenches", "sim/dynamics/docking.py#def wrenches", "Current Python contact calculation. Shared numerical extensions belong in Rust."],
+      ["composes_with", "cap:fsw_template", "sim/execution/docking_fsw.py#class DockingFlightSoftware", "Optional stack must conform to the docking command and observation boundary."],
+      ["implemented_by", "py:sim.rust_docking_backend.DockingPairContext", "sim/rust_docking_backend.py#class DockingPairContext"],
+      ["implemented_by", "py:sim.rust_docking_backend.DockingMatedContext", "sim/rust_docking_backend.py#class DockingMatedContext"],
+      ["incompatible_with", "cap:spacecraft_resources", "docs/models/docking.md#attitude disturbances, spacecraft resources", "The paired integrator excludes simultaneous spacecraft resource coupling."],
+      ["incompatible_with", "cap:thermal", "docs/models/docking.md#attitude disturbances, spacecraft resources", "The paired integrator excludes simultaneous thermal resource coupling."],
+      ["incompatible_with", "cap:maneuver", "docs/models/docking.md#individual API impulses are outside", "Individual API impulses during paired integration are unsupported. Commanded docking uses the wrench interface."],
+      ["uses", "stage:docking.pair", "sim/numeric_capabilities.py#register(\"docking.pair\""],
+      ["uses", "stage:docking.mated", "sim/numeric_capabilities.py#register(\"docking.mated\""],
+      ["uses", "stage:docking.lock", "sim/numeric_capabilities.py#register(\"docking.lock\""],
+      ["tested_by", "test_file:sim/tests/test_docking.py", "sim/tests/test_docking.py#test_native_pair_and_mated_composite_match_reference"],
+      ["tested_by", "test_file:sim/tests/test_docking.py", "sim/tests/test_docking.py#test_impact_and_hard_mate_converge_when_step_is_halved"],
+      ["exposed_through", "config:examples/configs/public_docking_mate.yaml", "docs/models/docking.md#Run the examples"]
+    ]
+  },
+  "cap:fsw_template": {
+    "title": "Editable flight-software authoring boundary",
+    "aliases": ["FSW template", "flight software starter", "ADCS starter", "RPO starter", "custom stack"],
+    "summary": "Create and exercise an editable flight-software candidate against OEL's typed boundary. Python templates are intentionally editable orchestration and command policy. They do not determine the language or ownership of the numerical engine that executes the scenario.",
+    "source": "docs/fsw-authoring.md#What Is Public",
+    "inputs": [
+      {"product": "fsw_candidate_manifest", "unit": "candidate schema fields", "frame": "n/a", "time": "candidate revision"},
+      {"product": "typed_fsw_boundary_inputs", "unit": "declared sensor and navigation packets", "frame": "declared interface frames", "time": "task ticks"},
+      {"product": "smoke_scenario", "unit": "validated YAML", "frame": "scenario-declared", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "typed_commands", "unit": "SI values and declared command units", "frame": "native command frame", "time": "task ticks"},
+      {"product": "authoring_receipt", "unit": "identity, validation and test metadata", "frame": "n/a", "time": "candidate revision"},
+      {"product": "smoke_run_evidence", "unit": "OEL review artifacts", "frame": "scenario-declared", "time": "scenario seconds", "condition": "when smoke is run"}
+    ],
+    "requires": ["Inspect unfamiliar candidate material before importing it.", "Use explicit source trust for validation and execution.", "Keep candidate code on the typed boundary and out of simulator-owned truth and propagation internals."],
+    "limits": ["A passing component test or smoke is not flight qualification, certification, hardware readiness or operational approval.", "The public authoring kit does not perform Controller Bench comparison or tuning.", "The template language does not imply that OEL numerical calculations run in that language."],
+    "links": [
+      ["implemented_by", "py:sim.fsw_authoring.scaffold.scaffold_candidate", "sim/fsw_authoring/scaffold.py#def scaffold_candidate"],
+      ["implemented_by", "py:sim.fsw_authoring.services.describe_capabilities", "sim/fsw_authoring/services.py#def describe_capabilities"],
+      ["tested_by", "test_file:sim/tests/test_fsw_authoring.py", "sim/tests/test_fsw_authoring.py#test_public_scaffold_is_safely_inspectable_and_content_bound"],
+      ["tested_by", "test_file:sim/tests/test_fsw_authoring.py", "sim/tests/test_fsw_authoring.py#test_public_authoring_rejects_simulator_truth_imports_without_importing_candidate"],
+      ["exposed_through", "cli:oel fsw", "docs/fsw-authoring.md#First Candidate"]
+    ]
+  },
+  "cap:trajectory_targeting": {
+    "title": "Bounded event-driven trajectory targeting",
+    "aliases": ["trajectory targeting", "apsis target", "two-burn transfer", "Lambert targeting", "single shooting"],
+    "summary": "Solve a bounded deterministic coast and impulsive-burn targeting problem against declared terminal state or event constraints, then independently repropagate accepted solutions through ONP. The agent composes target problems and constraints; the targeter does not provide a general optimizer or mission plan.",
+    "source": "docs/trajectory-targeting.md#Event-Driven Trajectory Targeting",
+    "inputs": [
+      {"product": "eci_initial_state", "unit": "km, km/s", "frame": "Earth-centered ECI", "time": "initial epoch"},
+      {"product": "burn_and_coast_segments", "unit": "m/s and seconds", "frame": "ECI or RIC for burns", "time": "ordered event times"},
+      {"product": "terminal_constraints", "unit": "declared metric tolerances", "frame": "ECI state or event metric", "time": "terminal event"}
+    ],
+    "outputs": [
+      {"product": "targeted_trajectory", "unit": "km, km/s and m/s", "frame": "ECI with declared RIC burn conversion", "time": "segment and event epochs"},
+      {"product": "targeting_evidence", "unit": "iterations, residuals and repropagation status", "frame": "n/a", "time": "solve and verification epochs"}
+    ],
+    "requires": ["Provide a bounded problem with enough independent constraints for its decision variables.", "Declare the burn frame, coast termination and event tolerances.", "Use Rust targeting only inside its supported fixed-step envelope and retain the independent ONP repropagation."],
+    "limits": ["This is a transparent bounded single-shooting primitive, not a general optimizer or operational maneuver planner.", "Rust does not automatically fall back for unsupported direct adaptive targeting selections.", "A converged target is a model result and needs separate validation for mission claims."],
+    "links": [
+      ["implemented_by", "py:sim.trajectory_targeting.scalar.solve_scalar_target", "sim/trajectory_targeting/scalar.py#def solve_scalar_target"],
+      ["implemented_by", "py:sim.trajectory_targeting.two_burn.target_two_burn", "sim/trajectory_targeting/two_burn.py#def target_two_burn"],
+      ["uses", "stage:targeting.adaptive", "sim/numeric_capabilities.py#register(\"targeting.adaptive\""],
+      ["uses", "stage:targeting.history", "sim/numeric_capabilities.py#register(\"targeting.history\""],
+      ["uses", "stage:targeting.multirevolution", "sim/numeric_capabilities.py#register(\"targeting.multirevolution\"", "when a multi-revolution Lambert solve is selected"],
+      ["tested_by", "test_file:sim/tests/test_trajectory_targeting.py", "sim/tests/test_trajectory_targeting.py#test_single_shooting_recovers_analytic_hohmann_departure_burn"],
+      ["tested_by", "test_file:sim/tests/test_trajectory_targeting.py", "sim/tests/test_trajectory_targeting.py#test_rust_adaptive_event_bracketing_matches_python"],
+      ["exposed_through", "cli:python -m sim.trajectory_targeting", "sim/trajectory_targeting/__main__.py#def main"]
+    ]
+  },
+  "cap:tracking_observations": {
+    "title": "Synthetic tracking observation generation",
+    "aliases": ["tracking measurements", "sensor observations", "ground measurements", "optical observations"],
+    "summary": "Generate or normalize typed tracking observations from a declared state, sensor geometry and uncertainty model. Measurement kernels may run natively, while sensor semantics, timing, frame normalization and estimator policy remain separate composable concerns.",
+    "source": "docs/models/sensors-and-measurements.md#Core Models And Units",
+    "inputs": [
+      {"product": "eci_state", "unit": "km, km/s", "frame": "ECI", "time": "observation epoch"},
+      {"product": "sensor_model", "unit": "declared angles, range and noise parameters", "frame": "sensor and station frames", "time": "observation epoch"},
+      {"product": "measurement_clock", "unit": "seconds and optional latency", "frame": "declared time scale", "time": "observation epoch"}
+    ],
+    "outputs": [
+      {"product": "normalized_observation_packet", "unit": "declared measurement units", "frame": "normalized contract frame", "time": "observation epochs"},
+      {"product": "measurement_jacobians", "unit": "measurement units per state unit", "frame": "declared model frame", "time": "observation epochs", "condition": "when a Jacobian is requested"}
+    ],
+    "requires": ["Declare measurement semantics, station/object identity, clock and uncertainty.", "Normalize frames before passing observations to an estimator.", "Use the applicable native measurement contract only when its symbols and tests are available."],
+    "limits": ["Synthetic measurements do not establish real-sensor calibration or tracking accuracy.", "An observation packet is not an orbit estimate or a flight navigation solution.", "Clock agreement and measurement-kernel parity do not establish end-to-end OD validity."],
+    "links": [
+      ["implemented_by", "py:sim.estimation.ground_station_od.predict_ground_station_measurement", "sim/estimation/ground_station_od.py#def predict_ground_station_measurement"],
+      ["implemented_by", "py:sim.optical_tracking.adapt_optical_ra_dec_observations", "sim/optical_tracking.py#def adapt_optical_ra_dec_observations"],
+      ["uses", "stage:tracking.optical", "sim/numeric_capabilities.py#register(\"tracking.optical\"", "for native optical RA/Dec batches"],
+      ["uses", "stage:tracking.joint_whitening", "sim/numeric_capabilities.py#register(\"tracking.joint_whitening\"", "for variable-row whitening"],
+      ["tested_by", "test_file:sim/tests/test_rust_tracking_backend.py", "sim/tests/test_rust_tracking_backend.py#test_rust_owner_tracking_preserves_seeded_detection_noise_and_belief"],
+      ["tested_by", "test_file:sim/tests/test_sensor_measurements.py", "sim/tests/test_sensor_measurements.py#test_relative_sensor_range_rate_matches_truth_geometry"],
+      ["exposed_through", "py:sim.tracking_data", "sim/tracking_data.py#def normalize_tdm_tracking_dataset"]
+    ]
+  },
+  "cap:relative_dynamics": {
+    "title": "Relative-motion propagation and frame conversion",
+    "aliases": ["relative motion", "HCW", "RIC state", "formation dynamics"],
+    "summary": "Propagate or transform a relative chief/deputy state under a declared linear or nonlinear relative model and frame convention. Native kernels cover selected state transition, variational and ECI/RIC batch operations while model selection remains explicit.",
+    "source": "docs/models/relative-motion.md#Implemented Frames",
+    "inputs": [
+      {"product": "chief_deputy_state", "unit": "km, km/s", "frame": "ECI or declared RIC", "time": "scenario seconds"},
+      {"product": "relative_model_parameters", "unit": "mean motion, force and covariance parameters", "frame": "declared model frame", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "relative_state_history", "unit": "km, km/s", "frame": "RIC or ECI as declared", "time": "scenario seconds"},
+      {"product": "relative_transition_history", "unit": "dimensionless and seconds-scaled state maps", "frame": "declared relative frame", "time": "scenario seconds", "condition": "when STM is requested"}
+    ],
+    "requires": ["Declare chief/deputy identity and frame convention.", "Select a supported relative model and force envelope.", "Keep relative state construction separate from a controller or mission plan."],
+    "limits": ["Linearized relative models are envelope-specific and do not establish nonlinear mission accuracy.", "Native covariance and relative kernels do not choose estimator or optimizer policy.", "Frame conversion requires a valid chief history and compatible epochs."],
+    "links": [
+      ["implemented_by", "py:sim.rust_relative_backend.hcw_state_transition_matrix", "sim/rust_relative_backend.py#def hcw_state_transition_matrix"],
+      ["implemented_by", "py:sim.rust_relative_backend.eci_relative_to_ric_batch", "sim/rust_relative_backend.py#def eci_relative_to_ric_batch"],
+      ["uses", "stage:relative.hcw", "sim/numeric_capabilities.py#for model, symbol in"],
+      ["uses", "stage:relative.ric", "sim/numeric_capabilities.py#register(\"relative.ric\""],
+      ["uses", "stage:relative.ss_j2", "sim/numeric_capabilities.py#for model, symbol in", "when SS-J2 is selected"],
+      ["tested_by", "test_file:sim/tests/test_relative_od.py", "sim/tests/test_relative_od.py#test_hcw_batch_relative_od_recovers_initial_state_from_relative_state_arc"],
+      ["tested_by", "test_file:sim/tests/test_catalog_history.py", "sim/tests/test_catalog_history.py#test_pair_parity_and_held_epochs"],
+      ["exposed_through", "cli:run_simulation.py", "docs/models/relative-motion.md#Implemented Frames"]
+    ]
+  },
+  "cap:spacecraft_resources": {
+    "title": "Spacecraft thermal and electrical resource propagation",
+    "aliases": ["battery", "thermal resources", "power feasibility", "resource histories"],
+    "summary": "Advance declared lumped thermal and electrical resource models alongside an ECI history or scheduled activities. Rust owns the maintained resource balance kernels when selected. Loads, schedule semantics and product delivery remain explicit inputs.",
+    "source": "docs/models/spacecraft-resources.md#Spacecraft thermal and electrical resources",
+    "inputs": [
+      {"product": "eci_history", "unit": "km, km/s", "frame": "ECI", "time": "scenario seconds"},
+      {"product": "resource_specs", "unit": "watts, joules, kelvin and material parameters", "frame": "spacecraft and thermal-node frames", "time": "scenario seconds"},
+      {"product": "activity_loads", "unit": "watts and schedule intervals", "frame": "spacecraft", "time": "scenario seconds"}
+    ],
+    "outputs": [
+      {"product": "resource_history", "unit": "joules, watts and kelvin", "frame": "spacecraft and thermal-node frames", "time": "scenario seconds"},
+      {"product": "resource_feasibility_receipt", "unit": "margins, interruptions and delivery metadata", "frame": "n/a", "time": "scenario seconds"}
+    ],
+    "requires": ["Declare initial resource state, vehicle properties and activity loads.", "Bind any schedule by its semantic digest before execution.", "Keep resource feasibility separate from orbit, opportunity and hardware qualification claims."],
+    "limits": ["The models are lumped or bounded study models and do not establish detailed EPS or thermal-network performance.", "A truth resource history is not received telemetry or a navigation estimate.", "Power or thermal feasibility does not validate opportunity generation, flight hardware or operational authority."],
+    "links": [
+      ["implemented_by", "py:sim.analysis.scheduled_resources.assess_scheduled_resources", "sim/analysis/scheduled_resources.py#def assess_scheduled_resources"],
+      ["uses", "stage:resources.advance", "sim/numeric_capabilities.py#register(\"resources.advance\""],
+      ["uses", "stage:resources.thermal", "sim/numeric_capabilities.py#register(\"resources.thermal\""],
+      ["uses", "stage:resources.material_balance", "sim/numeric_capabilities.py#register(\"resources.material_balance\""],
+      ["tested_by", "test_file:sim/tests/test_scheduled_resources.py", "sim/tests/test_scheduled_resources.py#test_power_shortfall_does_not_credit_interrupted_observation"],
+      ["tested_by", "test_file:sim/tests/test_spacecraft_resources.py", "sim/tests/test_spacecraft_resources.py#test_day_night_and_energy_ledgers"],
+      ["exposed_through", "cli:oel study execute", "sim/analysis/study_execution.py#_scheduled_resources"]
+    ]
+  }
+}

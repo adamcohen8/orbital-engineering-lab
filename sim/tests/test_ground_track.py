@@ -2,7 +2,11 @@ import unittest
 
 import numpy as np
 
-from sim.utils.ground_track import ground_track_from_eci_history, split_ground_track_dateline
+from sim.utils.ground_track import (
+    _split_ground_track_dateline,
+    ground_track_from_eci_history,
+    split_ground_track_dateline,
+)
 
 
 class GroundTrackTests(unittest.TestCase):
@@ -37,6 +41,41 @@ class GroundTrackTests(unittest.TestCase):
         self.assertGreater(lo.size, lon.size)
         self.assertTrue(np.isnan(lo).any())
         self.assertTrue(np.isnan(la).any())
+
+    def test_dateline_indices_and_coordinates_are_exact(self):
+        # Adjacent crossings, exact threshold, signed zero, and a gap.
+        lon = np.array([179.0, -179.0, 180.0, -0.0, np.nan, -178.0, 179.0])
+        lat = np.array([-0.0, 12.0, np.nan, -3.0, 4.0, 5.0, -6.0])
+        lon.view(np.uint64)[4] = 0x7FF8000000000037
+        lo, la, indices = _split_ground_track_dateline(lon, lat, -180.0)
+        np.testing.assert_array_equal(indices, [0, 2, 4, 5, 6, 7, 9])
+        self.assertEqual(indices.dtype, np.dtype(int))
+        for source, rendered in ((lon, lo), (lat, la)):
+            expected = np.full(10, np.nan)
+            expected[[0, 2, 4, 5, 6, 7, 9]] = source
+            self.assertEqual(rendered.dtype, expected.dtype)
+            self.assertEqual(rendered.tobytes(), expected.tobytes())
+
+    def test_dateline_no_crossings_and_invalid_lengths(self):
+        for size in (0, 1, 3):
+            lon = np.arange(size, dtype=float)
+            lat = -lon
+            lo, la, indices = _split_ground_track_dateline(lon, lat)
+            np.testing.assert_array_equal(indices, np.arange(size))
+            for source, rendered in ((lon, lo), (lat, la)):
+                self.assertFalse(np.shares_memory(source, rendered))
+                self.assertEqual(rendered.tobytes(), source.tobytes())
+        with self.assertRaisesRegex(ValueError, "must have same length"):
+            split_ground_track_dateline(lon, lat[:-1])
+
+    def test_dateline_preserves_scalar_error_policy(self):
+        lon = np.array([np.inf, np.inf, 1.0])
+        with np.errstate(invalid="raise"):
+            with self.assertRaisesRegex(FloatingPointError, "scalar subtract"):
+                split_ground_track_dateline(lon, np.zeros(3))
+        with np.errstate(invalid="ignore"):
+            _, _, indices = _split_ground_track_dateline(lon, np.zeros(3))
+        np.testing.assert_array_equal(indices, [0, 1, 3])
 
 
 if __name__ == "__main__":

@@ -7,6 +7,7 @@ import numpy as np
 from sim.aero import aero_spec_get
 from sim.config import SimulationScenarioConfig, iter_object_sections
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
+from sim.plotting.single_run_math import _thrust_alignment_indices
 from sim.presets.thrusters import resolve_thruster_mount_from_specs
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
@@ -194,6 +195,13 @@ def _thruster_direction_body_by_object(cfg: SimulationScenarioConfig) -> dict[st
         if direction is None:
             direction = plot_default
         out[oid] = np.array(direction if direction is not None else [1.0, 0.0, 0.0], dtype=float)
+    # The plot helpers compare the exhaust direction with negative acceleration.
+    # Rockets specify the opposite convention, the positive nominal thrust axis.
+    for oid, sec in iter_object_sections(cfg, enabled_only=True, kind="rocket"):
+        specs = dict(sec.specs or {})
+        axis = _unit_vector_or_none(specs.get("thrust_axis_body", [1.0, 0.0, 0.0]))
+        if axis is not None:
+            out[oid] = -axis
     return out
 
 
@@ -218,7 +226,8 @@ def _thrust_alignment_error_deg_series(
     thrust_dir_body = _unit_vector_or_none(thruster_direction_body)
     if thrust_dir_body is None:
         thrust_dir_body = np.array([1.0, 0.0, 0.0], dtype=float)
-    for k in range(min(truth_hist.shape[0], thrust_hist.shape[0], t_s.size)):
+    n_s = min(truth_hist.shape[0], thrust_hist.shape[0], t_s.size)
+    for k in _thrust_alignment_indices(thrust_hist, n_s):
         a_cmd = np.array(thrust_hist[k, :], dtype=float)
         if not np.all(np.isfinite(a_cmd)):
             continue

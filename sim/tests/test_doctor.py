@@ -163,6 +163,28 @@ def test_linux_doctor_separates_runtime_checks_from_qualification(
         assert "Operating system       : FAIL" in output
 
 
+@pytest.mark.parametrize("disposition", ["incomplete", "modified", "untrusted"])
+def test_doctor_failed_installation_cannot_report_ready(monkeypatch, tmp_path, capsys, disposition):
+    from types import SimpleNamespace
+
+    from sim import doctor
+
+    quickstart = tmp_path / "quickstart.yaml"
+    quickstart.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(doctor, "quickstart_config_path", lambda: quickstart)
+    monkeypatch.setattr(doctor, "_platform_is_supported", lambda *args: (True, "test"))
+    monkeypatch.setattr(doctor, "inspect_project_version", lambda **kw: SimpleNamespace(ok=True, detail="test"))
+    monkeypatch.setattr(doctor, "evaluate_dependencies", lambda specs: tuple(
+        doctor.DependencyStatus(spec, "1.0", True) for spec in specs
+    ))
+    monkeypatch.setattr(doctor, "_pip_check", lambda: (True, "consistent"))
+    monkeypatch.setattr(doctor, "_quickstart_check", lambda *args: (True, "test"))
+    monkeypatch.setenv("OEL_OUTPUT_ROOT", str(tmp_path / "outputs"))
+    monkeypatch.setenv("OEL_INSTALLATION_DISPOSITION", disposition)
+    assert not doctor.print_doctor_report(source_root=tmp_path)
+    assert "NOT READY:" in capsys.readouterr().out
+
+
 def test_doctor_runs_without_site_packages_and_reports_recovery() -> None:
     result = subprocess.run(
         [sys.executable, "-S", "run_simulation.py", "--doctor"],

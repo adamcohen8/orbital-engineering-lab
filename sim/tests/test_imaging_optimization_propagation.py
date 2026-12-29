@@ -276,6 +276,10 @@ def test_generated_preparation_inherits_selected_template_bus_and_payload(tmp_pa
     template["objects"].pop("sat-b")
     template["objects"]["sat-a"]["specs"] = {"mass_kg": 321.0}
     template["objects"]["sat-a"]["payloads"] = {"camera": {"kind": "eo"}}
+    template["simulator"]["dynamics"]["attitude"]["enabled"] = True
+    template["objects"]["sat-a"]["initial_state"].update(
+        attitude_quat_bn=[0.0, 0.0, 1.0, 0.0], angular_rate_body_rad_s=[0.0, 0.0, 0.2]
+    )
     group = {
         "mode": "onp", "generated_design": True, "template_object_id": "sat-a",
         "scenario_template": template,
@@ -285,6 +289,9 @@ def test_generated_preparation_inherits_selected_template_bus_and_payload(tmp_pa
     assert set(scenario["objects"]) == {"generated-a"}
     assert scenario["objects"]["generated-a"]["specs"]["mass_kg"] == 321.0
     assert scenario["objects"]["generated-a"]["payloads"] == {"camera": {"kind": "eo"}}
+    state = scenario["objects"]["generated-a"]["initial_state"]
+    assert state["attitude_quat_bn"] == [0.0, 0.0, 1.0, 0.0]
+    assert state["angular_rate_body_rad_s"] == [0.0, 0.0, 0.2]
 
 
 def test_generated_preparation_requires_template_id_for_ambiguous_satellites(tmp_path: Path) -> None:
@@ -321,6 +328,23 @@ def test_generated_onp_overrides_an_ogp_template_engine_and_state(tmp_path: Path
     assert "general" not in generated
     assert "tle" not in generated["initial_state"]
     assert "position_eci_km" in generated["initial_state"]
+
+
+@pytest.mark.parametrize("with_template", [False, True])
+def test_generated_onp_forwards_explicit_numeric_backend(tmp_path: Path, with_template: bool) -> None:
+    group = {
+        "mode": "onp",
+        "generated_design": True,
+        "settings": {"numeric_backend": "python"},
+        "members": [{"member_id": "a", "position_eci_km": [7000.0, 0.0, 0.0], "velocity_eci_km_s": [0.0, 7.5, 0.0]}],
+    }
+    if with_template:
+        template = _scenario(general=False)
+        template["objects"].pop("sat-b")
+        template["simulator"]["dynamics"]["orbit"]["numeric_backend"] = "rust"
+        group["scenario_template"] = template
+    scenario, _, _ = propagation._preparation_scenario(group, mode="onp", epoch=2461000.5, base_dir=tmp_path)
+    assert scenario["simulator"]["dynamics"]["orbit"]["numeric_backend"] == "python"
 
 
 def test_generated_ogp_overrides_an_onp_template_engine_and_state(tmp_path: Path) -> None:

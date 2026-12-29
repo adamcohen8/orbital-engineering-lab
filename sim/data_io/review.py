@@ -12,7 +12,7 @@ import numpy as np
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
 from sim.frame_time import tai_minus_utc
 from sim.review import ReviewWorkspace
-from sim.trajectory import REVIEW_IMPULSE_COLUMNS, TrajectoryEvent, TrajectoryHistoryError
+from sim.trajectory import REVIEW_IMPULSE_COLUMNS, TrajectoryEvent, TrajectoryHistoryError, review_uses_ogp
 
 from .common import digest
 from .contracts import MAX_SAMPLES, AttitudeHistory, DataIOError, Trajectory
@@ -158,6 +158,8 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
                 raise DataIOError("Named Earth ECI/TEME evidence required; rotating CR3BP/other frames are not ECI.")
             if include_attitude and declared != "ECI":
                 raise DataIOError("Native TEME catalog states do not establish an attitude reference convention.")
+            if include_attitude and review_uses_ogp(config, object_id):
+                raise DataIOError("OGP retains static initial attitude only, so it cannot supply an attitude product.")
             center, frame, names = "EARTH", {"ECI": "EME2000", "TEME": "TEME"}[declared], PV_COLUMNS
         conditions, parameters = ["object_id = ?"], [object_id]
         for operator, value in ((">=", start_s), ("<=", stop_s)):
@@ -179,7 +181,9 @@ def read_review(completed_run, *, object_id=None, start_s=None, stop_s=None, inc
         if any(later <= earlier for earlier, later in zip(sample_indices, sample_indices[1:])):
             raise DataIOError("Review sample indices must be strictly increasing.")
         scalar_times = [float(row["time_s"]) for row in rows]
-        elapsed_times = review_elapsed_si_seconds(epoch, scalar_times)
+        # Planetary ONP advances TT by elapsed SI seconds. Only the Earth
+        # review clock needs its scalar UTC offsets converted across leaps.
+        elapsed_times = scalar_times if planetary else review_elapsed_si_seconds(epoch, scalar_times)
         discontinuities = []
         trajectory_events = []
         if not planetary and "impulsive_maneuvers" in tables:

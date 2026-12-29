@@ -12,7 +12,17 @@ import numpy as np
 
 from sim.pro_communications.campaign import LinkGeometryEvidence
 from sim.pro_communications.constellation import evaluate_pro_constellation_service
-from sim.pro_communications.contracts import LinkBudgetProfile, ResourceLimits
+from sim.pro_communications.contracts import (
+    AdaptiveWaveformMode,
+    AntennaPatternProfile,
+    AtmosphericProfile,
+    LinkBudgetProfile,
+    ReceiverProfile,
+    ResourceLimits,
+    SourceProvenance,
+    TransmitterProfile,
+    WaveformProfile,
+)
 from sim.pro_communications.coverage import ProCommunicationsCoverageResult
 from sim.pro_communications.link_budget import evaluate_pro_link_budget
 
@@ -131,6 +141,38 @@ def _finish(
     )
 
 
+def _static_budget_profile(profile: LinkBudgetProfile) -> bool:
+    # The API accepts subclasses. Even a frozen profile may contain a stateful
+    # antenna, receiver or waveform, so check the nested records before reuse.
+    return (
+        type(profile) is LinkBudgetProfile
+        and type(profile.transmitter) is TransmitterProfile
+        and type(profile.receiver) is ReceiverProfile
+        and type(profile.transmitter.antenna) is AntennaPatternProfile
+        and type(profile.receiver.antenna) is AntennaPatternProfile
+        and type(profile.atmosphere) is AtmosphericProfile
+        and type(profile.waveform) is WaveformProfile
+        and all(type(mode) is AdaptiveWaveformMode for mode in profile.waveform.adaptive_modes)
+        and all(
+            source is None or type(source) is SourceProvenance
+            for source in (
+                profile.transmitter.provenance,
+                profile.receiver.provenance,
+                profile.transmitter.antenna.provenance,
+                profile.receiver.antenna.provenance,
+                profile.atmosphere.provenance,
+                profile.waveform.required_eb_n0_provenance,
+            )
+        )
+    )
+
+
+@dataclass(frozen=True)
+class _GroundLinkSummary:
+    semantic_sha256: str
+    summary: Mapping[str, Any]
+
+
 def run_ground_network_trade(
     trade_id: str,
     profile: LinkBudgetProfile,
@@ -146,24 +188,72 @@ def run_ground_network_trade(
     limits = resource_limits or ResourceLimits()
     site_count = max(len(value.sites) for value in alternatives)
     limits.enforce(campaign_cases=len(alternatives), links=site_count, terminals=site_count + 1)
+
+    # A trade fixes the profile and limits. The alternatives keep their frozen,
+    # bytes-backed geometry objects alive, including across different site IDs.
+    # Keep only summaries, never the sample ledgers. P.676 may reread a user
+    # coefficient file, so always reevaluate that path.
+    modes = np.geterr()
+    reusable = (
+        type(limits) is ResourceLimits
+        and all(mode in ("ignore", "warn") for mode in modes.values())
+        and _static_budget_profile(profile)
+        and profile.atmosphere.gaseous_model == "none"
+        and type(alternatives) is tuple
+        and all(
+            type(alt) is GroundNetworkAlternative
+            and type(alt.sites) is dict
+            and all(
+                type(site) is GroundNetworkSite and type(site.geometry) is LinkGeometryEvidence
+                for site in alt.sites.values()
+            )
+            for alt in alternatives
+        )
+    )
+    probe = {name: "raise" for name, mode in modes.items() if mode == "warn"}
+    summaries: dict[tuple[int, str, float | None], _GroundLinkSummary] = {}
+
+    def evaluate_site(site: GroundNetworkSite) -> _GroundLinkSummary:
+        link = evaluate_pro_link_budget(
+            profile,
+            times_s=site.geometry.times_s,
+            range_km=site.geometry.range_km,
+            elevation_rad=site.geometry.elevation_rad,
+            tx_off_axis_rad=site.geometry.tx_off_axis_rad,
+            rx_off_axis_rad=site.geometry.rx_off_axis_rad,
+            range_rate_km_s=site.geometry.range_rate_km_s,
+            earth_clear=site.geometry.earth_clear,
+            minimum_elevation_rad=site.minimum_elevation_rad,
+            maximum_range_km=site.maximum_range_km,
+            resource_limits=limits,
+        )
+        return _GroundLinkSummary(link.semantic_sha256, link.summary)
+
+    def site_summary(site: GroundNetworkSite) -> _GroundLinkSummary:
+        nonlocal reusable
+        if not reusable:
+            return evaluate_site(site)
+        # Signed zero is significant in the link's serialized mask metadata.
+        key = (id(site.geometry), site.minimum_elevation_rad.hex(), site.maximum_range_km)
+        if key in summaries:
+            return summaries[key]
+        # Reusing a completed budget must not suppress repeated NumPy diagnostics.
+        # On exceptional arithmetic, retry and finish in the caller's original
+        # mode. Callbacks, logging, printing and strict modes bypass reuse above.
+        try:
+            with np.errstate(**probe):
+                summary = evaluate_site(site)
+        except FloatingPointError:
+            reusable = False
+        else:
+            if len(summaries) < limits.max_terminals:
+                summaries[key] = summary
+            return summary
+        return evaluate_site(site)
+
     raw_cases = []
     for alternative in sorted(alternatives, key=lambda value: value.alternative_id):
-        links = [
-            evaluate_pro_link_budget(
-                profile,
-                times_s=site.geometry.times_s,
-                range_km=site.geometry.range_km,
-                elevation_rad=site.geometry.elevation_rad,
-                tx_off_axis_rad=site.geometry.tx_off_axis_rad,
-                rx_off_axis_rad=site.geometry.rx_off_axis_rad,
-                range_rate_km_s=site.geometry.range_rate_km_s,
-                earth_clear=site.geometry.earth_clear,
-                minimum_elevation_rad=site.minimum_elevation_rad,
-                maximum_range_km=site.maximum_range_km,
-                resource_limits=limits,
-            )
-            for site in alternative.sites.values()
-        ]
+        links = [site_summary(site) for site in alternative.sites.values()]
         raw_cases.append(
             (
                 alternative.alternative_id,

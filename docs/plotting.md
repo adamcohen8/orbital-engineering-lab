@@ -97,7 +97,7 @@ that config.
 - `estimation_error`: position and velocity belief error against truth
 - `estimation_error_components`: position and velocity component errors
 - `knowledge_filtering`: truth, raw measurement, and filtered estimate comparison for knowledge tracks, including position/velocity residual histograms and normalized residuals when sensor noise is supplied
-- `sensor_access`: observer-target access timeline, range, and knowledge position error
+- `sensor_access`: sampled measurement availability, observer-target range, and knowledge position error. Without raw measurement histories the timeline shows retained knowledge availability. Neither timeline establishes geometric line of sight.
 - `ground_station_access`: station-target access timeline, elevation, and slant range
 - `attitude_control_summary`: quaternion tracking error, body-rate norm, thrust magnitude, and thrust-alignment error
 - `rocket_ascent_diagnostics`: altitude, speed, dynamic pressure, mass, throttle, and key ascent telemetry

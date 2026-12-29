@@ -1,4 +1,4 @@
-"""Optional Rust evaluation for ONP Cartesian observation arcs.
+"""Rust evaluation for ONP Cartesian observation arcs.
 
 The adapter prepares observation epochs, references, and Cholesky factors once
 per fit. Each optimizer candidate then crosses the native boundary once and
@@ -26,7 +26,7 @@ def _extension():
     except ImportError as exc:  # pragma: no cover - exercised by installation checks
         raise RuntimeError(
             "Rust ONP OD backend requested but oel_rust_orbit is unavailable; "
-            "install the optional oel_rust_orbit wheel first"
+            "install the compatible oel_rust_orbit wheel first"
         ) from exc
 
 
@@ -36,6 +36,28 @@ def _f64_bytes(value: Sequence[float] | np.ndarray) -> bytes:
 
 def _f64_from_bytes(value: bytes, shape: tuple[int, ...]) -> np.ndarray:
     return np.frombuffer(value, dtype="<f8").copy().reshape(shape)
+
+
+def _check_epoch_terminations(times: np.ndarray, widths: np.ndarray, ends: list[int]) -> None:
+    # Positive integral widths with total <= 2**53 sum exactly in float64
+    # under any grouping. Check all endpoints at once, including repeats.
+    if (widths.size and np.max(widths) <= (2**53 // widths.size)
+            and np.array_equal(widths, np.floor(widths))):
+        totals = np.empty(widths.size + 1, dtype=np.float64)
+        totals[0] = 0.0
+        np.cumsum(widths, out=totals[1:])
+        if np.array_equal(totals[ends], times):
+            return
+
+    # Keep the original per-epoch reduction order and tolerance for fractional
+    # widths, large totals and near misses. A flat cumsum can round differently.
+    schedule_time = 0.0
+    previous_end = 0
+    for target, end in zip(times, ends, strict=True):
+        schedule_time += float(np.sum(widths[previous_end:end], dtype=np.float64))
+        if not np.isclose(schedule_time, target, rtol=1.0e-12, atol=1.0e-9):
+            raise ValueError("step schedule does not terminate at each observation epoch")
+        previous_end = end
 
 
 class RustONPObservationContext:
@@ -90,11 +112,21 @@ class RustONPObservationContext:
         factors = [np.ascontiguousarray(np.asarray(value, dtype=np.float64)) for value in factor_blocks]
         if len(factors) != rows:
             raise ValueError("factor_blocks must contain one factor per observation")
-        for index, (factor, dimension) in enumerate(zip(factors, self.dimensions, strict=True)):
-            if factor.shape != (dimension, dimension) or not np.all(np.isfinite(factor)):
-                raise ValueError(f"factor block {index} must have shape ({dimension}, {dimension}) and be finite")
-            if np.any(np.diag(factor) <= 0.0):
-                raise ValueError(f"factor block {index} must have positive diagonals")
+        # Velocity presence above guarantees one common block shape. Batch
+        # the checks on the packed native input, keeping the public list intact.
+        dimension = self.dimensions[0]
+        shape = (dimension, dimension)
+        packed = None
+        if all(factor.shape == shape for factor in factors):
+            packed = np.asarray(factors, dtype=np.float64)
+        if (packed is None or not np.all(np.isfinite(packed))
+                or np.any(packed.diagonal(axis1=1, axis2=2) <= 0.0)):
+            # Preserve row order and the original error for malformed blocks.
+            for index, factor in enumerate(factors):
+                if factor.shape != shape or not np.all(np.isfinite(factor)):
+                    raise ValueError(f"factor block {index} must have shape ({dimension}, {dimension}) and be finite")
+                if np.any(np.diag(factor) <= 0.0):
+                    raise ValueError(f"factor block {index} must have positive diagonals")
         if not np.isfinite(float(mu_km3_s2)) or float(mu_km3_s2) <= 0.0:
             raise ValueError("mu_km3_s2 must be finite and positive")
         self.step_widths_s = np.ascontiguousarray(np.asarray(step_widths_s, dtype=np.float64)).reshape(-1)
@@ -112,23 +144,24 @@ class RustONPObservationContext:
             raise ValueError("sample_end_indices must be non-decreasing and within the step schedule")
         if (self.sample_end_indices[-1] if self.sample_end_indices else 0) != self.step_widths_s.size:
             raise ValueError("step schedule must be consumed by the final observation epoch")
-        schedule_time = 0.0
-        previous_end = 0
-        for target, end in zip(self.times_s, self.sample_end_indices, strict=True):
-            schedule_time += float(np.sum(self.step_widths_s[previous_end:end], dtype=np.float64))
-            if not np.isclose(schedule_time, target, rtol=1.0e-12, atol=1.0e-9):
-                raise ValueError("step schedule does not terminate at each observation epoch")
-            previous_end = end
+        _check_epoch_terminations(self.times_s, self.step_widths_s, self.sample_end_indices)
         self.factors = factors
-        self._native = native_class(
-            self.times_s.tolist(),
-            self.positions.reshape(-1).tolist(),
-            self.velocities.reshape(-1).tolist(),
-            np.concatenate([factor.reshape(-1) for factor in factors]).tolist(),
+        # Older wheels use the list constructor. Both paths pass through
+        # the same native validation and retain owned copies of the inputs.
+        from_bytes = getattr(native_class, "from_bytes", None)
+
+        def encode(values: np.ndarray):
+            return _f64_bytes(values) if from_bytes is not None else values.reshape(-1).tolist()
+
+        self._native = (from_bytes if from_bytes is not None else native_class)(
+            encode(self.times_s),
+            encode(self.positions),
+            encode(self.velocities),
+            encode(packed),
             self.dimensions,
             float(mu_km3_s2),
             bool(include_j2),
-            self.step_widths_s.tolist(),
+            encode(self.step_widths_s),
             self.sample_end_indices,
         )
 
@@ -312,11 +345,12 @@ class RustONPForcePlanObservationContext:
             if (not np.all(np.isfinite(physical_states))
                     or np.any(np.linalg.norm(physical_states[:, :3], axis=1) <= EARTH_RADIUS_KM)):
                 raise RuntimeError("native physical step requires maintained session event handling")
-        states = np.asarray(sampled, dtype=np.float64)[self.row_indices].copy()
+        # Integer-array indexing already returns independent, writable rows.
+        states = np.asarray(sampled, dtype=np.float64)[self.row_indices]
         if states.shape != (self.times_s.size, 6) or not np.all(np.isfinite(states)):
             raise RuntimeError("native force-plan history returned invalid states")
         residual = states[:, :3] - self.positions
         if self.velocities is not None:
             residual = np.hstack((residual, states[:, 3:] - self.velocities))
-        whitened = measurement_whiten_variable_rows(list(residual), self.factors)
+        whitened = measurement_whiten_variable_rows(residual, self.factors)
         return states, whitened

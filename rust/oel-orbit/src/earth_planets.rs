@@ -68,6 +68,7 @@ pub fn differential(r:[f64;3], b:[f64;3], gm:f64) -> Result<[f64;3],String> {
     if a.iter().all(|x| x.is_finite()) { Ok(a) } else { Err("nonfinite planetary force".into()) }
 }
 
+/// USNO Circular 179, eq. (2.6). The argument is Julian centuries of TT from J2000.
 #[inline]
 pub fn tdb_correction(tt: f64) -> f64 {
     0.001657 * (628.3076 * tt + 6.2401).sin()
@@ -76,7 +77,7 @@ pub fn tdb_correction(tt: f64) -> f64 {
         + 0.000005 * (606.9777 * tt + 4.0212).sin()
         + 0.000005 * (52.9691 * tt + 0.4444).sin()
         + 0.000002 * (21.3299 * tt + 5.5431).sin()
-        + 0.000010 * (628.3076 * tt + 4.2490).sin()
+        + 0.000010 * tt * (628.3076 * tt + 4.2490).sin()
 }
 
 #[cfg_attr(feature="python", pyo3::pyclass(name = "ONPEarthPlanets"))]

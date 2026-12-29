@@ -190,5 +190,8 @@ review-store maneuver checks provide separate evidence.
 `validation.gmat_two_burn_reference` generates an independent GMAT sequence
 with two `Vary` controls, two impulsive `Maneuver` commands, propagation to
 first apogee, and two `Achieve` goals. It compares both solved burn magnitudes,
-apogee time/radius, and post-burn circular speed. A generated script alone is
+apogee time/radius, and post-burn circular speed. The live comparison checks
+the achieved OEL states against GMAT and separately checks GMAT against the
+commanded goals. It requires solver convergence and rejects a failed OEL
+review when one is supplied. A generated script alone is
 pending evidence until `GmatConsole` executes successfully.

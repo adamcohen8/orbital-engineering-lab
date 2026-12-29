@@ -606,6 +606,11 @@ def _preparation_scenario(group: Mapping[str, Any], *, mode: str, epoch: float,
             dynamics["orbit"] = _deep_merge(dict(dynamics.get("orbit", {}) or {}), {"model": str(model_value)})
         simulator["dynamics"] = dynamics
         scenario["simulator"] = simulator
+    backend_bound, backend = explicit_setting("numeric_backend")
+    if mode == "onp" and backend_bound:
+        orbit = dict(dynamics.get("orbit", {}) or {})
+        orbit["numeric_backend"] = backend
+        dynamics["orbit"] = orbit
     objects = dict(scenario.get("objects", {}) or {})
     generated_design = group.get("generated_design") is True
     template_object: Mapping[str, Any] | None = None
@@ -674,7 +679,7 @@ def _preparation_scenario(group: Mapping[str, Any], *, mode: str, epoch: float,
                 _deep_merge(object_defaults, _mapping(template, f"groups.members[{index}].spacecraft"))
                 if template is not None else object_defaults
             )
-            object_block["initial_state"] = state
+            object_block["initial_state"] = dict(state)
             if isinstance(settings.get("force_models"), Sequence) and not isinstance(settings.get("force_models"), (str, bytes)):
                 object_block.setdefault("force_models", _copy(settings["force_models"]))
             if mode == "ogp":
@@ -690,13 +695,10 @@ def _preparation_scenario(group: Mapping[str, Any], *, mode: str, epoch: float,
                     object_block["initial_state"] = {"tle": dict(state["tle"])}
                 else:
                     mean = dict(state.get("ogp_mean_elements", {}) or {})
-                    # The simulator epoch and the OGP element epoch are one
-                    # physical input.  When a stage binds its epoch through
-                    # settings/propagation (rather than the group-level
-                    # field), using the original group default here would
-                    # silently retime the propagated orbit.
+                    # Generated phases follow the stage start. Catalog elements
+                    # retain their own epoch even when the study starts later.
                     simulator_epoch = float(scenario.get("simulator", {}).get("initial_jd_utc", effective_epoch))
-                    if group_epoch_bound or settings_epoch_bound:
+                    if item.get("identity_kind") != "catalog" and (group_epoch_bound or settings_epoch_bound):
                         mean["epoch_jd_utc"] = effective_epoch
                     else:
                         mean.setdefault("epoch_jd_utc", simulator_epoch)
@@ -712,6 +714,14 @@ def _preparation_scenario(group: Mapping[str, Any], *, mode: str, epoch: float,
                 # section before the normal scenario validator sees it.
                 object_block["propagation_method"] = "special"
                 object_block.pop("general", None)
+            # Replace the orbital state without resetting the template's
+            # pointing and body rates. An explicit member value takes priority.
+            if generated_design:
+                initial = object_block["initial_state"]
+                template_state = template.get("initial_state") or {}
+                for key in ("attitude_quat_bn", "angular_rate_body_rad_s"):
+                    if key in state or key in template_state:
+                        initial[key] = _copy(state[key] if key in state else template_state[key])
             if generated_design and member_id in objects:
                 raise OptimizationPropagationError(
                     f"Generated member {member_id!r} conflicts with an existing scenario object."

@@ -98,6 +98,15 @@ def test_delivery_reordering_uses_the_latest_required_delivery_not_observation_o
     )
 
 
+def test_simultaneous_measurements_preserve_scatter_about_the_mean():
+    rows = [_row(1, 10, source="A"), _row(1, -10, source="B")]
+    result = detect_changes(dict(rows=rows, cutoff_s=1, policy=_policy()))
+    assert result["segments"][0]["fit"]["slope_per_s"] is None
+    assert result["segments"][0]["residual_mean"] == 0.0
+    assert result["segments"][0]["residual_rms"] == 10.0
+    assert result["phases"][0]["evidence"]["residual_rms"] == 10.0
+
+
 def test_point_anomaly_and_insufficient_coverage_are_abstentions():
     point = [_row(0.0), _row(1.0, 6.0), _row(2.0), _row(3.0)]
     result = detect_changes({"rows": point, "policy": _policy(), "cutoff_s": 3.0})
@@ -164,6 +173,15 @@ def test_recurrence_requires_persistent_events_and_cadence_control_can_disqualif
     assert controlled["recurrence"]["supported"] is False
     assert controlled["recurrence"]["status"] == "cadence_control_match"
     assert all(event["supported"] is False for event in controlled["events"])
+
+
+def test_equal_overlap_matches_the_nearest_center_regardless_of_input_order():
+    distant = dict(start_s=0, end_s=100, supported=True, event_id="distant")
+    near = dict(start_s=0, end_s=2, supported=True, event_id="near")
+    instant = dict(start_s=1, end_s=1)
+    for events in ([distant, near], [near, distant]):
+        result = score_changes(dict(detected=events, truth_windows=[instant]))
+        assert result["matches"][0]["event_id"] == "near"
 
 
 def test_score_changes_uses_maximum_cardinality_one_to_one_matching():
@@ -285,3 +303,84 @@ def test_empty_coverage_and_instantaneous_truth_windows():
     assert score_changes(dict(evidence, observed_intervals=[]))["metrics"]["unobservable_truth"] == 1
     with pytest.raises(ValueError, match="boolean"):
         score_changes(dict(evidence, include_abstained="false"))
+
+
+def test_source_drop_cannot_match_a_different_nearby_event():
+    # One quiet sample separates the clusters. Only the second has any
+    # remaining hits after A is removed.
+    rows = [_row(t, 0.0 if t == 3 else 5.0, source="A" if t < 3 else "B") for t in range(7)]
+    result = detect_changes(dict(rows=rows, cutoff_s=6, policy=_policy(), source_drop=["A"]))
+    first, second = result["events"]
+    assert not first["supported"]
+    assert first["abstention_reason"] == "source_drop"
+    assert first["source_drop"]["matching_event_ids"] == []
+    assert second["supported"] and second["source_drop"]["survives"]
+    assert result["supported_event_count"] == 1
+
+
+def test_persistence_uses_one_spacecraft_at_the_delivery_cutoff():
+    isolated = [dict(_row(t, 6.0), spacecraft_id=s) for t, s in enumerate("ABC")]
+    with pytest.raises(ValueError, match="spacecraft_id"):
+        detect_changes(dict(rows=isolated, policy=_policy(), cutoff_s=2))
+    rows = [dict(_row(t, 6.0), spacecraft_id="A") for t in range(3)]
+    rows.append(dict(_row(3, 6.0, available_s=10), spacecraft_id="B"))
+    request = dict(rows=rows, policy=_policy(), cutoff_s=5)
+    with pytest.raises(ValueError, match="spacecraft_id"):
+        detect_changes(dict(request, cutoff_s=10))
+    packet = detect_changes(request)
+    assert packet["events"][0]["spacecraft_id"] == "A"
+    assert packet["supported_event_count"] == 1
+    with pytest.raises(ValueError, match="spacecraft_id"):
+        detect_changes(dict(request, metadata={"spacecraft_id": "B"}))
+    other = dict(start_s=0, end_s=2, spacecraft_id="B")
+    with pytest.raises(ValueError, match="spacecraft_id"):
+        score_changes(dict(detected=packet, truth_windows=[other]))
+    score = score_changes(dict(detected=packet["events"], truth_windows=[other]))
+    assert score["metrics"]["true_positives"] == 0
+    assert score["metrics"]["false_positives"] == 1
+    assert score["metrics"]["observable_misses"] == 1
+    same = dict(other, spacecraft_id="A")
+    score = score_changes(dict(detected=packet["events"], truth_windows=[other, same]))
+    assert score["matches"][0]["truth_window_id"] == "truth-0002"
+
+
+def test_single_match_prefers_greater_overlap_even_for_day_long_intervals():
+    event = dict(event_id="e", start_s=0, end_s=86401, supported=True)
+    unrelated = dict(event_id="other", start_s=400000, end_s=400001, supported=True)
+    long = dict(window_id="long", start_s=0, end_s=259200)
+    short = dict(window_id="short", start_s=0, end_s=86400)
+    for events in ([event], [unrelated, event]):
+        for windows in ([short, long], [long, short]):
+            result = score_changes(dict(detected=events, truth_windows=windows))
+            assert result["matches"][0]["truth_window_id"] == "long"
+
+
+def test_score_coverage_preserves_window_order_and_closed_boundaries():
+    observed = [
+        dict(start_s=20, end_s=25),
+        dict(start_s=3, end_s=7),
+        dict(start_s=12, end_s=12),
+        dict(start_s=0, end_s=4),
+    ]
+    windows = [
+        dict(id="after", start_s=26, end_s=27),
+        dict(id="last", start_s=25, end_s=25),
+        dict(id="gap", start_s=8, end_s=11),
+        dict(id="spans-point", start_s=11, end_s=13),
+        dict(id="hidden", start_s=0, end_s=30, observable=False),
+        dict(id="touches-start", start_s=-1, end_s=0),
+        dict(id="touches-end", start_s=7, end_s=8),
+        dict(id="before", start_s=-2, end_s=-1),
+        dict(id="spans-all", start_s=-1, end_s=30),
+    ]
+    packet = dict(events=[], coverage=dict(intervals=observed))
+    result = score_changes(dict(detected=packet, truth_windows=windows))
+    assert [w["window_id"] for w in result["missed_windows"]] == [
+        "last", "spans-point", "touches-start", "touches-end", "spans-all"
+    ]
+    assert [w["window_id"] for w in result["unobservable_windows"]] == [
+        "after", "gap", "hidden", "before"
+    ]
+    assert result["metrics"]["observed_duration_s"] == 12.0
+    bare = score_changes(dict(detected=[], truth_windows=windows))
+    assert [w["window_id"] for w in bare["unobservable_windows"]] == ["hidden"]

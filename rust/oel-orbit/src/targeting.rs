@@ -13,6 +13,22 @@ pub struct LambertResult {
     pub converged: bool,
 }
 
+#[derive(Clone, Debug)]
+pub struct MultiRevolutionLambertBranch {
+    pub branch: u8,
+    pub v1: [f64; 3],
+    pub v2: [f64; 3],
+    pub phase: f64,
+    pub residual_s: f64,
+    pub iterations: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MultiRevolutionLambertResult {
+    pub minimum_time_s: f64,
+    pub branches: Vec<MultiRevolutionLambertBranch>,
+}
+
 fn stumpff_pair(z: f64) -> (f64, f64) {
     if z > 1.0e-3 {
         let root = z.sqrt();
@@ -79,19 +95,21 @@ pub fn solve_lambert(
         sin_theta = -sin_theta;
     }
     let one_minus_cos = 1.0 - cos_theta;
-    if one_minus_cos <= 1.0e-14 || sin_theta.abs() <= 1.0e-14 {
+    // The half-angle branch avoids 1 - cos(theta), which may round to zero.
+    if sin_theta.abs() <= 1.0e-14 {
         return Err("Lambert transfer angle is singular for the current solver".into());
     }
     // Nearly parallel endpoints lose precision in both 1-cos(theta)
     // and y. Either orientation needs an accurate transfer parameter.
-    let parallel = cos_theta > 0.99;
-    let (a, k, y_floor) = if parallel {
+    // On long arcs, cancellation near the pole can also spoil flight-time
+    // precision at planetary scales. Use the gap solve for acute endpoint angles.
+    let use_half_angle = cos_theta > 0.99 || (!short_way && cos_theta > 0.0);
+    let (a, k, y_floor) = if use_half_angle {
         let half_angle = 0.5 * sin_theta.abs().atan2(cos_theta);
         let (root1, root2) = (r1_norm.sqrt(), r2_norm.sqrt());
         let k = 2.0 * root1 * root2 * half_angle.cos();
         let delta_root = (r1_norm - r2_norm) / (root1 + root2);
-        let y_floor =
-            delta_root.powi(2) + 4.0 * root1 * root2 * (half_angle / 2.0).sin().powi(2);
+        let y_floor = delta_root.powi(2) + 4.0 * root1 * root2 * (half_angle / 2.0).sin().powi(2);
         let signed_k = if short_way { k } else { -k };
         (signed_k / 2.0_f64.sqrt(), k, y_floor)
     } else {
@@ -111,7 +129,7 @@ pub fn solve_lambert(
         if c <= 0.0 || !c.is_finite() || !s.is_finite() {
             return (f64::NAN, f64::NAN, c, s);
         }
-        let y = if parallel && short_way {
+        let y = if use_half_angle && short_way {
             let quarter = z.abs().sqrt() / 4.0;
             let offset = if z >= 0.0 {
                 quarter.sin().powi(2)
@@ -133,7 +151,7 @@ pub fn solve_lambert(
     // Long-way solutions can approach the first pole so closely that
     // bisection in z loses the gap itself. Above phase pi, solve for the
     // negative gap directly. Time increases on [-pi, 0), with no extra turn.
-    let use_gap = parallel
+    let use_gap = use_half_angle
         && !short_way
         && time_of_flight_s >= time_for_z(std::f64::consts::PI.powi(2)).0;
     let (mut lo, mut upper) = if use_gap {
@@ -271,6 +289,176 @@ pub fn solve_lambert(
         residual_s: residual,
         iterations,
         converged: residual.abs() <= tolerance_s,
+    })
+}
+
+/// Enumerate the two elliptic branches at a positive revolution count.
+///
+/// The phase parameter is the eccentric-anomaly increment modulo one turn.
+/// This is kept separate from the zero-revolution universal-variable solver so
+/// a multirevolution request cannot silently select a different branch.
+pub fn solve_multi_revolution_lambert(
+    r1: [f64; 3],
+    r2: [f64; 3],
+    time_of_flight_s: f64,
+    revolutions: usize,
+    mu_km3_s2: f64,
+    short_way: bool,
+    tolerance_s: f64,
+) -> Result<MultiRevolutionLambertResult, String> {
+    if revolutions == 0 {
+        return Err("Multi-revolution Lambert requires a positive integer revolution count".into());
+    }
+    if r1.iter().chain(r2.iter()).any(|value| !value.is_finite())
+        || !time_of_flight_s.is_finite()
+        || !mu_km3_s2.is_finite()
+        || !tolerance_s.is_finite()
+        || time_of_flight_s <= 0.0
+        || mu_km3_s2 <= 0.0
+        || tolerance_s <= 0.0
+    {
+        return Err("Multi-revolution Lambert inputs must be finite and positive".into());
+    }
+    let n1 = norm(r1);
+    let n2 = norm(r2);
+    if n1 <= 0.0 || n2 <= 0.0 {
+        return Err("Lambert endpoint position norms must be positive".into());
+    }
+    let u1 = r1.map(|value| value / n1);
+    let u2 = r2.map(|value| value / n2);
+    let normal = cross(u1, u2);
+    let sine = norm(normal);
+    if sine <= 1.0e-14 {
+        return Err("Multi-revolution Lambert requires noncollinear endpoints".into());
+    }
+    let angle = sine.atan2(dot(u1, u2));
+    let tangent_raw = cross(normal, u1);
+    let tangent = tangent_raw.map(|value| value / norm(tangent_raw));
+    let (root1, root2) = (n1.sqrt(), n2.sqrt());
+    let delta_root = (n2 - n1) / (root1 + root2);
+    let geometric_mean = root1 * root2;
+    let sign = if short_way { 1.0 } else { -1.0 };
+    let half_cos = (angle / 2.0).cos();
+    let quarter_sin_sq = (angle / 4.0).sin().powi(2);
+    let k = 2.0 * geometric_mean * half_cos;
+    let y_floor = delta_root.powi(2) + 4.0 * geometric_mean * quarter_sin_sq;
+    let a = sign * k / 2.0_f64.sqrt();
+    let sqrt_mu = mu_km3_s2.sqrt();
+    let turns = std::f64::consts::TAU * revolutions as f64;
+
+    // Measure each root from its adjacent pole. Near 2π a rounded phase
+    // loses the gap needed for both sin(phase/2) and the flight time.
+    let evaluate = |distance: f64, upper: bool| {
+        let (half_sin, cosine) = (distance / 2.0).sin_cos();
+        let half_cos_phase = if upper { -cosine } else { cosine };
+        let offset = if short_way != upper {
+            (distance / 4.0).sin().powi(2)
+        } else {
+            (distance / 4.0).cos().powi(2)
+        };
+        let y = y_floor + 2.0 * k * offset;
+        if y <= 0.0 || half_sin == 0.0 {
+            return (f64::INFINITY, f64::NAN, y, offset);
+        }
+        let root_y = y.sqrt();
+        let scale = root_y / (2.0_f64.sqrt() * half_sin);
+        let increment = distance - distance.sin();
+        let d = if upper {
+            turns + std::f64::consts::TAU - increment
+        } else {
+            turns + increment
+        };
+        let time = (scale.powi(3) * d + a * root_y) / sqrt_mu;
+        let dy = sign * k * half_sin / 2.0;
+        let slope = 2.0 * half_sin.powi(2)
+            + 1.5 * d * (dy / y - half_cos_phase / half_sin)
+            + a * dy / (2.0 * root_y * scale.powi(3));
+        (time, slope, y, offset)
+    };
+
+    let mut lo = 0.0;
+    let mut hi = std::f64::consts::TAU;
+    for _ in 0..64 {
+        let mid = (lo + hi) / 2.0;
+        if mid == lo || mid == hi {
+            break;
+        }
+        if evaluate(mid, false).1 < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let minimum_phase = (lo + hi) / 2.0;
+    let minimum_time = evaluate(minimum_phase, false).0;
+
+    let make_branch = |distance: f64, upper: bool, branch: u8, iterations: usize| {
+        let (actual, _, y, offset) = evaluate(distance, upper);
+        // Resolve the bisector in each local frame before scaling. The
+        // difference of half-angle cosines equals 2*(offset-quarter_sin_sq)
+        // even when both cosines would round to one.
+        let speed = sign * (2.0 * mu_km3_s2 / y).sqrt();
+        let delta_cos = 2.0 * (offset - quarter_sin_sq);
+        let radial1 = speed * (delta_root / root1 * half_cos + delta_cos);
+        let radial2 = speed * (delta_root / root2 * half_cos - delta_cos);
+        let transverse = speed * (angle / 2.0).sin();
+        MultiRevolutionLambertBranch {
+            branch,
+            v1: std::array::from_fn(|i| {
+                radial1 * u1[i] + transverse * (root2 / root1) * tangent[i]
+            }),
+            v2: std::array::from_fn(|i| {
+                let tangent2 = angle.cos() * tangent[i] - sine * u1[i];
+                radial2 * u2[i] + transverse * (root1 / root2) * tangent2
+            }),
+            phase: if upper {
+                std::f64::consts::TAU - distance
+            } else {
+                distance
+            },
+            residual_s: actual - time_of_flight_s,
+            iterations,
+        }
+    };
+
+    if (minimum_time - time_of_flight_s).abs() <= tolerance_s {
+        return Ok(MultiRevolutionLambertResult {
+            minimum_time_s: minimum_time,
+            branches: vec![make_branch(minimum_phase, false, 0, 0)],
+        });
+    }
+    if time_of_flight_s < minimum_time {
+        return Ok(MultiRevolutionLambertResult {
+            minimum_time_s: minimum_time,
+            branches: Vec::new(),
+        });
+    }
+
+    let root = |mut right: f64, upper: bool, branch: u8| {
+        let mut left = 0.0;
+        for iteration in 1..=128 {
+            let distance = (left + right) / 2.0;
+            if distance == left || distance == right {
+                break;
+            }
+            let error = evaluate(distance, upper).0 - time_of_flight_s;
+            if error.abs() <= tolerance_s {
+                return Ok(make_branch(distance, upper, branch, iteration));
+            }
+            if error > 0.0 {
+                left = distance;
+            } else {
+                right = distance;
+            }
+        }
+        Err("Lambert time tolerance is below the attainable precision on this branch".to_owned())
+    };
+    Ok(MultiRevolutionLambertResult {
+        minimum_time_s: minimum_time,
+        branches: vec![
+            root(minimum_phase, false, 1)?,
+            root(std::f64::consts::TAU - minimum_phase, true, 2)?,
+        ],
     })
 }
 
@@ -452,6 +640,47 @@ mod python {
     }
 
     #[pyfunction]
+    #[pyo3(signature = (r1, r2, time_of_flight_s, revolutions, mu_km3_s2, short_way=true, tolerance_s=1e-7))]
+    fn targeting_multi_lambert(
+        r1: Vec<f64>,
+        r2: Vec<f64>,
+        time_of_flight_s: f64,
+        revolutions: usize,
+        mu_km3_s2: f64,
+        short_way: bool,
+        tolerance_s: f64,
+    ) -> PyResult<(f64, Vec<(u8, Vec<f64>)>)> {
+        let r1: [f64; 3] = r1
+            .try_into()
+            .map_err(|_| PyValueError::new_err("r1 must have three values"))?;
+        let r2: [f64; 3] = r2
+            .try_into()
+            .map_err(|_| PyValueError::new_err("r2 must have three values"))?;
+        let result = solve_multi_revolution_lambert(
+            r1,
+            r2,
+            time_of_flight_s,
+            revolutions,
+            mu_km3_s2,
+            short_way,
+            tolerance_s,
+        )
+        .map_err(PyValueError::new_err)?;
+        let branches = result
+            .branches
+            .into_iter()
+            .map(|branch| {
+                let mut values = Vec::with_capacity(9);
+                values.extend_from_slice(&branch.v1);
+                values.extend_from_slice(&branch.v2);
+                values.extend([branch.phase, branch.residual_s, branch.iterations as f64]);
+                (branch.branch, values)
+            })
+            .collect();
+        Ok((result.minimum_time_s, branches))
+    }
+
+    #[pyfunction]
     fn targeting_scaled_residual_norms(
         observed: Vec<f64>,
         targets: Vec<f64>,
@@ -619,6 +848,7 @@ mod python {
         module.add_function(wrap_pyfunction!(targeting_lambert_batch_packed, module)?)?;
         module.add_function(wrap_pyfunction!(targeting_lambert, module)?)?;
         module.add_function(wrap_pyfunction!(targeting_lambert_batch, module)?)?;
+        module.add_function(wrap_pyfunction!(targeting_multi_lambert, module)?)?;
         module.add_function(wrap_pyfunction!(targeting_scaled_residual_norms, module)?)?;
         module.add_function(wrap_pyfunction!(
             targeting_finite_difference_jacobian,
@@ -633,7 +863,7 @@ pub use python::register;
 
 #[cfg(test)]
 mod lambert_tests {
-    use super::solve_lambert;
+    use super::{solve_lambert, solve_multi_revolution_lambert};
 
     const MU: f64 = 398600.4418;
     const TAU: f64 = 2.0 * std::f64::consts::PI;
@@ -744,7 +974,11 @@ mod lambert_tests {
             TAU / 2.0 + 1.0e-13,
         ] {
             let r2 = [7000.0 * angle.cos(), 7000.0 * angle.sin(), 0.0];
-            let time = if angle > 4.0 { 7000.0 * angle / speed } else { 4000.0 };
+            let time = if angle > 4.0 {
+                7000.0 * angle / speed
+            } else {
+                4000.0
+            };
             let result = solve_lambert(r1, r2, time, MU, angle < TAU / 2.0, 100, 1.0e-10).unwrap();
             assert!(result.converged && result.v1[1] > 0.0);
             if angle > 4.0 {
@@ -772,5 +1006,24 @@ mod lambert_tests {
         assert!(short_way.converged && long_way.converged);
         assert!(cross(r1, short_way.v1)[2] > 0.0);
         assert!(cross(r1, long_way.v1)[2] < 0.0);
+    }
+
+    #[test]
+    fn multi_revolution_lambert_returns_ordered_branches() {
+        let result = solve_multi_revolution_lambert(
+            [1.0, 0.0, 0.0],
+            [0.0, 0.8, 0.6],
+            std::f64::consts::TAU * 1.25,
+            1,
+            1.0,
+            true,
+            1.0e-12,
+        )
+        .unwrap();
+        assert_eq!(result.branches.len(), 2);
+        assert_eq!(result.branches[0].branch, 1);
+        assert_eq!(result.branches[1].branch, 2);
+        assert!(result.branches[0].phase < result.branches[1].phase);
+        assert!(result.minimum_time_s < std::f64::consts::TAU * 1.25);
     }
 }

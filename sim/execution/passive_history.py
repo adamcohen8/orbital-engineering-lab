@@ -11,12 +11,13 @@ import math
 from dataclasses import dataclass
 from importlib import import_module
 from time import perf_counter
+from types import MethodType
 from typing import Any
 
 import numpy as np
 
 from sim.core.models import StateTruth
-from sim.dynamics.model import OrbitalAttitudeDynamics
+from sim.dynamics.model import OrbitalAttitudeDynamics, _orbit_substep_schedule
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.cr3bp import cr3bp_system
 from sim.dynamics.orbit.epoch import TIME_DEPENDENT_ENV_CACHE_KEY
@@ -30,6 +31,30 @@ def _optional_adaptive_float(value: float) -> float | None:
         scalar = float(value)
         return None if math.isnan(scalar) else scalar
     return None if np.isnan(value) else float(value)
+
+
+def _adaptive_block_info(method: str, rows: np.ndarray) -> AdaptiveStepInfo | None:
+    """Fold a dense block of native telemetry for a single consumed sample."""
+    # Native adaptive histories have at most 4096 attempts per row and
+    # 4096 rows per schedule. Integer conversion before summation matches
+    # int(row[i]) and leaves ample room in int64. Retain the scalar fold
+    # for empty steps, missing optional fields or unexpected native data.
+    counts = rows[:, :3]
+    if (
+        not 0 < len(rows) <= 4096 or not np.isfinite(rows).all()
+        or counts.min() < 0 or counts.max() > 4096 or counts[:, 2].min() < 1
+    ):
+        return None
+    accepted, rejected, attempted = counts.sum(axis=0, dtype=np.int64)
+    # Select the first occurrence on ties, including differently signed zeros.
+    return AdaptiveStepInfo(
+        method=method, accepted_steps=int(accepted), rejected_steps=int(rejected),
+        attempted_steps=int(attempted),
+        min_step_s=float(rows[rows[:, 3].argmin(), 3]),
+        max_step_s=float(rows[rows[:, 4].argmax(), 4]),
+        final_step_s=float(rows[-1, 5]), suggested_next_step_s=float(rows[-1, 6]),
+        max_error_ratio=float(rows[rows[:, 7].argmax(), 7]),
+    )
 
 
 def _same_history_state(row: np.ndarray, state: np.ndarray) -> bool:
@@ -93,6 +118,13 @@ def _trajectory_only_interval_widths(
         current_s = next_s
 
 
+# Refinement may reuse unsplit widths only with the original trajectory owner.
+_ORIGINAL_TRAJECTORY_ONLY_INTERVAL_WIDTHS = _trajectory_only_interval_widths
+_ORIGINAL_ORBIT_SUBSTEP_SCHEDULE = _orbit_substep_schedule
+_ORIGINAL_EFFECTIVE_SUBSTEP = OrbitalAttitudeDynamics._effective_substep
+_ORIGINAL_SUBSTEP_SEQUENCE = OrbitalAttitudeDynamics._substep_sequence
+
+
 class PassiveHistoryCache:
     """Reuse numerical rows without advancing the scenario's event lifecycle."""
 
@@ -105,6 +137,7 @@ class PassiveHistoryCache:
         self.preparation_count = 0
         self.consumed_samples = 0
         self._thread_errors: dict[str, Exception] = {}
+        self._last_schedule: tuple[tuple[Any, ...], _SampledSchedule] | None = None
 
     def thread_definition(self, agent: Any, initial: StateTruth) -> tuple[Any, ...] | None:
         """Restrict concurrent work to independent, callback-free ONP kernels."""
@@ -294,7 +327,8 @@ class PassiveHistoryCache:
     ) -> _PreparedHistory | None:
         _, _, mu, j2, dt, sim_substep, orbit_substep, duration, _, model, system_name = definition
         if model == "ogp":
-            return self._prepare_ogp(definition, initial, t_s, t_next)
+            provider = self.engine.general_propagation[agent.object_id]
+            return self._prepare_ogp(definition, initial, t_s, t_next, provider)
         native = import_module("oel_rust_orbit")
         propagate = getattr(native, (
             "cr3bp_sampled_history_bytes" if model == "cr3bp"
@@ -379,12 +413,54 @@ class PassiveHistoryCache:
         self, definition: tuple[Any, ...], initial: StateTruth, t_s: float, t_next: float,
     ) -> _SampledSchedule | None:
         sim_substep, orbit_substep, _duration = definition[5:8]
+        outer_intervals = self._outer_intervals
+        intervals = outer_intervals(definition, t_s, t_next)
+        if not intervals:
+            return None
+        # Custom providers may reuse mutable interval rows. Keep them out
+        # of the cache key and preserve their original return objects.
+        if (
+            type(outer_intervals) is not MethodType
+            or outer_intervals.__func__ is not PassiveHistoryCache._original_outer_intervals
+        ):
+            return self._split_schedule(initial, intervals, sim_substep, orbit_substep)
+        # Serial objects on one owner timeline often have identical splits.
+        # Re-evaluate the outer grid (including overrides) and retain just
+        # one private, bounded split. Never share the mutable result lists.
+        agents = getattr(self.engine, "agents", None)
+        if (
+            type(agents) is not dict or len(agents) < 2
+            or type(initial) is not StateTruth or type(initial.t_s) is not float or not math.isfinite(initial.t_s)
+            or type(sim_substep) is not float
+            or (orbit_substep is not None and type(orbit_substep) is not float)
+            or type(self.max_steps) is not int or self.max_steps > 4096 or len(intervals) > 256
+            or _trajectory_only_interval_widths is not _ORIGINAL_TRAJECTORY_ONLY_INTERVAL_WIDTHS
+            or _orbit_substep_schedule is not _ORIGINAL_ORBIT_SUBSTEP_SCHEDULE
+            or OrbitalAttitudeDynamics._effective_substep is not _ORIGINAL_EFFECTIVE_SUBSTEP
+            or OrbitalAttitudeDynamics._substep_sequence is not _ORIGINAL_SUBSTEP_SEQUENCE
+        ):
+            return self._split_schedule(initial, intervals, sim_substep, orbit_substep)
+        key = (tuple(intervals), initial.t_s.hex(), sim_substep, orbit_substep, self.max_steps)
+        prior = self._last_schedule
+        if prior is None or prior[0] != key:
+            schedule = self._split_schedule(initial, intervals, sim_substep, orbit_substep)
+            if schedule is None:
+                return None
+            self._last_schedule = (key, schedule)
+        else:
+            schedule = prior[1]
+        return _SampledSchedule(
+            schedule.widths.copy(), schedule.times.copy(), schedule.ends.copy(),
+            intervals[:len(schedule.ends)], schedule.truth_times.copy(),
+        )
+
+    def _split_schedule(
+        self, initial: StateTruth, intervals: list[tuple[float, float]],
+        sim_substep: float, orbit_substep: float | None,
+    ) -> _SampledSchedule | None:
         widths: list[float] = []
         times: list[float] = []
         ends: list[int] = []
-        intervals = self._outer_intervals(definition, t_s, t_next)
-        if not intervals:
-            return None
         truth_times = [float(initial.t_s)]
         truth_clock = float(initial.t_s)
         for start, stop in intervals:
@@ -405,11 +481,9 @@ class PassiveHistoryCache:
                     return _SampledSchedule(
                         widths, times, ends, intervals[:len(ends)], truth_times,
                     ) if ends else None
-                local_clock = next_truth_clock
-                for inner_width in inner_widths:
+                for local_clock, inner_width in _orbit_substep_schedule(next_truth_clock, h, inner_widths):
                     interval_times.append(local_clock)
                     interval_widths.append(inner_width)
-                    local_clock += float(inner_width)
                 next_truth_clock += h
             widths.extend(interval_widths)
             times.extend(interval_times)
@@ -458,12 +532,11 @@ class PassiveHistoryCache:
             intervals.append((start, stop))
         return intervals
 
+    _original_outer_intervals = _outer_intervals
+
     def _prepare_ogp(
-        self, definition: tuple[Any, ...], initial: StateTruth, t_s: float, t_next: float,
+        self, definition: tuple[Any, ...], initial: StateTruth, t_s: float, t_next: float, provider: Any,
     ) -> _PreparedHistory | None:
-        provider = next(
-            item for item in self.engine.general_propagation.values() if id(item) == definition[0]
-        )
         intervals, truth_times = self.ogp_schedule(definition, initial, t_s, t_next)
         try:
             states = provider.canonical_states_at(truth_times)
@@ -535,6 +608,20 @@ class PassiveHistoryCache:
             assert prepared.step_widths is not None
             first = 0 if prepared.index == 1 else prepared.sample_ends[prepared.index - 2]
             last = prepared.sample_ends[prepared.index - 1]
+            # Only the final row sets the public last-step diagnostics and
+            # next-step hint. Fold earlier rows together for long samples,
+            # keeping the ordinary scalar path for the final row.
+            if last - first >= 16:
+                assert prepared.adaptive_method is not None
+                block = _adaptive_block_info(prepared.adaptive_method, prepared.adaptive_infos[first:last - 1])
+                if block is not None:
+                    previous = propagator.adaptive_step_info
+                    propagator.adaptive_step_info = (
+                        block if previous is None else combine_adaptive_step_info(
+                            prepared.adaptive_method, [previous, block],
+                        )
+                    )
+                    first = last - 1
             for step_index in range(first, last):
                 row = prepared.adaptive_infos[step_index]
                 assert prepared.adaptive_method is not None

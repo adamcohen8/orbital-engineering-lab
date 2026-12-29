@@ -2,34 +2,60 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 from . import api, od
 
 
+def _nonempty_option(value: str) -> str:
+    # An empty shell expansion must not turn an authoring request into a run.
+    if not value.strip():
+        raise argparse.ArgumentTypeError("a nonempty value is required")
+    return value
+
+
 def add_arguments(parser):
     group = parser.add_mutually_exclusive_group()
     group.add_argument(
-        "--save-study", metavar="YAML", help="Resolve and save a validated executable YAML without running"
+        "--save-study",
+        type=_nonempty_option,
+        metavar="YAML",
+        help="Resolve and save a validated executable YAML without running",
     )
-    group.add_argument("--export-study", metavar="DIR", help="Export only executable YAML and its input dependencies")
-    parser.add_argument(
-        "--study-input-root", metavar="DIR", help="Authorize an additional input directory for a moved receipt"
+    group.add_argument(
+        "--export-study",
+        type=_nonempty_option,
+        metavar="DIR",
+        help="Export only executable YAML and its input dependencies",
     )
     parser.add_argument(
-        "--study-output", metavar="DIR", help="Redirect study output without changing scientific identity"
+        "--study-input-root",
+        type=_nonempty_option,
+        metavar="DIR",
+        help="Authorize an additional input directory for a moved receipt",
+    )
+    parser.add_argument(
+        "--study-output",
+        type=_nonempty_option,
+        metavar="DIR",
+        help="Redirect study output without changing scientific identity",
     )
     parser.add_argument(
         "--study-set",
         action="append",
         default=[],
+        type=_nonempty_option,
         metavar="FIELD=JSON",
         help="Override a study field before validation, e.g. simulator.dt_s=5",
     )
-    parser.add_argument("--new-od", metavar="METHOD", help="Create a standalone OD study with --save-study")
+    parser.add_argument(
+        "--new-od", type=_nonempty_option, metavar="METHOD", help="Create a standalone OD study with --save-study"
+    )
     parser.add_argument(
         "--data-source",
+        type=_nonempty_option,
         metavar="NAME=PATH",
         action="append",
         default=[],

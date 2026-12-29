@@ -19,6 +19,8 @@ def main(argv=None):
         sub = commands.add_parser(name)
         sub.add_argument("problem")
         sub.add_argument("--output", required=True)
+        sub.add_argument("--numeric-backend", default="rust")
+        sub.add_argument("--probability-numeric-backend", default="rust")
         if name == "optimize":
             sub.add_argument("--trade", required=True)
         if name == "sensitivity":
@@ -37,6 +39,8 @@ def main(argv=None):
             sub.add_argument("problem")
             sub.add_argument("--state-bindings", required=True)
             sub.add_argument("--ledger", required=True)
+            sub.add_argument("--numeric-backend", default="rust")
+            sub.add_argument("--probability-numeric-backend", default="rust")
             if name == "catalog-optimize":
                 sub.add_argument("--trade", required=True)
     args = parser.parse_args(argv)
@@ -44,7 +48,11 @@ def main(argv=None):
         if args.command == "validate":
             result = {"status": "valid", "problem": validate_problem(read_json(args.problem))}
         elif args.command in {"assess", "sensitivity", "optimize"}:
-            inputs = {"problem": validate_problem(read_json(args.problem))}
+            inputs = {
+                "problem": validate_problem(read_json(args.problem)),
+                "numeric_backend": args.numeric_backend,
+                "probability_numeric_backend": args.probability_numeric_backend,
+            }
             if args.command == "optimize":
                 inputs["trade"] = read_json(args.trade)
             if args.command == "sensitivity":
@@ -73,10 +81,18 @@ def main(argv=None):
                 args.candidate_id,
                 read_json(args.state_bindings),
                 args.ledger,
+                numeric_backend=args.numeric_backend,
+                probability_numeric_backend=args.probability_numeric_backend,
             )
         else:
             result = assess_catalog(
-                read_json(args.problem), args.store, args.candidate_id, read_json(args.state_bindings), args.ledger
+                read_json(args.problem),
+                args.store,
+                args.candidate_id,
+                read_json(args.state_bindings),
+                args.ledger,
+                numeric_backend=args.numeric_backend,
+                probability_numeric_backend=args.probability_numeric_backend,
             )
         print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         return 0

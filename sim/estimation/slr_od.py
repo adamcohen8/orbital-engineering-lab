@@ -27,7 +27,13 @@ from sim.estimation.sgp4_od import (
     _elements_payload,
 )
 from sim.numeric_backend import normalize_numeric_backend
-from sim.slr_tracking import C_LIGHT_KM_S, SLR_TWO_WAY_CONTRACT, predict_slr_two_way_time_of_flight_s
+from sim.slr_tracking import (
+    C_LIGHT_KM_S,
+    SLR_TWO_WAY_CONTRACT,
+    _crd_indicator,
+    _require_single_slr_target,
+    predict_slr_two_way_time_of_flight_s,
+)
 
 
 def fit_ogp_mean_elements_to_slr_normal_points(
@@ -54,6 +60,23 @@ def fit_ogp_mean_elements_to_slr_normal_points(
     rows = [_normalize_slr_row(item) for item in measurements]
     if len(rows) < 8:
         raise ValueError("SLR mean-element OD requires at least eight governed normal points.")
+    _require_single_slr_target(rows)
+    # The review store keys every normal point by ID, including excluded rows.
+    if len({row["measurement_id"] for row in rows}) != len(rows):
+        raise ValueError("SLR normal points require unique measurement_id values.")
+    if not isinstance(estimate_station_biases, (bool, np.bool_)):
+        raise ValueError("estimate_station_biases must be a boolean.")
+    prior_variance = None
+    if estimate_station_biases:
+        try:
+            sigma = float(station_bias_prior_sigma_km)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError("station_bias_prior_sigma_km must be finite and positive.") from exc
+        if isinstance(station_bias_prior_sigma_km, (bool, np.bool_)) or not np.isfinite(sigma) or sigma <= 0.0:
+            raise ValueError("station_bias_prior_sigma_km must be finite and positive.")
+        prior_variance = sigma * sigma
+        if not np.isfinite(prior_variance) or prior_variance <= 0.0:
+            raise ValueError("station_bias_prior_sigma_km must yield a finite positive variance.")
     sort_epoch = min(float(item["time_jd_utc"]) for item in rows)
     rows.sort(key=lambda item: (
         (float(item["time_jd_utc"]) - sort_epoch) * 86400.0
@@ -137,7 +160,7 @@ def fit_ogp_mean_elements_to_slr_normal_points(
     )
     prior_names = [item.name for item in extra]
     prior_mean = np.zeros(len(extra), dtype=float) if extra else None
-    prior_cov = np.eye(len(extra), dtype=float) * float(station_bias_prior_sigma_km) ** 2 if extra else None
+    prior_cov = np.eye(len(extra), dtype=float) * prior_variance if prior_variance is not None else None
     solve = solve_batch_least_squares(
         parameters,
         residual,
@@ -372,6 +395,17 @@ def _normalize_slr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
         raise ValueError(f"SLR normal-point row is missing required fields: {missing}.")
     if str(row["measurement_contract"]) != SLR_TWO_WAY_CONTRACT:
         raise ValueError(f"SLR row requires measurement_contract={SLR_TWO_WAY_CONTRACT!r}.")
+    if row["measurement_id"] is None or not str(row["measurement_id"]).strip():
+        raise ValueError("SLR measurement_id must be non-empty.")
+    row["measurement_id"] = str(row["measurement_id"])
+    if "data_quality_alert" in row and _crd_indicator(row["data_quality_alert"], range(3), "H4 data quality") == 2:
+        raise ValueError("SLR normal point has quality alert 2, unsuitable for scientific use.")
+    flags = row["correction_flags"]
+    if not isinstance(flags, Mapping) or not all(isinstance(flag, bool) for flag in flags.values()):
+        raise ValueError("CRD H4 correction flags must be booleans.")
+    for field in ("time_jd_utc", "epoch_offset_s", "observed_time_of_flight_s", "sigma_range_km", "epoch_event"):
+        if isinstance(row.get(field), (bool, np.bool_)):
+            raise ValueError(f"SLR normal-point {field} must be numeric, not boolean.")
     station = dict(row["station_metadata"])
     xyz = np.asarray(station.get("ecef_km"), dtype=float).reshape(3)
     values = np.array(
@@ -389,7 +423,8 @@ def _normalize_slr_row(raw: Mapping[str, Any]) -> dict[str, Any]:
     if not np.isfinite(event_value) or event_value not in {0.0, 1.0, 2.0}:
         raise ValueError("SLR normal-point epoch_event must be 0, 1, or 2.")
     row["epoch_event"] = int(event_value)
-    row["epoch_offset_s"] = float(row.get("epoch_offset_s", 0.0))
+    if "epoch_offset_s" in row:
+        row["epoch_offset_s"] = float(row["epoch_offset_s"])
     row["station_metadata"] = station
     row["station_id"] = str(row["station_id"]).upper()
     return row
@@ -415,7 +450,9 @@ def _predict_slr_row(
         eop_path=eop_path,
         aggregate_one_way_range_correction_km=aggregate_one_way_range_correction_km,
     )
-    if offset:
+    # A split epoch can have a zero residual, e.g. at UTC midnight.
+    # Its light-time legs still need the relative-seconds callback.
+    if "epoch_offset_s" in row:
         def state_at_offset(relative_s):
             return state_at_jd(epoch, float(relative_s) + offset)
 

@@ -310,10 +310,18 @@ def test_large_geometry_batch_preserves_scalar_angles_and_exact_ranges(native):
         estimation.optical_radec_predictions(positions)
 
 
-def test_th_sparse_derivative_preserves_degenerate_chief(native):
+@pytest.mark.parametrize("legacy", [False, True])
+def test_th_variational_requires_defined_chief_even_at_zero_duration(native, monkeypatch, legacy):
+    if legacy:
+        monkeypatch.setattr(relative, "_extension", lambda: _legacy(native))
     state = np.arange(6.0)
-    result, phi = relative.th_variational_propagate_relative_state_and_stm(
-        state, 4.0, np.zeros(6), mu_km3_s2=398600.4415, max_step_s=1.0,
-    )
+    options = dict(mu_km3_s2=398600.4415, max_step_s=1.0)
+    for dt_s in (4.0, 0.0, -4.0):
+        with pytest.raises(ValueError, match="nonzero chief radius"):
+            relative.th_variational_propagate_relative_state_and_stm(state, dt_s, np.zeros(6), **options)
+
+    # Identity is a zero-duration result in a defined RIC frame.
+    chief = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0])
+    result, phi = relative.th_variational_propagate_relative_state_and_stm(state, 0.0, chief, **options)
     np.testing.assert_array_equal(result, state)
     np.testing.assert_array_equal(phi, np.eye(6))

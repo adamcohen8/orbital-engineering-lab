@@ -96,6 +96,28 @@ def test_evaluate_point_retains_each_line_and_rejects_off_line_target() -> None:
     assert all(row["disposition"] == "outside_detector_line" for row in rejected)
 
 
+@pytest.mark.parametrize("measured_cross_m", [2.0, 30.0])
+def test_explicit_first_order_gate_uses_sampling_even_with_measured_response(measured_cross_m) -> None:
+    request = _request(line_index=0)
+    request["payload"]["resolution_criterion"] = "first_order_diffraction_sampling"
+    request["payload"]["measured_response"] = {
+        "cross_track_width_m": measured_cross_m,
+        "along_track_width_m": 7.0,
+    }
+    request["acquisitions"][0].update(ground_velocity_cross_m_s=0.0, ground_velocity_along_m_s=100.0)
+    request["maximum_resolution_m"] = 12.0
+
+    row, = evaluate_point(_history(), FrameContext(), EarthPoint.from_lat_lon(0.0, 0.0), request)
+    quality = row["quality"]
+    assert row["disposition"] == "below_resolution_requirement"
+    assert quality["resolution_criterion"] == "first_order_diffraction_sampling"
+    assert quality["cross_track_measured_m"] == measured_cross_m
+    assert quality["cross_track_resolution_m"] == pytest.approx(quality["cross_track_sampling_m"])
+    # 100 m/s gives 20 m sampling resolution and 5 m integration smear.
+    assert quality["along_track_resolution_m"] == pytest.approx(np.hypot(20.0, 5.0))
+    assert quality["limiting_cross_track"] == quality["limiting_along_track"] == "sampling"
+
+
 def test_derived_pushbroom_product_queries_line_times_and_explicit_last_line(tmp_path) -> None:
     history = _history()
     source = ImagingSource(
@@ -182,3 +204,23 @@ def test_direct_quality_uses_exposure_midpoint_of_middle_line() -> None:
         pointing=ImagingPointing.nadir(), start_s=1.5, end_s=2., payload=request["payload"],
     )
     assert quality.evaluation_time_s == pytest.approx(1.725)
+
+
+@pytest.mark.parametrize("backend", [None, "python", "rust"])
+def test_pushbroom_uses_selected_backend_for_boresight_and_detector_rays(monkeypatch, backend):
+    import oel_rust_orbit as native
+
+    calls = []
+    original = native.coverage_intersect_rays_wgs84_bytes
+
+    def tracked(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(native, "coverage_intersect_rays_wgs84_bytes", tracked)
+    request = _request(line_index=1)
+    if backend is not None:
+        request["numeric_backend"] = backend
+    rows = evaluate_point(_history(), FrameContext(), EarthPoint(0., 0.), request)
+    assert rows[0]["disposition"] == "qualifying"
+    assert bool(calls) == (backend != "python")

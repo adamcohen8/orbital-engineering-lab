@@ -25,9 +25,8 @@ from sim.dynamics.orbit.frames import FrameContext
 from .geometry import (
     EarthPoint,
     ImagingPointing,
+    _doppler_axis_ecef,
     _earth_relative_state,
-    _local_nadir_frame_sensor_from_ecef,
-    _proper_rotation,
     evaluate_point_geometry,
 )
 
@@ -47,8 +46,7 @@ def _observer_and_along_track(
     history: AnalysisHistory, frames: FrameContext, time_s: float,
 ) -> tuple[np.ndarray, np.ndarray]:
     position, velocity = _earth_relative_state(history.state_at(float(time_s)), frames)
-    nadir_frame = _local_nadir_frame_sensor_from_ecef(position, velocity)
-    return position, _proper_rotation(nadir_frame, "sensor_from_ecef")[1]
+    return position, _doppler_axis_ecef(velocity)
 
 
 def _validated_segments(
@@ -220,8 +218,9 @@ class BroadsideSearch:
 
         ``look_side`` accepts ``left``, ``right`` or ``either``.  At each
         crossing, the returned command uses a cross-track azimuth of zero for
-        a left look and pi for a right look.  Incidence is checked using OEL's
-        native WGS84 point geometry at the refined crossing time.
+        a left look and pi for a right look. With radial motion the target
+        may sit off boresight at zero Doppler. The fixed-roll beam must
+        still pass the ordinary support checks in the opportunity search.
         """
 
         if not isinstance(point, EarthPoint):

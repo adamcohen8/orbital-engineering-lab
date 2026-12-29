@@ -251,7 +251,7 @@ class AttitudeAgnosticImpulsiveManeuverer:
         max_dv_by_thrust_km_s = float((maneuver.max_thrust_n / truth.mass_kg) * maneuver.dt_s / 1e3)
         applied_mag = min(cmd_mag, max_dv_by_thrust_km_s)
 
-        if available_delta_v_km_s < applied_mag:
+        if applied_mag == 0.0 or available_delta_v_km_s < applied_mag:
             return truth.copy(), ThrustLimitedDeltaVManeuverResult(
                 executed=False,
                 commanded_delta_v_km_s=cmd_mag,

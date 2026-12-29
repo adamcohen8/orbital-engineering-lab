@@ -73,7 +73,7 @@ def _scene() -> tuple[dict[str, Any], np.ndarray]:
     simulator = scene["simulator"]
     simulator.update(duration_s=_DURATION_S, initial_jd_utc=_EPOCH_JD_UTC)
     simulator["dynamics"]["attitude"]["enabled"] = False
-    simulator["dynamics"]["orbit"].update(numeric_backend="python", drag=True, drag_frame_model="simple")
+    simulator["dynamics"]["orbit"].update(numeric_backend="rust", drag=True, drag_frame_model="simple")
     simulator["environment"] = {"density_kg_m3": 1.0e-8, "drag_frame_model": "simple"}
     return scene, prior
 

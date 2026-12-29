@@ -7,7 +7,6 @@ import json
 import os
 import platform
 import statistics
-import subprocess
 import sys
 import time
 from dataclasses import dataclass, replace
@@ -20,6 +19,7 @@ import yaml
 
 from sim.api import SimulationConfig, SimulationSession
 from sim.config import validate_scenario_plugins
+from sim.execution.provenance import source_git_output
 from sim.security.config_paths import ConfigPathPolicy
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -353,6 +353,63 @@ def _extract_metric(payload: Any, path: str) -> Any:
     return current
 
 
+def _check_number(value: Any) -> float:
+    if isinstance(value, (bool, np.bool_)) or not isinstance(value, (int, float, np.integer, np.floating, str)):
+        raise ValueError("Performance bounds require numeric values")
+    number = float(value)
+    if not np.isfinite(number):
+        raise ValueError("Performance bounds require finite values")
+    return number
+
+
+def _validate_check_value(value: Any) -> None:
+    if isinstance(value, np.ndarray):
+        if value.dtype.kind in "biufc":
+            if not np.isfinite(value).all():
+                raise ValueError("Nonfinite performance metric")
+            return
+        value = value.tolist()
+    if isinstance(value, (list, tuple, dict)):
+        for item in value.values() if isinstance(value, dict) else value:
+            _validate_check_value(item)
+    elif isinstance(value, (str, float, np.floating)):
+        try:
+            number = float(value)
+        except ValueError:
+            return  # A text identifier.
+        if not np.isfinite(number):
+            raise ValueError("Nonfinite performance metric")
+
+
+def _check_equal(left: Any, right: Any) -> bool:
+    if isinstance(left, np.ndarray):
+        left = left.item()
+    if isinstance(right, np.ndarray):
+        right = right.item()
+    if isinstance(left, (bool, np.bool_)) or isinstance(right, (bool, np.bool_)):
+        return isinstance(left, (bool, np.bool_)) and isinstance(right, (bool, np.bool_)) and bool(left) == bool(right)
+    if isinstance(left, (list, tuple)) and type(left) is type(right):
+        return len(left) == len(right) and all(_check_equal(x, y) for x, y in zip(left, right))
+    if isinstance(left, dict) and isinstance(right, dict):
+        return left.keys() == right.keys() and all(_check_equal(left[key], right[key]) for key in left)
+    return bool(left == right)
+
+
+def _check_truth(value: Any, *, expectation: bool = False) -> bool:
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"true", "false"}:
+            return text == "true"
+        if not expectation:
+            try:
+                return bool(float(text))
+            except ValueError:
+                pass
+    if expectation and not isinstance(value, (bool, np.bool_)):
+        raise ValueError("truthy requires true or false")
+    return bool(value)
+
+
 def _evaluate_checks(payload: dict[str, Any], checks: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for path, rule in sorted(checks.items()):
@@ -362,20 +419,24 @@ def _evaluate_checks(payload: dict[str, Any], checks: dict[str, dict[str, Any]])
             if not rule or not set(rule) <= supported:
                 raise ValueError(f"Invalid performance check for {path}: {rule}")
             actual = _extract_metric(payload, path)
-            for bound in ("min", "max"):
-                if bound in rule and not (np.isfinite(float(actual)) and np.isfinite(float(rule[bound]))):
-                    raise ValueError(f"Performance check for {path} requires finite numeric values")
+            if rule.keys() & {"equals", "min", "max", "truthy", "one_of"}:
+                _validate_check_value(actual)
             passed = True
             if "equals" in rule:
-                passed = passed and actual == rule["equals"]
+                _validate_check_value(rule["equals"])
+                passed = _check_equal(actual, rule["equals"])
             if "min" in rule:
-                passed = passed and float(actual) >= float(rule["min"])
+                passed = _check_number(actual) >= _check_number(rule["min"]) and passed
             if "max" in rule:
-                passed = passed and float(actual) <= float(rule["max"])
+                passed = _check_number(actual) <= _check_number(rule["max"]) and passed
             if "truthy" in rule:
-                passed = passed and bool(actual) is bool(rule["truthy"])
+                passed = (_check_truth(actual) is _check_truth(rule["truthy"], expectation=True)) and passed
             if "one_of" in rule:
-                passed = passed and actual in list(rule["one_of"])
+                options = rule["one_of"]
+                if not isinstance(options, (list, tuple)):
+                    raise ValueError("one_of requires a list of options")
+                _validate_check_value(options)
+                passed = passed and any(_check_equal(actual, option) for option in options)
             if "min_length" in rule:
                 passed = passed and len(actual) >= int(rule["min_length"])
             if "path_exists" in rule:
@@ -543,16 +604,71 @@ def _reset_scenario_measurement_caches(case: PerformanceCase) -> str:
     """Keep compilation/data warmups while measuring atmosphere trajectories from a cold epoch cache."""
     if case.category != "atmosphere":
         return "warm_process_state"
-    model = str(case.base_overrides.get("simulator.environment.atmosphere_model", "")).strip().lower()
-    if model == "jacchia70":
-        backend = sys.modules.get("sim.dynamics.orbit.jacchia70_backend")
-        if backend is not None:
-            backend.clear_trajectory_epoch_caches()
-    elif model == "harris_priester":
-        backend = sys.modules.get("sim.dynamics.orbit.harris_priester_backend")
+    # A profile can override the base model. Clear all loaded atmospheric
+    # epoch caches without importing cold backends or dropping static tables.
+    atmosphere = sys.modules.get("sim.dynamics.orbit.atmosphere")
+    if atmosphere is not None:
+        atmosphere._local_solar_time_epoch_terms.cache_clear()
+    for name in ("jacchia70_backend", "harris_priester_backend"):
+        backend = sys.modules.get(f"sim.dynamics.orbit.{name}")
         if backend is not None:
             backend.clear_trajectory_epoch_caches()
     return "cold_trajectory_epoch_cache"
+
+
+def _scenario_physics_hash(payload: dict[str, Any], output_dir: Path, *, review_required: bool = False) -> str:
+    """Check local review custody before comparing newly issued scenario receipts."""
+    check = payload.get("receipt_verification")
+    if check is None and not review_required:
+        return physics_payload_hash(payload)
+    if not isinstance(check, dict) or check.get("status") == "mismatch":
+        raise ValueError("missing or mismatched receipt verification")
+    if check.get("review_status") == "disabled" and not review_required:
+        return physics_payload_hash(payload)
+    if check.get("review_status") != "available":
+        raise ValueError("required review evidence missing or unverified")
+    # Preserve the full hash for replay and inherited receipt comparisons.
+    if check.get("status") in ("exact", "checkpoints_matched", "prepared", "derived"):
+        return physics_payload_hash(payload)
+    if check.get("status") not in ("new", "nonportable"):
+        raise ValueError("invalid or unsuccessful receipt verification")
+
+    from sim.receipts import core, evidence
+
+    study = payload.get("resolved_study")
+    receipt = core.inspect(study) if isinstance(study, dict) else None
+    if not receipt or receipt["status"] != "completed" or receipt["sha256"] != check.get("receipt_sha256"):
+        raise ValueError("missing or inconsistent completed study receipt")
+
+    if core.identity(study, receipt["input_manifest"]) != receipt["study_sha256"]:
+        raise ValueError("resolved study differs from completed receipt")
+
+    # Independently fingerprint the measured run's frozen store. Only the
+    # benchmark chooses this path. Never follow a path supplied by the payload.
+    observed = evidence.reference(output_dir)
+    if observed["status"] != "available":
+        raise ValueError("measured review store unavailable")
+    reference = receipt["reference"]
+    for key in ("schema", "version", "status", "review_sha256", "semantic_sha256", "checkpoints", "checkpoint_policy"):
+        if key not in reference or core.digest(reference[key]) != core.digest(observed[key]):
+            raise ValueError(f"measured review store differs from receipt at {key}")
+    if (
+        check.get("observed_sha256") != observed["review_sha256"]
+        or check.get("observed_semantic_sha256") != observed["semantic_sha256"]
+    ):
+        raise ValueError("measured review store differs from receipt verification")
+
+    # SQLite bytes include run-specific metadata. Retain the exact semantic
+    # digest and bind every other receipt field, including seeds and inputs.
+    # The original receipt, verification record and public hash stay intact.
+    scientific_reference = dict(reference)
+    del scientific_reference["review_sha256"]
+    record = dict(receipt, reference=scientific_reference)
+    del record["sha256"]
+    record["sha256"] = core.digest(record)
+    verification = dict(check, receipt_sha256=record["sha256"])
+    del verification["observed_sha256"]
+    return physics_payload_hash(dict(payload, resolved_study=dict(study, receipt=record), receipt_verification=verification))
 
 
 def _run_scenario_case(
@@ -611,7 +727,18 @@ def _run_scenario_case(
         started = time.perf_counter()
         payload = execute(cfg, raw, scratch_dir / f"repeat_{index:03d}.yaml")
         elapsed.append(float(time.perf_counter() - started))
-        hashes.append(physics_payload_hash(payload))
+        try:
+            # Match the receipt producer's review and aggregate campaign paths.
+            analysis = cfg.scenario.analysis
+            required = cfg.scenario.outputs.review.enabled or (
+                analysis.enabled and analysis.study_type in ("monte_carlo", "sensitivity")
+            )
+            hashes.append(
+                _scenario_physics_hash(payload, scratch_dir / "runs" / f"{index:03d}", review_required=required)
+            )
+        except (KeyError, OSError, TypeError, ValueError) as exc:
+            # Evidence mismatches also fail optional cases once execution succeeded.
+            return {"status": "failed", "error": f"Repeat {index} evidence check failed: {exc}"}
         checks = _check_repeat(payload, case, checks)
         runtime_profile = _aggregate_runtime_profile(payload)
         runtime_profiles.append(runtime_profile)
@@ -780,23 +907,13 @@ def _run_attitude_reference_case(case: PerformanceCase, case_profile: dict[str, 
 
 def _git_metadata() -> dict[str, Any]:
     def run(*args: str) -> str | None:
-        try:
-            proc = subprocess.run(
-                ["git", *args],
-                cwd=REPO_ROOT,
-                text=True,
-                capture_output=True,
-                check=False,
-            )
-        except OSError:
-            return None
-        return proc.stdout.strip() if proc.returncode == 0 else None
+        return source_git_output(REPO_ROOT, *args)
 
     status = run("status", "--short")
     return {
         "commit": run("rev-parse", "HEAD"),
         "branch": run("branch", "--show-current"),
-        "dirty": bool(status),
+        "dirty": None if status is None else bool(status),
         "status_rows": 0 if not status else len(status.splitlines()),
     }
 

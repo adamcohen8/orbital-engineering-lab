@@ -50,6 +50,7 @@ def build_monte_carlo_campaign(
             "object_id": state.object_id,
             "od_solution_id": state.od_solution_id,
             "input_digest": state.input_digest,
+            "mean_elements": state.mean_elements,
         }
         for state in target_states
     ]

@@ -73,7 +73,11 @@ requires both current capture-arm commands at contact and both hard-mate
 requests throughout the configured lock dwell. Commands expire through the
 actuator bus. The physical capture and lock envelopes still apply. Give both spacecraft their mass and center-of-mass inertia.
 The paired integrator supports attitude-enabled, serial, Earth-centered ONP
-with central gravity and RK4. It uses the Python stage derivatives. Bridges,
+with central gravity and RK4. The default Rust backend integrates both
+the pair and the mated assembly. Python supplies contact and commanded
+wrenches through stage callbacks and controls event transitions. Explicit
+`simulator.docking.numeric_backend: python` selects the reference path.
+Bridges,
 alternate force models, attitude disturbances, spacecraft resources, and
 individual API impulses are outside the supported envelope.
 

@@ -7,6 +7,7 @@ metadata:
     hooks, plots, and animations enabled.
 objects:
   rocket:
+    kind: rocket
     enabled: true
     role: rocket
     preset: ../sim/presets/objects/basic_two_stage_rocket.yaml
@@ -58,14 +59,6 @@ objects:
         - 0.0001
       estimation:
         type: ekf
-    flight_software:
-      stack: fsw.rpo_reference
-      hardware_profile: hardware.ideal_wrench.v1
-      params:
-        max_acceleration_m_s2: 0.02
-        reference_object_id: target
-        translation_mode: ric_hold
-        goal_type: rpo.ric_hold
   chaser:
     enabled: true
     role: chaser

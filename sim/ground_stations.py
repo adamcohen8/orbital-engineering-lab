@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import asdict
+from bisect import bisect_left
+from dataclasses import asdict, replace
 from typing import Any
 
 import numpy as np
@@ -16,6 +17,7 @@ from sim.dynamics.orbit.frames import (
     transform_state,
 )
 from sim.observations import ObservationPacket, ingest_observations
+from sim.sensors.access import _cadence_due
 from sim.utils.geodesy import (
     WGS84_A_KM,
     WGS84_B_KM,
@@ -25,9 +27,32 @@ from sim.utils.geodesy import (
 )
 
 
-def _json_float(value: float) -> float | None:
-    x = float(value)
-    return x if np.isfinite(x) else None
+def _ground_frame_context(
+    context: FrameContext | None, jd_utc_start: float | None, *, source: str = "ground_station"
+) -> FrameContext:
+    if context is None:
+        return frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source=source)
+    if jd_utc_start is None:
+        return context
+    if context.jd_utc_start is None:
+        return replace(context, jd_utc_start=jd_utc_start)
+    if context.jd_utc_start != float(jd_utc_start):
+        raise ValueError("ground-station frame context and jd_utc_start disagree.")
+    return context
+
+
+def _access_metric_history(values: np.ndarray) -> tuple[list[float | None], np.ndarray]:
+    """Share one finite mask between the JSON history and summary extrema."""
+    finite = np.isfinite(values)
+    if finite.all():
+        return values.tolist(), values
+    valid = values[finite]
+    if not valid.size:
+        return [None] * values.size, valid
+    history = values.tolist()
+    for index in np.flatnonzero(~finite):
+        history[index] = None
+    return history, valid
 
 
 def _validated_time_vector(t_s: np.ndarray) -> np.ndarray:
@@ -134,6 +159,17 @@ def _line_of_sight_from_ground_batch(
     return result
 
 
+def _uses_eci_history(object_state_frames: dict[str, str] | None, object_id: str) -> bool:
+    # The run payload supplies a plain string-keyed catalog. Avoid copying it
+    # for every station/target pair. Preserve normalization for custom inputs.
+    if object_state_frames is None and type(object_id) is str:
+        return True
+    frames = object_state_frames
+    if type(frames) is not dict or type(object_id) is not str:
+        frames = dict(frames or {})
+    return str(frames.get(str(object_id), "eci") or "eci").lower() == "eci"
+
+
 def evaluate_ground_station_access(
     *,
     ground_stations: list[GroundStationSection],
@@ -154,7 +190,7 @@ def evaluate_ground_station_access(
     tt = _validated_time_vector(t_s)
     if not stations or tt.size == 0:
         return {}, {}
-    frame_ctx = frame_context or frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source="ground_station")
+    frame_ctx = _ground_frame_context(frame_context, jd_utc_start)
 
     histories: dict[str, dict[str, dict[str, Any]]] = {}
     summaries: dict[str, dict[str, dict[str, Any]]] = {}
@@ -171,7 +207,7 @@ def evaluate_ground_station_access(
         station_hist: dict[str, dict[str, Any]] = {}
         station_summary: dict[str, dict[str, Any]] = {}
         for object_id, hist in sorted(truth_hist.items()):
-            if str(dict(object_state_frames or {}).get(str(object_id), "eci") or "eci").lower() != "eci":
+            if not _uses_eci_history(object_state_frames, object_id):
                 continue
             arr = np.asarray(hist, dtype=float)
             if arr.ndim != 2 or arr.shape[1] < 3:
@@ -201,7 +237,9 @@ def evaluate_ground_station_access(
             elevation_deg = np.full(n, np.nan, dtype=float)
             elevation_deg[zero_range] = 90.0
             if np.any(nonzero_range):
-                enu = rho_ecef[nonzero_range] @ enu_rot.T
+                # Match the per-epoch measurement matvec. A matrix-matrix
+                # reduction can flip the inclusive mask when more rows arrive.
+                enu = (enu_rot @ rho_ecef[nonzero_range, :, None])[:, :, 0]
                 elevation_deg[nonzero_range] = np.rad2deg(
                     np.arctan2(enu[:, 2], np.hypot(enu[:, 0], enu[:, 1]))
                 )
@@ -230,13 +268,13 @@ def evaluate_ground_station_access(
             access_duration_s = 0.0
             if tt.size > 1:
                 access_duration_s = float(np.sum(dt * access[:-1].astype(float)))
-            finite_range = range_km[np.isfinite(range_km)]
-            finite_elev = elevation_deg[np.isfinite(elevation_deg)]
+            range_history, finite_range = _access_metric_history(range_km)
+            elevation_history, finite_elev = _access_metric_history(elevation_deg)
             station_hist[str(object_id)] = {
                 "access": access.tolist(),
                 "line_of_sight": los_ok.tolist(),
-                "range_km": [_json_float(x) for x in range_km],
-                "elevation_deg": [_json_float(x) for x in elevation_deg],
+                "range_km": range_history,
+                "elevation_deg": elevation_history,
                 "reason": reason,
             }
             station_summary[str(object_id)] = {
@@ -267,6 +305,28 @@ def evaluate_ground_station_access(
     return histories, summaries
 
 
+def _after_cadence_miss(times: np.ndarray, k: int, last_emit_t: float, cadence_s: float) -> int:
+    """Skip a run of samples known to precede the next possible emission."""
+    # At nonnegative times both elapsed time and the clock ulp are
+    # nondecreasing. Thus _cadence_due can only switch from False to True
+    # for fixed last_emit_t and cadence_s. Keep negative times sequential.
+    if times[k] < 0.0:
+        return k + 1
+
+    def due(t: float) -> bool:
+        return _cadence_due(float(t), last_emit_t, cadence_s)
+
+    # Only search long spans. Bound the work by the gap, not the history size.
+    step = 8
+    lo = k + 1
+    while k + step < len(times) and not due(times[k + step]):
+        lo = k + step + 1
+        step *= 2
+    if lo == k + 1:
+        return lo
+    return bisect_left(times, True, lo, min(k + step, len(times)), key=due)
+
+
 def evaluate_ground_station_measurements(
     *,
     ground_stations: list[GroundStationSection],
@@ -289,7 +349,7 @@ def evaluate_ground_station_measurements(
     tt = _validated_time_vector(t_s)
     if not stations or tt.size == 0:
         return {}
-    frame_ctx = frame_context or frame_context_from_mapping({}, jd_utc_start=jd_utc_start, source="ground_station")
+    frame_ctx = _ground_frame_context(frame_context, jd_utc_start)
     start_jd = frame_ctx.jd_utc_start
 
     output: dict[str, dict[str, Any]] = {}
@@ -312,7 +372,7 @@ def evaluate_ground_station_measurements(
         }
         station_state_by_index: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         for object_id, hist in sorted(truth_hist.items()):
-            if str(dict(object_state_frames or {}).get(str(object_id), "eci") or "eci").lower() != "eci":
+            if not _uses_eci_history(object_state_frames, object_id):
                 continue
             arr = np.asarray(hist, dtype=float)
             if arr.ndim != 2 or arr.shape[1] < 6:
@@ -325,20 +385,34 @@ def evaluate_ground_station_measurements(
             n = tt.size
             rows: list[dict[str, Any]] = []
             skipped = {"cadence": 0, "line_of_sight": 0, "elevation": 0, "range": 0, "invalid_state": 0}
-            last_emit_t = -np.inf
-            rng = np.random.default_rng(_measurement_seed(cfg["seed"], station.id, str(object_id)))
+            # Derive the seed even for a resumed stream to keep ID validation
+            # in order, but only construct a generator for a fresh stream.
+            seed = _measurement_seed(cfg["seed"], station.id, str(object_id))
             stream_key = (station.id, str(object_id))
             if stream_state is not None and stream_key in stream_state:
                 last_emit_t, rng = stream_state[stream_key]
-            for k in range(n):
-                state = arr[k, :]
-                if state.size < 6 or not np.all(np.isfinite(state[:6])):
-                    skipped["invalid_state"] += 1
+            else:
+                last_emit_t = -np.inf
+                rng = np.random.default_rng(seed)
+            finite = np.isfinite(arr[:, :6]).all(axis=1)
+            skipped["invalid_state"] = n - int(np.count_nonzero(finite))
+            next_index = 0
+            while next_index < n:
+                k = next_index
+                next_index += 1
+                if not finite[k]:
                     continue
                 t = float(tt[k])
-                if t - last_emit_t < cfg["update_cadence_s"] - 1.0e-12:
-                    skipped["cadence"] += 1
+                if not _cadence_due(t, last_emit_t, cfg["update_cadence_s"]):
+                    if next_index == n:
+                        # The live ground adapter supplies just one epoch.
+                        skipped["cadence"] += 1
+                        continue
+                    next_index = _after_cadence_miss(tt, k, last_emit_t, cfg["update_cadence_s"])
+                    # Invalid rows have priority even inside a skipped span.
+                    skipped["cadence"] += int(np.count_nonzero(finite[k:next_index]))
                     continue
+                state = arr[k, :]
                 rotation = rotations_by_index.get(k)
                 if rotation is None:
                     rotation = eci_to_ecef_rotation_context(t, frame_ctx)
@@ -485,11 +559,7 @@ def ground_station_measurements_to_observation_packet(
         float(station.get("alt_km", 0.0) or 0.0),
     )
     enu_to_ecef = enu_to_ecef_rotation(float(station["lat_deg"]), float(station["lon_deg"]))
-    frame_ctx = frame_context or frame_context_from_mapping(
-        {},
-        jd_utc_start=jd_utc_start,
-        source="ground_station_observation_packet",
-    )
+    frame_ctx = _ground_frame_context(frame_context, jd_utc_start, source="ground_station_observation_packet")
     obs_rows: list[dict[str, Any]] = []
     for row_index, row in enumerate(rows):
         valid, reason = _ground_measurement_row_validity(row)
@@ -500,20 +570,16 @@ def ground_station_measurements_to_observation_packet(
             )
         t = float(row["time_s"])
         jd = row.get("jd_utc")
-        if jd is None and frame_ctx.jd_utc_start is not None:
-            jd = frame_ctx.jd_utc_start + t / 86400.0
         row_frame_ctx = frame_ctx
-        if frame_context is None and jd_utc_start is None and jd is not None:
-            # Measurement rows carry an absolute sample epoch.  Recover the
-            # run start before applying the row's relative time so the ECI
-            # conversion does not silently discard the absolute epoch or add
-            # the row time twice.
-            row_start_jd = float(jd) - t / 86400.0
-            row_frame_ctx = frame_context_from_mapping(
-                {},
-                jd_utc_start=row_start_jd,
-                source="ground_station_observation_packet",
-            )
+        if frame_ctx.jd_utc_start is not None:
+            expected_jd = frame_ctx.jd_utc_start + t / 86400.0
+            # Allow the same Julian date rounding as observation normalization.
+            if jd is not None and abs(float(jd) - expected_jd) * 86400.0 > 1.0e-4:
+                raise ValueError(f"ground-station measurement row {row_index} epoch disagrees with jd_utc_start.")
+            jd = expected_jd if jd is None else jd
+        elif jd is not None:
+            # Attach the absolute epoch without losing the supplied frame model.
+            row_frame_ctx = replace(frame_ctx, jd_utc_start=float(jd) - t / 86400.0)
         az = np.deg2rad(float(row["azimuth_deg"]))
         el = np.deg2rad(float(row["elevation_deg"]))
         rng = float(row["range_km"])
@@ -631,7 +697,12 @@ def _measurements_enabled(station: GroundStationSection) -> bool:
 
 
 def _measurement_seed(base_seed: int, station_id: str, object_id: str) -> int:
-    payload = f"{int(base_seed)}:{station_id}:{object_id}".encode()
+    # Keep existing streams when the station delimiter is unambiguous.
+    # A colon in the station ID otherwise aliases a prefix of the object ID.
+    if ":" in station_id:
+        payload = f"v2:{int(base_seed)}:{len(station_id)}:{station_id}:{object_id}".encode()
+    else:
+        payload = f"{int(base_seed)}:{station_id}:{object_id}".encode()
     return int.from_bytes(hashlib.sha256(payload).digest()[:8], "big", signed=False) % (2**32)
 
 

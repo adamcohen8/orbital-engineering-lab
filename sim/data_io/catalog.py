@@ -11,8 +11,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
-from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_reference
-from sim.dynamics.orbit.tle import TLEElements, ogp_mean_elements_from_mapping, parse_tle_lines, with_tle_checksum
+from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_rust
+from sim.dynamics.orbit.tle import (
+    TLEElements,
+    _ogp_ephemeris_error,
+    ogp_mean_elements_from_mapping,
+    parse_tle_lines,
+    with_tle_checksum,
+)
 from sim.frame_time import epoch_julian_date
 
 from .common import json_bytes, read_text, strict_json
@@ -128,9 +134,18 @@ def _gp_float(value, field: str) -> float:
 
 
 def from_elements(elements: TLEElements, *, object_name=None, object_id=None) -> CatalogRecord:
+    epoch = julian_date_to_datetime(elements.epoch_jd_utc)
+    if elements.line1 and elements.epoch_text:
+        from sim.dynamics.orbit.epoch import datetime_to_julian_date
+        from sim.dynamics.orbit.tle import tle_epoch_to_datetime
+
+        # Preserve the native 864 us ticks unless the elements were re-epoched.
+        encoded = tle_epoch_to_datetime(elements.epoch_text)
+        if datetime_to_julian_date(encoded) == elements.epoch_jd_utc:
+            epoch = encoded
     value = {key: getattr(elements, dest) for key, dest in FIELDS.items()}
     value.update(
-        EPOCH=julian_date_to_datetime(elements.epoch_jd_utc).isoformat().replace("+00:00", "Z"),
+        EPOCH=epoch.isoformat().replace("+00:00", "Z"),
         OBJECT_NAME=object_name or elements.norad_number or "OEL OBJECT",
         OBJECT_ID=object_id if object_id is not None else elements.international_designator,
     )
@@ -168,7 +183,7 @@ def decode_catalog_deliveries(raw: str, *, format: str, provider_profile="celest
         from .navigation import parse_navigation
 
         document = parse_navigation(raw, format=format)
-        from sim.interchange.ccsds_odm import OmmMessage
+        from sim.interchange.ccsds_odm import OmmMessage, _with_unit
 
         if not isinstance(document, OmmMessage):
             raise DataIOError("Expected an OMM.")
@@ -182,7 +197,12 @@ def decode_catalog_deliveries(raw: str, *, format: str, provider_profile="celest
                 "REF_FRAME": document.metadata.ref_frame,
                 "TIME_SYSTEM": document.metadata.time_system,
                 "MEAN_ELEMENT_THEORY": document.metadata.mean_element_theory,
-                **document.user_defined,
+                # GP rows have no separate units map. Keep each custom unit in
+                # its KVN value so a later OMM export can recover the annotation.
+                **{
+                    key: _with_unit(value, document.units.get(key))
+                    for key, value in document.user_defined.items()
+                },
             }
         ]
         for field in ("creation_date", "originator", "message_id", "classification"):
@@ -207,7 +227,10 @@ def decode_catalog_deliveries(raw: str, *, format: str, provider_profile="celest
                 index += 1
             if index + 1 >= len(lines):
                 raise DataIOError("Incomplete TLE pair.")
-            elements = parse_tle_lines(lines[index], lines[index + 1], require_checksum=True)
+            try:
+                elements = parse_tle_lines(lines[index], lines[index + 1], require_checksum=True)
+            except ValueError as exc:
+                raise DataIOError(str(exc)) from exc
             result.append(from_elements(elements, object_name=name))
             index += 2
         if not result or len(result) > MAX_OBJECTS:
@@ -226,15 +249,39 @@ def decode_catalog_deliveries(raw: str, *, format: str, provider_profile="celest
 
 
 def _unique_catalog(records: list[CatalogRecord]) -> list[CatalogRecord]:
-    identities = [(r.object_id, r.elements.epoch_jd_utc) for r in records]
-    if len(set(identities)) != len(identities):
-        raise DataIOError("Duplicate object/epoch catalog records.")
+    identities = set()
+    norad_ids = set()
+    for record in records:
+        epoch = record.elements.epoch_jd_utc
+        identity = (record.object_id, epoch)
+        # Only an explicit catalog number has numeric identity. Preserve
+        # source spelling and treat fallback object IDs and names as text.
+        number = record.fields.get("NORAD_CAT_ID")
+        norad = (int(number), epoch) if number else None
+        if identity in identities or norad in norad_ids:
+            raise DataIOError("Duplicate object/epoch catalog records.")
+        identities.add(identity)
+        if norad is not None:
+            norad_ids.add(norad)
     return records
+
+
+def _tle_minimum_exponent(value: float) -> str | None:
+    # The standard formatter normalizes to five significant digits. Below
+    # 0.10000e-9 this overflows the one-digit exponent, but a leading-zero
+    # mantissa at exponent -9 can still encode multiples of 1e-14.
+    if not 0 < abs(value) < 1e-10:
+        return None
+    if abs(value) < 1e-14:
+        raise DataIOError("TLE compact field is below the smallest nonzero magnitude.")
+    return f"{round(value * 1e14): 06d}-9"
 
 
 def encode_tle(record: CatalogRecord) -> str:
     """Use the independent SGP4 package's standard formatter; never truncate IDs."""
     e = record.elements
+    if error := _ogp_ephemeris_error(e):
+        raise DataIOError(error)
     if not str(e.norad_number).isdigit() or not 1 <= int(e.norad_number) <= 99999:
         raise DataIOError("TLE requires a representable five-digit NORAD ID; export OMM/GP for larger IDs.")
     dt = julian_date_to_datetime(e.epoch_jd_utc)
@@ -247,16 +294,20 @@ def encode_tle(record: CatalogRecord) -> str:
         from sgp4.exporter import export_tle
     except ImportError as exc:
         raise DataIOError("TLE formatting requires the 'sgp4' IO dependency.") from exc
+    # Reserve fixed-width fields on the formatting-only Satrec when its
+    # normalized exponent would overflow. Restore them after width checks.
+    ddot_field = _tle_minimum_exponent(e.mean_motion_second_derivative_rev_per_day3)
+    bstar_field = _tle_minimum_exponent(e.bstar)
     sat = Satrec()
-    # SGP4's init inputs use radians/minute and actual derivative conventions.
+    # SGP4's init inputs use radians/minute and the TLE derivative conventions.
     sat.sgp4init(
         WGS72,
         "i",
         int(e.norad_number),
         e.epoch_jd_utc - 2433281.5,
-        e.bstar,
+        0.0 if bstar_field else e.bstar,
         e.mean_motion_derivative_rev_per_day2 * 2 * math.pi / 1440**2,
-        e.mean_motion_second_derivative_rev_per_day3 * 2 * math.pi / 1440**3,
+        0.0 if ddot_field else e.mean_motion_second_derivative_rev_per_day3 * 2 * math.pi / 1440**3,
         e.eccentricity,
         math.radians(e.argp_deg),
         math.radians(e.inclination_deg),
@@ -279,6 +330,10 @@ def encode_tle(record: CatalogRecord) -> str:
         raise DataIOError("MEAN_MOTION_DOT cannot be represented in the TLE field.")
     if len(line1) != 69 or len(line2) != 69:
         raise DataIOError("TLE field width overflow.")
+    if ddot_field or bstar_field:
+        line1 = with_tle_checksum(
+            f"{line1[:44]}{ddot_field or line1[44:52]} {bstar_field or line1[53:61]}{line1[61:]}"
+        )
     days_in_year = 366 if isleap(dt.year) else 365
     if line1[20:32] == f"{days_in_year + 1:03d}.00000000":
         next_year = dt.year + 1
@@ -366,7 +421,7 @@ def propagate_catalog(record: CatalogRecord, *, start_epoch: str, duration_s: fl
     epoch = parse_time(start_epoch)
     times = np.unique(np.minimum(np.arange(count) * step_s, duration_s))
     start_offset_min = (epoch_julian_date(epoch, "UTC") - record.elements.epoch_jd_utc) * 1440.0
-    result = ogp_propagate_teme_batch_reference([record.elements], start_offset_min + times / 60.0)
+    result = ogp_propagate_teme_batch_rust([record.elements], start_offset_min + times / 60.0)
     if not np.all(result.success):
         raise DataIOError(f"OGP propagation failed: {result.errors.tolist()}.")
     positions, velocities = result.position_teme_km[0], result.velocity_teme_km_s[0]
@@ -378,5 +433,5 @@ def propagate_catalog(record: CatalogRecord, *, start_epoch: str, duration_s: fl
         times,
         np.hstack((positions, velocities)),
         str(record.fields.get("OBJECT_NAME", record.object_id)),
-        metadata={"gp_input": record.fields, "propagation": "OEL OGP"},
+        metadata={"gp_input": record.fields, "propagation": "OEL OGP", "runtime_backend": result.backend},
     )

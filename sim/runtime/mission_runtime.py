@@ -42,6 +42,9 @@ def _deploy_from_rocket(agent: AgentRuntime, rocket: AgentRuntime, t_next: float
         t_s=t_next,
         resource_state=resource_state,
     )
+    # Only reinitialize an existing legacy estimator. A v2 satellite
+    # reports its stack's published navigation and a trajectory-only
+    # satellite has no estimator. Neither should get a frozen truth copy.
     if agent.belief is not None and agent.belief.state.size >= 13:
         agent.belief = StateBelief(
             state=np.hstack(
@@ -55,7 +58,7 @@ def _deploy_from_rocket(agent: AgentRuntime, rocket: AgentRuntime, t_next: float
             covariance=np.eye(13) * 1e-4,
             last_update_t_s=t_next,
         )
-    else:
+    elif agent.belief is not None:
         agent.belief = StateBelief(
             state=np.hstack((agent.truth.position_eci_km, agent.truth.velocity_eci_km_s)),
             covariance=np.eye(6) * 1e-4,

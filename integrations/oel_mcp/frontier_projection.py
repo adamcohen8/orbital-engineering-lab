@@ -151,6 +151,13 @@ def _looks_like_json(value: str) -> bool:
 
 
 def _contains_absolute_local_path(value: str) -> bool:
+    # Every local path pattern requires a separator. Check the original
+    # string only after root and embedded JSON projection (including escapes).
+    # Keep the full regex path for str subclasses with custom containment.
+    plain_text = type(value) is str
+    if plain_text and "/" not in value and "\\" not in value:
+        return False
+
     # A complete URL, including file:// URLs, is an intentional non-local-path
     # value at this boundary.  Scheme URLs embedded in prose are masked while
     # looking for a separate local path, so the URL itself is not mistaken for
@@ -159,7 +166,11 @@ def _contains_absolute_local_path(value: str) -> bool:
         return False
     if value.strip() == "/":
         return True
-    search_value = _URL_TOKEN_RE.sub(" ", value)
+    # Without the literal delimiter, URL masking is a no-op. Trying every
+    # scheme start in a long encoded field can otherwise take quadratic time.
+    search_value = value
+    if not plain_text or "://" in value:
+        search_value = _URL_TOKEN_RE.sub(" ", value)
     return bool(
         _POSIX_ABSOLUTE_RE.search(search_value)
         or _WINDOWS_DRIVE_ABSOLUTE_RE.search(search_value)

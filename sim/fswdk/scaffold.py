@@ -117,6 +117,9 @@ def scaffold_candidate(
         physical_scenario_path = writer_root / workbench.scenario_path.relative_to(logical_root)
     smoke_config = yaml.safe_load(physical_scenario_path.read_text(encoding="utf-8"))
     smoke_config["simulator"]["duration_s"] = 20.0
+    controlled_id = "target" if template == "adcs" else "chaser"
+    task_period_s = 0.2 if template == "adcs" else 0.5
+    smoke_config["objects"][controlled_id]["flight_software"]["task_period_s"] = task_period_s
     smoke_config["outputs"].setdefault("stats", {})["print_summary"] = False
     smoke_payload = yaml.safe_dump(smoke_config, sort_keys=False).encode("utf-8")
     if writer is None:
@@ -147,7 +150,7 @@ def scaffold_candidate(
         "module": workbench.module_path,
         "class_name": workbench.class_name,
         "hardware_profile": "hardware.ideal_wrench.v1",
-        "task_period_s": 0.2 if template == "adcs" else 0.5,
+        "task_period_s": task_period_s,
         "params": {"satellite_id": "target" if template == "adcs" else "chaser"},
     }
     if template == "rpo":

@@ -542,7 +542,10 @@ def _require_validated(
     actual = str(receipt["result"]["validation_id"])
     if validation_id not in (None, "") and validation_id != actual:
         raise PermissionError("The supplied validation_id is stale or does not match the current candidate.")
-    return load_candidate(manifest, workspace_root=workspace_root), receipt
+    candidate = load_candidate(manifest, workspace_root=workspace_root)
+    if candidate.candidate_sha256 != receipt["candidate"]["candidate_sha256"]:
+        raise PermissionError("Candidate identity changed during validation.")
+    return candidate, receipt
 
 
 def _require_candidate_current(candidate: Any) -> None:
@@ -761,7 +764,7 @@ def run_smoke(
         scenario_sha256 = sha256_file(physical_scenario)
     packet = {
         "schema": RUN_MANIFEST_SCHEMA_ID,
-        "status": "passed",
+        "status": "failed" if summary.get("terminated_early", False) else "passed",
         "generated_utc": generated_utc(),
         "candidate": candidate.identity(),
         "manifest_path": str(candidate.manifest_path),
@@ -808,7 +811,10 @@ def verify_receipt(receipt_path: str | Path, *, workspace_root: str | Path = ROO
         candidate_current = bool(expected and expected == current.candidate_sha256)
     artifact_results: list[dict[str, Any]] = []
     artifacts_current = True
-    for item in list(raw.get("artifacts", []) or []):
+    artifacts = list(raw.get("artifacts", []) or [])
+    if schema == RUN_MANIFEST_SCHEMA_ID:
+        artifacts.append({"path": raw.get("scenario_path", ""), "sha256": raw.get("scenario_sha256", "")})
+    for item in artifacts:
         artifact = dict(item or {})
         artifact_path = _inside_workspace(Path(str(artifact.get("path", ""))), root, label="Receipt artifact")
         expected_hash = str(artifact.get("sha256", ""))

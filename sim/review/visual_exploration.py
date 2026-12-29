@@ -126,11 +126,14 @@ def _projections(base, packets):
             )
             for k, h in sources.items()
         }
+        prepared = {}
         for frame in schedule:
             if frame["hold"]:
                 continue
             tables = {}
-            state = _state(base, sources, frame["tick"], frame["event"], visible_tables=tables)
+            state = _state(
+                base, sources, frame["tick"], frame["event"], visible_tables=tables, prepared=prepared
+            )
             yield state, tables, bindings, schedule
     else:
         data = plan(base, packets)["data"]
@@ -208,7 +211,7 @@ def _poses(panel, items, state):
     return matrices, projections
 
 
-def _rows(items, table, options, projections, j, weights):
+def _rows(items, table, options, projections, j, weights, *, included_ids=None):
     row_key = _identity(table, options)
     seen = set()
     active = set(items.get("active", []))
@@ -223,10 +226,13 @@ def _rows(items, table, options, projections, j, weights):
             raise ValueError("Duplicate scientific row key. Add the independent trial or station to key or row_key")
         seen.add(key)
         identity = key[: len(options["key"])]
-        if "include" in options and list(identity) not in options["include"]:
-            omitted += 1
-            previous = None
-            continue
+        if "include" in options:
+            # Preserve source order, using the validated subset only for lookup.
+            included = identity in included_ids if included_ids is not None else list(identity) in options["include"]
+            if not included:
+                omitted += 1
+                previous = None
+                continue
         line_key = tuple(r[k] for k in row_key if k not in _EPOCH)
         attrs = {k: _scalar(r[k]) for k in options.get("filters", [])}
         point = dict(
@@ -273,6 +279,7 @@ def compile_exploration(spec, packets):
     base = _validate(spec, packets)
     opts = spec["explore"]
     include = opts.get("include")
+    keep = None
     if include is not None and (
         not isinstance(include, list)
         or not 1 <= len(include) <= 1000
@@ -334,7 +341,9 @@ def compile_exploration(spec, packets):
                     poses=4 if panel["type"] == "spatial_3d" else 0,
                 )
             for j, (layer, item) in enumerate(zip(panel["layers"], items, strict=True)):
-                key, points, omitted = _rows(item, tables[name], opts, projections, j, weights)
+                key, points, omitted = _rows(
+                    item, tables[name], opts, projections, j, weights, included_ids=keep
+                )
                 frame["omitted"] += omitted
                 total += len(points)
                 if total > 50000:

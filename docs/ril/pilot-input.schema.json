@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OEL RIL manual docking input on an accepted receipt",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "tick", "ttl", "controls"],
+  "properties": {
+    "id": {"$ref": "#/$defs/index"},
+    "tick": {"$ref": "#/$defs/index"},
+    "ttl": {"type": "integer", "minimum": 1, "maximum": 4},
+    "controls": {
+      "type": "object", "minProperties": 1, "additionalProperties": false,
+      "properties": {
+        "x": {"$ref": "#/$defs/axis"},
+        "y": {"$ref": "#/$defs/axis"},
+        "z": {"$ref": "#/$defs/axis"},
+        "roll": {"$ref": "#/$defs/axis"},
+        "pitch": {"$ref": "#/$defs/axis"},
+        "yaw": {"$ref": "#/$defs/axis"},
+        "arm_capture": {"type": "boolean"},
+        "hard_mate": {"type": "boolean"}
+      },
+      "not": {
+        "required": ["arm_capture", "hard_mate"],
+        "properties": {"arm_capture": {"const": true}, "hard_mate": {"const": true}}
+      }
+    }
+  },
+  "$defs": {
+    "index": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"},
+    "axis": {"type": "number", "minimum": -1, "maximum": 1}
+  }
+}

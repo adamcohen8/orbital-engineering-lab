@@ -14,7 +14,7 @@ from sim.flight_software.contracts import (
     ValidityInterval,
 )
 from sim.flight_software.game_stacks import GamePilotMode, GamePilotReferenceFlightSoftwareStack, _add_ticks, _throttle
-from sim.flight_software.reference_stacks import RpoReferenceFlightSoftwareStack
+from sim.flight_software.reference_stacks import OrbitReferenceFlightSoftwareStack, RpoReferenceFlightSoftwareStack
 from sim.flight_software.rust_game_backend import (
     RustOrbitNavigator,
     RustTranslationAllocator,
@@ -157,6 +157,30 @@ class RustRpoFlightSoftwareStack(RpoReferenceFlightSoftwareStack):
         return RustTranslationController(config)
 
 
+class RustOrbitReferenceFlightSoftwareStack(OrbitReferenceFlightSoftwareStack):
+    """Native translation/navigation path for the orbit-reference stack."""
+
+    numeric_backend = "rust"
+
+    def __init__(self, config, **kwargs):
+        extension()
+        super().__init__(
+            replace(config, attitude_controller=native_torque_controller(config.attitude_controller)), **kwargs
+        )
+        self._controller = RustTranslationController(config.control)
+        self._allocator = RustTranslationAllocator(config.allocator)
+        _bind_native_identity(self)
+
+    def _new_navigator(self):
+        navigator = super()._new_navigator()
+        if isinstance(navigator, RustOrbitNavigator):
+            return navigator
+        return RustOrbitNavigator.from_navigator(navigator)
+
+    def _new_controller(self, config):
+        return RustTranslationController(config)
+
+
 def game_stack_type(stack_type, backend):
     if backend == "python":
         return stack_type
@@ -166,4 +190,6 @@ def game_stack_type(stack_type, backend):
         return RustGamePilotFlightSoftwareStack
     if stack_type is RpoReferenceFlightSoftwareStack:
         return RustRpoFlightSoftwareStack
+    if stack_type is OrbitReferenceFlightSoftwareStack:
+        return RustOrbitReferenceFlightSoftwareStack
     raise ValueError(f"Rust game backend does not support {stack_type.stack_id}")

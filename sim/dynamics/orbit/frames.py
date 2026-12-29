@@ -93,6 +93,10 @@ class FrameContext:
             if not np.isfinite(numeric):
                 raise ValueError(f"{name} must be finite when provided.")
             object.__setattr__(self, name, numeric)
+        # Manual EOP rotation uses DAT when supplied. Give force models and
+        # metadata the same TT epoch even for directly constructed frames.
+        if self.model == FRAME_MODEL_IAU76_80_EOP and not self.eop_path and self.dat_s is not None:
+            object.__setattr__(self, "tt_minus_utc_s", self.dat_s + 32.184)
 
     @property
     def legacy_frame_model(self) -> str:
@@ -507,25 +511,17 @@ def _eop_dat_change_intervals(eop_path: str) -> tuple[tuple[float, float], ...]:
     return _eop_dat_change_intervals_cached(resolved, _eop_file_signature(resolved))
 
 
-def _validate_eop_elapsed_interval(jd_utc_start: float, t_s: float, eop_path: str) -> None:
+def _validate_eop_elapsed_interval(
+    jd_utc_start: float, t_s: float, eop_path: str, *, interpolate: bool = True,
+) -> None:
     """Reject EOP-backed elapsed-time requests that cross a DAT step."""
 
     elapsed = float(t_s)
     if elapsed == 0.0:
         return
-    start_mjd = float(jd_utc_start) - _MJD0
-    end_mjd = start_mjd + elapsed / _DAYSEC
-    lower, upper = sorted((start_mjd, end_mjd))
-    for _left, right in _eop_dat_change_intervals(eop_path):
-        # Include the right endpoint: 86400 SI seconds from the start of a
-        # positive leap-second day still lands one second before the next
-        # UTC midnight, so mapping it to the DAT transition is unsafe.
-        if lower < right <= upper:
-            raise ValueError(
-                "EOP-backed UTC elapsed time crosses a DAT leap-second boundary "
-                f"near MJD {right:.9f}; the current fixed-86400-second UTC "
-                "conversion is not leap-second aware."
-            )
+    _validate_eop_elapsed_intervals(
+        jd_utc_start, elapsed, _eop_dat_change_intervals(eop_path), interpolate=interpolate,
+    )
 
 
 @lru_cache(maxsize=8192)
@@ -937,7 +933,9 @@ def _eop_rotation_batch(context, times):
         return None
     for left, right in _eop_dat_change_intervals(path):
         start = context.jd_utc_start - _MJD0
-        if (min(start, start + times[0] / _DAYSEC) < right <= max(start, start + times[-1] / _DAYSEC)
+        left_s, right_s = (left - start) * _DAYSEC, (right - start) * _DAYSEC
+        if (min(0.0, times[0]) < right_s <= max(0.0, times[-1])
+                or np.any((left_s < times) & (times < right_s))
                 or np.any((left < mjd) & (mjd < right))):
             return None
     xp, yp, dut, dat, dp, de = (np.interp(mjd, table[0], column) for column in table[1:])
@@ -1171,7 +1169,7 @@ def transform_state(
         rot = eci_to_ecef_rotation_context(t_s, context)
         rot_dot = (
             _simple_rotation_derivative_from_rotation(t_s, context, rot)
-            if context.model == FRAME_MODEL_SIMPLE_GMST
+            if not context.eop_rotation_available
             else _eci_to_ecef_rotation_derivative_context(t_s, context)
         )
         return rot @ pos, rot @ vel + rot_dot @ pos
@@ -1179,7 +1177,7 @@ def transform_state(
         rot = eci_to_ecef_rotation_context(t_s, context)
         rot_dot = (
             _simple_rotation_derivative_from_rotation(t_s, context, rot)
-            if context.model == FRAME_MODEL_SIMPLE_GMST
+            if not context.eop_rotation_available
             else _eci_to_ecef_rotation_derivative_context(t_s, context)
         )
         pos_eci = rot.T @ pos
@@ -1197,7 +1195,7 @@ def _normalize_runtime_frame(value: str) -> str:
 
 
 def _eci_to_ecef_rotation_derivative_context(t_s: float, context: FrameContext) -> np.ndarray:
-    if context.model == FRAME_MODEL_SIMPLE_GMST:
+    if not context.eop_rotation_available:
         return _simple_rotation_derivative(t_s, context)
     return _rotation_derivative_from_evaluator(
         float(t_s), lambda sample_t: eci_to_ecef_rotation_context(sample_t, context)
@@ -1207,7 +1205,9 @@ def _eci_to_ecef_rotation_derivative_context(t_s: float, context: FrameContext) 
 def _simple_rotation_derivative(t_s: float, context: FrameContext) -> np.ndarray:
     # Differentiate the selected rotation law directly. Finite differences of
     # large Julian dates inject epoch quantization into station velocities.
-    rotation = eci_to_ecef_rotation(float(t_s), context.jd_utc_start)
+    # Use the normal dispatcher so an IAU fallback still warns and a
+    # configured EOP source without an epoch still fails validation.
+    rotation = eci_to_ecef_rotation_context(float(t_s), context)
     return _simple_rotation_derivative_from_rotation(t_s, context, rotation)
 
 
@@ -1293,25 +1293,37 @@ def _eop_cache_path(eop_path: str) -> str:
     # file the OS opens. Relative paths still bind to the current directory.
     return expanded if os.path.isabs(expanded) else os.path.join(os.getcwd(), expanded)
 
-def _validate_eop_elapsed_intervals(jd_utc_start: float, t_s: float, intervals: tuple) -> None:
+def _validate_eop_elapsed_intervals(
+    jd_utc_start: float, t_s: float, intervals: tuple, *, interpolate: bool = True,
+) -> None:
     """Apply the elapsed-time policy to an already signature-bound table."""
 
     elapsed = float(t_s)
     if elapsed == 0.0:
         return
     start_mjd = float(jd_utc_start) - _MJD0
-    end_mjd = start_mjd + elapsed / _DAYSEC
-    lower, upper = sorted((start_mjd, end_mjd))
-    for _left, right in intervals:
+    lower, upper = sorted((0.0, elapsed))
+    for left, right in intervals:
+        right_s = (right - start_mjd) * _DAYSEC
         # Include the right endpoint: 86400 SI seconds from the start of a
         # positive leap-second day still lands one second before the next
         # UTC midnight, so mapping it to the DAT transition is unsafe.
-        if lower < right <= upper:
+        if lower < right_s <= upper:
             raise ValueError(
                 "EOP-backed UTC elapsed time crosses a DAT leap-second boundary "
                 f"near MJD {right:.9f}; the current fixed-86400-second UTC "
                 "conversion is not leap-second aware."
             )
+        # A scalar JD can round an interior sample onto either exact knot.
+        # Retain the ordinary interpolation check for representable samples.
+        if interpolate and (left - start_mjd) * _DAYSEC < elapsed < right_s:
+            sample_mjd = float(jd_utc_start) + elapsed / _DAYSEC - _MJD0
+            if not left < sample_mjd < right:
+                raise ValueError(
+                    "EOP DAT changes within the requested interpolation bracket "
+                    f"[{left:.9f}, {right:.9f}]; linear DAT interpolation is "
+                    "unsafe across a leap-second boundary."
+                )
 
 
 class PreparedFrameEvaluator:
@@ -1399,7 +1411,7 @@ class PreparedFrameEvaluator:
         cached = self.derivatives.get(t)
         if cached is not None:
             return cached
-        if self.context.model == FRAME_MODEL_SIMPLE_GMST:
+        if not self.context.eop_rotation_available:
             return self._remember(self.derivatives, t, _simple_rotation_derivative(t, self.context))
         return self._remember(
             self.derivatives, t, _rotation_derivative_from_evaluator(t, self.rotation)

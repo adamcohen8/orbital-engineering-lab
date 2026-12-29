@@ -1171,7 +1171,8 @@ def _initl(
 
      #  ------------------ un-kozai the mean motion -----------------
      ak    = pow(xke / no, x2o3);
-     d1    = 0.75 * j2 * (3.0 * cosio2 - 1.0) / (rteosq * omeosq);
+     # Match the OGP regime selector and native WGS-72 recovery.
+     d1    = 0.75 * j2 * (3.0 * cosio2 - 1.0) / pow(omeosq, 1.5);
      del_  = d1 / (ak * ak);
      adel  = ak * (1.0 - del_ * del_ - del_ *
              (1.0 / 3.0 + 134.0 * del_ * del_ / 81.0));

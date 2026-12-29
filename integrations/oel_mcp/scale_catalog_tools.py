@@ -27,7 +27,7 @@ from integrations.oel_mcp.contracts import ToolContract, handling_properties, ob
 from integrations.oel_mcp.execution import cancellation_callback, secure_staged_file
 from sim.scale.ingest import ingest_ogp_mean_element_product, ingest_tle_file
 from sim.scale.store import summarize_store
-from sim.scale.windows import sample_count_for_window
+from sim.scale.windows import sample_count_for_duration
 
 _PATH = {"type": "string", "minLength": 1, "maxLength": 4096}
 _APPROVAL = object_schema(
@@ -542,11 +542,9 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
         raise ValueError("duration_s exceeds the bounded civilian-screening horizon.")
     if step < _MIN_SCREEN_STEP_S:
         raise ValueError("step_s is below the bounded civilian-screening cadence.")
-    # The single propagation window is sampled after conversion to Julian
-    # dates. Reuse the owner's cadence tolerance for budgets and evidence.
-    sample_count = sample_count_for_window(
-        start_jd_utc=start, end_jd_utc=start + duration / 86400.0, step_s=step
-    )
+    # The one planned window spans the requested elapsed duration. A Julian
+    # date round trip can move a partial window onto the next cadence.
+    sample_count = sample_count_for_duration(duration_s=duration, step_s=step)
     if sample_count > _MAX_SCREEN_SAMPLES_PER_OBJECT:
         raise ValueError("duration_s and step_s exceed the per-object sample budget.")
     if threshold <= 0.0 or threshold > 100_000.0:
@@ -590,7 +588,7 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
                 },
                 "propagation": {
                     "model": "ogp",
-                    "backend": "scalar",
+                    "backend": "rust",
                     "output_frame": "teme",
                     "start_jd_utc": start,
                     "duration_s": duration,
@@ -601,7 +599,7 @@ def _screen_catalog(handler: Any, arguments: Mapping[str, Any], *, cancel_event:
                     "mode": "sampled_distance",
                     "distance_threshold_km": threshold,
                     "promotion_limit": _MAX_SCREEN_OBJECTS * (_MAX_SCREEN_OBJECTS - 1) // 2,
-                    "numeric_backend": "python",
+                    "numeric_backend": "rust",
                 },
                 "onp_handoff": {"enabled": False, "output_dir": str(scratch / "onp")},
                 "planner": {

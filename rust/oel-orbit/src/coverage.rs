@@ -163,7 +163,22 @@ pub fn surface_targets_ecef(
         inside_range: Vec::with_capacity(count),
         available: Vec::with_capacity(count),
     };
-    let pattern_cosine = (half_angle_rad + angular_tolerance_rad).cos();
+    let angular_limit = half_angle_rad + angular_tolerance_rad;
+    let pattern_cosine = angular_limit.cos();
+    let inside_cone = |index: usize, cosine: f64| {
+        // Allow for the accepted 1e-10 boresight norm error and rounding. Near
+        // the cutoff, distinct small angles can have the same rounded cosine.
+        if (cosine - pattern_cosine).abs() > 2.0e-10 {
+            return cosine >= pattern_cosine;
+        }
+        let target = row3(target_ecef_km, index);
+        let delta = [
+            target[0] - observer_ecef_km[0],
+            target[1] - observer_ecef_km[1],
+            target[2] - observer_ecef_km[2],
+        ];
+        cross_norm(&delta, &boresight_ecef).atan2(dot3(&delta, &boresight_ecef)) <= angular_limit
+    };
     #[allow(unused_mut)]
     let mut next_index = 0;
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
@@ -188,7 +203,7 @@ pub fn surface_targets_ecef(
                 return Err("observer/target range must be positive and finite".into());
             }
             let visible = horizons[lane] > range_tolerance_km;
-            let inside_pattern = cosines[lane] >= pattern_cosine;
+            let inside_pattern = inside_cone(next_index + lane, cosines[lane]);
             let inside_range = max_range_km
                 .map(|maximum| range <= maximum + range_tolerance_km)
                 .unwrap_or(true);
@@ -229,7 +244,7 @@ pub fn surface_targets_ecef(
         );
         let cosine = dot3(&delta, &boresight_ecef) / range;
         let visible = horizon > range_tolerance_km;
-        let inside_pattern = cosine >= pattern_cosine;
+        let inside_pattern = inside_cone(index, cosine);
         let inside_range = max_range_km
             .map(|maximum| range <= maximum + range_tolerance_km)
             .unwrap_or(true);
@@ -520,31 +535,27 @@ pub fn access_batch(
         }
         if let Some(angle) = fov_half_angle_rad {
             if range > 0.0 {
-                let boresight = if let Some(values) = boresight_eci {
-                    let supplied = row3(values, index);
-                    let supplied_norm = norm3(&supplied);
-                    if supplied_norm <= 0.0 || !supplied_norm.is_finite() {
+                let axis = boresight_eci.map_or(observer, |values| row3(values, index));
+                let separation = if boresight_eci.is_none() && norm3(&observer) < 1.0e-12 {
+                    // Preserve the scalar model's default-axis denominator floor.
+                    let floored = observer.map(|v| v / 1.0e-12);
+                    (dot3(&floored, &delta) / range).clamp(-1.0, 1.0).acos()
+                } else {
+                    // Scale before taking products so any nonzero finite
+                    // boresight works, even when its squared norm overflows.
+                    let scale = axis[0].abs().max(axis[1].abs()).max(axis[2].abs());
+                    if scale == 0.0 {
                         available.push(0);
                         reasons.push("boresight".into());
                         continue;
                     }
-                    [
-                        supplied[0] / supplied_norm,
-                        supplied[1] / supplied_norm,
-                        supplied[2] / supplied_norm,
-                    ]
-                } else {
-                    // Keep the Python reference's small-observer behavior as
-                    // well as its exact-zero fallback.
-                    let denominator = norm3(&observer).max(1.0e-12);
-                    [
-                        observer[0] / denominator,
-                        observer[1] / denominator,
-                        observer[2] / denominator,
-                    ]
+                    let direction = axis.map(|v| v / scale);
+                    // Apply identical scaling to preserve exact on-axis rays.
+                    let los_scale = delta[0].abs().max(delta[1].abs()).max(delta[2].abs());
+                    let ray = delta.map(|v| v / los_scale);
+                    cross_norm(&direction, &ray).atan2(dot3(&direction, &ray))
                 };
-                let cosine = (dot3(&boresight, &delta) / range).clamp(-1.0, 1.0);
-                if cosine.acos() > angle {
+                if separation > angle {
                     available.push(0);
                     reasons.push("solid_angle".into());
                     continue;
@@ -1703,7 +1714,11 @@ mod python {
             let tolerance = time_tolerance_s.unwrap();
             let limit = max_iterations.unwrap();
             while right_time - left_time > tolerance && iterations < limit {
-                let midpoint = 0.5 * (left_time + right_time);
+                let midpoint = left_time.midpoint(right_time);
+                // Keep the bracket intact if no interior epoch is representable.
+                if midpoint <= left_time || midpoint >= right_time {
+                    break;
+                }
                 let callback_result = evaluator_at_time
                     .as_ref()
                     .expect("evaluator is present")
@@ -1744,7 +1759,7 @@ mod python {
                 if provider_unavailable {
                     original_right_time
                 } else {
-                    0.5 * (left_time + right_time)
+                    left_time.midpoint(right_time)
                 },
                 left_time,
                 right_time,

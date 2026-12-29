@@ -66,6 +66,8 @@ def compare_handoff(
     _check(checks, "product.valid", "contract", True, product_report.valid)
     _check(checks, "product.promotable", "contract", True, product_report.promotable)
     _check(checks, "manifest.valid", "contract", True, manifest_report.valid)
+    _check(checks, "manifest.output_status", "contract", "validated", dict(manifest.get("output") or {}).get("status"))
+    _check(checks, "manifest.failures", "contract", [], manifest.get("failures"))
     _check(checks, "manifest.execution_boundary", "execution", False, manifest.get("execution_occurred"))
 
     product_id = str(product.get("product_id", "") or "")
@@ -180,6 +182,20 @@ def compare_handoff(
     return packet
 
 
+def _expected_continuation_specs(payload: Mapping[str, Any]) -> dict[str, Any]:
+    expected_specs = deepcopy(dict(payload.get("object_specs", {}) or {}))
+    resource = dict(payload.get("resource_state", {}) or {})
+    if resource:
+        expected_specs["mass_kg"] = float(resource["mass_kg"])
+        if resource.get("propellant_state") == "tracked":
+            expected_specs["dry_mass_kg"] = float(resource["dry_mass_kg"])
+            expected_specs["fuel_mass_kg"] = float(resource["fuel_mass_kg"])
+        else:
+            expected_specs.pop("dry_mass_kg", None)
+            expected_specs.pop("fuel_mass_kg", None)
+    return expected_specs
+
+
 def _compare_absolute_state(
     checks: list[dict[str, Any]],
     product: Mapping[str, Any],
@@ -204,16 +220,7 @@ def _compare_absolute_state(
         dict(state.get("epoch", {}) or {}).get("value"),
         dict(scenario.get("simulator", {}) or {}).get("initial_jd_utc"),
     )
-    expected_specs = deepcopy(dict(payload.get("object_specs", {}) or {}))
-    resource = dict(payload.get("resource_state", {}) or {})
-    if resource:
-        expected_specs["mass_kg"] = float(resource["mass_kg"])
-        if resource.get("propellant_state") == "tracked":
-            expected_specs["dry_mass_kg"] = float(resource["dry_mass_kg"])
-            expected_specs["fuel_mass_kg"] = float(resource["fuel_mass_kg"])
-        else:
-            expected_specs.pop("dry_mass_kg", None)
-            expected_specs.pop("fuel_mass_kg", None)
+    expected_specs = _expected_continuation_specs(payload)
     _check(checks, "state.object_specs", "object", expected_specs, scenario_obj.get("specs", {}))
     expected_force = deepcopy(
         dict(dict(payload.get("model_assumptions", {}) or {}).get("orbit_force_model", {}) or {})
@@ -325,36 +332,59 @@ def _compare_satellite_checkpoint(
     checks: list[dict[str, Any]], product: Mapping[str, Any], scenario: Mapping[str, Any]
 ) -> None:
     payload = dict(product.get("payload", {}) or {})
+    _compare_checkpoint_object(checks, payload, scenario, context=False)
+    for item in payload.get("context_states") or ():
+        _compare_checkpoint_object(checks, item, scenario, context=True)
+
+
+def _compare_checkpoint_object(
+    checks: list[dict[str, Any]], payload: Mapping[str, Any], scenario: Mapping[str, Any], *, context: bool
+) -> None:
+    from sim.scenarios import _pruned
+
     obj = dict(payload.get("object", {}) or {})
     object_id = str(obj.get("object_id", "") or "")
+    prefix = f"satellite.context.{object_id}" if context else "satellite"
     scenario_obj = dict(dict(scenario.get("objects", {}) or {}).get(object_id, {}) or {})
     initial = dict(scenario_obj.get("initial_state", {}) or {})
     state = dict(payload.get("state", {}) or {})
     values = list(state.get("values", []) or [])
     attitude = dict(payload.get("attitude", {}) or {})
-    _check(checks, "satellite.object_id", "identity", True, bool(scenario_obj), observed=object_id)
-    _check(checks, "satellite.position_eci_km", "state", values[:3], initial.get("position_eci_km"))
-    _check(checks, "satellite.velocity_eci_km_s", "state", values[3:], initial.get("velocity_eci_km_s"))
+    _check(checks, f"{prefix}.object_id", "identity", True, bool(scenario_obj), observed=object_id)
+    _check(checks, f"{prefix}.position_eci_km", "state", values[:3], initial.get("position_eci_km"))
+    _check(checks, f"{prefix}.velocity_eci_km_s", "state", values[3:], initial.get("velocity_eci_km_s"))
     _check(
         checks,
-        "satellite.attitude_quat_bn",
+        f"{prefix}.attitude_quat_bn",
         "state",
         attitude.get("quaternion_bn"),
         initial.get("attitude_quat_bn"),
     )
     _check(
         checks,
-        "satellite.angular_rate_body_rad_s",
+        f"{prefix}.angular_rate_body_rad_s",
         "state",
         attitude.get("angular_rate_body_rad_s"),
         initial.get("angular_rate_body_rad_s"),
     )
-    expected_fsw = deepcopy(dict(payload.get("flight_software", {}) or {}))
-    expected_fsw["checkpoint"] = deepcopy(dict(payload.get("checkpoint", {}) or {}))
-    _check(checks, "satellite.flight_software", "checkpoint", expected_fsw, scenario_obj.get("flight_software"))
     _check(
         checks,
-        "satellite.mass_kg",
+        f"{prefix}.epoch_jd_utc",
+        "epoch",
+        dict(state.get("epoch", {}) or {}).get("value"),
+        dict(scenario.get("simulator", {}) or {}).get("initial_jd_utc"),
+    )
+    _check(checks, f"{prefix}.object_specs", "object", _expected_continuation_specs(payload), scenario_obj.get("specs", {}))
+    if context:
+        expected_fsw = {"stack": "fsw.passive", "hardware_profile": "hardware.passive.v1"}
+    else:
+        # Match ScenarioArtifact's omission of optional null checkpoint fields.
+        expected_fsw = deepcopy(dict(payload.get("flight_software", {}) or {}))
+        expected_fsw["checkpoint"] = deepcopy(dict(payload.get("checkpoint", {}) or {}))
+    _check(checks, f"{prefix}.flight_software", "checkpoint", _pruned(expected_fsw), scenario_obj.get("flight_software"))
+    _check(
+        checks,
+        f"{prefix}.mass_kg",
         "state",
         dict(payload.get("resource_state", {}) or {}).get("mass_kg"),
         dict(scenario_obj.get("specs", {}) or {}).get("mass_kg"),
@@ -390,7 +420,7 @@ def _compare_completed_run_snapshot(
             initial.get("velocity_eci_km_s"),
         )
         resource_state = dict(item.get("resource_state", {}) or {})
-        object_specs = dict(item.get("object_specs", {}) or {})
+        object_specs = _expected_continuation_specs(item)
         scenario_specs = dict(scenario_obj.get("specs", {}) or {})
         if resource_state.get("mass_kg") is not None:
             _check(
@@ -430,11 +460,15 @@ def _overlay_value_matches(observed: Any, expected: Any) -> bool:
     return observed == expected
 
 
-def _initial_state(workspace, object_id: str, *, chief_id: str | None = None) -> list[Any] | None:
+def _initial_state(
+    workspace, object_id: str, *, chief_id: str | None = None, include_attitude: bool = False
+) -> list[Any] | None:
     """Read exactly one initial review sample, never a later or ambiguous row."""
     if chief_id is None:
         columns = ("pos_x_eci_km", "pos_y_eci_km", "pos_z_eci_km",
                    "vel_x_eci_km_s", "vel_y_eci_km_s", "vel_z_eci_km_s", "mass_kg")
+        if include_attitude:
+            columns += ("quat_w", "quat_x", "quat_y", "quat_z", "omega_x_rad_s", "omega_y_rad_s", "omega_z_rad_s")
         selection = "object_state WHERE object_id = ?"
         parameters = (object_id,)
     else:
@@ -453,6 +487,55 @@ def _initial_state(workspace, object_id: str, *, chief_id: str | None = None) ->
     if result.row_count != 1 or result.rows[0]["time_s"] != 0.0:
         return None
     return [result.rows[0][name] for name in columns]
+
+
+def _compare_initial_absolute_state(
+    checks: list[dict[str, Any]],
+    workspace,
+    payload: Mapping[str, Any],
+    *,
+    attitude_dynamics: Mapping[str, Any] | None,
+    context: bool = False,
+) -> dict[str, Any]:
+    object_id = str(dict(payload.get("object", {}) or {}).get("object_id", "") or "")
+    prefix = f"execution.context.{object_id}" if context else "execution"
+    row = _initial_state(workspace, object_id, include_attitude=attitude_dynamics is not None)
+    observed = list(row[:6]) if row is not None else None
+    _check(
+        checks, f"{prefix}.initial_absolute_state", "execution",
+        dict(payload.get("state", {}) or {}).get("values"), observed,
+    )
+    # Estimates can declare mass in specs alone. Continued products
+    # take precedence via their selected sample's resource state.
+    expected_mass = _expected_continuation_specs(payload).get("mass_kg")
+    if expected_mass is not None:
+        _check(
+            checks,
+            f"{prefix}.initial_mass_kg",
+            "execution",
+            expected_mass,
+            None if row is None else row[6],
+        )
+    compared_row = {"object_id": object_id, "values": observed, "mass_kg": None if row is None else row[6]}
+    if attitude_dynamics is not None:
+        attitude = dict(payload.get("attitude", {}) or {})
+        quaternion = attitude.get("quaternion_bn")
+        if quaternion is not None and attitude_dynamics.get("enabled", True):
+            # The satellite factory normalizes the initial attitude.
+            from sim.utils.quaternion import normalize_quaternion
+
+            quaternion = normalize_quaternion(quaternion).tolist()
+        compared_row["quaternion_bn"] = None if row is None else row[7:11]
+        compared_row["angular_rate_body_rad_s"] = None if row is None else row[11:14]
+        _check(
+            checks, f"{prefix}.initial_quaternion_bn", "execution", quaternion,
+            compared_row["quaternion_bn"], absolute_tolerance=[1e-14] * 4,
+        )
+        _check(
+            checks, f"{prefix}.initial_angular_rate_body_rad_s", "execution",
+            attitude.get("angular_rate_body_rad_s"), compared_row["angular_rate_body_rad_s"],
+        )
+    return compared_row
 
 
 def _execution_comparison(
@@ -501,19 +584,16 @@ def _execution_comparison(
             str(config_sha256),
         )
         if product_kind in {"oel.state_estimate", "oel.completed_run_state", "oel.satellite_checkpoint"}:
-            object_id = str(dict(payload.get("object", {}) or {}).get("object_id", "") or "")
-            row = _initial_state(workspace, object_id)
-            observed = list(row[:6]) if row is not None else None
-            _check(checks, "execution.initial_absolute_state", "execution", dict(payload.get("state", {}) or {}).get("values"), observed)
-            if row is not None and payload.get("resource_state"):
-                _check(
-                    checks,
-                    "execution.initial_mass_kg",
-                    "execution",
-                    dict(payload.get("resource_state", {}) or {}).get("mass_kg"),
-                    row[6],
-                )
-            compared_row = {"object_id": object_id, "values": observed, "mass_kg": None if row is None else row[6]}
+            dynamics = None
+            if product_kind == "oel.satellite_checkpoint":
+                assumptions = dict(payload.get("model_assumptions") or {})
+                dynamics = dict(assumptions.get("attitude_dynamics") or {})
+            compared_row = _compare_initial_absolute_state(checks, workspace, payload, attitude_dynamics=dynamics)
+            if dynamics is not None and payload.get("context_states"):
+                compared_row["context_states"] = [
+                    _compare_initial_absolute_state(checks, workspace, item, attitude_dynamics=dynamics, context=True)
+                    for item in payload["context_states"]
+                ]
         elif product_kind == "oel.relative_state_estimate":
             chief_id = str(dict(payload.get("chief", {}) or {}).get("object_id", "") or "")
             deputy_id = str(dict(payload.get("deputy", {}) or {}).get("object_id", "") or "")

@@ -434,6 +434,17 @@ def test_compatibility_packet_allows_only_the_local_first_party_project_to_be_un
     assert payload["dependencies"][0]["name"] == "numpy"
 
 
+@pytest.mark.parametrize("product_type, supported", [(1, True), (2, False), (3, False)])
+def test_doctor_distinguishes_windows_client_and_server_on_same_build(product_type, supported):
+    from types import SimpleNamespace
+
+    with (
+        patch("sim.doctor.platform.version", return_value="10.0.26100"),
+        patch("sim.doctor.sys.getwindowsversion", create=True, return_value=SimpleNamespace(product_type=product_type)),
+    ):
+        assert _platform_is_supported("Windows", "AMD64")[0] is supported
+
+
 def test_doctor_accepts_windows_server_2022_only_as_the_automation_baseline() -> None:
     with patch("sim.doctor.platform.version", return_value="10.0.20348"):
         supported, expected = _platform_is_supported("Windows", "AMD64")

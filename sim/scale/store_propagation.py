@@ -6,6 +6,7 @@ from typing import Any
 
 from sim.scale.store_connection import (
     _float_or_none,
+    _id_bindings,
     _json,
     _loads,
     _utc_stamp,
@@ -18,6 +19,15 @@ from sim.scale.store_models import (
 from sim.scale.store_schema import (
     initialize_store,
 )
+from sim.scale.windows import PropagationWindow
+
+_Window = tuple[float, float, float] | PropagationWindow
+
+
+def _window_key(window: _Window) -> tuple[float, float, float]:
+    if isinstance(window, PropagationWindow):
+        return window.start_jd_utc, window.end_jd_utc, window.step_s
+    return tuple(map(float, window))
 
 
 def write_propagation_products(
@@ -81,9 +91,9 @@ def load_completed_propagation_products(
     params: list[Any] = []
     where = "WHERE status = 'completed'"
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
     with sqlite3.connect(db_path) as conn:
         rows = conn.execute(
             f"""
@@ -208,14 +218,45 @@ def load_matching_current_propagation_products(
     path: str | Path,
     *,
     object_ids: tuple[str, ...] = (),
-    windows: tuple[tuple[float, float, float], ...] = (),
-    model: str = "sgp4",
-    backend: str = "scalar",
+    windows: tuple[_Window, ...] = (),
+    model: str = "ogp",
+    backend: str = "rust",
     output_frame: str = "teme",
 ) -> list[PropagationProductSummary]:
     db_path = Path(path).expanduser().resolve()
     if not db_path.is_file():
         raise FileNotFoundError(f"OEL Scale store does not exist: {db_path}")
+    # The same rounded Julian endpoints can encode distinct elapsed grids.
+    # Preserve each grid through ranking, including when switching back to an
+    # earlier plan. Legacy callers with just JD triples still get the latest.
+    # A caller can supply windows directly without the planner's collision
+    # check. One query cannot disambiguate two grids for the same JD key.
+    expected: dict[tuple[float, float, float], _Window] = {}
+    for window in windows:
+        key = _window_key(window)
+        previous = expected.setdefault(key, window)
+        if isinstance(window, PropagationWindow):
+            if isinstance(previous, PropagationWindow) and (
+                previous.start_offset_s != window.start_offset_s or previous.sample_count != window.sample_count
+                or previous.last_sample_s != window.last_sample_s
+            ):
+                raise ValueError("Distinct propagation windows share rounded Julian dates. Increase chunk_duration_s.")
+            expected[key] = window
+    typed_keys = {key for key, window in expected.items() if isinstance(window, PropagationWindow)}
+    mixed = 0 < len(typed_keys) < len(expected)
+    grid_partition = ""
+    if typed_keys:
+        # Legacy keys select one most recent product, even alongside a
+        # typed request for a different window. Keep homogeneous queries
+        # entirely in SQL for this partition.
+        typed = "typed_grid(pp.start_jd_utc, pp.end_jd_utc, pp.step_s)" if mixed else "1"
+        grid_partition = (
+            f", CASE WHEN {typed} THEN pp.sample_count END"
+            f", CASE WHEN {typed} AND json_valid(pp.metadata_json)"
+            " THEN json_extract(pp.metadata_json, '$.start_offset_s') END"
+            f", CASE WHEN {typed} AND json_valid(pp.metadata_json)"
+            " THEN json_extract(pp.metadata_json, '$.last_sample_s') END"
+        )
     params: list[Any] = [model, backend, output_frame]
     where = """
         WHERE pp.status = 'completed'
@@ -224,20 +265,59 @@ def load_matching_current_propagation_products(
           AND pp.output_frame = ?
           AND pp.source_od_solution_id = cos.od_solution_id
     """
+    if model == "ogp" and backend == "scalar":
+        from sim.scale.propagation import _ogp_implementation_digest
+
+        # Restrict versions before ranking. Reverting an implementation can
+        # reuse its original immutable product without inserting another row.
+        where += """
+          AND CASE WHEN json_valid(pp.metadata_json)
+                   THEN json_extract(pp.metadata_json, '$.implementation_digest') END = ?
+        """
+        params.append(_ogp_implementation_digest(backend))
     if object_ids:
-        placeholders = ", ".join("?" for _ in object_ids)
+        placeholders, bindings = _id_bindings(object_ids)
         where += f" AND pp.object_id IN ({placeholders})"
-        params.extend(object_ids)
+        params.extend(bindings)
+    source = "FROM propagation_products pp JOIN current_object_state cos ON cos.object_id = pp.object_id"
     with sqlite3.connect(db_path) as conn:
+        if mixed:
+            conn.create_function("typed_grid", 3, lambda a, b, step: (a, b, step) in typed_keys)
+        if model == "ogp" and backend == "rust":
+            from sim.numeric_backend import orbit_binary_identity
+            from sim.scale.propagation import _ogp_implementation_digest
+
+            # Keep native discovery lazy for empty stores and excluded objects.
+            where += " AND pp.runtime_backend = 'rust'"
+            if conn.execute(f"SELECT 1 {source} {where} LIMIT 1", params).fetchone() is None:
+                return []
+            current = _ogp_implementation_digest(backend)
+            binary = orbit_binary_identity()
+
+            def current_stage(raw: str) -> bool:
+                metadata = _loads(raw, default={})
+                if not isinstance(metadata, dict) or metadata.get("implementation_digest") != current:
+                    return False
+                stage = metadata.get("numeric_stage")
+                return (
+                    isinstance(stage, dict)
+                    and stage.get("schema") == "oel.numeric_stage.v1"
+                    and stage.get("stage") == "ogp.batch"
+                    and stage.get("normalized") == stage.get("kind") == "rust"
+                    and stage.get("observed") == ["ogp_rust"]
+                    and stage.get("binary") == binary
+                )
+
+            conn.create_function("current_ogp_stage", 1, current_stage)
+            where += " AND current_ogp_stage(pp.metadata_json)"
         rows = conn.execute(
             f"""
             WITH ranked AS (
                 SELECT pp.*, ROW_NUMBER() OVER (
-                    PARTITION BY pp.object_id, pp.start_jd_utc, pp.end_jd_utc, pp.step_s
+                    PARTITION BY pp.object_id, pp.start_jd_utc, pp.end_jd_utc, pp.step_s{grid_partition}
                     ORDER BY pp.created_utc DESC, pp.rowid DESC
                 ) AS recency
-                FROM propagation_products pp
-                JOIN current_object_state cos ON cos.object_id = pp.object_id
+                {source}
                 {where}
             )
             SELECT propagation_product_id, object_id, model, backend, output_frame,
@@ -269,19 +349,27 @@ def load_matching_current_propagation_products(
     ]
     if not windows:
         return product_rows
-    expected = {(float(start), float(end), float(step)) for start, end, step in windows}
-    return [
-        product for product in product_rows if (product.start_jd_utc, product.end_jd_utc, product.step_s) in expected
-    ]
+    matched = []
+    for product in product_rows:
+        plan = expected.get((product.start_jd_utc, product.end_jd_utc, product.step_s))
+        if plan is None:
+            continue
+        if isinstance(plan, PropagationWindow) and (
+            product.sample_count != plan.sample_count or product.metadata.get("start_offset_s") != plan.start_offset_s
+            or product.metadata.get("last_sample_s") != plan.last_sample_s
+        ):
+            continue
+        matched.append(product)
+    return matched
 
 
 def count_matching_current_propagation_products(
     path: str | Path,
     *,
     object_ids: tuple[str, ...] = (),
-    windows: tuple[tuple[float, float, float], ...] = (),
-    model: str = "sgp4",
-    backend: str = "scalar",
+    windows: tuple[_Window, ...] = (),
+    model: str = "ogp",
+    backend: str = "rust",
     output_frame: str = "teme",
 ) -> int:
     products = load_matching_current_propagation_products(
@@ -299,9 +387,9 @@ def estimate_matching_pair_window_count(
     path: str | Path,
     *,
     object_ids: tuple[str, ...] = (),
-    windows: tuple[tuple[float, float, float], ...] = (),
-    model: str = "sgp4",
-    backend: str = "scalar",
+    windows: tuple[_Window, ...] = (),
+    model: str = "ogp",
+    backend: str = "rust",
     output_frame: str = "teme",
 ) -> int:
     products = load_matching_current_propagation_products(
@@ -323,9 +411,9 @@ def count_screening_windows_for_current_products(
     path: str | Path,
     *,
     object_ids: tuple[str, ...] = (),
-    windows: tuple[tuple[float, float, float], ...] = (),
-    model: str = "sgp4",
-    backend: str = "scalar",
+    windows: tuple[_Window, ...] = (),
+    model: str = "ogp",
+    backend: str = "rust",
     output_frame: str = "teme",
 ) -> int:
     matching_products = load_matching_current_propagation_products(
@@ -337,7 +425,7 @@ def count_screening_windows_for_current_products(
         output_frame=output_frame,
     )
     matching_product_ids = {product.propagation_product_id for product in matching_products}
-    expected_windows = {(float(start), float(end)) for start, end, _ in windows}
+    expected_windows = {_window_key(window)[:2] for window in windows}
     if not matching_product_ids:
         return 0
     db_path = Path(path).expanduser().resolve()
@@ -346,6 +434,10 @@ def count_screening_windows_for_current_products(
             """
             SELECT screening_window_id, window_start_jd_utc, window_end_jd_utc, source_product_ids_json
             FROM screening_windows
+            WHERE screening_window_id NOT IN (
+                SELECT screening_window_id FROM conjunction_candidates
+                WHERE promotion_status = 'superseded' AND screening_window_id IS NOT NULL
+            )
             """
         ).fetchall()
     matching_window_ids: set[str] = set()
@@ -445,7 +537,7 @@ def _insert_propagation_samples(conn: sqlite3.Connection, *, product: Propagatio
 def _complete_propagation_invalidations(conn: sqlite3.Connection, *, object_ids: set[str], now: str) -> int:
     if not object_ids:
         return 0
-    placeholders = ", ".join("?" for _ in object_ids)
+    placeholders, bindings = _id_bindings(tuple(sorted(object_ids)))
     cursor = conn.execute(
         f"""
         UPDATE invalidation_queue
@@ -454,7 +546,7 @@ def _complete_propagation_invalidations(conn: sqlite3.Connection, *, object_ids:
           AND reason IN ('new_tle', 'od_solution_changed', 'maneuver_detected')
           AND object_id IN ({placeholders})
         """,
-        [now, *sorted(object_ids)],
+        [now, *bindings],
     )
     return int(cursor.rowcount if cursor.rowcount is not None else 0)
 
@@ -470,8 +562,32 @@ def _latest_propagation_product_for_object(
     params: list[Any] = [object_id, float(start_jd_utc), float(end_jd_utc)]
     contract = ""
     if matching is not None:
-        contract = "AND model = ? AND backend = ? AND output_frame = ? AND step_s = ? AND status = 'completed'"
-        params.extend((matching.model, matching.backend, matching.output_frame, matching.step_s))
+        # Indexed first and final samples identify the elapsed grid even
+        # for legacy products whose Julian bounds lost fractional seconds.
+        start_offset = next((float(s["t_s"]) for s in matching.samples if int(s["sample_index"]) == 0), None)
+        last_offset = next((
+            float(s["t_s"]) for s in reversed(matching.samples) if int(s["sample_index"]) == matching.sample_count - 1
+        ), None)
+        if start_offset is None or last_offset is None:
+            return None
+        contract = """
+          AND model = ? AND backend = ? AND output_frame = ? AND step_s = ? AND status = 'completed'
+          AND sample_count = ?
+          AND EXISTS (
+              SELECT 1 FROM propagation_samples s
+              WHERE s.propagation_product_id = propagation_products.propagation_product_id
+                AND s.sample_index = 0 AND s.t_s = ?
+          )
+          AND EXISTS (
+              SELECT 1 FROM propagation_samples s
+              WHERE s.propagation_product_id = propagation_products.propagation_product_id
+                AND s.sample_index = propagation_products.sample_count - 1 AND s.t_s = ?
+          )
+        """
+        params.extend((
+            matching.model, matching.backend, matching.output_frame, matching.step_s,
+            matching.sample_count, start_offset, last_offset,
+        ))
     row = conn.execute(
         f"""
         SELECT propagation_product_id
@@ -496,13 +612,19 @@ def _superseded_propagation_product_ids(
         return set()
     # UNION also terminates on a malformed cycle. Older databases could link
     # unlike frames or grids, so verify the contract on each edge.
+    placeholders, bindings = _id_bindings(product_ids)
     rows = conn.execute(
         f"""
-        WITH RECURSIVE history(id) AS (
-            SELECT propagation_product_id FROM propagation_products
-            WHERE propagation_product_id IN ({', '.join('?' for _ in product_ids)})
+        WITH RECURSIVE history(id, grid_count, grid_start, grid_last) AS (
+            SELECT root.propagation_product_id, root.sample_count, first.t_s, final.t_s
+            FROM propagation_products root
+            JOIN propagation_samples first ON first.propagation_product_id = root.propagation_product_id
+              AND first.sample_index = 0
+            JOIN propagation_samples final ON final.propagation_product_id = root.propagation_product_id
+              AND final.sample_index = root.sample_count - 1
+            WHERE root.propagation_product_id IN ({placeholders})
             UNION
-            SELECT prior.propagation_product_id
+            SELECT prior.propagation_product_id, h.grid_count, h.grid_start, h.grid_last
             FROM history h
             JOIN propagation_products current ON current.propagation_product_id = h.id
             JOIN propagation_products prior ON prior.propagation_product_id = current.supersedes_product_id
@@ -511,8 +633,14 @@ def _superseded_propagation_product_ids(
               AND prior.output_frame = current.output_frame AND prior.step_s = current.step_s
               AND prior.start_jd_utc = current.start_jd_utc AND prior.end_jd_utc = current.end_jd_utc
         )
-        SELECT id FROM history
+        -- A legacy chain can alternate elapsed grids with identical JD bounds.
+        -- Walk through those links, but only supersede the root's own grid.
+        SELECT h.id FROM history h
+        JOIN propagation_products p ON p.propagation_product_id = h.id AND p.sample_count = h.grid_count
+        JOIN propagation_samples s ON s.propagation_product_id = h.id AND s.sample_index = 0 AND s.t_s = h.grid_start
+        JOIN propagation_samples f ON f.propagation_product_id = h.id
+          AND f.sample_index = h.grid_count - 1 AND f.t_s = h.grid_last
         """,
-        product_ids,
+        bindings,
     )
     return {str(row[0]) for row in rows}.difference(product_ids)

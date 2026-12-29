@@ -65,7 +65,7 @@ def solve_dynamics_orbit_determination(
     observations = packet_obj.observations
     if len(observations) < 2:
         raise ValueError("dynamics OD requires at least two observations.")
-    oid = str(object_id or packet_obj.to_dict().get("object_id") or "target")
+    oid = str(object_id or packet_obj.data.get("object_id") or "target")
     out_role = str(role or oid)
     output_root = Path(output_dir).expanduser()
     mkdir_output(output_root)
@@ -108,14 +108,22 @@ def solve_dynamics_orbit_determination(
     validate_selected_observations(holdout_observations, fitting=False)
     active_indices = np.flatnonzero(active_mask)
     active_observations = [observations[index] for index in active_indices]
+    # A position-only prediction row must not remove velocity information
+    # from the fit. Apply the mixed-row fallback within each partition.
     velocities = velocity_sigmas = None
-    if all("velocity_eci_km_s" in row for row in active_observations):
-        # Retain observation-indexed arrays for the fit and holdout masks.
+    if all("velocity_eci_km_s" in row for row in fit_observations):
         velocities = np.full_like(positions, np.nan)
         velocity_sigmas = np.full(len(observations), np.nan)
-        velocities[active_mask] = [row["velocity_eci_km_s"] for row in active_observations]
-        velocity_sigmas[active_mask] = [float(row.get("velocity_sigma_km_s") or 1.0e-3)
-                                        for row in active_observations]
+        velocities[fit_mask] = [row["velocity_eci_km_s"] for row in fit_observations]
+        velocity_sigmas[fit_mask] = [float(row.get("velocity_sigma_km_s") or 1.0e-3)
+                                     for row in fit_observations]
+    holdout_ref_vel = holdout_velocity_sigmas = None
+    if (holdout_observations or velocities is not None) and all(
+        "velocity_eci_km_s" in row for row in holdout_observations
+    ):
+        holdout_ref_vel = np.array([row["velocity_eci_km_s"] for row in holdout_observations]).reshape(-1, 3)
+        holdout_velocity_sigmas = np.array([float(row.get("velocity_sigma_km_s") or 1.0e-3)
+                                            for row in holdout_observations])
     if dt_s is None:
         dt = _default_dt_from_times(times[fit_mask])
     else:
@@ -128,7 +136,8 @@ def solve_dynamics_orbit_determination(
     preliminary_observations = fit_observations
     if any(row.get("partition") == "fit" for row in fit_observations):
         preliminary_observations = [{**row, "partition": "fit"} for row in fit_observations]
-    preliminary_packet_data = packet_obj.to_dict()
+    # observation_packet_from_dict deep-copies and validates the selected rows.
+    preliminary_packet_data = dict(packet_obj.data)
     preliminary_packet_data["observations"] = preliminary_observations
     preliminary_packet = observation_packet_from_dict(preliminary_packet_data)
     preliminary_guess = fit_state_from_position_observations(
@@ -143,7 +152,7 @@ def solve_dynamics_orbit_determination(
     parameters = build_orbit_od_parameter_set(selected)
     attitude_source_key = _normalize_attitude_source(attitude_source)
     attitude_history_rows = _coerce_attitude_history(
-        attitude_history if attitude_history is not None else packet_obj.observations
+        attitude_history if attitude_history is not None else observations
     )
     if attitude_source_key == "observed_history" and attitude_history_rows:
         if not np.isclose(
@@ -191,7 +200,7 @@ def solve_dynamics_orbit_determination(
     holdout_covariance_factors = _prepare_state_observation_factors(
         observations=holdout_observations,
         position_sigmas=position_sigmas[holdout_mask],
-        velocity_sigmas=velocity_sigmas[holdout_mask] if velocity_sigmas is not None else None,
+        velocity_sigmas=holdout_velocity_sigmas,
     )
 
     # The fused two-body/J2 context and batched built-in force-plan context
@@ -203,6 +212,15 @@ def solve_dynamics_orbit_determination(
     native_evaluation = None
     native_step_s = None
     if numeric_backend == "rust":
+        # The combined context only supplies states and requires a uniform
+        # width. In a mixed arc use the leading position Cholesky blocks.
+        # Fit and holdout residuals keep their own factors and dimensions.
+        active_velocities = None
+        active_factors = [*fit_covariance_factors, *holdout_covariance_factors]
+        if velocities is not None and holdout_ref_vel is not None:
+            active_velocities = np.vstack((velocities[fit_mask], holdout_ref_vel))
+        else:
+            active_factors = [factor[:3, :3] for factor in active_factors]
         native_evaluation = {
             "requested": "rust",
             "selected": "python_reference_fallback",
@@ -262,9 +280,6 @@ def solve_dynamics_orbit_determination(
                     attitude_history_rows=attitude_history_rows,
                 )
                 dimensions = [6 if velocities is not None else 3] * len(fit_observations)
-                factors_by_index = dict(zip(fit_indices, fit_covariance_factors, strict=True))
-                factors_by_index.update(zip(holdout_indices, holdout_covariance_factors, strict=True))
-                active_factors = [factors_by_index[int(index)] for index in active_indices]
                 active_widths, active_end_indices = _onp_capture_native_step_schedule(
                     schedule_artifact,
                     object_id=oid,
@@ -291,9 +306,9 @@ def solve_dynamics_orbit_determination(
                 native_all_context = RustONPObservationContext(
                     times[active_mask],
                     positions[active_mask],
-                    velocities[active_mask] if velocities is not None else None,
+                    active_velocities,
                     active_factors,
-                    [6 if velocities is not None else 3] * len(active_observations),
+                    [6 if active_velocities is not None else 3] * len(active_observations),
                     active_widths,
                     active_end_indices,
                     mu_km3_s2=EARTH_MU_KM3_S2,
@@ -342,9 +357,6 @@ def solve_dynamics_orbit_determination(
                             attitude_controller=attitude_controller,
                             attitude_history_rows=attitude_history_rows,
                         )
-                        active_factors_by_index = dict(zip(fit_indices, fit_covariance_factors, strict=True))
-                        active_factors_by_index.update(zip(holdout_indices, holdout_covariance_factors, strict=True))
-                        active_factors = [active_factors_by_index[int(index)] for index in active_indices]
                         active_widths, active_ends = _onp_capture_native_step_schedule(
                             schedule_artifact, object_id=oid, epochs_s=times[active_mask],
                             fallback_step_s=native_step_s,
@@ -363,7 +375,7 @@ def solve_dynamics_orbit_determination(
                         native_all_context = RustONPForcePlanObservationContext(
                             schedule_artifact, object_id=oid,
                             times_s=times[active_mask], reference_positions_km=positions[active_mask],
-                            reference_velocities_km_s=velocities[active_mask] if velocities is not None else None,
+                            reference_velocities_km_s=active_velocities,
                             factor_blocks=active_factors,
                             step_widths_s=active_widths, sample_end_indices=active_ends,
                             guard_physical_steps=True,
@@ -498,6 +510,10 @@ def solve_dynamics_orbit_determination(
             sim_t, sim_x = cached
         return sim_t, sim_x, candidate_packet, artifact
 
+    # Fused contexts already pack and whiten their own fit residuals.
+    if numeric_backend == "rust" and native_fit_context is None:
+        fit_covariance_factors = np.asarray(fit_covariance_factors, dtype=float)
+
     def independent_residual(native_values: np.ndarray) -> np.ndarray:
         if native_fit_context is not None:
             parameter_values = parameters.mapping(native_values)
@@ -559,10 +575,14 @@ def solve_dynamics_orbit_determination(
         full_factor = prepare_covariance_whitener(np.asarray(fit_observation_covariance),
             dimension=fit_dimension, field_name="fit observation covariance")
         row_factors = block_diag(*fit_covariance_factors)
-        def residual(values):
-            return solve_triangular(full_factor, row_factors @ independent_residual(values), lower=True)
-    else:
-        residual = independent_residual
+
+    def apply_fit_covariance(row_whitened: np.ndarray) -> np.ndarray:
+        if fit_observation_covariance is None:
+            return row_whitened
+        return solve_triangular(full_factor, row_factors @ row_whitened, lower=True)
+
+    def residual(values):
+        return apply_fit_covariance(independent_residual(values))
 
     prefit_t, prefit_x, _prefit_packet, _prefit_artifact = evaluate(
         parameters.initial_native(),
@@ -590,6 +610,8 @@ def solve_dynamics_orbit_determination(
         and "state" in selected
         else None
     )
+    prior_mean = None if prior_mean_native is None else np.asarray(prior_mean_native, dtype=float)
+    prior_covariance = None if prior_covariance_native is None else np.asarray(prior_covariance_native, dtype=float)
     solve = solve_batch_least_squares(
         parameters,
         residual,
@@ -597,10 +619,8 @@ def solve_dynamics_orbit_determination(
         robust_loss=robust_loss,
         robust_f_scale=robust_f_scale,
         sigma_clip_threshold=sigma_clip_threshold,
-        prior_mean_native=None if prior_mean_native is None else np.asarray(prior_mean_native, dtype=float),
-        prior_covariance_native=None
-        if prior_covariance_native is None
-        else np.asarray(prior_covariance_native, dtype=float),
+        prior_mean_native=prior_mean,
+        prior_covariance_native=prior_covariance,
         jacobian_step_native=jacobian_step_native,
         covariance_scale_policy=covariance_scale_policy,
     )
@@ -619,7 +639,6 @@ def solve_dynamics_orbit_determination(
     )
     holdout_t_obs = times[holdout_mask]
     holdout_ref_pos = positions[holdout_mask]
-    holdout_ref_vel = velocities[holdout_mask] if velocities is not None else None
     pred_on_holdout = _states_at_epochs(pred_t, pred_x, holdout_t_obs)
     holdout_metrics = _state_error_metrics(pred_on_holdout, holdout_ref_pos, holdout_ref_vel)
     covariance_forecast = None
@@ -627,7 +646,9 @@ def solve_dynamics_orbit_determination(
         from sim.estimation.orbit_od_covariance import consider_parameter_covariance, propagate_joint_covariance, transport_process_covariance
         from sim.estimation.sequential_od import SequentialProcessNoise
 
-        if solve.covariance_native is None:
+        if not solve.success:
+            covariance_forecast = {"status": "unavailable_solver_failure", "records": []}
+        elif solve.covariance_native is None:
             covariance_forecast = {"status": solve.covariance_evidence["status"], "records": []}
         elif solve.covariance_evidence["status"] != "formal_local_gaussian":
             covariance_forecast = {"status": "requires_non_gaussian_calibration", "records": [],
@@ -670,9 +691,7 @@ def solve_dynamics_orbit_determination(
                         reference_velocities=velocities[fit_mask] if velocities is not None else None,
                         position_sigmas=position_sigmas[fit_mask], velocity_sigmas=velocity_sigmas[fit_mask] if velocity_sigmas is not None else None,
                         covariance_factors=fit_covariance_factors, numeric_backend=numeric_backend)
-                    if fit_observation_covariance is not None:
-                        raw_white = solve_triangular(full_factor, row_factors @ raw_white, lower=True)
-                    return raw_white
+                    return apply_fit_covariance(raw_white)
                 b = []
                 for i, step in enumerate(consider_steps):
                     plus, minus = consider_nominal.copy(), consider_nominal.copy()
@@ -713,23 +732,18 @@ def solve_dynamics_orbit_determination(
                     "injection": "discrete_covariance_at_each_forecast_epoch",
                     "continuous_noise_integral_exact": False}
 
-    fit_whitened_residual = _whiten_state_observation_residuals(
-        fit_on_obs,
-        observations=fit_observations,
-        reference_positions=positions[fit_mask],
-        reference_velocities=velocities[fit_mask] if velocities is not None else None,
-        position_sigmas=position_sigmas[fit_mask],
-        velocity_sigmas=velocity_sigmas[fit_mask] if velocity_sigmas is not None else None,
-        covariance_factors=fit_covariance_factors,
-        numeric_backend=numeric_backend,
-    )
+    # Raw post-fit residuals already use the exact objective whitening,
+    # including cross-epoch covariance. Retain clipped components for
+    # reporting, excluding any appended prior rows.
+    assert solve.raw_residual is not None
+    fit_whitened_residual = solve.raw_residual[:len(solve.decision_records)]
     holdout_whitened_residual = _whiten_state_observation_residuals(
         pred_on_holdout,
         observations=holdout_observations,
         reference_positions=holdout_ref_pos,
         reference_velocities=holdout_ref_vel,
         position_sigmas=position_sigmas[holdout_mask],
-        velocity_sigmas=velocity_sigmas[holdout_mask] if velocity_sigmas is not None else None,
+        velocity_sigmas=holdout_velocity_sigmas,
         covariance_factors=holdout_covariance_factors,
         numeric_backend=numeric_backend,
     )
@@ -762,8 +776,8 @@ def solve_dynamics_orbit_determination(
             *residual_records_from_vectors(
                 holdout_whitened_residual,
                 partition="holdout",
-                measurement_type="eci_position_velocity" if velocities is not None else "eci_position",
-                component_count=state_component_count,
+                measurement_type="eci_position_velocity" if holdout_ref_vel is not None else "eci_position",
+                component_count=6 if holdout_ref_vel is not None else 3,
                 arc_id=scenario_name,
             ),
         ],
@@ -876,7 +890,7 @@ def solve_dynamics_orbit_determination(
         )
     result = {
         "method": "dynamics_orbit_least_squares",
-        "observation_packet_source": dict(packet_obj.to_dict().get("source", {}) or {}),
+        "observation_packet_source": _observation_packet_metadata(packet_obj, "source"),
         "object_id": oid,
         "scenario_name": scenario_name,
         "dynamics_model": dynamics_model,
@@ -946,6 +960,7 @@ def solve_dynamics_orbit_determination(
             observations=observations,
             positions=positions,
             velocities=velocities,
+            holdout_ref_vel=holdout_ref_vel,
             position_sigmas=position_sigmas,
             velocity_sigmas=velocity_sigmas,
             fit_duration_s=fit_duration,
@@ -962,6 +977,11 @@ def solve_dynamics_orbit_determination(
             robust_loss=robust_loss,
             robust_f_scale=robust_f_scale,
             sigma_clip_threshold=sigma_clip_threshold,
+            apply_fit_covariance=apply_fit_covariance,
+            prior_mean_native=prior_mean,
+            prior_covariance_native=prior_covariance,
+            covariance_scale_policy=covariance_scale_policy,
+            numeric_backend=numeric_backend,
         )
         result["maneuver_detection"] = maneuver_report
         for key, value in dict(maneuver_report.get("artifacts", {}) or {}).items():

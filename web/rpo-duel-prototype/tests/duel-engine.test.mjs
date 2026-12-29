@@ -238,3 +238,12 @@ test("full-duration two-round restore preserves histories, controls, scores, and
   snapshot.round_summaries[0].initial_geometry.target_coes.a_km = -1;
   assert.deepEqual(series.result(), expected);
 });
+
+test("duel history records initial and terminal ticks once, including on a stride boundary", () => {
+  for (const duration of [9, 10]) {
+    const rules = { ...DUEL_PROTOTYPE_RULES, round_duration_s: duration, history_stride_ticks: 10 };
+    const round = createDuelRound({ pairSeed: 7, rules });
+    round.step(duration);
+    assert.deepEqual(round.result().history.map(sample => sample.tick), [0, duration]);
+  }
+});

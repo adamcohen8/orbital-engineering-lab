@@ -7,6 +7,45 @@ from typing import Any
 import numpy as np
 
 
+def _copy_resource_state(state: dict[str, Any]) -> dict[str, Any]:
+    """Detach flat resource readings and their scalar record batches."""
+    if type(state) is not dict:
+        return deepcopy(state)
+
+    # The thermal and power owners emit floats and strings, plus lists of
+    # flat rows. Only exact builtins can skip the copy protocol. Delegate
+    # the entire graph for nested metadata, arrays, subclasses or cycles.
+    batches = {}
+    memo = {}
+    for key, value in state.items():
+        if type(key) is not str:
+            return deepcopy(state)
+        if type(value) is float or type(value) is str:
+            continue
+        if type(value) is not list:
+            return deepcopy(state)
+        batch_id = id(value)
+        if batch_id in memo:
+            batches[key] = memo[batch_id]
+            continue
+
+        rows = []
+        for row in value:
+            if type(row) is not dict:
+                return deepcopy(state)
+            row_id = id(row)
+            if row_id not in memo:
+                for name, item in row.items():
+                    if type(name) is not str or (type(item) is not float and type(item) is not str):
+                        return deepcopy(state)
+                memo[row_id] = row.copy()
+            rows.append(memo[row_id])
+        memo[batch_id] = batches[key] = rows
+    result = state.copy()
+    result.update(batches)
+    return result
+
+
 @dataclass
 class StateTruth:
     position_eci_km: np.ndarray
@@ -27,7 +66,7 @@ class StateTruth:
             t_s=float(self.t_s),
             # Resource state includes mutable control ledgers and subinterval
             # evidence. A decision snapshot must not share these with truth.
-            resource_state=None if self.resource_state is None else deepcopy(self.resource_state),
+            resource_state=None if self.resource_state is None else _copy_resource_state(self.resource_state),
         )
 
 

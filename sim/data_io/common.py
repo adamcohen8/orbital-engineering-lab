@@ -6,6 +6,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -110,6 +111,18 @@ def xml_root(raw: str) -> ET.Element:
                 node.set("units", node.attrib.pop("unit"))
         stack.extend((child, depth + 1) for child in node)
     return root
+
+
+_KVN_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def join_kvn_lines(lines: list[str]) -> str:
+    """Keep each mapped XML field or comment within its own KVN record."""
+    # Include all separators recognized by str.splitlines(), even those
+    # produced by decoding XML character references in attribute values.
+    if any(_KVN_LINE_BREAK.search(line) for line in lines):
+        raise DataIOError("Multiline scalar or comment cannot be mapped to KVN.")
+    return "\n".join(lines) + "\n"
 
 
 def source_receipt(path: str | Path) -> dict[str, Any]:

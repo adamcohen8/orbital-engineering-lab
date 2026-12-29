@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import stat
 import subprocess
 import sys
 import uuid
@@ -44,6 +45,7 @@ from .state import StateLock, atomic_write_json, atomic_write_text, read_state
 from .workspace import (
     WORKSPACE_FILENAME,
     _development_core,
+    _next_pin_state,
     _register_workspace_unlocked,
     _workspace_identifier,
     _workspace_registry_slot,
@@ -103,7 +105,8 @@ def _source_from_record(version: str, paths: InstallationPaths) -> tuple[Path, P
     return source.resolve(), python.expanduser().absolute()
 
 
-def _selected_engine(paths: InstallationPaths, workspace: Path | None) -> tuple[str | None, Path, Path, str]:
+def _selected_engine(paths: InstallationPaths, workspace: Path | None) -> tuple[str | None, Path, Path, str, bool]:
+    """Return the selected engine and whether it came from a managed record."""
     if workspace is not None:
         loaded = load_workspace(workspace)
         version = str(loaded["engine"]["locked_version"])
@@ -111,30 +114,31 @@ def _selected_engine(paths: InstallationPaths, workspace: Path | None) -> tuple[
             verified = verify_installation(version, paths=paths, full=True)
             if verified["status"] in {"official", "developer"}:
                 source, python = _source_from_record(version, paths)
-                return version, source, python, verified["status"]
+                return version, source, python, verified["status"], True
         developer_version = source_project_version() or installed_project_version()
         if developer_version == version:
             source = Path(__file__).resolve().parents[2]
-            return version, source, Path(sys.executable), "developer"
+            return version, source, Path(sys.executable), "developer", False
         raise RuntimeError(f"Workspace is pinned to OEL {version}, but that version is not installed and verified.")
     current = read_state(paths.current_state, default={}).get("current")
     if current:
         verified = verify_installation(str(current), paths=paths, full=True)
         if verified["status"] in {"official", "developer"}:
             source, python = _source_from_record(str(current), paths)
-            return str(current), source, python, verified["status"]
+            return str(current), source, python, verified["status"], True
     source = Path(__file__).resolve().parents[2]
     return (
         source_project_version(source_root=source) or installed_project_version(),
         source,
         Path(sys.executable),
         "developer",
+        False,
     )
 
 
 @contextmanager
-def _engine_lease(paths: InstallationPaths, version: str | None, disposition: str) -> Iterator[None]:
-    if not version or disposition == "developer":
+def _engine_lease(paths: InstallationPaths, version: str | None) -> Iterator[None]:
+    if not version:
         yield
         return
     lease: Path | None = None
@@ -163,8 +167,14 @@ def _engine_lease(paths: InstallationPaths, version: str | None, disposition: st
 
 
 def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, workspace_path: Path | None) -> int:
-    version, source, python, disposition = _selected_engine(paths, workspace_path)
+    version, source, python, disposition, managed = _selected_engine(paths, workspace_path)
     environment = dict(os.environ)
+    # A nested invocation may select a different workspace or a developer
+    # checkout. Only the selection below can supply its run identity.
+    for key in (
+        "OEL_WORKSPACE_ROOT", "OEL_ENGINE_EDITION", "OEL_RELEASE_MANIFEST_SHA256", "OEL_INSTALLATION_TRANSACTION_ID",
+    ):
+        environment.pop(key, None)
     environment["OEL_ENGINE_VERSION"] = str(version or "unknown")
     environment["OEL_INSTALLATION_DISPOSITION"] = disposition
     environment["OEL_MANAGED_DATA_ROOT"] = str(paths.data_root)
@@ -204,6 +214,8 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
         argv = [str(python), "-m", "sim.spacecraft_twin", *arguments]
     elif command == "review":
         argv = [str(python), "-m", "sim.review", *arguments]
+    elif command == "knowledge":
+        argv = [str(python), "-m", "sim.knowledge_graph", *arguments]
     elif command == "orbint":
         argv = [str(python), "-m", "sim.orbint", *arguments]
     elif command == "io":
@@ -250,14 +262,29 @@ def _dispatch(command: str, arguments: list[str], *, paths: InstallationPaths, w
     if command == "trainer":
         execution_cwd = paths.data_root
         execution_cwd.mkdir(parents=True, exist_ok=True)
-    with _engine_lease(paths, version, disposition):
+    with _engine_lease(paths, version if managed else None):
         launch_options = {"creationflags": subprocess.CREATE_NO_WINDOW} if command == "trainer" and os.name == "nt" else {}
         completed = subprocess.run(argv, cwd=execution_cwd, env=environment, check=False, **launch_options)
     return int(completed.returncode)
 
 
-def _write_workspace_pin(workspace_path: Path, version: str, *, paths: InstallationPaths) -> dict[str, Any]:
+def _write_workspace_pin(
+    workspace_path: Path,
+    version: str,
+    *,
+    paths: InstallationPaths,
+    require_compatible_target: bool = False,
+) -> dict[str, Any]:
     with StateLock(paths.transaction_lock, operation=f"workspace-pin:{version}"):
+        if require_compatible_target:
+            # Match dispatch verification and prevent cleanup between checking
+            # the selected engine and registering the new workspace pin.
+            verified = verify_installation(version, paths=paths, full=True)
+            if verified["status"] not in {"official", "developer"}:
+                raise RuntimeError(f"Target OEL {version} is not installed and verified.")
+            report = audit_workspace(workspace_path, target_version=version)
+            if report["status"] not in {"compatible", "compatible_with_warnings"}:
+                raise RuntimeError(f"Workspace cannot adopt OEL {version}: {report['status']}")
         workspace = load_workspace(workspace_path)
         _workspace_registry_slot(
             paths.workspaces_state, workspace_id=workspace["workspace_id"], root=Path(workspace["root"]),
@@ -265,32 +292,28 @@ def _write_workspace_pin(workspace_path: Path, version: str, *, paths: Installat
         manifest_path = Path(workspace["manifest_path"])
         pin_state_path = Path(workspace["root"]) / ".oel" / "pins.json"
         originals = {
-            manifest_path: manifest_path.read_text(encoding="utf-8"),
-            pin_state_path: pin_state_path.read_text(encoding="utf-8") if pin_state_path.is_file() else None,
-            paths.workspaces_state: (
-                paths.workspaces_state.read_text(encoding="utf-8") if paths.workspaces_state.is_file() else None
-            ),
+            path: (path.read_bytes().decode("utf-8"), stat.S_IMODE(path.stat().st_mode)) if path.is_file() else None
+            for path in (manifest_path, pin_state_path, paths.workspaces_state)
         }
-        raw = yaml.safe_load(originals[manifest_path])
-        previous = str(raw["engine"]["locked_version"])
-        raw["engine"]["locked_version"] = version
-        pin_state = read_state(pin_state_path, default={"schema_version": "oel.workspace-pins.v1", "history": []})
-        history = list(pin_state.get("history", []) or [])
-        history.append({"previous": previous, "current": version, "changed_at": utc_now()})
-        pin_state.update({"current": version, "previous": previous, "history": history[-100:]})
+        manifest_text, manifest_mode = originals[manifest_path]
+        raw = yaml.safe_load(manifest_text)
+        previous = workspace["engine"]["locked_version"]
+        pin_state = _next_pin_state(pin_state_path, previous, version)
         try:
-            atomic_write_text(manifest_path, yaml.safe_dump(raw, sort_keys=False))
-            atomic_write_json(pin_state_path, pin_state)
+            if previous != version:
+                raw["engine"]["locked_version"] = version
+                atomic_write_text(manifest_path, yaml.safe_dump(raw, sort_keys=False), mode=manifest_mode)
+                atomic_write_json(pin_state_path, pin_state)
             _register_workspace_unlocked(workspace_path, registry_path=paths.workspaces_state)
         except Exception:
-            for target, text in originals.items():
-                if text is None:
+            for target, original in originals.items():
+                if original is None:
                     if target.exists():
                         target.unlink()
                 else:
-                    atomic_write_text(target, text)
+                    atomic_write_text(target, original[0], mode=original[1], newline="")
             raise
-    return {"status": "ready", "workspace": workspace["workspace_id"], "current": version, "previous": previous}
+    return {"status": "ready", "workspace": workspace["workspace_id"], "current": version, "previous": pin_state.get("previous")}
 
 
 def _workspace_rollback(workspace_path: Path, *, paths: InstallationPaths) -> dict[str, Any]:
@@ -372,7 +395,7 @@ def main(argv: list[str] | None = None) -> int:
             arguments = list(getattr(args, "arguments", []) or [])
             return _dispatch(args.command, arguments, paths=paths, workspace_path=workspace_path)
         if args.command == "version":
-            selected, source, _, disposition = _selected_engine(paths, workspace_path)
+            selected, source, _, disposition, _ = _selected_engine(paths, workspace_path)
             _print({"status": "ready", "version": selected, "source": str(source), "disposition": disposition})
             return 0
         if args.command == "support-receipt":
@@ -472,7 +495,7 @@ def main(argv: list[str] | None = None) -> int:
                     quickstart = quickstart_config_path()
                 engine_version = args.engine_version
                 if engine_version is None:
-                    engine_version, _, _, _ = _selected_engine(paths, None)
+                    engine_version, _, _, _, _ = _selected_engine(paths, None)
                 root = args.path.expanduser().resolve()
                 identifier = _workspace_identifier(root, args.id)
                 with StateLock(paths.transaction_lock, operation="init-workspace"):
@@ -509,13 +532,7 @@ def main(argv: list[str] | None = None) -> int:
                     release = load_json_object(args.release_manifest) if args.release_manifest else None
                     payload = plan_migration(args.path, target_version=args.to, release_manifest=release)
             elif command == "use":
-                verified = verify_installation(args.version, paths=paths, full=False)
-                if verified["status"] not in {"official", "developer"}:
-                    raise RuntimeError(f"Target OEL {args.version} is not installed and verified.")
-                report = audit_workspace(args.path, target_version=args.version)
-                if report["status"] not in {"compatible", "compatible_with_warnings"}:
-                    raise RuntimeError(f"Workspace cannot adopt OEL {args.version}: {report['status']}")
-                payload = _write_workspace_pin(args.path, args.version, paths=paths)
+                payload = _write_workspace_pin(args.path, args.version, paths=paths, require_compatible_target=True)
             elif command == "rollback":
                 payload = _workspace_rollback(args.path, paths=paths)
             elif command == "template-check":

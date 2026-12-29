@@ -326,3 +326,15 @@ def _result_transfer_for_paths(paths):
     }
     transfer['transfer_sha256'] = canonical_sha256(transfer)
     return transfer
+
+
+def test_https_slice_pull_stops_before_allocating_remote_storage(tmp_path, monkeypatch):
+    from sim.hosted_client.https_transport import HttpsJsonTransport
+
+    client = object.__new__(HostedClient)
+    client.token = {}
+    client.profile = {"transport": {"url": "https://test.invalid", "timeout_s": 10, "kind": "https_json_v1"}}
+    client.transport = HttpsJsonTransport(client.profile)
+    monkeypatch.setattr(client.transport, "_call", lambda *_: pytest.fail("unexpected network request"))
+    with pytest.raises(HostedServiceError, match="subprocess transport"):
+        client.pull_review_slice("job", tmp_path / "slice", start_s=0, end_s=1)

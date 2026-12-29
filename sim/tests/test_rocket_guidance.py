@@ -34,6 +34,34 @@ class TestRocketGuidance(unittest.TestCase):
             payload_attached=True,
         )
 
+    def test_closed_loop_minimum_throttle_only_applies_to_running_engine(self):
+        from sim.rocket import ClosedLoopInsertionGuidance
+
+        cfg = RocketSimConfig(numeric_backend="python")
+        guidance = ClosedLoopInsertionGuidance(min_throttle=0.35)
+        coast = self._state(np.array([6578.137, 0.0, 0.0]), np.array([0.0, 8.0, 0.0]))
+        command = guidance.command(coast, cfg, self._vehicle())
+        self.assertEqual(guidance._phase, "coast_to_apogee")
+        self.assertEqual(command.throttle, 0.0)
+
+        circular = self._state(np.array([6778.137, 0.0, 0.0]), np.array([0.0, 7.66856, 0.0]))
+        command = guidance.command(circular, cfg, self._vehicle())
+        self.assertEqual(guidance._phase, "complete")
+        self.assertEqual(command.throttle, 0.0)
+
+    def test_closed_loop_does_not_override_energy_guard_with_throttle_floor(self):
+        from sim.rocket import ClosedLoopInsertionGuidance
+
+        cfg = RocketSimConfig(numeric_backend="python")
+        guidance = ClosedLoopInsertionGuidance(min_throttle=0.35)
+        state = self._state(np.array([6778.137, 0.0, 0.0]), np.array([0.0, 7.55, 0.0]))
+        command = guidance.command(state, cfg, self._vehicle())
+        # The very light test stack cannot safely sustain even minimum
+        # thrust over the configured energy guard horizon.
+        self.assertEqual(command.throttle, 0.0)
+        state.mass_kg = 480000.0
+        self.assertGreaterEqual(guidance.command(state, cfg, self._vehicle()).throttle, 0.35)
+
     def test_maxq_limiter_reduces_throttle_when_q_is_high(self):
         sim_cfg = RocketSimConfig(max_time_s=1.0, dt_s=1.0, atmosphere_model="ussa1976")
         base = HoldAttitudeGuidance(throttle=1.0)
@@ -167,6 +195,47 @@ class TestRocketGuidance(unittest.TestCase):
         self.assertAlmostEqual(result.throttle, 0.5, places=12)
         self.assertGreater(agent.rocket_state.thrust_vector_body[1], 0.1)
         self.assertGreater(abs(result.thrust_eci_km_s2[1]), 1e-9)
+
+
+def test_closed_launch_window_cannot_return_airborne_rocket_to_pad():
+    from types import SimpleNamespace
+
+    from sim.mission.modules import RocketWaitOptimalExecution
+    from sim.rocket import OpenLoopPitchProgramGuidance, RocketAscentSimulator
+    from sim.utils.quaternion import quaternion_to_dcm_bn
+
+    gate = RocketWaitOptimalExecution(window_period_s=100.0, window_open_duration_s=0.5)
+    engine = SimpleNamespace(
+        decision_contexts=SimpleNamespace(outer_context=lambda **kw: kw),
+        _run_agent_decision=lambda ctx: gate.update(intent={}, t_s=ctx["t_s"]),
+        zero3=np.zeros(3),
+    )
+    sim = RocketAscentSimulator(
+        RocketSimConfig(numeric_backend="python", attitude_mode="cheater"),
+        RocketVehicleConfig(BASIC_TWO_STAGE_STACK, payload_mass_kg=150.0),
+        OpenLoopPitchProgramGuidance(vertical_hold_s=5.0, pitch_start_s=5.0, pitch_end_s=50.0),
+    )
+    state = sim.initial_state()
+    sim.hold_on_launch_pad(state, t_s=99.0)
+    agent = SimpleNamespace(
+        rocket_state=state, rocket_sim=sim, rocket_guidance=sim.guidance,
+        truth=_rocket_state_to_truth(state), rocket_resources=None, belief=None,
+    )
+    stepper = _RocketStepper(engine)
+
+    def advance(t):
+        return stepper.step(agent=agent, world_truth_decision={}, t_s=t, t_next=t + 1.0)
+
+    assert not advance(99.0).burned
+    assert agent.waiting_for_launch
+    up = agent.rocket_state.position_eci_km / np.linalg.norm(agent.rocket_state.position_eci_km)
+    assert advance(100.0).burned
+    liftoff = agent.rocket_state
+    assert advance(101.0).burned
+    assert not agent.waiting_for_launch
+    assert agent.rocket_state.mass_kg < liftoff.mass_kg
+    np.testing.assert_allclose(quaternion_to_dcm_bn(liftoff.attitude_quat_bn)[0], up, atol=1e-12)
+    assert agent.rocket_state.t_s == 102.0
 
 
 if __name__ == "__main__":

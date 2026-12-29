@@ -40,6 +40,11 @@ def _mc_checkpoint_path(outdir: Path, iteration: int) -> Path:
 _checkpoint_result = _campaign_checkpoint_result
 
 
+def _mc_checkpoint_can_resume(result: dict[str, Any] | None) -> bool:
+    """Legacy results remain readable, but aggregation needs a run summary."""
+    return result is not None and isinstance(result.get("summary"), dict)
+
+
 def _load_mc_checkpoint(outdir: Path, iteration: int, config_hash: str | None = None) -> dict[str, Any] | None:
     path = _mc_checkpoint_path(outdir, iteration)
     if not path.exists():
@@ -128,7 +133,7 @@ def monte_carlo_checkpoint_status(
         current_hash = str(item.get("config_hash", "") or _config_fingerprint(dict(item["config_dict"])))
         if not stored_hash:
             legacy.append(iteration)
-        elif stored_hash == current_hash and _checkpoint_result(raw, iteration) is not None:
+        elif stored_hash == current_hash and _mc_checkpoint_can_resume(_checkpoint_result(raw, iteration)):
             matching.append(iteration)
         else:
             stale.append(iteration)

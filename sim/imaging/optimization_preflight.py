@@ -133,7 +133,7 @@ def _validate_scenario(
     try:
         from sim.config import scenario_config_from_dict
 
-        scenario_config_from_dict(dict(raw), source_path=path or base_dir / "<inline-scenario>")
+        config = scenario_config_from_dict(dict(raw), source_path=path or base_dir / "<inline-scenario>")
     except Exception as exc:  # OEL's validator supplies the actionable detail.
         raise OptimizationPreflightError(f"Invalid {field}: {exc}") from exc
     simulator = _mapping(raw.get("simulator", {}), f"{field}.simulator")
@@ -153,7 +153,12 @@ def _validate_scenario(
             raise OptimizationPreflightError("propagation.template_object_id must identify a satellite in scenario_template.")
         if template_id is None and len(satellites) > 1:
             raise OptimizationPreflightError("A multi-satellite scenario_template requires propagation.template_object_id.")
-    return {"path": str(path) if path is not None else None, "duration_s": duration, "dt_s": dt}
+    return {
+        "path": str(path) if path is not None else None,
+        "duration_s": duration,
+        "dt_s": dt,
+        "initial_jd_utc": config.simulator.initial_jd_utc,
+    }
 
 
 def _validate_imaging_request(value: Any, *, base_dir: Path, field: str) -> dict[str, Any]:
@@ -565,8 +570,8 @@ def validate_controls(problem: Mapping[str, Any], base_dir: str | os.PathLike[st
         isinstance(raw_propagation, Mapping)
         and any(name in raw_propagation for name in ("duration_s", "simulation_duration_s"))
     )
-    effective_duration = scenario_info["duration_s"] if scenario_info is not None else (
-        propagation["duration_s"] if explicit_propagation_duration else None
+    effective_duration = propagation["duration_s"] if explicit_propagation_duration else (
+        scenario_info["duration_s"] if scenario_info is not None else None
     )
     if effective_duration is not None and effective_duration < window:
         raise OptimizationPreflightError("Scenario duration is shorter than service.window_s.")

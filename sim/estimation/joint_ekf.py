@@ -18,11 +18,13 @@ class JointStateEKFEstimator(Estimator):
     def update(self, belief: StateBelief, measurement: Measurement | None, t_s: float) -> StateBelief:
         if belief.state.size < 13:
             raise ValueError("JointStateEKFEstimator expects 13-state belief [r,v,q,w].")
+        if measurement is not None and measurement.vector.size not in {6, 13}:
+            raise ValueError("JointStateEKFEstimator measurements must contain 6 orbit states or 13 joint states.")
 
         x = belief.state
         p = belief.covariance
-        if p.shape == (13, 13) and (
-            np.any(np.abs(p[:6, 6:13]) > 1.0e-15) or np.any(np.abs(p[6:13, :6]) > 1.0e-15)
+        if p.shape == (13, 13) and not (
+            np.all(np.abs(p[:6, 6:13]) <= 1.0e-15) and np.all(np.abs(p[6:13, :6]) <= 1.0e-15)
         ):
             raise ValueError("JointStateEKFEstimator does not support orbit-attitude cross covariance.")
 
@@ -37,8 +39,9 @@ class JointStateEKFEstimator(Estimator):
             if measurement.vector.size >= 13:
                 att_meas = Measurement(vector=measurement.vector[6:13], t_s=measurement.t_s)
 
-        orb_upd = self.orbit_estimator.update(orb_belief, orb_meas, t_s)
+        # Finish the independent attitude update before consuming a pending orbit innovation.
         att_upd = self.attitude_estimator.update(att_belief, att_meas, t_s)
+        orb_upd = self.orbit_estimator.update(orb_belief, orb_meas, t_s)
 
         x_upd = np.hstack((orb_upd.state, att_upd.state))
         p_upd = np.zeros((13, 13))

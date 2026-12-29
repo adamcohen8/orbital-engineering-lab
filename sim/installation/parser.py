@@ -27,6 +27,8 @@ def dispatch_commands(optional_module_available=None) -> tuple[str, ...]:
         "sim", "review", "orbint", "fusion", "io", "data", "runs", "study", "power",
         "lifetime", "fsw", "hosted", "trainer",
     ]
+    if available("sim.knowledge_graph"):
+        commands.append("knowledge")
     if available("sim.fswdk"):
         commands.append("fswdk")
     if available("sim.spacecraft_twin"):

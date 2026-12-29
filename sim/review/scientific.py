@@ -5,10 +5,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from sim.review.workspace import ReviewQueryError, ReviewStoreNotFoundError, ReviewWorkspace
+from sim.review.od import _unique
+from sim.review.workspace import (
+    ReviewQueryError,
+    ReviewStoreNotFoundError,
+    ReviewWorkspace,
+    _effective_legacy_schema,
+    _recognized_legacy_oel_schema,
+)
 from sim.security.input_reads import SecureReadChanged
 
 CONTRACT = "oel.review.scientific.v1"
@@ -381,15 +389,84 @@ def _frame(workspace, columns, object_id):
             "time_scale_model": frame.get("time_scale_model"), "provenance": {**frame, **propagation}}
 
 
+def _scientific_metadata(workspace, ids):
+    """Bind requested units to the frozen sidecar, distinguishing absent from unreadable."""
+    def invalid(field):
+        return _Unavailable("invalid_schema_metadata", "Restore the recorded review schema.json.", field=field)
+
+    from_sidecar = type(workspace) is ReviewWorkspace
+    if from_sidecar:
+        # Generic schema discovery tolerates malformed JSON as missing metadata.
+        # Scientific reads cannot silently discard a potential unit conflict.
+        raw = workspace.source_schema_bytes()
+        if raw is None:
+            return {}
+        try:
+            schema = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+            if not isinstance(schema, dict):
+                raise invalid("schema.json")
+        except (ValueError, RecursionError) as exc:
+            raise invalid("schema.json") from exc
+    else:
+        schema = workspace.schema()
+    if not isinstance(schema, Mapping) or not isinstance(schema.get("tables", {}), Mapping):
+        raise invalid("tables")
+
+    try:
+        legacy = _recognized_legacy_oel_schema(schema) is not None
+    except (ValueError, RecursionError) as exc:
+        raise invalid("schema_version") from exc
+
+    tables = schema.get("tables", {})
+    requested = dict.fromkeys(QUANTITIES[key].table for key in ids)
+    metadata = {}
+    for table in requested:
+        entry = tables.get(table, {})
+        if not isinstance(entry, Mapping) or not isinstance(entry.get("columns", []), list):
+            raise invalid(f"tables.{table}.columns")
+        for column in entry.get("columns", []):
+            name = column.get("name") if isinstance(column, Mapping) else None
+            if not isinstance(name, str) or not name.strip() or (table, name) in metadata:
+                raise invalid(f"tables.{table}.columns.name")
+            for key in ("unit", "effective_unit", "stored_unit", "unit_provenance"):
+                if column.get(key) is not None and not isinstance(column[key], str):
+                    raise invalid(f"tables.{table}.columns.{key}")
+            if "unit_corrected" in column and not isinstance(column["unit_corrected"], bool):
+                raise invalid(f"tables.{table}.columns.unit_corrected")
+            # A custom workspace can supply an already corrected reader view.
+            # A flag in the raw file never authorizes conflicting declarations.
+            declarations = {column[key] for key in ("unit", "effective_unit", "stored_unit") if key in column}
+            corrected_view = legacy and not from_sidecar and column.get("unit_corrected")
+            if len(declarations) > 1 and not corrected_view:
+                raise invalid(f"tables.{table}.columns.unit")
+            metadata[table, name] = column
+
+    if from_sidecar and legacy:
+        # Old writers emitted only "unit". Preserve any explicit aliases
+        # instead of replacing them with fields derived from that one key.
+        try:
+            repaired = _effective_legacy_schema(schema).get("tables", {})
+        except (ValueError, RecursionError) as exc:
+            raise invalid("schema.json") from exc
+        for table in requested:
+            for column in repaired.get(table, {}).get("columns", []):
+                key = (table, column["name"])
+                original = metadata[key]
+                if "stored_unit" not in original and "effective_unit" not in original:
+                    metadata[key] = column
+    return metadata
+
+
 def _catalog(workspace, columns, ids, object_id):
-    stored = workspace.schema().get("tables", {})
+    # Read sidecar units after the database inventory and run provenance checks.
+    stored = _scientific_metadata(workspace, ids)
     result = {}
     table_has_rows = {}
     for identifier in ids:
         q = QUANTITIES[identifier]
-        metadata = next((c for c in stored.get(q.table, {}).get("columns", []) if c["name"] == q.column), {})
-        effective_units = metadata.get("effective_unit", metadata.get("unit"))
+        metadata = stored.get((q.table, q.column), {})
         stored_units = metadata.get("stored_unit", metadata.get("unit"))
+        effective_units = metadata.get("effective_unit", metadata.get("unit", stored_units))
         table_columns = columns.get(q.table, set())
         required = {"time_s", "object_id", q.column}
         if q.identity_column:
@@ -439,7 +516,7 @@ def _catalog(workspace, columns, ids, object_id):
     return result
 
 
-def _selection(workspace, source, request, catalog, frame, object_id):
+def _selection(workspace, source, request, catalog, frame, object_id, columns):
     operation = request["operation"]
     quantities = [QUANTITIES[key] for key in request["quantity_ids"]]
     table = quantities[0].table
@@ -463,25 +540,29 @@ def _selection(workspace, source, request, catalog, frame, object_id):
     if any(c["availability"] != "column_present" for c in catalog.values()):
         raise _Unavailable("quantity_unavailable", "Inspect the registered quantity's recorded columns and metadata.",
                            availability={key: c["availability"] for key, c in catalog.items()})
-    table_columns = {field["name"] for field in workspace.table_columns().get(table, [])}
+    table_columns = columns.get(table, set())
     has_sample_index = "sample_index" in table_columns
-    if identity_column:
+    # Enumerate alternatives only on a miss. A distinct inventory scans the
+    # entire history and can exhaust the query budget before an indexed read.
+    if identity_column and not _rows(
+        workspace,
+        f"SELECT 1 FROM {table} WHERE object_id = ? AND {identity_column} = ? LIMIT 1",
+        (object_id, component_id),
+    ):
         component_rows = _rows(
             workspace,
             f"SELECT DISTINCT {identity_column} AS component_id FROM {table} "
-            "WHERE object_id = ? ORDER BY component_id LIMIT 1024",
+            "WHERE object_id = ? ORDER BY component_id",
             (object_id,),
             limit=1024,
         )
-        component_ids = [row["component_id"] for row in component_rows]
-        if component_id not in component_ids:
-            raise _Unavailable(
-                "component_not_recorded",
-                f"Choose a recorded {next(iter(identity_kinds), 'component')} identity.",
-                object_id=object_id,
-                component_id=component_id,
-                available_component_ids=component_ids,
-            )
+        raise _Unavailable(
+            "component_not_recorded",
+            f"Choose a recorded {next(iter(identity_kinds), 'component')} identity.",
+            object_id=object_id,
+            component_id=component_id,
+            available_component_ids=[row["component_id"] for row in component_rows],
+        )
     fields_list = ["object_id", "time_s", *(q.column for q in quantities)]
     if identity_column:
         fields_list.insert(1, f"{identity_column} AS component_id")
@@ -736,7 +817,7 @@ def scientific_evidence(workspace, request):
                 }
         if request["operation"] != "describe":
             result["rows"], result["sampling"] = _selection(
-                workspace, result["source"], request, result["quantities"], result["coordinate_context"], object_id
+                workspace, result["source"], request, result["quantities"], result["coordinate_context"], object_id, columns
             )
     except _Unavailable as exc:
         result.update(status="unavailable", blocker=exc.detail)

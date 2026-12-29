@@ -15,6 +15,7 @@ from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from sim.numeric_backend import DEFAULT_RUST
 from sim.utils.geodesy import (
     ecef_to_enu_rotation,
     ecef_to_geodetic_deg_km,
@@ -299,6 +300,8 @@ class MeasuredResponse:
         level = _finite(self.level, "level")
         if not 0.0 < level < 1.0:
             raise ValueError("level must lie strictly between 0 and 1.")
+        if criterion == "fwhm" and level != 0.5:
+            raise ValueError("fwhm requires level 0.5. Use width_at_level for other levels.")
         object.__setattr__(self, "criterion", criterion)
         object.__setattr__(self, "level", level)
         for name in ("cross_track_width_m", "along_track_width_m"):
@@ -806,6 +809,7 @@ def detector_surface_projection(
     central_direction_sensor: Sequence[float],
     cross_track_angular_pitch_rad: float,
     along_track_angular_pitch_rad: float,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> DetectorSurfaceProjection:
     """Project neighboring detector rays onto WGS84 and return a local Jacobian.
 
@@ -844,7 +848,7 @@ def detector_surface_projection(
     # package before a WGS84 geometry operation is actually requested.
     from sim.analysis.sensor_footprint_geometry import intersect_rays_wgs84
 
-    intersections = intersect_rays_wgs84(observer, rays_ecef)
+    intersections = intersect_rays_wgs84(observer, rays_ecef, numeric_backend=numeric_backend)
     if not np.all(intersections.hit):
         failed = np.flatnonzero(~intersections.hit).tolist()
         raise DetectorFootprintUnavailableError(f"Detector ray did not intersect WGS84 at indices {failed}.")
@@ -1097,8 +1101,6 @@ def _limiting_name(
         values = {"measured_response": measured, "jitter": jitter}
     else:
         values = {"diffraction": diffraction, "sampling": sampling, "smear": smear, "jitter": jitter}
-        if measured is not None:
-            values["measured_response"] = measured
     return max(values, key=values.get)
 
 
@@ -1123,8 +1125,10 @@ def evaluate_eo_resolution(
     ``projection_*`` are tangent-plane scale factors from slant-plane metres.
     Omitting them applies the same first-order secant incidence projection used
     by OEL's existing transparent optical collection model. Jitter values are
-    one-sigma angular values. Smear and jitter combine in quadrature with the
-    analytical or measured baseline.
+    one-sigma angular values. The first-order criterion combines diffraction
+    or sampling with smear and jitter in quadrature. Measured system widths
+    replace the baseline and smear only under the measured response criterion,
+    which is the default when a response is supplied.
     """
 
     range_km = _positive(slant_range_km, "slant_range_km")
@@ -1244,8 +1248,8 @@ def evaluate_eo_resolution(
         along_resolution = math.sqrt(along_base**2 + along_motion**2 + along_jitter**2)
         smear_treatment = "excluded_on_measured_axes_system_response_includes_smear"
     else:
-        cross_base = max(cross_diffraction, cross_sampling) if cross_measured is None else cross_measured
-        along_base = max(along_diffraction, along_sampling) if along_measured is None else along_measured
+        cross_base = max(cross_diffraction, cross_sampling)
+        along_base = max(along_diffraction, along_sampling)
         cross_resolution = math.sqrt(cross_base**2 + cross_smear**2 + cross_jitter**2)
         along_resolution = math.sqrt(along_base**2 + along_smear**2 + along_jitter**2)
         smear_treatment = "quadrature"
@@ -1309,6 +1313,7 @@ def evaluate_eo_resolution_at_target(
     jitter_cross_rad: float = 0.0,
     jitter_along_rad: float = 0.0,
     response: MeasuredResponse | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> EOResolutionMetrics:
     """Evaluate quality using true WGS84 detector spacing at one target.
 
@@ -1338,6 +1343,7 @@ def evaluate_eo_resolution_at_target(
         observer_ecef_km=observer,
         dcm_sensor_from_ecef=rotation,
         central_direction_sensor=direction_sensor,
+        numeric_backend=numeric_backend,
         cross_track_angular_pitch_rad=payload.detector_pitch_cross_m / payload.focal_length_m,
         along_track_angular_pitch_rad=payload.detector_pitch_along_m / payload.focal_length_m,
     )

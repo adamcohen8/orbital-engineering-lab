@@ -434,7 +434,8 @@ def try_de440_chebyshev_batch(
     public contract is kilometres, so convert once here rather than making
     every caller remember the native unit.
     """
-    native = getattr(_extension(), "environment_de440_chebyshev_batch", None)
+    extension = _extension()
+    native = getattr(extension, "environment_de440_chebyshev_batch", None)
     if not callable(native):
         return None
     times = np.asarray(times_jd_tdb, dtype=np.float64).reshape(-1)
@@ -452,6 +453,19 @@ def try_de440_chebyshev_batch(
         span_days=span_days,
         label="DE440 batch",
     )
+    # Preserve the one-row RK stage path and support wheels with only
+    # the list API. Larger batches avoid boxing the table and output.
+    if times.size > 1 and callable(packed := getattr(extension, "environment_de440_chebyshev_batch_bytes", None)):
+        def encode(values: np.ndarray) -> bytes:
+            return values.astype("<f8", copy=False).tobytes()
+
+        raw = packed(
+            encode(times), encode(starts), encode(ends),
+            coeff_count_value, segments_value, span_value,
+            *(encode(array) for array in arrays),
+        )
+        return np.frombuffer(raw, dtype="<f8").reshape(-1, 3) / 1.0e3
+
     result = native(
         times.tolist(),
         starts.tolist(),

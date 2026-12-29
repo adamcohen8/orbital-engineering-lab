@@ -10,6 +10,7 @@ from sim.flight_software import BootEvent, ShutdownEvent
 from sim.fsw_authoring.candidate import load_candidate
 from sim.fsw_authoring.native import inspect_native_build
 from sim.fsw_authoring.native_transport import NativeFlightSoftwareAdapter
+from sim.fsw_authoring.services import verify_receipt
 from sim.tests.fsw_v2_helpers import batch, clock, ideal_event
 
 HANDLING = {"marking": "PUBLIC", "release_scope": "public", "owner": ""}
@@ -203,6 +204,7 @@ def test_public_native_mcp_build_publishes_pointer_and_runs_adapter(tmp_path: Pa
     assert stat.S_IMODE(executable.stat().st_mode) == 0o700
     assert pointer.is_file()
     assert pointer.parent == output
+    assert verify_receipt(output / "fsw_build_receipt.json", workspace_root=tmp_path)["status"] == "passed"
     assert not (manifest.parent / ".oel" / "native_build.json").exists()
 
     candidate = load_candidate(manifest, workspace_root=tmp_path)

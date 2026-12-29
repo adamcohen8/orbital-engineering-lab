@@ -40,6 +40,7 @@ from sim.estimation.sequential_od import (
     SequentialProcessNoise,
     run_sequential_orbit_od,
 )
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend, normalize_ogp_fit_backend
 from sim.observations import observation_packet_from_dict
 from sim.security.output_writes import bind_output_writer
 
@@ -186,7 +187,7 @@ class ODOperations:
                         exclude_station_ids=tuple(str(item) for item in arguments.get("exclude_station_ids", []) or []),
                         holdout_station_ids=tuple(str(item) for item in arguments.get("holdout_station_ids", []) or []),
                         scenario_name=str(arguments.get("scenario_name", "ground_station_sensor_od")),
-                        numeric_backend=str(arguments.get("numeric_backend", "python")),
+                        numeric_backend=normalize_numeric_backend(arguments.get("numeric_backend")),
                     )
                     check()
                     return _finish_execution(
@@ -391,6 +392,7 @@ class ODOperations:
             )
             _validate_integration_budget(arc_duration, integration_substep, "sequential OD")
             cfg = SequentialODConfig(
+                numeric_backend=normalize_numeric_backend(arguments.get("numeric_backend")),
                 estimator=estimator,
                 process_noise=SequentialProcessNoise(
                     model=process_model,
@@ -616,8 +618,8 @@ class ODOperations:
                         ),
                         integration_substep_s=integration_substep,
                         transition_evaluation_method=transition_method,
-                        numeric_backend=str(
-                            _relative_option(arguments, payload, document, "numeric_backend", default="python")
+                        numeric_backend=normalize_numeric_backend(
+                            _relative_option(arguments, payload, document, "numeric_backend", default="rust")
                         ),
                     )
                     check()
@@ -866,6 +868,9 @@ def _finish_execution(
     check()
     artifacts = _artifact_paths(output)
     status = _raw_status(raw)
+    stage = raw.get("numeric_stage") or (raw.get("dynamics") or {}).get("numeric_stage")
+    if stage:
+        manifest["numeric_stage"] = stage
     complete_manifest(manifest, status=status, artifacts=artifacts)
     write_execution_manifest(output, manifest, writer=writer)
     _progress(progress, 2, 2, f"Completed {source_kind} orbit determination.")
@@ -1232,7 +1237,7 @@ def _validate_ogp_options(options: Mapping[str, Any]) -> dict[str, Any]:
         "robust_loss": "linear",
         "robust_f_scale": 1.0,
         "sigma_clip_threshold": None,
-        "propagation_backend": "scalar_reference",
+        "propagation_backend": DEFAULT_RUST,
     }
     out.update(dict(options))
     out["position_sigma_km"] = _positive_finite(out["position_sigma_km"], "position_sigma_km")
@@ -1247,9 +1252,10 @@ def _validate_ogp_options(options: Mapping[str, Any]) -> dict[str, Any]:
     out["robust_loss"] = str(out["robust_loss"])
     if out["robust_loss"] not in {"linear", "soft_l1", "huber"}:
         raise ValueError("OGP robust_loss is not supported.")
-    out["propagation_backend"] = str(out["propagation_backend"])
-    if out["propagation_backend"] not in {"scalar_reference", "accelerated"}:
-        raise ValueError("OGP propagation_backend is not supported.")
+    if "propagation_backend" in options:
+        if options["propagation_backend"] is None:
+            raise ValueError("OGP propagation_backend must be a string.")
+        out["propagation_backend"] = normalize_ogp_fit_backend(options["propagation_backend"])
     for key in ("estimate_bstar", "estimate_epoch_offset"):
         if not isinstance(out[key], bool):
             raise ValueError(f"OGP {key} must be boolean.")
@@ -1303,7 +1309,7 @@ def _relative_packet(document: Any) -> dict[str, Any]:
         "chief_initial_state_eci_km_s": document.get("chief_initial_state_eci_km_s"),
         "integration_substep_s": document.get("integration_substep_s"),
         "transition_evaluation_method": str(document.get("transition_evaluation_method", "direct")),
-        "numeric_backend": str(document.get("numeric_backend", "python")),
+        "numeric_backend": normalize_numeric_backend(document.get("numeric_backend")),
     }
 
 

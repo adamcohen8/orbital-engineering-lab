@@ -73,6 +73,7 @@ METHODS = (
 )
 SCHEMA = "oel.receipt.od_sequential.v1"
 
+_RELATIVE_MODEL_METHODS = {f"relative_od_{model}": model for model in ("hcw", "ss_j2", "th", "ya")}
 _ALIASES = {
     "ekf": "sequential_ekf",
     "ukf": "sequential_ukf",
@@ -115,7 +116,7 @@ def _canonical_method(method: str) -> str:
     # Convenient explicit relative-model spellings retain one adapter and use
     # the suffix as the solver setting.  This keeps the method contract broad
     # without creating near-duplicate receipt implementations.
-    if value.startswith("relative_od_") and value.rsplit("_", 1)[-1] in {"hcw", "ss_j2", "th", "ya"}:
+    if value in _RELATIVE_MODEL_METHODS:
         value = "relative_od"
     if value not in METHODS:
         valid = ", ".join(METHODS)
@@ -228,12 +229,18 @@ def _jsonable(value: Any, *, _depth: int = 0) -> Any:
     raise TypeError(f"unsupported non-JSON value in OD receipt: {type(value).__name__}")
 
 
-def _settings_mapping(settings: dict[str, Any]) -> dict[str, Any]:
+def _settings_mapping(settings: dict[str, Any], method: str) -> dict[str, Any]:
     if not isinstance(settings, dict):
         raise TypeError("OD receipt settings must be a dict")
     if "method" in settings:
         raise ValueError("settings must be analysis.orbit_determination with method removed")
-    return dict(settings)
+    resolved = dict(settings)
+    model = _RELATIVE_MODEL_METHODS.get(method.strip().lower().replace("-", "_"))
+    if model is not None:
+        if "dynamics_model" in resolved and normalize_relative_od_dynamics(resolved["dynamics_model"]) != model:
+            raise ValueError("relative OD method conflicts with dynamics_model")
+        resolved["dynamics_model"] = model
+    return resolved
 
 
 def _observation_packet(path: Path, settings: Mapping[str, Any]) -> ObservationPacket:
@@ -717,7 +724,11 @@ def _review_observations(
                     "innovation": residual,
                     "units": units,
                     "accepted": record.get("measurement_accepted", record.get("assimilated") is not False),
-                    "decision": "assimilated" if record.get("partition") == "fit" else "withheld",
+                    "decision": (
+                        "withheld" if record.get("partition") != "fit"
+                        else "rejected" if record.get("measurement_accepted") is False
+                        else "assimilated"
+                    ),
                 }
             )
     return output
@@ -1125,6 +1136,7 @@ def _gnss_rows(path: Path, settings: Mapping[str, Any]) -> list[dict[str, Any]]:
     return normalize_gnss_observations(
         document,
         _pair_settings(settings),
+        numeric_backend=settings.get("numeric_backend", "rust"),
         receipt=str(settings.get("receiver_receipt", path.name)),
         source_corrections=list(settings.get("source_corrections", []) or []),
         receiver_clock_applied=bool(settings.get("receiver_clock_applied", False)),
@@ -1163,14 +1175,13 @@ def _gnss_product(rows: Sequence[Mapping[str, Any]], settings: Mapping[str, Any]
                 from sim.estimation.mixed_gnss import _product
 
                 return _product(dict(payload))
-        from sim.data_io.precise import read_sp3
+        from sim.data_io.precise import _read_sp3_tracks
         from sim.data_io.rinex import read_rinex_clocks
 
         svs = sorted({str(signal["sv"]) for row in rows for signal in row.get("signals", [])})
-        trajectories = [
-            read_sp3(path, object_id=sv, frame=str(settings.get("sp3_frame", "ITRF")), derive_velocity=True)
-            for sv in svs
-        ]
+        trajectories = _read_sp3_tracks(
+            path, svs, frame=str(settings.get("sp3_frame", "ITRF")), derive_velocity=True
+        )
         clock_path = _source_path(sources, "clock", required=False, settings=settings)
         clocks = None if clock_path is None else read_rinex_clocks(clock_path, time_system="GPS")
         return Precise(
@@ -1187,35 +1198,26 @@ def _gnss_product(rows: Sequence[Mapping[str, Any]], settings: Mapping[str, Any]
 
 def _gnss_rotation(settings: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]):
     matrices = settings.get("rotation_matrices")
+    if matrices is None and any("eci_to_fixed" in row for row in rows):
+        if not all("eci_to_fixed" in row for row in rows):
+            raise ValueError("Prepared GNSS rotations require eci_to_fixed at every epoch")
+        matrices = [row["eci_to_fixed"] for row in rows]
     if matrices is not None:
         array = np.asarray(matrices, dtype=float)
         if array.shape != (len(rows), 3, 3):
             raise ValueError("rotation_matrices must have one 3x3 matrix per GNSS epoch")
         if not np.allclose(np.einsum("nij,nkj->nik", array, array), np.eye(3), atol=1e-10, rtol=0.0):
             raise ValueError("rotation_matrices must be orthogonal")
-        return lambda row_time: array[
-            min(len(rows) - 1, max(0, int(round(float(row_time) / max(float(rows[1]["tag"] - rows[0]["tag"]), 1.0)))))
-        ]
-    for row in rows:
-        if "eci_to_fixed" in row:
-            # Prepared rows already retain their declared transforms.  Return
-            # the exact row matrix by time, with no interpolation or model.
-            first_tag = float(rows[0].get("tag", 0.0))
-            by_time = {
-                float(item.get("time_s", float(item.get("tag", first_tag)) - first_tag)): np.asarray(
-                    item["eci_to_fixed"], dtype=float
-                )
-                for item in rows
-                if "eci_to_fixed" in item
-            }
-            return lambda row_time: by_time.get(float(row_time), np.eye(3))
+        # recover() asks for elapsed GPS seconds, even for irregular or thinned arcs.
+        by_time = {row["tag"] - rows[0]["tag"]: matrix for row, matrix in zip(rows, array, strict=True)}
+        return by_time.__getitem__
     rotation = dict(settings.get("rotation", {}) or {})
     kind = str(rotation.get("kind", settings.get("rotation_model", "identity"))).lower()
     if kind == "identity":
         return lambda _time: np.eye(3)
     if kind in {"earth_z", "earth_rotation"}:
         rate = float(rotation.get("rate_rad_s", 7.2921151467e-5))
-        origin = float(rotation.get("origin_s", rows[0].get("tag", 0.0)))
+        origin = float(rotation.get("origin_s", 0.0))
 
         def earth_z(time_s):
             angle = rate * (float(time_s) - origin)
@@ -1292,6 +1294,8 @@ def _run_gnss(
             {
                 "partition": "fit",
                 "time_s": record.get("time_s"),
+                "observed_measurement": record.get("observed_measurement"),
+                "predicted_measurement": record.get("predicted_measurement"),
                 "innovation": record.get("innovation"),
                 "nis": record.get("nis"),
                 "measurement_accepted": record.get("measurement_accepted"),
@@ -1304,6 +1308,8 @@ def _run_gnss(
             "partition": "holdout",
             "time_s": record.get("time_s"),
             "innovation": record.get("innovation"),
+            "observed_measurement": [term["code_m"] for term in record.get("terms", ())],
+            "predicted_measurement": [term["predicted_m"] for term in record.get("terms", ())],
             "innovation_covariance": record.get("innovation_covariance"),
             "nis": record.get("nis"),
             "assimilated": False,
@@ -1332,7 +1338,7 @@ def _run_gnss(
             },
             "residuals": residuals,
             "observations": (
-                _precision_code_observations(result) if "precision_earth" in settings
+                _precision_code_observations(result) if mode == "code" or "precision_earth" in settings
                 else _review_observations(residuals, units="m")
             ),
             "forecasts": predictions,
@@ -1388,7 +1394,7 @@ def _run_gnss(
 def validate(method: str, settings: dict, sources: dict[str, Path]) -> None:
     """Validate an OD receipt request without executing a solver."""
     canonical = _canonical_method(method)
-    settings = _settings_mapping(settings)
+    settings = _settings_mapping(settings, method)
     if not isinstance(sources, dict):
         raise TypeError("OD receipt sources must be a dict[str, Path]")
     _source_manifest(sources)
@@ -1414,6 +1420,9 @@ def validate(method: str, settings: dict, sources: dict[str, Path]) -> None:
         _relative_args(settings, _load_relative_source(path))
         return
     if canonical in _GNSS_METHODS:
+        for field in ("receiver_clock_applied", "relativity_in_clock"):
+            if field in settings and type(settings[field]) is not bool:
+                raise ValueError(f"{field} must be a boolean")
         _source_path(sources, "receiver", settings=settings)
         _source_path(sources, "navigation", required=False, settings=settings)
         _source_path(sources, "precise", required=False, settings=settings)
@@ -1443,7 +1452,7 @@ def validate(method: str, settings: dict, sources: dict[str, Path]) -> None:
 def run(method: str, settings: dict, sources: dict[str, Path], output_dir: Path) -> dict[str, Any]:
     """Execute one declared OD adapter and return strict JSON-ready evidence."""
     canonical = _canonical_method(method)
-    settings = _settings_mapping(settings)
+    settings = _settings_mapping(settings, method)
     if not isinstance(output_dir, Path):
         raise TypeError("output_dir must be a pathlib.Path")
     validate(canonical, settings, sources)

@@ -7,6 +7,7 @@ import {
   SANDBOX_TARGET_FIELDS,
   sandboxProjectionModel,
   sandboxRelativeSeed,
+  sandboxSetupInputValues,
   sandboxTargetCoes,
   validateSandboxSetup,
 } from "../src/sandbox-setup.js";
@@ -85,4 +86,14 @@ test("Sandbox projection selects TH for every nonzero eccentricity", () => {
     "tschauner_hempel",
   );
   assert.equal(sandboxProjectionModel({ ...DEFAULT_SANDBOX_SETUP, target_ecc: 0.12 }), "tschauner_hempel");
+});
+
+test("reopening Sandbox preserves significant digits and exponents", () => {
+  const setup = {
+    ...DEFAULT_SANDBOX_SETUP,
+    target_ecc: 1e-10,
+    target_a_km: 1234000,
+    radial_rate_m_s: 0.123456789,
+  };
+  assert.deepEqual(validateSandboxSetup(sandboxSetupInputValues(setup)), { value: setup, error: "" });
 });

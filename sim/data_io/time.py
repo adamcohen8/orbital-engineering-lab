@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_right
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from itertools import pairwise
 
 from sim.frame_time import Epoch, TimeScale, format_epoch, leap_second_table_receipt, parse_epoch, tai_minus_utc
 
@@ -47,21 +49,38 @@ def review_elapsed_si_seconds(epoch: Epoch, times_s: Sequence[float]) -> list[fl
         raise DataIOError("Review time offsets must be finite.")
     origin = datetime.fromisoformat(format_time(epoch))
     origin_second = origin.replace(microsecond=0)
-    until_next_second = (1_000_000 - origin.microsecond) / 1_000_000
+    until_next_second_us = 1_000_000 - origin.microsecond
     origin_offset = tai_minus_utc(epoch)
 
     def offset_change(seconds: float) -> int:
         # Leap offsets change on whole UTC seconds. Floor the lookup so
         # rounding a fractional sample cannot move it across a leap boundary.
-        whole, fraction = divmod(seconds, 1.0)
-        utc_second = origin_second + timedelta(seconds=whole + (fraction >= until_next_second))
+        # Compare whole offsets. Extracting a fractional remainder can put
+        # an exact decimal boundary one float below its expected fraction.
+        whole = math.floor(seconds)
+        boundary = (whole * 1_000_000 + until_next_second_us) / 1_000_000
+        utc_second = origin_second + timedelta(seconds=whole + (seconds >= boundary))
         return tai_minus_utc(parse_time(utc_second.isoformat())) - origin_offset
 
     first_change = offset_change(times[0])
     last_change = offset_change(times[-1])
+    # Equal endpoint offsets only rule out intervening leaps on ordered samples.
+    if any(right < left for left, right in pairwise(times)):
+        return [value + offset_change(value) for value in times]
     if first_change == last_change:
         return [value + first_change for value in times] if first_change else times
-    return [value + offset_change(value) for value in times]
+
+    # The canonical leap table requires strictly positive steps. On ordered
+    # samples, find the first different offset with the same fractional-second
+    # lookup as above. Only mutate the private copy behind the search range.
+    start = 0
+    while start < len(times):
+        change = first_change if start == 0 else offset_change(times[start])
+        stop = len(times) if change == last_change else bisect_right(times, change, lo=start + 1, key=offset_change)
+        for index in range(start, stop):
+            times[index] += change
+        start = stop
+    return times
 
 
 def require_continuous_review_utc_span(start: datetime, stop: datetime) -> None:

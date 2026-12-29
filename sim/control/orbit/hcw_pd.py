@@ -114,7 +114,9 @@ class HCWPDController(Controller):
                 j2=self.j2,
                 earth_radius_km=self.earth_radius_km,
             )
-            accel_ric_pre_limit -= dynamics.system_matrix()[3:, :] @ x_effective
+            # Only the feedback uses the tracking error. The plant's
+            # natural acceleration acts on the actual relative state.
+            accel_ric_pre_limit -= dynamics.system_matrix()[3:, :] @ (self.state_signs * x_rect)
         accel_ric = np.array(accel_ric_pre_limit, dtype=float)
         nrm = float(np.linalg.norm(accel_ric_pre_limit))
         limit_scale = 1.0

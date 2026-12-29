@@ -186,6 +186,59 @@ def test_sparse_optical_branches_are_retained_and_scored():
     assert np.linalg.norm(branches[0].state - branches[1].state) > 0.0
 
 
+@pytest.mark.parametrize("index", [0, 1])
+def test_sparse_optical_seed_requires_instantaneous_directions(index):
+    from dataclasses import replace
+
+    model = _model()
+    endpoint = _endpoint()
+    rows = [
+        HeliocentricObservation("optical", t, (0.0, 0.0), (1e-4, 1e-4), endpoint)
+        for t in (100.0, 101.0, 500.0)
+    ]
+    grid = ((10_000_000.0, 0.0),)
+    # The second direction would require a transmit epoch before the initial state.
+    rows[index] = replace(rows[index], light_time=True)
+    with pytest.raises(ValueError, match="instantaneous"):
+        evaluate_range_hypotheses(model, rows, grid)
+    rows[index] = replace(rows[index], light_time=False)
+    rows[2] = replace(rows[2], light_time=True)
+    (branch,) = evaluate_range_hypotheses(model, rows, grid)
+    assert np.isfinite(branch.max_sigma)
+
+
+def test_sparse_optical_scores_exclude_both_initialization_directions():
+    from dataclasses import replace
+
+    model = _model()
+    endpoint = _endpoint()
+    truth = np.array([150_000_000.0, 0.0, 0.0, 0.0, 29.733, 0.0])
+    rows = []
+    for epoch in (100.0, 300.0, 500.0):
+        row = HeliocentricObservation("optical", epoch, (0.0, 0.0), (1e-4, 1e-4), endpoint)
+        rows.append(replace(row, value=predict_heliocentric_observation(model, truth, row)))
+    grid = ((10_000_000.0, 0.0),)
+    with pytest.raises(ValueError, match="later scoring direction"):
+        evaluate_range_hypotheses(model, rows[:2], grid)
+    with pytest.raises(ValueError, match="scoring epochs"):
+        evaluate_range_hypotheses(model, [*rows[:2], rows[1]], grid)
+
+    (branch,) = evaluate_range_hypotheses(model, rows, grid)
+    rows[1] = replace(rows[1], sigma=(1e-12, 1e-12))
+    (tight,) = evaluate_range_hypotheses(model, rows, grid)
+    np.testing.assert_array_equal(branch.state, tight.state)
+    assert branch.accepted and tight.accepted
+    assert (branch.chi2, branch.max_sigma) == (tight.chi2, tight.max_sigma)
+
+    # Change only the withheld declination by four standard deviations.
+    rows[2] = replace(rows[2], value=(rows[2].value[0], 4e-4))
+    (outlier,) = evaluate_range_hypotheses(model, rows, grid)
+    np.testing.assert_array_equal(branch.state, outlier.state)
+    assert not outlier.accepted
+    assert outlier.max_sigma == pytest.approx(4.0)
+    assert outlier.chi2 == pytest.approx(branch.chi2 + 16.0)
+
+
 def test_encounter_refinement_and_per_sample_event_times():
     model = _model()
     state = np.array([150_000_000.0, -100_000.0, 0.0, 0.0, 29.733, 0.0])
@@ -299,3 +352,16 @@ def test_encounter_inside_first_or_last_half_cell(closest_s):
     result = predict_heliocentric_encounter(model, prior, body, stop_s=1800, coarse_samples=19, encounter_radius_km=101)
     assert result.tca_s == pytest.approx(closest_s, abs=1.0e-4)
     assert result.status == "refined"
+
+
+def test_sparse_optical_velocity_preserves_hypothesized_range_rate():
+    model = _model()
+    endpoint = _endpoint()
+    rows = [
+        HeliocentricObservation("optical", t, (ra, 0.0), (1e-4, 1e-4), endpoint)
+        for t, ra in ((100.0, 0.0), (110.0, 1e-5), (120.0, 2e-5))
+    ]
+    (branch,) = evaluate_range_hypotheses(model, rows, ((10_000_000.0, -0.25),))
+    relative = branch.state - endpoint.at(rows[0].epoch_s)
+    range_rate = relative[:3] @ relative[3:] / np.linalg.norm(relative[:3])
+    assert range_rate == pytest.approx(branch.range_rate_km_s, abs=1e-12)

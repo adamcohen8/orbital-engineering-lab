@@ -71,10 +71,10 @@ Spin/frame dragging, third-body relativity and relativistic clock modeling are
 outside its scope. These models support inspectable numerical studies, not
 empirical orbit accuracy or flight qualification claims.
 
-## Optional Rust execution
+## Rust execution
 
-Set `simulator.dynamics.orbit.numeric_backend: rust` when the optional compatible
-`oel-rust-orbit` extension is installed. Rust evaluates the same equations and
+The default `simulator.dynamics.orbit.numeric_backend: rust` uses the compatible
+`oel-rust-orbit` extension. Rust evaluates the same equations and
 quadrature. Tide coefficient construction and the gradient can be evaluated
 together in Rust; Python retains input loading, frames, ephemerides, validation
 and the reference implementation. Older extensions lacking an optional new

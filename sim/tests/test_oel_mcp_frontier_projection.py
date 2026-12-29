@@ -88,3 +88,29 @@ def test_authorized_root_in_json_retains_whole_string_legacy_behavior() -> None:
     projected = frontier_safe_value(value, authorized_roots=(Path("/authorized"),))
 
     assert projected == "oel-local-ref:6a05115fe54a4d5c"
+
+
+def test_long_review_text_without_url_delimiter_skips_scheme_scan(monkeypatch) -> None:
+    from integrations.oel_mcp import frontier_projection
+
+    class UnexpectedURLScan:
+        def sub(self, *_args):
+            raise AssertionError("URL masking needs a scheme delimiter")
+
+    monkeypatch.setattr(frontier_projection, "_URL_TOKEN_RE", UnexpectedURLScan())
+    encoded = "ABCDEF0123456789" * 1024
+    assert frontier_safe_value(encoded) == encoded
+    assert frontier_safe_value(encoded + " km/s") == encoded + " km/s"
+    assert frontier_safe_value(encoded + " /private/run").startswith("oel-local-ref:")
+    assert frontier_safe_value(encoded + r" C:\private\run").startswith("oel-local-ref:")
+
+
+def test_projection_preserves_root_json_and_mixed_url_checks() -> None:
+    assert frontier_safe_value("run-token", authorized_roots=("run",)).startswith("oel-local-ref:")
+    embedded = r'{"path":"\u002fprivate\u002frun","label":"public"}'
+    projected = json.loads(frontier_safe_value(embedded))
+    assert projected["path"].startswith("oel-local-ref:")
+    assert projected["label"] == "public"
+    text = "see https://example.test/review"
+    assert frontier_safe_value(text) == text
+    assert frontier_safe_value(text + " /private/run").startswith("oel-local-ref:")

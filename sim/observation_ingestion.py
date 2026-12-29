@@ -69,12 +69,26 @@ def ingest_observations(
 
 
 def inspect_observation_packet(packet: ObservationPacket | Mapping[str, Any]) -> dict[str, Any]:
-    packet_obj = packet if isinstance(packet, ObservationPacket) else observation_packet_from_dict(packet)
-    data = packet_obj.to_dict()
+    packet_obj = observation_packet_from_dict(packet.data if isinstance(packet, ObservationPacket) else packet)
+    data = _observation_metadata_snapshot(packet_obj)
     observations = packet_obj.observations
     fit_observations = _fit_partition_observations(observations)
     errors = _position_observation_errors(fit_observations)
     fit_errors = _position_fit_errors(fit_observations)
+    # With no requested window, dynamics OD fits the full time arc,
+    # including unassigned rows alongside any explicit fit rows.
+    from sim.estimation.partitioning import partition_time_arc, validate_selected_observations
+
+    try:
+        times = np.asarray([row["time_s"] for row in observations], dtype=float)
+        partition_time_arc(
+            times - times[0], fit_duration_s=None, holdout_duration_s=None, allow_repeated_epochs=True,
+        )
+        validate_selected_observations(observations, fitting=True)
+    except ValueError as exc:
+        dynamics_errors = [str(exc)]
+    else:
+        dynamics_errors = fit_errors if len(fit_observations) == len(observations) else _position_fit_errors(observations)
     return {
         "packet_version": int(data.get("packet_version", 0) or 0),
         "observation_schema_version": int(data.get("observation_schema_version", 0) or 0),
@@ -98,8 +112,8 @@ def inspect_observation_packet(packet: ObservationPacket | Mapping[str, Any]) ->
                 "model": "linear_constant_velocity_position_filter",
             },
             "dynamics_orbit_fit": {
-                "ready": not errors,
-                "errors": errors,
+                "ready": not dynamics_errors,
+                "errors": dynamics_errors,
                 "model": "oel_dynamics_least_squares",
             },
         },

@@ -245,6 +245,32 @@ def _numeric_diagnostic_series(payload: dict[str, Any], object_id: str, field: s
 
 def _sustained_intervals(time_s: np.ndarray, condition: np.ndarray):
     """Yield contiguous qualifying spans on the simulator nanosecond clock."""
+    # Vectorize boundary detection on the float64 clock produced by _time_s.
+    # Keep the scalar scan for short inputs and out-of-range clocks so that
+    # overflow still occurs only if the caller consumes that part of the run.
+    if (
+        type(time_s) is np.ndarray
+        and type(condition) is np.ndarray
+        and time_s.ndim == condition.ndim == 1
+        and time_s.dtype == np.float64
+        and condition.dtype == np.bool_
+        and min(time_s.size, condition.size) >= 64
+        and np.all(np.abs(time_s) <= 1.0e299)
+    ):
+        n = min(time_s.size, condition.size)
+        # Like round(float(t) * 1e9), rint rounds ties to even. Keep rounded
+        # values as doubles until converting endpoints to unbounded Python ints.
+        ticks = np.rint(time_s[:n] * 1e9)
+        valid = condition[:n]
+        connected = valid[:-1] & valid[1:] & (ticks[1:] > ticks[:-1])
+        starts = valid.copy()
+        ends = valid.copy()
+        starts[1:] &= ~connected
+        ends[:-1] &= ~connected
+        for first, last in zip(np.flatnonzero(starts), np.flatnonzero(ends), strict=True):
+            yield int(ticks[first]), int(ticks[last])
+        return
+
     start_ns = previous_ns = None
     for sample, valid in zip(time_s, condition):
         now_ns = round(float(sample) * 1e9) if np.isfinite(sample) else None

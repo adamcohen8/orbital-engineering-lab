@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, Iterable, Mapping
 
 if TYPE_CHECKING:
@@ -168,6 +169,21 @@ def _thermal_face_query_sql(name: str, columns: set[str]) -> str:
     )
 
 
+@dataclass
+class _QuerySchema:
+    """Share schema reads within one binding operation, never across listings."""
+
+    workspace: ReviewWorkspace
+
+    @cached_property
+    def tables(self) -> frozenset[str]:
+        return frozenset(self.workspace.tables())
+
+    @cached_property
+    def columns(self) -> dict[str, list[dict[str, Any]]]:
+        return self.workspace.table_columns()
+
+
 @dataclass(frozen=True)
 class SavedReviewQuery:
     name: str
@@ -191,13 +207,16 @@ class SavedReviewQuery:
 
     def for_workspace(self, workspace: ReviewWorkspace) -> SavedReviewQuery:
         """Include the recorded frame on named state queries when available."""
+        return self._bind(_QuerySchema(workspace))
+
+    def _bind(self, schema: _QuerySchema) -> SavedReviewQuery:
         if self.name in {
             "spacecraft_atmospheric_heating_extrema",
             "spacecraft_atmospheric_heating_timeline",
-        } and "spacecraft_resources" in workspace.tables():
+        } and "spacecraft_resources" in schema.tables:
             available = {
                 str(item["name"])
-                for item in workspace.table_columns().get("spacecraft_resources", [])
+                for item in schema.columns.get("spacecraft_resources", [])
             }
             return replace(
                 self,
@@ -206,14 +225,31 @@ class SavedReviewQuery:
         if self.name in {
             "spacecraft_thermal_face_extrema",
             "spacecraft_thermal_face_timeline",
-        } and "spacecraft_thermal_faces" in workspace.tables():
+        } and "spacecraft_thermal_faces" in schema.tables:
             available = {
                 str(item["name"])
-                for item in workspace.table_columns().get("spacecraft_thermal_faces", [])
+                for item in schema.columns.get("spacecraft_thermal_faces", [])
             }
             return replace(self, sql=_thermal_face_query_sql(self.name, available))
+        if (
+            self.name == "burn_command_summary"
+            and "impulsive_maneuvers" not in self.source_tables
+            and "impulsive_maneuvers" in schema.tables
+        ):
+            # Thrust accumulators exclude instantaneous velocity changes.
+            # Keep the existing finite-burn column separate for command audits.
+            impulses = SAVED_REVIEW_QUERIES["impulsive_maneuver_summary"]
+            return replace(
+                self,
+                sql=(
+                    "SELECT burns.*, burns.realized_delta_v_m_s + COALESCE(impulses.total_delta_v_m_s, 0.0) "
+                    f"AS total_delta_v_m_s FROM ({self.sql}) burns "
+                    f"LEFT JOIN ({impulses.sql}) impulses USING (object_id) ORDER BY burns.object_id"
+                ),
+                source_tables=tuple(sorted((*self.source_tables, *impulses.source_tables))),
+            )
         if self.name in {"passive_final_state", "object_final_state", "object_state_first_last"}:
-            if "planetary_state" in workspace.tables():
+            if "planetary_state" in schema.tables:
                 return replace(
                     self,
                     sql=(
@@ -223,7 +259,7 @@ class SavedReviewQuery:
                     ),
                     source_tables=("object_state_frame", "planetary_environment", "planetary_state"),
                 )
-        elif self.name == "planetary_thrust_history" and "planetary_thrust" not in workspace.tables():
+        elif self.name == "planetary_thrust_history" and "planetary_thrust" not in schema.tables:
             return replace(
                 self,
                 sql=_LEGACY_PLANETARY_THRUST_SQL,
@@ -234,12 +270,12 @@ class SavedReviewQuery:
             # source-table requirement so discovery omits this query from
             # Earth-oriented stores, while the SQL's schema guard makes a
             # direct nonplanetary invocation return no misleading rows.
-            if "planetary_state" not in workspace.tables():
+            if "planetary_state" not in schema.tables:
                 return replace(self, sql=_PLANETARY_BURN_ACTIVITY_SQL)
         order = _STATE_FRAME_ORDER.get(self.name)
         if order is None or "object_state_frame" in self.source_tables:
             return self
-        if "object_state_frame" not in workspace.tables():
+        if "object_state_frame" not in schema.tables:
             return self
         return replace(
             self,
@@ -529,7 +565,8 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
         name="burn_command_summary",
         description=(
             "Original scheduled-burn request, controller command, applied acceleration, saturation, and "
-            "realized delta-v evidence by object. "
+            "realized finite-burn delta-v by object. When impulse evidence is supported, "
+            "total_delta_v_m_s also includes instantaneous maneuvers. "
             "Applied thrust rows are retained samples, so active-sample counts are not continuous burn duration."
         ),
         sql=(
@@ -552,7 +589,7 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
             "controller_clipped FROM fsw_diagnostic_fields GROUP BY object_id), "
             "dv AS (SELECT object_id, value realized_delta_v_m_s FROM metrics WHERE metric_name='total_dv_m_s'), "
             "object_ids AS (SELECT object_id FROM decisions UNION SELECT object_id FROM realized "
-            "UNION SELECT object_id FROM diagnostics) "
+            "UNION SELECT object_id FROM diagnostics UNION SELECT object_id FROM dv) "
             "SELECT ids.object_id, d.decision_samples, d.requested_samples, d.applied_decision_samples, "
             "d.saturated_samples, d.max_requested_accel_km_s2, d.max_applied_accel_km_s2, "
             "g.original_requested_accel_m_s2, g.original_requested_force_n, "
@@ -1423,8 +1460,9 @@ SAVED_REVIEW_QUERIES: dict[str, SavedReviewQuery] = {
         description="Minimum, maximum, and final values for each recorded re-entry metric.",
         sql=(
             "SELECT object_id, metric_name, units, MIN(value) AS minimum_value, MAX(value) AS maximum_value, "
-            "MAX(CASE WHEN time_s = (SELECT MAX(r2.time_s) FROM reentry_metrics r2 "
-            "WHERE r2.object_id = r.object_id AND r2.metric_name = r.metric_name) THEN value END) AS final_value "
+            "(SELECT r2.value FROM reentry_metrics r2 WHERE r2.object_id = r.object_id "
+            "AND r2.metric_name = r.metric_name AND r2.units IS r.units "
+            "ORDER BY r2.time_s DESC, r2.sample_index DESC LIMIT 1) AS final_value "
             "FROM reentry_metrics r GROUP BY object_id, metric_name, units ORDER BY object_id, metric_name"
         ),
         allow_empty=True,
@@ -1552,8 +1590,10 @@ def list_saved_review_queries(*, workspace: ReviewWorkspace | None = None) -> li
     if workspace is None:
         return queries
     queries.extend(q for q in workflow_view_queries(workspace.saved_views()) if q.name not in SAVED_REVIEW_QUERIES)
-    available = set(workspace.tables())
-    bound = (q.for_workspace(workspace) for q in queries)
+    # Each protected metadata read opens a complete SQLite snapshot.
+    schema = _QuerySchema(workspace)
+    available = schema.tables
+    bound = (q._bind(schema) if type(q) is SavedReviewQuery else q.for_workspace(workspace) for q in queries)
     return [q for q in bound if available.issuperset(q.source_tables)]
 
 

@@ -63,6 +63,37 @@ def test_public_tool_annotations_match_declared_effects() -> None:
         }
 
 
+def test_published_resource_size_preserves_utf8_behavior() -> None:
+    from integrations.oel_mcp.resources import PUBLIC_RESOURCE_CONTRACTS, PublishedResource
+
+    contract = PUBLIC_RESOURCE_CONTRACTS[0]
+    for text in ("", "ascii\0content", "café", "Δv 🛰"):
+        assert PublishedResource(contract, text).size == len(text.encode("utf-8"))
+    with pytest.raises(UnicodeEncodeError):
+        _ = PublishedResource(contract, "\ud800").size
+
+    class CustomText(str):
+        def encode(self, encoding="utf-8", errors="strict"):
+            return b"custom"
+
+    assert PublishedResource(contract, CustomText("ascii")).size == 6
+
+
+@pytest.mark.parametrize("character", ["a", "é"])
+def test_resource_catalog_budget_counts_encoded_bytes(monkeypatch, character: str) -> None:
+    from integrations.oel_mcp import resources
+
+    limit = resources.MAX_RESOURCE_BYTES
+    content = character * (limit // len(character.encode("utf-8")))
+    monkeypatch.setattr(resources, "_operator_guide_text", lambda: content)
+    catalog = resources.build_public_resource_catalog(profile="public_local", tool_contracts=())
+    guide = next(entry for entry in catalog if entry.contract.uri == "oel://docs/operator-guide/v1")
+    assert guide.size == limit
+    content += "a"
+    with pytest.raises(ValueError, match=rf"exceeds the {limit}-byte limit: oel://docs/operator-guide/v1"):
+        resources.build_public_resource_catalog(profile="public_local", tool_contracts=())
+
+
 def test_supported_public_resources_are_bounded_and_exclude_private_metadata() -> None:
     catalog = build_public_resource_catalog(profile="public_local", tool_contracts=public_contracts_for_profile("public_local"))
 

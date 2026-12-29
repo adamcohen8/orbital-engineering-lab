@@ -21,6 +21,7 @@ import numpy as np
 from sim.analysis.convergence import ConvergencePlan, ConvergenceResult, run_convergence, validate_convergence_plan
 from sim.analysis.history_adapters import AnalysisHistory, history_from_single_run
 from sim.analysis.scheduled_resources import ScheduledResourceResult, assess_scheduled_resources
+from sim.config import object_section
 from sim.public_api.config import SimulationConfig
 from sim.public_api.workspace import SimulationWorkspace
 from sim.trajectory import TrajectoryEvent
@@ -76,11 +77,16 @@ def _events_from_payload(payload: Mapping[str, Any], *, object_id: str) -> tuple
     for row in rows:
         if not isinstance(row, Mapping) or str(row.get("object_id")) != object_id:
             continue
-        events.append(TrajectoryEvent.from_review_row(row))
+        events.append(TrajectoryEvent.from_run_row(row))
     return tuple(events)
 
 
 def _history_from_result(result: Any, *, object_id: str) -> AnalysisHistory:
+    frames = result.payload.get("object_state_frames") or {}
+    propagation = (result.payload.get("object_propagation") or {}).get(object_id) or {}
+    frame = frames.get(object_id, propagation.get("state_history_frame", "eci"))
+    if frame != "eci" or propagation.get("propagator_family", "ONP") != "ONP":
+        raise HistoryRefinementError("Retained-history refinement requires ONP truth in canonical ECI.")
     times = np.asarray(result.time_s, dtype=float).reshape(-1)
     truth = result.truth.get(object_id)
     if truth is None:
@@ -121,13 +127,14 @@ def retain_history(history: AnalysisHistory, spacing_s: float) -> AnalysisHistor
     spacing = _finite(spacing_s, "history spacing")
     times = history.times_s
     chosen: set[int] = {0, times.size - 1}
-    target = float(times[0]) + spacing
-    while target < float(times[-1]) - 1.0e-12:
-        index = int(np.searchsorted(times, target, side="left"))
-        if index >= times.size:
-            break
-        chosen.add(index)
-        target += spacing
+    # Keep the first producer sample at or after each grid crossing. Work
+    # per input sample, so even a sub-ULP spacing cannot stall the clock.
+    # Allow for rounding of the producer grid and the division by spacing.
+    with np.errstate(over="ignore"):
+        steps = (times - times[0]) / spacing
+        bins = np.floor(np.nextafter(np.nextafter(steps, np.inf), np.inf))
+        crossed = (bins[1:] > bins[:-1]) | (np.diff(times) >= spacing)
+    chosen.update((np.flatnonzero(crossed) + 1).tolist())
     for event in history.events:
         chosen.add(int(event.sample_index))
     indices = np.array(sorted(chosen), dtype=int)
@@ -199,12 +206,17 @@ def _record_for_level(
     requested = _finite(request.get("value"), "refinement level.value")
     history = _history_from_result(result, object_id=asset_id)
     solver_times = np.diff(history.times_s)
-    solver_step = float(np.min(solver_times)) if solver_times.size else None
+    # A shortened terminal interval or event split cannot make the
+    # producer or the retained grid finer over the rest of the history.
+    solver_step = float(np.max(solver_times)) if solver_times.size else None
     if solver_step is None or requested < solver_step - 1.0e-9:
         return {
             "status": "unsupported",
             "reason": "requested_history_spacing_below_solver_step",
-            "effective_resolution": None if solver_step is None else {"effective_step_s": requested},
+            "effective_resolution": None if solver_step is None else {
+                "requested_parameter": plan.parameter,
+                "effective_step_s": requested,
+            },
             "metadata": {"physical_base_sha256": physical_base_sha256, "solver_step_s": solver_step},
             "metrics": {}, "events": [], "decision": {},
         }
@@ -256,8 +268,9 @@ def _record_for_level(
         "events": events,
         "decision": decision,
         "effective_resolution": {
+            "requested_parameter": plan.parameter,
             "requested_spacing_s": requested,
-            "effective_step_s": actual_min,
+            "effective_step_s": actual_max,
             "actual_min_spacing_s": actual_min,
             "actual_max_spacing_s": actual_max,
             "solver_step_s": solver_step,
@@ -268,7 +281,7 @@ def _record_for_level(
             "base_problem_sha256": base_problem_sha256,
             "solver_owner": "sim.public_api.workspace.SimulationWorkspace",
             "solver_step_s": solver_step,
-            "history_semantic_sha256": _digest({"times_s": retained.times_s.tolist(), "states": retained.position_eci_km.tolist()}),
+            "history_semantic_sha256": assessed.history_semantic_sha256,
             "scheduled_resource_result_semantic_sha256": assessed.result_semantic_sha256,
             "schedule_semantic_sha256": assessed.schedule_semantic_sha256,
             "resource_problem_sha256": assessed.resource_problem_sha256,
@@ -334,6 +347,22 @@ def build_scheduled_resource_history_runner(
         config_data = _copy(base_config.to_dict())
         config_data.setdefault("outputs", {})["output_dir"] = str(level_dir)
         config = SimulationConfig.from_dict(config_data)
+        # Check the selected asset, since an ONP override can share a
+        # scenario with OGP objects. Keep the independent result check too.
+        from sim.single_run import _effective_propagation_method
+
+        cfg = config.to_scenario_config()
+        asset = object_section(cfg, asset_id)
+        orbit = cfg.simulator.dynamics.get("orbit", {})
+        if (
+            cfg.simulator.central_body != "earth"
+            or asset is None
+            or not asset.enabled
+            or asset.kind != "satellite"
+            or str(orbit.get("model", "")).strip().lower() == "cr3bp"
+            or _effective_propagation_method(cfg, asset) == "general"
+        ):
+            raise HistoryRefinementError("Retained-history refinement requires ONP truth in canonical ECI.")
         report = active_workspace.validate(config)
         if not bool(report.get("ok", False)):
             raise HistoryRefinementError(f"ONP scenario failed validation: {report.get('errors', [])}")

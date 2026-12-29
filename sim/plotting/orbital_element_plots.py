@@ -6,7 +6,7 @@ from typing import Any, Literal
 import matplotlib.pyplot as plt
 import numpy as np
 
-from sim.plotting.single_run_context import _payload_arrays, _save_show_close
+from sim.plotting.single_run_context import _payload_arrays, _require_eci_payload, _save_show_close
 from sim.plotting.single_run_math import (
     ORBITAL_ELEMENT_SPECS,
     _classical_orbital_elements_series,
@@ -88,6 +88,7 @@ def plot_orbital_element(
     dpi: int = 150,
 ) -> plt.Figure:
     if payload is not None:
+        _require_eci_payload(payload, object_id)
         t_s, truth_by_object, _, _, _, _ = _payload_arrays(payload)
     element_key = str(element_id or "").strip()
     if element_key not in ORBITAL_ELEMENT_SPECS:
@@ -133,6 +134,7 @@ def plot_orbital_elements_summary(
     dpi: int = 150,
 ) -> plt.Figure:
     if payload is not None:
+        _require_eci_payload(payload, object_id)
         t_s, truth_by_object, _, _, _, _ = _payload_arrays(payload)
     t = np.array([] if t_s is None else t_s, dtype=float).reshape(-1)
     truth = dict(truth_by_object or {})
@@ -177,6 +179,7 @@ def plot_orbital_elements_angles(
     dpi: int = 150,
 ) -> plt.Figure:
     if payload is not None:
+        _require_eci_payload(payload, object_id)
         t_s, truth_by_object, _, _, _, _ = _payload_arrays(payload)
     t = np.array([] if t_s is None else t_s, dtype=float).reshape(-1)
     truth = dict(truth_by_object or {})

@@ -32,6 +32,39 @@ def apply_planetary_defaults(root):
     return root
 
 
+def planetary_utc_window(start_jd: float, end_jd: float, planetary: dict) -> tuple[int, float]:
+    """Return the TAI−UTC change and earliest elapsed time on the stop side of a leap."""
+    from sim.dynamics.orbit.frame_time import (
+        _DAY_S,
+        _JD_UNIX_EPOCH,
+        FrameTimeError,
+        _leap_table,
+        _utc_offset_for_seconds,
+    )
+    from sim.dynamics.planetary.frames import _initial_tt_seconds, _planetary_tai_seconds
+
+    assumed = planetary.get("assumed_tai_minus_utc_s")
+    table = _leap_table()
+
+    def offset(seconds: float) -> int:
+        if assumed is not None and seconds >= table.stop_utc_seconds:
+            if seconds + assumed < table.stop_utc_seconds + table.entries[-1].tai_minus_utc_s:
+                raise FrameTimeError("Assumed TAI−UTC maps the requested epoch back inside UTC table coverage.")
+            return assumed
+        return _utc_offset_for_seconds(seconds)
+
+    start_dat = offset((start_jd - _JD_UNIX_EPOCH) * _DAY_S)
+    end_seconds = (end_jd - _JD_UNIX_EPOCH) * _DAY_S
+    end_dat = offset(end_seconds)
+    minimum = 0.0
+    if end_seconds in table.utc_steps:
+        # At midnight even sub-microsecond rounding toward the previous
+        # leap second prevents scalar UTC handoff. Use its exact clock.
+        start_tai = _planetary_tai_seconds(_initial_tt_seconds(start_jd, start_dat), 0.0)
+        minimum = (end_seconds + end_dat) - start_tai
+    return end_dat - start_dat, minimum
+
+
 def _finite_vector3(value, path):
     if not isinstance(value, (tuple, list)) or len(value) != 3:
         raise ValueError(f"{path} requires a three-vector")

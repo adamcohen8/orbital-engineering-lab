@@ -92,3 +92,38 @@ def test_passive_stack_can_run_optional_ideal_navigation_without_commanding() ->
     assert output.commands == ()
     fields = {field.name: field.value for field in output.telemetry[0].fields}
     assert fields["navigation_valid"] is True
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_passive_telemetry_does_not_copy_the_navigation_history(monkeypatch, backend) -> None:
+    import json
+
+    class History(list):
+        reads = 0
+
+        def __iter__(self):
+            self.reads += len(self)
+            return super().__iter__()
+
+    config = PassiveStackConfig(
+        SATELLITE_ID, ideal_navigation=True, body_frame=BODY_FRAME, inertial_frame=INERTIAL_FRAME,
+    )
+    stack = PassiveFlightSoftwareStack(config, numeric_backend=backend)
+    reference = PassiveFlightSoftwareStack(config, numeric_backend=backend)
+    for monitor in (stack, reference):
+        monitor.boot(boot_event())
+    monkeypatch.setattr(reference._navigator, "control_solution", reference._navigator.solution)
+    history = History(stack._navigator._provenance)
+    stack._navigator._provenance = history
+    for tick in range(1, 33):
+        incoming = batch(tick, ideal_event(tick, tick))
+        assert stack.step(incoming) == reference.step(incoming)
+    assert history.reads == 0
+    saved = stack.snapshot()
+    assert saved == reference.snapshot()
+    assert len(json.loads(saved.state_bytes)["stack_state"]["navigation"]["provenance"]) == 32
+    restored = PassiveFlightSoftwareStack(config, numeric_backend=backend)
+    restored.boot(boot_event())
+    restored.restore(saved)
+    incoming = batch(33, ideal_event(33, 33))
+    assert restored.step(incoming) == reference.step(incoming)

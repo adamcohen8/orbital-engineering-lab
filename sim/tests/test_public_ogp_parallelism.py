@@ -50,7 +50,14 @@ def test_public_ogp_matches_serial_history_and_callbacks_without_pro(tmp_path, m
         scenario_config_from_dict(deepcopy(raw)), step_callback=lambda step, _: callbacks.append(step),
     ))
     raw["simulator"]["execution"]["ogp_parallelism"]["enabled"] = False
-    serial = _finish(_SingleRunEngine(scenario_config_from_dict(raw)))
+
+    class IndexedProviders(dict):
+        def values(self):
+            pytest.fail("Preparing each OGP history must not scan the entire provider registry")
+
+    serial = _SingleRunEngine(scenario_config_from_dict(raw))
+    serial.general_propagation = IndexedProviders(serial.general_propagation)
+    _finish(serial)
     np.testing.assert_array_equal(parallel.t_s, serial.t_s)
     for oid in parallel.agents:
         np.testing.assert_array_equal(parallel.truth_hist[oid], serial.truth_hist[oid])

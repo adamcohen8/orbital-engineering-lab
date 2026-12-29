@@ -375,3 +375,50 @@ def test_spherical_corridor_rejects_invalid_geometry(inner, outer, angle):
                 }
             }
         )
+
+
+def test_dense_constraint_mesh_matches_individual_polygons_and_invalidates_layer():
+    pg = pytest.importorskip("pygame")
+    from sim.game import constraint_mesh
+    from sim.game.dashboard_3d import Dashboard3DMixin
+
+    dashboard = Dashboard3DMixin()
+    dashboard.pygame = pg
+    dashboard.screen = pg.Surface((360, 240))
+    faces, lines = constraint_mesh.sphere(np.zeros(3), 1.0)
+    camera = SandboxCamera(span=2.5)
+    plot = pg.Rect(12, 20, 320, 200)
+    target = np.zeros(3)
+    red = (185, 75, 85)
+    green = (100, 215, 155)
+
+    def check(color):
+        basis = camera.basis()
+        scale = min(plot.size) / camera.span
+
+        def project(points):
+            xy = (np.asarray(points)[..., :3] - camera.focus) @ basis.T * scale
+            return np.clip(xy * [1, -1] + plot.center, -1e8, 1e8).astype(int)
+
+        dashboard.screen.fill((8, 11, 16))
+        expected = dashboard.screen.copy()
+        layer = pg.Surface(plot.size, pg.SRCALPHA)
+        for face in faces:
+            pg.draw.polygon(layer, (*color, 22), project(face + target) - plot.topleft)
+        expected.blit(layer, plot.topleft)
+        for line in lines:
+            pg.draw.lines(expected, color, False, project(line + target), 1)
+
+        dashboard._draw_constraint_mesh(plot, project, target, faces, lines, color)
+        assert pg.image.tobytes(dashboard.screen, "RGBA") == pg.image.tobytes(expected, "RGBA")
+
+    check(red)
+    check(red)
+    check(green)
+    target[:] = (0.125, -0.5, 0.3)
+    check(green)
+    camera.yaw = 0.0
+    camera.elevation = np.pi / 2
+    check(green)
+    plot.width = 240
+    check(green)

@@ -8,12 +8,13 @@ noise policy; a subsequent nonlinear refit and independent test are required.
 from __future__ import annotations
 
 import hashlib
+from functools import lru_cache
 
 import numpy as np
 from scipy.linalg import solve_triangular
 from scipy.optimize import minimize
 
-from sim.pro_slr_od.measurement_noise import SlrSessionNoise
+from sim.pro_slr_od.measurement_noise import SlrSessionNoise, _SessionInputs
 
 
 def estimate_session_noise(fit_rows, residual_km, jacobian, *, include_session_drift=False):
@@ -31,13 +32,19 @@ def estimate_session_noise(fit_rows, residual_km, jacobian, *, include_session_d
     if np.linalg.matrix_rank(normalized) != design.shape[1]:
         raise ValueError("SLR noise fitting requires observable fixed effects.")
     # Validate the CRD metadata before numerical optimization.
-    SlrSessionNoise(.004, .004).covariance_km2(fit_rows)
+    # Only the policy scales vary during the fit. Keep the prepared terms
+    # local so a new partition or a changed row always gets fresh inputs.
+    inputs = _SessionInputs.from_rows(fit_rows, include_drift=False)
+    inputs.covariance_km2(SlrSessionNoise(.004, .004))
     bounds = [(np.log(1.e-5), np.log(.05))]  # meters: .01 mm through 50 mm
 
+    # L-BFGS-B usually returns a point already evaluated in its final
+    # finite-difference stencil. Keep just that many exact evaluations.
+    @lru_cache(maxsize=4)
     def evaluate(theta, common):
         model = SlrSessionNoise(float(np.exp(theta[0])), float(np.exp(theta[1])) if common else 0.,
                                 float(np.exp(theta[2])) if common == 2 else 0.)
-        factor = np.linalg.cholesky(model.covariance_km2(fit_rows))
+        factor = np.linalg.cholesky(inputs.covariance_km2(model))
         Q = solve_triangular(factor, normalized, lower=True)
         y = solve_triangular(factor, residual, lower=True)
         x = np.linalg.lstsq(Q, y, rcond=1.e-13)[0]
@@ -50,12 +57,13 @@ def estimate_session_noise(fit_rows, residual_km, jacobian, *, include_session_d
     if not isinstance(include_session_drift, bool):
         raise ValueError("SLR session drift selection must be explicit boolean.")
     if include_session_drift:
-        SlrSessionNoise(.004, .004, .004).covariance_km2(fit_rows)
+        inputs = _SessionInputs.from_rows(fit_rows, include_drift=True)
+        inputs.covariance_km2(SlrSessionNoise(.004, .004, .004))
     for common in range(3 if include_session_drift else 2):
         count = common+1
-        result = minimize(lambda x, mode=common: evaluate(x, mode)[0], np.log([.004]*count),
+        result = minimize(lambda x, mode=common: evaluate(tuple(x), mode)[0], np.log([.004]*count),
                           method="L-BFGS-B", bounds=bounds*count)
-        score, model, delta = evaluate(result.x, common)
+        score, model, delta = evaluate(tuple(result.x), common)
         if not result.success:
             raise ValueError("SLR training-noise optimization did not converge.")
         candidates.append(dict(policy=model.policy(), restricted_objective=score,

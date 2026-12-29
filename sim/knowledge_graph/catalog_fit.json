@@ -1,0 +1,128 @@
+{
+  "cap:fit_review": {
+    "title": "Fit a TLE or OMM from a completed ONP review arc",
+    "aliases": [
+      "review to TLE",
+      "saved PV",
+      "fit_review_catalog",
+      "catalog fitting",
+      "mean elements",
+      "formatter",
+      "holdout",
+      "residuals",
+      "fit tool",
+      "prior"
+    ],
+    "summary": "Use oel io fit-review (sim.data_io.fit.fit_review_catalog, backed by fit_ogp_mean_elements_to_observations). Rust OGP propagates the fit by default. The encoded TLE or OMM gets an independent scalar check. Supply completed review PV, object, template, cutoff, position and velocity RMS limits, at least six fit and three untouched holdout samples. TLE writing requires sgp4. Rejection retains fit-evidence.json without an accepted catalog. Encoded residuals do not prove operational accuracy. No product activation. An absent MCP tool does not prevent local CLI use.",
+    "source": "docs/data-io.md#Review-store mean-element fit",
+    "links": [
+      [
+        "consumes",
+        "product:review_arc",
+        "sim/data_io/fit.py#read_review"
+      ],
+      [
+        "consumes",
+        "product:template",
+        "sim/data_io/fit.py#template"
+      ],
+      [
+        "produces",
+        "product:fit_evidence",
+        "sim/data_io/fit.py#fit-evidence.json"
+      ],
+      [
+        "produces",
+        "product:tle",
+        "sim/data_io/fit.py#if accepted:",
+        "accepted fit, TLE requested and sgp4 installed"
+      ],
+      [
+        "produces",
+        "product:omm-kvn",
+        "sim/data_io/fit.py#omm-kvn",
+        "accepted fit and format requested"
+      ],
+      [
+        "implemented_by",
+        "py:sim.data_io.fit.fit_review_catalog",
+        "sim/data_io/fit.py#def fit_review_catalog"
+      ],
+      [
+        "uses",
+        "py:sim.estimation.ogp_od.fit_ogp_mean_elements_to_observations",
+        "sim/estimation/ogp_od.py#def fit_ogp_mean_elements_to_observations"
+      ],
+      [
+        "exposed_through",
+        "cli:oel io fit-review",
+        "sim/data_io/cli.py#fit-review"
+      ],
+      [
+        "exposed_through",
+        "mcp:oel.io.fit_review.v1",
+        "integrations/oel_mcp/interchange_tools.py#oel.io.fit_review.v1",
+        "Only when registered, preflighted and authorized in this session"
+      ],
+      [
+        "tested_by",
+        "test:test_fit_review_refuses_missing_holdout",
+        "sim/tests/test_data_io_fit.py#test_fit_review_refuses_missing_holdout"
+      ],
+      [
+        "tested_by",
+        "test:test_fit_review_invokes_existing_estimator_and_checks_encoded_tle_on_holdout",
+        "sim/tests/test_data_io_fit.py#test_fit_review_invokes_existing_estimator_and_checks_encoded_tle_on_holdout"
+      ],
+      [
+        "uses",
+        "stage:ogp.fit",
+        "sim/numeric_capabilities.py#ogp.fit",
+        "Fused fit residuals require a supported native wheel."
+      ]
+    ],
+    "requires": [
+      "Completed review, explicit object for multi-object runs, cutoff and positive finite RMS thresholds in m and m/s."
+    ],
+    "limits": [
+      "At most 10,000 samples. Require six fit and three untouched holdout samples.",
+      "Encoded residuals do not establish operational accuracy."
+    ],
+    "inputs": [
+      {
+        "product": "review_arc",
+        "unit": "km, km/s",
+        "frame": "ECI",
+        "time": "scenario seconds"
+      },
+      {
+        "product": "template",
+        "unit": "catalog elements",
+        "frame": "TEME",
+        "time": "UTC epoch"
+      }
+    ],
+    "outputs": [
+      {
+        "product": "fit_evidence",
+        "unit": "m, m/s",
+        "frame": "TEME",
+        "time": "fit and holdout intervals"
+      },
+      {
+        "product": "tle",
+        "unit": "catalog elements",
+        "frame": "TEME",
+        "time": "UTC epoch",
+        "condition": "accepted fit, TLE requested and sgp4 installed"
+      },
+      {
+        "product": "omm-kvn",
+        "unit": "catalog elements",
+        "frame": "TEME",
+        "time": "UTC epoch",
+        "condition": "accepted fit and format requested"
+      }
+    ]
+  }
+}

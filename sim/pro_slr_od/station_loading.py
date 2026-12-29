@@ -217,7 +217,8 @@ def apply_harmonic_station_loading(rows, *, model, tai_utc_s):
             + 32.184
         )
         delta, identity = model.displacement(point, tt_seconds_since_j2000=t)
-        row["station_metadata"]["ecef_km"] = ((point + delta) / 1000.0).tolist()
+        # A CRD session may share one station dictionary across observations.
+        row["station_metadata"] = {**row["station_metadata"], "ecef_km": ((point + delta) / 1000.0).tolist()}
         row["slr_station_loading"] = dict(
             **identity, displacement_ecef_m=delta.tolist(), evaluation="observation_epoch_held_over_light_time"
         )

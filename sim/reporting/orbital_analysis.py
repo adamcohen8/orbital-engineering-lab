@@ -31,6 +31,7 @@ from sim.analysis.history_adapters import (
 )
 from sim.dynamics.orbit.frames import frame_context_from_mapping
 from sim.numeric_backend import normalize_numeric_backend
+from sim.trajectory import TrajectoryEvent
 
 
 def _only(mapping: dict[str, Any], allowed: set[str], path: str) -> None:
@@ -203,21 +204,33 @@ def _endpoint_refinement_source(*, kind: str, source: Any, scenario_name: str) -
     return f"scenario:{scenario_name}:ground_station:{source.id}:fixed_wgs84_analytic"
 
 
+def _object_lookup(value: Any) -> dict[str, Any]:
+    # The artifact writer supplies ordinary dictionaries. Read one key
+    # directly instead of copying the entire catalog for each endpoint.
+    # Retain dict normalization for custom mappings and legacy inputs.
+    return value if type(value) is dict else dict(value or {})
+
+
 def _histories(context: Any, *, object_ids: set[str]) -> dict[str, AnalysisHistory]:
     attitude_enabled = bool(
         dict(dict(context.cfg.simulator.dynamics or {}).get("attitude", {}) or {}).get("enabled", True)
     )
     propagation = dict(getattr(context, "object_propagation", {}) or {})
+    events: dict[str, list[TrajectoryEvent]] = {}
+    for row in getattr(context, "impulsive_maneuvers", ()):
+        if row["object_id"] in object_ids:
+            event = TrajectoryEvent.from_run_row(row)
+            events.setdefault(event.object_id, []).append(event)
     histories: dict[str, AnalysisHistory] = {}
     for object_id in sorted(object_ids):
-        if object_id not in dict(context.truth_hist or {}):
+        if object_id not in _object_lookup(context.truth_hist):
             raise ValueError(f"Orbital analysis references object {object_id!r} without retained truth history.")
-        truth = dict(context.truth_hist or {})[object_id]
-        frame = str(dict(context.object_state_frames or {}).get(object_id, "eci") or "eci").lower()
+        truth = _object_lookup(context.truth_hist)[object_id]
+        frame = str(_object_lookup(context.object_state_frames).get(object_id, "eci") or "eci").lower()
         if frame != "eci":
             raise ValueError(f"Orbital analysis requires canonical ECI history for {object_id!r}; received {frame!r}.")
         product_kind = "ogp_scenario_history" if object_id in propagation else "onp_completed_run"
-        object_config = dict(getattr(context.cfg, "objects", {}) or {}).get(object_id)
+        object_config = _object_lookup(getattr(context.cfg, "objects", {})).get(object_id)
         object_attitude_enabled = product_kind != "ogp_scenario_history" and attitude_enabled and str(
             getattr(object_config, "runtime_profile", "") or ""
         ).strip().lower() != "trajectory_only"
@@ -229,6 +242,7 @@ def _histories(context: Any, *, object_ids: set[str]) -> dict[str, AnalysisHisto
             attitude_enabled=object_attitude_enabled,
             state_provider_id=f"scenario:{context.cfg.scenario_name}:{object_id}",
             product_kind=product_kind,
+            events=tuple(events.get(object_id, ())),
         )
     return histories
 

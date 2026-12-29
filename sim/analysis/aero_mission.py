@@ -24,6 +24,7 @@ from sim.dynamics.orbit.environment import EARTH_J2
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2 as MU
 from sim.dynamics.orbit.environment import EARTH_RADIUS_KM as RE
 from sim.dynamics.orbit.propagator import OrbitPropagator, j2_plugin
+from sim.numeric_backend import normalize_numeric_backend
 from sim.utils.quaternion import dcm_to_quaternion_bn, quaternion_to_dcm_bn
 
 DRY = 187.0
@@ -57,6 +58,7 @@ DEFAULTS = dict(
     initial_speed_error_m_s=0.0,
     alpha_exit_deg=40.0,
     hold_bank=False,
+    numeric_backend="rust",
 )
 
 # Physical vehicle data have one owner in an entry case.  These names are
@@ -92,6 +94,9 @@ def validate_case(config):
     if unknown:
         raise ValueError("Unknown atmospheric pass inputs")
     c = {**DEFAULTS, **config}
+    c["numeric_backend"] = normalize_numeric_backend(
+        c["numeric_backend"], error_message="numeric_backend must be python or rust"
+    )
     vehicle = resolve_vehicle_definition(c.get("vehicle"))
     c["vehicle"] = vehicle.to_mapping()
     for key, choices in (("mode", ("aero", "direct", "hybrid")), ("fidelity", ("full", "screen"))):
@@ -317,7 +322,7 @@ def _resources(c, vehicle: VehicleDefinition):
     table = vehicle.aero["coefficient_table"]
     return SpacecraftResources.from_specs(
         dict(
-            numeric_backend="python",
+            numeric_backend=c["numeric_backend"],
             thermal=th,
             power=copy.deepcopy(vehicle.power),
             aero={
@@ -438,6 +443,7 @@ def run_case(config):
     env = dict(
         atmosphere_model="ussa1976", sun_pos_eci_km=np.array([149597870.7, 0.0, 0.0]), jd_utc_start=2461303.499803241
     )
+    env["numeric_backend"] = c["numeric_backend"]
     if c["density_scale"] != 1:
         env["_aero_density_scale"] = c["density_scale"]
     samples = []
@@ -463,7 +469,7 @@ def run_case(config):
         target, request, phase = g.step(s, alt, radial, h, wind, normal, dt)
         if last is None or not full:
             s.attitude_quat_bn = dcm_to_quaternion_bn(target)
-        flow = table.evaluate_flow(s, air, air.sound_speed_m_s)
+        flow = table.evaluate_flow(s, air, air.sound_speed_m_s, numeric_backend=c["numeric_backend"])
         if alt < 75:
             g.decision = "lost_altitude"
         if s.mass_kg <= vehicle.dry_mass_kg + c["reserve_kg"] + 1e-6:
@@ -521,6 +527,7 @@ def run_case(config):
             speed_m_s=air.relative_speed_m_s,
             nose_radius_m=float(vehicle.aero.get("nose_radius_m", 0.5)),
             coefficient=heat_rate_coefficient,
+            numeric_backend=c["numeric_backend"],
         )
         temperatures = _temperatures(s)
         load = np.linalg.norm(flow.force_eci_n) / s.mass_kg / 9.80665

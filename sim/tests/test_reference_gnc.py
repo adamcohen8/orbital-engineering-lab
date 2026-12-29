@@ -18,6 +18,7 @@ from sim.core.models import StateBelief, StateTruth
 from sim.mission.execution.reference_commands import (
     AbortSafeHoldRetreatExecution,
     BurnUntilConditionExecution,
+    CoastUntilConditionExecution,
     CommandReplayExecution,
     KeepOutGateExecution,
     OneShotImpulseExecution,
@@ -25,6 +26,7 @@ from sim.mission.execution.reference_commands import (
     TimedFiniteBurnExecution,
     WaypointSequencerExecution,
 )
+from sim.mission.strategies.base import _knowledge_for_lookup
 from sim.utils.frames import ric_rect_to_curv
 
 
@@ -92,6 +94,17 @@ def test_keep_out_retreat_and_terminal_braking_have_auditable_phases() -> None:
     assert braking.act(inside, 0.0, 2.0).mode_flags["closing_speed_m_s"] > 0.0
 
 
+@pytest.mark.parametrize("lateral_speed", (-1.0e-4, 1.0e-4))
+def test_proportional_navigation_pursuit_opposes_transverse_relative_motion(lateral_speed: float) -> None:
+    belief = _relative_belief([1.0, 0.0, 0.0, -0.001, lateral_speed, 0.0])
+    pursuit = ProportionalNavigationController(max_accel_km_s2=1.0e-4)
+    evade = ProportionalNavigationController(max_accel_km_s2=1.0e-4, evade=True)
+    # Here the chief's RIC basis coincides with ECI.
+    acceleration = pursuit.act(belief, 0.0, 1.0).thrust_eci_km_s2
+    assert acceleration[1] == pytest.approx(-3.0 * 0.001 * lateral_speed)
+    np.testing.assert_allclose(evade.act(belief, 0.0, 1.0).thrust_eci_km_s2, -acceleration)
+
+
 def test_flyaround_and_proportional_navigation_emit_bounded_guidance() -> None:
     belief = _relative_belief([0.1, -1.0, 0.0, 0.0, 0.0001, 0.0])
     flyaround = RICFlyaroundController(radius_km=1.0, max_accel_km_s2=1.0e-6)
@@ -138,6 +151,32 @@ def test_timed_impulse_pulse_and_sequence_boundaries() -> None:
     row = sequence.update(intent={}, truth=_truth(2.0), t_s=2.0)
     assert row["mission_mode"]["phase"] == "coast"
     assert row["mission_mode"]["phase_advanced"] is True
+
+
+def test_gate_lookups_borrow_only_plain_knowledge_snapshots() -> None:
+    class MaskedSnapshot(dict):
+        def __contains__(self, key):
+            return False
+
+        def get(self, key, default=None):
+            return default
+
+    target = StateBelief(state=np.array([6999.95, 0, 0, 0, 0, 0]), covariance=np.eye(6), last_update_t_s=0)
+    snapshot = {"target": target}
+    assert _knowledge_for_lookup(snapshot) is snapshot
+    coast = CoastUntilConditionExecution(release_range_km=0.1, target_id="target")
+    keepout = KeepOutGateExecution(target_id="target", keep_out_radius_km=0.1, retreat_accel_km_s2=1e-6)
+    for knowledge in (snapshot, MaskedSnapshot(snapshot)):
+        args = dict(intent={}, truth=_truth(), own_knowledge=knowledge, t_s=0.0)
+        assert coast.update(**args)["mission_mode"]["phase"] == "released"
+        assert keepout.update(**args)["mission_mode"]["phase"] == "override"
+        assert knowledge["target"] is target
+
+    snapshot.clear()
+    for knowledge in (snapshot, None):
+        args = dict(intent={}, truth=_truth(), own_knowledge=knowledge, t_s=1.0)
+        assert coast.update(**args)["mission_mode"]["phase"] == "coast"
+        assert keepout.update(**args)["mission_mode"]["phase"] == "pass"
 
 
 def test_abort_burn_until_and_replay_are_deterministic() -> None:

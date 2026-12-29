@@ -143,6 +143,7 @@ class DisturbanceTorqueModel:
     _compiled_magnetic_dipole: np.ndarray = field(init=False, repr=False, compare=False)
     _compiled_drag_cp_offset: np.ndarray = field(init=False, repr=False, compare=False)
     _compiled_srp_cp_offset: np.ndarray = field(init=False, repr=False, compare=False)
+    _compiled_detached_inputs: tuple = field(init=False, repr=False, compare=False)
     _compiled_zero3: np.ndarray = field(init=False, repr=False, compare=False)
     _compiled_native_context_cache: tuple | None = field(default=None, init=False, repr=False, compare=False)
     _rect_prism_geometry_cache: RectangularPrismGeometry | None = field(
@@ -161,6 +162,16 @@ class DisturbanceTorqueModel:
             dtype=np.int64,
         )
 
+        # Most float64 inputs are views. Conversion or reshaping can detach a
+        # staging buffer, so remember which ones need refreshing at each step.
+        detached = []
+
+        def stage(source, *shape):
+            staged = np.asarray(source, dtype=float).reshape(shape)
+            if not np.shares_memory(staged, source):
+                detached.append((staged, source))
+            return staged
+
         drag_normals, drag_areas, drag_cp_offsets, drag_cd = _empty_drag_facets()
         drag_facet_signature = None
         drag_mode = _FACET_MODE_SCALAR if config.use_drag else _FACET_MODE_NONE
@@ -176,9 +187,9 @@ class DisturbanceTorqueModel:
                 supported = False
         elif config.use_drag and config.drag_facet_normal_body is not None:
             try:
-                drag_normals = np.asarray(config.drag_facet_normal_body, dtype=float).reshape(1, 3)
+                drag_normals = stage(config.drag_facet_normal_body, 1, 3)
                 drag_areas = np.asarray([config.drag_area_m2], dtype=float)
-                drag_cp_offsets = np.asarray(config.drag_cp_offset_body_m, dtype=float).reshape(1, 3)
+                drag_cp_offsets = stage(config.drag_cp_offset_body_m, 1, 3)
                 drag_cd = np.asarray([config.drag_cd], dtype=float)
                 drag_mode = _FACET_MODE_FACETS
             except (TypeError, ValueError):
@@ -196,9 +207,9 @@ class DisturbanceTorqueModel:
                 supported = False
         elif config.use_srp and config.srp_facet_normal_body is not None:
             try:
-                srp_normals = np.asarray(config.srp_facet_normal_body, dtype=float).reshape(1, 3)
+                srp_normals = stage(config.srp_facet_normal_body, 1, 3)
                 srp_areas = np.asarray([config.srp_area_m2], dtype=float)
-                srp_cp_offsets = np.asarray(config.srp_cp_offset_body_m, dtype=float).reshape(1, 3)
+                srp_cp_offsets = stage(config.srp_cp_offset_body_m, 1, 3)
                 srp_mode = _FACET_MODE_FACETS
             except (TypeError, ValueError):
                 supported = False
@@ -217,22 +228,23 @@ class DisturbanceTorqueModel:
         object.__setattr__(self, "_compiled_srp_facet_areas", srp_areas)
         object.__setattr__(self, "_compiled_srp_facet_cp_offsets", srp_cp_offsets)
         object.__setattr__(self, "_compiled_srp_facet_signature", srp_facet_signature)
-        object.__setattr__(self, "_compiled_inertia", np.asarray(self.inertia_kg_m2, dtype=float).reshape(3, 3))
+        object.__setattr__(self, "_compiled_inertia", stage(self.inertia_kg_m2, 3, 3))
         object.__setattr__(
             self,
             "_compiled_magnetic_dipole",
-            np.asarray(config.magnetic_dipole_body_a_m2, dtype=float).reshape(3),
+            stage(config.magnetic_dipole_body_a_m2, 3),
         )
         object.__setattr__(
             self,
             "_compiled_drag_cp_offset",
-            np.asarray(config.drag_cp_offset_body_m, dtype=float).reshape(3),
+            stage(config.drag_cp_offset_body_m, 3),
         )
         object.__setattr__(
             self,
             "_compiled_srp_cp_offset",
-            np.asarray(config.srp_cp_offset_body_m, dtype=float).reshape(3),
+            stage(config.srp_cp_offset_body_m, 3),
         )
+        object.__setattr__(self, "_compiled_detached_inputs", tuple(detached))
         object.__setattr__(self, "_compiled_zero3", np.zeros(3, dtype=float))
 
     def try_propagate_compiled(
@@ -325,10 +337,11 @@ class DisturbanceTorqueModel:
                         * shadow
                     )
 
+        drag_area_m2, drag_cd = self._drag_parameters(env)
         if selected_backend == "rust":
             from sim.rust_attitude_backend import propagate_builtin_disturbances
 
-            prepared_context = self._native_disturbance_context()
+            prepared_context = self._native_disturbance_context(env)
             rust_result = propagate_builtin_disturbances(
                 quat_bn=np.asarray(quat_bn, dtype=float).reshape(4),
                 omega_body_rad_s=np.asarray(omega_body_rad_s, dtype=float).reshape(3),
@@ -345,8 +358,8 @@ class DisturbanceTorqueModel:
                 drag_v_rel_eci_m_s=np.asarray(drag_v_rel, dtype=float).reshape(3),
                 drag_v_rel_norm_m_s=float(drag_v_norm),
                 drag_mode=int(self._compiled_drag_mode),
-                drag_area_m2=float(config.drag_area_m2),
-                drag_cd=float(config.drag_cd),
+                drag_area_m2=drag_area_m2,
+                drag_cd=drag_cd,
                 drag_cp_offset_body_m=self._compiled_drag_cp_offset,
                 drag_facet_normals_body=self._compiled_drag_facet_normals,
                 drag_facet_areas_m2=self._compiled_drag_facet_areas,
@@ -382,8 +395,8 @@ class DisturbanceTorqueModel:
             drag_v_rel,
             float(drag_v_norm),
             int(self._compiled_drag_mode),
-            float(config.drag_area_m2),
-            float(config.drag_cd),
+            drag_area_m2,
+            drag_cd,
             self._compiled_drag_cp_offset,
             self._compiled_drag_facet_normals,
             self._compiled_drag_facet_areas,
@@ -406,7 +419,22 @@ class DisturbanceTorqueModel:
         state["_compiled_native_context_cache"] = None
         return state
 
-    def _native_disturbance_context(self):
+    def __setstate__(self, state):
+        # Pickle and deepcopy do not preserve NumPy view relationships.
+        self.__dict__.update(state)
+        self.__post_init__()
+
+    def _drag_parameters(self, env: dict | None) -> tuple[float, float]:
+        """Use the realized force inputs at the scalar center of pressure."""
+        config = self.config
+        if self._compiled_drag_mode == _FACET_MODE_SCALAR and env and env.get("physical_aerodynamics"):
+            return (
+                float(env.get("drag_area_m2", config.drag_area_m2)),
+                float(env.get("drag_coefficient", config.drag_cd)),
+            )
+        return float(config.drag_area_m2), float(config.drag_cd)
+
+    def _native_disturbance_context(self, env: dict | None = None):
         from sim.rust_attitude_backend import prepare_builtin_disturbance_context
 
         config = self.config
@@ -416,7 +444,8 @@ class DisturbanceTorqueModel:
                   self._compiled_drag_facet_cp_offsets, self._compiled_srp_cp_offset,
                   self._compiled_srp_facet_normals, self._compiled_srp_facet_areas,
                   self._compiled_srp_facet_cp_offsets)
-        signature = (self.mu_km3_s2, self._compiled_drag_mode, config.drag_area_m2, config.drag_cd,
+        drag_area_m2, drag_cd = self._drag_parameters(env)
+        signature = (self.mu_km3_s2, self._compiled_drag_mode, drag_area_m2, drag_cd,
                      self._compiled_srp_mode, config.srp_area_m2, *(value.tobytes() for value in arrays))
         cached = self._compiled_native_context_cache
         if cached is not None and cached[0] == signature:
@@ -424,7 +453,7 @@ class DisturbanceTorqueModel:
         context = prepare_builtin_disturbance_context(
             inertia_kg_m2=self._compiled_inertia, mu_km3_s2=self.mu_km3_s2,
             enabled=self._compiled_enabled, magnetic_dipole_body_a_m2=self._compiled_magnetic_dipole,
-            drag_mode=self._compiled_drag_mode, drag_area_m2=config.drag_area_m2, drag_cd=config.drag_cd,
+            drag_mode=self._compiled_drag_mode, drag_area_m2=drag_area_m2, drag_cd=drag_cd,
             drag_cp_offset_body_m=self._compiled_drag_cp_offset,
             drag_facet_normals_body=self._compiled_drag_facet_normals,
             drag_facet_areas_m2=self._compiled_drag_facet_areas, drag_facet_cd=self._compiled_drag_facet_cd,
@@ -439,7 +468,13 @@ class DisturbanceTorqueModel:
         return context
 
     def _refresh_mutable_facet_staging(self) -> bool:
-        """Refresh copied facet values only when a public nested mapping changed."""
+        """Refresh detached inputs and any changed nested facet mappings."""
+
+        for staged, source in self._compiled_detached_inputs:
+            try:
+                staged[...] = np.asarray(source, dtype=float).reshape(staged.shape)
+            except (TypeError, ValueError):
+                return False
 
         config = self.config
         if self._compiled_drag_facet_signature is not None:
@@ -576,7 +611,8 @@ class DisturbanceTorqueModel:
             }
             return self._drag_facet_torque_body_nm(facet, rho, v_norm, v_rel_body, self.config.drag_cd)
 
-        f_drag_mag = 0.5 * rho * (v_norm**2) * self.config.drag_cd * self.config.drag_area_m2
+        drag_area_m2, drag_cd = self._drag_parameters(env)
+        f_drag_mag = 0.5 * rho * (v_norm**2) * drag_cd * drag_area_m2
         f_drag_body = -f_drag_mag * (v_rel_body / v_norm)
         return _cross3(self.config.drag_cp_offset_body_m, f_drag_body)
 

@@ -165,6 +165,60 @@ def test_sun_only_precision_rows_ignore_unneeded_moon_history():
         assert np.all(np.isfinite(row))
 
 
+@pytest.mark.parametrize("model", ["ecom2", "albedo"])
+def test_precision_radiation_uses_sampled_sun_with_live_stage_adapter(model):
+    from sim.pro_perturbations.ecom import ECOM2Radiation
+
+    def unused_provider(*args):
+        raise AssertionError("sampled vectors take precedence over the live provider")
+
+    # The callable keeps stage preparation on the general adapter. Only the
+    # precision force needs the Sun, and the sampled history puts it on -X.
+    env = dict(ENV, ephemeris_callable=unused_provider, sun_ephemeris_time_s=[0., 60.],
+               sun_ephemeris_eci_km=[[-1.4e8, 0., 0.], [-1.4e8, 0., 0.]])
+    frame = FrameContext(jd_utc_start=ENV["jd_utc_start"])
+    plugin = (ECOM2Radiation((-1.e-10, 0., 0., 0., 0., 0., 0.)) if model == "ecom2"
+              else EarthRadiationPressure(frame, infrared=False, quadrature_order=8))
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[plugin])
+    *_, stage, context = make_plan(prop, X, 0., env, CTX)
+    sampled = {k: v for k, v in env.items() if k != "sun_pos_eci_km"}
+    *_, reference, other = make_plan(prop, X, 0., sampled, CTX)
+    np.testing.assert_array_equal(
+        context.acceleration(X.tolist(), stage(30., X), [0.] * 3),
+        other.acceleration(X.tolist(), reference(30., X), [0.] * 3),
+    )
+    with pytest.raises(ValueError, match="outside supplied coverage"):
+        stage(61., X)
+
+
+@pytest.mark.parametrize("force, body", [
+    ("solid", "moon"), ("solid", "sun"), ("radiation", "sun"), ("ecom", "sun"),
+])
+def test_precision_adapter_prefers_sampled_bodies_over_fixed_positions(native, force, body):
+    from sim.pro_perturbations.ecom import ECOM2Radiation
+
+    if force == "ecom" and getattr(native, "ONP_ECOM2_VERSION", 0) != 1:
+        pytest.skip("installed wheel predates ECOM2")
+    plugin = {
+        "solid": models()[2],
+        "radiation": models()[0],
+        "ecom": ECOM2Radiation((-1.2e-10, 2e-12, -3e-12, 4e-12, 5e-12, -6e-12, 7e-12)),
+    }[force]
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[plugin])
+    # A provider keeps stage preparation on the Python adapter. Explicit
+    # positions and sampled histories have precedence over this provider.
+    env = dict(ENV, ephemeris_callable=lambda *_: pytest.fail("unexpected provider call"))
+    fixed = env[f"{body}_pos_eci_km"]
+    env[f"{body}_ephemeris_time_s"] = [0., 10.]
+    env[f"{body}_ephemeris_eci_km"] = [fixed, np.roll(fixed, 1)]
+    *_, stage, plan = make_plan(prop, X, 0., env, CTX)
+    expected = prop.acceleration_at(x_eci=X, t_s=10., command_accel_eci_km_s2=np.zeros(3), env=env, ctx=CTX)
+    actual = plan.acceleration(X, stage(10., X), [0.] * 3)
+    np.testing.assert_allclose(actual, expected, rtol=0., atol=2e-17)
+    with pytest.raises(ValueError, match=f"{body} ephemeris time .*outside supplied coverage"):
+        stage(11., X)
+
+
 def test_context_refresh_and_speculative_signature_bind_model_settings():
     forces = models()
     prop = OrbitPropagator(numeric_backend="rust", plugins=forces)
@@ -373,3 +427,32 @@ def test_exact_tide_block_versions_and_coverage(tmp_path):
     assert block(replace(frame, eop_extrapolation="hold")) is not None
     path.write_text(text.rstrip()[:-2] + "38\n")
     assert block(replace(frame, eop_extrapolation="hold")) is None
+
+
+def test_radiation_only_sampled_table_tracks_de440_replacement(native, tmp_path):
+    from sim.tests.test_de440_hpop import _constant_body, _light_payload_from_row
+
+    if not hasattr(native, "ONPImmutableStageTable"):
+        pytest.skip("native extension predates immutable stages")
+    path = tmp_path / "ephemeris.npz"
+    row = np.zeros(900)
+    row[:2] = [2459669., 2459701.]
+    _constant_body(row, "earthmoon", (100., 200., 300.))
+    _constant_body(row, "moon", (380000., 370000., 360000.))
+    _constant_body(row, "sun", (1.49e8, 1.50e8, 1.51e8))
+    np.savez_compressed(path, **_light_payload_from_row(row))
+    env = dict(jd_utc_start=2459669.5, ephemeris_mode="de440", de440_coeff_path=str(path),
+               _precision_immutable_sampled=True)
+    force = models()[0]
+
+    def sample(prop):
+        return prop.try_propagate_sampled_steps(X, [30.], [1], 0., np.zeros(3), env, CTX)
+
+    prop = OrbitPropagator(numeric_backend="rust", plugins=[force])
+    original = sample(prop)
+    _constant_body(row, "sun", (-1.49e8, -1.50e8, -1.51e8))
+    np.savez_compressed(path, **_light_payload_from_row(row))
+    updated = sample(prop)
+    fresh = sample(OrbitPropagator(numeric_backend="rust", plugins=[force]))
+    assert not np.array_equal(original, fresh)
+    np.testing.assert_array_equal(updated, fresh)

@@ -721,6 +721,61 @@ def test_state_lock_is_exclusive_and_atomic(tmp_path: Path) -> None:
     assert not lock.exists()
 
 
+@pytest.mark.parametrize("failure", ["partial", "close", "replaced"])
+def test_failed_state_lock_entry_releases_only_its_own_file(tmp_path, monkeypatch, failure):
+    import errno
+
+    lock = tmp_path / "transaction.lock"
+    replacement = tmp_path / "replacement"
+    replacement.write_text('{"transaction_id": "other"}', encoding="utf-8")
+    original_close = os.close
+    write_error = OSError(errno.ENOSPC, "lock write failed")
+    closed = []
+
+    def fail_write(payload, stream, **kwargs):
+        stream.write('{"pid"')
+        raise write_error
+
+    def close_descriptor(fd):
+        original_close(fd)
+        closed.append(fd)
+        if failure == "replaced":
+            replacement.replace(lock)
+        if failure != "partial":
+            raise write_error
+
+    with monkeypatch.context() as mp:
+        if failure == "partial":
+            mp.setattr(json, "dump", fail_write)
+        mp.setattr(os, "close", close_descriptor)
+        with pytest.raises(OSError) as error:
+            with StateLock(lock, operation="interrupted"):
+                pytest.fail("Lock entry should have failed")
+        assert error.value is write_error
+    assert len(closed) == 1
+    if failure == "replaced":
+        assert read_state(lock) == {"transaction_id": "other"}
+        with pytest.raises(RuntimeError, match="Another OEL state transaction"):
+            with StateLock(lock, operation="contender"):
+                pass
+    else:
+        assert not lock.exists()
+        with StateLock(lock, operation="retry") as retry:
+            assert read_state(lock)["transaction_id"] == retry.transaction_id
+        assert not lock.exists()
+
+
+def test_windows_bootstrap_empty_local_app_data_uses_absolute_default(tmp_path, monkeypatch):
+    from tools.installers import bootstrap_install
+
+    monkeypatch.setattr(bootstrap_install.sys, "platform", "win32")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setenv("LOCALAPPDATA", "")
+    user_bin, target = bootstrap_install._user_launcher_location()
+    assert user_bin == tmp_path / "AppData/Local/Programs/OEL/bin"
+    assert target == user_bin / "oel.cmd"
+
+
 def test_empty_platform_data_environment_uses_home_defaults(tmp_path: Path) -> None:
     home = tmp_path / "home"
 
@@ -922,6 +977,26 @@ def test_workspace_nested_paths_preserve_legacy_v1_identity(tmp_path: Path, monk
     assert loaded["manifest_sha256"] == expected
 
 
+@pytest.mark.parametrize("path, content", [
+    ("requirements.lock", "demo==2.1"),
+    ("fsw/candidate.yaml", "schema_version: obsolete"),
+    ("configs/added.yaml", "scenario_name: new_legacy_config"),
+])
+def test_migration_rechecks_audited_inputs_before_adoption(tmp_path, path, content):
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    plan = plan_migration(workspace, target_version="1.1.0")
+    report = Path(plan["compatibility_report"])
+    original = report.read_bytes()
+    (workspace / path).write_text(content, encoding="utf-8")
+
+    with pytest.raises(ContractError, match="compatibility inputs changed"):
+        apply_migration(plan["plan_path"])
+    assert report.read_bytes() == original
+    assert load_workspace(workspace)["engine"]["locked_version"] == "1.0.0"
+    assert not Path(plan["plan_path"]).with_name("migration-receipt.json").exists()
+
+
 def test_migration_is_explicit_recoverable_and_idempotent(tmp_path: Path) -> None:
     workspace_root = tmp_path / "workspace"
     init_workspace(workspace_root, engine_version="0.25.0")
@@ -951,6 +1026,123 @@ def test_migration_is_explicit_recoverable_and_idempotent(tmp_path: Path) -> Non
     repeated = apply_migration(plan["plan_path"])
     assert repeated["idempotent"] is True
     assert load_workspace(workspace_root)["engine"]["locked_version"] == "0.26.0"
+
+
+def _managed_developer_source(paths: InstallationPaths, version: str) -> Path:
+    from sim.installation.contracts import INSTALLATION_RECORD_SCHEMA, sha256_bytes, sha256_tree
+
+    root = paths.version_root(version)
+    source = root / "source"
+    source.mkdir(parents=True)
+    readme = source / "README.md"
+    readme.write_text("original", encoding="utf-8")
+    atomic_write_json(root / "installed-tree.json", installation_manager._tree_inventory(source))
+    atomic_write_json(root / "release-manifest.json", {})
+    atomic_write_json(root / "installation-record.json", {
+        "schema_version": INSTALLATION_RECORD_SCHEMA,
+        "version": version,
+        "status": "developer",
+        "source": {"path": "source", "sha256": sha256_tree(source)},
+        "release_manifest_sha256": sha256_bytes(canonical_json_bytes({})),
+    })
+    assert verify_installation(version, paths=paths, full=True)["status"] == "developer"
+    return readme
+
+
+@pytest.mark.parametrize("outcome", [0, 7, None])
+def test_dispatch_leases_managed_developer_source(tmp_path, monkeypatch, outcome):
+    paths = _paths(tmp_path.resolve())
+    version = "1.1.0"
+    _managed_developer_source(paths, version)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version=version)
+
+    def run(command, *, env, **kwargs):
+        assert env["OEL_INSTALLATION_DISPOSITION"] == "developer"
+        receipt = uninstall(version, paths=paths, dry_run=True)
+        assert receipt["status"] == "blocked"
+        assert len(receipt["blockers"]["active_leases"]) == 1
+        if outcome is None:
+            raise OSError("launch failed")
+        return subprocess.CompletedProcess(command, outcome)
+
+    monkeypatch.setattr("sim.installation.cli.subprocess.run", run)
+    assert uninstall(version, paths=paths, dry_run=True)["status"] == "ready"
+    if outcome is None:
+        with pytest.raises(OSError, match="launch failed"):
+            _dispatch("doctor", [], paths=paths, workspace_path=workspace)
+    else:
+        assert _dispatch("doctor", [], paths=paths, workspace_path=workspace) == outcome
+    assert uninstall(version, paths=paths, dry_run=True)["status"] == "ready"
+
+
+def test_checkout_dispatch_does_not_lease_matching_installation(tmp_path, monkeypatch):
+    paths = _paths(tmp_path.resolve())
+    version = "1.1.0"
+    _managed_developer_source(paths, version)
+    monkeypatch.setattr("sim.installation.cli.source_project_version", lambda **kwargs: version)
+
+    def run(command, **kwargs):
+        assert uninstall(version, paths=paths, dry_run=True)["status"] == "ready"
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("sim.installation.cli.subprocess.run", run)
+    assert _dispatch("doctor", [], paths=paths, workspace_path=None) == 0
+
+
+def test_workspace_use_rejects_engine_with_stale_source_inventory(tmp_path, capsys):
+    paths = _paths(tmp_path.resolve())
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    register_workspace(workspace, registry_path=paths.workspaces_state)
+    manifest = workspace / "oel-workspace.yaml"
+    original_manifest = manifest.read_bytes()
+    original_registry = paths.workspaces_state.read_bytes()
+
+    version = "1.1.0"
+    readme = _managed_developer_source(paths, version)
+    readme.write_text("revised", encoding="utf-8")
+    assert verify_installation(version, paths=paths, full=True)["status"] == "modified"
+
+    args = [
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "workspace", "use", str(workspace), version,
+    ]
+    assert main(args) == 2
+    assert "not installed and verified" in json.loads(capsys.readouterr().out)["error"]["message"]
+    assert manifest.read_bytes() == original_manifest
+    assert paths.workspaces_state.read_bytes() == original_registry
+    assert not (workspace / ".oel" / "pins.json").exists()
+
+    readme.write_text("original", encoding="utf-8")
+    assert main(args) == 0
+    assert load_workspace(workspace)["engine"]["locked_version"] == version
+
+
+@pytest.mark.parametrize("migration", [False, True])
+def test_workspace_rollback_tracks_last_distinct_pin(tmp_path, migration):
+    paths = _paths(tmp_path)
+    workspace = tmp_path / "workspace"
+    init_workspace(workspace, engine_version="1.0.0")
+    manifest = workspace / "oel-workspace.yaml"
+    if os.name != "nt":
+        manifest.chmod(0o640)
+    _write_workspace_pin(workspace, "1.1.0", paths=paths)
+    if migration:
+        plan = plan_migration(workspace, target_version="1.2.0")
+        apply_migration(plan["plan_path"], registry_path=paths.workspaces_state)
+        expected = "1.1.0"
+    else:
+        _write_workspace_pin(workspace, "1.1.0", paths=paths)
+        expected = "1.0.0"
+    assert main([
+        "--data-root", str(paths.data_root), "--config-root", str(paths.config_root),
+        "workspace", "rollback", str(workspace),
+    ]) == 0
+    assert load_workspace(workspace)["engine"]["locked_version"] == expected
+    assert read_state(paths.workspaces_state)["workspaces"]["workspace"]["locked_version"] == expected
+    if os.name != "nt":
+        assert manifest.stat().st_mode & 0o777 == 0o640
 
 
 def _apply_managed_migration(paths: InstallationPaths, plan_path: str) -> int:
@@ -1045,6 +1237,7 @@ def test_managed_migration_rolls_back_workspace_and_registry_on_publish_failure(
     assert _apply_managed_migration(paths, plan["plan_path"]) == 2
     assert json.loads(capsys.readouterr().out)["error"]["message"] == "simulated publication failure"
     assert not receipt.exists()
+    assert not (workspace / ".oel" / "pins.json").exists()
     assert {path: path.read_bytes() for path in original} == original
 
 
@@ -1096,6 +1289,24 @@ def test_removal_rechecks_live_pins_under_the_update_lock(tmp_path, monkeypatch,
         with pytest.raises(RuntimeError, match="Cannot uninstall referenced OEL 1.1.0"):
             uninstall(target, paths=paths, dry_run=False)
     assert paths.version_root(target).is_dir()
+
+
+def test_developer_activation_preserves_working_stable_launcher(tmp_path, signing_keys):
+    private, _ = signing_keys
+    path, _ = _release(tmp_path, "1.1.0", private)
+    manifest = read_state(path)
+    del manifest["signature"]
+    atomic_write_json(path, manifest)
+    paths = _paths(tmp_path)
+    install_release(path, paths=paths, require_signature=False, create_runtime=False)
+    assert verify_installation("1.1.0", paths=paths, full=True)["status"] == "developer"
+    atomic_write_json(paths.current_state, {"current": "1.0.0"})
+    launcher = paths.launcher / "oel"
+    launcher.write_bytes(b"existing launcher")
+    with pytest.raises(RuntimeError, match="official release"):
+        activate("1.1.0", paths=paths)
+    assert launcher.read_bytes() == b"existing launcher"
+    assert read_state(paths.current_state) == {"current": "1.0.0"}
 
 
 def test_side_by_side_install_activation_rollback_integrity_and_uninstall(
@@ -1251,6 +1462,30 @@ def test_managed_runtime_selection_preserves_virtualenv_python_symlink(tmp_path:
     runtime_python.unlink()
 
 
+def test_dispatch_does_not_inherit_another_runs_provenance(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _paths(tmp_path)
+    inherited = {
+        "OEL_WORKSPACE_ROOT": str(tmp_path / "previous"),
+        "OEL_ENGINE_EDITION": "public",
+        "OEL_RELEASE_MANIFEST_SHA256": "a" * 64,
+        "OEL_INSTALLATION_TRANSACTION_ID": "previous",
+    }
+    for key, value in inherited.items():
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(
+        "sim.installation.cli._selected_engine",
+        lambda *_: ("0.26.0", tmp_path, Path(sys.executable), "developer", False),
+    )
+
+    def fake_run(command, *, env, **kwargs):
+        assert env["OEL_INSTALLATION_DISPOSITION"] == "developer"
+        assert not set(inherited).intersection(env)
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("sim.installation.cli.subprocess.run", fake_run)
+    assert _dispatch("runs", ["--help"], paths=paths, workspace_path=None) == 0
+
+
 def test_managed_dispatch_disables_source_bytecode_writes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = _paths(tmp_path)
     version_root = paths.version_root("0.26.0")
@@ -1269,7 +1504,7 @@ def test_managed_dispatch_disables_source_bytecode_writes(tmp_path: Path, monkey
 
     monkeypatch.setattr(
         "sim.installation.cli._selected_engine",
-        lambda _paths, _workspace: ("0.26.0", source, Path(sys.executable), "official"),
+        lambda _paths, _workspace: ("0.26.0", source, Path(sys.executable), "official", True),
     )
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1283,6 +1518,9 @@ def test_managed_dispatch_disables_source_bytecode_writes(tmp_path: Path, monkey
     environment = captured["environment"]
     assert isinstance(environment, dict)
     assert environment["PYTHONDONTWRITEBYTECODE"] == "1"
+    assert environment["OEL_ENGINE_EDITION"] == "public"
+    assert environment["OEL_RELEASE_MANIFEST_SHA256"] == "fixture-manifest"
+    assert environment["OEL_INSTALLATION_TRANSACTION_ID"] == "fixture-transaction"
 
 
 def test_managed_dispatch_routes_hosted_client(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1303,7 +1541,7 @@ def test_managed_dispatch_routes_hosted_client(tmp_path: Path, monkeypatch: pyte
 
     monkeypatch.setattr(
         "sim.installation.cli._selected_engine",
-        lambda _paths, _workspace: ("0.26.0", source, Path(sys.executable), "official"),
+        lambda _paths, _workspace: ("0.26.0", source, Path(sys.executable), "official", True),
     )
 
     def fake_run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1337,7 +1575,7 @@ def test_dispatch_preserves_both_study_cli_workflows(
     paths = _paths(tmp_path)
     monkeypatch.setattr(
         "sim.installation.cli._selected_engine",
-        lambda _paths, _workspace: (None, tmp_path, Path(sys.executable), "developer"),
+        lambda _paths, _workspace: (None, tmp_path, Path(sys.executable), "developer", False),
     )
     captured = []
 
@@ -1504,6 +1742,34 @@ def test_bootstrap_selects_signed_qualified_python_before_install(
         bootstrap_install._use_qualified_python(manifest)
 
 
+def test_channel_compares_publication_instants_across_offsets_and_precision(tmp_path, signing_keys):
+    private, keys = signing_keys
+    paths = _paths(tmp_path, keys)
+    channel_path = tmp_path / "channel.json"
+
+    def check(stamp):
+        channel = {
+            "schema_version": CHANNEL_INDEX_SCHEMA,
+            "edition": "public",
+            "channel": "stable",
+            "latest": "1.1.0",
+            "manifest_url": (tmp_path / "release.json").as_uri(),
+            "published_at": stamp,
+        }
+        atomic_write_json(channel_path, sign_payload(channel, private))
+        return check_channel(channel_path.as_uri(), public_keys=keys, paths=paths, allow_local_file=True)
+
+    check("2026-08-15T00:00:00Z")
+    assert check("2026-08-15T00:00:00.123Z")["status"] == "ready"
+    assert check("2026-08-14T22:00:01-02:00")["status"] == "ready"
+    before = paths.channel_state.read_bytes()
+    with pytest.raises(ContractError, match="timestamp rollback"):
+        check("2026-08-15T00:10:00+01:00")
+    with pytest.raises(ContractError, match="published_at"):
+        check("2026-08-15T00:10:00")
+    assert paths.channel_state.read_bytes() == before
+
+
 def test_download_preserves_signed_manifest_and_rejects_feed_rollback(
     tmp_path: Path,
     signing_keys: tuple[object, dict[str, RSAPublicKey]],
@@ -1540,6 +1806,22 @@ def test_download_preserves_signed_manifest_and_rejects_feed_rollback(
     channel_path.write_text(json.dumps(sign_payload(channel, private)), encoding="utf-8")  # type: ignore[arg-type]
     with pytest.raises(ContractError, match="rollback rejected"):
         check_channel(public_keys=keys, paths=paths, allow_local_file=True)
+
+
+@pytest.mark.parametrize("cached, expected_range", [(b"ab", "bytes=2-"), (b"stale", None)])
+def test_download_resumes_only_short_partial_files(tmp_path, monkeypatch, cached, expected_range):
+    target = tmp_path / "release.tar.gz.partial"
+    target.write_bytes(cached)
+
+    def open_response(request, *, timeout):
+        assert request.get_header("Range") == expected_range
+        response = io.BytesIO(b"cde" if expected_range else b"abcde")
+        response.status = 206 if expected_range else 200
+        return response
+
+    monkeypatch.setattr(installation_manager, "_open_pinned_url", open_response)
+    installation_manager._download_url("https://example.org/source", target, max_bytes=5)
+    assert target.read_bytes() == b"abcde"
 
 
 def test_download_cache_isolated_by_edition_and_channel(
@@ -1587,7 +1869,7 @@ def test_engine_lease_checks_selected_version_while_holding_transaction_lock(
     monkeypatch.setattr("sim.installation.cli.StateLock", RemovingLock)
 
     with pytest.raises(RuntimeError, match="disappeared before it could be leased"):
-        with _engine_lease(paths, "0.26.0", "official"):
+        with _engine_lease(paths, "0.26.0"):
             pytest.fail("missing selected engine must not be dispatched")
 
 
@@ -1599,7 +1881,7 @@ def test_engine_lease_exits_during_another_state_transaction(tmp_path: Path) -> 
     lease_root = version_root / "leases"
 
     with ExitStack() as run:
-        run.enter_context(_engine_lease(paths, version, "official"))
+        run.enter_context(_engine_lease(paths, version))
         assert len(list(lease_root.iterdir())) == 1
         with StateLock(paths.transaction_lock, operation="concurrent workspace registration"):
             run.close()

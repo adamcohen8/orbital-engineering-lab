@@ -55,24 +55,12 @@ def test_strong_feedback_requires_explicit_solver_owner() -> None:
     assert graph.validate() == ("source", "target")
 
 
-def test_atmospheric_heating_rejects_native_backend_until_external_port_exists() -> None:
-    with pytest.raises(ValueError, match="numeric_backend=python"):
-        validate_resource_specs(
-            {
-                "numeric_backend": "rust",
-                "thermal": {
-                    "enabled": True,
-                    "initial_temperature_k": 290.0,
-                    "heat_capacity_j_k": 1000.0,
-                    "solar_absorptivity": 0.3,
-                    "infrared_emissivity": 0.8,
-                    "projected_area_m2": 1.0,
-                    "radiating_area_m2": 1.0,
-                    "atmospheric_heating": {"enabled": True, "area_m2": 0.2},
-                },
-                "power": {"enabled": False},
-            }
-        )
+def test_atmospheric_transfer_fails_closed_without_external_port(monkeypatch):
+    from sim import rust_spacecraft_backend
+
+    monkeypatch.setattr(rust_spacecraft_backend, "_extension", lambda: object())
+    with pytest.raises(RuntimeError, match="atmospheric heat port"):
+        rust_spacecraft_backend.atmospheric_transfer(None, None, None, {}, 1., {}, 10., None, None)
 
 
 def _state(resources: SpacecraftResources, t_s: float, y_km: float, resource_state=None) -> StateTruth:
@@ -98,10 +86,11 @@ def _environment() -> dict:
     }
 
 
-def test_trajectory_heating_couples_to_scalar_thermal_energy_once() -> None:
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_trajectory_heating_couples_to_scalar_thermal_energy_once(backend) -> None:
     resources = SpacecraftResources.from_specs(
         {
-            "numeric_backend": "python",
+            "numeric_backend": backend,
             "aero": {"drag_area_m2": 1.0, "cd": 2.2, "nose_radius_m": 0.5},
             "thermal": {
                 "enabled": True,
@@ -132,10 +121,11 @@ def test_trajectory_heating_couples_to_scalar_thermal_energy_once() -> None:
     assert state["thermal_balance_residual_w"] == pytest.approx(0.0, abs=1.0e-8)
 
 
-def test_trajectory_heating_routes_to_declared_network_face(tmp_path) -> None:
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_trajectory_heating_routes_to_declared_network_face(tmp_path, backend) -> None:
     resources = SpacecraftResources.from_specs(
         {
-            "numeric_backend": "python",
+            "numeric_backend": backend,
             "aero": {"drag_area_m2": 1.0, "cd": 2.2, "nose_radius_m": 0.5},
             "thermal": {
                 "enabled": True,

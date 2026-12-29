@@ -42,10 +42,32 @@ def specific_batch(frequency, pressure, temperature, density, oxygen, water):
         # so an unavailable native owner cannot be hidden by a warmed value.
         result = _prepared_specific(context, np.asarray(constants, dtype="<f8").tobytes())
         return tuple(np.full(shape, value) for value in result)
-    cases = np.column_stack([value.reshape(-1) for value in
-                             (frequency, pressure, temperature, density)]).astype("<f8", copy=False)
+    inputs = (frequency, pressure, temperature, density)
+    case_shape = shape
+    # Elevation can add broadcast axes to a frequency/weather grid. Only
+    # collapse an axis if every native input refers to the same bytes along
+    # it. The original full case bound and scalar preparation still apply.
+    if type(frequency) is np.ndarray and frequency.size and frequency.ndim > 1 and all(
+        type(value) is np.ndarray and value.shape == shape and value.dtype == np.float64
+        for value in inputs
+    ):
+        selection = tuple(
+            slice(1) if size > 1 and all(value.strides[axis] == 0 for value in inputs) else slice(None)
+            for axis, size in enumerate(shape)
+        )
+        inputs = tuple(value[selection] for value in inputs)
+        case_shape = inputs[0].shape
+    cases = np.column_stack([value.reshape(-1) for value in inputs]).astype("<f8", copy=False)
     raw = context.specific_batch(cases.tobytes())
-    values = np.frombuffer(raw, dtype="<f8").copy().reshape(-1, 2)
+    if case_shape == shape:
+        values = np.frombuffer(raw, dtype="<f8").copy().reshape(-1, 2)
+    else:
+        # Preserve the writable, interleaved result layout and independent
+        # samples of the full native batch, including signed zeros.
+        pairs = np.frombuffer(raw, dtype="<f8").reshape(-1, 2)
+        values = np.empty(frequency.size * 2, dtype="<f8").reshape(-1, 2)
+        for column in range(2):
+            values[:, column].reshape(shape)[...] = pairs[:, column].reshape(case_shape)
     return values[:, 0].reshape(shape), values[:, 1].reshape(shape)
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
 from math import isfinite
 
 from .contracts import ClockScale, ClockTag, TimeValidity
@@ -103,8 +104,7 @@ class AffineClockModel:
             raise TypeError("sim_time_ns must be an integer")
         if sim_time_ns < 0:
             raise ValueError("sim_time_ns must be nonnegative")
-        drift = float(self.drift_fraction)
-        modeled_elapsed_ns = sim_time_ns if drift == 0.0 else int(round(sim_time_ns * (1.0 + drift)))
+        modeled_elapsed_ns = sim_time_ns if self.drift_fraction == 0.0 else round(sim_time_ns * self._rate())
         modeled_ns = self.bias_ns + modeled_elapsed_ns
         if modeled_ns < 0:
             return ClockTag(
@@ -133,5 +133,8 @@ class AffineClockModel:
         ):
             raise ValueError("clock tag does not belong to this clock model")
         modeled_elapsed_ns = clock_tag_elapsed_ns(tag) - self.bias_ns
-        drift = float(self.drift_fraction)
-        return modeled_elapsed_ns if drift == 0.0 else int(round(modeled_elapsed_ns / (1.0 + drift)))
+        return modeled_elapsed_ns if self.drift_fraction == 0.0 else round(modeled_elapsed_ns / self._rate())
+
+    def _rate(self) -> Fraction:
+        # Keep integer nanoseconds exact until rounding, even beyond the float precision limit.
+        return 1 + Fraction(float(self.drift_fraction))

@@ -153,7 +153,10 @@ def _schedule(
         minimum_selected_observations=1,
         maximum_candidates=len(opportunities),
     )
-    result = solve_mission_schedule(problem, numeric_backend="python")
+    # Mission scheduling is a qualified Rust-primary owner.  Keep the
+    # commissioning adapter explicit so its evidence records the selected
+    # engine rather than inheriting a caller-specific comparison override.
+    result = solve_mission_schedule(problem, numeric_backend="rust")
     deliveries = [
         {
             "opportunity_id": item.opportunity_id,

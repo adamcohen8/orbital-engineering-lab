@@ -166,12 +166,40 @@ def _check_spec(spec, packets):
         raise ValueError("Unused shared camera")
 
 
+def _tick_format(ticks, prepared):
+    # Freeze precision from the declared clock, never from visible data.
+    # A caller may edit the tick list between yields. Validated numbers
+    # are immutable, so reuse only while the same entries remain in order.
+    if prepared is not None and "tick_format" in prepared:
+        previous, formatting = prepared["tick_format"]
+        if len(previous) == len(ticks) and all(a is b for a, b in zip(previous, ticks)):
+            return formatting
+    formatting = None
+    if any(isinstance(t, float) for t in ticks):
+        places = animation_time_decimal_places(ticks)
+        formatting = places, fixed_time_text_width(ticks, decimal_places=places)
+    if prepared is not None:
+        prepared["tick_format"] = (tuple(ticks), formatting)
+    return formatting
+
+
 def _tick_field(table, field):
     if field == "forecast_horizon":
         return "horizon_s"
     if field == "observation_cutoff":
         return "available_s"
     return "simulation_time" if "simulation_time" in table.fields else "time_s"
+
+
+def _rows_by_tick(table, field):
+    """Index exact clock matches in source order, validating even unrequested epochs."""
+    axis = _tick_field(table, field)
+    by_tick = {}
+    for row in table.rows:
+        value = row[axis]
+        _number(value)
+        by_tick.setdefault(value, []).append(row)
+    return by_tick
 
 
 def _subset(table, field, tick, sync, secondary, branch):
@@ -311,7 +339,7 @@ def _bounds(panel, points):
                 raise ValueError(f"Visible value outside {axis}. Declare wider fixed bounds")
 
 
-def _state(spec, sources, tick, event, *, visible_tables=None):
+def _state(spec, sources, tick, event, *, visible_tables=None, prepared=None):
     clock = spec["clock"]
     field = clock["field"]
     playback = spec["playback"]
@@ -319,13 +347,11 @@ def _state(spec, sources, tick, event, *, visible_tables=None):
     info = dict(
         clock=clock, tick=tick, event=event, secondary=secondary, unit="s", panels={}, cameras={}, vintage={}, roles={}
     )
-    # Freeze fractional precision from the caller's declared clock, never
-    # from observed values or the data visible in a particular frame.
-    ticks = playback["ticks"]
-    if isinstance(tick, (float, int)) and any(isinstance(t, float) for t in ticks):
-        places = animation_time_decimal_places(ticks)
-        width = fixed_time_text_width(ticks, decimal_places=places)
-        info["tick_text"] = format_animation_time(tick, decimal_places=places, width=width)
+    if isinstance(tick, (float, int)):
+        formatting = _tick_format(playback["ticks"], prepared)
+        if formatting is not None:
+            places, width = formatting
+            info["tick_text"] = format_animation_time(tick, decimal_places=places, width=width)
     if field == "hypothesis_revision":
         info["unit"] = "revision"
     if field == "computational_budget":
@@ -346,6 +372,11 @@ def _state(spec, sources, tick, event, *, visible_tables=None):
             }
         if not record:
             table = Table(table.fields, [])
+        if not branch and panel["sync"]["show"] == "current" and prepared is not None and "current" in prepared:
+            current = prepared["current"]
+            if name not in current:
+                current[name] = _rows_by_tick(table, field)
+            table = Table(table.fields, current[name].get(tick, []), table.paired)
         sub, active = _subset(table, field, tick, panel["sync"], secondary, branch)
         spatial = panel["type"] != "cartesian"
         if visible_tables is not None:
@@ -428,11 +459,14 @@ def compile_playback(spec, packets):
     frames, sources = _prepare(spec, packets)
     fps = spec["playback"]["fps"]
     present = set()
+    # Reuse exact-time buckets only during this synchronous compilation. Replay
+    # may yield to a caller with access to mutable packet rows between frames.
+    prepared = {"current": {}}
     for frame in frames:
         if frame["hold"]:
             frame["state_id"] = frames[frame["index"] - 1]["state_id"]
             continue
-        state = _state(spec, sources, frame["tick"], frame["event"])
+        state = _state(spec, sources, frame["tick"], frame["event"], prepared=prepared)
         frame["state_id"] = state["state_id"]
         if "observation" in state:
             frame["observation"] = state["observation"]
@@ -468,10 +502,11 @@ def states(checked, packets, *, index=None):
     if index is not None and (type(index) is not int or not 0 <= index < len(frames)):
         raise ValueError("Choose an exact zero-based frame index")
     previous = None
+    prepared = {}
     for frame in frames if index is None else [frames[index]]:
         if not frame["hold"] or previous is None:
             event = next(f["event"] for f in frames if f["tick"] == frame["tick"])
-            previous = _state(spec, sources, frame["tick"], event)
+            previous = _state(spec, sources, frame["tick"], event, prepared=prepared)
         if previous["state_id"] != data["frames"][frame["index"]]["state_id"]:
             raise ValueError("Playback state no longer reproduces")
         yield previous

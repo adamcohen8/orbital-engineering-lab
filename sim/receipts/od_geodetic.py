@@ -56,8 +56,34 @@ def _inputs(method, settings, sources):
     provenance = {"input": "previously_corrected"}
     if raw:
         from sim.pro_slr_od.core import parse_ilrs_crd_v2_normal_points
+        from sim.pro_slr_od.media import attach_slr_media_inputs
         from sim.pro_slr_od.precision_fit import prepare_precision_geodesy_rows
         from sim.pro_slr_od.reflector import CenterOfMassTable
+        from sim.pro_slr_od.timing import bind_precise_slr_epochs, require_single_utc_offset
+
+        # Adapter JDs can round across a station or reflector transition.
+        # Recover source epochs before selecting tables and bind measured
+        # weather for the native optical correction.
+        packet = parse_ilrs_crd_v2_normal_points(sources["crd"])
+        precise, _ = bind_precise_slr_epochs(rows, [packet])
+        require_single_utc_offset(packet, rows=precise)
+        for original, row in zip(rows, precise, strict=True):
+            _, si, pi = row["measurement_id"].split(":")
+            session = packet["sessions"][int(si)]
+            point = session["normal_points"][int(pi)]
+            if (
+                row["correction_flags"] != session["correction_flags"]
+                or row["epoch_event"] != point["epoch_event"]
+                or row["observed_time_of_flight_s"] != point["time_of_flight_s"]
+                or row["raw_range_count"] != point["raw_range_count"]
+                or row.get("bin_rms_ps") != point.get("bin_rms_ps")
+                or ("epoch_offset_s" in original and original["epoch_offset_s"] != row["epoch_offset_s"])
+            ):
+                raise ValueError("Geodetic laser observation differs from its CRD record")
+        rows = attach_slr_media_inputs(precise, packet)
+        for original, bound in zip(precise, rows, strict=True):
+            if "slr_media" in original and original["slr_media"] != bound["slr_media"]:
+                raise ValueError("Geodetic laser weather differs from its CRD record")
 
         target = rows[0]["target_metadata"]["ilrs_id"]
         table = CenterOfMassTable(
@@ -68,7 +94,7 @@ def _inputs(method, settings, sources):
         )
         rows, provenance = prepare_precision_geodesy_rows(
             rows,
-            packet=parse_ilrs_crd_v2_normal_points(sources["crd"]),
+            packet=packet,
             station_catalog=yaml.safe_load(sources["catalog"].read_text(encoding="utf-8"))["stations"],
             station_coordinates_path=sources["coordinates"],
             eop_path=sources["eop"],

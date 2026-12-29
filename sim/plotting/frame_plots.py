@@ -29,8 +29,9 @@ def _truth_quaternion_in_frame(truth_hist: np.ndarray, frame: AttitudeFrame) -> 
     q_bn = np.array(truth_hist[:, 6:10], dtype=float)
     if frame == "eci":
         return q_bn
-    out = np.zeros_like(q_bn)
-    for k in range(truth_hist.shape[0]):
+    out = np.full_like(q_bn, np.nan)
+    # Undeployed vehicles have no state, so no RIC basis exists at those epochs.
+    for k in np.flatnonzero(np.all(np.isfinite(truth_hist[:, :10]), axis=1)):
         r = truth_hist[k, 0:3]
         v = truth_hist[k, 3:6]
         c_bn = quaternion_to_dcm_bn(q_bn[k, :])
@@ -42,9 +43,10 @@ def _truth_quaternion_in_frame(truth_hist: np.ndarray, frame: AttitudeFrame) -> 
 
 def _rates_in_frame(truth_hist: np.ndarray, frame: AttitudeFrame) -> np.ndarray:
     w_body = np.array(truth_hist[:, 10:13], dtype=float)
-    out = np.zeros_like(w_body)
+    out = np.full_like(w_body, np.nan)
     q_bn = np.array(truth_hist[:, 6:10], dtype=float)
-    for k in range(truth_hist.shape[0]):
+    needed = truth_hist[:, 6:13] if frame == "eci" else truth_hist[:, :13]
+    for k in np.flatnonzero(np.all(np.isfinite(needed), axis=1)):
         r = truth_hist[k, 0:3]
         v = truth_hist[k, 3:6]
         c_bn = quaternion_to_dcm_bn(q_bn[k, :])
@@ -121,6 +123,19 @@ def plot_body_rates(
     _show_save_close(fig, mode=mode, out_path=out_path)
 
 
+def _can_batch_frame_products(*arrays: np.ndarray) -> bool:
+    # Keep NumPy diagnostics per epoch when underflow is observable or a
+    # difference/product could overflow. For bound B the largest absolute
+    # three-term dot product after reference subtraction is at most 6 B².
+    if np.geterr()["under"] != "ignore":
+        return False
+    bound = np.sqrt(np.finfo(float).max) / 4.0
+    return all(
+        -bound <= values.min(initial=0.0) and values.max(initial=0.0) <= bound
+        for values in arrays
+    )
+
+
 def _trajectory_in_frame(
     t_s: np.ndarray,
     truth_hist: np.ndarray,
@@ -146,8 +161,13 @@ def _trajectory_in_frame(
             rotations = np.asarray(ecef_rotation_by_sample, dtype=float)
             if rotations.shape != (r_eci.shape[0], 3, 3):
                 raise ValueError("ecef_rotation_by_sample must have shape (samples, 3, 3).")
-            for k in range(r_eci.shape[0]):
-                out[k, :] = rotations[k, :, :] @ r_eci[k, :]
+            # Keep one matrix-vector product per epoch, including the original
+            # output layout. Leave malformed or incomplete histories on the scalar path.
+            if r_eci.shape == (len(rotations), 3) and _can_batch_frame_products(r_eci, rotations):
+                np.matmul(rotations, r_eci[..., None], out=out[..., None])
+            else:
+                for k in range(r_eci.shape[0]):
+                    out[k, :] = rotations[k, :, :] @ r_eci[k, :]
             return out
         for k in range(r_eci.shape[0]):
             out[k, :] = transform_position(r_eci[k, :], "eci", "ecef", t_s=float(t_s[k]), context=frame_ctx)
@@ -156,24 +176,35 @@ def _trajectory_in_frame(
         raise ValueError("reference_truth_hist is required for RIC frame plots.")
     r_ref = np.array(reference_truth_hist[:, 0:3], dtype=float)
     v_ref = np.array(reference_truth_hist[:, 3:6], dtype=float)
-    rel_rect = np.zeros_like(r_eci)
+    rel_rect = np.full_like(r_eci, np.nan)
     if reference_ric_dcm_by_sample is not None:
         ric_dcm_by_sample = np.asarray(reference_ric_dcm_by_sample, dtype=float)
         if ric_dcm_by_sample.shape != (r_eci.shape[0], 3, 3):
             raise ValueError("reference_ric_dcm_by_sample must have shape (samples, 3, 3).")
     else:
         ric_dcm_by_sample = None
-    for k in range(r_eci.shape[0]):
-        c_ir = (
-            ric_dcm_by_sample[k, :, :]
-            if ric_dcm_by_sample is not None
-            else ric_dcm_ir_from_rv(r_ref[k, :], v_ref[k, :])
-        )
-        rel_rect[k, :] = c_ir.T @ (r_eci[k, :] - r_ref[k, :])
+    valid_reference = np.all(np.isfinite(reference_truth_hist[:, :6]), axis=1)
+    if (
+        ric_dcm_by_sample is not None
+        and r_eci.shape == r_ref.shape == (len(ric_dcm_by_sample), 3)
+        and type(valid_reference) is np.ndarray
+        and valid_reference.all()
+        and _can_batch_frame_products(r_eci, r_ref, ric_dcm_by_sample)
+    ):
+        # Transpose each reference DCM individually, after subtracting in ECI.
+        np.matmul(ric_dcm_by_sample.swapaxes(1, 2), (r_eci - r_ref)[..., None], out=rel_rect[..., None])
+    else:
+        for k in np.flatnonzero(valid_reference[:r_eci.shape[0]]):
+            c_ir = (
+                ric_dcm_by_sample[k, :, :]
+                if ric_dcm_by_sample is not None
+                else ric_dcm_ir_from_rv(r_ref[k, :], v_ref[k, :])
+            )
+            rel_rect[k, :] = c_ir.T @ (r_eci[k, :] - r_ref[k, :])
     if frame == "ric_rect":
         return rel_rect
-    out = np.zeros_like(rel_rect)
-    for k in range(rel_rect.shape[0]):
+    out = np.full_like(rel_rect, np.nan)
+    for k in np.flatnonzero(np.all(np.isfinite(rel_rect), axis=1)):
         x_rect = np.hstack((rel_rect[k, :], np.zeros(3)))
         x_curv = ric_rect_to_curv(x_rect, r0_km=float(np.linalg.norm(r_ref[k, :])))
         out[k, :] = x_curv[:3]
@@ -342,8 +373,8 @@ def plot_multi_trajectory_frame(
         if reference_count > 0 and len(compatible_ric_objects) >= 2:
             reference_r = np.array(reference_truth_hist[:, 0:3], dtype=float)
             reference_v = np.array(reference_truth_hist[:, 3:6], dtype=float)
-            shared_ric_dcm = np.empty((reference_count, 3, 3), dtype=float)
-            for k in range(reference_count):
+            shared_ric_dcm = np.full((reference_count, 3, 3), np.nan, dtype=float)
+            for k in np.flatnonzero(np.all(np.isfinite(reference_truth_hist[:, :6]), axis=1)):
                 shared_ric_dcm[k, :, :] = ric_dcm_ir_from_rv(reference_r[k, :], reference_v[k, :])
     elif valid_objects and frame == "ecef":
         frame_ctx = frame_context or frame_context_from_mapping(

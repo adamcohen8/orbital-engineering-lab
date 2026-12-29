@@ -365,7 +365,7 @@ impl NativeForcePlanContext {
                 stage_callback.clone_ref(py),
             )?;
             current = next;
-            next_h = info.6;
+            next_h = crate::passive::sampled_step_hint(time + width, times.get(index + 1), info.6);
             infos.extend([
                 info.0 as f64,
                 info.1 as f64,
@@ -405,6 +405,27 @@ impl NativeForcePlanContext {
         .map(|state| state.to_vec())
     }
 
+    /// Query either light-time leg around an observation. Keep ordinary
+    /// propagation and sampled histories strictly forward-only.
+    fn rk4_tracking_offset(
+        &self,
+        py: Python<'_>,
+        state: Vec<f64>,
+        t_s: f64,
+        offset_s: f64,
+        stage_callback: Py<PyAny>,
+    ) -> PyResult<Vec<f64>> {
+        self.rk4_signed_state(
+            py,
+            fixed(state, "state")?,
+            t_s,
+            offset_s,
+            [0.0; 3],
+            &stage_callback,
+        )
+        .map(|state| state.to_vec())
+    }
+
     /// Advance a fixed-step segment without Python per-step dispatch. A zero
     /// sample stride retains only the final state; otherwise retain the initial
     /// state, requested samples and the final state. Each RK4 stage uses its
@@ -423,46 +444,44 @@ impl NativeForcePlanContext {
         stage_callback: Py<PyAny>,
         two_body: bool,
     ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
-        if steps > 10_000_000
-            || !dt_s.is_finite()
-            || dt_s <= 0.0
-            || !t_s.is_finite()
-            || !(t_s + dt_s * steps as f64).is_finite()
-        {
-            return Err(pyo3::exceptions::PyValueError::new_err(
-                "invalid fixed-step segment",
-            ));
-        }
-        let mut current = crate::State::from_array(fixed(state, "state")?)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?
-            .as_array();
-        let command = fixed(command, "command acceleration")?;
-        let mut bytes = Vec::new();
-        let mut record = |values: &[f64]| {
-            for value in values {
-                bytes.extend_from_slice(&value.to_le_bytes());
-            }
-        };
-        if sample_stride > 0 {
-            record(&current);
-        }
-        let direct = two_body && self.plan.codes.is_empty();
-        let stages = crate::stage_context::fixed_stages(py, &stage_callback);
-        for index in 0..steps {
-            let time = t_s + index as f64 * dt_s;
-            current = if direct {
-                self.two_body_step(current, time, dt_s, command)?
-            } else {
-                self.rk4_state_with_stage(current, time, dt_s, command, &stages)?
-            };
-            if sample_stride > 0 && (index + 1) % sample_stride == 0 {
-                record(&current);
-            }
-        }
-        if sample_stride == 0 || steps % sample_stride != 0 {
-            record(&current);
-        }
-        Ok(pyo3::types::PyBytes::new(py, &bytes))
+        self.fixed_segment::<false>(
+            py,
+            state,
+            t_s,
+            dt_s,
+            steps,
+            sample_stride,
+            command,
+            stage_callback,
+            two_body,
+        )
+    }
+
+    /// Validation only. Measure the roundoff floor in paired long coasts
+    /// without changing the scalar-equivalent production history. The carry
+    /// belongs to this segment and survives sample boundaries, never calls.
+    #[allow(clippy::too_many_arguments)]
+    fn _validation_compensated_history<'py>(
+        &self,
+        py: Python<'py>,
+        state: Vec<f64>,
+        t_s: f64,
+        dt_s: f64,
+        steps: usize,
+        sample_stride: usize,
+        stage_callback: Py<PyAny>,
+    ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+        self.fixed_segment::<true>(
+            py,
+            state,
+            t_s,
+            dt_s,
+            steps,
+            sample_stride,
+            vec![0.0; 3],
+            stage_callback,
+            false,
+        )
     }
 
     /// Visit an explicit RK4 schedule and retain its exact sample boundaries.
@@ -584,6 +603,75 @@ impl NativeForcePlanContext {
         &self.plan
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn fixed_segment<'py, const COMPENSATED: bool>(
+        &self,
+        py: Python<'py>,
+        state: Vec<f64>,
+        t_s: f64,
+        dt_s: f64,
+        steps: usize,
+        sample_stride: usize,
+        command: Vec<f64>,
+        stage_callback: Py<PyAny>,
+        two_body: bool,
+    ) -> PyResult<Bound<'py, pyo3::types::PyBytes>> {
+        if steps > 10_000_000
+            || !dt_s.is_finite()
+            || dt_s <= 0.0
+            || !t_s.is_finite()
+            || !(t_s + dt_s * steps as f64).is_finite()
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "invalid fixed-step segment",
+            ));
+        }
+        let mut current = crate::State::from_array(fixed(state, "state")?)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+            .as_array();
+        let command = fixed(command, "command acceleration")?;
+        let mut bytes = Vec::new();
+        let mut record = |values: &[f64]| {
+            for value in values {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        };
+        if sample_stride > 0 {
+            record(&current);
+        }
+        let direct = two_body && self.plan.codes.is_empty();
+        let stages = crate::stage_context::fixed_stages(py, &stage_callback);
+        let mut carry = [0.0; 6];
+        for index in 0..steps {
+            let time = t_s + index as f64 * dt_s;
+            current = if COMPENSATED {
+                let dx = self.rk4_increment(current, time, dt_s, command, &stages)?;
+                // Kahan summation, independently for each Cartesian component.
+                // Keep every stage evaluation and the weighted increment intact.
+                let next = std::array::from_fn(|axis| {
+                    let adjusted = dx[axis] - carry[axis];
+                    let sum = current[axis] + adjusted;
+                    carry[axis] = (sum - current[axis]) - adjusted;
+                    sum
+                });
+                crate::State::from_array(next)
+                    .map_err(pyo3::exceptions::PyValueError::new_err)?
+                    .as_array()
+            } else if direct {
+                self.two_body_step(current, time, dt_s, command)?
+            } else {
+                self.rk4_state_with_stage(current, time, dt_s, command, &stages)?
+            };
+            if sample_stride > 0 && (index + 1) % sample_stride == 0 {
+                record(&current);
+            }
+        }
+        if sample_stride == 0 || steps % sample_stride != 0 {
+            record(&current);
+        }
+        Ok(pyo3::types::PyBytes::new(py, &bytes))
+    }
+
     // Only the built-in empty plan opts in. The regular callback interface
     // remains observable even for empty plans when called directly.
     fn two_body_step(
@@ -599,8 +687,8 @@ impl NativeForcePlanContext {
         if let Ok(next) = crate::rk4_step(input, dt, params) {
             return Ok(next.as_array());
         }
-        // ForcePlan defines zero acceleration at a singular intermediate
-        // position. Replay exceptional steps with its exact error semantics.
+        // Replay exceptional steps through the ordinary plan so a singular
+        // stage yields the same zero-radius error as the callback path.
         self.rk4_state_with_stage(state, time, dt, command, |_, _| {
             StageInputs::from_flat([0.0; 19]).map_err(pyo3::exceptions::PyValueError::new_err)
         })
@@ -672,6 +760,24 @@ impl NativeForcePlanContext {
         t_s: f64,
         dt_s: f64,
         command: [f64; 3],
+        prepare_stage: F,
+    ) -> PyResult<[f64; 6]>
+    where
+        F: FnMut(f64, [f64; 6]) -> PyResult<StageInputs>,
+    {
+        let dx = self.rk4_increment(state, t_s, dt_s, command, prepare_stage)?;
+        let next = std::array::from_fn(|axis| state[axis] + dx[axis]);
+        Ok(crate::State::from_array(next)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?
+            .as_array())
+    }
+
+    fn rk4_increment<F>(
+        &self,
+        state: [f64; 6],
+        t_s: f64,
+        dt_s: f64,
+        command: [f64; 3],
         mut prepare_stage: F,
     ) -> PyResult<[f64; 6]>
     where
@@ -700,12 +806,9 @@ impl NativeForcePlanContext {
         let k2 = derivative(t_s + 0.5 * dt_s, crate::stage(x, k1, 0.5 * dt_s))?;
         let k3 = derivative(t_s + 0.5 * dt_s, crate::stage(x, k2, 0.5 * dt_s))?;
         let k4 = derivative(t_s + dt_s, crate::stage(x, k3, dt_s))?;
-        let next = std::array::from_fn(|axis| {
-            x[axis] + (dt_s / 6.0) * (k1[axis] + 2.0 * k2[axis] + 2.0 * k3[axis] + k4[axis])
-        });
-        Ok(crate::State::from_array(next)
-            .map_err(pyo3::exceptions::PyValueError::new_err)?
-            .as_array())
+        Ok(std::array::from_fn(|axis| {
+            (dt_s / 6.0) * (k1[axis] + 2.0 * k2[axis] + 2.0 * k3[axis] + k4[axis])
+        }))
     }
 }
 

@@ -1,5 +1,7 @@
 # ruff: noqa: F401,F403,F405,I001
-from sim.estimation.covariance import covariance_from_jacobian, validate_covariance
+from sim.estimation import weighting as _weighting
+from sim.estimation.covariance import covariance_from_jacobian
+from sim.estimation.weighting import prepare_covariance_whitener
 from sim.observation_normalization import *
 
 
@@ -67,13 +69,95 @@ def _has_explicit_observation_partitions(observations: Sequence[Mapping[str, Any
     )
 
 
-def _position_fit_errors(observations: list[dict[str, Any]]) -> list[str]:
+_DEFAULT_ROW_COVARIANCE = _row_covariance
+_DEFAULT_WHITENER = prepare_covariance_whitener
+_DEFAULT_BLOCK_VALIDATOR = _weighting.validate_covariance_block
+_DEFAULT_SOLVE = np.linalg.solve
+
+
+def _position_fit_errors(
+    observations: list[dict[str, Any]], *, factors: list[np.ndarray] | None = None,
+) -> list[str]:
     errors = _position_observation_errors(observations)
     if not errors and observations[0]["time_s"] == observations[-1]["time_s"] and not all(
         "velocity_eci_km_s" in row for row in observations
     ):
         errors.append("position-only fitting requires observations at distinct epochs to estimate velocity.")
+    if not errors:
+        dimension = 6 if all("velocity_eci_km_s" in row for row in observations) else 3
+        # A fixed sensor covariance is common across the arc. Match the
+        # actual marginal matrix rather than the row's scalar sigmas.
+        previous_key = previous_factor = None
+        for index, row in enumerate(observations):
+            try:
+                # Preserve the original call's lookup order. Evaluating a
+                # covariance can itself replace the next row's whitener.
+                prepare = prepare_covariance_whitener
+                provider = _row_covariance
+                covariance = provider(row, dimension)
+                standard = (
+                    provider is _DEFAULT_ROW_COVARIANCE
+                    and prepare is _DEFAULT_WHITENER
+                    and _weighting.validate_covariance_block is _DEFAULT_BLOCK_VALIDATOR
+                    and type(covariance) is np.ndarray
+                    and covariance.shape == (dimension, dimension)
+                    and covariance.dtype == np.float64
+                )
+                key = covariance.tobytes() if standard else None
+                if key is not None and key == previous_key:
+                    factor = previous_factor.copy()
+                else:
+                    previous_key = previous_factor = None
+                    factor = prepare(
+                        covariance, dimension=dimension, field_name=f"observation {index} covariance"
+                    )
+                    if standard and key == covariance.T.tobytes() and _ordinary_covariance_range(covariance):
+                        previous_key, previous_factor = key, factor.copy()
+            except ValueError as exc:
+                errors.append(str(exc))
+                break
+            if factors is not None:
+                factors.append(factor)
     return errors
+
+
+def _position_fit_system(
+    t: np.ndarray, positions: np.ndarray, velocities: np.ndarray | None,
+    reference: np.ndarray, factors: list[np.ndarray],
+) -> np.ndarray:
+    """Build and whiten the same observation-major blocks in one batch."""
+    width = 3 if velocities is None else 6
+    count = len(t)
+    if np.linalg.solve is _DEFAULT_SOLVE and len(factors) == count and all(
+        type(factor) is np.ndarray and factor.dtype == np.float64 and factor.shape == (width, width)
+        for factor in factors
+    ):
+        try:
+            with np.errstate(all="raise"):
+                h = np.empty((count, width, 6))
+                h[:] = np.eye(width, 6)
+                # Multiply even off-diagonal zeros for negative epoch offsets.
+                h[:, :3, 3:] = t[:, None, None] * np.eye(3)
+                z = positions if velocities is None else np.hstack((positions, velocities))
+                blocks = np.concatenate((h, (z - h @ reference)[..., None]), axis=2)
+                return np.linalg.solve(np.asarray(factors), blocks).reshape(-1, 7)
+        except (FloatingPointError, np.linalg.LinAlgError):
+            # Replay exceptional rows in the caller's floating-point policy.
+            pass
+
+    whitened = []
+    for index, factor in enumerate(factors):
+        h_position = np.hstack((np.eye(3), float(t[index]) * np.eye(3)))
+        z_parts = [positions[index]]
+        h_parts = [h_position]
+        if velocities is not None:
+            h_parts.append(np.hstack((np.zeros((3, 3)), np.eye(3))))
+            z_parts.append(velocities[index])
+        h = np.vstack(h_parts)
+        z = np.concatenate(z_parts)
+        block = np.column_stack((h, z - h @ reference))
+        whitened.append(np.linalg.solve(factor, block))
+    return np.vstack(whitened)
 
 
 def fit_state_from_position_observations(
@@ -86,7 +170,8 @@ def fit_state_from_position_observations(
     packet_obj = observation_packet_from_dict(packet.to_dict() if isinstance(packet, ObservationPacket) else packet)
     input_observations = packet_obj.observations
     observations = _fit_partition_observations(input_observations)
-    errors = _position_fit_errors(observations)
+    factors: list[np.ndarray] = []
+    errors = _position_fit_errors(observations, factors=factors)
     if errors:
         raise ValueError("; ".join(errors))
     epoch_time_s = _estimate_epoch_s(observations, epoch)
@@ -101,33 +186,7 @@ def fit_state_from_position_observations(
         np.array([row["velocity_eci_km_s"] for row in observations], dtype=float) if has_velocity_observations else None
     )
     reference = np.r_[positions[0], np.zeros(3)]
-    whitened = []
-    for index, row in enumerate(observations):
-        h_position = np.hstack((np.eye(3), float(t[index]) * np.eye(3)))
-        z_parts = [positions[index]]
-        h_parts = [h_position]
-        dimension = 3
-        if velocities is not None:
-            h_parts.append(np.hstack((np.zeros((3, 3)), np.eye(3))))
-            z_parts.append(velocities[index])
-            dimension = 6
-        h = np.vstack(h_parts)
-        z = np.concatenate(z_parts)
-        covariance_i = validate_covariance(_row_covariance(row, dimension), dimension, name="observation covariance")
-        covariance_i = 0.5 * (covariance_i + covariance_i.T)
-        block = np.column_stack((h, z - h @ reference))
-        try:
-            factor = np.linalg.cholesky(covariance_i)
-        except np.linalg.LinAlgError:
-            # Preserve the preliminary fitter's pseudoinverse weighting for
-            # singular observation blocks by retaining their supported modes.
-            eigenvalues, eigenvectors = np.linalg.eigh(covariance_i)
-            retained = eigenvalues > 1.0e-15 * eigenvalues[-1]
-            projected = eigenvectors[:, retained].T @ block
-            whitened.append(projected / np.sqrt(eigenvalues[retained, None]))
-        else:
-            whitened.append(np.linalg.solve(factor, block))
-    system = np.vstack(whitened)
+    system = _position_fit_system(t, positions, velocities, reference, factors)
     design, values = system[:, :6], system[:, 6]
     correction, _, rank, _ = np.linalg.lstsq(design, values, rcond=None)
     if rank < 6:
@@ -144,7 +203,7 @@ def fit_state_from_position_observations(
     rms_km = float(np.sqrt(np.mean(np.sum(residuals**2, axis=1))))
     residual_norms = np.linalg.norm(residuals, axis=1)
     velocity_residual_norms = np.linalg.norm(velocity_residuals, axis=1) if velocity_residuals is not None else None
-    out_object_id = str(object_id or packet_obj.to_dict().get("object_id") or "target")
+    out_object_id = str(object_id or _observation_metadata_snapshot(packet_obj).get("object_id") or "target")
     out_role = str(role or out_object_id)
     jd_epoch = _epoch_jd_from_time(observations, epoch_time_s)
     mission_packet = _state_estimate_packet(
@@ -344,10 +403,8 @@ def kalman_filter_position_observations(
         try:
             k = np.linalg.solve(s.T, (p_pred @ h.T).T).T
             s_y = np.linalg.solve(s, innovation)
-        except np.linalg.LinAlgError:
-            s_inv = np.linalg.pinv(s)
-            k = p_pred @ h.T @ s_inv
-            s_y = s_inv @ innovation
+        except np.linalg.LinAlgError as exc:
+            raise ValueError("Singular innovation covariance cannot support a valid Kalman update or NIS.") from exc
         x = x_pred + k @ innovation
         p = (i6 - k @ h) @ p_pred @ (i6 - k @ h).T + k @ r @ k.T
         p = 0.5 * (p + p.T)
@@ -366,7 +423,7 @@ def kalman_filter_position_observations(
             }
         )
         previous_time_s = t_s
-    out_object_id = str(object_id or packet_obj.to_dict().get("object_id") or "target")
+    out_object_id = str(object_id or _observation_metadata_snapshot(packet_obj).get("object_id") or "target")
     out_role = str(role or out_object_id)
     jd_epoch = _epoch_jd_from_time(observations, float(observations[-1]["time_s"]))
     valid_history = [row for row in history if bool(row.get("innovation_valid", True))]

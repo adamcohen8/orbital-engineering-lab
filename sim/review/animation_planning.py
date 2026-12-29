@@ -106,6 +106,13 @@ def animation_spec_from_mapping(arguments: Mapping[str, Any], *, source: str) ->
     )
 
 
+def _encoded_pixels(inches: float, spec: ReviewAnimationSpec) -> int:
+    # Matplotlib truncates fractional canvas pixels. The MP4 writer pads
+    # the right and bottom edges for 4:2:0 chroma subsampling.
+    pixels = int(inches * spec.dpi)
+    return pixels + pixels % 2 if spec.file_format == "mp4" else pixels
+
+
 def plan_review_animation(
     output_dir: str | Path,
     spec: ReviewAnimationSpec,
@@ -138,6 +145,8 @@ def plan_review_animation(
             warnings.append("The review query reached max_rows; rendering is blocked because the movie would omit evidence.")
         if frame_plan["render_frame_count"] < 2:
             warnings.append("Rendering requires complete evidence at two distinct times.")
+        if spec.recipe_id == "atmospheric_pass_3d":
+            warnings.extend(_burn_sampling_warnings(result, frame_plan))
         if frame_plan["effective_frame_stride"] > spec.frame_stride:
             warnings.append(
                 "The frame stride was increased deterministically to satisfy the animation frame and duration limits."
@@ -156,8 +165,8 @@ def plan_review_animation(
             "effective_frame_stride": frame_plan["effective_frame_stride"],
             "encoded_duration_s": frame_plan["encoded_duration_s"],
             "resource_estimate": {
-                "width_px": int(round(15.0 * spec.dpi)),
-                "height_px": int(round(cap_figsize(15.0, 7.8 if recipe.recipe_id == "atmospheric_pass_3d" else 4.8)[1] * spec.dpi)),
+                "width_px": _encoded_pixels(15.0, spec),
+                "height_px": _encoded_pixels(cap_figsize(15.0, 7.8 if recipe.recipe_id == "atmospheric_pass_3d" else 4.8)[1], spec),
                 "maximum_file_bytes": policy.max_file_bytes,
                 "maximum_frames": policy.max_frames,
                 "maximum_duration_s": policy.max_duration_s,
@@ -217,13 +226,13 @@ def plan_portable_atmospheric_pass(
         "effective_frame_stride": frame_plan["effective_frame_stride"],
         "encoded_duration_s": frame_plan["encoded_duration_s"],
         "resource_estimate": {
-            "width_px": 1280 if mesh else int(round(15.0 * spec.dpi)),
-            "height_px": 720 if mesh else int(round(cap_figsize(15.0, 7.8)[1] * spec.dpi)),
+            "width_px": 1280 if mesh else _encoded_pixels(15.0, spec),
+            "height_px": 720 if mesh else _encoded_pixels(cap_figsize(15.0, 7.8)[1], spec),
             "maximum_file_bytes": policy.max_file_bytes,
             "maximum_frames": policy.max_frames,
             "maximum_duration_s": policy.max_duration_s,
         },
-        "warnings": [],
+        "warnings": [] if mesh else _burn_sampling_warnings(result, frame_plan),
         "render_ready": not result.truncated and frame_plan["render_frame_count"] >= 2,
         "render_authorized": False,
         "visual_review_required": True,
@@ -264,6 +273,7 @@ def render_portable_atmospheric_pass(
     from sim.review.animation_rendering import _render_atmospheric_pass_artifact
 
     target = Path(path).expanduser().resolve()
+    _check_animation_suffix(target, spec)
     target.parent.mkdir(parents=True, exist_ok=True)
     if _mesh_requested(spec):
         from sim.review.entry_film import render_entry_film
@@ -273,8 +283,6 @@ def render_portable_atmospheric_pass(
             digest = hashlib.sha256(Path(source).read_bytes()).hexdigest() if source else None
             if digest != extra.get(key):
                 raise ValueError("Companion input differs from the approved plan.")
-        if target.suffix.lower() != ".mp4":
-            raise ValueError("Expected an MP4 output path.")
         return render_entry_film(evidence, target, fps=int(spec.fps), texture_path=texture_path,
                                  comparison=comparison, title=extra.get("title","Atmospheric steering"),
                                  expected_sha256=identity["sha256"], plan_id=current_id)
@@ -285,6 +293,11 @@ def render_portable_atmospheric_pass(
         logical_quality_receipt=target.with_suffix(".quality.json"),
         writer=None, logical_output_dir=target.parent, record=False,
     )
+
+
+def _check_animation_suffix(target: Path, spec: ReviewAnimationSpec) -> None:
+    if target.suffix.lower() != f".{spec.file_format}":
+        raise ValueError(f"Expected an {spec.file_format.upper()} output path for the planned animation.")
 
 
 def render_review_animation(
@@ -298,6 +311,10 @@ def render_review_animation(
     logical_output_dir: str | Path | None = None,
     protected: bool | None = None,
 ) -> Any:
+    if _mesh_requested(spec):
+        # The general route returns ReviewAnimationArtifact and lacks the
+        # mesh renderer's texture and comparison inputs.
+        raise ValueError("Use render_portable_atmospheric_pass for an entry_film_3d plan.")
     external_path = str(dict(spec.extra or {}).get("evidence_path", "") or "").strip()
     if external_path:
         if spec.recipe_id != "atmospheric_pass_3d":
@@ -321,6 +338,7 @@ def render_review_animation(
         from sim.review.animation_rendering import render_review_animation_artifact
 
         target = Path(path)
+        _check_animation_suffix(target, spec)
         logical_target = _logical_artifact_path(target, writer=writer, logical_output_dir=logical_output_dir)
         with staged_review_render(
             target, writer=writer, companions=(".contact-sheet.png", ".quality.json")
@@ -366,6 +384,7 @@ def render_review_animation(
         )
 
         target = Path(path)
+        _check_animation_suffix(target, spec)
         logical_target = _logical_artifact_path(target, writer=writer, logical_output_dir=logical_output_dir)
         with staged_review_render(
             target, writer=writer, companions=(".contact-sheet.png", ".quality.json")
@@ -506,6 +525,53 @@ def _load_atmospheric_review_evidence(workspace: ReviewWorkspace, *, max_rows: i
     columns = list(rows[0]) if rows else list(state_result.columns)
     return ReviewQueryResult(columns=columns, rows=rows, row_count=len(rows),
                              truncated=heat_result.truncated or thrust_result.truncated)
+
+
+def _atmospheric_burn_arrays(rows: list[dict[str, Any]]) -> tuple[Any, Any]:
+    """Resolve engine state consistently for sample selection and display."""
+    import numpy as np
+
+    # The portable aero mission records delivered thrust at interval starts,
+    # without a burn flag. Match entry_film's threshold and retain unknowns.
+    burn = np.asarray([row.get("burn_active") for row in rows], dtype=float)
+    force = np.full((len(rows), 3), np.nan)
+    for i, row in enumerate(rows):
+        value = row.get("force_eci_n")
+        if value is None:
+            continue
+        try:
+            vector = np.asarray(value, dtype=float)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if vector.shape == (3,) and np.isfinite(vector).all():
+            force[i] = vector
+            if not np.isfinite(burn[i]):
+                burn[i] = np.linalg.norm(vector) > 1.0e-9
+
+    return burn, force
+
+
+def _burn_sampling_warnings(result: ReviewQueryResult, frame_plan: dict[str, Any]) -> list[str]:
+    """Flag recorded engine-on intervals missed entirely by the strided renderer."""
+    if frame_plan["render_frame_count"] == frame_plan["source_frame_count"]:
+        return []
+    rows = sorted(
+        (row for row in result.rows if _finite_atmospheric_sample(row) is not None),
+        key=lambda row: float(row["time_s"]),
+    )
+    burn, _ = _atmospheric_burn_arrays(rows)
+    selected = set(frame_plan["source_frame_indices"])
+    in_burn = visible = False
+    for index, value in enumerate(burn):
+        if value > 0.5:
+            in_burn = True
+            visible = visible or index in selected
+        elif in_burn:
+            if not visible:
+                return ["Frame sampling omits an entire recorded burn from the engine display."]
+            in_burn = visible = False
+    # The final sample is always selected.
+    return []
 
 
 def review_animation_frame_plan(result: ReviewQueryResult, spec: ReviewAnimationSpec) -> dict[str, Any]:

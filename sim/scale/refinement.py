@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from bisect import bisect_left
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -16,7 +17,7 @@ from sim.scale.planner import (
     load_scale_planner_config,
     resolve_selected_object_ids,
 )
-from sim.scale.propagation import _frame_transform
+from sim.scale.propagation import _frame_transform, _ogp_implementation_digest
 from sim.scale.store import (
     CandidateForRefinement,
     CandidateRefinementRecord,
@@ -108,6 +109,7 @@ def build_candidate_refinements(
         digest = _digest(
             {
                 "candidate_id": candidate.candidate_id,
+                "implementation": _ogp_implementation_digest(cfg.propagation_backend),
                 "source_product_ids": list(candidate.source_product_ids),
                 "deputy_tle_digest": deputy_state.input_digest,
                 "chief_tle_digest": chief_state.input_digest,
@@ -117,6 +119,7 @@ def build_candidate_refinements(
                 "refinement_start_jd_utc": start_jd,
                 "refinement_end_jd_utc": end_jd,
                 "refinement_step_s": cfg.refinement_step_s,
+                "grid_policy": "include_sampled_tca",
             }
         )
         features = {
@@ -178,6 +181,13 @@ def _refine_candidate(
         start_jd = candidate.sampled_tca_jd_utc
         end_jd = candidate.sampled_tca_jd_utc
     times = _sample_times(start_jd=start_jd, end_jd=end_jd, step_s=cfg.refinement_step_s)
+    # A clipped window or nonintegral half-window/step ratio can omit
+    # the original closest sample. Repropagate it on both backend paths.
+    sampled_tca = candidate.sampled_tca_jd_utc
+    if start_jd <= sampled_tca <= end_jd:
+        index = bisect_left(times, sampled_tca)
+        if index == len(times) or times[index] != sampled_tca:
+            times.insert(index, sampled_tca)
     if cfg.propagation_backend == "rust":
         return _refine_candidate_rust_batch(
             cfg,
@@ -229,7 +239,7 @@ def _refine_candidate_rust_batch(
         ],
         dtype=np.float64,
     )
-    positions, velocities, errors = propagate_pair_grid([deputy, chief], grid)
+    positions, velocities, errors = propagate_pair_grid([deputy, chief], grid, workers=cfg.propagation_workers)
     frame_transform = _frame_transform(cfg.output_frame)
     deputy_states = np.full((len(times), 6), np.nan, dtype=np.float64)
     chief_states = np.full((len(times), 6), np.nan, dtype=np.float64)

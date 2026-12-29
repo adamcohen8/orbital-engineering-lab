@@ -1,13 +1,79 @@
 # Numeric Backends
 
-Version 0.32.0 makes Rust the primary numeric backend for the implemented
+Rust is the primary numeric backend for the implemented
 propagation, estimator, controller, geometry and standalone analysis selectors.
 Python still owns configuration, orchestration, policy and evidence, and remains
 available explicitly through `numeric_backend: python`. Trainer uses
 `--backend python` for its complete Python path. A missing native wheel or an
 unsupported explicitly selected Rust path is an error, not a model substitution.
 
-The development core profile requires `oel-rust-orbit>=0.18.7,<0.19` and
+Shared engine calculations belong in Rust. Flight software templates may
+implement example navigation, steering and control logic in Python. Evaluate
+the engine stages they call separately. Python also hosts user extensions.
+`sim.numeric_capabilities.numerical_stages()` describes individual contracts.
+Installed symbols alone do not establish the path taken on a particular input.
+
+Review fitting defaults to Rust OGP. The OGP fit selector accepts `rust`,
+`scalar_reference` (also `python`) and legacy `accelerated`. The latter
+can dispatch to Numba or scalar code. Solver derivatives are a separate
+choice. Encoded TLE and OMM checks always use the independent scalar reference.
+New fit reports include `numeric_stage` with the request, observed paths and
+binary identity where applicable. Missing historical evidence stays unknown.
+The environment receipt describes availability independently.
+
+Earth Cartesian OD uses a shared RK4 grid for Rust state and central
+perturbation trials. Cislunar state and transition propagation, formation
+HCW and RIC transforms, and multi-arc covariance transport select Rust.
+Use `numeric_backend="python"` for an explicit comparison on the Earth,
+cislunar and multi-arc adapters. Earth metadata reports the observed orbit
+calls. A zero-length arc alone provides no execution evidence.
+
+Orbit 0.18.9 integrates continuous process noise on each frozen dynamics
+interval in Rust. The three radial, transverse and normal response channels
+share a transition. The explicit Python path uses SciPy's Van Loan block
+exponential. The sequential and covariance-only RTS smoothers use Rust
+gain solves and backward corrections. Host callbacks enforce the covariance
+policy, including sequential pseudoinversion for singular predictions.
+Joint filter smoothing uses the same recursion and takes a separate
+`smoothing_backend` option. Multi-arc handoffs request adjacent cross-time
+blocks with a full interval and reject singular predictions.
+Sequential reports expose `smoother_numeric_stage` separately from the
+orbit path. Augmented reports record `process_noise_numeric_stage` under
+`dynamics`. A skipped stage has no observed path.
+
+Property arcs with changing density or projected area use Rust RK4 with
+a host callback at each stage. `PropertyArc.numeric_stage()` distinguishes
+these mixed calls from native constant-profile force plans. Laser ranging
+keeps precise station seconds separate from the Julian date during light-time
+iteration. Signed observation offsets do not change ordinary forward history
+admission. An orbit stage receipt covers only that calculation. Optical
+measurement trigonometry, augmented parameter policy, and several covariance
+and filtering calculations still have host implementations.
+
+## Orbit 0.18.10
+
+* Estimation adds native augmented transitions and trial batches, masked
+  updates, GNSS combinations, Doppler counts and estimate handoff maps.
+  Augmented optical trials use native batches. Reduced optical fits and
+  legacy six-state sequential updates retain their established arithmetic
+  for replay. Check the separate stage receipts before attributing a whole
+  estimation run to Rust.
+* Targeting supports native integration for admitted adaptive coasts and
+  multirevolution Lambert solutions. The collision probability integrand
+  can run in Rust while SciPy controls adaptive quadrature.
+* Spacecraft resources use native controlled-load decisions, atmospheric
+  heating and fixed-property thermal steps. For temperature-dependent
+  materials, Rust evaluates the energy balance at each SciPy solver probe.
+  The host prepares material properties, schedules and ledgers.
+  Resource acceptance and actual delivery remain separate decisions.
+* Imaging uses native optical and SAR calculations and exact rolling-window
+  interval comparisons. Coverage keeps the reference coordinates that enter
+  existing product hashes.
+* Quaternion history sign correction and batch rotation matrices use
+  contiguous float64 buffers. Docking pair and mated dynamics are engine
+  stages. The selected flight software can still be a Python template.
+
+The development core profile requires `oel-rust-orbit>=0.18.10,<0.19` and
 `oel-rust-game>=0.5.1,<0.6`. Install compatible wheels for the host before
 installing from source, or use the matching signed offline release bundle
 when available. Native ABI tags alone do not establish runtime or physics
@@ -228,7 +294,7 @@ Unsupported force/plugin owners and older wheels retain scalar propagation.
 
 ## Rust P.676 Arithmetic
 
-The optional Pro communications path now passes `numeric_backend="rust"`
+The communications path now passes `numeric_backend="rust"`
 through P.676-13 specific attenuation and Annex 2 slant attenuation. Python
 loads and content-binds the edition coefficient tables, validates applicability
 and broadcasting, interpolates effective-height coefficients, and constructs
@@ -243,15 +309,13 @@ This numerical port adds no new atmospheric applicability or qualification.
 `SequentialODConfig(numeric_backend="rust")` batches EKF nominal plus six
 forward-difference trials and UKF sigma trajectories using the same ECI RK4
 and ordered built-in J2/J3/J4 envelope. A supplied propagator must also select
-Rust; the default propagator inherits this explicit workflow selection. Filter
-updates, process noise, maneuver gates, RTS smoothing and checkpoints stay in
-Python. Default Checkpoint identities retain their numeric backend; Rust selection
-is bound into its checkpoint configuration. Unsupported force owners and older
-wheels retain ordinary scalar propagation.
+Rust. The default propagator inherits this workflow selection. Process noise
+and RTS smoothing now have their own native stages. Checkpoints preserve
+backend identity and host policy controls maneuver gates.
 
-Rich coverage's existing Rust selector batches boundary-point WGS84 geodesy.
-Ray intersections retain reference arithmetic because boundary coordinates enter
-the product hash byte-for-byte. No coverage product contract changes.
+Rich coverage uses native boundary classification and WGS84 geodesy.
+Ray coordinates retain reference arithmetic where they enter the product
+hash byte-for-byte.
 
 The optional local `schedule_downlink_opportunities(..., numeric_backend="rust")`
 forwards to the existing exact bounded native tasking search. Python retains
@@ -296,7 +360,7 @@ and force-model ownership; eligible Rust RK4 chief covariance trials are batched
 Reports distinguish the workflow selection from the supplied chief backend.
 Direct-from-epoch transitions, solver policy, model ranking and evidence remain
 unchanged. Native fits have bounded numerical parity; optimizer termination text
-and floating-point diagnostics can differ. This remains a Pro OD workflow.
+and floating-point diagnostics can differ. Check the active interface for workflow availability.
 
 Native P.676 constant-profile evaluation prepares one spectral result for equal
 frequency, pressure, temperature and density across samples. Reuse binds all four
@@ -324,6 +388,32 @@ substituting the rigid-body exponential-map step. Inertia LU preparation is
 content-bound with eight-entry retention; singular solves preserve
 `numpy.linalg.LinAlgError`. Measurements, epoch splitting, antipodal alignment,
 Joseph covariance update and innovation-solve fallback remain Python-owned.
+Two measurement updates use the Euler derivative in the predicted
+quaternion's tangent plane. Rust selection requires
+`AttitudeEKFContext.constraint_transition` for both. With an exact
+quaternion and at least one noisy gyro channel, the exact rows constrain
+the prior square root before the estimator applies gyro noise.
+
+With isotropic quaternion process and measurement noise and positive
+measurement variance, the estimator computes the nominal Euler step
+and analytic derivative directly. It separates the independent radial
+observation from the tangent coordinates and rates. Both solvers use
+that same derivative. Well-conditioned updates use a six-dimensional
+Joseph calculation. A pivoted Cholesky factor in correlation units
+preserves dependent prior rows. If the prior is rank deficient or the
+smallest combined process and measurement variance is at most the
+square root of machine epsilon times the largest prior or projected
+variance, the estimator enforces any exact gyro constraints before
+applying the remaining measurements by QR. The rank check uses
+row scaling and each column's correlation-space Cholesky pivot.
+After exact constraints mix columns, their remaining directions use
+the smallest participating pivot. The solve uses the original
+measurement units and noise variances.
+The state update still normalizes an additive quaternion correction,
+so large rotations can leave a finite-angle residual.
+Other noise combinations retain the existing full-state measurement update.
+Inputs with a zero, subnormal or nonfinite quaternion squared
+norm retain the original selected predictor's forward differences.
 `JointStateEstimator(..., attitude_numeric_backend="rust")` selects only that
 attitude owner. Missing symbols fail explicit selection. Compare native timing
 with warmed Numba when choosing a backend; no general speed ranking is implied.
@@ -333,8 +423,8 @@ with warmed Numba when choosing a backend; no general speed ranking is implied.
 
 Constellation design accepts optional `propagation.numeric_backend="rust"` in
 its problem, forwarding to existing ONP, coverage and directed-link kernels.
-Pro searches inherit it through `public_evaluation.propagation`, including resume
-and replay. Pro trajectory optimization accepts the same propagation setting
+Searches inherit it through `public_evaluation.propagation`, including resume
+and replay. Trajectory optimization accepts the same propagation setting
 and batches uninterrupted fixed-duration RK4 coasts through existing zonal history
 arithmetic, up to 4096 steps per crossing. Fractional last widths are retained.
 Sample preparation removes unused orbital-element calculations and preserves
@@ -363,6 +453,6 @@ Python keeps workflow decisions and events. Rust is the
 default and native selection fails closed when required symbols are
 unavailable. Problem normalization retains both backend selections.
 
-The entitled Pro tracking workflow accepts `propagation.numeric_backend="rust"`
+The tracking workflow accepts `propagation.numeric_backend="rust"`
 for both fit and holdout propagation while preserving Python measurement and
 filter policy. See each workflow's documentation for its admitted envelope.

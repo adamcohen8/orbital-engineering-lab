@@ -265,3 +265,13 @@ def test_request_parser_accepts_waveform_and_conditioned_table():
     sensitivity = _sensitivity(request["sensitivity"])
     assert sensitivity.effective_transmit_power_w == pytest.approx(1_000.0)
     assert sensitivity.effective_processing_gain_linear == pytest.approx(8.0)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_singleton_sar_integration_still_requires_a_finite_epoch(backend):
+    args = dict(slant_range_history_m=(700_000.,), numeric_backend=backend)
+    assert nesz_db_from_physics(_inputs(), integration_sample_times_s=(0.,), **args) == pytest.approx(
+        nesz_db_from_physics(_inputs(), numeric_backend=backend)
+    )
+    with pytest.raises(ValueError, match="finite"):
+        nesz_db_from_physics(_inputs(), integration_sample_times_s=(math.nan,), **args)

@@ -9,6 +9,8 @@ import numpy as np
 from scipy.linalg import solve_triangular
 from scipy.optimize import least_squares
 
+from sim.numeric_backend import normalize_numeric_backend
+
 from .augmented_dynamics import canonical_digest
 from .forecast_verification import score_correlated_innovations
 from .formation_arcs import project_relative_state
@@ -58,7 +60,7 @@ def _jacobian(predict, state, rows):
     )
 
 
-def _whiten_measurements(innovation, design, noise):
+def _whiten_measurements(innovation, design, noise, *, numeric_backend="rust"):
     """Whiten a measurement block after scaling each native noise unit."""
     scales = np.sqrt(np.diag(noise))
     with np.errstate(over="ignore", invalid="ignore", divide="ignore", under="ignore"):
@@ -69,6 +71,10 @@ def _whiten_measurements(innovation, design, noise):
         matrix = np.asarray(design, dtype=float) / scales[:, np.newaxis]
     if not np.all(np.isfinite(values)) or not np.all(np.isfinite(matrix)):
         raise ValueError("scaled measurement system is nonfinite")
+    if normalize_numeric_backend(numeric_backend, field_name="numeric_backend") == "rust":
+        from sim.rust_joint_backend import whiten_joint_block_matrix
+
+        return whiten_joint_block_matrix(values, matrix, factor)
     return (
         solve_triangular(factor, values, lower=True),
         solve_triangular(factor, matrix, lower=True),
@@ -160,7 +166,7 @@ def _append_information_row(triangular, transformed_rhs, row, value):
     return triangular, transformed_rhs
 
 
-def linear_update(innovation, design, noise, prior, *, sequential):
+def linear_update(innovation, design, noise, prior, *, sequential, numeric_backend="rust"):
     """Matched linear control. Whiten the joint block before conditioning."""
     p = validate_covariance_block(prior, dimension=len(prior)).copy()
     r = validate_covariance_block(noise, dimension=len(innovation))
@@ -169,7 +175,7 @@ def linear_update(innovation, design, noise, prior, *, sequential):
     expected = (r.shape[0], p.shape[0])
     if np.shape(design) != expected:
         raise ValueError(f"design must have shape {expected}.")
-    y, h = _whiten_measurements(innovation, design, r)
+    y, h = _whiten_measurements(innovation, design, r, numeric_backend=numeric_backend)
     if sequential:
         return _sequential(y, h, p)
     return _state_space_update(y, h, p)
@@ -458,12 +464,16 @@ def score_fusion(issue, observations, *, expected_sha256):
         ids.extend(f"{r['id']}/{j}" for j in range(len(r["units"])))
     truth = _values([dict(r, values=o["values"]) for r, o in zip(schedule, observations, strict=True)])
     scores = {}
+    # Retain the arrays for this call only. Re-parsing a full nested
+    # covariance per pass would cost O(passes * components**2) per arm.
+    covariances = {}
     for name, arm in packet["arms"].items():
         if "predicted" not in arm:
             scores[name] = dict(status=arm["status"])
             continue
         errors = difference(schedule, truth, arm["predicted"])
         cov = np.asarray(arm["forecast_covariance"])
+        covariances[name] = cov
         score = score_correlated_innovations(errors, cov, sample_ids=ids, arc_id=expected_sha256)
         scores[name] = dict(
             score,
@@ -481,10 +491,9 @@ def score_fusion(issue, observations, *, expected_sha256):
     for key in sorted({r["pass_id"] for r in schedule}):
         mask = np.repeat([r["pass_id"] == key for r in schedule], [len(r["units"]) for r in schedule])
         comparisons = {}
-        for name, arm in packet["arms"].items():
-            if "predicted" not in arm:
-                continue
-            cov = np.asarray(arm["forecast_covariance"])[np.ix_(mask, mask)]
+        block = np.ix_(mask, mask)
+        for name, full_covariance in covariances.items():
+            cov = full_covariance[block]
             residual = np.asarray(scores[name]["residuals"])[mask]
             comparisons[name] = float(
                 (

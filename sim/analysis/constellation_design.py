@@ -504,30 +504,57 @@ def _propagate_member(
 ) -> AnalysisHistory:
     times = np.arange(0.0, problem.duration_s + 0.5 * problem.sample_step_s, problem.sample_step_s, dtype=float)
     state = np.array([*member["position_eci_km"], *member["velocity_eci_km_s"]], dtype=float)
-    states = np.empty((times.size, 6), dtype=float)
-    states[0] = state
-    plugins = [j2_plugin] if problem.propagation["model"] == "onp_j2" else []
-    propagator = OrbitPropagator(
-        model="two_body", integrator="rk4", plugins=plugins,
-        numeric_backend=problem.propagation.get("numeric_backend", "rust"),
-    )
     context = OrbitContext(mu_km3_s2=EARTH_MU_KM3_S2, mass_kg=1.0)
     integration_step = float(problem.propagation["integration_step_s"])
+    backend = problem.propagation.get("numeric_backend", "rust")
+    if backend == "rust":
+        # All members share one immutable integration cadence.  Submit the
+        # complete schedule to the Rust history kernel once per member rather
+        # than crossing the Python/Rust boundary for every integration step.
+        from sim.rust_targeting_backend import zonal_coast_history
+
+        widths: list[float] = []
+        sample_ends: list[int] = []
+        current_time = 0.0
+        for target_time in times[1:]:
+            target = float(target_time)
+            while current_time < target - 1.0e-12:
+                width = min(integration_step, target - current_time)
+                widths.append(width)
+                current_time += width
+            sample_ends.append(len(widths))
+        force_model = ["j2"] if problem.propagation["model"] == "onp_j2" else []
+        history_rows = zonal_coast_history(
+            state,
+            widths,
+            mu_km3_s2=EARTH_MU_KM3_S2,
+            force_model=force_model,
+        )
+        states = history_rows[np.asarray([0, *sample_ends], dtype=int)]
+    else:
+        states = np.empty((times.size, 6), dtype=float)
+        states[0] = state
+        plugins = [j2_plugin] if problem.propagation["model"] == "onp_j2" else []
+        propagator = OrbitPropagator(
+            model="two_body", integrator="rk4", plugins=plugins,
+            numeric_backend=backend,
+        )
     current_time = 0.0
-    for sample_index in range(1, times.size):
-        target_time = float(times[sample_index])
-        while current_time < target_time - 1.0e-12:
-            step = min(integration_step, target_time - current_time)
-            state = propagator.propagate(
-                state,
-                step,
-                current_time,
-                np.zeros(3, dtype=float),
-                {},
-                context,
-            )
-            current_time += step
-        states[sample_index] = state
+    if backend != "rust":
+        for sample_index in range(1, times.size):
+            target_time = float(times[sample_index])
+            while current_time < target_time - 1.0e-12:
+                step = min(integration_step, target_time - current_time)
+                state = propagator.propagate(
+                    state,
+                    step,
+                    current_time,
+                    np.zeros(3, dtype=float),
+                    {},
+                    context,
+                )
+                current_time += step
+            states[sample_index] = state
     attitudes = np.asarray(
         [dcm_to_quaternion_bn(local_nadir_frame_sensor_from_eci(row)) for row in states],
         dtype=float,
@@ -583,26 +610,31 @@ def _evaluate_design(problem: ConstellationDesignProblem, design: ConstellationC
             service_definition_id="ideal_nadir_conical_coverage",
             required_multiplicity=int(problem.coverage["required_multiplicity"]),
             max_asset_cell_time_values=MAX_PUBLIC_COVERAGE_COMPARISONS,
+            numeric_backend=backend,
         ),
         coverage_products,
     )
 
     sites_by_id = {site.site_id: site for site in problem.ground_sites}
+    # All members use this design's uniform epochs and frame context.
+    # Build each selected endpoint on first use to preserve link error order.
+    site_endpoints = {}
     link_results = []
     union_available = np.zeros(histories[0].times_s.shape, dtype=bool)
     for history in histories:
         spacecraft_endpoint = history.link_endpoint(require_attitude=False)
         for site_id in design.ground_site_ids:
             site = sites_by_id[site_id]
-            site_endpoint = fixed_wgs84_site_history(
-                asset_id=site.site_id,
-                state_provider_id="fixed_wgs84_site.v1",
-                times_s=history.times_s,
-                geodetic_latitude_deg=site.geodetic_latitude_deg,
-                longitude_deg=site.longitude_deg,
-                ellipsoidal_height_km=site.ellipsoidal_height_km,
-                frame_context=frame_context,
-            )
+            if site_id not in site_endpoints:
+                site_endpoints[site_id] = fixed_wgs84_site_history(
+                    asset_id=site.site_id,
+                    state_provider_id="fixed_wgs84_site.v1",
+                    times_s=history.times_s,
+                    geodetic_latitude_deg=site.geodetic_latitude_deg,
+                    longitude_deg=site.longitude_deg,
+                    ellipsoidal_height_km=site.ellipsoidal_height_km,
+                    frame_context=frame_context,
+                )
             link_id = f"{history.object_id}.to.{site.site_id}"
             link = evaluate_directed_link(
                 DirectedLinkConfig(
@@ -634,7 +666,7 @@ def _evaluate_design(problem: ConstellationDesignProblem, design: ConstellationC
                     numeric_backend=backend,
                 ),
                 tx_history=spacecraft_endpoint,
-                rx_history=site_endpoint,
+                rx_history=site_endpoints[site_id],
                 frame_context=frame_context,
             )
             union_available |= link.samples.available
@@ -696,10 +728,17 @@ def _require_numeric_backend(backend: str) -> None:
 
         native = _extension()
         for name in (
-            "rk4_step_eci", "coverage_surface_targets_tile_bytes",
-            "link_endpoint_kinematics", "link_terminal_pattern", "link_free_space_ledger",
+            "rk4_step_eci", "orbit_zonal_history_bytes", "coverage_surface_targets_tile_bytes",
+            "coverage_refine_transitions", "link_terminal_pattern",
         ):
             if not callable(getattr(native, name, None)):
+                raise RuntimeError(f"Rust constellation design requires native {name}")
+        # Each wrapper accepts either the byte kernel or its list fallback.
+        for name in (
+            "coverage_summarize_mask", "coverage_aggregate_multiplicity",
+            "link_earth_occulted", "link_endpoint_kinematics", "link_free_space_ledger",
+        ):
+            if not any(callable(getattr(native, key, None)) for key in (name + "_bytes", name)):
                 raise RuntimeError(f"Rust constellation design requires native {name}")
 
 

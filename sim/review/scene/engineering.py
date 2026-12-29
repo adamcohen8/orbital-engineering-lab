@@ -10,6 +10,7 @@ from pathlib import Path
 from sim.security.output_writes import write_output_bytes
 
 from .codec import _bytes, _digest
+from .records import MAX_ROWS
 from .replay import MAX_BYTES, MAX_RECORDS, VERSION, Replay
 from .source import _one, _rows, _units, snapshot
 
@@ -108,6 +109,25 @@ def _value(r):
     return None
 
 
+def _boundary_ns(seconds):
+    # A fixed step accumulated in binary64 can land one representable value
+    # either side of a nanosecond stamp. Leave true fractional bounds alone.
+    ns = seconds * 1e9
+    nearest = round(ns)
+    if abs(ns) < 2**53 and abs(nearest / 1e9 - seconds) <= math.ulp(seconds):
+        return nearest
+    return ns
+
+
+def _seconds(ns, interval):
+    # Retain the original integer in the row and use the selection's exact
+    # endpoint for playback when the two clocks denote the same instant.
+    for endpoint in interval:
+        if ns == _boundary_ns(endpoint):
+            return endpoint
+    return ns / 1e9
+
+
 def _navigation(rows, out):
     estimates = {}
     for r in rows:
@@ -118,7 +138,7 @@ def _navigation(rows, out):
             raise ValueError("Duplicate navigation field")
         row[name] = _value(r)
     for row in estimates.values():
-        t = row["generated_time_ns"] / 1e9
+        t = _seconds(row["generated_time_ns"], out.interval)
         age = row.get("state_age_s")
         epoch = row.get("state_epoch_ticks")
         if epoch is None:
@@ -128,7 +148,7 @@ def _navigation(rows, out):
             raise ValueError("Navigation age mismatch")
         if row.get("position_available") and row.get("frame_id") == "OEL/ECI/J2000":
             row["position_eci_km"] = [row[f"position_{i}_m"] / 1000 for i in "xyz"]
-        out.add("navigation", t, row, epoch=epoch / 1e9)
+        out.add("navigation", t, row, epoch=_seconds(epoch, out.interval))
 
 
 def _mounts(config, objects):
@@ -174,6 +194,9 @@ def _docking(root, out, cfg, objects):
     ):
         raise ValueError("Docking port mismatch")
     samples = [r for r in d["samples"] if out.interval[0] <= r["time_s"] <= out.interval[1]]
+    # The report follows the solver's append order. Substep and grid clocks
+    # can differ by one ULP at a boundary. Compare in the same order as SQL.
+    samples.sort(key=lambda row: row["time_s"])
     review = [v[-1] for v in out.records if v[0] == "docking_samples"]
     if not samples or len(samples) != len(review):
         raise ValueError("Docking sample mismatch")
@@ -192,10 +215,23 @@ def _docking(root, out, cfg, objects):
         raise ValueError("Invalid port radius")
     out.context.update(ports=ports, docking_sha256=_digest(raw), model=summary["model"])
     events = [v[-1] for v in out.records if v[0] == "events"]
+    # Multiple report events can match the same review row.
+    # Index ordinary SQL rows once. Preserve the original short-circuit
+    # behavior on missing or malformed fields and empty event selections.
+    event_keys = None
+    if events and all(
+        type(row) is dict and type(row.get("event_type")) is str
+        and type(row.get("time_s")) in (float, int) for row in events
+    ):
+        event_keys = {(row["event_type"], row["time_s"]) for row in events}
     for i, event in enumerate(d["events"]):
         t = event["time_s"]
         if out.interval[0] <= t <= out.interval[1]:
-            if not any(r["event_type"] == "docking_" + event["event"] and r["time_s"] == t for r in events):
+            if event_keys is None:
+                matched = any(r["event_type"] == "docking_" + event["event"] and r["time_s"] == t for r in events)
+            else:
+                matched = ("docking_" + event["event"], t) in event_keys
+            if not matched:
                 raise ValueError("Unmatched docking event")
             if event["phase"] == "mated":
                 event = _suppress_mated(event)
@@ -255,8 +291,10 @@ def _orientations(cfg, out):
             )
 
 
-def _read(w, table, out, objects):
-    definition = w.schema()["tables"].get(table)
+def _read(w, table, out, objects, *, schema=None):
+    if schema is None:
+        schema = w.schema()
+    definition = schema["tables"].get(table)
     if not definition:
         out.missing[table] = "Table unavailable in this review"
         return []
@@ -266,16 +304,24 @@ def _read(w, table, out, objects):
     scale = 10**9 if clock.endswith("_ns") else 1
     if clock not in names:
         raise ValueError(f"Unsupported clock for {table}")
-    _units(w.schema(), table, **{clock: "ns" if scale != 1 else "s"})
+    _units(schema, table, **{clock: "ns" if scale != 1 else "s"})
     left, right = out.interval
-    params = [left * scale, right * scale]
+    params = [_boundary_ns(left), _boundary_ns(right)] if scale != 1 else [left, right]
     where = f"{clock} BETWEEN ? AND ?"
     if table in ("link_windows", "coverage_intervals", "actuator_realization"):
         finish = "interval_end_ns" if scale != 1 else "end_s"
         where = f"{finish}>? AND {clock}<=?"
         if table == "actuator_realization":
             where += f" AND {clock}<?"
-            params.append(right * scale)
+            params.append(params[1])
+    elif table == "actuator_device_state" and "actuator_realization" in schema["tables"]:
+        # Match the parent interval's strict overlap even if its recorded
+        # start precedes the first selected sample.
+        where = (
+            "(object_id, actuator_id, interval_start_ns) IN ("
+            "SELECT object_id, actuator_id, interval_start_ns FROM actuator_realization "
+            "WHERE interval_end_ns > ? AND interval_start_ns < ?)"
+        )
     if table == "fsw_diagnostic_fields":
         where += " AND topic='oel.navigation_state.v1'"
     if table == "events":
@@ -286,7 +332,20 @@ def _read(w, table, out, objects):
     order = [clock] + [
         c["name"] for c in cols if c.get("primary_key") and c["name"].isidentifier() and c["name"] != clock
     ]
-    rows = _rows(w, f"SELECT * FROM {table} WHERE {where} ORDER BY {','.join(order)}", tuple(params))
+    query = f"SELECT * FROM {table} WHERE {where} ORDER BY {','.join(order)}"
+    if table == "fsw_input_events":
+        # A short high-rate docking run can exceed the per-response byte budget.
+        # Delivery time plus the packet primary key is a total order in this frozen store.
+        rows = []
+        while True:
+            page = _rows(w, query + " LIMIT 1000 OFFSET ?", (*params, len(rows)))
+            rows.extend(page)
+            if len(rows) > MAX_ROWS:
+                raise ValueError(f"Incomplete retrieval. Limit is {MAX_ROWS} rows per query")
+            if len(page) < 1000:
+                break
+    else:
+        rows = _rows(w, query, tuple(params))
     if not rows:
         out.missing[table] = "No recorded rows in this selection"
     else:
@@ -296,20 +355,23 @@ def _read(w, table, out, objects):
 
 def _export_tables(w, out, groups, objects):
     states = defaultdict(dict)
+    # snapshot() pins both SQLite and the sidecar for this whole export.
+    # Resolve column metadata once and still check each table's clock unit.
+    schema = w.schema()
     for table in dict.fromkeys(t for g in groups for t in _GROUPS[g]):
-        rows = _read(w, table, out, objects)
+        rows = _read(w, table, out, objects, schema=schema)
         if table == "fsw_diagnostic_fields":
             _navigation(rows, out)
             continue
         clock = _CLOCKS.get(table, "time_s")
         for r in rows:
-            t = r[clock] / (1e9 if clock.endswith("_ns") else 1)
+            t = _seconds(r[clock], out.interval) if clock.endswith("_ns") else r[clock] / 1
             epoch = t
             end = None
             if table == "knowledge_state" and (r["target_id"] not in objects or r["observer_id"] not in objects):
                 continue
             if table == "fsw_input_events":
-                epoch = r["source_time_ns"] / 1e9 if r["source_time_ns"] is not None else t
+                epoch = _seconds(r["source_time_ns"], out.interval) if r["source_time_ns"] is not None else t
                 if r["detail_json"] is None:
                     out.missing["measurement_payload"] = "Only packet headers recorded"
             if table == "ground_segment_packets":
@@ -323,7 +385,7 @@ def _export_tables(w, out, groups, objects):
                     value=_value(r), unit=r["unit"]
                 )
             if table == "actuator_realization":
-                end = r["interval_end_ns"] / 1e9
+                end = _seconds(r["interval_end_ns"], out.interval)
                 r["force_frame"] = "unknown"
                 for prefix in ("requested", "realized"):
                     f = [r[f"{prefix}_force_{i}_n"] for i in "xyz"]

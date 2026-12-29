@@ -105,6 +105,19 @@ class TestAcceleration(unittest.TestCase):
         self.assertFalse(settings.enabled)
         self.assertEqual(settings.reason, "numba requested but unavailable")
 
+    def test_disabled_jit_does_not_advertise_numba_as_the_running_backend(self):
+        from runpy import run_path
+        from types import SimpleNamespace
+
+        from sim.acceleration import optional
+
+        disabled = SimpleNamespace(config=SimpleNamespace(DISABLE_JIT=1), njit=lambda **kwargs: lambda fn: fn)
+        with patch.dict("sys.modules", {"numba": disabled}):
+            module = run_path(optional.__file__)
+
+        self.assertFalse(module["NUMBA_AVAILABLE"])
+        self.assertEqual(module["acceleration_backend_name"](), "python")
+
     def test_orbit_kernels_match_baseline_accelerations(self):
         r = np.array([7000.0, -20.0, 30.0], dtype=float)
 
@@ -115,11 +128,18 @@ class TestAcceleration(unittest.TestCase):
         x = np.array([7000.0, -20.0, 30.0, 0.0, 7.5, 0.01], dtype=float)
         command = np.array([0.0, 1.0e-9, 0.0], dtype=float)
         ctx = OrbitContext(mu_km3_s2=EARTH_MU_KM3_S2, mass_kg=100.0)
-        baseline = OrbitPropagator(integrator="rk4", plugins=[j2_plugin], acceleration_mode="off")
-        accelerated = OrbitPropagator(integrator="rk4", plugins=[j2_plugin], acceleration_mode="auto")
-
-        expected = baseline.propagate(x, 1.0, 0.0, command, {}, ctx)
-        actual = accelerated.propagate(x, 1.0, 0.0, command, {}, ctx)
+        baseline = OrbitPropagator(plugins=[j2_plugin], acceleration_mode="off", numeric_backend="python")
+        accelerated = OrbitPropagator(plugins=[j2_plugin], acceleration_mode="auto", numeric_backend="python")
+        native = OrbitPropagator(plugins=[j2_plugin], numeric_backend="rust")
+        args = (x, 1.0, 0.0, command, {}, ctx)
+        expected = baseline.propagate(*args)
+        with patch("sim.dynamics.orbit.propagator.rk4_zonal_step_state", wraps=rk4_zonal_step_state) as step:
+            actual = accelerated.propagate(*args)
+        self.assertEqual(step.call_count, int(acceleration_settings_from_mode("auto").enabled))
+        self.assertEqual(baseline.last_numeric_path, "python")
+        self.assertEqual(accelerated.last_numeric_path, "python")
+        np.testing.assert_allclose(native.propagate(*args), expected, rtol=1e-12, atol=1e-12)
+        self.assertEqual(native.last_numeric_path, "rust_native_zonal")
         direct = rk4_zonal_step_state(x, 1.0, command, EARTH_MU_KM3_S2, True, False, False)
 
         np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-12)
@@ -331,6 +351,34 @@ class TestAcceleration(unittest.TestCase):
             for convert in (ecef_to_geodetic_deg_km, ecef_to_geodetic_deg_km_kernel):
                 with self.subTest(latitude_deg=latitude_deg, convert=convert.__name__):
                     np.testing.assert_allclose(convert(position), expected, rtol=0.0, atol=1.0e-9)
+
+    def test_benchmarks_compare_python_and_auto_even_under_environment_override(self):
+        calls = {}
+
+        def observe(owner):
+            def invoke(*args, **kwargs):
+                settings = acceleration_settings_from_mode(kwargs.get("acceleration_mode"))
+                calls.setdefault(owner, set()).add((kwargs.get("numeric_backend"), settings.requested_mode))
+                return owner(*args, **kwargs)
+
+            return invoke
+
+        owners = (OrbitPropagator, propagate_attitude_exponential_map, OrbitEKFEstimator, AttitudeEKFEstimator)
+        with (
+            patch.dict(os.environ, {ACCELERATION_ENV: "off"}),
+            patch("sim.acceleration.benchmarks.OrbitPropagator", observe(OrbitPropagator)),
+            patch("sim.dynamics.attitude.rigid_body.propagate_attitude_exponential_map",
+                  observe(propagate_attitude_exponential_map)),
+            patch("sim.acceleration.benchmarks.OrbitEKFEstimator", observe(OrbitEKFEstimator)),
+            patch("sim.acceleration.benchmarks.AttitudeEKFEstimator", observe(AttitudeEKFEstimator)),
+        ):
+            benchmark_orbit_kernel(iterations=1, warmup=False)
+            benchmark_attitude_kernel(iterations=1, warmup=False)
+            benchmark_estimation_kernel(iterations=1, warmup=False)
+            self.assertEqual(acceleration_settings_from_mode("auto").requested_mode, "off")
+
+        for owner in owners:
+            self.assertEqual(calls[owner], {("python", "off"), ("python", "auto")}, owner.__name__)
 
     def test_orbit_benchmark_returns_valid_result(self):
         result = benchmark_orbit_kernel(iterations=2, warmup=False)

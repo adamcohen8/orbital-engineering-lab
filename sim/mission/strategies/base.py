@@ -125,6 +125,14 @@ def _resolve_angle_tolerance_rad(rad_value: float, deg_value: float | None) -> f
     return float(max(rad_value, 0.0))
 
 
+def _knowledge_for_lookup(own_knowledge: dict[str, StateBelief] | None) -> dict[str, StateBelief]:
+    """Borrow a plain snapshot for read-only lookups within the current update."""
+    if type(own_knowledge) is dict:
+        return own_knowledge
+    # Keep normalization for mapping subclasses with custom lookup behavior.
+    return dict(own_knowledge or {})
+
+
 def _resolve_target_state(
     *,
     target_id: str | None,
@@ -231,7 +239,9 @@ def _relative_pd_accel_eci(
     a_cmd_ric = -(float(kp_pos) * rel_err[:3] + float(kd_vel) * rel_err[3:6])
     nrm = float(np.linalg.norm(a_cmd_ric))
     amax = float(max(max_accel_km_s2, 0.0))
-    if nrm > amax > 0.0:
+    if amax <= 0.0:
+        return np.zeros(3, dtype=float)
+    if nrm > amax:
         a_cmd_ric *= amax / nrm
     c_ir = ric_dcm_ir_from_rv(target_state_eci[0], target_state_eci[1])
     return c_ir @ a_cmd_ric

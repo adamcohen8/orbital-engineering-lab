@@ -99,7 +99,7 @@ def _link_evidence(workspace, analysis_id, metadata, sample_count):
                 loss["reason_after"] if loss else samples[min(len(times) - 1, bisect_left(times, end))]["primary_reason"]
             )
         )
-    return {**metadata, "samples": samples, "windows": windows}
+    return {**metadata, "summary": summary, "samples": samples, "windows": windows}
 
 
 def _sensor_evidence(workspace, gate, config, simulator, coverage, samples):
@@ -179,10 +179,11 @@ def evaluate_completed_run(path, request, *, exclude_ground_stations=(), protect
         link_records = {row["analysis_id"]: row for row in _rows(workspace, "SELECT * FROM link_summary")}
         if not link_records:
             raise ValueError("The completed run has no retained directed-link evidence.")
-        catalog = {
-            row["analysis_id"]: Link.from_scenario(row)
+        link_config = {
+            row["analysis_id"]: row
             for row in section.get("directed_links", []) if row["analysis_id"] in link_records
         }
+        catalog = {key: Link.from_scenario(row) for key, row in link_config.items()}
         cover_records = {row["analysis_id"]: row for row in _rows(workspace, "SELECT * FROM coverage_summary")}
         cover_config = {
             row["analysis_id"]: row for row in section.get("coverage", []) if row["analysis_id"] in cover_records
@@ -202,9 +203,26 @@ def evaluate_completed_run(path, request, *, exclude_ground_stations=(), protect
             record = link_records[link_id]
             source = record["tx_endpoint_kind"], record["tx_object_id"]
             destination = record["rx_endpoint_kind"], record["rx_object_id"]
-            if (source, destination) != (catalog[link_id].source, catalog[link_id].destination):
+            link = catalog[link_id]
+            if (source, destination) != (link.source, link.destination):
                 raise ValueError(f"Link {link_id!r} endpoints disagree with the run configuration.")
-            links[link_id] = _link_evidence(workspace, link_id, record, metadata["samples"])
+            evidence = _link_evidence(workspace, link_id, record, metadata["samples"])
+            # A directed-link analysis ID can differ from the configured link ID.
+            # Matching assets alone does not identify the selected radio terminals.
+            expected_id = str(link_config[link_id]["link_id"]).strip()
+            summary = evidence["summary"]
+            direction = summary.get("direction")
+            if (
+                record["link_id"] != expected_id
+                or summary.get("link_id") != expected_id
+                or not isinstance(direction, dict)
+                or direction.get("tx_asset_id") != link.source[1]
+                or direction.get("rx_asset_id") != link.destination[1]
+                or direction.get("tx_terminal_id") != link.tx_terminal
+                or direction.get("rx_terminal_id") != link.rx_terminal
+            ):
+                raise ValueError(f"Analysis {link_id!r} link identity disagrees with the run configuration.")
+            links[link_id] = evidence
         sensor = None
         if chain.sensor_gate is not None:
             coverage_id = chain.sensor_gate.coverage_analysis_id

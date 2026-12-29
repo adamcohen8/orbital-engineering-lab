@@ -72,6 +72,21 @@ def _tle_config(*, initial_jd_utc: float | None = None) -> dict:
     }
 
 
+@pytest.mark.parametrize(("duration_s", "limit_s", "expected"), [(7200.0, 7200.0, False), (1.0, 0.999999, True)])
+def test_tle_age_warning_agrees_with_metadata_at_the_limit(duration_s, limit_s, expected):
+    import warnings
+
+    elements = parse_tle_lines(ISS_LINE1, ISS_LINE2, require_checksum=True)
+    with warnings.catch_warnings(record=True) as emitted:
+        warnings.simplefilter("always")
+        provider = SGP4EphemerisProvider(
+            elements, mass_kg=100.0, start_jd_utc=elements.epoch_jd_utc,
+            duration_s=duration_s, max_tle_age_days_warning=limit_s / 86400.0,
+        )
+    assert provider.metadata().tle_age_warning is expected
+    assert any("TLE age" in str(item.message) for item in emitted) is expected
+
+
 def test_general_provider_records_and_warns_on_tle_age_threshold() -> None:
     elements = parse_tle_lines(ISS_LINE1, ISS_LINE2, require_checksum=True)
     with pytest.warns(RuntimeWarning, match="TLE age"):
@@ -103,6 +118,28 @@ def _sgp4_config(
         cfg["target"]["general"]["frame_transform"] = "teme_as_eci"
     cfg["outputs"]["review"] = {"enabled": True, "detail": "standard"}
     return cfg
+
+
+@pytest.mark.parametrize(
+    "block",
+    [
+        {"lines": [ISS_LINE1, ISS_LINE2, DEEP_SPACE_LINE1, DEEP_SPACE_LINE2]},
+        {"lines": [ISS_LINE1, ISS_LINE2], "line1": DEEP_SPACE_LINE1, "line2": DEEP_SPACE_LINE2},
+        {"lines": [ISS_LINE1], "line1": DEEP_SPACE_LINE1, "line2": DEEP_SPACE_LINE2},
+    ],
+)
+def test_tle_block_requires_one_unambiguous_pair(block) -> None:
+    from sim.config import scenario_config_from_dict, validate_scenario_plugins
+
+    for propagation in ({}, {"propagation_method": "general", "general": {"model": "sgp4"}}):
+        obj = {"initial_state": {"tle": block}, **propagation}
+        cfg = scenario_config_from_dict({"objects": {"sat": obj}})
+        errors = validate_scenario_plugins(cfg, import_plugins=False)
+        assert any("invalid TLE" in error for error in errors), errors
+    with pytest.raises(ValueError, match="TLE"):
+        tle_block_to_rv_eci(block)
+    with pytest.raises(ValueError, match="TLE"):
+        SGP4EphemerisProvider.from_tle_block(block, mass_kg=1.0, duration_s=0.0, start_jd_utc=None)
 
 
 def test_tle_parser_converts_mean_elements_to_eci_state() -> None:
@@ -409,6 +446,22 @@ def test_sgp4_batch_numba_matches_scalar_reference_per_object_time_grid() -> Non
 
     np.testing.assert_allclose(accelerated.position_teme_km, reference.position_teme_km, rtol=0.0, atol=1e-9)
     np.testing.assert_allclose(accelerated.velocity_teme_km_s, reference.velocity_teme_km_s, rtol=0.0, atol=1e-12)
+
+
+@pytest.mark.parametrize("propagate", [ogp_propagate_teme_batch_reference, sgp4_propagate_teme_batch_numba])
+def test_near_earth_overflow_is_a_per_sample_error(propagate):
+    if propagate is sgp4_propagate_teme_batch_numba:
+        pytest.importorskip("numba")
+    # With zero drag, t² overflow produces 0 * infinity in secular terms.
+    elements = replace(parse_tle_lines(ISS_LINE1, ISS_LINE2), eccentricity=0.0, bstar=0.0)
+    with np.errstate(over="ignore", invalid="ignore"):
+        batch = propagate([elements], [0.0, 1e155, 1.0])
+    np.testing.assert_array_equal(batch.success[0], [True, False, True])
+    assert "Non-finite OGP state" in batch.errors[0, 1]
+    np.testing.assert_array_equal(batch.position_teme_km[0, 1], 0.0)
+    np.testing.assert_array_equal(batch.velocity_teme_km_s[0, 1], 0.0)
+    assert np.isfinite(batch.position_teme_km).all()
+    assert np.isfinite(batch.velocity_teme_km_s).all()
 
 
 def test_sgp4_batch_numba_records_per_sample_errors() -> None:

@@ -501,35 +501,49 @@ def _partition(rows: Sequence[Mapping[str, Any]], problem: ProTrackingOdProblem)
     return fit, holdout
 
 
-def _measurement_model(model: str, context: Any, *, numeric_backend: str = "python"):
+def _ground_trials(row, state, context, steps):
+    """Evaluate the nominal row and ordered central perturbations in one Rust call."""
+    from sim.estimation.ground_station_od import _native_ground_station_predictions
+
+    epoch = float(row["time_jd_utc"]) - float(row["time_s"]) / 86400.
+    if context is None:
+        context = frame_context_from_mapping({}, jd_utc_start=epoch, source="ground_station_od")
+    trials = np.vstack([state, *[state + sign * dx for dx in np.diag(steps) for sign in (1, -1)]])
+    predictions = _native_ground_station_predictions(
+        [row] * len(trials), trials, epoch_jd_utc=epoch, frame_context=context, geometry_cache={}
+    )
+    if predictions is None:
+        raise ValueError("Ground geometry unavailable for native prediction")
+    return np.asarray([[p[name] for name in row["components"]] for p in predictions])
+
+
+def _measurement_model(model: str, context: Any, *, numeric_backend: str = "rust"):
     def evaluate(row: Mapping[str, Any], state: np.ndarray) -> dict[str, Any]:
-        observed, predicted, covariance = _measurement_vectors(model, row, state, context)
         angular_indices = (
             {0}
             if model == "optical_ra_dec"
             else {index for index, name in enumerate(row["components"]) if name == "azimuth_deg"}
         )
         steps = np.asarray([1.0e-3] * 3 + [1.0e-6] * 3)
-        jacobian = np.zeros((observed.size, 6))
         native_predictions = None
+        # Keep optical RA/Dec on the established Python reference path here.
+        # The Rust trig kernel is numerically valid but not bit-identical to
+        # ``los_to_ra_dec``; this workflow's retained artifacts require exact
+        # Python/Rust replay parity.  TrackingMeasurementModel may still use
+        # the batched native path for its explicitly native augmented route.
         if numeric_backend == "rust" and model == "ground_topocentric":
-            trials = np.vstack((state, *[trial for axis, step in enumerate(steps)
-                for trial in (state + np.eye(6)[axis] * step, state - np.eye(6)[axis] * step)]))
-            from sim.estimation.ground_station_od import _native_ground_station_predictions
-            predictions = _native_ground_station_predictions([row] * len(trials), trials,
-                epoch_jd_utc=float(row["time_jd_utc"]) - float(row["time_s"]) / 86400.,
-                frame_context=context, geometry_cache={})
-            if predictions is not None:
-                native_predictions = np.asarray([[prediction[name] for name in row["components"]]
-                                                 for prediction in predictions])
-            if native_predictions is not None:
-                predicted = native_predictions[0]
+            native_predictions = _ground_trials(row, state, context, steps)
+        observed, predicted, covariance = _measurement_vectors(
+            model, row, state, context,
+            ground_prediction=None if native_predictions is None else native_predictions[0],
+        )
+        jacobian = np.zeros((observed.size, 6))
         for axis, step in enumerate(steps):
-            plus = state.copy()
-            plus[axis] += step
-            minus = state.copy()
-            minus[axis] -= step
             if native_predictions is None:
+                plus = state.copy()
+                plus[axis] += step
+                minus = state.copy()
+                minus[axis] -= step
                 _o, high, _c = _measurement_vectors(model, row, plus, context)
                 _o, low, _c = _measurement_vectors(model, row, minus, context)
             else:
@@ -540,22 +554,34 @@ def _measurement_model(model: str, context: Any, *, numeric_backend: str = "pyth
     return evaluate
 
 
-def _measurement_vectors(model: str, row: Mapping[str, Any], state: np.ndarray, context: Any) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _measurement_vectors(
+    model: str,
+    row: Mapping[str, Any],
+    state: np.ndarray,
+    context: Any,
+    *,
+    ground_prediction=None,
+    optical_prediction=None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if model == "ground_topocentric":
         components = list(row["components"])
-        prediction = predict_ground_station_measurement(
-            target_state_eci=state,
-            station=row["station"],
-            t_s=float(row["time_s"]),
-            jd_utc_start=float(row["time_jd_utc"]) - float(row["time_s"]) / 86400.0,
-            frame_context=context,
-        )
+        if ground_prediction is None:
+            prediction = predict_ground_station_measurement(
+                target_state_eci=state,
+                station=row["station"],
+                t_s=float(row["time_s"]),
+                jd_utc_start=float(row["time_jd_utc"]) - float(row["time_s"]) / 86400.0,
+                frame_context=context,
+            )
+            ground_prediction = [prediction[name] for name in components]
         observed = np.asarray([row["values"][name] for name in components], dtype=float)
-        predicted = np.asarray([prediction[name] for name in components], dtype=float)
+        predicted = np.asarray(ground_prediction, dtype=float)
         covariance = np.asarray(row["uncertainty"]["matrix"], dtype=float)
         return observed, predicted, covariance
     observed = np.asarray([row["ra_deg"], row["dec_deg"]], dtype=float)
-    predicted = np.asarray(los_to_ra_dec(state[:3] - np.asarray(row["observer_eci_km"], dtype=float)), dtype=float)
+    if optical_prediction is None:
+        optical_prediction = los_to_ra_dec(state[:3] - np.asarray(row["observer_eci_km"], dtype=float))
+    predicted = np.asarray(optical_prediction, dtype=float)
     covariance = np.asarray(row["angular_covariance_deg2"], dtype=float)
     return observed, predicted, covariance
 

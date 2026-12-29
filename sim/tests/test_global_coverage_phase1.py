@@ -232,6 +232,29 @@ def test_sampled_interval_dwell_revisit_and_censoring_semantics() -> None:
     np.testing.assert_array_equal(metrics.end_censored, [False, True, False])
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    ("offset_km", "axis_norm", "expected"),
+    [
+        (5.0025e-7, 1.0, True),  # 1.0005e-9 rad, within the 1e-12 rad tolerance
+        (2.0e-6, 1.0, False),  # 4e-9 rad, same rounded cosine as the limit
+        (0.0, 1.0 - 5.0e-11, True),  # aligned, accepted unit-vector drift
+    ],
+)
+def test_surface_target_narrow_cone_boundary(backend, offset_km, axis_norm, expected) -> None:
+    # Three rows cover both the NEON pair and scalar tail on ARM.
+    result = evaluate_surface_targets_ecef(
+        observer_ecef_km=np.array([WGS84_A_KM + 500.0, offset_km, 0.0]),
+        target_ecef_km=np.tile([WGS84_A_KM, 0.0, 0.0], (3, 1)),
+        target_outward_normal_ecef=np.tile([1.0, 0.0, 0.0], (3, 1)),
+        boresight_ecef=np.array([-axis_norm, 0.0, 0.0]),
+        half_angle_rad=1.0e-9,
+        numeric_backend=backend,
+    )
+    np.testing.assert_array_equal(result.inside_pattern, [expected] * 3)
+    np.testing.assert_array_equal(result.available, [expected] * 3)
+
+
 def test_surface_target_geometry_blocks_tangent_and_enforces_range() -> None:
     target = np.array([[WGS84_A_KM, 0.0, 0.0]])
     normal = np.array([[1.0, 0.0, 0.0]])

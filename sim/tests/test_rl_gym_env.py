@@ -217,6 +217,26 @@ class TestGymSimulationEnv(unittest.TestCase):
         self.assertTrue(card.privileged_data["uses_privileged_data"])
         self.assertIn("truth.chaser.position_eci_km", card.privileged_data["privileged_paths_by_agent"]["chaser"])
 
+    def test_policy_card_uses_gym_path_resolution_and_checks_the_observer(self):
+        fields = (
+            ObservationField(".truth.chaser.mass_kg"),
+            ObservationField("..metrics.range_km"),
+            ObservationField("belief.target.state[0]"),
+            ObservationField("knowledge.target.chaser.state[0]"),
+            ObservationField("knowledge.chaser.target.state[0]"),
+        )
+        card = build_policy_card(MultiAgentEnvConfig(
+            scenario=_base_scenario(),
+            controlled_agent_ids=("chaser", "target"),
+            observation_fields_by_agent={"chaser": fields, "target": fields[2:4]},
+        ))
+
+        paths = card.privileged_data["privileged_paths_by_agent"]
+        self.assertEqual(paths["chaser"], [field.path for field in fields[:4]])
+        self.assertEqual(paths["target"], [])
+        self.assertEqual(card.observation_source["by_agent"]["target"]["policy_label"], "observer_owned")
+        self.assertTrue(card.privileged_data["oracle_baseline"])
+
     def test_policy_card_defaults_to_observer_owned(self):
         card = build_policy_card(
             GymEnvConfig(

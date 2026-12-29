@@ -44,10 +44,52 @@ def _publish(path, data):
         staged.unlink(missing_ok=True)
 
 
+class _ReceiptDumper(yaml.SafeDumper):
+    """Reuse context-free PyYAML work during one single-document dump."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._analyses = {}
+        self._string_tag = None
+
+    def analyze_scalar(self, scalar):
+        # Analysis uses the text and this emitter's fixed Unicode policy.
+        # PyYAML still resolves tags and chooses a style at each occurrence.
+        if type(scalar) is not str or len(scalar) > 256:
+            return super().analyze_scalar(scalar)
+        result = self._analyses.get(scalar)
+        if result is None:
+            result = super().analyze_scalar(scalar)
+            if len(self._analyses) < 1024:
+                self._analyses[scalar] = result
+        return result
+
+    def prepare_tag(self, tag):
+        # The prefix table is fixed for this document. Every mapping key
+        # needs the prepared tag length for PyYAML's simple-key decision.
+        if type(tag) is not str or tag != self.DEFAULT_SCALAR_TAG:
+            return super().prepare_tag(tag)
+        if self._string_tag is None:
+            self._string_tag = super().prepare_tag(tag)
+        return self._string_tag
+
+    def write_plain(self, text, split=True):
+        # A single plain ASCII word cannot wrap. PyYAML's indicator writer
+        # handles the same separator, column and indentation in one write.
+        # Leave root/end markers, empty values and all breaks to write_plain.
+        if (
+            type(text) is str and text and text.isascii() and " " not in text and text.isprintable()
+            and not self.root_context and not self.open_ended and not self.encoding
+        ):
+            self.write_indicator(text, need_whitespace=True)
+        else:
+            super().write_plain(text, split)
+
+
 def serialized(document):
     from sim.config.scenario.primitives import _load_unique_yaml
 
-    payload = yaml.safe_dump(core.plain(document), sort_keys=False, allow_unicode=True)
+    payload = yaml.dump(core.plain(document), Dumper=_ReceiptDumper, sort_keys=False, allow_unicode=True)
     result = payload.encode()
     if len(result) > 2_000_000:
         raise ValueError("receipt exceeds the scenario input limit, externalize large input arrays")

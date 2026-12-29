@@ -95,6 +95,10 @@ class EarthPlanets:
             or not 2451544.5 <= jd <= jd + duration / 86400 <= 2469807.5
         ):
             raise ValueError("third_body_planets requires UTC coverage within 2000-01-01 to 2050-01-01")
+        # Match the single-run environment merge. A nested fixed UTC date
+        # would freeze Sun/Moon stages while the planets continue to move.
+        if isinstance(env.get("atmosphere_env"), dict):
+            env = {**env["atmosphere_env"], **env}
         if str(env.get("ephemeris_mode", "")).lower() not in {"de440_hpop", "de440", "hpop_de440"}:
             raise ValueError("third_body_planets requires explicit DE440 ephemeris_mode")
         if any(

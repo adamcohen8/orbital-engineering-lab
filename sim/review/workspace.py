@@ -25,6 +25,7 @@ from sim.review.evidence_capsule import (
     evidence_file_mtime_ns,
     materialize_evidence,
 )
+from sim.review.generated_artifacts import LOCAL_REVIEW_PUBLICATION
 from sim.security.input_reads import (
     DEFAULT_MAX_READ_BYTES,
     SecureReadChanged,
@@ -37,6 +38,8 @@ from sim.security.input_reads import (
 
 REVIEW_QUERY_DEFAULT_MAX_VALUE_BYTES = 1_000_000
 REVIEW_QUERY_DEFAULT_MAX_RESULT_BYTES = 4_000_000
+_BATCH_SCHEMA_MAX_ENTRIES = 4096
+_BATCH_SCHEMA_MAX_TEXT_CHARS = 1_000_000
 
 # Review schema 0.15 corrected the suffix-derived unit metadata emitted by
 # the writer.  Older OEL sidecars are still valid evidence, so their reader
@@ -283,13 +286,24 @@ def _secure_parent_directory_identity(reader: SecureReadRoot) -> tuple[int, int]
             os.close(parent_fd)
 
 
+def _require_settled_review(directory: Path, reader: SecureReadRoot | None) -> None:
+    """Inspect the publication marker without opening it or requiring write access."""
+    try:
+        if reader is not None:
+            reader.entry_stat(LOCAL_REVIEW_PUBLICATION)
+        else:
+            (directory / LOCAL_REVIEW_PUBLICATION).lstat()
+    except FileNotFoundError:
+        return
+    raise SecureReadChanged("Review publication is incomplete. Verify the review store before reopening it.")
+
+
 def _verify_review_source_namespace(
     *,
     output_reader: SecureReadRoot,
     review_reader: SecureReadRoot,
     db_reader: SecureReadRoot,
     materialized: MaterializedEvidence,
-    db_path: Path,
 ) -> None:
     """Reject descriptors opened from different visible source-root inodes."""
 
@@ -301,31 +315,10 @@ def _verify_review_source_namespace(
     elif _secure_parent_directory_identity(review_reader) != output_identity:
         raise SecureReadChanged("Review and output descriptors were opened from different source namespaces.")
 
-    if not materialized.hydrated:
-        if _secure_directory_identity(db_reader) != review_identity:
-            raise SecureReadChanged("Database and review descriptors were opened from different source namespaces.")
-        return
-
-    # Capsule hydration intentionally uses a private temporary DB directory.
-    # Bind its bytes back to the capsule manifest read through the retained
-    # source review descriptor so a swap during materialization cannot pair a
-    # database from one namespace with schema/summary files from another.
-    try:
-        original_sha256, original_bytes, _original_mtime_ns = _capsule_original_identity(
-            db_path,
-            reader=review_reader,
-        )
-        hydrated_record = db_reader.file_record(
-            materialized.path.name,
-            max_bytes=MAX_REVIEW_HYDRATION_BYTES,
-        )
-    except (FileNotFoundError, NotADirectoryError, SecureReadError, EvidenceCapsuleError) as exc:
-        raise SecureReadChanged("Capsule database could not be bound to the retained source namespace.") from exc
-    if (
-        str(hydrated_record.get("sha256", "")) != original_sha256
-        or int(hydrated_record.get("bytes", -1)) != int(original_bytes)
-    ):
-        raise SecureReadChanged("Capsule database bytes do not match the retained source namespace.")
+    # Hydrated databases have a private directory and are bound to the
+    # retained review descriptor alongside the schema in __post_init__.
+    if not materialized.hydrated and _secure_directory_identity(db_reader) != review_identity:
+        raise SecureReadChanged("Database and review descriptors were opened from different source namespaces.")
 
 
 class ReviewStoreNotFoundError(FileNotFoundError):
@@ -371,6 +364,10 @@ class ReviewWorkspace:
     )
     _frozen_schema_record: dict[str, int | str] | None = field(default=None, repr=False, compare=False)
     _frozen_query_connections: dict[int, sqlite3.Connection] = field(default_factory=dict, repr=False, compare=False)
+    _frozen_batch_tables: tuple[str, ...] | None = field(default=None, init=False, repr=False, compare=False)
+    _frozen_batch_columns: dict[str, list[dict[str, Any]]] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
     _frozen_query_lock: threading.RLock = field(default_factory=threading.RLock, repr=False, compare=False)
     _frozen_query_condition: threading.Condition = field(
         default_factory=threading.Condition,
@@ -385,6 +382,27 @@ class ReviewWorkspace:
     # callers.  ``open`` sets this explicitly so all public review handlers
     # use the descriptor-bound path.
     _protected: bool = field(default=False, repr=False, compare=False)
+    # Preserve the original binding when dataclasses.replace changes only
+    # the logical output directory. A missing schema is also a valid binding.
+    _hydrated_schema_identity: tuple[int, ...] | None = field(default=None, repr=False, compare=False)
+    _hydrated_capsule_identity: tuple[str, int, int] | None = field(default=None, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        if self._materialized is None or not self._materialized.hydrated or self._hydrated_capsule_identity is not None:
+            return
+        # Bracket the capsule proof with schema checks. The private SQLite
+        # copy may already have been superseded by another compressed run.
+        self._hydrated_schema_identity = self._live_schema_identity()
+        capsule = self._current_capsule_identity()
+        if self._db_reader is not None:
+            record = self._db_reader.file_record(self._db_name, max_bytes=MAX_REVIEW_HYDRATION_BYTES)
+        else:
+            record = _legacy_file_record(self.db_path, max_bytes=MAX_REVIEW_HYDRATION_BYTES)
+        if capsule is None or (record["sha256"], record["bytes"]) != capsule[:2]:
+            raise SecureReadChanged("Capsule database bytes do not match the retained source namespace.")
+        self._check_publication()
+        self._require_current_hydration(self._live_schema_identity())
+        self._hydrated_capsule_identity = capsule
 
     @classmethod
     def open(
@@ -478,14 +496,20 @@ class ReviewWorkspace:
             output_dir = logical_output
         review_dir = db_path.parent
         if not use_protected:
-            return cls(
-                output_dir=output_dir,
-                db_path=materialized.path,
-                schema_path=review_dir / "schema.json",
-                saved_views_path=review_dir / "saved_views.json",
-                _materialized=materialized,
-                _protected=False,
-            )
+            try:
+                _require_settled_review(review_dir, None)
+                return cls(
+                    output_dir=output_dir,
+                    db_path=materialized.path,
+                    schema_path=review_dir / "schema.json",
+                    saved_views_path=review_dir / "saved_views.json",
+                    _materialized=materialized,
+                    _db_name=materialized.path.name,
+                    _protected=False,
+                )
+            except OSError as exc:
+                materialized.close()
+                raise ReviewStoreNotFoundError(f"Review publication is unsettled: {db_path}") from exc
         db_reader: SecureReadRoot | None = None
         review_reader: SecureReadRoot | None = None
         try:
@@ -496,13 +520,13 @@ class ReviewWorkspace:
             db_anchor = materialized.path.parent
             db_reader = SecureReadRoot.open(db_anchor, approved_roots=(db_anchor.parent,))
             review_reader = SecureReadRoot.open(review_dir, approved_roots=(review_dir.parent,))
+            _require_settled_review(review_dir, review_reader)
             assert output_reader is not None
             _verify_review_source_namespace(
                 output_reader=output_reader,
                 review_reader=review_reader,
                 db_reader=db_reader,
                 materialized=materialized,
-                db_path=db_path,
             )
             return cls(
                 output_dir=output_dir,
@@ -529,6 +553,8 @@ class ReviewWorkspace:
     def close(self) -> None:
         with self._frozen_query_condition:
             self._frozen_query_closing = True
+            self._frozen_batch_tables = None
+            self._frozen_batch_columns = None
             while self._frozen_query_active:
                 self._frozen_query_condition.wait()
             with self._frozen_query_lock:
@@ -561,6 +587,25 @@ class ReviewWorkspace:
         if self._source_frozen:
             return
         owner_thread_id = threading.get_ident()
+        # A competing first reader may already have bound query connections
+        # and metadata to its snapshot. Never replace that snapshot or its
+        # source records. Publish the flag last for the fast path above.
+        with self._frozen_query_condition:
+            if self._source_frozen:
+                return
+            self._check_publication()
+            self._capture_frozen_source()
+            self._check_publication()
+            self._frozen_query_owner_thread_id = owner_thread_id
+            self._source_frozen = True
+
+    def _check_publication(self) -> None:
+        try:
+            _require_settled_review(self.schema_path.parent, self._review_reader)
+        except OSError as exc:
+            raise ReviewStoreNotFoundError("Review publication is unsettled.") from exc
+
+    def _capture_frozen_source(self) -> None:
         self._frozen_capsule_identity = self._current_capsule_identity()
         if self._protected:
             if self._db_reader is None:
@@ -568,6 +613,12 @@ class ReviewWorkspace:
                     "Protected review access requires a retained database directory descriptor."
                 )
             try:
+                # Bracket the database capture with schema identity checks so
+                # even a complete publication between checks is detected.
+                if self._review_reader is not None:
+                    schema_record_before = _optional_descriptor_record(
+                        self._review_reader, "schema.json", max_bytes=DEFAULT_MAX_READ_BYTES,
+                    )
                 db_records_before = self._capture_source_records()
                 self._frozen_db_snapshot = sqlite_snapshot_bytes(
                     self._db_reader,
@@ -587,11 +638,6 @@ class ReviewWorkspace:
                 except (FileNotFoundError, NotADirectoryError, SecureReadError):
                     pass
                 if self._review_reader is not None:
-                    schema_record_before = _optional_descriptor_record(
-                        self._review_reader,
-                        "schema.json",
-                        max_bytes=DEFAULT_MAX_READ_BYTES,
-                    )
                     try:
                         self._frozen_schema_bytes = self._review_reader.read_bytes(
                             "schema.json",
@@ -623,6 +669,9 @@ class ReviewWorkspace:
             # Explicit legacy compatibility route for trusted local callers.
             # Public/protected callers take the descriptor-bound branch above.
             try:
+                schema_record_before = _legacy_optional_file_record(
+                    self.schema_path, max_bytes=DEFAULT_MAX_READ_BYTES,
+                )
                 db_records_before = self._capture_source_records()
                 main_record = db_records_before[self._db_name]
                 if main_record is None:
@@ -641,10 +690,6 @@ class ReviewWorkspace:
                     f"Review store source snapshot could not be read: {self.db_path}"
                 ) from exc
             try:
-                schema_record_before = _legacy_optional_file_record(
-                    self.schema_path,
-                    max_bytes=DEFAULT_MAX_READ_BYTES,
-                )
                 self._frozen_schema_bytes = self.schema_path.read_bytes()
                 schema_record_after = _legacy_file_record(
                     self.schema_path,
@@ -655,7 +700,9 @@ class ReviewWorkspace:
                 if hashlib.sha256(self._frozen_schema_bytes).hexdigest() != str(schema_record_before["sha256"]):
                     raise SecureReadChanged("Review schema bytes did not match their retained source record.")
                 self._frozen_schema_record = schema_record_before
-            except FileNotFoundError:
+            except FileNotFoundError as exc:
+                if schema_record_before is not None:
+                    raise ReviewStoreNotFoundError("Review schema disappeared during source capture.") from exc
                 self._frozen_schema_bytes = None
                 self._frozen_schema_record = None
             except OSError as exc:
@@ -668,8 +715,6 @@ class ReviewWorkspace:
             if payload is None or len(payload) != size or hashlib.sha256(payload).hexdigest() != sha256:
                 raise SecureReadChanged("Review capsule snapshot no longer matches the retained source.")
             self._frozen_db_mtime_ns = mtime_ns
-        self._source_frozen = True
-        self._frozen_query_owner_thread_id = owner_thread_id
 
     def _current_capsule_identity(self) -> tuple[str, int, int] | None:
         if self._materialized is None or not self._materialized.hydrated:
@@ -680,7 +725,7 @@ class ReviewWorkspace:
                     self._review_reader.path / self._db_name,
                     reader=self._review_reader,
                 )
-            _, entry = _legacy_compressed_entry(self.logical_db_path, verify_compressed=True)
+            _, entry = _legacy_compressed_entry(self.schema_path.with_name(self._db_name), verify_compressed=True)
             return str(entry["original_sha256"]), int(entry["original_bytes"]), int(entry["original_mtime_ns"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SecureReadChanged("Review capsule source changed or could not be verified.") from exc
@@ -748,7 +793,25 @@ class ReviewWorkspace:
         if current_schema_record != self._frozen_schema_record:
             raise SecureReadChanged("Review schema changed after its source snapshot was captured.")
 
+    def _require_current_hydration(self, schema_identity: tuple[int, ...] | None) -> None:
+        # The private SQLite copy alone cannot reveal a publication at the
+        # original path, especially if that replacement was compressed again.
+        if schema_identity != self._hydrated_schema_identity:
+            raise SecureReadChanged("Review schema changed after hydration.")
+        try:
+            if self._review_reader is not None:
+                self._review_reader.entry_stat(self._db_name)
+            else:
+                self.schema_path.with_name(self._db_name).lstat()
+        except FileNotFoundError:
+            return
+        raise SecureReadChanged("A published database superseded the hydrated review capsule.")
+
     def _capture_source_records(self) -> dict[str, dict[str, int | str] | None]:
+        # Recheck after reading the schema identity and on source verification.
+        _require_settled_review(self.schema_path.parent, self._review_reader)
+        if self._hydrated_capsule_identity is not None:
+            self._require_current_hydration(self._live_schema_identity())
         names = (
             self._db_name,
             f"{self._db_name}-wal",
@@ -807,24 +870,24 @@ class ReviewWorkspace:
             digest = hashlib.sha256(self._frozen_db_snapshot).hexdigest()
             size_bytes = len(self._frozen_db_snapshot)
             mtime_ns = int(self._frozen_db_mtime_ns or 0)
+        elif self._hydrated_capsule_identity is not None:
+            # Verify the retained manifest, but never label the private
+            # database with the identity of a replacement capsule.
+            try:
+                current = self._current_capsule_identity()
+                self._check_publication()
+                self._require_current_hydration(self._live_schema_identity())
+                if current != self._hydrated_capsule_identity:
+                    raise SecureReadChanged("Review capsule changed after hydration.")
+            except OSError as exc:
+                raise ReviewStoreNotFoundError("Reopen the review workspace to read the current identity.") from exc
+            digest, size_bytes, mtime_ns = self._hydrated_capsule_identity
         elif self._protected and self._db_reader is not None:
-            if self._materialized is not None and self._materialized.hydrated and self._review_reader is not None:
-                # Capsule hydration is intentionally temporary.  Bind the
-                # public identity to the retained source manifest instead of
-                # the freshly-created hydration file whose mtime changes on
-                # every open.  The helper verifies the compressed entry via
-                # the retained source descriptor before trusting its
-                # content-bound original record.
-                digest, size_bytes, mtime_ns = _capsule_original_identity(
-                    self._review_reader.path / self._db_name,
-                    reader=self._review_reader,
-                )
-            else:
-                digest, size_bytes = _sqlite_evidence_digest_from_reader(
-                    self._db_reader,
-                    self._db_name,
-                )
-                mtime_ns = int(self._db_reader.stat(self._db_name).st_mtime_ns)
+            digest, size_bytes = _sqlite_evidence_digest_from_reader(
+                self._db_reader,
+                self._db_name,
+            )
+            mtime_ns = int(self._db_reader.stat(self._db_name).st_mtime_ns)
         else:
             # Explicit legacy compatibility route.  Protected callers never
             # hash a checked path and then reopen that path below.
@@ -876,6 +939,8 @@ class ReviewWorkspace:
             with self._frozen_query_condition:
                 self._frozen_query_batch_depth -= 1
                 if self._frozen_query_batch_depth == 0:
+                    self._frozen_batch_tables = None
+                    self._frozen_batch_columns = None
                     while self._frozen_query_active:
                         self._frozen_query_condition.wait()
                     with self._frozen_query_lock:
@@ -884,6 +949,23 @@ class ReviewWorkspace:
                         self._frozen_query_connections.clear()
 
     def tables(self) -> list[str]:
+        # Each connection deserializes the entire database. Named queries
+        # and plot recipes only need the table names to bind to a schema.
+        if self._source_frozen and self._frozen_db_snapshot is not None:
+            with self._frozen_query_condition:
+                if self._frozen_query_batch_depth and not self._frozen_query_closing:
+                    if self._frozen_batch_tables is not None:
+                        return list(self._frozen_batch_tables)
+                    names = self._read_tables()
+                    if (
+                        len(names) <= _BATCH_SCHEMA_MAX_ENTRIES
+                        and sum(map(len, names)) <= _BATCH_SCHEMA_MAX_TEXT_CHARS
+                    ):
+                        self._frozen_batch_tables = tuple(names)
+                    return names
+        return self._read_tables()
+
+    def _read_tables(self) -> list[str]:
         with closing(self._connect()) as conn:
             rows = conn.execute(
                 """
@@ -896,6 +978,41 @@ class ReviewWorkspace:
         return [str(row["name"]) for row in rows]
 
     def schema(self) -> dict[str, Any]:
+        live = not self._source_frozen
+        if live:
+            before = self._live_schema_identity()
+            self._check_publication()
+            if self._materialized is not None and self._materialized.hydrated:
+                try:
+                    self._require_current_hydration(before)
+                except OSError as exc:
+                    raise ReviewStoreNotFoundError("Reopen the review workspace to read the current database.") from exc
+        out = self._schema_metadata()
+        out["columns"] = self.table_columns()
+        if live:
+            self._check_publication()
+            # A concurrent freeze can switch column discovery to an earlier
+            # snapshot while the visible schema identity remains unchanged.
+            if self._source_frozen or self._live_schema_identity() != before:
+                raise ReviewStoreNotFoundError("Review schema changed during column discovery. Retry the read.")
+        return out
+
+    def _live_schema_identity(self) -> tuple[int, ...] | None:
+        # A complete publication can occur between marker checks. Each swap
+        # installs a new sidecar, so no extra SQLite snapshot or hash is needed.
+        try:
+            if self._review_reader is not None:
+                info = self._review_reader.entry_stat("schema.json")
+            else:
+                info = self.schema_path.lstat()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ReviewStoreNotFoundError("Review schema identity is unavailable.") from exc
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _schema_metadata(self) -> dict[str, Any]:
+        """Read effective sidecar metadata without opening another SQLite snapshot."""
         schema: Any = {}
         if self._source_frozen:
             if self._frozen_schema_bytes is not None:
@@ -915,11 +1032,36 @@ class ReviewWorkspace:
                 schema = json.loads(self.schema_path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError):
                 schema = {}
-        out = _effective_legacy_schema(schema)
-        out["columns"] = self.table_columns()
-        return out
+        return _effective_legacy_schema(schema)
 
     def table_columns(self) -> dict[str, list[dict[str, Any]]]:
+        # A multi-object export inspects the same schema for each state and
+        # covariance. Only share metadata inside an explicit immutable batch.
+        if self._source_frozen and self._frozen_db_snapshot is not None:
+            with self._frozen_query_condition:
+                if self._frozen_query_batch_depth and not self._frozen_query_closing:
+                    columns = self._frozen_batch_columns
+                    if columns is None:
+                        columns = self._read_table_columns()
+                        # Avoid retaining or duplicating unusually large schemas.
+                        if len(columns) + sum(map(len, columns.values())) > _BATCH_SCHEMA_MAX_ENTRIES:
+                            return columns
+                        text_chars = sum(map(len, columns)) + sum(
+                            len(item["name"]) + len(item["type"])
+                            for items in columns.values() for item in items
+                        )
+                        if text_chars > _BATCH_SCHEMA_MAX_TEXT_CHARS:
+                            return columns
+                        self._frozen_batch_columns = columns
+                else:
+                    columns = None
+            if columns is not None:
+                # Column values are strings and booleans. Every mutable
+                # container must remain private to its caller.
+                return {name: [item.copy() for item in items] for name, items in columns.items()}
+        return self._read_table_columns()
+
+    def _read_table_columns(self) -> dict[str, list[dict[str, Any]]]:
         columns: dict[str, list[dict[str, Any]]] = {}
         with closing(self._connect()) as conn:
             tables = [

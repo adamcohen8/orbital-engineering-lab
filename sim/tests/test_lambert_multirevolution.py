@@ -50,6 +50,50 @@ def test_minimum_and_coalescence_band():
     assert a.phase_rad < tangent.phase_rad < b.phase_rad
 
 
+def test_native_multirevolution_matches_explicit_python_branches() -> None:
+    args = dict(
+        r1_km=[1.0, 0.0, 0.0],
+        r2_km=[0.0, 0.8, 0.6],
+        time_of_flight_s=math.tau * 2.25,
+        revolutions=2,
+        mu_km3_s2=1.0,
+        short_way=True,
+        tolerance_s=1.0e-12,
+    )
+    native = solve_multi_revolution_lambert(**args, backend="rust")
+    reference = solve_multi_revolution_lambert(**args, backend="python")
+
+    assert native.minimum_time_s == pytest.approx(reference.minimum_time_s, rel=0.0, abs=2.0e-11)
+    assert [branch.branch for branch in native.branches] == [branch.branch for branch in reference.branches]
+    for actual, expected in zip(native.branches, reference.branches, strict=True):
+        np.testing.assert_allclose(actual.v1_km_s, expected.v1_km_s, rtol=0.0, atol=2.0e-11)
+        np.testing.assert_allclose(actual.v2_km_s, expected.v2_km_s, rtol=0.0, atol=2.0e-11)
+        assert actual.phase_rad == pytest.approx(expected.phase_rad, rel=0.0, abs=2.0e-11)
+        assert actual.residual_s == pytest.approx(expected.residual_s, rel=0.0, abs=2.0e-11)
+
+
+def test_explicit_python_multirevolution_does_not_probe_native(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sim.rust_lambert_backend as native_control
+
+    monkeypatch.setattr(native_control, "_extension", lambda: pytest.fail("explicit Python branch probed Rust"))
+    result = solve_multi_revolution_lambert(
+        [1.0, 0.0, 0.0], [0.0, 0.8, 0.6], math.tau * 1.25,
+        revolutions=1, mu_km3_s2=1.0, backend="python",
+    )
+    assert result.branches
+
+
+def test_native_multirevolution_missing_symbol_fails_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sim.rust_lambert_backend as native_control
+
+    monkeypatch.setattr(native_control, "_extension", lambda: object())
+    with pytest.raises(RuntimeError, match="targeting_multi_lambert"):
+        solve_multi_revolution_lambert(
+            [1.0, 0.0, 0.0], [0.0, 0.8, 0.6], math.tau * 1.25,
+            revolutions=1, mu_km3_s2=1.0, backend="rust",
+        )
+
+
 @pytest.mark.parametrize(
     "changes",
     [

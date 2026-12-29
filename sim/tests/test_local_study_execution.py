@@ -112,7 +112,7 @@ def test_power_consumes_verified_schedule_and_can_be_reexecuted(tmp_path, inputs
     assert schedule["schedule_semantic_sha256"] in power["source_product_sha256s"]
 
 
-def test_scheduled_resources_registered_route_executes_and_verifies(tmp_path):
+def _scheduled_resources_execution():
     """Exercise the real graph route, including its retained history contract."""
 
     history = AnalysisHistory(
@@ -178,6 +178,21 @@ def test_scheduled_resources_registered_route_executes_and_verifies(tmp_path):
         },
     }
 
+    return document
+
+
+def test_scheduled_resources_preflight_rejects_other_asset_deadline():
+    document = _scheduled_resources_execution()
+    problem = document["inputs"]["scheduled-resources"]["problem"]
+    problem["delivery_deadlines_s"] = {"B-OBS-1": 80.0}
+    with pytest.raises(StudyLifecycleError, match="different asset"):
+        preflight_study_execution(document)
+    problem["delivery_deadlines_s"] = {"A-OBS-1": 80.0}
+    assert preflight_study_execution(document)["status"] == "valid"
+
+
+def test_scheduled_resources_registered_route_executes_and_verifies(tmp_path):
+    document = _scheduled_resources_execution()
     report = preflight_study_execution(document)
     assert report["order"] == ["mission-scheduling", "scheduled-resources"]
     output = tmp_path / "scheduled-resources-route"

@@ -1,4 +1,4 @@
-"""Orbital Engineering Lab Pro AI reports are not included in the public core."""
+"""Provider-driven reports are unavailable in local OEL."""
 
 
 def _unavailable(*args, **kwargs):

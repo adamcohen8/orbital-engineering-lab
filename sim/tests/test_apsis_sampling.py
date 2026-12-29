@@ -97,6 +97,41 @@ def test_direction_endpoint_ownership_and_absent_prediction():
         sample_apsis(lambda t: sampled(t, np.nan), (0, 2), kind="periapse")
 
 
+def test_adjacent_clock_ticks_respect_open_left_endpoint():
+    lo = 2.0**32
+    hi = math.nextafter(lo, math.inf)
+    # No representable midpoint. Rounding to nearest would choose lo.
+    def evaluator(t):
+        return sampled(t, (t - lo) - (hi - lo) / 2)
+
+    event = sample_apsis(evaluator, (lo, hi), kind="periapse", nominal_time_s=hi)
+    assert event.event_time_s == hi
+    assert event.timing_residual_s == 0.0
+    assert event.root_bracket_s == (lo, hi)
+    with pytest.raises(ValueError, match="clock resolution"):
+        sample_apsis(evaluator, (lo, hi), kind="periapse", time_tolerance_s=(hi - lo) / 2)
+
+
+@pytest.mark.parametrize("checkpoint", [0.2, 0.3])
+def test_apsis_bracket_uses_elapsed_step_timestamp(checkpoint):
+    end = 0.9
+    crossing = checkpoint + (end - checkpoint)
+    assert crossing != end
+
+    def evaluator(t):
+        # Native stepping reconstructs the clock from the elapsed interval.
+        actual = checkpoint + (t - checkpoint)
+        return sampled(actual, crossing - actual)
+
+    if crossing > end:
+        with pytest.raises(ValueError, match="timestamp"):
+            sample_apsis(evaluator, (checkpoint, end), kind="apoapse")
+    else:
+        event = sample_apsis(evaluator, (checkpoint, end), kind="apoapse")
+        assert event.event_time_s == crossing
+        assert event.root_bracket_s == (crossing, crossing)
+
+
 def test_earth_onp_trajectory_uses_its_own_origin_and_clock():
     from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
     from sim.dynamics.orbit.two_body import propagate_two_body_rk4

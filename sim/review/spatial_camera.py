@@ -173,6 +173,32 @@ def _silhouette(state, centre, radius):
     ]
 
 
+def _visible_batch(state, points, bodies):
+    """Project complete, unobstructed layers. Replay ambiguous cases sample by sample."""
+    if bodies or len(points) < 16 or np.geterr()["under"] != "ignore":
+        return None
+    # Source rows end with xyz, while geometry (tips, corners, rings) is xyz only.
+    xyz = np.asarray(points, dtype=float)[:, -3:]
+    if not np.isfinite(xyz).all():
+        return None
+    try:
+        with np.errstate(all="raise"):
+            # Keep each vector-matrix product separate. A single N×3 by 3×3
+            # product can change rounding, and thus clipping and evidence digests.
+            local = _view(state, xyz[:, None, :])[:, 0, :]
+            depth = local[:, 2]
+            if not np.isfinite(local).all() or depth.min() < state["near_km"] or depth.max() > state["far_km"]:
+                return None
+            # _screen expects components first. Only project depths within the clip planes.
+            xy = _screen(state, local.T).T
+            if not np.isfinite(xy).all() or np.max(np.abs(xy)) > state.get("half_span_km", np.inf):
+                return None
+    except FloatingPointError:
+        # Restore the caller's error policy before replaying in original order.
+        return None
+    return xy.tolist(), depth
+
+
 def project(panel, series, default=None):
     state = resolve(panel, series, default)
     bodies = {
@@ -198,25 +224,41 @@ def project(panel, series, default=None):
                 return None, "occluded", float(p[2])
             return _screen(state, p).tolist(), "visible", float(p[2])
 
-        samples = [sample(r[1:]) for r in item["rows"]]
+        def projected_points(points, fallback=sample):
+            batch = _visible_batch(state, points, bodies)
+            return batch[0] if batch is not None else [fallback(p)[0] for p in points]
+
+        batch = _visible_batch(state, item["rows"], bodies)
+        if batch is None:
+            samples = [sample(r[1:]) for r in item["rows"]]
+            points = [s[0] for s in samples]
+            visibility = [s[1] for s in samples]
+            depths = [s[2] for s in samples]
+            visible = sum(p is not None for p in points)
+        else:
+            points, depth = batch
+            visible = len(points)
+            visibility = ["visible"] * visible
+            depths = depth.tolist()
         item.update(
-            projected=[[row[0], xy] for row, (xy, _, _) in zip(item["rows"], samples, strict=True)],
-            visibility=[s[1] for s in samples],
-            depth_km=[s[2] for s in samples],
-            visible=sum(s[0] is not None for s in samples),
+            projected=[[row[0], xy] for row, xy in zip(item["rows"], points, strict=True)],
+            visibility=visibility,
+            depth_km=depths,
+            visible=visible,
         )
         if "segments" in item:
             # Keep the original continuity evidence separate from what can be drawn.
             paths = []
             lookup = {i: j for j, (i, _) in enumerate(item["projected"])}
+            channels = [item[k] for k in ("objects", "groups", "color", "highlight") if k in item]
             for segment in item["segments"]:
                 previous = None
                 for i in segment:
                     j = lookup[i]
-                    if samples[j][0] is None:
+                    if points[j] is None:
                         previous = None
                         continue
-                    key = tuple(item[k][j] for k in ("objects", "groups", "color", "highlight") if k in item)
+                    key = (channels[0][j],) if len(channels) == 1 else tuple(c[j] for c in channels)
                     if previous != key:
                         paths.append([])
                     paths[-1].append(i)
@@ -228,18 +270,18 @@ def project(panel, series, default=None):
         if index in bodies:
             item["silhouette"] = _silhouette(state, *bodies[index])
         if "endpoints" in item:
-            item["tips"] = [sample(p)[0] for p in item["endpoints"]]
+            item["tips"] = projected_points(item["endpoints"])
             if any(
                 tip is None and start is not None
                 for (_, start), tip in zip(item["projected"], item["tips"], strict=True)
             ):
                 raise ValueError("Vector tip clipped or occluded. Change the camera or scale")
         if "vertices" in item:
-            item["corners"] = [sample(p)[0] for p in item["vertices"]]
+            item["corners"] = projected_points(item["vertices"])
             if None in item["corners"]:
                 raise ValueError("Surface clipped or occluded. Change the camera")
         if "rings" in item:
-            item["sections"] = [[sample(p)[0] for p in ring] for ring in item.pop("rings")]
+            item["sections"] = [projected_points(ring) for ring in item.pop("rings")]
             if any(None in line for line in item["sections"]):
                 raise ValueError("Covariance contour clipped or occluded. Change the camera")
     if not any(s["visible"] for s in series):

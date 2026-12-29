@@ -509,6 +509,23 @@ def test_supported_atmospheres_are_explicit_and_finite(model: str, parameters: d
     assert atmosphere.to_dict()["parameters"] == parameters
 
 
+@pytest.mark.parametrize("model", ["harris_priester", "exponential"])
+def test_comparison_validates_effective_case_domains_before_execution(model) -> None:
+    payload = _comparison()
+    base = payload["base_problem"]
+    if model == "harris_priester":
+        base["thresholds"]["reentry_altitude_km"] = 100.0
+        atmosphere = {"model": model, "parameters": {"f107": 150.0}}
+        message = "lower domain limit"
+    else:
+        atmosphere = deepcopy(base["atmosphere"])
+        atmosphere["parameters"]["ceiling_altitude_km"] = 190.0
+        message = "upper domain limit"
+    payload["cases"][1]["atmosphere"] = atmosphere
+    with pytest.raises(OrbitLifetimeError, match=f"high-density.*{message}"):
+        OrbitLifetimeComparisonProblem.from_mapping(payload)
+
+
 def test_model_comparison_preserves_identical_non_atmosphere_inputs() -> None:
     problem = OrbitLifetimeComparisonProblem.from_mapping(_comparison())
     result = compare_orbit_lifetime_models(problem)
@@ -552,6 +569,60 @@ def test_single_and_comparison_artifacts_replay_and_fail_closed(tmp_path: Path) 
 
     with pytest.raises(OrbitLifetimeError, match="authoritative replay"):
         verify_orbit_lifetime_artifacts(single.output_dir)
+
+
+def _short_lifetime_replay(tmp_path: Path, comparison: bool):
+    if comparison:
+        problem = _comparison()
+        problem["base_problem"].update(duration_s=10.0, numeric_backend="python")
+        artifacts = write_orbit_lifetime_comparison_artifacts(compare_orbit_lifetime_models(problem), tmp_path / "pair")
+        verify = verify_orbit_lifetime_comparison_artifacts
+    else:
+        problem = _problem(duration_s=10.0)
+        problem["numeric_backend"] = "python"
+        artifacts = write_orbit_lifetime_artifacts(assess_orbit_lifetime(problem), tmp_path / "single")
+        verify = verify_orbit_lifetime_artifacts
+
+    assert verify(artifacts.output_dir)["status"] == "verified"
+    return artifacts, verify
+
+
+@pytest.mark.parametrize("comparison", [False, True])
+@pytest.mark.parametrize("field", ["path", "bytes"])
+def test_lifetime_replay_requires_exact_artifact_receipts(tmp_path: Path, comparison, field) -> None:
+    artifacts, verify = _short_lifetime_replay(tmp_path, comparison)
+    manifest = json.loads(artifacts.manifest_json.read_bytes())
+    receipt = manifest["artifacts"][0]
+    if field == "path":
+        receipt["path"] = " " + receipt["path"]
+    else:
+        receipt["bytes"] = float(receipt["bytes"])
+    artifacts.manifest_json.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+    with pytest.raises(OrbitLifetimeError, match="invalid artifact path|artifact receipt bytes"):
+        verify(artifacts.output_dir)
+
+
+@pytest.mark.parametrize("comparison", [False, True])
+@pytest.mark.parametrize("change", ["whitespace", "numeric_type"])
+def test_lifetime_replay_requires_canonical_summary_bytes(tmp_path: Path, comparison, change) -> None:
+    artifacts, verify = _short_lifetime_replay(tmp_path, comparison)
+    original = artifacts.summary_json.read_bytes()
+    summary = json.loads(original)
+    if change == "whitespace":
+        rewritten = original + b" "
+    else:
+        result = summary["cases"][0]["result"] if comparison else summary
+        result["resource_use"]["integration_steps"] = 1.0
+        rewritten = (json.dumps(summary, indent=2, sort_keys=True) + "\n").encode()
+    assert rewritten != original
+    assert json.loads(rewritten) == json.loads(original)
+    artifacts.summary_json.write_bytes(rewritten)
+    manifest = json.loads(artifacts.manifest_json.read_bytes())
+    receipt = next(row for row in manifest["artifacts"] if row["path"] == artifacts.summary_json.name)
+    receipt.update(bytes=len(rewritten), sha256=hashlib.sha256(rewritten).hexdigest())
+    artifacts.manifest_json.write_bytes((json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode())
+    with pytest.raises(OrbitLifetimeError, match="canonical JSON|summary differs from authoritative replay"):
+        verify(artifacts.output_dir)
 
 
 def test_contract_rejects_unknown_nonfinite_and_unbounded_inputs() -> None:
@@ -631,3 +702,13 @@ def test_cli_analyze_compare_replay_validation_and_error_paths(tmp_path: Path, c
     problem_path.write_text(json.dumps(invalid), encoding="utf-8")
     assert lifetime_main(["validate", str(problem_path)]) == 2
     assert json.loads(capsys.readouterr().out)["status"] == "error"
+
+
+def test_lifetime_weather_serialization_detaches_geomagnetic_history():
+    atmosphere = LifetimeAtmosphere("nrlmsise00", {"ap_a": [4.0] * 7, "ap": 4, "f107": 150, "f107a": 150})
+    exported = atmosphere.to_dict()
+    exported["parameters"]["ap_a"][0] = -1.0
+    assert atmosphere.parameters["ap_a"] == [4.0] * 7
+    repeated = atmosphere.to_dict()
+    assert repeated["parameters"]["ap_a"] == [4.0] * 7
+    assert LifetimeAtmosphere.from_mapping(repeated) == atmosphere

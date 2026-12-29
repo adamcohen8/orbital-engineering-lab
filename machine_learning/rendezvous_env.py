@@ -206,7 +206,17 @@ class RLRendezvousEnv:
             axis_eci = c_bn.T @ _unit(BASIC_CHEMICAL_BOTTOM_Z.mount.thrust_direction_body)
             thrust_cmd = -max_accel * axis_eci
 
-        cmd_chaser = Command(thrust_eci_km_s2=thrust_cmd, torque_body_nm=torque_cmd, mode_flags={"mode": "rl"})
+        # The actuator computes propellant use from current mass. Dynamics
+        # needs the dry mass to cut thrust off partway through the last burn.
+        cmd_chaser = Command(
+            thrust_eci_km_s2=thrust_cmd,
+            torque_body_nm=torque_cmd,
+            mode_flags={
+                "mode": "rl",
+                "current_mass_kg": float(self.chaser.truth.mass_kg),
+                "min_mass_kg": float(self._dry_mass),
+            },
+        )
         cmd_chief = Command.zero()
         app_chaser = self.chaser.actuator.apply(cmd_chaser, self.chaser.limits, dt_s)
         app_chief = self.chief.actuator.apply(cmd_chief, self.chief.limits, dt_s)

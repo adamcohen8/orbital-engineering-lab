@@ -1,12 +1,12 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import acos, asin, cos, degrees, exp, hypot, log, pi, radians, sin, sqrt
+from math import acos, asin, cos, degrees, exp, hypot, log, pi, radians, sin, sqrt, ulp
 
 import numpy as np
 
 from sim.dynamics.orbit.atmosphere import density_ussa1976
-from sim.dynamics.orbit.elements import coe_to_rv_eci
+from sim.dynamics.orbit.elements import _escape_energy_roundoff, coe_to_rv_eci
 from sim.dynamics.orbit.environment import EARTH_J2, EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 
 STANDARD_GRAVITY_M_S2 = 9.80665
@@ -70,7 +70,9 @@ def _tuple3(values: np.ndarray) -> tuple[float, float, float]:
     return (float(array[0]), float(array[1]), float(array[2]))
 
 
-def _require_finite_vector(values: np.ndarray, name: str) -> np.ndarray:
+def _require_finite_vector(values: tuple[float, float, float], name: str) -> np.ndarray:
+    if any(isinstance(value, (bool, np.bool_)) for value in values):
+        raise ValueError(f"{name} must contain finite values.")
     array = np.array(values, dtype=float).reshape(3)
     if not np.all(np.isfinite(array)):
         raise ValueError(f"{name} must contain finite values.")
@@ -650,8 +652,8 @@ def rv_to_robust_elements(
 ) -> RVToElementsResult:
     mu = _positive(mu_km3_s2, "mu_km3_s2")
     body_radius = _positive(body_radius_km, "body_radius_km")
-    r = _require_finite_vector(np.array([rx_km, ry_km, rz_km], dtype=float), "position vector")
-    v = _require_finite_vector(np.array([vx_km_s, vy_km_s, vz_km_s], dtype=float), "velocity vector")
+    r = _require_finite_vector((rx_km, ry_km, rz_km), "position vector")
+    v = _require_finite_vector((vx_km_s, vy_km_s, vz_km_s), "velocity vector")
     radius = _positive(float(np.linalg.norm(r)), "position norm")
     speed = float(np.linalg.norm(v))
 
@@ -663,12 +665,15 @@ def rv_to_robust_elements(
     n_norm = float(np.linalg.norm(n_vec))
     e_vec = (np.cross(v, h_vec) / mu) - (r / radius)
     eccentricity = float(np.linalg.norm(e_vec))
-    energy = 0.5 * speed * speed - mu / radius
+    gravity_term = mu / radius
+    energy = 0.5 * speed * speed - gravity_term
     p = h_norm * h_norm / mu
 
     # Eccentricity can round to one even when specific energy clearly
     # distinguishes a bound orbit from an escape trajectory.
-    energy_tolerance = ENERGY_PARABOLIC_TOL * min(1.0, mu / radius)
+    energy_tolerance = max(
+        ENERGY_PARABOLIC_TOL * min(1.0, gravity_term), _escape_energy_roundoff(gravity_term)
+    )
     semi_major_axis = None if abs(energy) <= energy_tolerance else -mu / (2.0 * energy)
     if semi_major_axis is None:
         orbit_type = "parabolic"
@@ -784,6 +789,9 @@ def _coe_to_rv_result(
     mu_km3_s2: float,
     body_radius_km: float,
 ) -> COEToRVResult:
+    elements_input = (semi_major_axis_km, eccentricity, inclination_deg, raan_deg, argp_deg, true_anomaly_deg)
+    if any(isinstance(value, (bool, np.bool_)) for value in elements_input):
+        raise ValueError("COE values must be finite numbers.")
     r_eci_km, v_eci_km_s = coe_to_rv_eci(
         a_km=semi_major_axis_km,
         ecc=eccentricity,
@@ -1105,8 +1113,12 @@ def hohmann_rendezvous_wait_time(
         body_radius_km=body_radius_km,
     )
     current_phase = _wrap_signed_degrees(_finite(current_phase_angle_deg, "current_phase_angle_deg"))
+    # Wrapping equivalent signed and unsigned phases can leave a few
+    # roundoff bits. A tiny negative residual would cost a full synodic cycle.
     if abs(phase.relative_phase_rate_deg_s) <= 1.0e-15:
         wait_time = None
+    elif abs(_wrap_signed_degrees(phase.required_phase_angle_deg - current_phase)) <= 2.0 * ulp(360.0):
+        wait_time = 0.0
     elif phase.relative_phase_rate_deg_s > 0.0:
         delta = (phase.required_phase_angle_deg - current_phase) % 360.0
         wait_time = delta / phase.relative_phase_rate_deg_s
@@ -1560,7 +1572,7 @@ def phasing_drift_from_altitude_change(
     body_radius_km: float = EARTH_RADIUS_KM,
 ) -> PhasingDriftResult:
     reference_altitude = _nonnegative(reference_altitude_km, "reference_altitude_km")
-    altitude_change = float(phasing_altitude_change_km)
+    altitude_change = _finite(phasing_altitude_change_km, "phasing_altitude_change_km")
     phasing_altitude = reference_altitude + altitude_change
     if phasing_altitude < 0.0:
         raise ValueError("phasing altitude must be non-negative.")
@@ -1594,9 +1606,7 @@ def mission_recovery_from_intrack_impulse(
     standard_gravity_m_s2: float = STANDARD_GRAVITY_M_S2,
 ) -> MissionRecoveryIntrackImpulseResult:
     altitude = _nonnegative(reference_altitude_km, "reference_altitude_km")
-    disturbance = float(disturbance_delta_v_m_s)
-    if not np.isfinite(disturbance):
-        raise ValueError("disturbance_delta_v_m_s must be finite.")
+    disturbance = _finite(disturbance_delta_v_m_s, "disturbance_delta_v_m_s")
     mass = _positive(spacecraft_mass_kg, "spacecraft_mass_kg")
     isp = _positive(isp_s, "isp_s")
     tolerance = _nonnegative(slot_tolerance_deg, "slot_tolerance_deg")
@@ -1609,8 +1619,9 @@ def mission_recovery_from_intrack_impulse(
     if disturbed_speed <= 0.0:
         raise ValueError("disturbance_delta_v_m_s makes the disturbed orbital speed non-positive.")
 
-    energy = 0.5 * disturbed_speed * disturbed_speed - float(mu_km3_s2) / r0
-    if energy >= -ENERGY_PARABOLIC_TOL:
+    gravity_term = float(mu_km3_s2) / r0
+    energy = 0.5 * disturbed_speed * disturbed_speed - gravity_term
+    if energy >= -max(ENERGY_PARABOLIC_TOL, _escape_energy_roundoff(gravity_term)):
         raise ValueError("disturbance_delta_v_m_s creates a parabolic or escaping trajectory.")
     disturbed_a = -float(mu_km3_s2) / (2.0 * energy)
     if disturbed_a <= 0.0:
@@ -1656,7 +1667,9 @@ def mission_recovery_from_intrack_impulse(
     found_error: float | None = None
     for orbit_count in range(1, max_orbits + 1):
         reference_phase = degrees(n_ref * disturbed_period * orbit_count)
-        phase_error = abs(_wrap_signed_degrees(reference_phase))
+        # Without an impulse the two periods are identical. Roundoff in
+        # the reconstructed period must not fail a zero-tolerance check.
+        phase_error = 0.0 if disturbance == 0.0 else abs(_wrap_signed_degrees(reference_phase))
         if phase_error < best_error:
             best_error = phase_error
             best_orbits = orbit_count
@@ -1740,7 +1753,10 @@ def rocket_equation_mass_ratio(
     delta_v = _nonnegative(delta_v_m_s, "delta_v_m_s")
     isp = _positive(isp_s, "isp_s")
     standard_gravity = _positive(standard_gravity_m_s2, "standard_gravity_m_s2")
-    ratio = exp(delta_v / (isp * standard_gravity))
+    try:
+        ratio = _finite(exp(delta_v / (isp * standard_gravity)), "mass ratio")
+    except (OverflowError, ZeroDivisionError) as exc:
+        raise ValueError("The requested mass ratio exceeds the supported numeric range.") from exc
     return RocketEquationMassRatioResult(
         isp_s=isp,
         delta_v_m_s=delta_v,

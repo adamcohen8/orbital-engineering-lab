@@ -8,9 +8,14 @@ import math
 import numpy as np
 from scipy.optimize import minimize
 
-from sim.pro_conjunction.assessment import assess, evaluate
+from sim.numeric_backend import normalize_numeric_backend
+from sim.pro_conjunction.assessment import _burn_search_evaluator, _require_backends, assess, evaluate
 from sim.pro_conjunction.contracts import closed, covariance, digest, number, validate_problem
 from sim.pro_features import FEATURE_SCALE_ANALYTICS, FEATURE_TRAJECTORY_OPTIMIZATION, require_pro_feature
+
+_DEFAULT_EVALUATE = evaluate
+# Bound retained histories including both sides of each covariance knot.
+_MAX_RETAINED_SAMPLES = 8192
 
 
 def validate_trade(value, duration):
@@ -70,19 +75,45 @@ def margins(result, trade):
     return values
 
 
-def optimize(problem, trade):
+def optimize(problem, trade, *, numeric_backend="rust", probability_numeric_backend="rust"):
     require_pro_feature(FEATURE_SCALE_ANALYTICS)
     require_pro_feature(FEATURE_TRAJECTORY_OPTIMIZATION)
+    numeric_backend = normalize_numeric_backend(
+        numeric_backend,
+        field_name="numeric_backend",
+        error_message="numeric_backend must be python or rust.",
+    )
+    probability_numeric_backend = normalize_numeric_backend(
+        probability_numeric_backend,
+        field_name="probability_numeric_backend",
+        error_message="probability_numeric_backend must be python or rust.",
+    )
     p = validate_problem(problem)
     t = validate_trade(trade, p["duration_s"])
     if t["max_evaluations"] * len(p["objects"]) * math.ceil(p["duration_s"] / p["step_s"]) > 200000:
         raise ValueError("optimization exceeds 200000 covariance object-step search budget")
     if t["acceptance_probability"] == "nonlinear_upper" and "monte_carlo" not in p:
         raise ValueError("nonlinear acceptance requires an explicit Monte Carlo contract")
+    # Missing native capabilities invalidate every trial. Fail before SLSQP
+    # can turn an admission error into a spent search budget.
+    _require_backends(numeric_backend, probability_numeric_backend)
     bounds = np.array([t["burn_time_bounds_s"], *t["delta_v_bounds_m_s"]], dtype=float)
     lo, width = bounds[:, 0], bounds[:, 1] - bounds[:, 0]
     rng = np.random.default_rng(t["seed"])
     ledger, attempts, cache, candidates = [], [], {}, []
+
+    # A common coast can include a final short interval from floating-point
+    # epoch accumulation. Allow one additional knot for the primary burn.
+    samples = len(p["objects"]) * (math.ceil(p["duration_s"] / p["step_s"]) + 2) + 1
+    search_evaluate = evaluate
+    # Repeating the integrations can be observable under a custom NumPy
+    # floating-point policy (e.g. an underflow warning per covariance step).
+    if (
+        evaluate is _DEFAULT_EVALUATE
+        and samples <= _MAX_RETAINED_SAMPLES
+        and np.geterr() == {"divide": "warn", "over": "warn", "under": "ignore", "invalid": "warn"}
+    ):
+        search_evaluate = _burn_search_evaluator()
 
     def materialize(z):
         x = lo + np.asarray(z) * width
@@ -106,7 +137,11 @@ def optimize(problem, trade):
         magnitude = float(np.linalg.norm(trial["burn"]["delta_v_m_s"]))
         row = {"decision": list(key), "burn": trial["burn"], "delta_v_m_s": magnitude}
         try:
-            result = evaluate(trial)
+            result = search_evaluate(
+                trial,
+                numeric_backend=numeric_backend,
+                probability_numeric_backend=probability_numeric_backend,
+            )
             residuals = margins(result, t) + [1 - magnitude / t["max_delta_v_m_s"]]
             row.update(status="evaluated", margins=residuals)
         except (ValueError, RuntimeError) as exc:
@@ -144,6 +179,7 @@ def optimize(problem, trade):
         except RuntimeError as exc:
             attempts.append({"start": start, "status": "budget_exhausted", "message": str(exc)})
             break
+    search_evaluate = evaluate  # Retire all shared histories before independent verification.
     # Also retain feasible evaluated points if a solver stopped for another reason.
     for row in ledger:
         if row["status"] == "evaluated" and min(row["margins"]) >= 0:
@@ -157,7 +193,11 @@ def optimize(problem, trade):
         trial = materialize(z)
         if "monte_carlo" in p:
             trial["monte_carlo"] = p["monte_carlo"]
-        packet = assess(trial)  # Fresh independent histories, covariance and complete declared rescreen.
+        packet = assess(
+            trial,
+            numeric_backend=numeric_backend,
+            probability_numeric_backend=probability_numeric_backend,
+        )  # Fresh independent histories, covariance and complete declared rescreen.
         feasible = min(margins(packet["candidate"], t)) >= 0 and magnitude <= t["max_delta_v_m_s"]
         if t["acceptance_probability"] == "nonlinear_upper":
             feasible = feasible and all(

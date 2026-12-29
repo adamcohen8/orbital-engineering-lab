@@ -79,6 +79,22 @@ def test_invalid_or_uncovered_utc_epochs_fail_closed() -> None:
         epoch_julian_date(parse_epoch("2016-12-31T23:59:60", "UTC"), "UTC")
 
 
+@pytest.mark.parametrize(
+    ("text", "source", "target"),
+    [
+        ("9999-366T00:00:00", "UTC", "TAI"),
+        ("9999-12-31T23:59:60", "UTC", "TAI"),
+        ("9999-12-31T23:59:59", "TAI", "TT"),
+        ("0001-01-01T00:00:00", "TT", "TAI"),
+    ],
+)
+def test_calendar_overflow_uses_frame_time_errors(text, source, target, capsys) -> None:
+    with pytest.raises(FrameTimeError):
+        format_epoch(parse_epoch(text, source), target)
+    assert main(["convert-epoch", text, "--from-scale", source, "--to-scale", target, "--json"]) == 2
+    assert "frame/time command failed" in capsys.readouterr().err
+
+
 def test_utc_tai_tt_and_sampled_ut1_conversion_round_trip() -> None:
     utc = parse_epoch("2024-01-01T00:00:00.125", "UTC")
     tai = parse_epoch(format_epoch(utc, "TAI"), "TAI")
@@ -157,6 +173,71 @@ def test_gcrf_is_named_and_not_silently_equated_to_eme2000() -> None:
 
     assert not np.array_equal(matrix, np.eye(6))
     np.testing.assert_allclose(matrix.T @ matrix, np.eye(6), rtol=0.0, atol=4.0e-16)
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+@pytest.mark.parametrize("value", [np.nan, np.inf, -np.inf])
+def test_gcrf_state_rejects_nonfinite_vector_components(index, value):
+    good = np.ones(3)
+    bad = good.copy()
+    bad[index] = value
+    with pytest.raises(FrameTimeError, match="position_km must contain three finite values"):
+        transform_cartesian_state(bad, good, "GCRF", "ITRF", context=_context())
+    with pytest.raises(FrameTimeError, match="velocity_km_s must contain three finite values"):
+        transform_cartesian_state(good, bad, "GCRF", "ITRF", context=_context())
+
+
+@np.errstate(under="ignore")
+def test_gcrf_itrf_reuses_only_matching_split_clocks_and_poles(monkeypatch):
+    from dataclasses import replace
+
+    from sim.dynamics.orbit import frame_time as owner
+
+    context = _context("2024-01-03T10:15:20.123456")
+    cache = owner._cached_gcrf_to_itrf_matrix
+    cache.cache_clear()
+    try:
+        def evaluate(ctx):
+            return state_transform_matrix("GCRF", "ITRF", context=ctx)
+
+        expected = evaluate(context)
+        saved = expected.tobytes()
+        expected.fill(0.0)
+        repeated = evaluate(context)
+        assert repeated.flags.owndata and repeated.flags.writeable
+        assert repeated.tobytes() == saved
+        assert (cache.cache_info().misses, cache.cache_info().hits) == (1, 1)
+
+        with np.errstate(under="warn"):
+            assert evaluate(context).tobytes() == saved
+        assert (cache.cache_info().misses, cache.cache_info().hits) == (1, 1)
+
+        variants = [replace(context, epoch=parse_epoch("2024-01-03T10:15:20.123457", "UTC"))]
+        for name in ("dut1_s", "xp_arcsec", "yp_arcsec", "dx_mas", "dy_mas"):
+            changed = replace(context.earth_orientation, **{name: 0.125})
+            variants.append(replace(context, earth_orientation=changed))
+        matrices = [evaluate(ctx) for ctx in variants]
+        assert cache.cache_info().misses == 1 + len(variants)
+        assert all(matrix.tobytes() != saved for matrix in matrices)
+
+        signed = replace(context.earth_orientation, dx_mas=-0.0)
+        evaluate(replace(context, earth_orientation=signed))
+        assert cache.cache_info().misses == 2 + len(variants)
+
+        # A patched ERFA function must remain observable even after a hit.
+        original = erfa.xys06a
+        calls = []
+
+        def traced(*args):
+            calls.append(args)
+            return original(*args)
+
+        monkeypatch.setattr(erfa, "xys06a", traced)
+        for ctx, matrix in zip([context, *variants], [repeated, *matrices], strict=True):
+            assert evaluate(ctx).tobytes() == matrix.tobytes()
+        assert len(calls) == 3 * (len(variants) + 1)
+    finally:
+        cache.cache_clear()
 
 
 def test_gcrf_itrf_state_and_covariance_round_trip() -> None:
@@ -289,6 +370,32 @@ def test_covariance_validation_rejects_asymmetry_and_negative_variance() -> None
         transform_covariance(tiny_negative, "EME2000", "TEME", context=_context())
 
 
+@pytest.mark.parametrize("defect", ["correlation", "joint", "asymmetric", "zero_variance"])
+def test_frame_transform_rejects_invalid_mixed_unit_covariance(defect):
+    matrix = np.diag([100.0] * 3 + [1e-12] * 3)
+    if defect == "correlation":
+        matrix[3, 4] = matrix[4, 3] = 2e-12
+    elif defect == "joint":
+        # Every pair is plausible, but the sum of the velocities has negative variance.
+        matrix[3:, 3:] = -0.75e-12
+        np.fill_diagonal(matrix[3:, 3:], 1e-12)
+    elif defect == "asymmetric":
+        matrix[3, 4] = 0.5e-12
+    else:
+        matrix[3, 3] = 0.0
+        matrix[3, 4] = matrix[4, 3] = 0.5e-12
+    with pytest.raises(FrameTimeError, match="Covariance"):
+        transform_covariance(matrix, "EME2000", "TEME", context=_context())
+
+
+def test_frame_transform_preserves_valid_rank_one_mixed_unit_covariance():
+    direction = np.array([10.0, 0.0, 0.0, -1e-6, 1e-6, 0.0])
+    context = _context()
+    transformed = transform_covariance(np.outer(direction, direction), "EME2000", "TEME", context=context)
+    mapped = state_transform_matrix("EME2000", "TEME", context=context) @ direction
+    np.testing.assert_allclose(transformed, np.outer(mapped, mapped), atol=0.0, rtol=2e-14)
+
+
 def test_itrf_transform_receipt_binds_time_and_eop_provenance() -> None:
     receipt = frame_transform_receipt("EME2000", "ITRF", context=_context())
 
@@ -348,6 +455,15 @@ def test_finals2000a_uses_rapid_offsets_when_final_offsets_are_missing(
     assert second_record.dx_mas == pytest.approx(0.306)
     assert second_record.dy_mas == pytest.approx(-0.093)
     assert second_record.quality == "observed-rapid"
+
+
+@pytest.mark.parametrize("index", [16, 57, 95])
+def test_finals2000a_rejects_unidentified_rapid_quality(tmp_path: Path, index: int) -> None:
+    first, second, *_ = FINALS2000A_EXCERPT.read_text(encoding="utf-8").splitlines()[2:]
+    source = tmp_path / "finals2000A.all"
+    source.write_text(f"{first[:index]}?{first[index + 1:134]}\n{second}\n", encoding="utf-8")
+    with pytest.raises(EopError, match="quality flag"):
+        load_iers_eop(source)
 
 
 def test_finals2000a_placeholders_do_not_extend_coverage(tmp_path: Path) -> None:

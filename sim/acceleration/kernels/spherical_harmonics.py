@@ -44,14 +44,9 @@ def normalized_spherical_harmonic_accel_eci_kernel(
     distance = math.sqrt(distance_squared)
     xy_radius_squared = x_bf * x_bf + y_bf * y_bf
     xy_radius = math.sqrt(xy_radius_squared)
-    # Avoid losing the transverse component to asin roundoff near a pole.
-    if xy_radius_squared < 1.0e-8 * distance_squared:
-        sin_latitude = z_bf / distance
-        cos_latitude = xy_radius / distance
-    else:
-        latitude_gc = math.asin(z_bf / distance)
-        sin_latitude = math.sin(latitude_gc)
-        cos_latitude = math.cos(latitude_gc)
+    # Preserve the transverse component used by the longitude gradient.
+    sin_latitude = z_bf / distance
+    cos_latitude = xy_radius / distance
 
     # Every triangular entry consumed below is overwritten.  ``empty`` avoids
     # clearing the unused upper-right rectangle on every force evaluation.

@@ -1,6 +1,6 @@
 scenario_name: game_training_rpo_arcade_pursuit
-scenario_description: Arcade RPO pursuit mode where each cleared round restarts level
-  9 with a new random target evasion direction.
+scenario_description: Pursue a retreating target from a new starting position
+  after each cleared round.
 metadata:
   owner: codex
   notes: Run with `python run_game.py sim/game/configs/game_training_rpo_arcade_pursuit.yaml
@@ -93,11 +93,11 @@ metadata:
     training:
       enabled: true
       scenario_id: rpo_arcade_pursuit
-      learning_goal: Clear as many pursuit rounds as possible against targets that
-        choose a different fixed evasion burn direction each round.
+      learning_goal: Clear as many rounds as possible against a target that adjusts
+        its retreat as your relative position and speed change.
       player_brief: Chase the target to within 100 m. Each successful round resets
-        your fuel, gives the target a new random evasion direction, tightens the target
-        range by 5 m down to a 5 m minimum, and adds 1000 seconds per unused m/s of
+        your fuel, tightens the target range by 5 m down to a 5 m minimum, and
+        adds 1000 seconds per unused m/s of
         chaser delta-v to your remaining clock. Every fifth boss round also adds a
         flat 5000 second bonus. Boss target eccentricity starts at 0.05 and increases
         by 0.05 each boss round up to 0.20. Round 1 starts from the level 11 setup;
@@ -112,7 +112,7 @@ metadata:
       - Keep clearing rounds until you run out of time or chaser delta-v.
       instructor_notes:
       - This is an arcade variant of level 11.
-      - Each round uses one random fixed target burn direction.
+      - The target uses onboard passive retreat guidance in every round.
       - The pursuit goal tightens by 5 m each round and floors at 5 m.
       - Every fifth round changes the target orbit to an elliptical boss setup, raises
         boss eccentricity by 0.05 up to 0.20, randomizes target true anomaly, switches

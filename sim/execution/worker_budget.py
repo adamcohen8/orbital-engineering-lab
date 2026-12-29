@@ -64,6 +64,28 @@ def worker_budget_value(name: str) -> str | None:
     return os.environ.get(name)
 
 
+def object_worker_limit(
+    object_parallelism: dict, active_objects: int, profile_cap: int | None, *, cpu_count,
+) -> tuple[int, int | None]:
+    """Shared upper bound before the runtime checks eligibility and startup cost."""
+    workers = int(object_parallelism.get("workers", 0) or 0)
+    if workers <= 0:
+        reserve_workers = int(object_parallelism.get("reserve_workers", 1) or 0)
+        workers = max(1, int(cpu_count() or 1) - max(0, reserve_workers))
+    max_workers = int(object_parallelism.get("max_workers", 0) or 0)
+    if max_workers > 0:
+        workers = min(workers, max_workers)
+    workers = max(1, min(workers, active_objects))
+    if profile_cap is not None:
+        workers = max(1, min(workers, int(profile_cap)))
+    hierarchical_object_budget: int | None = None
+    raw_hierarchical_budget = worker_budget_value(OBJECT_WORKER_BUDGET_ENV)
+    if raw_hierarchical_budget not in (None, ""):
+        hierarchical_object_budget = max(int(raw_hierarchical_budget), 0)
+        workers = min(workers, hierarchical_object_budget) if hierarchical_object_budget > 0 else 1
+    return workers, hierarchical_object_budget
+
+
 @contextmanager
 def worker_budget_context(
     *, object_workers_per_run: int, campaign_workers: int, total_process_budget: int,
@@ -99,6 +121,7 @@ __all__ = [
     "current_thread_campaign_runtime_scope",
     "current_worker_budget",
     "thread_campaign_runtime_scope",
+    "object_worker_limit",
     "worker_budget_context",
     "worker_budget_value",
 ]

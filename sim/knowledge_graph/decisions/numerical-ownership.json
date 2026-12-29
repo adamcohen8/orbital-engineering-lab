@@ -1,0 +1,37 @@
+{
+  "id": "decision:numerical-ownership-v1",
+  "revision": 1,
+  "state": "active",
+  "scope": "OEL numerical implementation",
+  "effective_from": "1.9.0",
+  "owner": "OEL engineering maintainers",
+  "supersedes": [],
+  "facts": {
+    "primary_numerical_language": "Rust",
+    "python_numeric_role": [
+      "orchestration",
+      "Rust bindings",
+      "independent references",
+      "editable flight software templates"
+    ],
+    "new_shared_engine_calculations_require_rust_owner": true,
+    "runtime_backend_claim_requires_stage_evidence": true
+  },
+  "aliases": [
+    "rust first",
+    "rust primary",
+    "native numerical owner",
+    "python reference implementation",
+    "flight software template"
+  ],
+  "summary": "Rust is the primary implementation for shared OEL engineering calculations. Python remains the orchestration, binding, independent-reference and editable flight-software-template layer. A declared route does not establish actual dispatch without matching stage evidence.",
+  "sources": [
+    "AGENTS.md",
+    "docs/runtime-architecture.md",
+    "sim/numeric_capabilities.py"
+  ],
+  "rules": [
+    "KG004",
+    "KG005"
+  ]
+}

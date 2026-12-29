@@ -47,7 +47,7 @@ def _plot_reentry_series(
                 finite &= active_mask
         if not bool(np.any(finite)):
             continue
-        ax.plot(t_s[:n][finite], y[finite], linewidth=1.25, label=oid)
+        ax.plot(t_s[:n], np.where(finite, y, np.nan), linewidth=1.25, label=oid)
         plotted = True
     ax.set_ylabel(ylabel)
     ax.grid(True, alpha=0.3)
@@ -107,7 +107,7 @@ def plot_reentry_summary(
         t_s=t,
         reentry_metrics_by_object=metrics,
         metric_key="g_load",
-        ylabel="drag decel (g)",
+        ylabel="aerodynamic load (g)",
     )
     _plot_reentry_series(
         ax_heat,
@@ -210,6 +210,7 @@ def plot_reentry_thermal(
         metric_key="heat_load_j_m2",
         ylabel="heat load (MJ/m^2)",
         scale=1.0e-6,
+        active_only=False,
     )
     axes[1].set_xlabel("time (s)")
     fig.suptitle("Atmospheric Re-Entry Thermal Loads")
@@ -341,7 +342,9 @@ def plot_atmospheric_pass(
         n = min(lift.size, active.size, t.size)
         finite = np.isfinite(lift[:n]) & (active[:n] > 0.5) if n > 0 else np.zeros(0, dtype=bool)
         if bool(np.any(finite)):
-            ax_aero.plot(t[:n][finite], lift[:n][finite], linestyle="--", linewidth=1.25, label=f"{oid} lift")
+            ax_aero.plot(
+                t[:n], np.where(finite, lift[:n], np.nan), linestyle="--", linewidth=1.25, label=f"{oid} lift"
+            )
     handles, _ = ax_aero.get_legend_handles_labels()
     if handles:
         ax_aero.legend(loc="best")

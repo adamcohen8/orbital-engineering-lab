@@ -160,10 +160,10 @@ class NativeModel:
 
             k = self.index[self.feedback["origin_s"]]
             x = history[k]
-            rel = eci_relative_to_ric_rect(x[6:], x[:6], numeric_backend="python")
+            rel = eci_relative_to_ric_rect(x[6:], x[:6])
             trajectory = simulate_feedback(rel, self.times[k:], **self.feedback)
             for row, state_ric in zip(history[k:], trajectory, strict=True):
-                row[6:] = ric_rect_state_to_eci(state_ric, row[:3], row[3:6], numeric_backend="python")
+                row[6:] = ric_rect_state_to_eci(state_ric, row[:3], row[3:6])
         return history
 
     def predict(self, state, rows):

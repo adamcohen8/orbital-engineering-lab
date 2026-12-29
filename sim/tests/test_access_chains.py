@@ -23,6 +23,28 @@ def _window(index, start, end, *, disposition="provider_refined"):
     }
 
 
+def test_access_chain_blank_object_selector_preserves_station_exclusion():
+    link = Link.from_scenario({
+        "tx_object_id": "sat", "rx_object_id": "  ", "rx_ground_station_id": "site",
+        "tx_terminal": {"terminal_id": "sat.tx"}, "rx_terminal": {"terminal_id": "site.rx"},
+        "data_rate_bps": 1,
+    })
+    catalog = {"downlink": link}
+    chain = parse_chain({
+        "analysis_id": "service", "service_rate_bps": 1,
+        "paths": [{"path_id": "direct", "links": ["downlink"]}],
+    }, catalog, {})
+    data = {"downlink": {
+        "windows": [_window(0, 0, 60)],
+        "samples": [{"time_s": t, "available": True, "margin_db": 1} for t in (0, 60)],
+        "input_evidence_sha256": "fixture", "semantic_sha256": "fixture",
+    }}
+    result = evaluate_chain(chain, catalog, data, exclude_ground_stations=["site"])
+    assert result["summary"]["lost_service_duration_s"] == 60
+    assert result["service_windows"] == []
+    assert result["ranked_samples"] == []
+
+
 def test_access_chains_known_answer():
     imager, a, b = [("spacecraft", key) for key in ("imager", "a", "b")]
     denver, boulder = [("fixed_wgs84_site", key) for key in ("denver", "boulder")]
@@ -208,3 +230,115 @@ def test_access_chain_review_store_binds_each_alternate_path(tmp_path):
         assert {tuple(value) for value in path_participants.values()} == {
             ("satellite_a", "satellite_b"), ("satellite_a", "satellite_c"),
         }
+
+
+def test_access_chain_replay_rejects_mismatched_link_identity(tmp_path):
+    example = Path(__file__).resolve().parents[2] / "examples/configs/public_access_chains.yaml"
+    config = yaml.safe_load(example.read_text())
+    config["outputs"]["output_dir"] = str(tmp_path / "scenario")
+    section = config["outputs"]["orbital_analysis"]
+    spec = section.pop("access_chains")[0]
+    spec.pop("sensor_gate")
+    section["directed_links"][0]["link_id"] = "physical_link"
+    SimulationSession.from_config(SimulationConfig.from_dict(config)).run()
+    db = tmp_path / "scenario" / "review" / "run.sqlite"
+    evaluate_completed_run(db, spec)
+    with sqlite3.connect(db) as connection:
+        summary_json, = connection.execute(
+            "SELECT summary_json FROM link_summary WHERE analysis_id = 'imager_to_relay_a'"
+        ).fetchone()
+        for field in ("tx_terminal_id", "rx_terminal_id", "rx_asset_id", "link_id"):
+            summary = json.loads(summary_json)
+            if field == "link_id":
+                summary[field] = "other_link"
+            else:
+                summary["direction"][field] = "other"
+            connection.execute(
+                "UPDATE link_summary SET summary_json = ? WHERE analysis_id = 'imager_to_relay_a'",
+                (json.dumps(summary),),
+            )
+            connection.commit()
+            with pytest.raises(ValueError, match="link identity"):
+                evaluate_completed_run(db, spec)
+
+
+def _shared_access_legs():
+    source, relay = ("spacecraft", "src"), ("spacecraft", "relay")
+    catalog = {
+        "sr": Link(source, relay, 1.0, "relay.rx", "src.tx"),
+        "re": Link(relay, ("fixed_wgs84_site", "east"), 1.0, "east.rx", "relay.tx"),
+        "rw": Link(relay, ("fixed_wgs84_site", "west"), 1.0, "west.rx", "relay.tx"),
+    }
+    chain = parse_chain({
+        "analysis_id": "downlink", "service_rate_bps": 1.0, "simultaneous_relays": ["relay"],
+        "paths": [{"path_id": "west", "links": ["sr", "rw"]},
+                  {"path_id": "east", "links": ["sr", "re"]}],
+    }, catalog, {})
+    return chain, catalog
+
+
+def test_shared_access_legs_preserve_rank_order_and_sample_errors():
+    chain, catalog = _shared_access_legs()
+    flags = {"sr": [False, True, True], "re": [0, 0, 1], "rw": [True, True, True]}
+    starts = {"sr": 30, "re": 60, "rw": 0}
+    data = {
+        key: {
+            "samples": [{"time_s": i * 30, "available": flag, "margin_db": 3.0}
+                        for i, flag in enumerate(values)],
+            "windows": [_window(0, starts[key], 60)],
+            "input_evidence_sha256": key, "semantic_sha256": key,
+        }
+        for key, values in flags.items()
+    }
+    # A zero-duration last interval still contributes a sample. Ties use ID.
+    data["re"]["samples"][1]["margin_db"] = None
+    expected = [
+        {"time_s": 30, "path_id": "west", "weakest_leg_margin_db": 3.0},
+        {"time_s": 60, "path_id": "east", "weakest_leg_margin_db": 3.0},
+    ]
+    assert evaluate_chain(chain, catalog, data)["ranked_samples"] == expected
+    assert evaluate_chain(chain, catalog, data, exclude_ground_stations=["west"])["ranked_samples"] == expected[1:]
+
+    data["sr"]["samples"][0]["available"] = True
+    assert evaluate_chain(chain, catalog, data)["ranked_samples"][0]["time_s"] == 0
+    data["sr"]["samples"][0]["available"] = False
+
+    # Malformed rows retain scalar short-circuit behavior and error precedence.
+    del data["re"]["samples"][0]["available"]
+    assert evaluate_chain(chain, catalog, data)["ranked_samples"] == expected
+    data["sr"]["samples"][0]["available"] = True
+    with pytest.raises(KeyError, match="available"):
+        evaluate_chain(chain, catalog, data)
+    data["sr"]["samples"][0]["available"] = False
+    data["re"]["samples"][1]["available"] = 1
+    with pytest.raises(ValueError, match="finite RF margin"):
+        evaluate_chain(chain, catalog, data)
+
+
+def test_shared_legs_custom_sample_behavior_stays_in_scalar_order():
+    chain, catalog = _shared_access_legs()
+    data = {
+        key: {
+            "samples": [{"time_s": i, "available": True, "margin_db": 2.0} for i in range(2)],
+            "windows": [], "input_evidence_sha256": key, "semantic_sha256": key,
+        }
+        for key in catalog
+    }
+
+    class Margin(float):
+        def __lt__(self, other):
+            data["sr"]["samples"][1]["available"] = False
+            return super().__lt__(other)
+
+    class Available:
+        def __bool__(self):
+            raise StopIteration("unavailable")
+
+    data["re"]["samples"][0]["margin_db"] = Margin(1.0)
+    result = evaluate_chain(chain, catalog, data)
+    assert [row["time_s"] for row in result["ranked_samples"]] == [0]
+
+    data["re"]["samples"][0]["margin_db"] = 1.0
+    data["sr"]["samples"][0]["available"] = Available()
+    with pytest.raises(StopIteration, match="unavailable"):
+        evaluate_chain(chain, catalog, data)

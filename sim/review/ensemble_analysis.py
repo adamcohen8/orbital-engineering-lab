@@ -5,13 +5,24 @@ from __future__ import annotations
 import math
 import time
 from collections import Counter
+from fractions import Fraction
 
 from sim.review.ensemble_store import KEY, ORDER, _page, check, inventory, predicate
 from sim.review.od import _digest
 from sim.review.visual_transforms import shape
 
 VERSION = "oel.ensemble.overview.v1"
-QUANTILES = (0.05, 0.5, 0.95)
+_PERCENTILES = (5, 50, 95)
+QUANTILES = tuple(p / 100 for p in _PERCENTILES)
+BIN_ALGORITHM = "binary64-exact-edges-v1"
+WEIGHT_ALGORITHM = "binary64-exact-sum-v1"
+_WEIGHT_SCALE = 1 << 1074
+
+
+def _weight_units(weight):
+    """Count units of the smallest binary64 subnormal, even for mixed magnitudes."""
+    numerator, denominator = weight.as_integer_ratio()
+    return numerator << (1074 - (denominator.bit_length() - 1))
 
 
 def validate(spec, info):
@@ -49,10 +60,25 @@ def estimate(info, spec):
 
 
 def _bin(field, limits, bins):
-    a, b = limits
+    """Compare against exact equal-width edges with a bounded SQL binary search."""
+    a, b = map(Fraction, limits)
     if a == b:
-        return str(bins // 2)
-    return f'min({bins - 1},max(0,CAST((("{field}"-({a!r}))/({b - a!r}))*{bins} AS INTEGER)))'
+        return str(bins // 2), []
+    width = (b - a) / bins
+    params = []
+
+    def branch(lo, hi):
+        if lo == hi:
+            return str(lo)
+        mid = (lo + hi + 1) // 2
+        edge = a + mid * width
+        # Bind the first representable value in the upper interval. Rounding
+        # down would move a value just below the boundary to the next bin.
+        bound = float(edge)
+        params.append(math.nextafter(bound, math.inf) if bound < edge else bound)
+        return f'CASE WHEN "{field}" < ? THEN {branch(lo, mid - 1)} ELSE {branch(mid, hi)} END'
+
+    return branch(0, bins - 1), params
 
 
 def _scope(spec):
@@ -61,17 +87,22 @@ def _scope(spec):
     return f"""({terms}) AND status='ok' AND "{x}" IS NOT NULL AND "{y}" IS NOT NULL""", params
 
 
-def _quantiles(rows, totals):
+def _quantiles(rows, totals, *, weighted):
     """Weighted empirical inverse CDF. Both passes use the same stable order."""
     accum = Counter()
     result = {k: [] for k, v in totals.items() if v > 0}
+    # Round ranks up in exact integer units. A rounded float total can move
+    # a percentile across a sample even when all weights are identical.
+    ranks = {k: [(totals[k] * p + 99) // 100 for p in _PERCENTILES] for k in result}
     for i, y, w in rows:
         if w <= 0:
             continue
+        if weighted:
+            w = _weight_units(w)
         for key in (i, -1):
             accum[key] += w
             values = result[key]
-            while len(values) < 3 and accum[key] >= QUANTILES[len(values)] * totals[key]:
+            while len(values) < len(QUANTILES) and accum[key] >= ranks[key][len(values)]:
                 values.append(y)
     return result
 
@@ -138,12 +169,14 @@ def aggregate(db, info, digest, spec, *, timings, cancel=None):
     ).fetchone()
     if limits[0] is None:
         raise ValueError(f"No complete ok pairs. Inspect inventory for statuses {pop}")
-    bx, by = _bin(x, limits[:2], n), _bin(y, limits[2:], n)
-    weight = "weight" if spec["weighted"] else "1"
+    bx, x_edges = _bin(x, limits[:2], n)
+    by, y_edges = _bin(y, limits[2:], n)
+    weighted = spec["weighted"]
+    weight = "weight" if weighted else "1"
     # Stable ordering makes ties, representatives and floating point accumulation reproducible.
     sql = f"""SELECT {bx},{by},"{x}","{y}",{weight},{ORDER} FROM evidence
               WHERE {scope} ORDER BY "{y}",{ORDER}"""
-    rows = db.execute(sql, params)
+    rows = db.execute(sql, (*x_edges, *y_edges, *params))
     timings["query_s"] = time.perf_counter() - start
     start = time.perf_counter()
     cells = {}
@@ -165,7 +198,9 @@ def aggregate(db, info, digest, spec, *, timings, cancel=None):
     for index, (i, j, a, b, w, *key) in enumerate(rows):
         if index % 4096 == 0:
             check(cancel)
-        cell = cells.setdefault((i, j), [i, j, 0, 0.0])
+        if weighted:
+            w = _weight_units(w)
+        cell = cells.setdefault((i, j), [i, j, 0, 0])
         cell[2] += 1
         cell[3] += w
         totals[i] += w
@@ -187,12 +222,18 @@ def aggregate(db, info, digest, spec, *, timings, cancel=None):
         if len(ids) < cap and item not in ids:
             ids.append(item)
     quant = _quantiles(
-        db.execute(f'SELECT {bx},"{y}",{weight} FROM evidence WHERE {scope} ORDER BY "{y}",{ORDER}', params), totals
+        db.execute(
+            f'SELECT {bx},"{y}",{weight} FROM evidence WHERE {scope} ORDER BY "{y}",{ORDER}', (*x_edges, *params)
+        ),
+        totals,
+        weighted=weighted,
     )
     traces = _histories(db, spec, ids)
     timings["aggregation_s"] = time.perf_counter() - start
     units = {"time_s": "s", **info["meta"]["units"]}
     count = sum(c[2] for c in cells.values())
+    for cell in cells.values():
+        cell[3] /= _WEIGHT_SCALE if weighted else 1
     return dict(
         schema=VERSION,
         source_sha256=digest,
@@ -202,12 +243,14 @@ def aggregate(db, info, digest, spec, *, timings, cancel=None):
         population=pop,
         complete=count,
         missing=pop["ok"] - count,
-        mass=totals[-1],
+        mass=totals[-1] / _WEIGHT_SCALE if weighted else totals[-1],
         bounds=list(limits),
+        bin_algorithm=BIN_ALGORITHM,
         cells=sorted(cells.values()),
         extremes=extremes,
         quantiles=dict(
             levels=list(QUANTILES),
+            **({"weight_algorithm": WEIGHT_ALGORITHM} if weighted else {}),
             overall=quant.get(-1),
             by_x=[quant.get(i) for i in range(n)],
             method="exact empirical inverse CDF of eligible rows, null for zero mass",
@@ -235,8 +278,11 @@ def drill(db, overview, *, cell=None, identity=None, offset=0, limit=50):
     if cell is not None:
         if not isinstance(cell, list) or len(cell) != 2 or any(type(v) is not int or not 0 <= v < n for v in cell):
             raise ValueError("Supply [x_bin,y_bin] in range")
-        scope += f""" AND {_bin(spec["x"], bounds[:2], n)}=? AND {_bin(spec["y"], bounds[2:], n)}=?"""
-        args.extend(cell)
+        for axis, limits, index in zip(("x", "y"), (bounds[:2], bounds[2:]), cell):
+            expression, edges = _bin(spec[axis], limits, n)
+            scope += f" AND {expression}=?"
+            args.extend(edges)
+            args.append(index)
     if identity is not None:
         if not isinstance(identity, list) or not 1 <= len(identity) <= 4:
             raise ValueError("Supply an ordered ID prefix from family through sample")

@@ -73,8 +73,8 @@ simulator:
   duration_s: 7.0
   dt_s: 0.1
   dynamics:
-    orbit: {drag: false, j2: false, numeric_backend: python}
-    rocket: {aero_model_enabled: false, numeric_backend: python}
+    orbit: {drag: false, j2: false, numeric_backend: rust}
+    rocket: {aero_model_enabled: false, numeric_backend: rust}
   termination:
     by_object:
       article:

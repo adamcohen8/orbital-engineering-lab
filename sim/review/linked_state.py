@@ -59,8 +59,45 @@ def _ids(frame, state=None):
     )
 
 
+def _plain_action(value, depth=3):
+    # Valid actions nest no deeper than a list of ID arrays. Never inspect
+    # a custom container while deciding whether replay can reuse IDs.
+    if type(value) in (str, int, float, bool, type(None)):
+        return True
+    if depth and type(value) is list and len(value) <= 10000:
+        return all(_plain_action(v, depth - 1) for v in value)
+    if depth and type(value) is dict and len(value) <= 10000:
+        return all(type(k) is str and _plain_action(v, depth - 1) for k, v in value.items())
+    return False
+
+
+def _plain_series(frame):
+    if type(frame) is not dict or type(frame.get("series")) is not list:
+        return False
+    for rows in frame["series"]:
+        if type(rows) is not list:
+            return False
+        for row in rows:
+            if type(row) is not dict:
+                return False
+            key, attrs = row.get("id"), row.get("attrs")
+            if type(key) is not list or type(attrs) is not dict:
+                return False
+            for value in key:
+                if type(value) not in (str, int, float):
+                    return False
+            for field, value in attrs.items():
+                if type(field) is not str or type(value) not in (str, int, float):
+                    return False
+    return True
+
+
 def apply(model, state, action):
     """Apply one typed operation. Input IDs are tuples of scientific fields, never display indices."""
+    return _apply(model, state, action, _ids)
+
+
+def _apply(model, state, action, frame_ids):
     if not isinstance(action, dict):
         raise ValueError("Expected a linked view action")
     kind = action.get("op")
@@ -83,7 +120,7 @@ def apply(model, state, action):
     if kind in ("select", "brush"):
         shape(action, "op " + ("ids" if kind == "select" else "panel x y"), "combine reason")
         prior = set(map(tuple, state["ids"]))
-        available = _ids(frame, state)
+        available = frame_ids(frame, state)
         if kind == "select":
             ids = action["ids"]
             if (
@@ -120,7 +157,7 @@ def apply(model, state, action):
             hit |= prior
         elif combine == "intersect":
             hit &= prior
-        order = dict.fromkeys([*_ids(frame), *map(tuple, state["ids"])])
+        order = dict.fromkeys([*frame_ids(frame), *map(tuple, state["ids"])])
         state["ids"] = [list(i) for i in order if i in hit]
         if "reason" in action:
             state["reason"] = _text(action["reason"])
@@ -170,12 +207,43 @@ def apply(model, state, action):
     return state
 
 
+_DEFAULT_APPLY, _DEFAULT_IDS, _DEFAULT_MATCHES = apply, _ids, matches
+
+
 def replay_actions(model, actions):
     if not isinstance(actions, list) or len(actions) > MAX_ACTIONS:
         raise ValueError("Use a trace of up to 256 actions")
     state = initial(model)
+    populations = {}
+
+    def frame_ids(frame, state=None):
+        if not populations and not _plain_series(frame):
+            return _ids(frame, state)
+        # Select only changes chosen IDs and reason. Filtered and full
+        # populations stay in their respective first-occurrence orders.
+        filtered = state is not None and bool(state["where"])
+        if filtered not in populations:
+            populations[filtered] = _ids(frame, state)
+        return populations[filtered]
+
+    reusable = (
+        type(actions) is list and len(actions) > 1
+        and type(model) is dict and type(model.get("frames")) is list
+    )
     for action in actions:
-        state = apply(model, state, action)
+        # A custom container or hook may modify the model during replay.
+        if reusable and (
+            apply is not _DEFAULT_APPLY or _ids is not _DEFAULT_IDS or matches is not _DEFAULT_MATCHES
+            or type(action) is not dict or not _plain_action(action)
+        ):
+            reusable = False
+        if reusable and action.get("op") == "select":
+            state = _apply(model, state, action, frame_ids)
+        else:
+            # No reuse across seeks, filter changes, brushes, resets or
+            # other operations that may consult different model fields.
+            populations.clear()
+            state = apply(model, state, action)
     return state
 
 

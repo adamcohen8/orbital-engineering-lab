@@ -80,11 +80,13 @@ def qualify(pck2000, pckold, output):
     source = json.loads(
         Path("sim/dynamics/planetary/data/mars_iau2000_rotation.json").read_text()
     )["source"]
-    assert hashlib.sha256(pck2000.read_bytes()).hexdigest() == source["sha256"]
+    if hashlib.sha256(pck2000.read_bytes()).hexdigest() != source["sha256"]:
+        raise ValueError("IAU 2000 reference kernel hash mismatch")
     source = json.loads(
         Path("sim/dynamics/planetary/data/mars_iau1991_rotation.json").read_text()
     )["source"]
-    assert hashlib.sha256(pckold.read_bytes()).hexdigest() == source["sha256"]
+    if hashlib.sha256(pckold.read_bytes()).hexdigest() != source["sha256"]:
+        raise ValueError("IAU 1991 source kernel hash mismatch")
     cfg = load_simulation_yaml("configs/mars_reference_drag.yaml")
     env = prepare_environment(cfg)
     plan = PlanetaryForcePlan(env, mass_kg=100.0, cd=2.2, drag_area_m2=1.0)
@@ -144,7 +146,8 @@ Derived from the IAU 1991 old-values section of the supplied pck00005.tpc.
                 + rb[2] * math.sin(phi)
                 - N * (1.0 - e2 * math.sin(phi) ** 2)
             )
-            assert env.atmosphere.heights[0] <= height <= env.atmosphere.heights[-1]
+            if not env.atmosphere.heights[0] <= height <= env.atmosphere.heights[-1]:
+                raise ValueError("Reference height outside the atmosphere profile")
             rho = math.exp(
                 np.interp(
                     height, env.atmosphere.heights, np.log(env.atmosphere.densities)
@@ -180,7 +183,8 @@ Derived from the IAU 1991 old-values section of the supplied pck00005.tpc.
             rtol=2e-12,
             atol=2e-13,
         )
-        assert ref.success
+        if not ref.success:
+            raise RuntimeError(f"Reference integration failed: {ref.message}")
         expected = ref.y[:, -1]
         trajectories = []
         for method, dt in (
@@ -196,7 +200,8 @@ Derived from the IAU 1991 old-values section of the supplied pck00005.tpc.
                 )
             pos = float(np.linalg.norm(x[:3] - expected[:3]) * 1000.0)
             vel = float(np.linalg.norm(x[3:] - expected[3:]) * 1000.0)
-            assert pos < 0.003 and vel < 3e-6
+            if not (pos < 0.003 and vel < 3e-6):
+                raise ValueError(f"{method} at {dt} s failed trajectory gates with {pos} m and {vel} m/s")
             trajectories.append(
                 {
                     "method": method,
@@ -206,10 +211,15 @@ Derived from the IAU 1991 old-values section of the supplied pck00005.tpc.
                     "state": x.tolist(),
                 }
             )
-        assert max(force_errors) < 3e-11
-        assert max(x["gravity_rotation_max_abs"] for x in frame_errors) < 3e-11
-        assert max(x["air_rotation_max_abs"] for x in frame_errors) < 3e-11
-        assert max(x["air_derivative_max_abs_s"] for x in frame_errors) < 3e-15
+        if not all(error < 3e-11 for error in force_errors):
+            raise ValueError("Reference acceleration error exceeds the qualification limit")
+        for key, limit in (
+            ("gravity_rotation_max_abs", 3e-11),
+            ("air_rotation_max_abs", 3e-11),
+            ("air_derivative_max_abs_s", 3e-15),
+        ):
+            if not all(row[key] < limit for row in frame_errors):
+                raise ValueError(f"Reference {key} failed the {limit:g} qualification gate")
         receipt = {
             "environment": env.metadata(),
             "host": platform.platform(),

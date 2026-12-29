@@ -44,7 +44,7 @@ def compare_state_uncertainty(errors, covariances, *, protocol, unit_ids, eviden
 
 def review_covariance_trials(path):
     """Score each arc epoch and forecast independently under one error budget."""
-    from sim.estimation.od_covariance_trials import read_trial_packet
+    from sim.estimation.od_covariance_trials import STATE_COMPONENTS, STATE_UNITS, read_trial_packet
 
     data = read_trial_packet(path)
     declaration = data["protocol"]
@@ -69,6 +69,18 @@ def review_covariance_trials(path):
         for key in ("issue_time_s", "arc_times_s", "forecast_horizons_s", "forecast_epochs_s"):
             if block[key] != declaration[key]:
                 raise ValueError("trial epochs disagree with protocol")
+        if block.get("state_components") != STATE_COMPONENTS:
+            raise ValueError("trial state components must be x, y, z, vx, vy, vz")
+        if block.get("state_units") != STATE_UNITS:
+            raise ValueError("trial state units must be km and km/s")
+        # The smoother preserves the last filtered row exactly. Both forecasts
+        # use that same row and propagator, so scoring just one requires agreement.
+        for field in ("errors", "covariances"):
+            terminal = [arc[-1] for arc in block[f"filtered_arc_{field}"]]
+            if terminal != [arc[-1] for arc in block[f"smoothed_arc_{field}"]]:
+                raise ValueError(f"trial terminal filter and smoother {field} disagree")
+            if block[f"filtered_forecast_{field}"] != block[f"smoothed_forecast_{field}"]:
+                raise ValueError(f"trial forecast filter and smoother {field} disagree")
         for phase, epochs in (("filtered_arc", times), ("smoothed_arc", times), ("filtered_forecast", offsets)):
             errors = np.asarray(block[phase + "_errors"])
             cov = np.asarray(block[phase + "_covariances"])

@@ -19,6 +19,11 @@ pub mod cr3bp;
 pub mod environment;
 pub mod earth_planets;
 pub mod estimation;
+pub mod handoff;
+pub mod gnss;
+pub mod imaging;
+pub mod radio;
+pub mod sequential;
 pub mod force_context;
 #[cfg(feature = "python")]
 mod stage_context;
@@ -1063,6 +1068,11 @@ mod python {
         super::stage_context::register(module)?;
         super::passive::register(module)?;
         super::estimation::register(module)?;
+        super::handoff::register(module)?;
+        super::gnss::register(module)?;
+        super::imaging::register(module)?;
+        super::radio::register(module)?;
+        super::sequential::register(module)?;
         super::onp_od::register(module)?;
         super::slr_od::register(module)?;
         super::links::register(module)?;

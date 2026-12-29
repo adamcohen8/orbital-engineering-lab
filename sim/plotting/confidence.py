@@ -194,7 +194,9 @@ def _overlap(data: Any, ax: Any) -> None:
         if not isinstance(failures, (list, tuple, set)):
             failures = []
         names = tuple(sorted(str(value) for value in failures))
-        missing = str(row.get("status", "")).lower() in {"missing", "unknown", "unavailable", "unresolved", "error"}
+        missing = str(row.get("status", "")).lower() in {
+            "missing", "unknown", "unavailable", "unresolved", "error", "unattempted", "not_evaluated",
+        }
         key = " + ".join(names) if names else ("unresolved" if missing else "pass")
         counts[key] = counts.get(key, 0) + 1
     if not counts:
@@ -237,9 +239,14 @@ def _reliability(data: Any, ax: Any) -> None:
     target = _value(data, "target", default=_value(statistics, "target", default=plan.get("target")))
     # A tight bound and a target can be visually indistinguishable.
     # Separate the categories and print their values at the plotted points.
-    items = [("Observed", observed, "#38BDF8", "o")]
-    eligible = data.get("eligible", True) and counts.get("eligible", trials) == trials
-    if lower is not None and eligible and counts.get("completed", trials) == trials:
+    complete = (
+        counts.get("eligible", trials) == trials
+        and counts.get("completed", trials) == trials
+        and joint.get("unresolved", 0) == 0
+    )
+    label = "Observed" if complete else "Confirmed passes / planned"
+    items = [(label, observed, "#38BDF8", "o")]
+    if lower is not None and data.get("eligible", True) and complete:
         bound = _number(lower, "lower_bound")
         if not 0 <= bound <= observed:
             raise ValueError("Invalid lower bound")
@@ -389,6 +396,20 @@ def render_confidence_plot(
     payload = (
         source.get("rows", source.get("records", source.get("cases", data))) if isinstance(source, Mapping) else data
     )
+    if kind == "failure_overlap" and source.get("schema_version") == "oel.confidence.assessment.v1":
+        # Raw cases omit unattempted trials and carry no requirement decisions.
+        payload = source["findings"]
+        data = dict(source, rows=payload)
+    elif kind == "reliability_bound":
+        # The plotted evidence is the count summary, not the individual trials.
+        keys = ("counts", "statistics", "joint", "eligible", "trials", "n", "successes", "passed",
+                "lower_bound", "bound", "target", "observed_fraction")
+        payload = {key: source[key] for key in keys if key in source}
+        if isinstance(source.get("plan"), Mapping) and "target" in source["plan"]:
+            payload["plan"] = {"target": source["plan"]["target"]}
+    elif kind == "numerical_convergence" and isinstance(source.get("numerics"), Mapping):
+        payload = source["numerics"].get("cases", [])
+        data = dict(source, rows=payload)
     data_digest = _digest(payload)
     output_path = Path(output)
     artifact_id = f"confidence-{kind}"

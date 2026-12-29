@@ -1397,7 +1397,11 @@ def activate(version: str, *, paths: InstallationPaths | None = None) -> dict[st
     locations.ensure()
     target = validate_version(version)
     verified = verify_installation(target, paths=locations, full=True)
-    if verified["status"] not in {"official", "developer"}:
+    # Every stable launcher runs verify_official_installation before any command,
+    # including rollback. Never replace it with a target it cannot start.
+    if verified["status"] == "developer":
+        raise RuntimeError(f"The stable OEL launcher requires an official release. Cannot activate developer installation {target}.")
+    if verified["status"] != "official":
         raise RuntimeError(f"Cannot activate unverified OEL installation {target}: {verified}")
     with StateLock(locations.transaction_lock, operation=f"activate:{target}") as lock:
         current = read_state(locations.current_state, default={"schema_version": "oel.current-installation.v1"})
@@ -1904,8 +1908,12 @@ def _download_url(url: str, destination: Path, *, max_bytes: int) -> None:
     if offset > max_bytes:
         raise ContractError(f"Partial download exceeds the {max_bytes} byte limit.")
     headers = {"User-Agent": "OEL-Updater/1", "Accept-Encoding": "identity"}
-    if offset:
+    # A prior attempt may have finished writing but failed before publication
+    # (e.g. a digest mismatch). An EOF range would fail every retry with 416.
+    if 0 < offset < max_bytes:
         headers["Range"] = f"bytes={offset}-"
+    else:
+        offset = 0
     request = urllib.request.Request(url, headers=headers)
     with _open_pinned_url(request, timeout=60) as response:
         status = getattr(response, "status", None)
@@ -2076,6 +2084,18 @@ def _open_pinned_url(request: urllib.request.Request, *, timeout: float):
     raise ContractError("Online OEL update redirect limit exceeded.")
 
 
+def _channel_publication_time(value: Any) -> datetime:
+    try:
+        if not isinstance(value, str):
+            raise ValueError("timestamp must be a string")
+        published = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if published.tzinfo is None:
+            raise ValueError("timestamp must be timezone-aware")
+        return published.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as exc:
+        raise ContractError("Update channel published_at must be a timezone-aware ISO-8601 timestamp.") from exc
+
+
 def check_channel(
     channel_url: str | None = None,
     *,
@@ -2114,6 +2134,7 @@ def check_channel(
         raise ContractError("Update channel edition or channel does not match the request.")
     _validate_remote_url(str(payload.get("manifest_url", "")), allow_local_file=allow_local_file)
     latest = validate_version(payload.get("latest"), label="channel latest")
+    published = _channel_publication_time(payload["published_at"])
     locations = paths or InstallationPaths.default()
     locations.ensure()
     channel_id = f"{edition}:{channel}"
@@ -2134,8 +2155,8 @@ def check_channel(
         if (
             previous
             and version_tuple(latest) == version_tuple(str(previous.get("latest", "0.0")))
-            and str(payload.get("published_at", "")) < str(previous.get("published_at", ""))
             and not allow_feed_rollback
+            and published < _channel_publication_time(previous.get("published_at"))
         ):
             raise ContractError(f"Release feed timestamp rollback rejected for {channel_id} at version {latest}.")
         channels = dict(state.get("channels", {}) or {})

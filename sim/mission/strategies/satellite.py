@@ -191,6 +191,7 @@ class OrbitalElementsStationKeepMissionStrategy:
     kd_vel: float = 2.0e-3
     max_accel_km_s2: float = 5.0e-6
     align_to_thrust: bool = True
+    phase_convention: str = field(default="projected_circular", kw_only=True)
 
     def update(
         self,
@@ -201,7 +202,9 @@ class OrbitalElementsStationKeepMissionStrategy:
         current_state = np.hstack(
             (np.array(truth.position_eci_km, dtype=float), np.array(truth.velocity_eci_km_s, dtype=float))
         )
-        desired_state = coes_target_state_at_current_true_anomaly(dict(self.target_coes or {}), current_state)
+        desired_state = coes_target_state_at_current_true_anomaly(
+            dict(self.target_coes or {}), current_state, phase_convention=self.phase_convention
+        )
         fallback_accel = _absolute_pd_accel_eci(
             truth=truth,
             desired_state_eci_6=desired_state,

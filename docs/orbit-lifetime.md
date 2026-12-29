@@ -107,5 +107,35 @@ domain limit, termination, sample, and drag-work interval; no steps are batched
 past a decision. Rust is the default; explicit Python selects the reference implementation.
 Both selections persist into normalized problems, comparisons, and replay;
 lifetime implementation identity includes the native source and adapter files.
-Numerical parity and fixed-state external comparisons are bounded evidence,
-not independent propagated-lifetime qualification.
+
+## Independent propagation check
+
+Run the [offline test](../sim/tests/test_orbit_lifetime_orekit.py) from the
+source checkout with `python -m pytest -q sim/tests/test_orbit_lifetime_orekit.py`.
+It writes and replays the ONP evidence before comparing the delivered CSV
+and summary values with a [retained Orekit arc for each case](../sim/tests/fixtures/orbit_lifetime_orekit_13_1_7.csv).
+The test binds the public problem, Java source and reference rows by SHA-256.
+
+The [Orekit 13.1.7 generator](../sim/tests/external_references/OrekitOrbitLifetimeReference.java)
+uses Cartesian Dormand–Prince 8(5,3) integration, isotropic drag, a co-rotating
+spherical exponential atmosphere and altitude detectors. It uses SI units and
+the same gravity constant, equatorial radius, rotation rate and inertial axes
+as the test inputs. Only elapsed time matters for these axisymmetric models.
+The test covers three synthetic cases starting from the same inclined orbit.
+
+| Case | Density at 200 km (kg/m³) | J2 | Horizon | Expected outcome |
+| --- | ---: | --- | ---: | --- |
+| Public decay example | 1e-9 | Off | 2 h | All three crossings |
+| Slower decay | 2e-10 | On | 12 h | All three crossings |
+| Low-density control | 1e-12 | Off | 2 h | No crossing |
+
+For the unchanged example, the test allows 20 ms of crossing-time error,
+2 m of position error at common 300 s samples and 3 m of semi-major-axis
+error. All three cases also run at a 1 s ONP step with a 1 µs refinement
+bracket. Their respective limits are 25 µs, 5 mm and 1 mm. At an event, each
+propagator samples its own crossing time, so the state comparison includes
+the distance traveled during the allowed time difference. Narrowing the
+event bracket alone cannot remove accumulated integration error.
+
+These comparisons test numerical agreement under matched assumptions.
+They cannot establish atmospheric accuracy or forecast an actual reentry.

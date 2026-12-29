@@ -521,18 +521,43 @@ class MissionSchedulingArtifacts:
 
 
 @lru_cache(maxsize=4096)
+def _transition_terms_s(
+    previous: MissionOpportunity,
+    following: MissionOpportunity,
+    constraint: AssetScheduleConstraints,
+) -> tuple[float, float]:
+    slew = 0.0
+    if constraint.maximum_slew_rate_rad_s is not None:
+        first = np.asarray(previous.pointing_unit_eci, dtype=float)
+        second = np.asarray(following.pointing_unit_eci, dtype=float)
+        # atan2 retains tiny rotations and cancels permitted unit-length error.
+        angle = math.atan2(float(np.linalg.norm(np.cross(first, second))), float(np.dot(first, second)))
+        slew = angle / constraint.maximum_slew_rate_rad_s
+    return constraint.settling_time_s, slew
+
+
 def _transition_required_s(
     previous: MissionOpportunity,
     following: MissionOpportunity,
     constraint: AssetScheduleConstraints,
 ) -> float:
-    if constraint.maximum_slew_rate_rad_s is None:
-        return constraint.settling_time_s
-    first = np.asarray(previous.pointing_unit_eci, dtype=float)
-    second = np.asarray(following.pointing_unit_eci, dtype=float)
-    # atan2 retains tiny rotations and cancels permitted unit-length error.
-    angle = math.atan2(float(np.linalg.norm(np.cross(first, second))), float(np.dot(first, second)))
-    return angle / constraint.maximum_slew_rate_rad_s + constraint.settling_time_s
+    return sum(_transition_terms_s(previous, following, constraint))
+
+
+def _transition_shortfall_s(
+    previous: MissionOpportunity,
+    following: MissionOpportunity,
+    required: float | tuple[float, float],
+) -> float:
+    # The native adapter also accepts existing scalar duration callbacks.
+    terms = required if isinstance(required, tuple) else (required,)
+    # Round only the signed shortfall. A long gap or settling time can
+    # otherwise absorb a slew or round the tolerance up to a full ULP.
+    try:
+        return math.fsum((previous.end_s, -following.start_s, *terms))
+    except OverflowError:
+        # The gap is bounded by the finite horizon. Only positive costs remain.
+        return math.inf
 
 
 def _evaluate_selection(
@@ -540,6 +565,7 @@ def _evaluate_selection(
     selected: Iterable[MissionOpportunity],
     *,
     enforce_minimum: bool = True,
+    exact_energy: bool = False,
 ) -> _Evaluation:
     chosen = tuple(sorted(selected, key=lambda item: (item.start_s, item.end_s, item.opportunity_id)))
     if enforce_minimum and sum(item.kind == "observation" for item in chosen) < problem.minimum_selected_observations:
@@ -554,7 +580,7 @@ def _evaluate_selection(
     for station_id, items in station_tasks.items():
         ordered = sorted(items, key=lambda item: (item.start_s, item.end_s, item.opportunity_id))
         for previous, following in zip(ordered, ordered[1:]):
-            if following.start_s < previous.end_s - _EPS:
+            if previous.end_s - following.start_s > _EPS:
                 return _Evaluation(
                     False,
                     f"station_contention:{station_id}:{previous.opportunity_id}:{following.opportunity_id}",
@@ -572,7 +598,7 @@ def _evaluate_selection(
         items = sorted(asset_tasks[asset_id], key=lambda item: (item.start_s, item.end_s, item.opportunity_id))
         constraint = constraints[asset_id]
         for previous, following in zip(items, items[1:]):
-            if following.start_s < previous.end_s - _EPS:
+            if previous.end_s - following.start_s > _EPS:
                 return _Evaluation(
                     False,
                     f"asset_overlap:{asset_id}:{previous.opportunity_id}:{following.opportunity_id}",
@@ -581,9 +607,8 @@ def _evaluate_selection(
                     0.0,
                     {},
                 )
-            if following.start_s - previous.end_s + _EPS < _transition_required_s(
-                previous, following, constraint
-            ):
+            required = _transition_terms_s(previous, following, constraint)
+            if _transition_shortfall_s(previous, following, required) > _EPS:
                 return _Evaluation(
                     False,
                     f"slew_or_settling:{asset_id}:{previous.opportunity_id}:{following.opportunity_id}",
@@ -593,39 +618,47 @@ def _evaluate_selection(
                     {},
                 )
         storage = constraint.initial_storage_bytes
-        initial_remaining = constraint.initial_storage_bytes
+        # Keep original signed changes since the FIFO last emptied. Even a
+        # single rounded partial removal from a large entry can change the
+        # decision when an observation fills the freed space exactly.
+        held = [storage]
         energy = 0.0
+        costs: list[float] = []
         observation_duration = 0.0
-        generated: list[dict[str, Any]] = []
-        data_downlinked = 0.0
+        generated: list[MissionOpportunity] = []
+        transfers: list[float] = []
         peak_storage = storage
         for item in items:
-            energy += item.energy_cost_wh
-            if energy > constraint.energy_budget_wh + _EPS:
+            if exact_energy:
+                energy += item.energy_cost_wh
+                excess = energy - constraint.energy_budget_wh
+            else:
+                costs.append(item.energy_cost_wh)
+                excess = math.fsum((-constraint.energy_budget_wh, *costs))
+            if excess > _EPS:
                 return _Evaluation(False, f"energy_budget:{asset_id}:{item.opportunity_id}", (), (), 0.0, {})
+            if not exact_energy:
+                energy = math.fsum(costs)
             transferred = 0.0
             if item.kind == "observation":
                 observation_duration += item.end_s - item.start_s
                 if observation_duration / horizon > constraint.maximum_payload_duty_cycle + _EPS:
                     return _Evaluation(False, f"payload_duty_cycle:{asset_id}:{item.opportunity_id}", (), (), 0.0, {})
-                storage += item.data_volume_bytes
-                generated.append({"opportunity": item, "remaining": item.data_volume_bytes})
-                if storage > constraint.storage_capacity_bytes + _EPS:
+                generated.append(item)
+                held.append(item.data_volume_bytes)
+                if math.fsum((-constraint.storage_capacity_bytes, *held)) > _EPS:
                     return _Evaluation(False, f"storage_capacity:{asset_id}:{item.opportunity_id}", (), (), 0.0, {})
+                storage = math.fsum(held)
             elif item.kind == "downlink":
                 transferred = min(item.downlink_capacity_bytes, storage)
-                storage -= transferred
-                remaining_transfer = transferred
-                from_initial = min(initial_remaining, remaining_transfer)
-                initial_remaining -= from_initial
-                remaining_transfer -= from_initial
-                for record in generated:
-                    amount = min(float(record["remaining"]), remaining_transfer)
-                    record["remaining"] = float(record["remaining"]) - amount
-                    remaining_transfer -= amount
-                    if remaining_transfer <= _EPS:
-                        break
-                data_downlinked += transferred
+                held.append(-item.downlink_capacity_bytes)
+                storage = math.fsum(held)
+                if storage <= 0.0:
+                    # Everything in this interval was delivered. Discard
+                    # unused link capacity before the next observation.
+                    transfers.extend(value for value in held if value > 0.0)
+                    held.clear()
+                    storage = 0.0
             peak_storage = max(peak_storage, storage)
             activities_by_id[item.opportunity_id] = ScheduledActivity(
                 sequence=-1,
@@ -643,10 +676,20 @@ def _evaluate_selection(
                 data_downlinked_bytes=transferred,
                 source_product_sha256=item.source_product_sha256,
             )
-        for record in generated:
-            opportunity = record["opportunity"]
-            remaining = max(0.0, float(record["remaining"]))
-            delivered = opportunity.data_volume_bytes - remaining
+        # All links in the still-open interval ran at full capacity.
+        transfers.extend(-value for value in held if value < 0.0)
+        # FIFO leaves the newest observations in storage. Peel these off
+        # in reverse order, keeping the signed terms for partial entries.
+        first_delivery = len(deliveries)
+        outstanding = storage
+        for opportunity in reversed(generated):
+            remaining = min(outstanding, opportunity.data_volume_bytes)
+            delivered = opportunity.data_volume_bytes
+            if outstanding > 0.0:
+                held.append(-opportunity.data_volume_bytes)
+                balance = math.fsum(held)
+                delivered = max(0.0, -balance)
+                outstanding = max(0.0, balance)
             deliveries.append(
                 ObservationDelivery(
                     opportunity_id=opportunity.opportunity_id,
@@ -657,6 +700,7 @@ def _evaluate_selection(
                     fully_delivered=remaining <= _EPS,
                 )
             )
+        deliveries[first_delivery:] = reversed(deliveries[first_delivery:])
         if problem.require_observation_delivery_by_horizon:
             undelivered = next((item for item in deliveries if item.asset_id == asset_id and not item.fully_delivered), None)
             if undelivered is not None:
@@ -669,7 +713,7 @@ def _evaluate_selection(
             "energy_used_wh": energy,
             "energy_budget_wh": constraint.energy_budget_wh,
             "payload_duty_cycle": observation_duration / horizon,
-            "data_downlinked_bytes": data_downlinked,
+            "data_downlinked_bytes": math.fsum(transfers),
         }
     # The activity rows are already validated dataclass instances.  Replacing
     # only the sequence avoids recursively copying every row for every feasible
@@ -721,7 +765,7 @@ def solve_mission_schedule(
         from sim.rust_mission_schedule_backend import search
 
         try:
-            best_mask, feasible = search(parsed, candidates, _transition_required_s, epsilon=_EPS)
+            best_mask, feasible = search(parsed, candidates, _transition_terms_s, epsilon=_EPS)
         except ValueError as exc:
             raise MissionSchedulingError(str(exc)) from exc
         evaluated = 1 << len(candidates)
@@ -732,9 +776,17 @@ def solve_mission_schedule(
             if not best_evaluation.feasible:
                 raise RuntimeError("Rust mission schedule selected an infeasible subset")
     else:
+        # At most 18 nonnegative costs. If they share the binary grid at
+        # 32 times the largest, every prefix and hence its running sum is
+        # exact. Only the final subtraction rounds, as in the signed fsum.
+        scale = 32.0 * max(item.energy_cost_wh for item in candidates)
+        spacing = math.ulp(scale)
+        exact_energy = math.isfinite(scale) and all(
+            item.energy_cost_wh % spacing == 0.0 for item in candidates
+        )
         for mask in range(1 << len(candidates)):
             selected = tuple(candidates[index] for index in range(len(candidates)) if mask & (1 << index))
-            evaluation = _evaluate_selection(parsed, selected)
+            evaluation = _evaluate_selection(parsed, selected, exact_energy=exact_energy)
             evaluated += 1
             if not evaluation.feasible:
                 continue

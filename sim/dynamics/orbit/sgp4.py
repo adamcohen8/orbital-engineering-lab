@@ -9,7 +9,7 @@ import numpy as np
 from sim.acceleration.settings import acceleration_settings_from_mode
 from sim.core.models import StateTruth
 from sim.dynamics.orbit.frames import teme_to_eci_vallado_iau80
-from sim.dynamics.orbit.tle import TLEElements, ogp_mean_elements_from_mapping, parse_tle_lines
+from sim.dynamics.orbit.tle import TLEElements, _ogp_ephemeris_error, ogp_mean_elements_from_mapping, parse_tle_lines
 from sim.numeric_backend import normalize_numeric_backend
 
 try:  # pragma: no cover - availability is environment-dependent.
@@ -20,6 +20,12 @@ except Exception:  # pragma: no cover
 
 SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN = 225.0
 SGP4_DEEP_SPACE_MEAN_MOTION_THRESHOLD_REV_DAY = 1440.0 / SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN
+# Preserve Vallado's WGS-72 operation order. A one-ulp difference can
+# select the other model at 225 minutes or the other drag law at 220 km.
+_XPDOTP = 1440.0 / math.tau
+_WGS72_J2 = 1.082616e-3
+_WGS72_J4 = -1.65597e-6
+_WGS72_XKE = 60.0 / math.sqrt(6378.135 * 6378.135 * 6378.135 / 398600.8)
 # Match the Vallado kernel's near-circular drag and propagation guards.
 _ECCENTRICITY_DRAG_THRESHOLD = 1.0e-4
 _MIN_PROPAGATED_ECCENTRICITY = 1.0e-6
@@ -186,15 +192,14 @@ class SGP4EphemerisProvider:
             if not math.isfinite(threshold) or threshold < 0.0:
                 raise ValueError("max_tle_age_days_warning must be a nonnegative finite number.")
             object.__setattr__(self, "max_tle_age_days_warning", threshold)
-            start_age = abs(float(self.start_jd_utc) - float(self.elements.epoch_jd_utc))
-            end_age = abs(
-                float(self.start_jd_utc)
-                + float(self.duration_s) / 86400.0
-                - float(self.elements.epoch_jd_utc)
-            )
-            if max(start_age, end_age) > threshold:
+            # Subtract the epochs first, as in metadata(), to preserve
+            # elapsed time finer than a Julian-date ulp at the warning limit.
+            start_age = float(self.start_jd_utc) - float(self.elements.epoch_jd_utc)
+            end_age = start_age + float(self.duration_s) / 86400.0
+            max_age = max(abs(start_age), abs(end_age))
+            if max_age > threshold:
                 warnings.warn(
-                    f"TLE age reaches {max(start_age, end_age):.6g} days, exceeding "
+                    f"TLE age reaches {max_age:.6g} days, exceeding "
                     f"max_tle_age_days_warning={threshold:.6g}.",
                     RuntimeWarning,
                     stacklevel=2,
@@ -216,14 +221,10 @@ class SGP4EphemerisProvider:
         acceleration_mode: str = "off",
         numeric_backend: str = "rust",
     ) -> SGP4EphemerisProvider:
+        from sim.dynamics.orbit.tle import _tle_lines_from_block
+
         block = dict(tle_block or {})
-        lines = block.get("lines")
-        if isinstance(lines, (list, tuple)) and len(lines) >= 2:
-            line1 = str(lines[0])
-            line2 = str(lines[1])
-        else:
-            line1 = str(block.get("line1", "") or "")
-            line2 = str(block.get("line2", "") or "")
+        line1, line2 = _tle_lines_from_block(block)
         elements = parse_tle_lines(line1, line2, require_checksum=bool(block.get("require_checksum", True)))
         if float(elements.mean_motion_rev_per_day) <= 0.0:
             raise ValueError("OGP mean motion must be positive.")
@@ -508,7 +509,39 @@ def _ogp_element_error(elements: TLEElements) -> str | None:
         return "OGP epoch must be positive."
     if not 0.0 <= elements.inclination_deg <= 180.0:
         return "OGP inclination must be in [0, 180] degrees."
-    return None
+    return _ogp_ephemeris_error(elements)
+
+
+def _recover_mean_motion(xno: float, x3thm1: float, beta2: float) -> float:
+    """Recover WGS-72 Brouwer motion in rad/min as in Vallado's initl."""
+    ak = (_WGS72_XKE / xno) ** (2.0 / 3.0)
+    # Match Rust recover() and _sdp4_equations._initl(). Splitting this
+    # power into sqrt and multiply can change the 225-minute branch.
+    d1 = 0.75 * _WGS72_J2 * x3thm1 / (beta2 ** 1.5)
+    delta = d1 / (ak * ak)
+    adel = ak * (1.0 - delta * delta - delta * (1.0 / 3.0 + 134.0 * delta * delta / 81.0))
+    return xno / (1.0 + d1 / (adel * adel))
+
+
+def _secular_rates(
+    xnodp: float, betao: float, pinvsq: float, cosio: float, theta2: float, x3thm1: float
+) -> tuple[float, float, float, float]:
+    # Horner form avoids rounding cos(i)^4 separately in the secular
+    # polynomials. Small rate errors accumulate on long eccentric arcs.
+    temp1 = 1.5 * _WGS72_J2 * pinvsq * xnodp
+    temp2 = 0.5 * temp1 * _WGS72_J2 * pinvsq
+    temp3 = -0.46875 * _WGS72_J4 * pinvsq * pinvsq * xnodp
+    xmdot = xnodp + 0.5 * temp1 * betao * x3thm1 + 0.0625 * temp2 * betao * (
+        13.0 + theta2 * (137.0 * theta2 - 78.0)
+    )
+    omgdot = (
+        -0.5 * temp1 * (1.0 - 5.0 * theta2)
+        + 0.0625 * temp2 * (7.0 + theta2 * (395.0 * theta2 - 114.0))
+        + temp3 * (3.0 + theta2 * (49.0 * theta2 - 36.0))
+    )
+    xhdot1 = -temp1 * cosio
+    xnodot = xhdot1 + (0.5 * temp2 * (4.0 - 19.0 * theta2) + 2.0 * temp3 * (3.0 - 7.0 * theta2)) * cosio
+    return xmdot, omgdot, xhdot1, xnodot
 
 
 def sgp4_orbital_period_min(elements: TLEElements) -> float:
@@ -522,21 +555,10 @@ def sgp4_orbital_period_min(elements: TLEElements) -> float:
     eccentricity = float(elements.eccentricity)
     if not 0.0 <= eccentricity < 1.0:
         return math.nan
-    xno = mean_motion * 2.0 * math.pi / 1440.0
-    xke = math.sqrt((3600.0 * 398600.8) / (6378.135**3))
-    a1 = (xke / xno) ** (2.0 / 3.0)
-    theta2 = math.cos(math.radians(float(elements.inclination_deg))) ** 2
-    beta2 = 1.0 - eccentricity * eccentricity
-    beta = math.sqrt(beta2)
-    # WGS-72 J2, matching the authoritative SGP4/SDP4 implementation and
-    # the native OGP backend. The previous rounded value (1.0826158e-3)
-    # produces material secular phase drift for high-eccentricity elements.
-    ck2 = 1.082616e-3 / 2.0
-    x3thm1 = 3.0 * theta2 - 1.0
-    del1 = 1.5 * ck2 * x3thm1 / ((a1 * a1) * beta * beta2)
-    ao = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
-    delo = 1.5 * ck2 * x3thm1 / ((ao * ao) * beta * beta2)
-    no_unkozai = xno / (1.0 + delo)
+    cosio = math.cos(math.radians(float(elements.inclination_deg)))
+    no_unkozai = _recover_mean_motion(
+        mean_motion / _XPDOTP, 3.0 * (cosio * cosio) - 1.0, 1.0 - eccentricity * eccentricity
+    )
     return 2.0 * math.pi / no_unkozai
 
 
@@ -570,7 +592,7 @@ def _sgp4_satdata(elements: TLEElements) -> dict[str, float]:
         "omegao": math.radians(float(elements.argp_deg)),
         "xincl": math.radians(float(elements.inclination_deg)),
         "eo": float(elements.eccentricity),
-        "xno": float(elements.mean_motion_rev_per_day) * 2.0 * math.pi / minutes_per_day,
+        "xno": float(elements.mean_motion_rev_per_day) / _XPDOTP,
         "xndt2o": float(elements.mean_motion_derivative_rev_per_day2)
         * 2.0
         * math.pi
@@ -592,12 +614,9 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
         return SGP4State(np.zeros(3), np.zeros(3), "SGP4 time offset must be finite.")
     satdata = _sgp4_satdata(elements)
     ae = 1.0
-    tothrd = 2.0 / 3.0
     xj3 = -2.53881e-6
     xkmper = 6378.135
-    ge = 398600.8
-    ck2 = 1.082616e-3 / 2.0
-    ck4 = -3.0 * -1.65597e-6 / 8.0
+    ck2 = _WGS72_J2 / 2.0
 
     unsupported = sgp4_unsupported_reason(elements)
     if unsupported:
@@ -609,19 +628,15 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
 
     s = ae + 78.0 / xkmper
     qo = ae + 120.0 / xkmper
-    xke = math.sqrt((3600.0 * ge) / (xkmper**3))
+    xke = _WGS72_XKE
     qoms2t = (qo - s) ** 4
-    a1 = (xke / satdata["xno"]) ** tothrd
     cosio = math.cos(satdata["xincl"])
     theta2 = cosio * cosio
     x3thm1 = 3.0 * theta2 - 1.0
     eosq = satdata["eo"] * satdata["eo"]
     betao2 = 1.0 - eosq
     betao = math.sqrt(betao2)
-    del1 = 1.5 * ck2 * x3thm1 / ((a1 * a1) * betao * betao2)
-    a0 = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
-    delo = 1.5 * ck2 * x3thm1 / ((a0 * a0) * betao * betao2)
-    xnodp = satdata["xno"] / (1.0 + delo)
+    xnodp = _recover_mean_motion(satdata["xno"], x3thm1, betao2)
     ao = (xke / xnodp) ** (2.0 / 3.0)
     isimp = (ao * (1.0 - satdata["eo"]) / ae) < (220.0 / xkmper + ae)
     s4 = s
@@ -634,7 +649,7 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
         qoms24 = ((120.0 - s4) * ae / xkmper) ** 4
         s4 = s4 / xkmper + ae
 
-    pinvsq = 1.0 / ((ao * ao) * (betao2 * betao2))
+    pinvsq = 1.0 / ((ao * betao2) * (ao * betao2))
     tsi = 1.0 / (ao - s4)
     eta = ao * satdata["eo"] * tsi
     etasq = eta * eta
@@ -668,15 +683,7 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
         )
     )
     c5 = 2.0 * coef1 * ao * betao2 * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
-    theta4 = theta2 * theta2
-    temp1 = 3.0 * ck2 * pinvsq * xnodp
-    temp2 = temp1 * ck2 * pinvsq
-    temp3 = 1.25 * ck4 * pinvsq * pinvsq * xnodp
-    xmdot = xnodp + 0.5 * temp1 * betao * x3thm1 + 0.0625 * temp2 * betao * (13.0 - 78.0 * theta2 + 137.0 * theta4)
-    x1m5th = 1.0 - 5.0 * theta2
-    omgdot = -0.5 * temp1 * x1m5th + 0.0625 * temp2 * (7.0 - 114.0 * theta2 + 395.0 * theta4) + temp3 * (3.0 - 36.0 * theta2 + 49.0 * theta4)
-    xhdot1 = -temp1 * cosio
-    xnodot = xhdot1 + (0.5 * temp2 * (4.0 - 19.0 * theta2) + 2.0 * temp3 * (3.0 - 7.0 * theta2)) * cosio
+    xmdot, omgdot, xhdot1, xnodot = _secular_rates(xnodp, betao, pinvsq, cosio, theta2, x3thm1)
     omgcof = satdata["bstar"] * c3 * math.cos(satdata["omegao"])
     xmcof = -(2.0 / 3.0) * coef * satdata["bstar"] * ae / eeta if nonsingular_drag else 0.0
     xnodcf = 3.5 * betao2 * xhdot1 * c1
@@ -792,10 +799,11 @@ def sgp4_propagate_teme(elements: TLEElements, tsince_min: float) -> SGP4State:
     vv = mv * math.cos(uk) - nv * math.sin(uk)
     pos_er = rk * uv
     vel_er_per_min = rdotk * uv + rfdotk * vv
-    return SGP4State(
-        position_teme_km=np.array(pos_er * xkmper, dtype=float),
-        velocity_teme_km_s=np.array(vel_er_per_min * xkmper / 60.0, dtype=float),
-    )
+    position = pos_er * xkmper
+    velocity = vel_er_per_min * xkmper / 60.0
+    if not all(map(math.isfinite, position)) or not all(map(math.isfinite, velocity)):
+        return SGP4State(np.zeros(3), np.zeros(3), "Non-finite OGP state")
+    return SGP4State(position, velocity)
 
 
 def sgp4_propagate_teme_batch_reference(
@@ -936,10 +944,13 @@ _SGP4_NUMBA_ERROR_MESSAGES = {
     4: "SGP4 propagated orbit became invalid.",
     5: "SGP4 semi-latus rectum became invalid.",
     6: _DECAY_ERROR,
+    7: "Non-finite OGP state",
 }
 
 
 if njit is not None:
+    _recover_mean_motion_numba = njit(cache=True)(_recover_mean_motion)
+    _secular_rates_numba = njit(cache=True)(_secular_rates)
 
     @njit(cache=True)
     def _sgp4_numba_state(
@@ -957,12 +968,9 @@ if njit is not None:
         vel_out: np.ndarray,
     ) -> int:
         ae = 1.0
-        tothrd = 2.0 / 3.0
         xj3 = -2.53881e-6
         xkmper = 6378.135
-        ge = 398600.8
-        ck2 = 1.082616e-3 / 2.0
-        ck4 = -3.0 * -1.65597e-6 / 8.0
+        ck2 = _WGS72_J2 / 2.0
         if xno <= 0.0:
             return 2
         if eo < 0.0 or eo >= 1.0:
@@ -970,19 +978,15 @@ if njit is not None:
 
         s = ae + 78.0 / xkmper
         qo = ae + 120.0 / xkmper
-        xke = math.sqrt((3600.0 * ge) / (xkmper**3))
+        xke = _WGS72_XKE
         qoms2t = (qo - s) ** 4
-        a1 = (xke / xno) ** tothrd
         cosio = math.cos(xincl)
         theta2 = cosio * cosio
         x3thm1 = 3.0 * theta2 - 1.0
         eosq = eo * eo
         betao2 = 1.0 - eosq
         betao = math.sqrt(betao2)
-        del1 = 1.5 * ck2 * x3thm1 / ((a1 * a1) * betao * betao2)
-        a0 = a1 * (1.0 - del1 * (1.0 / 3.0 + del1 * (1.0 + 134.0 / 81.0 * del1)))
-        delo = 1.5 * ck2 * x3thm1 / ((a0 * a0) * betao * betao2)
-        xnodp = xno / (1.0 + delo)
+        xnodp = _recover_mean_motion_numba(xno, x3thm1, betao2)
         ao = (xke / xnodp) ** (2.0 / 3.0)
         period_min = (2.0 * math.pi) / xnodp
         if period_min >= SGP4_DEEP_SPACE_PERIOD_THRESHOLD_MIN:
@@ -998,7 +1002,7 @@ if njit is not None:
             qoms24 = ((120.0 - s4) * ae / xkmper) ** 4
             s4 = s4 / xkmper + ae
 
-        pinvsq = 1.0 / ((ao * ao) * (betao2 * betao2))
+        pinvsq = 1.0 / ((ao * betao2) * (ao * betao2))
         tsi = 1.0 / (ao - s4)
         eta = ao * eo * tsi
         etasq = eta * eta
@@ -1029,21 +1033,7 @@ if njit is not None:
             )
         )
         c5 = 2.0 * coef1 * ao * betao2 * (1.0 + 2.75 * (etasq + eeta) + eeta * etasq)
-        theta4 = theta2 * theta2
-        temp1 = 3.0 * ck2 * pinvsq * xnodp
-        temp2 = temp1 * ck2 * pinvsq
-        temp3 = 1.25 * ck4 * pinvsq * pinvsq * xnodp
-        xmdot = xnodp + 0.5 * temp1 * betao * x3thm1 + 0.0625 * temp2 * betao * (
-            13.0 - 78.0 * theta2 + 137.0 * theta4
-        )
-        x1m5th = 1.0 - 5.0 * theta2
-        omgdot = (
-            -0.5 * temp1 * x1m5th
-            + 0.0625 * temp2 * (7.0 - 114.0 * theta2 + 395.0 * theta4)
-            + temp3 * (3.0 - 36.0 * theta2 + 49.0 * theta4)
-        )
-        xhdot1 = -temp1 * cosio
-        xnodot = xhdot1 + (0.5 * temp2 * (4.0 - 19.0 * theta2) + 2.0 * temp3 * (3.0 - 7.0 * theta2)) * cosio
+        xmdot, omgdot, xhdot1, xnodot = _secular_rates_numba(xnodp, betao, pinvsq, cosio, theta2, x3thm1)
         omgcof = bstar * c3 * math.cos(omegao)
         xmcof = -(2.0 / 3.0) * coef * bstar * ae / eeta if nonsingular_drag else 0.0
         xnodcf = 3.5 * betao2 * xhdot1 * c1
@@ -1181,6 +1171,11 @@ if njit is not None:
         vel_out[0] = (rdotk * uv0 + rfdotk * vv0) * xkmper / 60.0
         vel_out[1] = (rdotk * uv1 + rfdotk * vv1) * xkmper / 60.0
         vel_out[2] = (rdotk * uv2 + rfdotk * vv2) * xkmper / 60.0
+        for axis in range(3):
+            if not math.isfinite(pos_out[axis]) or not math.isfinite(vel_out[axis]):
+                pos_out[:] = 0.0
+                vel_out[:] = 0.0
+                return 7
         return 0
 
     @njit(cache=True, parallel=True)

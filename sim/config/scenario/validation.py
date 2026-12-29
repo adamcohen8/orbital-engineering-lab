@@ -167,7 +167,7 @@ def _require_rust_symbols(path: str, symbols: tuple[str, ...]) -> None:
     try:
         import oel_rust_orbit as native
     except ImportError as exc:
-        raise ValueError(f"{path} requires the optional oel_rust_orbit wheel in this Python environment.") from exc
+        raise ValueError(f"{path} requires the oel_rust_orbit wheel in this Python environment.") from exc
     missing = [name for name in symbols if not callable(getattr(native, name, None))]
     if missing:
         raise ValueError(f"{path} requires an updated oel_rust_orbit wheel; missing kernels: {', '.join(missing)}.")
@@ -349,6 +349,25 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
     propagation_method = default_propagation_method
     integrator = str(orbit.get("integrator", "rk4") or "rk4").strip().lower()
     system_forces = list(getattr(simulator, "system_force_models", []) or [])
+    if getattr(analysis, "enabled", False) and getattr(analysis, "study_type", None) == "covariance":
+        # The covariance replay perturbs each satellite's ECI orbit propagator
+        # independently. It cannot replay a rotating state, an OGP provider,
+        # or a coupled system step with the other object's state held fixed.
+        if model != "two_body":
+            raise ValueError("analysis.covariance requires Earth-centered ECI ONP, not rotating CR3BP states.")
+        if system_forces or collisions.get("enabled", False) or getattr(simulator, "docking", None):
+            raise ValueError("analysis.covariance cannot replay system forces, collisions or docking.")
+        for object_id, section in covariance.objects.items():
+            if not section.enabled:
+                continue
+            obj = cfg.objects.get(object_id)
+            # Analysis sections can be parsed before all participants are
+            # bound. Execution checks membership against the actual run.
+            if obj is None or not obj.enabled or obj.kind != "satellite":
+                continue
+            if effective_propagation_method(obj) != "special":
+                path = f"analysis.covariance.objects.{object_id}"
+                raise ValueError(f"{path} requires ECI ONP special propagation, not an OGP ephemeris.")
     ogp_objects = [
         (object_id, obj)
         for object_id, obj in cfg.objects.items()
@@ -366,7 +385,7 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
             ogp_native = _extension()
         except RuntimeError as exc:
             raise ValueError(
-                "objects.*.general.numeric_backend=rust requires an optional Rust OGP wheel (oel_rust_ogp or oel_rust_orbit)."
+                "objects.*.general.numeric_backend=rust requires a compatible Rust OGP wheel (oel_rust_ogp or oel_rust_orbit)."
             ) from exc
         if not hasattr(ogp_native, "OGPContext"):
             raise ValueError("objects.*.general.numeric_backend=rust requires an OGP-enabled oel_rust_orbit wheel.")
@@ -379,7 +398,7 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
         from importlib.util import find_spec
 
         if find_spec("oel_rust_orbit") is None:
-            raise ValueError(f"{path} requires the optional oel_rust_orbit wheel in this Python environment.")
+            raise ValueError(f"{path} requires the oel_rust_orbit wheel in this Python environment.")
         if model == "cr3bp":
             import oel_rust_orbit
 
@@ -466,6 +485,7 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
     heating = cfg.simulator.dynamics.get("aerodynamic_heating", {})
     rocket = dynamics.get("rocket") or {}
     rocket_aero = rocket.get("aero")
+    heating_members = None
     if "coefficient_table" in rocket or (isinstance(rocket_aero, dict) and "coefficient_table" in rocket_aero):
         raise ValueError("Declare the rocket coefficient_table under objects.<id>.specs.aero.")
     for oid, obj in cfg.objects.items():
@@ -494,8 +514,13 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
                     f"{oid}.specs.thermal.atmospheric_heating requires "
                     "simulator.dynamics.aerodynamic_heating.enabled=true."
                 )
-            selected = heating.get("object_ids") or tuple(cfg.objects)
-            if oid not in selected:
+            if heating_members is None:
+                # Index normalized IDs once. Keep the original sequence below for
+                # ordered diagnostics, and preserve direct calls with raw values.
+                heating_members = heating.get("object_ids") or cfg.objects
+                if type(heating_members) is list and all(type(key) is str for key in heating_members):
+                    heating_members = set(heating_members)
+            if oid not in heating_members:
                 raise ValueError(
                     f"{oid}.specs.thermal.atmospheric_heating requires the object in "
                     "simulator.dynamics.aerodynamic_heating.object_ids."
@@ -608,6 +633,16 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
             raise ValueError(
                 f"objects.{oid}.initial_state uses a rotating state and requires simulator.dynamics.orbit.model=cr3bp."
             )
+        if obj.enabled and model != "cr3bp" and "relative_to_target_ric" in obj.initial_state:
+            # Lunar RIC initialization subtracts the fixed rotating CR3BP
+            # Moon state. That origin cannot be subtracted from ECI states.
+            ric = obj.initial_state["relative_to_target_ric"]
+            origin = str(ric.get("reference_frame", ric.get("origin", "target"))).strip().lower()
+            if origin.replace("-", "_") in {"moon", "moon_ric", "lunar", "lunar_ric"}:
+                raise ValueError(
+                    f"objects.{oid}.initial_state.relative_to_target_ric uses a lunar origin "
+                    "and requires simulator.dynamics.orbit.model=cr3bp."
+                )
         if not obj.enabled or not obj.force_models:
             continue
         path = f"objects.{oid}.force_models"
@@ -674,6 +709,22 @@ def _validate_physics_runtime_settings(cfg: SimulationScenarioConfig) -> None:
                 + "."
             )
 
+        from sim.dynamics.orbit.cr3bp import cr3bp_system
+
+        cr3bp_system(str(orbit.get("cr3bp_system") or "earth_moon"))
+        # These forms synthesize Earth-centered inertial states. No
+        # alignment to the ideal rotating model is defined at this boundary.
+        earth_forms = {"coes", "tle", "ogp_mean_elements", "default_circular_earth", "source"}
+        for oid, obj in cfg.objects.items():
+            if not obj.enabled or obj.kind != "satellite" or effective_propagation_method(obj) != "special":
+                continue
+            incompatible = earth_forms.intersection(obj.initial_state)
+            if incompatible:
+                raise ValueError(
+                    f"objects.{oid}.initial_state.{sorted(incompatible)[0]} is Earth-centered and cannot "
+                    "initialize model=cr3bp. Use cr3bp_rotating or cr3bp_halo."
+                )
+
     sh = dict(orbit.get("spherical_harmonics", {}) or {})
     if _parse_bool(sh.get("enabled", False), "simulator.dynamics.orbit.spherical_harmonics.enabled"):
         degree = int(sh.get("degree", 0) or 0)
@@ -729,16 +780,30 @@ def _validate_object_references(cfg: SimulationScenarioConfig) -> None:
         "relative_to_target_cislunar",
         "relative_cislunar",
     }
-    enabled_rockets = [
+    # The virtual orbit shares the same key space as physical objects in
+    # world truth, decision inputs, knowledge and interactive snapshots.
+    if "target_reference" in objects and objects["target_reference"].enabled and any(
+        section.enabled and (section.reference_orbit or {}).get("enabled", False)
+        for section in objects.values()
+    ):
+        raise ValueError(
+            "objects.target_reference conflicts with the virtual target_reference created by reference_orbit.enabled."
+        )
+    enabled_rockets = {
         object_id
         for object_id, section in objects.items()
         if bool(getattr(section, "enabled", False)) and str(getattr(section, "kind", "")).strip().lower() == "rocket"
-    ]
+    }
     termination = cfg.simulator.termination
     policies = dict(termination.get("by_object", {}) or {})
     for object_id, section in objects.items():
         specs = getattr(section, "specs", {}) or {}
         if "landing_gear" not in specs:
+            if section.enabled and section.kind == "rocket" and section.flight_software is not None:
+                raise ValueError(
+                    f"objects.{object_id}.flight_software requires a satellite. "
+                    "Use rocket guidance or mission execution for rocket commands."
+                )
             continue
         from sim.rocket.landing_gear import LandingGear
 
@@ -774,9 +839,29 @@ def _validate_object_references(cfg: SimulationScenarioConfig) -> None:
         orbit = dict(cfg.simulator.dynamics.get("orbit", {}) or {})
         if orbit.get("model", "two_body") != "two_body":
             raise ValueError(f"{path} requires Earth-centered two_body dynamics.")
+    # Relative initialization and virtual reference orbits consume truth
+    # coordinates directly. Rockets and OGP supply ECI even under CR3BP.
+    incompatible_references: set[str] = set()
+    orbit = cfg.simulator.dynamics.get("orbit", {}) or {}
+    if str(orbit.get("model", "")).strip().lower() == "cr3bp":
+        default_method = str(orbit.get("propagation_method") or "special").strip().lower()
+        incompatible_references = enabled_rockets.union(
+            oid for oid, obj in objects.items()
+            if obj.enabled and (obj.propagation_method or default_method) == "general"
+        )
     relative_dependencies: dict[str, str] = {}
     for object_id, section in objects.items():
         initial_state = dict(getattr(section, "initial_state", {}) or {})
+        if section.reference_orbit.get("enabled", False) and (
+            section.kind != "satellite" or "source" in initial_state
+        ):
+            raise ValueError(
+                f"objects.{object_id}.reference_orbit.enabled requires a satellite initialized at scenario start."
+            )
+        if section.reference_orbit.get("enabled", False) and object_id in incompatible_references:
+            raise ValueError(
+                f"objects.{object_id}.reference_orbit cannot initialize model=cr3bp from Earth-centered OGP truth."
+            )
         if initial_state.get("source") in {"rocket_deployment", "rocket_insertion"} and not enabled_rockets:
             raise ValueError(
                 f"objects.{object_id}.initial_state.source requires at least one enabled rocket object."
@@ -804,24 +889,31 @@ def _validate_object_references(cfg: SimulationScenarioConfig) -> None:
         if not bool(getattr(reference, "enabled", False)):
             raise ValueError(f"{path} references disabled object '{reference_id}'.")
         if selected_forms:
+            reference_state = dict(getattr(reference, "initial_state", {}) or {})
+            if reference_state.get("source") == "rocket_insertion" or (
+                reference_state.get("source") == "rocket_deployment" and reference_state.get("deploy_time_s") != 0.0
+            ):
+                raise ValueError(f"{path} references object '{reference_id}' before deployment at the initial epoch.")
+            if section.enabled and reference_id in incompatible_references:
+                raise ValueError(
+                    f"{path} references Earth-centered object '{reference_id}' and cannot initialize model=cr3bp."
+                )
             relative_dependencies[str(object_id)] = reference_id
 
-    visiting: set[str] = set()
     visited: set[str] = set()
-
-    def visit(object_id: str, chain: list[str]) -> None:
-        if object_id in visited:
-            return
-        if object_id in visiting:
-            start = chain.index(object_id)
-            cycle = chain[start:] + [object_id]
-            raise ValueError("Relative initial-state reference cycle: " + " -> ".join(cycle))
-        visiting.add(object_id)
-        reference_id = relative_dependencies.get(object_id)
-        if reference_id in relative_dependencies:
-            visit(str(reference_id), [*chain, str(reference_id)])
-        visiting.remove(object_id)
-        visited.add(object_id)
-
     for object_id in sorted(relative_dependencies):
-        visit(object_id, [object_id])
+        if object_id in visited:
+            continue
+        # Each relative state has one reference. Walk its chain without
+        # consuming a Python stack frame for every dependent object.
+        chain = [object_id]
+        visiting: set[str] = set()
+        while object_id in relative_dependencies and object_id not in visited:
+            if object_id in visiting:
+                start = chain.index(object_id)
+                cycle = chain[start:] + [object_id]
+                raise ValueError("Relative initial-state reference cycle: " + " -> ".join(cycle))
+            visiting.add(object_id)
+            object_id = relative_dependencies[object_id]
+            chain.append(object_id)
+        visited.update(visiting)

@@ -471,14 +471,18 @@ def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.nd
         sun_explicit = _validated_position_vector(env["sun_pos_eci_km"], "sun_pos_eci_km")
     if moon_explicit is None and "moon_pos_eci_km" in env:
         moon_explicit = _validated_position_vector(env["moon_pos_eci_km"], "moon_pos_eci_km")
-    if sun_explicit is not None and moon_explicit is not None:
+    # A supplied body leaves only one provider request. Requiring a complete
+    # pair here would silently discard a valid single-body callback.
+    if sun_explicit is not None:
+        if moon_explicit is None:
+            moon_explicit = _resolve_moon_position_eci_km(env, t_s)
         return sun_explicit, moon_explicit
+    if moon_explicit is not None:
+        return resolve_sun_position_eci_km(env, t_s), moon_explicit
 
     jd = resolved_jd_utc(env=env, t_s=t_s)
     if jd is None:
-        sun = sun_explicit if sun_explicit is not None else _fallback_sun_position(env)
-        moon = moon_explicit if moon_explicit is not None else np.array([384400.0, 0.0, 0.0], dtype=float)
-        return sun, moon
+        return _fallback_sun_position(env), np.array([384400.0, 0.0, 0.0], dtype=float)
 
     eph_callable = env.get("ephemeris_callable", None)
     if callable(eph_callable):
@@ -487,10 +491,15 @@ def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.nd
             if "sun_pos_eci_km" in out and "moon_pos_eci_km" in out:
                 sun = _validated_position_vector(out["sun_pos_eci_km"], "sun_pos_eci_km")
                 moon = _validated_position_vector(out["moon_pos_eci_km"], "moon_pos_eci_km")
-                return (
-                    sun_explicit if sun_explicit is not None else sun,
-                    moon_explicit if moon_explicit is not None else moon,
-                )
+                return sun, moon
+            # A partial provider result must match the per-force resolver.
+            # Resolve only the missing body without invoking the hook twice.
+            if "sun_pos_eci_km" in out:
+                sun = _validated_position_vector(out["sun_pos_eci_km"], "sun_pos_eci_km")
+                return sun, _resolve_moon_position_eci_km(dict(env, ephemeris_callable=None), t_s)
+            if "moon_pos_eci_km" in out:
+                moon = _validated_position_vector(out["moon_pos_eci_km"], "moon_pos_eci_km")
+                return resolve_sun_position_eci_km(dict(env, ephemeris_callable=None), t_s), moon
 
     mode = str(env.get("ephemeris_mode", "analytic_enhanced")).lower()
     if mode in ("de440_hpop", "hpop_de440", "de440"):
@@ -504,24 +513,21 @@ def resolve_sun_moon_positions(env: dict, t_s: float) -> tuple[np.ndarray, np.nd
             sun, moon = hpop_de440_sun_moon_positions_km(jd, env)
             sun = _validated_position_vector(sun, "sun_pos_eci_km")
             moon = _validated_position_vector(moon, "moon_pos_eci_km")
-            return sun_explicit if sun_explicit is not None else sun, moon_explicit if moon_explicit is not None else moon
+            return sun, moon
         pos = hpop_de440_positions_km(jd, env)
         sun = _validated_position_vector(pos["sun"], "sun_pos_eci_km")
         moon = _validated_position_vector(pos["moon"], "moon_pos_eci_km")
-        return sun_explicit if sun_explicit is not None else sun, moon_explicit if moon_explicit is not None else moon
+        return sun, moon
     if mode in ("spice", "spiceypy"):
         from sim.dynamics.orbit.spice import spice_sun_moon_positions_eci_km
 
         sun, moon = spice_sun_moon_positions_eci_km(jd, env)
         sun = _validated_position_vector(sun, "sun_pos_eci_km")
         moon = _validated_position_vector(moon, "moon_pos_eci_km")
-        return sun_explicit if sun_explicit is not None else sun, moon_explicit if moon_explicit is not None else moon
+        return sun, moon
     if mode in ("analytic_simple", "simple", "analytic_enhanced", "enhanced", ""):
         sun, moon = _analytic_sun_moon_positions(float(jd), mode in ("analytic_simple", "simple"))
-        return (
-            sun_explicit if sun_explicit is not None else sun.copy(),
-            moon_explicit if moon_explicit is not None else moon.copy(),
-        )
+        return sun.copy(), moon.copy()
     raise ValueError(
         "ephemeris_mode must be one of: analytic_enhanced, analytic_simple, de440, hpop_de440, de440_hpop, spice, spiceypy."
     )
@@ -572,6 +578,14 @@ def resolve_body_position_eci_km(body_name: str, env: dict, t_s: float) -> np.nd
     )
 
 
+def _de440_epoch_eop_path(env: dict) -> str | None:
+    if str(env.get("ephemeris_mode", "")).lower() in {"de440_hpop", "hpop_de440", "de440"}:
+        path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
+        if path:
+            return str(path)
+    return None
+
+
 def active_epoch_eop_paths(env: dict) -> tuple[str, ...]:
     """Select the EOP resources used by the configured frame and ephemeris models."""
     from sim.dynamics.orbit.frames import (
@@ -586,10 +600,9 @@ def active_epoch_eop_paths(env: dict) -> tuple[str, ...]:
             path = env.get(prefix + "eop_path", env.get("drag_eop_path") if prefix == "density_" else env.get("eop_path"))
             if path not in (None, ""):
                 active_paths.append(str(path))
-    if str(env.get("ephemeris_mode", "")).lower() in {"de440_hpop", "hpop_de440", "de440"}:
-        path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
-        if path:
-            active_paths.append(str(path))
+    path = _de440_epoch_eop_path(env)
+    if path:
+        active_paths.append(path)
     return tuple(dict.fromkeys(active_paths))
 
 
@@ -613,7 +626,10 @@ def resolved_jd_utc(env: dict, t_s: float) -> float | None:
         from sim.dynamics.orbit.frames import _validate_eop_elapsed_interval
 
         for path in active_epoch_eop_paths(env):
-            _validate_eop_elapsed_interval(jd_utc_start, elapsed_s, path)
+            # Frame rotations guard their own interpolation. The epoch clock
+            # samples DAT only for DE440 without an explicit UTC offset.
+            interpolate = env.get("de440_tai_utc_s") is None and path == _de440_epoch_eop_path(env)
+            _validate_eop_elapsed_interval(jd_utc_start, elapsed_s, path, interpolate=interpolate)
         return jd_utc_start + elapsed_s / 86400.0
     return None
 

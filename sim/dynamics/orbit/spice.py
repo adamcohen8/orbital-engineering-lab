@@ -163,6 +163,7 @@ def spice_sun_moon_positions_eci_km(jd_utc: float, env: dict) -> tuple[np.ndarra
 
     Supported env settings:
     - spice_ephemeris_callable(jd_utc, env) -> {"sun_pos_eci_km": ..., "moon_pos_eci_km": ...}
+    - spice_body_ephemeris_callable(name, jd_utc, env) if no pair provider is set
     - spice_kernels: list[str] paths to kernels (.bsp/.tls/.tpc etc)
     - spice_frame: default "J2000"
     - spice_abcorr: default "NONE"
@@ -176,6 +177,12 @@ def spice_sun_moon_positions_eci_km(jd_utc: float, env: dict) -> tuple[np.ndarra
         if isinstance(out, dict) and "sun_pos_eci_km" in out and "moon_pos_eci_km" in out:
             return _normalize_vec3(out["sun_pos_eci_km"]), _normalize_vec3(out["moon_pos_eci_km"])
         raise RuntimeError("spice_ephemeris_callable must return dict with 'sun_pos_eci_km' and 'moon_pos_eci_km'.")
+
+    if callable(env.get("spice_body_ephemeris_callable")):
+        return (
+            spice_body_position_eci_km("sun", jd_utc, env),
+            spice_body_position_eci_km("moon", jd_utc, env),
+        )
 
     try:
         import spiceypy as sp  # type: ignore

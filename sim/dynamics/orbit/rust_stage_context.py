@@ -325,6 +325,10 @@ def try_native_stage_context(
         body_mode = 0
     density = env.get("density_kg_m3")
     model = str(env.get("atmosphere_model", "")).lower()
+    # The compact frame ABI advances every rotation by stage time.
+    # A fixed current JD needs the adapter's zero-offset density rotation.
+    if 2 in codes and density is None and jd is None and env.get("jd_utc") is not None and model != "exponential":
+        return None
     explicit = None
     if (
         density is None
@@ -350,6 +354,23 @@ def try_native_stage_context(
     )
     if pinned and tuple(signatures.values()) != resources.versions:
         raise RuntimeError("ONP resources changed while preparing native history")
+
+    body_path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
+    clock = None
+    clock_version = None
+    if body_mode == 1 and not body_path and env.get("de440_tai_utc_s") is None:
+        # With no supplied offset or EOP, the offset can change across
+        # arbitrary (including backward) stage queries. Use the same clock
+        # as the reference resolver and bind shared rows to its leap table.
+        from sim.dynamics.orbit.de440_hpop import _de440_tai_minus_utc
+        from sim.dynamics.orbit.frame_time import _leap_table
+
+        if not getattr(constructor, "supports_de440_clock", lambda: False)():
+            if pinned:
+                resources.bind()
+            return None
+        clock = _de440_tai_minus_utc
+        clock_version = _leap_table().sha256
 
     def frozen(value):
         if value is None or isinstance(value, _SCALAR_TYPES):
@@ -386,6 +407,7 @@ def try_native_stage_context(
             pinned,
             explicit is not None,
             tide_bodies,
+            clock_version,
             tuple(fields),
         )
     except TypeError:
@@ -411,6 +433,17 @@ def try_native_stage_context(
     # Never install schedule data into a previously published context.
     if share:
         cacheable = False
+    if cacheable:
+        # Native callbacks retain the objects in the shallow native_env copy.
+        # Equal snapshots from different mutable owners are not interchangeable.
+        # Keep these process-local identities out of shared geometry signatures.
+        owners = tuple(sorted(
+            (str(name), id(value)) for name, value in env.items()
+            if isinstance(value, (np.ndarray, list, tuple, dict))
+            and not str(name).startswith("_")
+            and name not in {"world_truth", "sim_t_s", "object_id", "spherical_harmonics_terms"}
+        ))
+        key = (key, owners)
     cached = cache.get(key) if cacheable else None
     if cached is not None and not cached.using_fallback():
         if pinned:
@@ -426,9 +459,10 @@ def try_native_stage_context(
         if any(table and any(any(column) for column in table[5:]) for _, _, _, table, _ in frames):
             return None  # Older wheels retain the corrected Python stage adapter.
         frames = [(mode, jd, values, table[:5], path) for mode, jd, values, table, path in frames]
-    body_path = env.get("de440_eop_path") or env.get("spherical_harmonics_eop_path") or env.get("drag_eop_path")
     body_context = FrameContext(
-        model=FRAME_MODEL_IAU76_80_EOP, jd_utc_start=jd, eop_path=body_path if body_mode == 1 else None, dat_s=37.0
+        model=FRAME_MODEL_IAU76_80_EOP,
+        jd_utc_start=jd if jd is not None else env.get("jd_utc"),
+        eop_path=body_path if body_mode == 1 else None,
     )
     # Ephemeris interpolation always has error-on-coverage policy, independent
     # of the frame's configured hold policy.
@@ -515,6 +549,8 @@ def try_native_stage_context(
         return float(density_from_model(model, np.asarray(raw_state, dtype=float)[:3], float(time), env=stage_env))
 
     body_options = {"density_body_inputs": True} if density_body_inputs else {}
+    if clock is not None:
+        body_options["de440_clock"] = clock
     if tide_bodies and de440 and pinned and hasattr(constructor, "_geometry_bytes"):
         precision_body_inputs = True
         body_options["precision_body_inputs"] = True

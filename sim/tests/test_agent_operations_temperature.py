@@ -201,6 +201,23 @@ def test_disrupted_recovery_window_never_authorizes_resume(service, disruption):
     assert svc.evaluate(ProcedureAction(2, 1, "resume_payload"))["disposition"] != "permitted"
 
 
+def test_recovery_window_restarts_at_last_rise(service):
+    svc, _, _ = service
+    action, _ = apply_suspend(service)
+    resume = ProcedureAction(102, 1, "resume_payload")
+    for sequence, seconds, temperature in [(2, 10, 60), (3, 20, 64), (4, 30, 63)]:
+        deliver(service, sequence, seconds, temperature)
+    assert svc.verify(action.request_id)["status"] == "monitoring"
+    assert svc.evaluate(resume)["disposition"] == "insufficient_evidence"
+
+    deliver(service, 5, 40, 62)
+    assert svc.verify(action.request_id)["status"] == "recovered"
+    assert svc.evaluate(resume)["disposition"] == "permitted"
+    for sequence, seconds in enumerate(range(50, 91, 10), 6):
+        deliver(service, sequence, seconds, 62)
+    assert svc.verify(action.request_id)["status"] == "recovered"
+
+
 def test_failure_to_cool_and_fresh_transport_cannot_hide_old_measurement(service):
     svc, current, _ = service
     action, _ = apply_suspend(service)

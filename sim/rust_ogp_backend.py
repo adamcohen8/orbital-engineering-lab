@@ -1,4 +1,4 @@
-"""Optional Rust OGP-SGP4/SDP4 binding on OEL's numeric mean-element contract."""
+"""Rust OGP-SGP4/SDP4 binding on OEL's numeric mean-element contract."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from numbers import Integral
 
 import numpy as np
 
-from sim.dynamics.orbit.tle import TLEElements
+from sim.dynamics.orbit.tle import TLEElements, _ogp_ephemeris_error
 
 _FULL_LOADER_FAILURE_MARKER = "Rust orbit backend requested but oel_rust_orbit is unavailable"
 
@@ -23,9 +23,9 @@ def _ogp_only_extension(full_error: BaseException | None = None):
         return import_module("oel_rust_ogp")
     except ImportError as standalone_error:
         detail = (
-            "Rust OGP requires the optional oel_rust_ogp wheel; a compatible "
-            "oel_rust_orbit wheel is also supported; "
-            "see docs/ogp-parallelism.md for the public source build."
+            "Rust OGP requires the oel_rust_ogp wheel or a compatible "
+            "oel_rust_orbit wheel. "
+            "See docs/ogp-parallelism.md for the public source build."
         )
         if full_error is not None:
             detail += f" Full-wheel compatibility failure: {full_error}."
@@ -55,7 +55,27 @@ def _extension():
     return _ogp_only_extension(RuntimeError("full oel_rust_orbit wheel does not expose OGPContext"))
 
 
+def _validate_ogp_minutes(offsets: object) -> None:
+    """Reject time units, complex values and masks before a lossy float cast."""
+    # NaT can cast to a finite -9e18 minutes. Inspect nested rows before
+    # stacking loses their masks, and unwrap object cells before conversion.
+    if isinstance(offsets, np.ndarray):
+        if np.ma.is_masked(offsets) or offsets.dtype.kind in "mMc":
+            raise ValueError("OGP time offsets must be unmasked values in real minutes.")
+        if offsets.dtype.kind != "O":
+            return
+        offsets = offsets.flat
+    elif not isinstance(offsets, (list, tuple)):
+        if isinstance(offsets, (np.datetime64, np.timedelta64, complex, np.complexfloating)):
+            raise ValueError("OGP time offsets must be unmasked values in real minutes.")
+        return
+    for offset in offsets:
+        _validate_ogp_minutes(offset)
+
+
 def _numeric_elements(elements: TLEElements) -> list[float]:
+    if error := _ogp_ephemeris_error(elements):
+        raise ValueError(error)
     return [
         float(elements.epoch_jd_utc),
         float(elements.mean_motion_rev_per_day),
@@ -75,6 +95,7 @@ class RustOGPContext:
         self._native = _extension().OGPContext(_numeric_elements(elements))
 
     def propagate(self, tsince_min: float) -> tuple[np.ndarray, np.ndarray]:
+        _validate_ogp_minutes(tsince_min)
         if hasattr(self._native, "propagate_bytes"):
             values = np.frombuffer(self._native.propagate_bytes(float(tsince_min)), dtype="<f8").copy()
             return values[:3], values[3:]
@@ -82,6 +103,7 @@ class RustOGPContext:
         return np.asarray(position, dtype=np.float64), np.asarray(velocity, dtype=np.float64)
 
     def propagate_many(self, tsince_min: np.ndarray | list[float]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        _validate_ogp_minutes(tsince_min)
         times = np.asarray(tsince_min, dtype=np.float64).reshape(-1)
         if hasattr(self._native, "propagate_many_bytes"):
             positions, velocities, sparse_errors = self._native.propagate_many_bytes(np.asarray(times, dtype="<f8").tobytes())
@@ -151,23 +173,37 @@ def propagate_batch(
 def propagate_batch_with_telemetry(
     elements: list[TLEElements], time_grid: np.ndarray, *, workers: int | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, dict[str, object]]:
+    _validate_ogp_minutes(time_grid)
     allocated = resolve_ogp_batch_workers(workers)
     native = _extension()
     shape = (*time_grid.shape, 3)
     errors = np.full(time_grid.shape, "", dtype=object)
     telemetry: dict[str, object] = {
+        "binding": "OGPContext.propagate_many",
         "workers_requested": int(workers or 0),
         "workers_allocated": allocated,
         "workers_used": 1,
         "execution_backend": "serial",
         "reason": "compatible wheel uses serial propagation",
     }
+    if hasattr(native, "ogp_propagate_batch_parallel_bytes") or hasattr(native, "ogp_propagate_batch_bytes"):
+        rows = []
+        for index, element in enumerate(elements):
+            try:
+                rows.append(_numeric_elements(element))
+            except ValueError as exc:
+                # An invalid zero epoch makes native code skip this entire
+                # row. Preserve the specific input diagnostic below.
+                rows.append([0.0] * 8)
+                errors[index, :] = str(exc)
+        numeric = np.asarray(rows, dtype="<f8")
+        del rows
     if hasattr(native, "ogp_propagate_batch_parallel_bytes"):
-        numeric = np.asarray([_numeric_elements(element) for element in elements], dtype="<f8")
         positions, velocities, sparse_errors, used = native.ogp_propagate_batch_parallel_bytes(
             numeric.tobytes(), np.asarray(time_grid, dtype="<f8").tobytes(), time_grid.shape[1], allocated,
         )
         telemetry.update(
+            binding="ogp_propagate_batch_parallel_bytes",
             workers_used=used,
             execution_backend="native_threads" if used > 1 else "serial",
             reason=("bounded object workers" if used > 1 else
@@ -175,18 +211,18 @@ def propagate_batch_with_telemetry(
                     "small batch, one object, or native CPU limit"),
         )
         for index, error in sparse_errors:
-            errors.flat[index] = error
+            errors.flat[index] = errors.flat[index] or error
         return (
             np.frombuffer(positions, dtype="<f8").reshape(shape).copy(),
             np.frombuffer(velocities, dtype="<f8").reshape(shape).copy(), errors, telemetry,
         )
     if hasattr(native, "ogp_propagate_batch_bytes"):
-        numeric = np.asarray([_numeric_elements(element) for element in elements], dtype="<f8")
+        telemetry["binding"] = "ogp_propagate_batch_bytes"
         positions, velocities, sparse_errors = native.ogp_propagate_batch_bytes(
             numeric.tobytes(), np.asarray(time_grid, dtype="<f8").tobytes(), time_grid.shape[1],
         )
         for index, error in sparse_errors:
-            errors.flat[index] = error
+            errors.flat[index] = errors.flat[index] or error
         return (
             np.frombuffer(positions, dtype="<f8").reshape(shape).copy(),
             np.frombuffer(velocities, dtype="<f8").reshape(shape).copy(),
@@ -266,6 +302,7 @@ class RustOGPSensitivityContext:
 
     def sample(self, minutes, *, columns=None, direction=None, loss_gradient=None, probes=()):
         """Use zero-based column indices and full-width physical input and loss vectors."""
+        _validate_ogp_minutes(minutes)
         return self._native.sample(
             float(minutes), columns=columns, direction=direction, loss_gradient=loss_gradient,
             probes=[_numeric_elements(point) for point in probes],

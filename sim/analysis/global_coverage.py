@@ -444,10 +444,13 @@ def _prepare_ecef_state(
     attitudes_quat_bn: np.ndarray,
     mounting_quaternion: np.ndarray,
     frame_context: FrameContext,
+    *,
+    numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, np.ndarray]:
     if frame_context.model == FRAME_MODEL_SIMPLE_GMST:
         return _prepare_simple_gmst_ecef_state(
-            times, positions_eci, attitudes_quat_bn, mounting_quaternion, frame_context
+            times, positions_eci, attitudes_quat_bn, mounting_quaternion, frame_context,
+            numeric_backend=numeric_backend,
         )
     positions_ecef = np.empty_like(positions_eci)
     boresight_ecef = np.empty_like(positions_eci)
@@ -478,11 +481,13 @@ def _prepare_simple_gmst_ecef_state(
     attitudes_quat_bn: np.ndarray,
     mounting_quaternion: np.ndarray,
     frame_context: FrameContext,
+    *,
+    numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, np.ndarray]:
     """Prepare simple-GMST evidence in batches.
 
     The simple frame has no per-sample EOP interpolation or validity boundary,
-    so its rotations and quaternion DCMs can be evaluated as one NumPy batch.
+    so the rotations and quaternion DCMs can be evaluated in batches.
     This retains the scalar formulas while avoiding one Python call and several
     temporary matrices for every retained sample.
     """
@@ -490,7 +495,7 @@ def _prepare_simple_gmst_ecef_state(
         times, jd_utc_start=frame_context.jd_utc_start
     )
     positions_ecef = np.einsum("nij,nj->ni", rotations, positions_eci)
-    body_from_eci = quaternion_to_dcm_bn_batch(attitudes_quat_bn)
+    body_from_eci = quaternion_to_dcm_bn_batch(attitudes_quat_bn, numeric_backend=numeric_backend)
     sensor_to_body = quaternion_to_dcm_bn(mounting_quaternion)
     boresight_body = sensor_to_body @ np.array([0.0, 0.0, 1.0], dtype=float)
     boresight_eci = np.einsum(
@@ -755,6 +760,7 @@ def evaluate_global_coverage(
         attitudes,
         mounting,
         frame_context,
+        numeric_backend=config.numeric_backend,
     )
     npix = healpix_npix(config.order)
     covered_count = np.zeros(times.size, dtype=np.int64)

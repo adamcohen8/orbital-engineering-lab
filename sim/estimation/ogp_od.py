@@ -34,12 +34,14 @@ from sim.estimation.weighting import (
     whiten_residual_block,
     whiten_residual_with_factor,
 )
+from sim.numeric_backend import DEFAULT_RUST, normalize_ogp_fit_backend, orbit_binary_identity, stage_receipt
 from sim.security.output_writes import mkdir_output, staged_output_file, write_output_text
 
 OGP_OD_SCHEMA_VERSION = 1
 OGP_PV_PACKET_CONTRACT = "oel_ogp_teme_pv_observations_v1"
 _MINUTES_PER_DAY = 1440.0
 _SECONDS_PER_DAY = 86400.0
+_DEFAULT_PV_WHITENER = whiten_residual_with_factor
 _OD_PROPAGATION_CACHE_MAX_ENTRIES = 64
 _OD_PROPAGATION_CACHE_MAX_BYTES = 32 * 1024 * 1024
 
@@ -65,7 +67,7 @@ def fit_ogp_mean_elements_to_observations(
     robust_f_scale: float = 1.0,
     sigma_clip_threshold: float | None = None,
     validation_reference: Mapping[str, Any] | None = None,
-    propagation_backend: str = "rust",
+    propagation_backend: str = DEFAULT_RUST,
     jacobian_mode: str = "finite_difference",
 ) -> dict[str, Any]:
     """Fit a regime-specific OGP mean-element product to native TEME PV rows.
@@ -79,7 +81,7 @@ def fit_ogp_mean_elements_to_observations(
     through explicit preflight and postfit identifiability gates.
     """
 
-    backend = _normalize_od_propagation_backend(propagation_backend)
+    backend = normalize_ogp_fit_backend(propagation_backend)
     observed_backends: set[str] = set()
     fallback_reasons: list[dict[str, str]] = []
     propagation_cache: OrderedDict[tuple[TLEElements, bytes], tuple[np.ndarray, np.ndarray]] = OrderedDict()
@@ -144,7 +146,7 @@ def fit_ogp_mean_elements_to_observations(
     rejected_postfit = _unidentifiable_optional_parameters(solve, optional_names)
     # Deep-space drag can be nonzero at machine precision yet unconstrained
     # over the entire allowed interval. Use data alone for this decision.
-    if regime == "sdp4" and active_bstar and attempts[0] and attempts[0]["used"] == "analytic":
+    if regime == "sdp4" and active_bstar:
         parameters = solve_bundle["parameters"]
         column = parameters.names.index("bstar")
         span = float(parameters.upper_native()[column] - parameters.lower_native()[column])
@@ -377,6 +379,14 @@ def fit_ogp_mean_elements_to_observations(
         }
         if backend == "rust":
             report["propagation_backend"]["residual_evaluation"] = solve_bundle["residual_backend"]
+    report["numeric_stage"] = stage_receipt(
+        "ogp.fit", None if propagation_backend is DEFAULT_RUST else propagation_backend,
+        backend, observed_backends,
+        binding=("OGPObservationBatch" if solve_bundle["residual_backend"] == "rust_fused"
+                 else "ogp_propagate_teme_batch_rust" if backend == "rust" else None),
+        binary=orbit_binary_identity() if backend == "rust" else None,
+        fallback=fallback_reasons or None,
+    )
     if output_dir is not None:
         _write_artifacts(Path(output_dir).expanduser().resolve(), report)
     return report
@@ -523,6 +533,24 @@ def _solve_ogp_fit(
         prior_names.append("epoch_offset_s")
         prior_means.append(0.0)
         prior_sigmas.append(float(epoch_offset_prior_sigma_s))
+    numerical_options = {}
+    if active_epoch:
+        # The default finite difference in seconds vanishes when added to
+        # a modern Julian date. Probe an integral number of epoch ulps on
+        # either side, rebuilding the full propagation model at both epochs.
+        steps = parameters.scales() * np.cbrt(np.finfo(float).eps)
+        steps[parameters.names.index("epoch_offset_s")] = 256 * math.ulp(template.epoch_jd_utc) * _SECONDS_PER_DAY
+        numerical_options = {"jacobian_scheme": "central", "jacobian_step_native": steps}
+    elif regime == "sdp4" and active_bstar and not analytic:
+        # A relative step on a small B* can change deep-space positions by
+        # less than propagation roundoff. Scale this probe by the admissible
+        # interval so data-only observability is not set by numerical noise.
+        column = parameters.names.index("bstar")
+        scales = parameters.scales()
+        scales[column] = parameters.upper_native()[column] - parameters.lower_native()[column]
+        numerical_options = {
+            "jacobian_scheme": "central", "jacobian_step_native": scales * np.cbrt(np.finfo(float).eps)
+        }
     solve = solve_batch_least_squares(
         parameters,
         residual,
@@ -537,6 +565,7 @@ def _solve_ogp_fit(
         prior_covariance_native=np.diag(np.square(prior_sigmas)) if prior_names else None,
         prior_parameter_names=prior_names or None,
         jacobian_fn_native=jacobian if analytic else None,
+        **numerical_options,
     )
     estimated = _elements_from_parameters(
         template,
@@ -827,17 +856,23 @@ def _normalize_observations(
     if not np.all(np.isfinite(sigmas)) or np.any(sigmas <= 0.0):
         raise ValueError("OGP OD position and velocity sigmas must be finite and positive.")
     if covariance_blocks is None:
-        covariance = np.broadcast_to(covariance_from_sigmas(sigmas), (epochs.size, 6, 6)).copy()
+        covariance = np.broadcast_to(covariance_from_sigmas(sigmas), (epochs.size, 6, 6))
     else:
         covariance = np.array(covariance_blocks, dtype=float, copy=True)
         if covariance.shape == (6, 6):
-            covariance = np.broadcast_to(covariance, (epochs.size, 6, 6)).copy()
-        if covariance.shape != (epochs.size, 6, 6):
-            raise ValueError("OGP OD covariance_blocks must have shape (6, 6) or (N, 6, 6).")
-        for index in range(epochs.size):
-            covariance[index] = validate_covariance_block(
-                covariance[index], dimension=6, field_name=f"OGP observation {index} covariance"
+            # A single declared PV block is shared across the whole arc. Keep
+            # its validated copy private and broadcast it read-only.
+            shared = validate_covariance_block(
+                np.ascontiguousarray(covariance), dimension=6, field_name="OGP observation 0 covariance"
             )
+            covariance = np.broadcast_to(shared, (epochs.size, 6, 6))
+        elif covariance.shape == (epochs.size, 6, 6):
+            for index in range(epochs.size):
+                covariance[index] = validate_covariance_block(
+                    covariance[index], dimension=6, field_name=f"OGP observation {index} covariance"
+                )
+        else:
+            raise ValueError("OGP OD covariance_blocks must have shape (6, 6) or (N, 6, 6).")
     return epochs, pos, vel, covariance
 
 
@@ -912,17 +947,6 @@ def _ogp_state_errors(
     return propagated_position - positions, propagated_velocity - velocities
 
 
-def _normalize_od_propagation_backend(value: str) -> str:
-    if value is None:
-        value = "rust"
-    if not isinstance(value, str):
-        raise ValueError("propagation_backend must be scalar_reference, accelerated, or rust.")
-    backend = value.strip().lower()
-    if backend not in {"scalar_reference", "accelerated", "rust"}:
-        raise ValueError("propagation_backend must be scalar_reference, accelerated, or rust.")
-    return backend
-
-
 def _record_backend_fallback(
     records: list[dict[str, str]], *, exception_type: str, reason: str
 ) -> None:
@@ -948,6 +972,10 @@ def _store_bounded_propagation_cache(
 
 
 def _covariance_factors(covariance: np.ndarray) -> np.ndarray:
+    # Zero stride means each epoch references the same block, including
+    # signed zeros. Run the same checks and LAPACK path on that block once.
+    if covariance.shape[0] > 1 and covariance.strides[0] == 0:
+        return np.broadcast_to(_covariance_factors(covariance[:1]), covariance.shape)
     # Keep per-observation diagnostics for malformed input, and use NumPy's
     # batched LAPACK dispatch for a valid homogeneous block collection.
     transposed = covariance.swapaxes(-1, -2)
@@ -1054,16 +1082,37 @@ def _residual_records(
 ) -> list[dict[str, Any]]:
     component_names = ("x_km", "y_km", "z_km", "vx_km_s", "vy_km_s", "vz_km_s")
     records = []
+    residuals = np.column_stack((position_errors, velocity_errors))
+    observations = np.column_stack((positions, velocities))
+    # Prepare the finite checks once for ordinary fitted PV records. Keep
+    # the same single-RHS SciPy solve for every row. Any invalid block or
+    # custom whitener retains scalar validation and error ordering.
+    prechecked = (
+        whiten_residual_with_factor is _DEFAULT_PV_WHITENER
+        and type(covariance_factors) is np.ndarray
+        and covariance_factors.dtype == np.float64
+        and covariance_factors.shape == (len(times), 6, 6)
+        and residuals.shape == (len(times), 6)
+        and residuals.dtype == np.float64
+        and len(times) > 0
+        and np.isfinite(residuals).all()
+        and np.isfinite(covariance_factors).all()
+    )
+    if prechecked:
+        from scipy.linalg import solve_triangular
+
     for index, epoch in enumerate(times):
-        residual = np.hstack((position_errors[index], velocity_errors[index]))
-        observed = np.hstack((positions[index], velocities[index]))
-        whitened = (
-            whiten_residual_block(residual, covariance[index], field_name=f"OGP observation {index}")
-            if covariance_factors is None
-            else whiten_residual_with_factor(residual, covariance_factors[index], field_name=f"OGP observation {index}")
-        )
+        residual = residuals[index]
+        observed = observations[index]
+        if prechecked:
+            whitened = solve_triangular(covariance_factors[index], residual, lower=True, check_finite=False)
+        elif covariance_factors is None:
+            whitened = whiten_residual_block(residual, covariance[index], field_name=f"OGP observation {index}")
+        else:
+            whitened = whiten_residual_with_factor(residual, covariance_factors[index], field_name=f"OGP observation {index}")
         partition = "fit" if bool(fit_mask[index]) else "holdout"
         for component_index, component in enumerate(component_names):
+            sigma = math.sqrt(covariance[index, component_index, component_index])
             records.append(
                 {
                     "observation_id": f"ogp_pv:{index:06d}",
@@ -1078,8 +1127,8 @@ def _residual_records(
                     "observed": float(observed[component_index]),
                     "predicted": float(observed[component_index] + residual[component_index]),
                     "residual": float(residual[component_index]),
-                    "sigma": float(math.sqrt(covariance[index, component_index, component_index])),
-                    "normalized_residual": float(whitened[component_index]),
+                    "sigma": sigma,
+                    "normalized_residual": float(residual[component_index]) / sigma,
                     "whitened_residual": float(whitened[component_index]),
                     "covariance_source": "validated_block",
                 }

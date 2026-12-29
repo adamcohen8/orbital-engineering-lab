@@ -52,9 +52,9 @@ class TestOrbitAtmosphereModels(unittest.TestCase):
     def _write_minimal_jb2008_tables(sol_path: Path, dtc_path: Path, dt_utc: datetime) -> None:
         jd_floor = int(np.floor(datetime_to_julian_date(dt_utc) - 1.0))
         day_of_year = int(dt_utc.timetuple().tm_yday)
-        sol_row = [0.0, 0.0, float(jd_floor), 150.0, 150.0, 140.0, 140.0, 130.0, 130.0, 120.0, 120.0]
+        sol_rows = [[0, 0, jd_floor + i, 150, 150, 140, 140, 130, 130, 120, 120] for i in range(-4, 1)]
         dtc_row = [float(dt_utc.year), float(day_of_year)] + [0.0] * 24
-        np.savetxt(sol_path, np.array([sol_row, sol_row], dtype=float), fmt="%.6f")
+        np.savetxt(sol_path, sol_rows, fmt="%.6f")
         np.savetxt(dtc_path, np.array([dtc_row, dtc_row], dtype=float), fmt="%.6f")
 
     def test_hpop_like_local_solar_time_tracks_subsolar_longitude(self):
@@ -649,6 +649,35 @@ class TestOrbitAtmosphereModels(unittest.TestCase):
 
         self.assertTrue(np.isfinite(rho))
         self.assertGreater(rho, 0.0)
+
+    def test_jacchia70_weather_lags_use_dates_in_reordered_or_sparse_tables(self):
+        from sim.dynamics.orbit.jacchia70_backend import _solar_geomagnetic_inputs
+
+        when = datetime(2024, 1, 10, 12, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as td:
+            def inputs(name, lags, **overrides):
+                path = Path(td) / name
+                rows = np.zeros((len(lags), 30))
+                for row, lag in zip(rows, lags):
+                    day = when - timedelta(days=lag)
+                    row[:3] = day.year, day.month, day.day
+                    row[14:22] = 4.0
+                    row[27], row[29] = 150 + lag, 120 + lag
+                np.savetxt(path, rows)
+                return _solar_geomagnetic_inputs(when, {"jacchia70_sw_path": str(path), **overrides})
+
+            self.assertEqual(inputs("sparse", [0, 1, 81]), (121., 190.5, 4., 2))
+            self.assertEqual(inputs("short", [0, 1, 3]), (121., 151.5, 4., 2))
+            with self.assertRaisesRegex(RuntimeError, "2024-01-09"):
+                inputs("gap", [3, 0])
+            with self.assertRaisesRegex(RuntimeError, "missing day"):
+                inputs("gap81", [82, 1, 0])
+            self.assertEqual(inputs("override", [82, 0], f107=100., f107a=120.), (100., 120., 4., 2))
+
+    def test_jacchia70_invalid_weather_does_not_create_vacuum(self):
+        for key in ("jacchia70_f10", "jacchia70_f10b", "jacchia70_ap"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "Jacchia-70"):
+                density_jacchia70(np.array([6778.137, 0., 0.]), 0.0, {key: np.nan})
 
     def test_density_jacchia70_cached_indices_are_scoped_to_table_path(self):
         with tempfile.TemporaryDirectory() as td:

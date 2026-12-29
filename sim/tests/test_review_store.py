@@ -19,6 +19,7 @@ from sim import ReviewWorkspace as TopLevelReviewWorkspace
 from sim import SimulationConfig, SimulationSession
 from sim.config import scenario_config_from_dict
 from sim.execution import run_simulation_config_file
+from sim.interchange.completed_runs import build_completed_run_state_product
 from sim.reporting.review_store import (
     REVIEW_SCHEMA_COMPATIBILITY_POLICY,
     REVIEW_SCHEMA_STABLE_TABLES,
@@ -127,6 +128,176 @@ def test_safety_requirement_assessment_records_quantitative_violations_and_quali
     ) == (None, "qualitative_review_required", {"status": "not_machine_assessable"})
 
 
+def test_safety_assessment_uses_finite_extrema_and_never_credits_missing_samples():
+    requirement = {
+        "evaluation": "quantitative", "evidence_topics": ["minimum_mass_kg"],
+        "parameters": [{"name": "threshold", "value": 5.0}],
+    }
+    for masses in ([8., np.nan, 7.], [8., -np.inf, 7.], [8., 7.], [8., -np.inf, 4.]):
+        truth = np.zeros((len(masses), 14))
+        truth[:, 13] = masses
+        satisfied, _, detail = _assess_safety_requirement(
+            "sat", requirement, t_s=np.arange(3.), truth_hist={"sat": truth},
+        )
+        assert detail["sample_count"] == 2
+        assert detail["worst_value"] == masses[-1]
+        assert detail["worst_time_s"] == len(masses) - 1
+        json.dumps(detail, allow_nan=False)
+        if masses[-1] < 5.:
+            assert satisfied == 0 and detail["status"] == "violated"
+            assert detail["first_violation_time_s"] == 2.
+        else:
+            assert satisfied is None and detail["status"] == "incomplete_truth"
+
+
+def test_range_safety_distinguishes_target_deployment_from_later_gaps():
+    requirement = {
+        "evaluation": "quantitative", "evidence_topics": ["maximum_range_m"],
+        "parameters": [{"name": "threshold", "value": 500.}, {"name": "target_id", "value": "target"}],
+    }
+    target = np.zeros((4, 14))
+    target[0] = np.nan
+    target[1:, 0] = 0.4
+
+    def assess():
+        return _assess_safety_requirement(
+            "sat", requirement, t_s=np.arange(4.), truth_hist={"sat": np.zeros_like(target), "target": target},
+        )
+
+    assert assess()[0] == 1
+    target[2] = np.nan
+    assert assess()[0] is None
+    target[3, 0] = 0.6
+    satisfied, _, detail = assess()
+    assert satisfied == 0 and detail["worst_time_s"] == 3.
+
+
+def test_range_safety_tracks_deployment_across_load_windows():
+    packet = {"source_id": "loader", "boot_id": "boot", "sequence": 0}
+    clock = {"ticks": 1, "tick_period_ns": 1_000_000_000}
+    evidence = {
+        "input_events": [{
+            "kind": "mission_load", "packet_id": packet, "delivery_time": clock,
+            "payload": {
+                "manifest": {"load_id": "flight", "revision": 1},
+                "safety_requirements": [{
+                    "requirement_id": "range", "evaluation": "quantitative",
+                    "evidence_topics": ["maximum_range_m"],
+                    "parameters": [{"name": "threshold", "value": 500.}, {"name": "target_id", "value": "target"}],
+                }],
+            },
+        }],
+        "invocations": [{"invocation_id": 1, "invocation_time_ns": 1_000_000_000, "input_packet_ids": [packet]}],
+        "outputs": [{"invocation_id": 1, "telemetry": [{"generated_at": clock, "fields": [
+            {"name": "mission_load_id", "value": "flight"},
+            {"name": "mission_load_revision", "value": 1},
+            {"name": "mission_load_disposition", "value": "accepted"},
+        ]}]}],
+    }
+
+    def assess(first_active):
+        target = np.zeros((3, 14))
+        target[:, 0] = 0.4
+        target[1] = np.nan
+        if not first_active:
+            target[0] = np.nan
+        with sqlite3.connect(":memory:") as conn:
+            _create_schema(conn)
+            _insert_flight_software_evidence(
+                conn, payload={"flight_software_evidence_by_object": {"sat": evidence}},
+                t_s=np.arange(3.), truth_hist={"sat": np.zeros_like(target), "target": target},
+            )
+            satisfied, detail = conn.execute("SELECT satisfied, detail_json FROM safety_requirement_evidence").fetchone()
+        return satisfied, json.loads(detail)["assessment"]["status"]
+
+    assert assess(False) == (1, "satisfied")  # First deployment at t=2.
+    assert assess(True) == (None, "incomplete_truth")  # Missing sample at load activation.
+
+
+def test_safety_requirement_nonfinite_text_threshold_never_passes() -> None:
+    from sim.flight_software import TelemetryField
+
+    for value in ("inf", "1e999", "NaN"):
+        field = TelemetryField("threshold", value)
+        requirement = {
+            "evaluation": "quantitative",
+            "parameters": [
+                {"name": "metric", "value": "maximum_speed_m_s"},
+                {"name": field.name, "value": field.value},
+            ],
+        }
+        satisfied, source, assessment = _assess_safety_requirement(
+            "sat", requirement, t_s=np.array([0.0]), truth_hist={"sat": np.zeros((1, 14))},
+        )
+        assert satisfied is None
+        assert source == "quantitative_configuration_error"
+        assert assessment["status"] == "invalid_threshold"
+        json.dumps(assessment, allow_nan=False)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_safety_review_checks_units_on_the_selected_threshold(typed: bool) -> None:
+    from dataclasses import asdict
+
+    from sim.flight_software import InputKind, RequirementEvaluation, SafetyRequirement, TelemetryField
+
+    requirements = []
+    expected = []
+    for metric, unit, wrong_unit in (
+        ("minimum_range_m", "m", "km"),
+        ("minimum_mass_kg", "kg", "g"),
+        ("maximum_angular_rate_rad_s", "rad/s", "deg/s"),
+        ("maximum_speed_m_s", "m/s", "km/s"),
+    ):
+        for named, generic in ((wrong_unit, None), (unit, wrong_unit), (wrong_unit, unit), (unit, None)):
+            fields = [TelemetryField("target_id", "other"), TelemetryField(metric, 1.0, named)]
+            if generic is not None:
+                fields.append(TelemetryField("threshold", 1.0, generic))
+            requirements.append(asdict(SafetyRequirement(
+                f"req-{len(requirements)}", "Check threshold", RequirementEvaluation.QUANTITATIVE,
+                evidence_topics=(metric,), parameters=tuple(fields),
+            )))
+            expected.append((unit, generic or named))
+
+    packet = {"source_id": "loader", "boot_id": "boot", "sequence": 1}
+    evidence = {
+        "input_events": [{
+            "kind": InputKind.MISSION_LOAD, "packet_id": packet,
+            "payload": {"manifest": {"load_id": "flight", "revision": 1}, "safety_requirements": requirements},
+        }],
+        "invocations": [{"invocation_id": 1, "invocation_time_ns": 0, "input_packet_ids": [packet]}],
+        "outputs": [{"invocation_id": 1, "telemetry": [{"fields": [
+            {"name": "mission_load_id", "value": "flight"},
+            {"name": "mission_load_revision", "value": 1},
+            {"name": "mission_load_disposition", "value": "accepted"},
+        ]}]}],
+    }
+    own = np.zeros((1, 14))
+    own[0, 13] = 2.0
+    other = own.copy()
+    other[0, 0] = 0.5
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        _insert_flight_software_evidence(
+            conn, payload={"flight_software_evidence_by_object": {
+                "sat": evidence if typed else json.loads(json.dumps(evidence)),
+            }},
+            t_s=np.array([0.0]), truth_hist={"sat": own, "other": other},
+        )
+        rows = conn.execute(
+            "SELECT satisfied, source, detail_json FROM safety_requirement_evidence ORDER BY rowid"
+        ).fetchall()
+    assert len(rows) == len(expected)
+    for (satisfied, source, detail), (unit, selected) in zip(rows, expected):
+        if selected == unit:
+            assert (satisfied, source) == (1, "truth_evaluator")
+        else:
+            assert (satisfied, source) == (None, "quantitative_configuration_error")
+            assessment = json.loads(detail)["assessment"]
+            assert assessment["status"] == "invalid_threshold_unit"
+            assert (assessment["unit"], assessment["expected_unit"]) == (selected, unit)
+
+
 def test_safety_review_uses_only_accepted_load_activation_interval() -> None:
     def packet(sequence: int) -> dict[str, object]:
         return {"source_id": "loader", "boot_id": "boot", "sequence": sequence}
@@ -211,6 +382,134 @@ def test_safety_review_uses_only_accepted_load_activation_interval() -> None:
     assert by_id["rejected-load"][0:2] == (None, "load_not_accepted")
 
 
+@pytest.mark.parametrize("offset_ns", [0, 100_000_000_000])
+def test_safety_review_uses_accepting_run_clock_at_fractional_boundaries(offset_ns: int) -> None:
+    evidence = {"invocations": [], "input_events": [], "outputs": []}
+    for index, time_ns in enumerate((300_000_000, 600_000_000), 1):
+        packet = {"source_id": "loader", "boot_id": "boot", "sequence": index}
+        clock = {"ticks": offset_ns + time_ns, "tick_period_ns": 1}
+        load_id = f"load-{index}"
+        evidence["invocations"].append({
+            "invocation_id": index, "invocation_time_ns": time_ns, "input_packet_ids": [packet],
+        })
+        evidence["input_events"].append({
+            "packet_id": packet, "kind": "mission_load", "source_time": clock, "delivery_time": clock,
+            "payload": {
+                "manifest": {"load_id": load_id, "revision": 1},
+                "safety_requirements": [{
+                    "requirement_id": load_id, "evaluation": "quantitative",
+                    "parameters": [
+                        {"name": "metric", "value": "minimum_mass_kg"},
+                        {"name": "threshold", "value": 5.0},
+                    ],
+                }],
+            },
+        })
+        evidence["outputs"].append({"invocation_id": index, "telemetry": [{
+            "generated_at": clock, "topic": "fsw.status", "fields": [
+                {"name": "mission_load_id", "value": load_id},
+                {"name": "mission_load_revision", "value": 1},
+                {"name": "mission_load_disposition", "value": "accepted"},
+            ],
+        }]})
+    truth = np.zeros((3, 14))
+    truth[:, 13] = [10.0, 1.0, 10.0]
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        _insert_flight_software_evidence(
+            conn, payload={"flight_software_evidence_by_object": {"sat": evidence}},
+            t_s=np.arange(3) * 0.3, truth_hist={"sat": truth},
+        )
+        rows = conn.execute(
+            "SELECT satisfied, detail_json FROM safety_requirement_evidence ORDER BY invocation_id"
+        ).fetchall()
+    assert [row[0] for row in rows] == [0, 1]
+    first, second = [json.loads(row[1])["assessment"] for row in rows]
+    assert first["first_violation_time_s"] == first["activation_start_s"] == 0.3
+    assert first["activation_end_s"] == second["activation_start_s"] == 0.6
+    assert first["sample_count"] == second["sample_count"] == 1
+
+
+@pytest.mark.parametrize("times", [
+    np.array([0.0, 0.2999999999, 0.3, 0.45, 0.5999999999, 0.6, 0.75]),
+    np.array([0.45, 0.3, 0.6, 0.0, 0.75, np.nan, 0.3]),
+    np.empty(0),
+])
+def test_safety_windows_preserve_mask_order_and_truncate_truth(times) -> None:
+    timeline = review_store_module._SafetyReviewTimeline(times)
+    truth = np.arange(14 * 10, dtype=float).reshape(14, 10).T
+    histories = {"long": truth, "short": truth[:3]}
+    ticks = np.rint(times * 1.0e9)
+    for start, stop in (
+        (300_000_000, 600_000_000),
+        (300_000_000, 300_000_000),
+        (600_000_000, None),
+        (0, 2**53 + 1),
+    ):
+        mask = ticks >= start
+        if stop is not None:
+            mask &= ticks < stop
+        observed_times, observed = timeline.window(histories, start, stop)
+        np.testing.assert_array_equal(observed_times, times[mask])
+        assert list(observed) == list(histories)
+        for key, values in histories.items():
+            expected = values[:len(mask)][mask[:len(values)]]
+            np.testing.assert_array_equal(observed[key], expected)
+
+
+@pytest.mark.parametrize("typed", [False, True])
+def test_review_preserves_each_load_disposition_in_one_invocation(typed: bool) -> None:
+    from sim.flight_software import InputKind, RequirementEvaluation
+
+    packets = [{"source_id": "loader", "boot_id": "boot", "sequence": i} for i in range(4)]
+    clock = {"ticks": 0, "tick_period_ns": 1}
+    fields, inputs = [], []
+    for i, (revision, disposition) in enumerate([(1, "accepted"), (2, "accepted"), (2, "rejected_revision")]):
+        fields.extend([
+            {"name": "mission_load_id", "value": "flight"},
+            {"name": "mission_load_revision", "value": revision},
+            {"name": "mission_load_disposition", "value": disposition},
+        ])
+        inputs.append({
+            "kind": InputKind.MISSION_LOAD if typed else "mission_load",
+            "packet_id": packets[i], "delivery_time": clock,
+            "payload": {
+                "manifest": {"load_id": "flight", "revision": revision},
+                "safety_requirements": [{
+                    "requirement_id": f"test-{i}",
+                    "evaluation": RequirementEvaluation.QUANTITATIVE if typed else "quantitative",
+                    "parameters": [
+                        {"name": "metric", "value": "minimum_mass_kg"},
+                        {"name": "threshold", "value": 5.0},
+                    ],
+                }],
+            },
+        })
+    inputs.append({
+        "kind": InputKind.PILOT_INPUT if typed else "pilot_input",
+        "packet_id": packets[3], "delivery_time": clock,
+        "payload": {"input_profile_id": "pilot"},
+    })
+    evidence = {
+        "input_events": inputs,
+        "invocations": [{"invocation_id": 1, "invocation_time_ns": 0, "input_packet_ids": packets}],
+        "outputs": [{"invocation_id": 1, "telemetry": [{"generated_at": clock, "fields": fields}]}],
+    }
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        _insert_flight_software_evidence(
+            conn, payload={"flight_software_evidence_by_object": {"sat": evidence}},
+            t_s=np.array([0.0]), truth_hist={"sat": np.zeros((1, 14))},
+        )
+        assert conn.execute("SELECT invocation_id, input_profile FROM game_input_events").fetchall() == [(1, "pilot")]
+        assert conn.execute("SELECT revision, disposition FROM fsw_load_events ORDER BY rowid").fetchall() == [
+            (1, "accepted"), (2, "accepted"), (2, "rejected_revision"),
+        ]
+        assert conn.execute(
+            "SELECT satisfied, source FROM safety_requirement_evidence ORDER BY rowid"
+        ).fetchall() == [(None, "truth_evaluator"), (0, "truth_evaluator"), (None, "load_not_accepted")]
+
+
 def _review_store_config(output_dir: Path) -> dict:
     return {
         "scenario_name": "review_store_smoke",
@@ -255,6 +554,24 @@ def _review_store_config(output_dir: Path) -> dict:
             "review": {"enabled": True, "detail": "standard"},
         },
     }
+
+
+def test_long_history_final_export_uses_sample_index(tmp_path: Path) -> None:
+    config = _review_store_config(tmp_path)
+    config["simulator"]["initial_jd_utc"] = 2461254.5
+    SimulationSession.from_config(SimulationConfig.from_dict(config)).run()
+    # Expand this temporary fixture without requiring a 40,000-step simulation.
+    with sqlite3.connect(tmp_path / "review" / "run.sqlite") as db:
+        db.executemany(
+            "INSERT INTO object_state (sample_index, time_s, object_id, pos_x_eci_km, pos_y_eci_km, "
+            "pos_z_eci_km, vel_x_eci_km_s, vel_y_eci_km_s, vel_z_eci_km_s, mass_kg) "
+            "VALUES (?, ?, 'target', 7000, 0, 0, 0, 7.5, 0, 100)",
+            ((i, float(i)) for i in range(3, 40001)),
+        )
+    product = build_completed_run_state_product(
+        tmp_path, output_path=tmp_path / "state.json", object_id="target", selector="final"
+    )
+    assert product["payload"]["selection"]["sample_index"] == 40000
 
 
 def test_single_run_review_store_writes_queryable_sqlite(tmp_path: Path) -> None:
@@ -430,8 +747,8 @@ def test_review_store_closes_sqlite_before_atomic_replace(
     state = {"closed": False, "replace_observed": False}
 
     class TrackedConnection:
-        def __init__(self, path: Path) -> None:
-            self.connection = real_connect(path)
+        def __init__(self, path: Path, **kwargs) -> None:
+            self.connection = real_connect(path, **kwargs)
 
         def __getattr__(self, name: str):
             return getattr(self.connection, name)
@@ -440,8 +757,8 @@ def test_review_store_closes_sqlite_before_atomic_replace(
             self.connection.close()
             state["closed"] = True
 
-    def tracked_connect(path: Path) -> TrackedConnection:
-        return TrackedConnection(path)
+    def tracked_connect(path: Path, **kwargs) -> TrackedConnection:
+        return TrackedConnection(path, **kwargs)
 
     def checked_replace(path: Path, target: Path) -> Path:
         if path.name == "run.sqlite.tmp":
@@ -458,6 +775,128 @@ def test_review_store_closes_sqlite_before_atomic_replace(
 
     assert state["replace_observed"]
     assert Path(result.summary["review_outputs"]["sqlite"]).is_file()
+
+
+def test_local_review_excludes_overlapping_writers_and_recovers(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    cfg = scenario_config_from_dict(_review_store_config(tmp_path))
+    context = SimpleNamespace(cfg=cfg, outdir=tmp_path, t_s=[0.0], truth_hist={}, thrust_hist={})
+    paused = threading.Event()
+    release = threading.Event()
+    publish = review_store_module._publish_local_review
+
+    def before_publish(staged, database, *, generated_utc):
+        if generated_utc == "2026-01-01T00:00:00Z":
+            paused.set()
+            assert release.wait(10)
+        return publish(staged, database, generated_utc=generated_utc)
+
+    def write(day):
+        summary = {"scenario_name": f"run-{day}", "generated_utc": f"2026-01-0{day}T00:00:00Z"}
+        return review_store_module.write_single_run_review_store(
+            payload={"summary": summary}, context=context, artifacts={},
+        )
+
+    monkeypatch.setattr(review_store_module, "_publish_local_review", before_publish)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(write, 1)
+        try:
+            assert paused.wait(10)
+            with pytest.raises(BlockingIOError):
+                write(2)
+        finally:
+            release.set()
+        database = first.result(timeout=10)["sqlite"]
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT scenario_name FROM run_metadata").fetchone() == ("run-1",)
+    assert write(3)
+    with sqlite3.connect(database) as conn:
+        assert conn.execute("SELECT scenario_name FROM run_metadata").fetchone() == ("run-3",)
+
+
+@pytest.mark.parametrize("protected", [False, True])
+@pytest.mark.parametrize("rollback_fails", [False, True])
+def test_readers_reject_unsettled_publication_including_rollback(tmp_path, monkeypatch, protected, rollback_fails):
+    from types import SimpleNamespace
+
+    from sim.review import read_scientific_evidence
+
+    cfg = scenario_config_from_dict(_review_store_config(tmp_path))
+    context = SimpleNamespace(cfg=cfg, outdir=tmp_path, t_s=[0.0], truth_hist={}, thrust_hist={})
+
+    def write(name):
+        return review_store_module.write_single_run_review_store(
+            payload={"summary": {"scenario_name": name}}, context=context, artifacts={},
+        )
+
+    outputs = write("first")
+    schema_path = Path(outputs["schema_json"])
+    old_schema = b'{"tables":{"object_state":{"columns":[{"name":"pos_x_eci_km","unit":"m"}]}}}'
+    schema_path.write_bytes(old_schema)
+    replace = Path.replace
+    observed = []
+
+    def inspect_between_replacements(path, destination):
+        if destination == Path(outputs["sqlite"]):
+            assert schema_path.read_bytes() != old_schema
+            result = read_scientific_evidence(
+                tmp_path, {"operation": "describe", "quantity_ids": ["pos_x_eci_km"]}, protected=protected,
+            )
+            observed.append(result["blocker"]["code"] if result["status"] == "unavailable" else "available")
+            with pytest.raises(ReviewStoreNotFoundError):
+                earlier.freeze_source()
+            raise OSError("database publication failed")
+        if rollback_fails and destination == schema_path and path.name == "schema.json":
+            raise OSError("schema rollback failed")
+        return replace(path, destination)
+
+    with ReviewWorkspace.open(tmp_path, protected=protected) as earlier:
+        monkeypatch.setattr(Path, "replace", inspect_between_replacements)
+        with pytest.raises(OSError, match="rollback failed" if rollback_fails else "publication failed"):
+            write("second")
+    assert observed == ["review_store_missing"]
+    if rollback_fails:
+        with pytest.raises(ReviewStoreNotFoundError):
+            ReviewWorkspace.open(tmp_path, protected=protected)
+        assert any(p.read_bytes() == old_schema for p in tmp_path.rglob("schema.json"))
+    else:
+        assert schema_path.read_bytes() == old_schema
+        with ReviewWorkspace.open(tmp_path, protected=protected) as workspace:
+            workspace.freeze_source()
+            assert workspace.query("SELECT scenario_name FROM run_metadata").rows == [{"scenario_name": "first"}]
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_hydrated_workspace_cannot_pair_a_superseded_capsule_with_a_new_schema(tmp_path, protected):
+    from types import SimpleNamespace
+
+    cfg = scenario_config_from_dict(_review_store_config(tmp_path))
+    context = SimpleNamespace(cfg=cfg, outdir=tmp_path, t_s=[0.0], truth_hist={}, thrust_hist={})
+
+    def write(name):
+        return review_store_module.write_single_run_review_store(
+            payload={"summary": {"scenario_name": name}}, context=context, artifacts={},
+        )
+
+    first = write("first")
+    create_evidence_capsule(Path(first["sqlite"]), remove_original=True)
+    with ReviewWorkspace.open(tmp_path, protected=protected) as hydrated:
+        write("second")  # The old capsule still exists until its owner retires it.
+        with pytest.raises(ReviewStoreNotFoundError):
+            hydrated.freeze_source()
+    with ReviewWorkspace.open(tmp_path, protected=protected) as current:
+        current.freeze_source()
+        assert current.query("SELECT scenario_name FROM run_metadata").rows == [{"scenario_name": "second"}]
+
+
+def test_review_schema_inspection_cannot_recreate_missing_staged_database(tmp_path):
+    missing = tmp_path / "run.sqlite.tmp"
+    with pytest.raises(sqlite3.OperationalError):
+        review_store_module._write_schema_json(
+            tmp_path / "schema.json.tmp", generated_utc="2026-01-01T00:00:00Z", db_path=missing, staged=True,
+        )
+    assert not missing.exists()
 
 
 def test_review_store_supports_workspace_paths_with_spaces(tmp_path: Path) -> None:
@@ -753,7 +1192,92 @@ def test_review_burn_events_use_applied_interval_boundaries() -> None:
     assert rows == [("burn_start", 0.0, 0), ("burn_end", 2.0, 2)]
 
 
-def test_flagship_scale_burn_activity_uses_vetted_saved_query_budget(tmp_path: Path) -> None:
+def test_review_burn_events_preserve_initial_final_gaps_and_truncation() -> None:
+    def vectors(values):
+        result = np.zeros((len(values), 3))
+        result[:, 1] = values
+        return result
+
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        _insert_events(
+            conn, t_s=np.arange(8, dtype=float), summary={}, thrust_hist={
+                "empty": vectors([]),
+                "passive": vectors([np.nan, 0., -0.]),
+                "initial": vectors([-1., 0., 0.]),
+                "single": vectors([1.]),
+                "tiny": vectors([1e-300, 0.]),
+                "sparse": vectors([np.nan, 1., 1., 0., np.inf, np.nan, 0., 1., 0.]),
+            },
+        )
+        assert conn.execute(
+            "SELECT event_id, time_s, sample_index FROM events ORDER BY rowid"
+        ).fetchall() == [
+            ("burn_start:initial:0", 0., 0),
+            ("burn_end:initial:1", 0., 0),
+            ("burn_start:single:0", 0., 0),
+            ("burn_end:single:0:final", 0., 0),
+            ("burn_start:sparse:1", 0., 0),
+            ("burn_end:sparse:3", 2., 2),
+            ("burn_start:sparse:4", 3., 3),
+            ("burn_end:sparse:5", 4., 4),
+            ("burn_start:sparse:7", 6., 6),
+            ("burn_end:sparse:7:final", 7., 7),
+        ]
+
+
+@pytest.mark.parametrize("bits", [
+    0x8000_0000_0000_0000,  # negative zero
+    0x7FF0_0000_0000_0001, 0xFFF0_0000_0000_0001,  # signaling NaNs
+    0x7FF8_0000_0000_0001, 0xFFF8_0000_0000_0001,  # quiet NaNs
+])
+def test_review_burn_events_preserve_norm_warnings(bits) -> None:
+    import warnings
+
+    vectors = np.zeros((8, 3), dtype=np.float64)
+    vectors.view(np.uint64)[1, 0] = bits
+
+    def capture(operation):
+        with warnings.catch_warnings(record=True) as seen, np.errstate(invalid="warn"):
+            warnings.simplefilter("always")
+            operation()
+        return [(warning.category, str(warning.message)) for warning in seen]
+
+    expected = capture(lambda: np.linalg.norm(vectors, axis=1) > 0.0)
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        observed = capture(lambda: _insert_events(
+            conn, t_s=np.arange(8, dtype=float), summary={}, thrust_hist={"sat": vectors},
+        ))
+        assert observed == expected
+        assert conn.execute("SELECT * FROM events").fetchall() == []
+
+
+@pytest.mark.parametrize("times", [
+    np.array([0., 1., 1., 3., 5.]),
+    np.array([5., 3., 1., 0.]),
+    np.empty(0),
+])
+def test_repeated_event_times_match_first_nearest_sample(times) -> None:
+    queries = [3., 1., 2., 0.75, -1., 6., 1e30]
+    docking = {
+        "summary": {"probe_id": "A", "receiver_id": "B"},
+        "events": [{"time_s": value, "event": "contact", "phase": "approach"} for value in queries],
+    }
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        _insert_events(conn, t_s=times, summary={}, thrust_hist={}, docking=docking)
+        assert conn.execute(
+            "SELECT time_s, sample_index FROM events ORDER BY rowid"
+        ).fetchall() == [
+            (value, int(np.argmin(np.abs(times - value))) if times.size else None)
+            for value in queries
+        ]
+
+
+def test_flagship_scale_burn_activity_uses_vetted_saved_query_budget(tmp_path: Path, monkeypatch, capsys) -> None:
+    from sim.review.plot import main as plot_main
+
     review_dir = tmp_path / "review"
     review_dir.mkdir()
     db_path = review_dir / "run.sqlite"
@@ -790,6 +1314,24 @@ def test_flagship_scale_burn_activity_uses_vetted_saved_query_budget(tmp_path: P
     assert result.row_count == 2
     assert result.rows[0]["object_id"] == "chaser"
     assert result.rows[0]["samples"] == 12_001
+
+    def capture(workspace, spec, *, result, path):
+        assert spec.sql == saved.sql
+        return result.rows
+
+    monkeypatch.setattr(review_plotting_module, "_save_review_plot_from_result", capture)
+    plotter = EvidencePlotter(workspace)
+    options = dict(x="object_id", y="active_samples", plot_type="bar")
+    with pytest.raises(ReviewQueryError, match="step budget"):
+        plotter.auto(sql=saved.sql, **options)
+    assert plotter.saved_query("burn_activity", **options) == result.rows
+    workspace.close()
+
+    args = [str(tmp_path), "--x", "object_id", "--y", "active_samples", "--type", "bar", "--dry-run", "--json"]
+    assert plot_main([*args, "--sql", saved.sql]) == 2
+    assert "step budget" in capsys.readouterr().err
+    assert plot_main([*args, "--saved-query", "burn_activity"]) == 0
+    assert json.loads(capsys.readouterr().out)["row_count"] == 2
 
 
 def test_review_events_include_confirmed_maneuver_detection() -> None:
@@ -914,6 +1456,43 @@ def test_review_store_writes_attitude_error_history_and_saved_query(tmp_path: Pa
             "FROM attitude_error ORDER BY time_s LIMIT 1"
         ).fetchone()
     assert desired == pytest.approx((1.0, 0.0, 0.0, 0.0))
+
+
+@pytest.mark.parametrize("times", [
+    np.array([0., 1., 1., 2., 5.]),
+    np.arange(12, dtype=float)[::2],
+    np.array([0., 1., 2., 3., 4.]),
+    np.array([3., 2., 1., 4.]),
+    np.array([0., np.nan, 1.]),
+    np.array([2.]),
+    np.arange(5, dtype=np.float32),
+])
+def test_review_telemetry_sample_lookup_matches_first_argmin(times) -> None:
+    lookup = review_store_module._telemetry_sample_lookup(times)
+    # The final query makes several distinct sample times tie after rounding.
+    for query in (-2., 0., 0.75, 1., 1.25, 1.5, 2.5, 3.75, 5., 6., 20., 1e30):
+        assert lookup(query) == int(np.argmin(np.abs(times - query)))
+
+
+def test_attitude_telemetry_matches_run_time_after_checkpoint_restore() -> None:
+    truth = np.zeros((3, 14))
+    truth[:, 6:10] = np.eye(4)[:3]
+    evidence = {
+        "snapshots": [{"checkpoint_time_ns": 102_000_000_000, "run_time_ns": 2_000_000_000}],
+        "outputs": [{"telemetry": [{
+            "generated_at": {"ticks": 101, "tick_period_ns": 1_000_000_000},
+            "fields": [{"name": "attitude_error_rad", "value": 0.0}],
+        }]}],
+    }
+    with sqlite3.connect(":memory:") as conn:
+        _create_schema(conn)
+        review_store_module._insert_attitude_error(
+            conn, t_s=np.arange(3, dtype=float), truth_hist={"sat": truth},
+            payload={"flight_software_evidence_by_object": {"sat": evidence}},
+        )
+        assert conn.execute(
+            "SELECT sample_index, time_s, actual_quat_x, actual_quat_y FROM attitude_error"
+        ).fetchall() == [(1, 1.0, 1.0, 0.0)]
 
 
 def test_attitude_error_first_last_orders_by_time_with_sample_tiebreaker() -> None:
@@ -1330,6 +1909,70 @@ def test_capsule_only_plot_plan_and_evidence_manifest_use_logical_identity(tmp_p
     assert len(manifest["logical_sha256"]) == 64
 
 
+@pytest.mark.parametrize("compressed", [False, True])
+def test_failed_review_rerun_keeps_owned_evidence_until_success(tmp_path: Path, compressed: bool) -> None:
+    cfg = _review_store_config(tmp_path)
+    cfg["outputs"]["review"]["strict"] = False
+    SimulationSession.from_config(SimulationConfig.from_dict(cfg)).run()
+    directory = tmp_path / "review"
+    db = directory / "run.sqlite"
+    if compressed:
+        create_evidence_capsule(db, remove_original=True)
+        note = directory / "independent.txt"
+        note.write_text("other evidence")
+        create_evidence_capsule(note, remove_original=True)
+    before = {p: p.read_bytes() for p in directory.iterdir() if p.is_file()}
+    cfg["scenario_name"] = "second"
+    obstruction = directory / "schema.json.tmp"
+    obstruction.mkdir()
+    failed = SimulationSession.from_config(SimulationConfig.from_dict(cfg)).run()
+    assert failed.summary["review_store_status"].startswith("failed:")
+    assert "review_outputs" not in failed.summary
+    with pytest.raises(ReviewStoreNotFoundError):
+        failed.review()
+    review = failed.evidence_manifest()["review"]
+    assert review["storage"] == "missing"
+    assert review["logical_sha256"] is None
+    assert not any(value for key, value in review.items() if key.endswith("_exists"))
+    assert {p: p.read_bytes() for p in directory.iterdir() if p.is_file()} == before
+    with ReviewWorkspace.open(tmp_path) as workspace:
+        assert workspace.query("SELECT scenario_name FROM run_metadata").rows == [
+            {"scenario_name": "review_store_smoke"}
+        ]
+    obstruction.rmdir()
+    successful = SimulationSession.from_config(SimulationConfig.from_dict(cfg)).run()
+    assert successful.summary["review_store_status"] == "complete"
+    with successful.review() as workspace:
+        assert workspace.query("SELECT scenario_name FROM run_metadata").rows == [{"scenario_name": "second"}]
+    with pytest.raises(ReviewStoreNotFoundError):
+        failed.review()
+    assert failed.evidence_manifest()["review"]["evidence_exists"] is False
+    assert not (directory / "run.sqlite.gz").exists()
+    if compressed:
+        manifest = json.loads((directory / "evidence_capsule.json").read_text())
+        assert [entry["logical_path"] for entry in manifest["artifacts"]] == ["independent.txt"]
+        assert (directory / "independent.txt.gz").read_bytes() == before[directory / "independent.txt.gz"]
+
+
+def test_result_distinguishes_missing_review_from_legacy_summary(tmp_path: Path):
+    from sim import SimulationResult
+
+    config = SimulationConfig.from_dict(_review_store_config(tmp_path))
+    directory = tmp_path / "review"
+    directory.mkdir()
+    with sqlite3.connect(directory / "run.sqlite") as conn:
+        _create_schema(conn)
+    missing = SimulationResult(config=config, payload={"summary": {"review_store_status": "missing"}})
+    assert missing.evidence_manifest()["review"]["evidence_exists"] is False
+    with pytest.raises(ReviewStoreNotFoundError):
+        missing.review()
+    for summary in ({}, {"review_store_status": "available"}):
+        result = SimulationResult(config=config, payload={"summary": summary})
+        assert result.evidence_manifest()["review"]["evidence_exists"] is True
+        with result.review() as workspace:
+            assert "run_metadata" in workspace.tables()
+
+
 def test_rerun_without_review_retires_only_the_prior_owned_review_capsule(tmp_path: Path) -> None:
     from sim.review.workspace import ReviewStoreNotFoundError
 
@@ -1595,6 +2238,36 @@ def test_workflow_review_manifest_writes_queryable_tables_and_cli_summary(
 
     assert proc.returncode == 0, proc.stderr
     assert "workflow_type: controller_bench" in proc.stdout
+
+
+def test_workflow_repeated_sparse_columns_keep_order_affinity_and_values(tmp_path: Path) -> None:
+    rows = [
+        {"Station ID": "alpha", "1st sample": None},
+        {"late value": True, "Station ID": "beta"},
+        {"1st sample": 1.25, "Station ID": "gamma", "late value": False},
+        {"late value": None, "1st sample": -0.5},
+    ]
+    outputs = write_workflow_review(
+        output_dir=tmp_path, workflow_type="validation", tables={"Sample rows": rows},
+    )
+    schema = json.loads(Path(outputs["schema_json"]).read_text(encoding="utf-8"))
+    assert [(c["name"], c["type"]) for c in schema["columns"]["sample_rows"]] == [
+        ("station_id", "TEXT"), ("t_1st_sample", "REAL"), ("late_value", "INTEGER"),
+    ]
+    with ReviewWorkspace.open(tmp_path) as workspace:
+        result = workspace.query("SELECT * FROM sample_rows ORDER BY rowid")
+    assert [tuple(row.values()) for row in result.rows] == [
+        ("alpha", None, None), ("beta", None, 1), ("gamma", 1.25, 0), (None, -0.5, None),
+    ]
+
+
+def test_workflow_rejects_distinct_sparse_columns_with_the_same_sql_name(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="row 1 has colliding columns"):
+        write_workflow_review(
+            output_dir=tmp_path, workflow_type="validation",
+            tables={"samples": [{"face +x": 10.0}, {"face -x": 20.0}]},
+        )
+    assert not (tmp_path / "review" / "run.sqlite").exists()
 
 
 def test_workflow_review_manifest_removes_stale_store_when_tables_are_absent(tmp_path: Path) -> None:

@@ -80,11 +80,26 @@ def _plain(value: Any, *, path: str = "$") -> Any:
     raise TypeError(f"{path} contains unsupported value type {type(value).__name__}")
 
 
+def _plain_scalar(value: Any) -> bool:
+    # Exact builtins have identity deepcopy semantics. Subclasses may own
+    # mutable data or implement their own conversion/copy protocol.
+    cls = type(value)
+    return value is None or cls is str or cls is bool or cls is float or cls is int
+
+
+def _plain_vector(value: Any) -> bool:
+    return type(value) is list and all(map(_plain_scalar, value))
+
+
 def _authored_paths(raw: Any, normalized: Any, path: tuple[str, ...] = ()) -> Any:
     """Restore authored path spellings after typed loading made them absolute."""
 
+    if _plain_scalar(raw) and _plain_scalar(normalized):
+        return normalized
     if isinstance(raw, Mapping) and isinstance(normalized, Mapping):
-        result = copy.deepcopy(dict(normalized))
+        result = dict(normalized)
+        if not all(type(k) is str and _plain_scalar(v) for k, v in result.items()):
+            result = copy.deepcopy(result)
         for key, raw_value in raw.items():
             if key not in normalized:
                 continue
@@ -94,6 +109,8 @@ def _authored_paths(raw: Any, normalized: Any, path: tuple[str, ...] = ()) -> An
                 result[key] = _authored_paths(raw_value, normalized[key], (*path, str(key)))
         return result
     if isinstance(raw, list) and isinstance(normalized, list):
+        if type(raw) is list and _plain_vector(normalized) and all(map(_plain_scalar, raw[:len(normalized)])):
+            return normalized.copy()
         result = copy.deepcopy(normalized)
         for index, raw_value in enumerate(raw[: len(normalized)]):
             result[index] = _authored_paths(raw_value, normalized[index], (*path, f"[{index}]"))
@@ -190,6 +207,8 @@ def _nonportable_reasons(
     path: tuple[str, ...] = (),
 ) -> list[str]:
     reasons: list[str] = []
+    if _plain_scalar(value) or _plain_vector(value):
+        return reasons
     if callable(value):
         return [f"{'.'.join(path) or '$'} contains a Python callable"]
     if isinstance(value, Path):
@@ -223,6 +242,10 @@ def _nonportable_reasons(
 
 
 def _identity_without_paths(value: Any, *, path: tuple[str, ...] = ()) -> Any:
+    if _plain_scalar(value):
+        return value
+    if _plain_vector(value):
+        return value.copy()
     if isinstance(value, Mapping):
         result: dict[str, Any] = {}
         for key, item in value.items():

@@ -14,24 +14,33 @@ unsafe extern "C" {
     fn vvasin(output: *mut f64, input: *const f64, count: *const i32);
 }
 
-fn angles_batch(y: &[f64], x: &[f64], sine_elevation: &[f64]) -> (Vec<f64>, Vec<f64>) {
+fn atan2_batch(y: &[f64], x: &[f64]) -> Vec<f64> {
+    assert_eq!(y.len(), x.len());
     #[cfg(target_os = "macos")]
     if y.len() >= 16 && y.len() <= i32::MAX as usize {
         let count = y.len() as i32;
-        let mut azimuth = vec![0.0; y.len()];
-        let mut elevation = vec![0.0; y.len()];
-        // SAFETY: all input/output arrays contain count f64 values, output
-        // allocations are distinct, and vForce completes synchronously.
+        let mut angles = vec![0.0; y.len()];
+        // SAFETY: inputs and separate output contain count f64 values.
         unsafe {
-            vvatan2(azimuth.as_mut_ptr(), y.as_ptr(), x.as_ptr(), &count);
-            vvasin(elevation.as_mut_ptr(), sine_elevation.as_ptr(), &count);
+            vvatan2(angles.as_mut_ptr(), y.as_ptr(), x.as_ptr(), &count);
         }
-        return (azimuth, elevation);
+        return angles;
     }
-    (
-        y.iter().zip(x).map(|(y, x)| y.atan2(*x)).collect(),
-        sine_elevation.iter().map(|value| value.asin()).collect(),
-    )
+    y.iter().zip(x).map(|(y, x)| y.atan2(*x)).collect()
+}
+
+fn asin_batch(sine: &[f64]) -> Vec<f64> {
+    #[cfg(target_os = "macos")]
+    if sine.len() >= 16 && sine.len() <= i32::MAX as usize {
+        let count = sine.len() as i32;
+        let mut angles = vec![0.0; sine.len()];
+        // SAFETY: input and separate output contain count f64 values.
+        unsafe {
+            vvasin(angles.as_mut_ptr(), sine.as_ptr(), &count);
+        }
+        return angles;
+    }
+    sine.iter().map(|value| value.asin()).collect()
 }
 
 fn ensure_len(values: &[f64], expected: usize, name: &str) -> Result<(), String> {
@@ -76,6 +85,52 @@ pub fn whiten_rows(
             output[residual_offset + i] = value / diagonal;
         }
     }
+    ensure_len(&output, residual_count, "whitened residuals")?;
+    Ok(output)
+}
+
+/// Whiten a row-major design with a single lower factor. Traverse
+/// independent columns together, preserving the scalar subtraction order
+/// of whiten_variable_rows within each column.
+#[cfg(any(feature = "python", test))]
+fn whiten_shared_columns(
+    design: &[f64],
+    factor: &[f64],
+    columns: usize,
+    dimension: usize,
+) -> Result<Vec<f64>, String> {
+    if dimension == 0 || columns == 0 {
+        return Err("measurement rows must have positive dimensions".to_owned());
+    }
+    let residual_count = columns
+        .checked_mul(dimension)
+        .ok_or_else(|| "residual dimensions overflow".to_owned())?;
+    let factor_count = dimension
+        .checked_mul(dimension)
+        .ok_or_else(|| "factor dimensions overflow".to_owned())?;
+    ensure_len(design, residual_count, "residuals")?;
+    ensure_len(factor, factor_count, "factors")?;
+
+    let mut output = design.to_vec();
+    for i in 0..dimension {
+        let base = i * dimension;
+        let diagonal = factor[base + i];
+        if diagonal <= 0.0 || !diagonal.is_finite() {
+            return Err("Cholesky factors must have positive finite diagonals".to_owned());
+        }
+        let (previous, remaining) = output.split_at_mut(i * columns);
+        let row = &mut remaining[..columns];
+        for (j, solved) in previous.chunks_exact(columns).enumerate() {
+            let coefficient = factor[base + j];
+            for (value, &known) in row.iter_mut().zip(solved) {
+                *value -= coefficient * known;
+            }
+        }
+        for value in row {
+            *value /= diagonal;
+        }
+    }
+    ensure_len(&output, residual_count, "whitened residuals")?;
     Ok(output)
 }
 
@@ -119,6 +174,7 @@ pub fn whiten_variable_rows(
         residual_offset += *dimension;
         factor_offset += dimension * dimension;
     }
+    ensure_len(&output, expected_residuals, "whitened residuals")?;
     Ok(output)
 }
 
@@ -156,7 +212,13 @@ pub fn ground_station_predictions(
     } else {
         Vec::new()
     };
-    let mut sine_elevation = if vector_angles {
+    // Default (up, horizontal) = (1, 0) preserves the coincident-row convention.
+    let mut horizontal = if vector_angles {
+        vec![0.0; rows]
+    } else {
+        Vec::new()
+    };
+    let mut up = if vector_angles {
         vec![1.0; rows]
     } else {
         Vec::new()
@@ -185,16 +247,19 @@ pub fn ground_station_predictions(
         let (azimuth, elevation, range_rate) = if range <= 0.0 {
             (0.0, std::f64::consts::FRAC_PI_2, 0.0)
         } else {
-            let sine = (enu[2] / range).clamp(-1.0, 1.0);
+            // The up/range ratio can round to +/-1 before the horizontal
+            // offset vanishes. Match the station measurement generator.
+            let horizontal_range = enu[0].hypot(enu[1]);
             let (azimuth, elevation) = if vector_angles {
                 azimuth_y[row] = enu[0];
                 azimuth_x[row] = enu[1];
-                sine_elevation[row] = sine;
+                up[row] = enu[2];
+                horizontal[row] = horizontal_range;
                 (0.0, 0.0)
             } else {
                 (
                     enu[0].atan2(enu[1]).rem_euclid(2.0 * std::f64::consts::PI),
-                    sine.asin(),
+                    enu[2].atan2(horizontal_range),
                 )
             };
             let delta_eci = [
@@ -228,7 +293,8 @@ pub fn ground_station_predictions(
         output[row * 4 + 3] = range_rate;
     }
     if vector_angles {
-        let (azimuth, elevation) = angles_batch(&azimuth_y, &azimuth_x, &sine_elevation);
+        let azimuth = atan2_batch(&azimuth_y, &azimuth_x);
+        let elevation = atan2_batch(&up, &horizontal);
         for row in 0..rows {
             output[row * 4] = azimuth[row]
                 .rem_euclid(2.0 * std::f64::consts::PI)
@@ -282,7 +348,8 @@ pub fn optical_radec_predictions(relative_positions: &[f64]) -> Result<Vec<f64>,
         }
     }
     if vector_angles {
-        let (azimuth, elevation) = angles_batch(&azimuth_y, &azimuth_x, &sine_elevation);
+        let azimuth = atan2_batch(&azimuth_y, &azimuth_x);
+        let elevation = asin_batch(&sine_elevation);
         for row in 0..rows {
             output[row * 2] = azimuth[row].to_degrees().rem_euclid(360.0);
             output[row * 2 + 1] = elevation[row].to_degrees();
@@ -336,6 +403,22 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
         let factors = decode_f64_bytes(factors)?;
         let values = py
             .detach(|| whiten_rows(&residuals, &factors, rows, dimension))
+            .map_err(PyValueError::new_err)?;
+        Ok(output_bytes(py, &values)?)
+    }
+
+    #[pyfunction]
+    fn measurement_whiten_shared_columns_bytes(
+        py: Python<'_>,
+        design: &[u8],
+        factor: &[u8],
+        columns: usize,
+        dimension: usize,
+    ) -> PyResult<Py<PyBytes>> {
+        let design = decode_f64_bytes(design)?;
+        let factor = decode_f64_bytes(factor)?;
+        let values = py
+            .detach(|| whiten_shared_columns(&design, &factor, columns, dimension))
             .map_err(PyValueError::new_err)?;
         Ok(output_bytes(py, &values)?)
     }
@@ -460,6 +543,10 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
 
     module.add_function(wrap_pyfunction!(measurement_whiten_rows, module)?)?;
     module.add_function(wrap_pyfunction!(measurement_whiten_rows_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(
+        measurement_whiten_shared_columns_bytes,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(measurement_whiten_variable_rows, module)?)?;
     module.add_function(wrap_pyfunction!(
         measurement_whiten_variable_rows_bytes,
@@ -487,10 +574,42 @@ mod tests {
     };
 
     #[test]
+    fn reject_whitening_overflow_on_each_layout() {
+        let residuals = [1e300];
+        let factor = [1e-50];
+        for result in [
+            whiten_rows(&residuals, &factor, 1, 1),
+            super::whiten_shared_columns(&residuals, &factor, 1, 1),
+            super::whiten_variable_rows(&residuals, &factor, &[1]),
+        ] {
+            assert!(result.unwrap_err().contains("whitened residuals"));
+        }
+    }
+
+    #[test]
     fn correlated_rows_are_whitened_forward() {
         let result = whiten_rows(&[2.0, 3.0], &[2.0, 0.0, 1.0, 1.0], 1, 2).unwrap();
         assert!((result[0] - 1.0).abs() < 1.0e-12);
         assert!((result[1] - 2.0).abs() < 1.0e-12);
+    }
+
+    #[test]
+    fn shared_factor_matches_repeated_variable_factors() {
+        let residuals = [-0.0, 2.0, -1.2, 0.0, -3.1, -4.2];
+        let factor = [1.5, 0.0, 0.75, 0.8];
+        let expected =
+            super::whiten_variable_rows(&residuals, &factor.repeat(3), &[2, 2, 2]).unwrap();
+        let design = [-0.0, -1.2, -3.1, 2.0, 0.0, -4.2];
+        let shared = super::whiten_shared_columns(&design, &factor, 3, 2).unwrap();
+        assert_eq!(shared.len(), expected.len());
+        for (index, right) in expected.iter().enumerate() {
+            let left = shared[(index % 2) * 3 + index / 2];
+            assert_eq!(left.to_bits(), right.to_bits());
+        }
+        assert!(super::whiten_shared_columns(&residuals, &factor[..3], 3, 2).is_err());
+        assert!(super::whiten_shared_columns(&residuals, &factor, usize::MAX, 2).is_err());
+        assert!(super::whiten_shared_columns(&[], &[], 2, 0).is_err());
+        assert!(whiten_rows(&residuals, &factor, 3, 2).is_err());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 """Shared strict selection of the native and reference numeric implementations."""
 from __future__ import annotations
 
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
@@ -41,3 +42,66 @@ def normalize_numeric_backend(value: Any, *, field_name: str = "numeric_backend"
     if backend not in {"python", "rust"}:
         raise ValueError(message)
     return backend
+
+
+class _ImplicitRust(str):
+    """Preserve the public string default while distinguishing an omitted argument."""
+
+
+DEFAULT_RUST = _ImplicitRust("rust")
+
+
+def normalize_ogp_fit_backend(value: Any) -> str:
+    from sim.numeric_capabilities import OGP_FIT_BACKENDS
+
+    if value is None:
+        return "rust"
+    backend = value.strip().lower() if isinstance(value, str) else ""
+    if backend not in OGP_FIT_BACKENDS:
+        raise ValueError("propagation_backend must be scalar_reference, accelerated, python or rust.")
+    return "scalar_reference" if backend == "python" else backend
+
+
+def orbit_binary_identity() -> dict[str, str]:
+    """Use the loaded binary, including the compiled child of a package wheel."""
+    from sim.rust_orbit_backend import native_extension_path
+    return dict(_binary_identity(native_extension_path(), "oel-rust-orbit"))
+
+
+@lru_cache(maxsize=8)
+def _binary_identity(path, distribution):
+    import hashlib
+    from importlib.metadata import version
+    return {"distribution": distribution, "version": version(distribution),
+            "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+
+
+def stage_receipt(stage, requested, normalized, observed, *, binding=None, fallback=None, binary=None):
+    """Aggregate at a result boundary. Never infer a native call from installation."""
+    if requested is DEFAULT_RUST:
+        requested = None
+    paths = sorted(set(filter(None, observed)))
+    if not paths:
+        kind = "unknown"
+    elif any(path.startswith("rust") and "callback" in path for path in paths) and all(
+        path.startswith("rust") for path in paths
+    ):
+        kind = "mixed"
+    elif all(path.startswith("rust") or path == "ogp_rust" for path in paths):
+        kind = "rust"
+    elif normalized == "accelerated" or normalized == "scalar":
+        kind = "legacy_dispatch"
+    elif normalized in {"template", "plugin", "orchestration"}:
+        kind = normalized
+    else:
+        kind = "reference"
+    if normalized in {"python", "scalar_reference"} and any(
+        path.startswith("rust") or path == "ogp_rust" for path in paths
+    ):
+        raise ValueError(f"{stage}: reference selection contradicts observed paths {paths}")
+    if normalized == "rust" and kind not in {"unknown", "rust", "mixed"}:
+        raise ValueError(f"{stage}: strict Rust selection contradicts observed paths {paths}")
+    return dict(schema="oel.numeric_stage.v1", stage=stage, requested=requested,
+                omitted=requested is None, normalized=normalized, observed=paths,
+                kind=kind, binding=binding, binary=binary,
+                admission="executed" if paths else "unknown", fallback=fallback)

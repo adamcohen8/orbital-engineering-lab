@@ -13,6 +13,7 @@ from sim.config.scenario.primitives import (
     _OUTPUT_PLOTS_UNSUPPORTED_ALIASES,
     _OUTPUTS_UNSUPPORTED_ALIASES,
     _as_dict,
+    _parse_float,
     _reject_unknown_fields,
     _reject_unsupported_aliases,
 )
@@ -288,6 +289,47 @@ def _validate_orbital_analysis_section(section: dict[str, Any]) -> None:
             if isinstance(iterations, bool) or not isinstance(iterations, int) or iterations <= 0:
                 raise ValueError(f"{path}.transition_max_iterations must be a positive integer.")
 
+
+def _validate_metric_gates(gates: Any, path: str) -> None:
+    if not isinstance(gates, list):
+        raise ValueError(f"{path} must be a list of metric gates.")
+    for index, raw in enumerate(gates):
+        entry = f"{path}[{index}]"
+        gate = _as_dict(raw, entry)
+        _reject_unknown_fields(gate, entry, {"name", "metric", "path", "op", "value"})
+        metric = gate.get("metric") or gate.get("path")
+        if not isinstance(metric, str) or not metric.strip():
+            raise ValueError(f"{entry} requires a non-empty metric or path.")
+        if "op" in gate and (not isinstance(gate["op"], str) or not gate["op"].strip()):
+            raise ValueError(f"{entry}.op must be a non-empty string when provided.")
+        if "value" not in gate:
+            raise ValueError(f"{entry} requires a value.")
+
+
+def _validate_monte_carlo_gates(gates: Any) -> None:
+    """Reject ignored acceptance criteria before planning any campaign runs."""
+    path = "outputs.monte_carlo.gates"
+    if isinstance(gates, list):
+        _validate_metric_gates(gates, path)
+        return
+    limits = {"min_closest_approach_km", "max_duration_s", "max_guardrail_events", "max_total_dv_m_s"}
+    groups = {"metric_gates", "metrics", "generic"}
+    object_limits = "max_total_dv_m_s_by_object"
+    fields = _as_dict(gates, path)
+    _reject_unknown_fields(fields, path, limits | groups | {object_limits})
+    for key, value in fields.items():
+        field = f"{path}.{key}"
+        if key in groups:
+            _validate_metric_gates(value, field)
+        elif key == object_limits:
+            if not isinstance(value, dict):
+                raise ValueError(f"{field} must be a mapping of object IDs to limits.")
+            for object_id, limit in value.items():
+                _parse_float(limit, f"{field}.{object_id}")
+        else:
+            _parse_float(value, field)
+
+
 def _parse_outputs_section(value: Any, path_policy: ConfigPathPolicy | None = None) -> OutputsSection:
     d = _as_dict(value, "outputs")
     _reject_unsupported_aliases(d, "outputs", _OUTPUTS_UNSUPPORTED_ALIASES)
@@ -366,6 +408,7 @@ def _parse_outputs_section(value: Any, path_policy: ConfigPathPolicy | None = No
             "save_raw_runs", "success_termination_reasons",
         },
     )
+    _validate_monte_carlo_gates(monte_carlo_outputs.get("gates"))
     _reject_unknown_fields(
         ai_report,
         "outputs.ai_report",

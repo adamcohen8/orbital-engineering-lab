@@ -230,6 +230,12 @@ def test_native_augmented_update_matches_python(tmp_path):
     python = run_continuous_tracking_od(raw, tmp_path / "python")
     raw["scenario"]["simulator"]["dynamics"]["orbit"]["numeric_backend"] = "rust"
     rust = run_continuous_tracking_od(raw, tmp_path / "rust")
+    assert python["dynamics"]["process_noise_numeric_stage"]["kind"] == "reference"
+    stage = rust["dynamics"]["process_noise_numeric_stage"]
+    assert stage["observed"] == ["rust_stochastic_integrals"]
+    assert stage["binary"] == rust["smoother_numeric_stage"]["binary"]
+    assert rust["smoother_numeric_stage"]["observed"] == ["rust_rts_stabilize_callback"]
+    assert replay_continuous_tracking_od(tmp_path / "rust", tmp_path / "replay-native")["status"] == "replay_verified"
     np.testing.assert_allclose(
         [r["filtered_state"] for r in python["records"]],
         [r["filtered_state"] for r in rust["records"]],
@@ -411,3 +417,84 @@ def test_mixed_unit_deterministic_rts_recovers_terminal_information():
     state, covariance = _rts_smooth(records, 0.0, stabilize=model.stabilize)
     np.testing.assert_allclose(state[0], np.ones(7) * 1e-6, atol=1e-18)
     np.testing.assert_allclose(covariance[0], prior * 0.5, rtol=1e-12, atol=1e-22)
+
+
+@pytest.mark.parametrize("rate", [None, 60.0])
+def test_augmented_rust_clock_drift_and_event_transport(rate, monkeypatch):
+    from sim import rust_estimation_backend as binding
+
+    parameters = [
+        AugmentedParameter("clock", "clock_offset", "s", 1e-6, station_id="A"),
+        AugmentedParameter("drift", "clock_drift", "s/s", 1e-9, mean=1.e-6, station_id="A",
+                           model="gauss_markov" if rate else "random_walk",
+                           correlation_time_s=rate, spectral_density=5e-15),
+    ]
+    events = [dict(time_s=8.5, parameters={"drift": {"estimate": False}},
+                   delta_v_eci_km_s=[1.e-5, 0., 0.])]
+    python = dynamics(parameters, events=events)
+    rust = dynamics(parameters, events=events)
+    rust.propagator.numeric_backend = "rust"
+    x = np.array([7000., 0., 10., 0., 7.5, 0., .03, 2.e-6])
+    expected = python.predict(x, 0., 33.25)
+    actual = rust.predict(x, 0., 33.25)
+    np.testing.assert_allclose(actual[0], expected[0], rtol=1e-13, atol=1e-12)
+    np.testing.assert_allclose(actual[1], expected[1], rtol=1e-10, atol=1e-11)
+    np.testing.assert_allclose(actual[2], expected[2], rtol=1e-10, atol=1e-21)
+    assert actual[2][-1, -2] > 0 and not rust.update_mask(9.)[-1]
+    assert rust.last_numeric_paths == {"rust_native_zonal", "rust_native_orbit_trial_batch"}
+    np.testing.assert_allclose(rust.propagate_mean(x, 0., 33.25), actual[0], rtol=1e-13, atol=1e-12)
+    monkeypatch.setattr(binding, "_extension", lambda: object())
+    with pytest.raises(RuntimeError, match="augmented_trials_bytes"):
+        rust.predict(x, 0., 1.)
+    python.predict(x, 0., 1.)
+
+
+def test_operational_forecast_accepts_single_new_epoch_append(tmp_path):
+    from sim.od_operations import OperationLedger
+
+    raw = problem()
+    raw["analysis_mode"] = "continuous"
+    rows = raw["measurements"]
+    policy = dict(max_age_s=100, max_position_sigma_m=100, max_rejected_fraction=0.2)
+    ledger = OperationLedger(tmp_path / "operations")
+    initial = dict(raw, measurements=rows[:3], fit_through_s=120.0, closed_through_s=120.0)
+    ledger.issue(initial, policy=policy)
+    delta = dict(raw, measurements=rows[3:4], fit_through_s=180.0, closed_through_s=180.0)
+    update = ledger.issue(delta, append=True, policy=policy, forecast_times_s=[180.0, 240.0])
+    records = update["result"]["records"]
+    forecast = update["result"]["operational_ephemeris"]
+    assert len(records) == 4
+    assert [row["time_s"] for row in forecast] == [180.0, 240.0]
+    assert forecast[0]["state"] == records[-1]["filtered_state"]
+    assert ledger.verify()["pending"] == []
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("operation", ["transition", "measurement"])
+def test_augmented_jacobians_reject_collapsed_bias_steps(backend, operation):
+    model = dynamics([AugmentedParameter("bias", "range_bias", "km", 1e-20, station_id="A")])
+    model.propagator.numeric_backend = backend
+    state = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 0.125])
+    if operation == "transition":
+        assert model.propagate_mean(state, 0.0, 10.0)[-1] == state[-1]
+        with pytest.raises(ValueError, match="not representable"):
+            model.predict(state, 0.0, 10.0)
+    else:
+        measurement = TrackingMeasurementModel(model)
+        assert np.isfinite(measurement(slr_row(), state, with_jacobian=False)["predicted"]).all()
+        with pytest.raises(ValueError, match="not representable"):
+            measurement(slr_row(), state)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_noise_generator_rechecks_force_step_at_midpoint(backend):
+    scale = AugmentedParameter(
+        "drag", "cd_scale", "1", 1e-17, model="gauss_markov", mean=1.0,
+        correlation_time_s=1.0, spectral_density=1e-12,
+    )
+    model = dynamics([scale])
+    model.propagator.numeric_backend = backend
+    # The step resolves at 0.01 but disappears near the mean after 5 s.
+    state = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0, 0.01])
+    with pytest.raises(ValueError, match="not representable"):
+        model.predict(state, 0.0, 10.0)

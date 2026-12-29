@@ -130,15 +130,13 @@ simulator:
 objects:
   spacecraft:
     specs:
-      numeric_backend: python
+      numeric_backend: rust
       aero:
         drag_area_m2: 1.0
         cd: 2.2
         nose_radius_m: 0.5
       thermal:
         enabled: true
-        # External heat ports currently use the reference Python backend.
-        # Set numeric_backend at the object specs level.
         atmospheric_heating:
           enabled: true
           area_m2: 0.2
@@ -159,6 +157,11 @@ instead of one destination. Each receiver names a face or a node, has a
 positive `weight`, and may set its own `absorption_fraction`. Set
 `distribution_model: normal_incidence` to weight exposed faces by the
 air-relative incoming-flow angle. `angle_exponent` controls that weighting.
+At exponent zero, every face with positive incidence gets the full angular
+weight. Grazing and back-facing surfaces receive zero. The incidence
+calculation treats a dot product within eight machine epsilons times the
+sum of its absolute terms as grazing to account for cancellation after
+normalization. Use `uniform` to ignore orientation entirely.
 `regime_factors` may provide declared multipliers for `subsonic`, `transonic`,
 `supersonic`, and `hypersonic` flow. The selected regime and capture fraction
 are recorded in each resource row. Receiver powers retain those factors and
@@ -186,9 +189,9 @@ midpoint, and its energy contribution is recorded once in the thermal balance.
 The existing aerodynamic-heating history remains a diagnostic view of the
 same trajectory. It is not added again as a second thermal source.
 
-The current native resource ABI does not accept external heat ports. Coupled
-resource specifications must set `numeric_backend: python`. Uncoupled models
-can continue to use the native backend. The default absorption fraction is
+The Rust resource owner accepts the midpoint heat flux and flow from the
+trajectory. The thermal receiver accounts for absorbed power once.
+The default absorption fraction is
 1.0. The coefficient and fallback nose radius come from the scenario reentry
 model. An explicit receiver `heat_rate_coefficient` overrides that coefficient
 for the thermal input only. An explicit vehicle nose radius takes precedence
@@ -286,9 +289,9 @@ The [rocket example](entry-aero.md#earth-rockets) combines a battery, a
 protected instrument and atmospheric heat on a separate skin node. Power
 alone can track panels, loads, battery state and unmet demand. When combining
 power and a thermal network, declare `network.load_node`. The optional
-`network.loss_node` defaults to it. Use `specs.numeric_backend: python` for
-active controls and atmospheric coupling independently of the rocket dynamics
-backend.
+`network.loss_node` defaults to it. Rust supports active controls and
+atmospheric heat transfer. The resource and rocket dynamics backend
+selections are independent.
 
 The retained rocket owns its resource history from the pad through flight.
 Stage changes do not transfer battery or thermal state to detached vehicles
@@ -351,8 +354,10 @@ For node *i*, stored power is the sum of absorbed external heat, internal heat
 and conductive inflow, less emitted infrared power. A link contributes
 `G * (T_j - T_i)` to node *i* and the opposite amount to node *j*. Each face
 emits `emissivity * sigma * area * T_i^4`. The network uses a coupled backward
-Euler step with a Newton solve. Both resource backends use the same NumPy
-linear solve and the selected backend's Earth-disk and electrical calculations.
+Euler step with a Newton solve. Rust advances the fixed-property network. The Python
+reference path uses the NumPy linear solver. For variable properties,
+SciPy drives the nonlinear solve with Rust balance terms on the native
+path. Inspect convergence and residuals for the chosen material model.
 Refine `max_step_s` and output cadence when estimating a temperature-limit
 crossing. A link can represent an effective payload-to-radiator conductance
 at a specified operating point. Coolant flow, pump limits and chip hot spots

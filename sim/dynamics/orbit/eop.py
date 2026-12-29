@@ -9,6 +9,8 @@ import math
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -20,8 +22,9 @@ from sim.dynamics.orbit.frame_time import (
     FrameTimeError,
     TimeScale,
     _calendar_microseconds,
-    _utc_from_tai,
+    _leap_table,
     _utc_offset_for_seconds,
+    _utc_parts_from_tai,
     parse_epoch,
 )
 
@@ -77,7 +80,7 @@ class EopSeries:
     def sample(self, epoch: Epoch) -> EarthOrientation:
         # Form the MJD directly. Subtracting 2400000.5 from a scalar JD can
         # round the last 20 microseconds of a leap day into the next DUT1 step.
-        _, _, offset, inside_leap = _utc_from_tai(epoch.tai_seconds)
+        _, _, offset, inside_leap = _utc_parts_from_tai(epoch.tai_seconds)
         if inside_leap:
             raise FrameTimeError("Scalar Julian dates at a UTC leap-second instant are outside the v1 contract.")
         days, seconds = divmod(epoch.tai_seconds - offset, 86400.0)
@@ -125,16 +128,18 @@ class EopSeries:
         nearby = self.records[max(0, right - 1) : right + 1]
         nearest = min(nearby, key=lambda row: abs(row.mjd_utc - mjd))
         dut1 = nearest.dut1_s
-        # DUT1 can carry 0.1 us digits while the exchange format carries
-        # only whole microseconds. Preserve exact endpoint labels on replay.
-        if nearest is self.records[0] or nearest is self.records[-1]:
-            endpoint = (nearest.mjd_utc - _MJD_UNIX_EPOCH) * 86400.0
-            if _calendar_microseconds(nominal) == _calendar_microseconds(endpoint, offset_s=dut1):
-                return Epoch(endpoint + _utc_offset_for_seconds(endpoint), TimeScale.UT1, text)
+        # Match the rounded UT1 label of any sample, including interior
+        # midnights after a leap. Subtracting 0.1 us precision DUT1 from a
+        # whole-microsecond label can otherwise land on the wrong UTC day.
+        sample_utc = (nearest.mjd_utc - _MJD_UNIX_EPOCH) * 86400.0
+        if _calendar_microseconds(nominal) == _calendar_microseconds(sample_utc, offset_s=dut1):
+            return Epoch(sample_utc + _utc_offset_for_seconds(sample_utc), TimeScale.UT1, text)
         for _ in range(6):
             epoch = parse_epoch(text, TimeScale.UT1, dut1_s=dut1)
             sampled = self.sample(epoch).dut1_s
-            if abs(sampled - dut1) < 0.25e-6:
+            # Near a half-microsecond tie, even a converged correction
+            # can change the civil label and the UTC day at a leap step.
+            if abs(sampled - dut1) < 0.25e-6 and parse_epoch(text, TimeScale.UT1, dut1_s=sampled) == epoch:
                 return epoch
             dut1 = sampled
         raise EopError("UT1 input has no consistent sampled UTC epoch, possibly during a leap second.")
@@ -197,7 +202,14 @@ class EopSeries:
         return payload
 
 
-def load_iers_eop(path: str | Path, *, source_format: str = "auto") -> EopSeries:
+def load_iers_eop(path: str | Path, *, source_format: str = "auto", require_nutation: bool = False) -> EopSeries:
+    """Read EOP. USNO finals.all requires explicit finals1980.
+
+    Fixed-width finals.all and finals2000A.all share a layout but carry
+    different angular corrections. Auto retains the finals2000A convention.
+    Set require_nutation for finals1980 studies requiring both measured
+    fields to be present. Prediction status remains in each row's quality.
+    """
     source = Path(path).expanduser().resolve()
     raw = source.read_bytes()
     digest = hashlib.sha256(raw).hexdigest()
@@ -205,14 +217,18 @@ def load_iers_eop(path: str | Path, *, source_format: str = "auto") -> EopSeries
     selected = str(source_format or "auto").strip().lower()
     if selected == "auto":
         selected = "c04_csv" if "," in next((line for line in text.splitlines() if line.strip()), "") else "finals2000a"
+    if require_nutation and selected != "finals1980":
+        raise EopError("require_nutation requires explicit source_format='finals1980'.")
     if selected == "finals2000a":
         records = tuple(_parse_finals2000a(text.splitlines()))
+    elif selected == "finals1980":
+        records = tuple(_parse_finals(text.splitlines(), iau1980=True, require_nutation=require_nutation))
     elif selected == "celestrak-csv":
         return parse_celestrak_eop(text, source_label=source.name, source_sha256=digest)
     elif selected == "c04_csv":
         records = tuple(_parse_c04_csv(text))
     else:
-        raise EopError("source_format must be auto, finals2000a, c04_csv, or celestrak-csv.")
+        raise EopError("source_format must be auto, finals2000a, finals1980, c04_csv, or celestrak-csv.")
     return EopSeries(records, selected, source.name, digest)
 
 
@@ -242,15 +258,20 @@ def parse_celestrak_eop(text: str, *, source_label: str, source_sha256: str) -> 
 
 def encode_eop_all(series: EopSeries) -> bytes:
     """Serialize explicit DAT/equinox fields for OEL's existing frame owner."""
-    lines = ["# Derived from " + series.source_sha256, "NUM_OBSERVED_POINTS " + str(len(series.records))]
-    for row in series.records:
-        if row.dat_s is None:
-            raise EopError("EOP-All export requires source-provided TAI-UTC; no leap-second guessing.")
-        day = datetime.fromtimestamp((row.mjd_utc - 40587) * 86400, timezone.utc)
-        values = [day.year, day.month, day.day, row.mjd_utc, row.xp_arcsec, row.yp_arcsec, row.dut1_s,
-                  (row.lod_ms or 0) / 1000, row.ddpsi_mas / 1000, row.ddeps_mas / 1000,
-                  row.dx_mas / 1000, row.dy_mas / 1000, row.dat_s]
-        lines.append(" ".join(format(v, ".15g") for v in values))
+    lines = ["# Derived from " + series.source_sha256]
+    # Preserve chronological order even if observed and predicted rows alternate.
+    for predicted, records in groupby(series.records, key=lambda row: row.quality == "predicted"):
+        group = list(records)
+        section = "PREDICTED" if predicted else "OBSERVED"
+        lines.append(f"NUM_{section}_POINTS {len(group)}")
+        for row in group:
+            if row.dat_s is None:
+                raise EopError("EOP-All export requires source-provided TAI-UTC; no leap-second guessing.")
+            day = datetime.fromtimestamp((row.mjd_utc - 40587) * 86400, timezone.utc)
+            values = [day.year, day.month, day.day, row.mjd_utc, row.xp_arcsec, row.yp_arcsec, row.dut1_s,
+                      (row.lod_ms or 0) / 1000, row.ddpsi_mas / 1000, row.ddeps_mas / 1000,
+                      row.dx_mas / 1000, row.dy_mas / 1000, row.dat_s]
+            lines.append(" ".join(format(v, ".15g") for v in values))
     return ("\n".join(lines) + "\n").encode()
 
 
@@ -274,6 +295,11 @@ def audit_eop_series(
 
 
 def _parse_finals2000a(lines: Iterable[str]) -> Iterable[EopRecord]:
+    yield from _parse_finals(lines, iau1980=False)
+
+
+def _parse_finals(lines: Iterable[str], *, iau1980: bool, require_nutation: bool = False) -> Iterable[EopRecord]:
+    label = "finals1980" if iau1980 else "finals2000A"
     for line_number, line in enumerate(lines, start=1):
         # The full USNO file ends with date/MJD rows beyond the prediction horizon.
         if not line[15:].strip():
@@ -283,13 +309,26 @@ def _parse_finals2000a(lines: Iterable[str]) -> Iterable[EopRecord]:
         except ValueError:
             continue
         if len(line) < 68:
-            raise EopError(f"Invalid finals2000A numeric field on line {line_number}.")
+            raise EopError(f"Invalid {label} numeric field on line {line_number}.")
         final_pole_ut1 = (line[134:144], line[144:154], line[154:165])
         use_final_pole_ut1 = len(line) >= 165 and all(field.strip() for field in final_pole_ut1)
-        # Both bulletins report IAU 2000A celestial pole offsets in mas.
-        rapid_dx, rapid_dy = line[97:106].strip(), line[116:125].strip()
-        final_dx, final_dy = line[165:175].strip(), line[175:185].strip()
-        uses_rapid_offsets = bool((not final_dx and rapid_dx) or (not final_dy and rapid_dy))
+        # USNO readme.finals and readme.finals2000A assign these mas
+        # columns to dPsi/dEpsilon and dX/dY respectively.
+        rapid_first, rapid_second = line[97:106].strip(), line[116:125].strip()
+        final_first, final_second = line[165:175].strip(), line[175:185].strip()
+        uses_rapid_offsets = bool((not final_first and rapid_first) or (not final_second and rapid_second))
+        if require_nutation:
+            # Check the selected fixed-width fields before optional values
+            # become zero. A truncated numeric suffix may still parse.
+            first_end = 175 if final_first else 106
+            second_end = 185 if final_second else 125
+            if (
+                not (final_first or rapid_first)
+                or not (final_second or rapid_second)
+                or len(line) < max(first_end, second_end)
+                or (uses_rapid_offsets and line[95:96] not in {"I", "P"})
+            ):
+                raise EopError(f"Incomplete {label} nutation corrections at MJD {mjd} on line {line_number}.")
         try:
             if use_final_pole_ut1:
                 xp, yp, dut1 = map(float, final_pole_ut1)
@@ -299,11 +338,13 @@ def _parse_finals2000a(lines: Iterable[str]) -> Iterable[EopRecord]:
                 flags = {line[16:17], line[57:58]}
             if uses_rapid_offsets:
                 flags.add(line[95:96])
-            dx = _optional_float(final_dx or rapid_dx, 0.0)
-            dy = _optional_float(final_dy or rapid_dy, 0.0)
+            first = _optional_float(final_first or rapid_first, 0.0)
+            second = _optional_float(final_second or rapid_second, 0.0)
             lod = _optional_float(line[79:86], math.nan)
         except ValueError as exc:
-            raise EopError(f"Invalid finals2000A numeric field on line {line_number}.") from exc
+            raise EopError(f"Invalid {label} numeric field on line {line_number}.") from exc
+        if not flags.issubset({"I", "P"}):
+            raise EopError(f"Invalid {label} quality flag on line {line_number}.")
         if "P" in flags:
             quality = "predicted"
         elif flags:
@@ -315,8 +356,10 @@ def _parse_finals2000a(lines: Iterable[str]) -> Iterable[EopRecord]:
             xp_arcsec=xp,
             yp_arcsec=yp,
             dut1_s=dut1,
-            dx_mas=dx,
-            dy_mas=dy,
+            dx_mas=0.0 if iau1980 else first,
+            dy_mas=0.0 if iau1980 else second,
+            ddpsi_mas=first if iau1980 else 0.0,
+            ddeps_mas=second if iau1980 else 0.0,
             lod_ms=None if math.isnan(lod) else lod,
             quality=quality,
         )
@@ -372,8 +415,31 @@ def _validate_record(record: EopRecord, line_number: int) -> None:
         raise EopError(f"EOP line {line_number} has unsupported quality {record.quality!r}.")
 
 
+@lru_cache(maxsize=1)
+def _leap_mjds() -> tuple[float, float, tuple[float, ...]]:
+    table = _leap_table()
+    return (
+        _datetime_to_mjd(table.valid_from),
+        _datetime_to_mjd(table.valid_through_exclusive),
+        tuple(_datetime_to_mjd(entry.effective_utc) for entry in table.entries[1:]),
+    )
+
+
 def _interpolate_dut1(mjd: float, grid: np.ndarray, records: tuple[EopRecord, ...]) -> float:
     """Interpolate continuous UT1-TAI while preserving UTC leap discontinuities."""
+
+    # Sparse records may span a step, or drift by nearly one second
+    # with no step at all. Prefer actual transition dates to a heuristic.
+    start, stop, transitions = _leap_mjds()
+    if len(records) == 2:
+        before = bisect_right(transitions, grid[0])
+        count = bisect_right(transitions, grid[1]) - before
+        if count or (start <= grid[0] and grid[1] < stop):
+            if mjd == grid[1]:
+                return records[1].dut1_s
+            values = (records[0].dut1_s, records[1].dut1_s - count)
+            restored = bisect_right(transitions, mjd) - before
+            return float(np.interp(mjd, grid, values)) + restored
 
     continuous: list[float] = []
     wraps: list[int] = []

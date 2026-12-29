@@ -144,7 +144,7 @@ fn recovered_motion_matches_reference_in_native_units() {
             p.eccentricity,
             0.,
             0.,
-            p.mean_motion_rev_day * PI / 720.,
+            p.mean_motion_rev_day / (1440. / TAU),
         )
         .unwrap();
         assert_eq!(n.to_bits(), orbit.mean_motion.to_bits());

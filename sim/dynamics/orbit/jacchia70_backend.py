@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import math
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from functools import lru_cache
 from pathlib import Path
 
@@ -11,12 +11,13 @@ from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.dynamics.orbit.epoch import datetime_to_julian_date, sun_position_eci_km_enhanced, sun_position_eci_km_simple
 from sim.dynamics.orbit.frames import (
     FRAME_MODEL_IAU76_80_EOP,
+    _eop_file_signature,
     apparent_sidereal_time_hpop_like,
     eci_to_ecef_rotation_hpop_like,
     normalize_frame_model,
 )
+from sim.dynamics.orbit.space_weather_data import _HistoryWeather, _validate_weather_value, _weather_table
 from sim.dynamics.orbit.space_weather_data import _load_swdata as _load_swdata
-from sim.dynamics.orbit.space_weather_data import _weather_table
 from sim.utils.geodesy import geodetic_to_ecef_km
 
 _BDATA = np.array([28.15204, -0.085586, 0.0001284, -0.000010056, -0.00001021, 0.0000015044, 0.000000099826])
@@ -53,7 +54,7 @@ for _order in _GAUSS_W:
 _BDATA_FLOATS = tuple(float(coeff) for coeff in _BDATA)
 
 
-@lru_cache(maxsize=8)
+# Resolve each standalone request so retargeted links select a new parsed table.
 def _resolve_table_path(raw: str) -> str:
     p = Path(str(raw)).expanduser()
     if not p.is_absolute():
@@ -79,21 +80,46 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
 
     sw_path = env.get("jacchia70_sw_path")
     if sw_path not in (None, "") and (f10_direct is None or f10b_direct is None or gi_direct is None):
-        sw, date_index = _weather_table(env, sw_path, _resolve_table_path)
+        table = _weather_table(env, sw_path, _resolve_table_path)
+        sw, date_index = table
         i = date_index.get((dt_utc.year, dt_utc.month, dt_utc.day), -1)
         if i < 0:
             raise RuntimeError(f"Jacchia-70 SW data missing day {dt_utc.year}-{dt_utc.month}-{dt_utc.day}")
         slot = max(0, min(int(math.floor(dt_utc.hour / 3.0)), 7))
         if gi_direct is None:
             gi_direct = sw[i, 14 + slot] if i1 == 2 else sw[i, 5 + slot]
-        if f10_direct is None:
-            f10_direct = sw[max(i - 1, 0), 29]
-        if f10b_direct is None:
-            f10b_direct = 0.5 * (sw[i, 27] + sw[max(i - 81, 0), 27])
 
-    f10 = float(150.0 if f10_direct is None else f10_direct)
-    f10b = float(f10 if f10b_direct is None else f10b_direct)
-    gi = float(4.0 if gi_direct is None else gi_direct)
+        def lagged_index(days: int) -> int:
+            day = dt_utc.date() - timedelta(days=days)
+            key = (day.year, day.month, day.day)
+            if key in date_index:
+                return date_index[key]
+            # Preserve the short-table boundary rule, but never skip a gap.
+            # A bounded history pins one date index. Its first 81 days can
+            # reach this branch on every stage, even in a long weather file.
+            weather = env.get("_history_sw_table") if type(env) is dict else None
+            if type(weather) is _HistoryWeather and weather.table is table:
+                cached = weather.earliest_day
+                if cached is None or cached[0] is not date_index:
+                    cached = (date_index, min(date_index))
+                    weather.earliest_day = cached
+                earliest = cached[1]
+            else:
+                earliest = min(date_index)
+            if key < earliest:
+                return date_index[earliest]
+            raise RuntimeError(f"Jacchia-70 SW data missing day {day}")
+
+        if f10_direct is None:
+            f10_direct = sw[lagged_index(1), 29]
+        if f10b_direct is None:
+            current = _validate_weather_value(sw[i, 27], "Jacchia-70 centered flux", positive=True)
+            prior = _validate_weather_value(sw[lagged_index(81), 27], "Jacchia-70 centered flux", positive=True)
+            f10b_direct = 0.5 * (current + prior)
+
+    f10 = _validate_weather_value(150.0 if f10_direct is None else f10_direct, "Jacchia-70 F10", positive=True)
+    f10b = _validate_weather_value(f10 if f10b_direct is None else f10b_direct, "Jacchia-70 F10B", positive=True)
+    gi = _validate_weather_value(4.0 if gi_direct is None else gi_direct, "Jacchia-70 geomagnetic index")
     return f10, f10b, gi, i1
 
 
@@ -396,7 +422,7 @@ def _default_sun_angles(jd_utc: float, sun_model: str) -> tuple[float, float]:
 
 
 @lru_cache(maxsize=4096)
-def _position_rotation(jd_utc: float, eop_path: str | None) -> np.ndarray:
+def _position_rotation(jd_utc: float, eop_path: str | None, eop_file_signature: tuple | None = None) -> np.ndarray:
     rotation = eci_to_ecef_rotation_hpop_like(0.0, jd_utc_start=jd_utc, eop_path=eop_path)
     rotation.setflags(write=False)
     return rotation
@@ -419,7 +445,8 @@ def _position_eci_from_geodetic(
         or env.get("spherical_harmonics_eop_path")
     )
     eop_path = None if raw_eop_path is None else str(raw_eop_path)
-    return _position_rotation(jd_utc, eop_path).T @ r_ecef_km
+    signature = _eop_file_signature(eop_path) if eop_path else None
+    return _position_rotation(jd_utc, eop_path, signature).T @ r_ecef_km
 
 
 def jacchia70_density(

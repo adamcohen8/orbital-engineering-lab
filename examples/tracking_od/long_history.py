@@ -70,7 +70,7 @@ def generate(
     sim = scene["simulator"]
     sim.update(duration_s=duration, initial_jd_utc=2459580.5)
     sim["dynamics"]["attitude"]["enabled"] = False
-    sim["dynamics"]["orbit"].update(numeric_backend="python", drag=True, drag_frame_model="simple")
+    sim["dynamics"]["orbit"].update(numeric_backend="rust", drag=True, drag_frame_model="simple")
     sim["environment"] = dict(density_kg_m3=1e-12, drag_frame_model="simple")
     step = 30.0
     model = dynamics_from_scenario(scene, "target", step_s=step)

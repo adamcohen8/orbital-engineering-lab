@@ -130,6 +130,7 @@ def predict_radio_signal(
     range_bias_km: float = 0.0,
     events: Sequence[Mapping[str, Any]] = (),
     bind_schedule: bool = False,
+    numeric_backend: str = "rust",
 ) -> dict[str, Any]:
     """Predict one receive-tagged radio range or Doppler request.
 
@@ -151,6 +152,7 @@ def predict_radio_signal(
             clock_drifts=None if clock_drifts is None else dict(clock_drifts),
             range_bias_km=_finite(range_bias_km, "range_bias_km"),
             events=tuple(copy.deepcopy(events)),
+            numeric_backend=numeric_backend,
         )
     except (KeyError, TypeError, IndexError, ValueError, ArithmeticError) as exc:
         raise ValueError(f"radio prediction failed: {exc}") from exc
@@ -300,6 +302,7 @@ def predict_gnss_code(
     inter_system_bias_m: float = 0.0,
     allow_missing: bool = False,
     bind_schedule: bool = False,
+    numeric_backend: str = "rust",
 ) -> dict[str, Any]:
     """Predict ionosphere-free GNSS code rows from an as-of product.
 
@@ -321,7 +324,10 @@ def predict_gnss_code(
     clock = _finite(receiver_clock_m, "receiver_clock_m")
     bias = _finite(inter_system_bias_m, "inter_system_bias_m")
     try:
-        rows, rejected = code_block(epoch, product, receiver, clock, isb=bias, allow_missing=allow_missing)
+        rows, rejected = code_block(
+            epoch, product, receiver, clock, isb=bias, allow_missing=allow_missing,
+            numeric_backend=numeric_backend,
+        )
     except (KeyError, TypeError, IndexError, ValueError, ArithmeticError) as exc:
         raise ValueError(f"GNSS prediction failed: {exc}") from exc
     values = []
@@ -416,6 +422,7 @@ def predict_signal(request: Mapping[str, Any], **kwargs) -> dict[str, Any]:
                 inter_system_bias_m=request.get("inter_system_bias_m", 0.0),
                 allow_missing=request.get("allow_missing", False),
                 bind_schedule=kwargs.get("bind_schedule", False),
+                numeric_backend=kwargs.get("numeric_backend", "rust"),
             )
         except KeyError as exc:
             raise ValueError(f"GNSS dispatch missing {exc.args[0]}") from exc

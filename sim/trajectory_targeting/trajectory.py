@@ -117,6 +117,29 @@ def _observe_plan(
         if duration_s <= 0:
             return current
         dt = duration_s / n
+        # The native point-mass loop uses the same RK4 stages, summation
+        # order and constant width. Keep ONP callbacks, non-double epochs
+        # and explicit NumPy underflow handling on the original path.
+        if trial is None and type(dt) in (float, np.float64) and np.geterr()["under"] == "ignore":
+            from sim.rust_targeting_backend import try_two_body_coast
+
+            try:
+                end = try_two_body_coast(current, step_s=dt, steps=n, mu_km3_s2=EARTH_MU_KM3_S2)
+            except ValueError as exc:
+                # Replay rejected states for the original singular-stage
+                # checks. Propagate unrelated binding and decoding errors.
+                if str(exc) not in {
+                    "targeting state must be finite", "position must be nonzero",
+                    "state must contain only finite values",
+                }:
+                    raise
+            except RuntimeError as exc:
+                # This adapter also works without the optional extension.
+                if not isinstance(exc.__cause__, ImportError):
+                    raise
+            else:
+                if end is not None:
+                    return end
         for _ in range(n):
             current = (propagate_two_body_rk4(current, dt, EARTH_MU_KM3_S2, np.zeros(3))
                        if trial is None else trial.coast(dt))

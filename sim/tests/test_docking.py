@@ -134,6 +134,9 @@ def _momentum(pair, masses, inertias, center):
 
 def test_off_axis_internal_wrench_and_lock_conserve_momentum(tmp_path):
     raw = _scenario("rebound", tmp_path)
+    # This conservation fixture deliberately overrides central gravity with a
+    # zero field, so it exercises the explicit reference selector.
+    raw["simulator"]["docking"]["numeric_backend"] = "python"
     session = SimulationSession.from_config(SimulationConfig.from_dict(raw))
     session.reset()
     stepper = session._engine.docking_stepper
@@ -156,7 +159,10 @@ def test_off_axis_internal_wrench_and_lock_conserve_momentum(tmp_path):
     np.testing.assert_allclose(_momentum(projected, masses, inertias, center), original, atol=1e-10, rtol=0)
     np.testing.assert_allclose(projected[:, :3], pair[:, :3], atol=1e-15, rtol=0)
     for index in range(100):
-        joined = assembly.step(joined, index * .01, .01, stepper._gravity)
+        joined = assembly.step(
+            joined, index * .01, .01, stepper._gravity,
+            numeric_backend="python",
+        )
     after = assembly.pair_state(joined)
     np.testing.assert_allclose(_momentum(after, masses, inertias, center), original, atol=1e-9, rtol=0)
     assert np.linalg.norm(after[0, :3] - after[1, :3]) == pytest.approx(
@@ -186,3 +192,79 @@ def test_docking_config_rejects_unsupported_setup(tmp_path, mutate, error):
     mutate(raw)
     with pytest.raises(ValueError, match=error):
         SimulationConfig.from_dict(raw)
+
+
+def test_docking_backend_defaults_to_rust_and_is_selectable(tmp_path):
+    raw = _scenario("capture", tmp_path)
+    raw["simulator"]["docking"].pop("numeric_backend")
+    config = SimulationConfig.from_dict(raw)
+    assert config.scenario.simulator.docking["numeric_backend"] == "rust"
+
+    raw["simulator"]["docking"]["numeric_backend"] = "python"
+    config = SimulationConfig.from_dict(raw)
+    assert config.scenario.simulator.docking["numeric_backend"] == "python"
+
+
+def test_native_pair_and_mated_composite_match_reference(tmp_path):
+    base = _scenario("mate", tmp_path / "base")
+
+    def make(backend, output):
+        raw = deepcopy(base)
+        raw["outputs"]["output_dir"] = str(output)
+        raw["simulator"]["docking"]["numeric_backend"] = backend
+        session = SimulationSession.from_config(SimulationConfig.from_dict(raw))
+        session.reset()
+        return session, session._engine.docking_stepper
+
+    python_session, python_stepper = make("python", tmp_path / "python")
+    rust_session, rust_stepper = make("rust", tmp_path / "rust")
+    pair = python_stepper._pair_from_truth([
+        python_session._engine.agents[object_id].truth
+        for object_id in python_stepper.object_ids
+    ])
+    reference_pair = python_stepper._advance_pair(pair, 0., .002, contact=False)
+    native_pair = rust_stepper._advance_pair(pair, 0., .002, contact=False)
+    np.testing.assert_allclose(native_pair, reference_pair, atol=1e-12, rtol=0.)
+
+    reference_assembly, reference_state = MatedAssembly.lock(
+        pair, python_stepper.masses, python_stepper.inertias, numeric_backend="python",
+    )
+    native_assembly, native_state = MatedAssembly.lock(
+        pair, rust_stepper.masses, rust_stepper.inertias, numeric_backend="rust",
+    )
+    np.testing.assert_allclose(native_state, reference_state, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(native_assembly.offsets_m, reference_assembly.offsets_m, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(native_assembly.body_axes, reference_assembly.body_axes, atol=1e-12, rtol=0.)
+    np.testing.assert_allclose(native_assembly.inertia_kg_m2, reference_assembly.inertia_kg_m2, atol=1e-12, rtol=0.)
+
+    from sim.rust_docking_backend import DockingMatedContext
+
+    native_context = DockingMatedContext(
+        rust_stepper.dynamics[0].mu_km3_s2,
+        rust_stepper.masses,
+        native_assembly.offsets_m,
+        native_assembly.body_axes,
+        native_assembly.inertia_kg_m2,
+    )
+    reference_next = reference_assembly.step(
+        reference_state, 0., .002, python_stepper._gravity, numeric_backend="python",
+    )
+    native_next = native_assembly.step(
+        native_state, 0., .002, rust_stepper._gravity,
+        numeric_backend="rust", native_context=native_context,
+    )
+    np.testing.assert_allclose(native_next, reference_next, atol=1e-12, rtol=0.)
+
+
+@pytest.mark.parametrize("dwell_s", [5e-9, 0.005000005])
+def test_hard_mate_requires_full_positive_dwell(tmp_path, dwell_s):
+    raw = _scenario("mate", tmp_path)
+    raw["simulator"].update(duration_s=0.02, dt_s=0.02)
+    raw["objects"]["chaser"]["initial_state"]["position_eci_km"][2] = 0.0010005
+    raw["simulator"]["docking"]["hard_mate"].update(
+        position_m=0.02, speed_m_s=0.14, dwell_s=dwell_s,
+    )
+    _, evidence = _run(raw)
+    _, capture, mate = evidence["events"]
+    assert mate["event"] == "hard_mate"
+    assert mate["time_s"] - capture["time_s"] >= dwell_s

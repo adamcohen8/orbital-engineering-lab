@@ -5,6 +5,7 @@ import re
 import textwrap
 from dataclasses import dataclass
 from difflib import SequenceMatcher
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Callable
 
@@ -481,16 +482,17 @@ CONFIG_HELP_ENTRIES: tuple[ConfigHelpEntry, ...] = (
         ),
     ),
     ConfigHelpEntry(
-        path="simulator.dynamics.orbit.srp_shadow_model",
+        path="simulator.environment.srp_shadow_model",
         title="SRP Shadow Model",
         description="Eclipse/shadow model used when solar radiation pressure is enabled.",
-        aliases=("shadow model", "eclipse model", "srp eclipse"),
+        aliases=("shadow model", "eclipse model", "srp eclipse", "simulator.dynamics.orbit.srp_shadow_model"),
         options=(
             _option("conical", "Conical Earth shadow approximation; normal fidelity-oriented choice."),
+            _option("conical_ellipsoid", "Finite solar disc with the WGS84 Earth limb."),
             _option("cylindrical", "Simpler cylindrical shadow approximation."),
             _option("none", "Disable SRP shadow gating."),
         ),
-        example="simulator:\n  dynamics:\n    orbit:\n      srp: true\n      srp_shadow_model: conical",
+        example="simulator:\n  dynamics:\n    orbit:\n      srp: true\n  environment:\n    srp_shadow_model: conical",
     ),
     ConfigHelpEntry(
         path="outputs.mode",
@@ -972,6 +974,48 @@ def _entry_config_values(config_data: dict[str, Any], entry: ConfigHelpEntry) ->
     return _resolve_config_values(config_data, compatibility_path.split("."))
 
 
+_STOCK_ENTRIES = CONFIG_HELP_ENTRIES
+_STOCK_LOOKUP = find_config_help
+_STOCK_SCORE = _score
+_STOCK_NORMALIZE = _normalize
+_STOCK_TERMS = ConfigHelpEntry.search_terms
+_STOCK_SCOPE = _scope_allows
+_STOCK_MATCHER = SequenceMatcher
+
+
+@lru_cache(maxsize=1)
+def _exact_help_index() -> dict[str, list[ConfigHelpEntry]]:
+    # Index only the immutable stock catalog. Extensions keep the original
+    # lazy scorer, including short-circuiting before later aliases.
+    index: dict[str, list[ConfigHelpEntry]] = {}
+    for entry in _STOCK_ENTRIES:
+        if type(entry) is not ConfigHelpEntry or type(entry.aliases) is not tuple or type(entry.visibility) is not str:
+            return {}
+        for term in entry.search_terms():
+            if type(term) is not str:
+                return {}
+            normalized = _normalize(term)
+            if normalized:
+                index.setdefault(normalized, []).append(entry)
+    return index
+
+
+def _display_matches(query: str, scope: str) -> list[tuple[float, ConfigHelpEntry]]:
+    # Exact terms score 1.0. The renderer never shows lower matches for
+    # that score, so the first visible entry in catalog order suffices.
+    if (
+        type(query) is str and type(scope) is str
+        and CONFIG_HELP_ENTRIES is _STOCK_ENTRIES
+        and find_config_help is _STOCK_LOOKUP and _score is _STOCK_SCORE
+        and _normalize is _STOCK_NORMALIZE and _scope_allows is _STOCK_SCOPE
+        and ConfigHelpEntry.search_terms is _STOCK_TERMS and SequenceMatcher is _STOCK_MATCHER
+    ):
+        for entry in _exact_help_index().get(_normalize(query), ()):
+            if _scope_allows(entry, scope):
+                return [(1.0, entry)]
+    return find_config_help(query, limit=5, scope=scope)
+
+
 def format_config_help(
     query: str,
     *,
@@ -980,7 +1024,7 @@ def format_config_help(
     config_path: str | Path | None = None,
     scope: str = DEFAULT_HELP_SCOPE,
 ) -> str:
-    matches = find_config_help(query, limit=5, scope=scope)
+    matches = _display_matches(query, scope)
     if not matches:
         return f"No config help match for {query!r}.\n\nRun `python config_help.py --list` to see known help topics."
 

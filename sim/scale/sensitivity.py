@@ -172,7 +172,7 @@ def run_sensitivity_threaded(
     retry_failed: bool = False,
     propagation_summary_backend: str = "scalar_trial",
     chunk_duration_s: float | None = None,
-    numeric_backend: str = "python",
+    numeric_backend: str = "rust",
 ) -> dict[str, Any]:
     """Run independent Scale sensitivity trials on an explicit thread pool."""
 
@@ -448,6 +448,7 @@ def build_sensitivity_campaign(
             "object_id": state.object_id,
             "od_solution_id": state.od_solution_id,
             "input_digest": state.input_digest,
+            "mean_elements": state.mean_elements,
         }
         for state in target_states
     ]
@@ -470,6 +471,7 @@ def build_sensitivity_campaign(
             "target": cfg.sensitivity_target,
             "uncertainty_interpretation": cfg.sensitivity_uncertainty_interpretation,
             "seed": cfg.sensitivity_seed,
+            "trial_count": cfg.sensitivity_trial_count,
             "sweep_mode": cfg.sensitivity_sweep_mode,
             "parameters": list(cfg.sensitivity_parameters),
             "derived_parameters": list(cfg.sensitivity_derived_parameters),
@@ -960,15 +962,19 @@ def _sensitivity_run_id(
         "execution_contract": _execution_contract(backend),
         "limit": int(limit or 0),
         "propagate_sgp4": bool(propagate_sgp4),
-        "duration_s": duration_s,
-        "step_s": step_s,
+        "start_jd_utc": cfg.start_jd_utc,
+        "duration_s": cfg.duration_s if duration_s is None else float(duration_s),
+        "step_s": cfg.step_s if step_s is None else float(step_s),
         "propagation_summary_backend": propagation_summary_backend,
         "chunk_duration_s": chunk_duration_s,
         "trial_ids": [trial.trial_id for trial in trials],
     }
-    normalized_numeric_backend = normalize_numeric_backend(numeric_backend)
-    if normalized_numeric_backend != "python":
-        identity["numeric_backend"] = normalized_numeric_backend
+    identity["propagation_backend"] = cfg.propagation_backend
+    identity["numeric_backend"] = normalize_numeric_backend(numeric_backend)
+    if "rust" in (identity["numeric_backend"], cfg.propagation_backend):
+        from sim.numeric_backend import orbit_binary_identity
+
+        identity["native_binary"] = orbit_binary_identity()
     digest = _digest(identity)
     return f"sensitivity_{backend}_run:{digest}"
 
@@ -1047,8 +1053,12 @@ def _write_run_manifest(
         "telemetry": telemetry,
         "non_claims": _execution_non_claims(propagate_sgp4=propagate_sgp4),
     }
-    if normalize_numeric_backend(numeric_backend) == "rust":
-        manifest["run"]["numeric_backend"] = "rust"
+    manifest["run"]["propagation_backend"] = cfg.propagation_backend
+    manifest["run"]["numeric_backend"] = normalize_numeric_backend(numeric_backend)
+    if "rust" in (cfg.propagation_backend, manifest["run"]["numeric_backend"]):
+        from sim.numeric_backend import orbit_binary_identity
+
+        manifest["run"]["native_binary"] = orbit_binary_identity()
     manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     return manifest_path
 

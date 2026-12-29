@@ -105,6 +105,20 @@ def _as_station(raw: Any) -> tuple[str, float, float, float]:
     return station_id, latitude, longitude, altitude
 
 
+def _pass_observation_count(start_s: float, end_s: float, cadence_s: float) -> int:
+    """Count epochs starting at pass acquisition, excluding the closing boundary."""
+    intervals = _finite((end_s - start_s) / cadence_s, "pass duration / cadence")
+    count = max(1, math.ceil(intervals - _EPS))
+    # Subtracting large epochs can put an exact multiple just above an
+    # integer. Allow one epoch rounding step at the closing boundary, but
+    # never discard an entire cadence when the epochs are coarsely spaced.
+    tolerance_s = min(max(math.ulp(start_s), math.ulp(end_s)), cadence_s / 2)
+    last_s = start_s + (count - 1) * cadence_s
+    if count > 1 and end_s - last_s <= tolerance_s:
+        count -= 1
+    return count
+
+
 @dataclass(frozen=True)
 class TrackingPass:
     """One forecast pass and its first-order measurement geometry.
@@ -174,7 +188,7 @@ class TrackingPass:
 
     @property
     def observation_count(self) -> int:
-        return max(1, int(math.floor(self.duration_s / self.cadence_s + _EPS)) + 1)
+        return _pass_observation_count(self.start_s, self.end_s, self.cadence_s)
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
@@ -253,7 +267,7 @@ class NetworkConstraints:
             requirement = float(self.position_requirement_km)
         except (TypeError, ValueError, OverflowError) as exc:
             raise TrackingNetworkError("position_requirement_km must be positive or infinity.") from exc
-        if math.isnan(requirement) or requirement <= 0.0 and not math.isinf(requirement):
+        if isinstance(self.position_requirement_km, (bool, np.bool_)) or not requirement > 0.0:
             raise TrackingNetworkError("position_requirement_km must be positive or infinity.")
         object.__setattr__(self, "position_requirement_km", requirement)
         matrix = _finite_array(self.forecast_matrix, (6, 6), "forecast_matrix")
@@ -270,6 +284,8 @@ class NetworkConstraints:
         outages: dict[str, tuple[tuple[float, float], ...]] = {}
         for station, intervals in self.station_outages.items():
             station_id = _text(station, "station_outages station")
+            if station_id in outages:
+                raise TrackingNetworkError("Duplicate station_outages station.")
             normalized = []
             for interval in intervals:
                 if (
@@ -286,7 +302,10 @@ class NetworkConstraints:
         object.__setattr__(self, "station_outages", outages)
         bias = {}
         for station, sigma in self.station_bias_sigma_km.items():
-            bias[_text(station, "station_bias_sigma_km station")] = _finite(sigma, "station_bias_sigma_km")
+            station = _text(station, "station_bias_sigma_km station")
+            if station in bias:
+                raise TrackingNetworkError("Duplicate station_bias_sigma_km station.")
+            bias[station] = _finite(sigma, "station_bias_sigma_km")
             if bias[station] < 0.0:
                 raise TrackingNetworkError("station_bias_sigma_km values must be nonnegative.")
         object.__setattr__(self, "station_bias_sigma_km", bias)
@@ -313,6 +332,18 @@ class NetworkConstraints:
                         "station_bias_correlation must be symmetric when both entries are supplied."
                     )
         object.__setattr__(self, "station_bias_correlation", correlations)
+        # A nonphysical bias covariance can be hidden by independent
+        # measurement noise. Validate its correlation before adding noise.
+        if correlations:
+            from sim.estimation.covariance import validate_covariance
+
+            stations = sorted(s for s, sigma in bias.items() if sigma > 0.0)
+            if stations:
+                matrix = [[self._bias_correlation(a, b) for b in stations] for a in stations]
+                try:
+                    validate_covariance(np.asarray(matrix), len(stations), name="station_bias_correlation")
+                except ValueError as exc:
+                    raise TrackingNetworkError(str(exc)) from exc
         if (
             isinstance(self.exhaustive_limit, bool)
             or not isinstance(self.exhaustive_limit, (int, np.integer))
@@ -327,6 +358,12 @@ class NetworkConstraints:
         ):
             raise TrackingNetworkError("max_evaluations must be positive.")
         object.__setattr__(self, "max_evaluations", int(self.max_evaluations))
+
+    def _bias_correlation(self, left: str, right: str) -> float:
+        if left == right:
+            return 1.0
+        table = self.station_bias_correlation
+        return table.get(left, {}).get(right, table.get(right, {}).get(left, 0.0))
 
     @property
     def forecast_matrix_array(self) -> np.ndarray:
@@ -528,7 +565,9 @@ def generate_candidate_passes(
     steps = np.diff(times)
     if np.any(steps <= 0.0) or not np.allclose(steps, steps[0], rtol=1.0e-10, atol=1.0e-9):
         raise TrackingNetworkError("times_s must be strictly increasing with a uniform sampling interval.")
-    sample_step = float(steps[0])
+    # Estimate the uniform interval over the entire arc so the first
+    # subtraction's rounding error does not accumulate at every epoch.
+    sample_step = float((times[-1] - times[0]) / (times.size - 1))
     cadence = sample_step if cadence_s is None else _positive(cadence_s, "cadence_s")
     min_elevation = _finite(minimum_elevation_deg, "minimum_elevation_deg")
     if not -90.0 <= min_elevation <= 90.0:
@@ -589,14 +628,17 @@ def generate_candidate_passes(
             end = index
             representative = (begin + end) // 2
             start_s = float(times[begin])
-            end_s = float(times[end] + sample_step)
+            end_s = float(times[end + 1] if end + 1 < times.size else times[end] + sample_step)
             count = end - begin + 1
             duration = end_s - start_s
             # A longer, high-elevation pass is a better screening candidate;
             # the nonlinear estimator remains authoritative for final value.
             elevation_score = max(0.0, math.sin(math.radians(max(elevations[begin : end + 1]))))
             geometry_score = elevation_score * math.sqrt(float(count))
-            effective_sigma = sigma / math.sqrt(float(count))
+            # Sparse tracking buys fewer measurements than visible samples.
+            # A finer cadence alone cannot supply extra sampled geometry.
+            observations = min(count, _pass_observation_count(start_s, end_s, cadence))
+            effective_sigma = sigma / math.sqrt(float(observations))
             matrix = _pass_geometry_matrix(los_rows[representative], normalized_sensor)
             result.append(
                 TrackingPass(
@@ -688,11 +730,13 @@ def schedule_feasibility(
     total_cost = math.fsum(item.cost_station_minutes for item in chosen)
     if constraints.station_minutes_budget is not None and total_cost > constraints.station_minutes_budget + _EPS:
         reasons.append("station_minutes_budget")
-    for station_id in sorted({item.station_id for item in chosen}):
-        station_items = sorted(
-            (item for item in chosen if item.station_id == station_id),
-            key=lambda item: (item.start_s, item.end_s, item.pass_id),
-        )
+    # Filtering the global chronological order by station preserves the
+    # same (start_s, end_s, pass_id) ordering for each adjacent-pair check.
+    by_station: dict[str, list[TrackingPass]] = {}
+    for item in chosen:
+        by_station.setdefault(item.station_id, []).append(item)
+    for station_id in sorted(by_station):
+        station_items = by_station[station_id]
         for left, right in zip(station_items, station_items[1:]):
             if (
                 _overlap(left, right)
@@ -732,12 +776,7 @@ def _measurement_covariance(selected: Sequence[TrackingPass], constraints: Netwo
             sigma_right = constraints.station_bias_sigma_km.get(right, 0.0)
             if sigma_left == 0.0 or sigma_right == 0.0:
                 continue
-            if left == right:
-                rho = 1.0
-            else:
-                rho = constraints.station_bias_correlation.get(left, {}).get(
-                    right, constraints.station_bias_correlation.get(right, {}).get(left, 0.0)
-                )
+            rho = constraints._bias_correlation(left, right)
             covariance[i, j] += rho * sigma_left * sigma_right
     eig = np.linalg.eigvalsh(covariance)
     if float(np.min(eig)) <= 0.0:
@@ -852,7 +891,7 @@ def _greedy_incumbent(
     constraints: NetworkConstraints,
     *,
     max_evaluations: int,
-) -> tuple[ScheduleEvaluation, set[tuple[str, ...]]]:
+) -> tuple[ScheduleEvaluation, set[tuple[str, ...]], list[ScheduleEvaluation]]:
     # Minimum-pass requirements are a final mission gate, not a reason to
     # prevent building a partial incumbent one observation at a time.
     construction_constraints = replace(constraints, minimum_passes=0)
@@ -860,6 +899,9 @@ def _greedy_incumbent(
     seen: set[tuple[str, ...]] = set()
     evaluation = evaluate_schedule(current, construction_constraints)
     seen.add(())
+    # Enumeration skips every seen subset. Retain its result whenever
+    # it also satisfies the original minimum-pass requirement.
+    feasible = [evaluation] if constraints.minimum_passes == 0 and evaluation.feasible else []
     while True:
         trials = []
         for candidate in values:
@@ -873,18 +915,20 @@ def _greedy_incumbent(
             seen.add(trial.schedule_ids)
             if trial.feasible:
                 trials.append(trial)
+                if len(trial.schedule_ids) >= constraints.minimum_passes:
+                    feasible.append(trial)
         if not trials:
             break
         best = min(trials, key=_ranking_key)
-        if _ranking_key(best) >= _ranking_key(evaluation):
+        if len(current) >= constraints.minimum_passes and _ranking_key(best) >= _ranking_key(evaluation):
             break
         current = tuple(values[index] for index in range(len(values)) if values[index].pass_id in best.schedule_ids)
         evaluation = best
-        if evaluation.qualifies:
+        if len(current) >= constraints.minimum_passes and evaluation.qualifies:
             break
     final = evaluate_schedule(current, constraints)
     seen.add(final.schedule_ids)
-    return final, seen
+    return final, seen, feasible
 
 
 def search_tracking_network(
@@ -921,11 +965,8 @@ def search_tracking_network(
         mode = "exhaustive"
         stop = "complete"
     else:
-        incumbent, incumbent_seen = _greedy_incumbent(values, constraints, max_evaluations=budget)
-        seen.update(incumbent_seen)
+        incumbent, seen, rows = _greedy_incumbent(values, constraints, max_evaluations=budget)
         evaluated_count = len(seen)
-        if incumbent.feasible:
-            rows.append(incumbent)
         complete = False
         mode = "budgeted"
         # Enumerate by cardinality and ID order; priority order is deterministic
@@ -963,7 +1004,7 @@ def search_tracking_network(
     feasible_count = len({row.schedule_ids for row in rows if row.feasible})
     qualifying_count = len({row.schedule_ids for row in rows if row.feasible and row.qualifies})
     total = 1 << len(values) if len(values) < 63 else None
-    status = "complete" if complete and selected.qualifies else "infeasible" if not selected.qualifies else "bounded"
+    status = ("complete" if selected.qualifies else "infeasible") if complete else "bounded"
     limitations = []
     if not complete:
         limitations.append("Not all candidate subsets were evaluated; optimality is not proven.")
@@ -986,7 +1027,7 @@ def search_tracking_network(
             "evaluation_budget": budget,
             "complete_power_set": complete,
             "deterministic_order": "cardinality_then_pass_id",
-            "greedy_incumbent": list(min(rows, key=_ranking_key).schedule_ids) if rows else [],
+            "greedy_incumbent": [] if exact else list(incumbent.schedule_ids),
         },
         remaining_limitations=tuple(limitations),
         all_feasible_schedules=tuple(sorted(rows, key=_ranking_key)) if retain_all_feasible else (),

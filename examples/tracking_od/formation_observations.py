@@ -26,7 +26,7 @@ def run(directory: Path) -> dict:
         measurement_model=model,
         noise_diag=noise,
         mean_motion_rad_s=mean_motion,
-        numeric_backend="python",
+        numeric_backend="rust",
     )
     rows = [
         {
@@ -52,7 +52,7 @@ def run(directory: Path) -> dict:
         fit_duration_s=480.0,
         holdout_duration_s=240.0,
         max_nfev=30,
-        numeric_backend="python",
+        numeric_backend="rust",
     )
     path = Path(directory) / "native_relative_fit.json"
     path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")

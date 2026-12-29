@@ -7,10 +7,41 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from sim.agent_task.plot_recipes import get_plot_recipe, list_plot_recipes
+from sim.agent_task import _PLOT_COMMANDS, _RUN_COMMANDS, _original_export
 from sim.agent_task.recipes import get_recipe, list_recipes
-from sim.agent_task.runner import compare_configs, create_plot, inspect_output, run_recipe
 from sim.agent_task.semantics import get_semantic_metric, list_semantic_metrics
+
+# When an owner is already loaded, preserve any replacements in force at CLI
+# import time. Otherwise its original bindings can be resolved on demand.
+if "sim.agent_task.plot_recipes" in sys.modules:
+    from sim.agent_task.plot_recipes import get_plot_recipe, list_plot_recipes
+if "sim.agent_task.runner" in sys.modules:
+    from sim.agent_task.runner import compare_configs, create_plot, inspect_output, run_recipe
+
+# Match the pre-existing implicit star import, including name order.
+__all__ = [
+    "annotations", "argparse", "contextlib", "json", "sys", "Path", "Any",
+    "get_plot_recipe", "list_plot_recipes", "get_recipe", "list_recipes",
+    "compare_configs", "create_plot", "inspect_output", "run_recipe",
+    "get_semantic_metric", "list_semantic_metrics", "main",
+]
+
+
+def __getattr__(name: str) -> Any:
+    if name in _PLOT_COMMANDS or name in _RUN_COMMANDS:
+        return _original_export(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted({*globals(), *__all__})
+
+
+def _bind_commands(names: tuple[str, ...]) -> None:
+    # Leave existing CLI overrides in place.
+    for name in names:
+        if name not in globals():
+            globals()[name] = _original_export(name)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -59,6 +90,10 @@ def main(argv: list[str] | None = None) -> int:
     plot_parser.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
+    if args.command == "plot" or (args.command == "list" and args.plots):
+        _bind_commands(_PLOT_COMMANDS)
+    if args.command not in {"list", "semantics"}:
+        _bind_commands(_RUN_COMMANDS)
     try:
         if args.command == "list":
             items = list_plot_recipes() if args.plots else list_recipes()

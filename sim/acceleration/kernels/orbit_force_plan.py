@@ -8,6 +8,7 @@ import numpy as np
 
 from sim.acceleration.kernels.geodesy import ecef_to_geodetic_deg_km_kernel
 from sim.acceleration.kernels.nrlmsise00 import quiet_thermosphere_density_kernel
+from sim.acceleration.kernels.orbit import two_body_accel_eci
 from sim.acceleration.kernels.spherical_harmonics import (
     normalized_spherical_harmonic_accel_eci_kernel,
 )
@@ -42,6 +43,7 @@ def _third_body_acceleration(
     r_eci_km: np.ndarray,
     body_pos_eci_km: np.ndarray,
     body_mu_km3_s2: float,
+    active_gravity: bool = False,
 ) -> np.ndarray:
     rb = body_pos_eci_km - r_eci_km
     rb_norm2 = _dot3_numpy_accelerate(rb, rb)
@@ -49,6 +51,11 @@ def _third_body_acceleration(
     rb_norm = float(np.sqrt(rb_norm2)) if rb_norm2 > 0.0 else 0.0
     b_norm = float(np.sqrt(b_norm2)) if b_norm2 > 0.0 else 0.0
     if rb_norm == 0.0 or b_norm == 0.0:
+        if active_gravity and body_mu_km3_s2 > 0.0 and (
+            (rb[0] == 0.0 and rb[1] == 0.0 and rb[2] == 0.0)
+            or (body_pos_eci_km[0] == 0.0 and body_pos_eci_km[1] == 0.0 and body_pos_eci_km[2] == 0.0)
+        ):
+            raise ValueError("singular third-body gravity geometry")
         return np.zeros(3, dtype=np.float64)
     return body_mu_km3_s2 * (rb / (rb_norm**3) - body_pos_eci_km / (b_norm**3))
 
@@ -281,9 +288,9 @@ def builtin_force_components_kernel(
                 shadow_model,
             )
         elif force_code == FORCE_THIRD_BODY_SUN:
-            components[plugin_index] = _third_body_acceleration(r_eci, sun_position_eci_km, scalar_parameters[12])
+            components[plugin_index] = _third_body_acceleration(r_eci, sun_position_eci_km, scalar_parameters[12], True)
         elif force_code == FORCE_THIRD_BODY_MOON:
-            components[plugin_index] = _third_body_acceleration(r_eci, moon_position_eci_km, scalar_parameters[13])
+            components[plugin_index] = _third_body_acceleration(r_eci, moon_position_eci_km, scalar_parameters[13], True)
         elif force_code in (FORCE_J2, FORCE_J3, FORCE_J4):
             if zonal_r2 < 0.0:
                 zonal_r2 = _dot3_numpy_accelerate(r_eci, r_eci)
@@ -350,12 +357,7 @@ def _stage_derivative(
 ) -> tuple[np.ndarray, bool]:
     mu_km3_s2 = scalar_parameters[0]
     r_eci = x_eci[:3]
-    r2 = _dot3_numpy_accelerate(r_eci, r_eci)
-    if r2 == 0.0:
-        acceleration = np.zeros(3, dtype=np.float64)
-    else:
-        r_norm = float(np.sqrt(r2))
-        acceleration = (-mu_km3_s2 / (r_norm * r2)) * r_eci
+    acceleration = two_body_accel_eci(r_eci, mu_km3_s2)
     acceleration += command_accel_eci_km_s2
 
     for force_code in force_codes:
@@ -440,12 +442,14 @@ def _stage_derivative(
                 r_eci,
                 sun_positions_eci_km[stage_index],
                 scalar_parameters[12],
+                True,
             )
         elif force_code == FORCE_THIRD_BODY_MOON:
             acceleration += _third_body_acceleration(
                 r_eci,
                 moon_positions_eci_km[stage_index],
                 scalar_parameters[13],
+                True,
             )
 
     derivative = np.empty(6, dtype=np.float64)

@@ -355,6 +355,10 @@ def eci_relative_to_ric_rect(
     return np.hstack((dr_ric, dv_ric))
 
 
+# Batch callers must honor downstream replacements of the scalar transform.
+_BUILTIN_ECI_RELATIVE_TO_RIC_RECT = eci_relative_to_ric_rect
+
+
 def dcm_to_euler_321(dcm: np.ndarray) -> np.ndarray:
     psi = np.arctan2(dcm[1, 0], dcm[0, 0])
     theta = -np.arcsin(np.clip(dcm[2, 0], -1.0, 1.0))

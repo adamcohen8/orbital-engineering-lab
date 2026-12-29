@@ -43,6 +43,19 @@ def test_ledger_assembles_correlated_blocks_and_rejects_double_use():
         ledger.assert_single_use({"initial_state": ["fit-state"], "measurement": ["fit-state"]})
 
 
+def test_ledger_dependency_validation_accepts_forward_references_and_lists_only_unknown_ids():
+    dependent = UncertaintySource("dependent", "model", np.eye(1), dependencies=("base",))
+    base = UncertaintySource("base", "state", np.eye(1))
+    ledger = UncertaintyLedger((dependent, base))
+    assert ledger.source_ids == ("dependent", "base")
+    assert ledger.source("base") is base
+
+    missing = UncertaintySource("missing", "model", np.eye(1), dependencies=("z", "base", "a"))
+    with pytest.raises(ValueError) as exc:
+        UncertaintyLedger((dependent, missing, base))
+    assert str(exc.value) == "source 'missing' has unknown dependencies: ['a', 'z']"
+
+
 def test_ledger_rejects_dependency_cycles():
     first = UncertaintySource("first", "model", np.eye(2), dependencies=("second",))
     second = UncertaintySource("second", "model", np.eye(2), dependencies=("first",))

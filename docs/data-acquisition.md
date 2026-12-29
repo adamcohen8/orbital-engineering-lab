@@ -304,10 +304,24 @@ has an adjacent `.acquisition.json` receipt; destinations are never overwritten.
 For orbital histories, select one exact record per object before composition:
 
 ```bash
-oel data select ARTIFACT_ID --object-ids 123456789 --at 2024-01-10T12:00:00Z --policy latest-before --max-age-s 86400
+oel data select ARTIFACT_ID --object-ids 123456789 --at 2024-01-10T12:00:00Z --policy latest-before
 oel data build-catalog-study SELECTED_ID --scenario-path study.yaml --scenario-name catalog_study --output-dir outputs/catalog_study --start 2024-01-10T12:00:00Z --duration-s 600 --step-s 10
 python run_simulation.py --config study.yaml --validate-only
 ```
+
+By default, selection takes the newest eligible record at or before the
+requested start for each object. Age is measured from the element epoch to
+that start in UTC, independent of download time. Records over 24 hours old
+carry an advisory. The study still starts at the requested time. Inspect
+`selection.freshness` for each object's epoch, age in seconds and any
+advisory. Study construction also returns `freshness` with `end_age_s`.
+These ages do not establish prediction accuracy.
+
+For a strict age requirement, supply `--max-age-s 43200` (12 hours) or
+`max_age_s=43200` in Python. The limit is inclusive and applies at study
+start. An older record fails with `SELECTION_MISSING` and details of the
+eligible epoch, actual age and requested maximum. Keep the requested start
+and explicit limit when looking for a more recent source.
 
 `exact` is also supported. Equal-epoch conflicting records require narrower
 sources. `--published-before` filters source publication timestamps; missing

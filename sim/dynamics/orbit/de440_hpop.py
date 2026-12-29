@@ -383,7 +383,7 @@ def _find_coeff_row(pc: np.ndarray, jd_tdb: float) -> np.ndarray:
 
 
 def _tdb_correction_s(t_tt: float) -> float:
-    """Periodic TDB minus TT in seconds, given Julian centuries since J2000 TT."""
+    """TDB minus TT in seconds per USNO Circular 179, eq. (2.6), for TT centuries since J2000."""
     return (
         0.001657 * np.sin(628.3076 * t_tt + 6.2401)
         + 0.000022 * np.sin(575.3385 * t_tt + 4.2970)
@@ -391,7 +391,7 @@ def _tdb_correction_s(t_tt: float) -> float:
         + 0.000005 * np.sin(606.9777 * t_tt + 4.0212)
         + 0.000005 * np.sin(52.9691 * t_tt + 0.4444)
         + 0.000002 * np.sin(21.3299 * t_tt + 5.5431)
-        + 0.000010 * np.sin(628.3076 * t_tt + 4.2490)
+        + 0.000010 * t_tt * np.sin(628.3076 * t_tt + 4.2490)
     )
 
 

@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-import hashlib
 from copy import deepcopy
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
-from sim.interchange.completed_runs import build_completed_run_state_product
+from sim.interchange.adapters import review_store
 from sim.interchange.manifests import bind_output_path, write_json_document
 from sim.interchange.materialization import (
+    _continued_object_specs,
     _ensure_distinct_materialization_paths,
     _manifest_base,
     _onp_cadence_override,
@@ -16,7 +16,7 @@ from sim.interchange.materialization import (
     build_onp_scenario,
     materialize_scenario_document,
 )
-from sim.interchange.provenance import canonical_json_bytes, compute_product_id, sha256_file
+from sim.interchange.provenance import compute_product_id, sha256_file
 from sim.interchange.validation import load_interchange_document, validate_product
 from sim.review import ReviewWorkspace
 
@@ -49,35 +49,47 @@ def export_completed_run_snapshot(
     ids = [str(item).strip() for item in object_ids]
     if len(ids) < 2 or any(not item for item in ids) or len(set(ids)) != len(ids):
         raise CompletedRunSnapshotError("object_ids must contain at least two unique non-empty IDs.")
-    workspace = ReviewWorkspace.open(completed_run, protected=protected)
-    workspace.freeze_source()
-    event: dict[str, Any] | None = None
-    effective_selector = selector
-    effective_sample_index = sample_index
-    if selector == "event":
-        result = workspace.query(
-            "SELECT event_id, time_s, sample_index, object_id, event_type, severity, message, source "
-            "FROM events WHERE event_id = ?",
-            (str(event_id or ""),),
-            max_rows=2,
+    selector = str(selector or "").strip().lower()
+    try:
+        review_store._validate_selector_arguments(
+            selector, sample_index=sample_index, time_s=time_s, event_id=event_id,
         )
-        if result.truncated or result.row_count != 1 or result.rows[0].get("sample_index") is None:
-            raise CompletedRunSnapshotError("Event selector must identify one sample-associated event.")
-        event = dict(result.rows[0])
-        event["sample_index"] = int(event["sample_index"])
-        event["time_s"] = float(event["time_s"])
-        event["object_id"] = None if event.get("object_id") in {None, ""} else str(event["object_id"])
-        event["event_row_sha256"] = hashlib.sha256(canonical_json_bytes(event)).hexdigest()
-        effective_selector = "sample_index"
-        effective_sample_index = int(event["sample_index"])
+        with ReviewWorkspace.open(completed_run, protected=protected) as workspace, workspace.frozen_query_batch():
+            return _export_frozen_snapshot(
+                workspace, target=target, logical_target=logical_target, writer=writer,
+                export_created_utc=export_created_utc, ids=ids, selector=selector,
+                sample_index=sample_index, time_s=time_s, event_id=event_id,
+                epoch_jd_utc=epoch_jd_utc, overwrite=overwrite,
+            )
+    except review_store.CompletedRunStateExportError as exc:
+        raise CompletedRunSnapshotError(str(exc)) from exc
+
+
+def _export_frozen_snapshot(
+    workspace: ReviewWorkspace,
+    *,
+    target: Path,
+    logical_target: Path,
+    writer: Any | None,
+    export_created_utc: str | None,
+    ids: list[str],
+    selector: str,
+    sample_index: int | None,
+    time_s: float | None,
+    event_id: str | None,
+    epoch_jd_utc: float | None,
+    overwrite: bool,
+) -> dict[str, Any]:
+    event = review_store._selected_event(workspace, event_id) if selector == "event" else None
+    effective_selector = "sample_index" if event is not None else selector
+    effective_sample_index = event["sample_index"] if event is not None else sample_index
     products = [
-        build_completed_run_state_product(
-            completed_run,
+        review_store._build_completed_run_state_product_from_workspace(
+            workspace,
             output_path=target,
             logical_output_path=logical_target,
             writer=writer,
             export_created_utc=export_created_utc,
-            protected=protected,
             object_id=object_id,
             selector=effective_selector,
             sample_index=effective_sample_index,
@@ -204,7 +216,11 @@ def export_completed_run_snapshot(
         }
     ]
     product["product_id"] = compute_product_id(product)
-    report = validate_product(product, source_path=logical_target)
+    report = validate_product(
+        product,
+        source_path=logical_target,
+        source_digest_reader=review_store._retained_source_digest_reader(workspace),
+    )
     if not report.valid:
         messages = "; ".join(f"{item.path}: {item.message}" for item in report.errors)
         raise CompletedRunSnapshotError(f"Generated snapshot failed validation: {messages}")
@@ -278,6 +294,14 @@ def materialize_snapshot_onp(
         "source_run": deepcopy(dict(product["payload"])["source_run"]),
         "selection": _single_selection(dict(product["payload"])["selection"], first_payload),
     }
+    specs_by_id = {}
+    for item in states:
+        if item["model_assumptions"] != first_payload["model_assumptions"]:
+            raise CompletedRunSnapshotError("Snapshot states must share the same ONP model assumptions.")
+        try:
+            specs_by_id[item["object"]["object_id"]] = _continued_object_specs(item)
+        except ValueError as exc:
+            raise CompletedRunSnapshotError(str(exc)) from exc
     compatibility_errors = _onp_compatibility_errors(first_product)
     if compatibility_errors:
         messages = "; ".join(str(item.get("message", item)) for item in compatibility_errors)
@@ -313,7 +337,7 @@ def materialize_snapshot_onp(
             "enabled": True,
             "role": str(obj["role"]),
             "kind": "satellite",
-            "specs": _snapshot_object_specs(item),
+            "specs": specs_by_id[obj["object_id"]],
             "initial_state": {
                 "position_eci_km": values[:3],
                 "velocity_eci_km_s": values[3:],
@@ -371,21 +395,6 @@ def _single_selection(selection: Mapping[str, Any], state_payload: Mapping[str, 
     object_id = str(dict(state_payload["object"])["object_id"])
     result["state_row_sha256"] = str(hashes[object_id])
     return result
-
-
-def _snapshot_object_specs(item: Mapping[str, Any]) -> dict[str, Any]:
-    specs = deepcopy(dict(item.get("object_specs", {}) or {}))
-    resource = dict(item.get("resource_state", {}) or {})
-    if not resource:
-        return specs
-    specs["mass_kg"] = float(resource["mass_kg"])
-    if resource.get("propellant_state") == "tracked":
-        specs["dry_mass_kg"] = float(resource["dry_mass_kg"])
-        specs["fuel_mass_kg"] = float(resource["fuel_mass_kg"])
-    else:
-        specs.pop("dry_mass_kg", None)
-        specs.pop("fuel_mass_kg", None)
-    return specs
 
 
 __all__ = [

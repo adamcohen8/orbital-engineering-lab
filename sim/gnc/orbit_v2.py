@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from array import array
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, replace
 from enum import Enum
 from math import atan2, isfinite, sqrt
+from operator import itemgetter
 from typing import Callable
 
 import numpy as np
@@ -17,7 +20,7 @@ from sim.control.orbit.predictive_engagement import (
     select_intercept_action,
 )
 from sim.control.orbit.ric_pd import RICPDTransferController
-from sim.control.orbit.rmoe import estimate_rmoes_from_rect_ric
+from sim.control.orbit.rmoe import _RADIAL_CENTER_TO_DRIFT_FACTOR, estimate_rmoes_from_rect_ric
 from sim.dynamics.orbit.elements import (
     coes_target_state_at_current_true_anomaly,
     orbital_element_feedback_accel,
@@ -38,7 +41,7 @@ from sim.flight_software.contracts import (
 )
 from sim.gnc.contracts import AllocationResult, AllocationStatus, RequestedEffort, RequestedEffortKind
 from sim.gnc.navigation_v2 import OrbitNavigationSolution, RelativeStateEstimateSI
-from sim.utils.frames import ric_rect_to_curv
+from sim.utils.frames import ric_dcm_ir_from_rv, ric_rect_to_curv
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
 
@@ -231,6 +234,7 @@ class TranslationControlConfig:
         if self.orbital_element_control_law not in {
             "energy_eccentricity",
             "current_anomaly_stationkeep",
+            "current_anomaly_stationkeep_v1",
             "element_tracking",
         }:
             raise ValueError("orbital_element_control_law is unsupported")
@@ -290,7 +294,7 @@ class TranslationControlConfig:
             raise ValueError(
                 f"prediction_acceleration_fractions may contain at most {MAX_ACCELERATION_FRACTIONS} values"
             )
-        if int(np.ceil(self.prediction_horizon_s / self.prediction_step_s)) + 1 > MAX_PREDICTION_STEPS:
+        if np.ceil(float(self.prediction_horizon_s) / float(self.prediction_step_s)) + 1 > MAX_PREDICTION_STEPS:
             raise ValueError(
                 f"predictive horizon may require at most {MAX_PREDICTION_STEPS} propagation steps"
             )
@@ -309,9 +313,57 @@ class TranslationControlResult:
     phase: str
 
 
+@dataclass
+class _ElementWindow:
+    """Keep the controller's ordered rows and both contiguous mean operands together."""
+
+    rows: list[tuple[int, float, float]]
+    semi_major: array
+    eccentricity: array
+    ordered: bool
+
+    @classmethod
+    def from_rows(cls, rows: list[tuple[int, float, float]]) -> _ElementWindow:
+        return cls(
+            rows,
+            array("d", (row[1] for row in rows)),
+            array("d", (row[2] for row in rows)),
+            all(rows[i - 1][0] <= rows[i][0] for i in range(1, len(rows))),
+        )
+
+    def append(self, now_ns: int, semi_major: float, eccentricity: float) -> None:
+        if self.rows and now_ns < self.rows[-1][0]:
+            self.ordered = False
+        self.rows.append((now_ns, semi_major, eccentricity))
+        self.semi_major.append(semi_major)
+        self.eccentricity.append(eccentricity)
+
+    def retained(self, now_ns: int, window_ns: int) -> _ElementWindow:
+        if window_ns <= 0:
+            start = -1
+        elif self.ordered:
+            start = bisect_left(self.rows, now_ns - window_ns, key=itemgetter(0))
+        else:
+            # Restored or backdated samples need the original stable filter.
+            cutoff = now_ns - window_ns
+            return _ElementWindow.from_rows([row for row in self.rows if row[0] >= cutoff])
+        return _ElementWindow(self.rows[start:], self.semi_major[start:], self.eccentricity[start:], True)
+
+
 class TranslationController:
     def __init__(self, config: TranslationControlConfig) -> None:
         self.config = config
+        # TranslationControlConfig checks ordering and non-overlap. Only rely
+        # on those invariants for a frozen schedule with exact integer times.
+        burns = config.scheduled_burns if type(config) is TranslationControlConfig else None
+        self._indexed_burns = (
+            burns
+            if type(burns) is tuple and len(burns) > 2 and all(
+                type(burn) is ScheduledBurn and type(burn.start_time_ns) is int and type(burn.duration_ns) is int
+                for burn in burns
+            )
+            else None
+        )
         self._waypoint_index = 0
         self._stationkeeping_target = (
             None if config.target_state_eci is None else np.asarray(config.target_state_eci, dtype=float).copy()
@@ -326,7 +378,7 @@ class TranslationController:
         self._observed_thrust_windows: set[int] = set()
         self._missed_thrust_window_count = 0
         self._thrust_window_open = True
-        self._element_samples: list[tuple[int, float, float]] = []
+        self._element_samples = _ElementWindow.from_rows([])
         self._predictive_action_ric_m_s2 = np.zeros(3)
         self._predictive_action_until_ns: int | None = None
         self._predictive_next_plan_ns: int | None = None
@@ -343,7 +395,7 @@ class TranslationController:
 
     @property
     def element_averaging_sample_count(self) -> int:
-        return len(self._element_samples)
+        return len(self._element_samples.rows)
 
     def control(
         self,
@@ -362,6 +414,7 @@ class TranslationController:
         velocity_error: float | None = None
         phase = selected.value
         explicit_goal_satisfied: bool | None = None
+        track = None
         scheduled_override = False
         if selected is not TranslationMode.SCHEDULED_BURN and self.config.scheduled_burns:
             scheduled = self._scheduled_burn(solution)
@@ -387,7 +440,9 @@ class TranslationController:
         else:
             track = solution.relative_track(self.config.target_id)
             acceleration, position_error, velocity_error, phase = self._relative(selected, solution, track)
-            if selected is TranslationMode.INTERCEPT_COAST:
+            if selected is TranslationMode.PASSIVE_RETREAT:
+                explicit_goal_satisfied = phase == "passive_coast"
+            elif selected is TranslationMode.INTERCEPT_COAST:
                 explicit_goal_satisfied = self._predictive_capture_latched or bool(
                     track is not None and track.range_m <= self.config.capture_radius_m
                 )
@@ -414,7 +469,16 @@ class TranslationController:
             ):
                 acceleration = np.zeros(3)
                 phase = "deadband_coast"
-        acceleration *= np.asarray(self.config.control_axis_mask, dtype=float)
+        mask = self.config.control_axis_mask
+        if track is None:
+            acceleration *= np.asarray(mask, dtype=float)
+        elif any(component != 1.0 for component in mask):
+            # Relative laws return ECI accelerations, but their authority
+            # limits are defined along the tracked chief's R, I and C axes.
+            position = track.chief_position_eci_m or solution.position_eci_m
+            velocity = track.chief_velocity_eci_m_s or solution.velocity_eci_m_s
+            c_ir = ric_dcm_ir_from_rv(np.asarray(position) / 1.0e3, np.asarray(velocity) / 1.0e3)
+            acceleration = c_ir @ ((c_ir.T @ acceleration) * mask)
         pre_limit_norm = float(np.linalg.norm(acceleration))
         saturated = pre_limit_norm > self.config.max_acceleration_m_s2 > 0.0
         if self.config.max_acceleration_m_s2 <= 0.0:
@@ -432,7 +496,7 @@ class TranslationController:
             now_ns = _clock_ns(solution.generated_at)
             active_burn = next(
                 burn
-                for burn in self.config.scheduled_burns
+                for burn in self._burn_candidates(self.config.scheduled_burns, now_ns)
                 if burn.start_time_ns <= now_ns < burn.start_time_ns + burn.duration_ns
             )
             burn_end_ticks = (
@@ -478,6 +542,8 @@ class TranslationController:
                 and velocity_error <= secondary_tolerance
             )
         )
+        if selected is TranslationMode.WAYPOINT and self._waypoint_index != len(self.config.waypoints_ric) - 1:
+            goal_satisfied = False
         return TranslationControlResult(
             selected,
             effort,
@@ -504,7 +570,7 @@ class TranslationController:
             "observed_thrust_windows": sorted(self._observed_thrust_windows),
             "missed_thrust_window_count": self._missed_thrust_window_count,
             "thrust_window_open": self._thrust_window_open,
-            "element_samples": [list(sample) for sample in self._element_samples],
+            "element_samples": [list(sample) for sample in self._element_samples.rows],
             "predictive_action_ric_m_s2": self._predictive_action_ric_m_s2.tolist(),
             "predictive_action_until_ns": self._predictive_action_until_ns,
             "predictive_next_plan_ns": self._predictive_next_plan_ns,
@@ -532,6 +598,9 @@ class TranslationController:
             if isinstance(mode, TranslationMode)
             else TranslationMode(str(mode))
         )
+        if selected is TranslationMode.WAYPOINT and self._waypoint_index != len(self.config.waypoints_ric) - 1:
+            # Reaching the final location out of order cannot finish the sequence.
+            return False
         if selected is TranslationMode.SCHEDULED_BURN:
             if not self.config.scheduled_burns:
                 return True
@@ -577,6 +646,12 @@ class TranslationController:
             )
         elif selected is TranslationMode.PREDICTIVE_EVASION:
             return False
+        elif selected is TranslationMode.PASSIVE_RETREAT:
+            track = solution.relative_track(self.config.target_id)
+            if track is None:
+                return False
+            state = np.concatenate((track.position_m, track.velocity_m_s))
+            return self._retreat_state(state)[3]
         else:
             track = solution.relative_track(self.config.target_id)
             if track is None:
@@ -612,9 +687,9 @@ class TranslationController:
         raw_element_samples = list(state.get("element_samples", ()))
         if any(not isinstance(sample, (list, tuple)) or len(sample) != 3 for sample in raw_element_samples):
             raise ValueError("translation controller element averaging samples are invalid")
-        self._element_samples = [
+        self._element_samples = _ElementWindow.from_rows([
             (int(sample[0]), float(sample[1]), float(sample[2])) for sample in raw_element_samples
-        ]
+        ])
         predictive_action = np.asarray(state.get("predictive_action_ric_m_s2", (0.0, 0.0, 0.0)), dtype=float)
         if predictive_action.shape != (3,) or not np.all(np.isfinite(predictive_action)):
             raise ValueError("translation controller predictive action is invalid")
@@ -668,6 +743,17 @@ class TranslationController:
         acceleration = self.config.kp_position_s2 * position_error + self.config.kd_velocity_s_inv * velocity_error
         return acceleration, float(np.linalg.norm(position_error)), float(np.linalg.norm(velocity_error))
 
+    def _burn_candidates(
+        self, burns: tuple[ScheduledBurn, ...], now_ns: int
+    ) -> tuple[ScheduledBurn, ...]:
+        # A replacement or nonstandard schedule keeps its full scan.
+        if self._indexed_burns is None or burns is not self._indexed_burns or type(now_ns) is not int:
+            return burns
+        # Only the last started interval can still be active. Include the
+        # first strictly later start for coast guidance.
+        right = bisect_right(burns, now_ns, key=lambda burn: burn.start_time_ns)
+        return burns[max(0, right - 1) : right + 1]
+
     def _scheduled_burn(
         self,
         solution: OrbitNavigationSolution,
@@ -675,10 +761,11 @@ class TranslationController:
         if not solution.own_state_valid:
             return None, None, None, False, "waiting_navigation"
         now_ns = _clock_ns(solution.generated_at)
+        burns = self._burn_candidates(self.config.scheduled_burns, now_ns)
         active = next(
             (
                 burn
-                for burn in self.config.scheduled_burns
+                for burn in burns
                 if burn.start_time_ns <= now_ns < burn.start_time_ns + burn.duration_ns
             ),
             None,
@@ -688,7 +775,7 @@ class TranslationController:
             if active.frame == "ric":
                 acceleration = self._ric_to_eci(acceleration, solution)
             return acceleration, 1.0, 0.0, False, "finite_burn"
-        future = [burn for burn in self.config.scheduled_burns if burn.start_time_ns > now_ns]
+        future = [burn for burn in burns if burn.start_time_ns > now_ns]
         if future:
             return np.zeros(3), float(future[0].start_time_ns - now_ns), 0.0, False, "coast_to_burn"
         return np.zeros(3), 0.0, 0.0, True, "complete"
@@ -699,11 +786,16 @@ class TranslationController:
         if not solution.own_state_valid or self.config.target_semi_major_axis_m is None:
             return None, None, None
         target_coes = dict(self.config.target_coes)
-        if self.config.orbital_element_control_law == "current_anomaly_stationkeep":
+        law = self.config.orbital_element_control_law
+        if law in {"current_anomaly_stationkeep", "current_anomaly_stationkeep_v1"}:
             state_km = np.concatenate(
                 (np.asarray(solution.position_eci_m) / 1.0e3, np.asarray(solution.velocity_eci_m_s) / 1.0e3)
             )
-            desired_km = coes_target_state_at_current_true_anomaly(target_coes, state_km)
+            desired_km = coes_target_state_at_current_true_anomaly(
+                target_coes,
+                state_km,
+                phase_convention="true_anomaly_v1" if law == "current_anomaly_stationkeep_v1" else "projected_circular",
+            )
             position_error = desired_km[:3] * 1.0e3 - np.asarray(solution.position_eci_m)
             velocity_error = desired_km[3:] * 1.0e3 - np.asarray(solution.velocity_eci_m_s)
             acceleration = self.config.kp_position_s2 * position_error + self.config.kd_velocity_s_inv * velocity_error
@@ -739,15 +831,13 @@ class TranslationController:
         eccentricity_vector = np.cross(velocity, h) / mu - position / radius
         eccentricity = float(np.linalg.norm(eccentricity_vector))
         now_ns = _clock_ns(solution.generated_at)
-        self._element_samples.append((now_ns, semi_major, eccentricity))
+        self._element_samples.append(now_ns, semi_major, eccentricity)
         window_ns = int(round(self.config.element_averaging_window_s * 1.0e9))
-        if window_ns > 0:
-            cutoff_ns = now_ns - window_ns
-            self._element_samples = [sample for sample in self._element_samples if sample[0] >= cutoff_ns]
-        else:
-            self._element_samples = self._element_samples[-1:]
-        averaged_semi_major = float(np.mean([sample[1] for sample in self._element_samples]))
-        averaged_eccentricity = float(np.mean([sample[2] for sample in self._element_samples]))
+        self._element_samples = self._element_samples.retained(now_ns, window_ns)
+        # Keep NumPy's full contiguous float64 reduction order. Copy so a
+        # retained NumPy exception traceback cannot lock the next append.
+        averaged_semi_major = float(np.mean(np.array(self._element_samples.semi_major, dtype=float)))
+        averaged_eccentricity = float(np.mean(np.array(self._element_samples.eccentricity, dtype=float)))
         a_error = self.config.target_semi_major_axis_m - averaged_semi_major
         e_error = self.config.target_eccentricity - averaged_eccentricity
         tangential = _unit(velocity)
@@ -777,10 +867,17 @@ class TranslationController:
         if previous_ns is not None and now_ns > previous_ns:
             first_closed = max(0, (previous_ns - phase_ns - duration_ns) // period_ns + 1)
             last_closed = (now_ns - phase_ns - duration_ns) // period_ns
-            for index in range(first_closed, last_closed + 1):
-                if index not in self._observed_thrust_windows:
-                    self._missed_thrust_window_count += 1
-                self._observed_thrust_windows.discard(index)
+            if first_closed <= last_closed:
+                # A long gap can close many unobserved windows. Count the
+                # entire interval and subtract only observations it retires.
+                observed = self._observed_thrust_windows
+                before = len(observed)
+                closed = last_closed - first_closed + 1
+                if closed <= before:
+                    observed.difference_update(range(first_closed, last_closed + 1))
+                elif before:
+                    observed.difference_update([i for i in observed if first_closed <= i <= last_closed])
+                self._missed_thrust_window_count += closed - (before - len(observed))
         relative_ns = now_ns - phase_ns
         if relative_ns < 0:
             open_now = False
@@ -842,6 +939,13 @@ class TranslationController:
             "raise_burn",
         )
 
+    def _retreat_state(self, state: np.ndarray) -> tuple[float, np.ndarray, float, bool]:
+        range_m = float(np.linalg.norm(state[:3]))
+        outward = _unit(state[:3]) if range_m > 1.0e-12 else np.array([0.0, -1.0, 0.0])
+        outward_speed = float(np.dot(state[3:], outward))
+        coast = range_m >= self.config.retreat_coast_range_m and outward_speed >= 0.9 * self.config.retreat_speed_m_s
+        return range_m, outward, outward_speed, coast
+
     def _relative(
         self,
         mode: TranslationMode,
@@ -866,7 +970,7 @@ class TranslationController:
                 target = np.asarray(self.config.waypoints_ric[self._waypoint_index])
             phase = f"waypoint_{self._waypoint_index}"
         position_error_vector = state[:3] - target[:3]
-        desired_velocity = np.asarray(target[3:])
+        desired_velocity = np.asarray(target[3:], dtype=float)
         if mode in (
             TranslationMode.R_BAR_APPROACH,
             TranslationMode.V_BAR_APPROACH,
@@ -893,10 +997,8 @@ class TranslationController:
                 desired_velocity = target[3:] - los * self.config.terminal_max_closing_speed_m_s
             phase = "terminal_box" if range_error <= self.config.terminal_box_m else "braking"
         if mode is TranslationMode.PASSIVE_RETREAT:
-            range_m = float(np.linalg.norm(state[:3]))
-            outward = _unit(state[:3]) if range_m > 1.0e-12 else np.array([0.0, -1.0, 0.0])
-            outward_speed = float(np.dot(state[3:], outward))
-            if range_m >= self.config.retreat_coast_range_m and outward_speed >= 0.9 * self.config.retreat_speed_m_s:
+            range_m, outward, outward_speed, coast = self._retreat_state(state)
+            if coast:
                 acceleration_ric = np.zeros(3)
                 phase = "passive_coast"
             else:
@@ -944,7 +1046,7 @@ class TranslationController:
         velocity_error_vector = state[3:] - desired_velocity
         acceleration_ric, law_phase = self._relative_feedback_acceleration_ric(
             state,
-            target,
+            np.concatenate((target[:3], desired_velocity)),
             solution,
             track,
         )
@@ -1154,7 +1256,9 @@ class TranslationController:
         max_drift_km_s = self.config.rmoe_max_drift_rate_m_s / 1.0e3
         close_zone_km = self.config.rmoe_close_zone_m / 1.0e3
         in_track_error_km = float(state_km[1]) - target_intrack_km
-        if close_zone_km > 0.0 and abs(in_track_error_km) <= close_zone_km:
+        if in_track_error_km == 0.0:
+            desired_drift = target_drift_km_s
+        elif close_zone_km > 0.0 and abs(in_track_error_km) <= close_zone_km:
             desired_drift = target_drift_km_s - max_drift_km_s * float(
                 np.clip(in_track_error_km / close_zone_km, -1.0, 1.0)
             )
@@ -1169,17 +1273,18 @@ class TranslationController:
             desired_drift = float(np.clip(drift, -max_drift_km_s, max_drift_km_s))
             phase = "rmoe_limit_drift"
         if abs(desired_drift - drift) > 1.0e-6:
-            desired_radial_center = -desired_drift / (3.0 * max(n, 1.0e-12))
-            acceleration_km_s2[1] = -2.0e-3 * (desired_radial_center - float(rmoe["radial_center_km"]))
+            desired_radial_center = -desired_drift / (_RADIAL_CENTER_TO_DRIFT_FACTOR * n)
+            acceleration_km_s2[1] = 0.5 * 2.0e-3 * (desired_radial_center - float(rmoe["radial_center_km"]))
             if phase == "rmoe_coast":
                 phase = "rmoe_shape_drift"
         elif abs(target_radial_km - float(rmoe["radial_center_km"])) > 0.01:
-            acceleration_km_s2[1] = -1.0e-6 * (target_radial_km - float(rmoe["radial_center_km"]))
+            acceleration_km_s2[1] = 1.0e-6 * (target_radial_km - float(rmoe["radial_center_km"]))
             phase = "rmoe_trim_radial_center"
         if abs(float(state_km[2])) <= self.config.rmoe_cross_track_burn_gate_m / 1.0e3:
             cross_error = target_cross_km - float(rmoe["cross_track_amplitude_km"])
             if abs(cross_error) > 0.02:
-                rate_sign = float(np.sign(state_km[5])) or -float(np.sign(state_km[2]))
+                # Match the standalone controller's +C seed at zero amplitude.
+                rate_sign = float(np.sign(state_km[5])) or -float(np.sign(state_km[2])) or 1.0
                 acceleration_km_s2[2] = 1.0e-6 * cross_error * rate_sign
                 if phase == "rmoe_coast":
                     phase = "rmoe_trim_cross_track_amplitude"
@@ -1392,6 +1497,8 @@ class TranslationAllocator:
                 return AllocationResult(effort.effort_id, effort.generated_at, AllocationStatus.INFEASIBLE)
             directions = np.column_stack([thruster.force_direction_body for thruster in available_thrusters])
             maxima = np.asarray([thruster.max_thrust_n for thruster in available_thrusters])
+            from sim.control.orbit.rcs_allocator import _bounded_nonnegative_lstsq
+
             forces = _bounded_nonnegative_lstsq(directions, requested_body, maxima)
             realized_forces = (
                 np.where(forces > 1.0e-12, maxima, 0.0)
@@ -1404,9 +1511,15 @@ class TranslationAllocator:
             status = AllocationStatus.EXACT if np.linalg.norm(residual) <= 1e-10 else AllocationStatus.RESIDUAL
             if force_scale < 1.0 or (np.any(realized_forces >= maxima - 1e-12) and np.linalg.norm(residual) > 1e-10):
                 status = AllocationStatus.SATURATED
+            pulse_window_s = self.config.pulse_window_s
+            if self.config.kind is TranslationAllocatorKind.RCS_PULSE and effort.validity.expires_at is not None:
+                # The controller shortens validity at the end of a finite burn.
+                # Apply the duty fraction to that interval before bus expiry.
+                remaining_ns = _clock_ns(effort.validity.expires_at) - _clock_ns(effort.generated_at)
+                pulse_window_s = min(pulse_window_s, remaining_ns / 1.0e9)
             for thruster, force, maximum in zip(available_thrusters, forces, maxima, strict=True):
                 if self.config.kind is TranslationAllocatorKind.RCS_PULSE:
-                    duration = self.config.pulse_window_s * float(force / maximum)
+                    duration = pulse_window_s * float(force / maximum)
                     if duration <= 1e-12:
                         continue
                     payload = ThrusterPulseCommand(thruster.thruster_id, effort.generated_at, duration)
@@ -1451,24 +1564,6 @@ class TranslationAllocator:
             self.config.actuator_frame,
             payload,
         )
-
-
-def _bounded_nonnegative_lstsq(matrix: np.ndarray, target: np.ndarray, upper: np.ndarray) -> np.ndarray:
-    result, *_ = np.linalg.lstsq(matrix, target, rcond=None)
-    result = np.clip(result, 0.0, upper)
-    for _ in range(matrix.shape[1]):
-        free = (result > 0.0) & (result < upper)
-        fixed = ~free
-        if not np.any(free):
-            break
-        residual = target - matrix[:, fixed] @ result[fixed]
-        candidate, *_ = np.linalg.lstsq(matrix[:, free], residual, rcond=None)
-        updated = result.copy()
-        updated[free] = np.clip(candidate, 0.0, upper[free])
-        if np.allclose(updated, result, rtol=0.0, atol=1e-14):
-            break
-        result = updated
-    return result
 
 
 def _unit(vector: np.ndarray) -> np.ndarray:

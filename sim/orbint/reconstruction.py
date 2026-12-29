@@ -15,7 +15,7 @@ from sim.estimation.augmented_dynamics import canonical_digest
 from .delivery import _seal, read_document
 from .history import history
 from .intake import coverage, seconds
-from .sources import decode
+from .sources import CATALOG, decode
 
 _REQUIRED = {
     "id",
@@ -194,7 +194,9 @@ def _elapsed(epoch, scale, anchor, fmt):
         # Preserve 100 ns steps relative to the nearest whole second.
         scale = "GPS" if scale == "GAL" else scale
         return parse_time(epoch[:-8], scale).tai_seconds - anchor.tai_seconds + int(epoch[-7:]) / 1e7
-    return parse_time(epoch, scale).tai_seconds - anchor.tai_seconds
+    elapsed_s = parse_time(epoch, scale).tai_seconds - anchor.tai_seconds
+    # Use the catalog history's microsecond resolution at inclusive delivery boundaries.
+    return round(elapsed_s, 6) if fmt in CATALOG else elapsed_s
 
 
 def _reconcile(sources, rows):
@@ -365,7 +367,7 @@ def reconstruct(source, *, cutoff_s=None, expected_sha256=None, summary=False):
         if (
             s["available_s"] is not None
             and meta.get("created_utc")
-            and (parse_time(meta["created_utc"]).tai_seconds - anchor.tai_seconds > s["available_s"])
+            and elapsed(meta["created_utc"], "UTC", anchor, s["format"] if kind == "catalog" else None) > s["available_s"]
         ):
             raise ValueError("Declared delivery precedes product creation")
         s.update(kind=kind, metadata=meta)

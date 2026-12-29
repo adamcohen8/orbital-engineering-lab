@@ -21,6 +21,7 @@ from sim.review.plotting import (
     _draw_thermal_temperature_activity,
     _validate_plot_spec,
 )
+from sim.review.thermal_plots import _nearest_temperature
 from sim.review.workspace import ReviewQueryResult
 
 
@@ -137,6 +138,25 @@ def test_surface_renderer_maps_explicit_face_mesh_fixture() -> None:
     plt.close(figure)
 
 
+@pytest.mark.parametrize(
+    "times, query",
+    [
+        ([2.0, 4.0], 0.0),
+        ([2.0, 2.0, 4.0], 2.0),
+        ([2.0, 2.0, 4.0], 3.0),
+        ([2.0, 4.0, 4.0], 3.5),
+        ([2.0, 4.0, 4.0], 8.0),
+        ([0.0, 1.0, 2.0], 1e20),  # distinct times tie after floating-point subtraction
+        ([-1.7e308, -1.6e308], 1.7e308),
+    ],
+)
+def test_thermal_event_lookup_retains_first_minimum(times, query):
+    samples = [(time_s, 300.0 + index) for index, time_s in enumerate(times)]
+    expected = min(samples, key=lambda sample: abs(sample[0] - query))[1]
+    assert _nearest_temperature({"bus": samples}, "bus", query) == expected
+    assert _nearest_temperature({"bus": samples}, "absent", query) is None
+
+
 def test_temperature_activity_renderer_overlays_events_limits_and_spans() -> None:
     columns = [
         "time_s", "node_id", "temperature_k", "row_kind", "event_id", "event_kind", "event_value",
@@ -145,6 +165,7 @@ def test_temperature_activity_renderer_overlays_events_limits_and_spans() -> Non
     result = _result(
         columns,
         [
+            {"time_s": 5.0, "row_kind": "event", "event_kind": "thermal_restart", "event_component_id": "payload"},
             {"time_s": 0.0, "node_id": "payload", "temperature_k": 300.0, "row_kind": "node"},
             {"time_s": 10.0, "node_id": "payload", "temperature_k": 320.0, "row_kind": "node"},
             {"time_s": 10.0, "node_id": None, "temperature_k": None, "row_kind": "event", "event_id": "trip", "event_kind": "thermal_limit", "event_value": 320.0, "component_id": "payload"},
@@ -165,6 +186,8 @@ def test_temperature_activity_renderer_overlays_events_limits_and_spans() -> Non
     figure = _draw_thermal_temperature_activity(plt, result, spec)
     axis = figure.axes[0]
     assert axis.collections  # event marker collection
+    assert axis.collections[0].get_offsets().tolist() == [[5.0, 300.0]]
+    assert axis.collections[1].get_offsets().tolist() == [[10.0, 320.0]]
     assert axis.patches  # activity span
     assert any("upper limit" in text.get_text() for text in figure.axes[0].get_legend().get_texts())
     plt.close(figure)

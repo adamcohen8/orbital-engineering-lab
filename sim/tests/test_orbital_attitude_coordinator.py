@@ -74,6 +74,20 @@ class TestOrbitalAttitudeManeuverCoordinator(unittest.TestCase):
         self.assertTrue(decision.should_slew)
         self.assertTrue(decision.below_min_thrust)
 
+    def test_nonzero_burn_with_zero_thrust_authority_does_not_fire(self):
+        cmd = IntegratedManeuverCommand(
+            delta_v_eci_km_s=np.array([0.0, 0.0, -0.001]),
+            available_delta_v_km_s=1.0,
+            max_thrust_n=0.0,
+            require_attitude_alignment=False,
+        )
+        state, decision = self.coordinator.execute(self.truth, cmd)
+        self.assertFalse(decision.executed)
+        self.assertEqual(decision.action, "hold")
+        self.assertEqual(decision.applied_delta_v_km_s, 0.0)
+        self.assertEqual(decision.remaining_delta_v_km_s, 1.0)
+        np.testing.assert_array_equal(state.velocity_eci_km_s, self.truth.velocity_eci_km_s)
+
     def test_holds_when_insufficient_delta_v(self):
         cmd = IntegratedManeuverCommand(
             delta_v_eci_km_s=np.array([0.0, 0.0, -0.01]),

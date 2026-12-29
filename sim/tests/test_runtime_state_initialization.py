@@ -75,3 +75,30 @@ def test_cr3bp_run_evidence_labels_rotating_state_and_command_frames() -> None:
     assert result.payload["object_state_frames"]["target"] == "cr3bp_rotating"
     assert metadata["state_history_frame"] == "cr3bp_rotating"
     assert metadata["command_acceleration_frame"] == "cr3bp_rotating"
+
+
+def test_relative_initialization_sorts_each_generation_across_parents() -> None:
+    from sim.single_run import _relative_initialization_order
+
+    # Processing a parent must not release its children into the current
+    # generation, even when a child sorts ahead of the next parent.
+    refs = {"z": "root", "c": "m", "b": "z", "a": "z", "m": "root", "d": "a"}
+    pending = {oid: (None, {}, parent) for oid, parent in refs.items()}
+    order = []
+    for oid in _relative_initialization_order(pending):
+        order.append(oid)
+        pending.pop(oid)
+    assert order == ["m", "z", "a", "b", "c", "d"]
+    assert not pending
+
+
+def test_relative_initialization_reports_cycle_after_available_references() -> None:
+    from sim.single_run import _relative_initialization_order
+
+    refs = {"a": "b", "b": "a", "z": "root", "y": "z"}
+    pending = {oid: (None, {}, parent) for oid, parent in refs.items()}
+    order = _relative_initialization_order(pending)
+    assert next(order) == "z"
+    assert next(order) == "y"
+    with pytest.raises(ValueError, match="Relative initial-state references contain an unresolved cycle"):
+        next(order)

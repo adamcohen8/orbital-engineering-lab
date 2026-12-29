@@ -230,13 +230,16 @@ def estimate_communications_coverage_resources(
     chunk = min(cells, config.chunk_size)
     comparisons = cells * samples
     worst_intervals = cells * ((samples + 1) // 2)
-    estimated = (
-        chunk * samples
-        + chunk * 28 * 8
-        + cells * 10 * 8
-        + worst_intervals * 16 * 2
-        + samples * (3 + 9) * 8
-    )
+    fixed = cells * 10 * 8 + worst_intervals * 16 * 2 + samples * (3 + 9) * 8
+    per_cell = samples + 28 * 8
+    if config.numeric_backend == "rust":
+        # The tile keeps every epoch live. Allow for the ten f64 columns
+        # and pass flag in native and packed form (2 * 81 bytes), ranges,
+        # gains, packed inputs, possible alignment copies and gate buffers.
+        per_cell += samples * 256
+        capacity = (config.max_working_memory_bytes - fixed) // per_cell
+        chunk = min(chunk, max(1, capacity))
+    estimated = fixed + chunk * per_cell
     return {
         "sample_count": samples,
         "cell_count": cells,
@@ -465,8 +468,9 @@ def evaluate_communications_coverage(
     longitude_chunks: list[np.ndarray] = []
     best_margin_chunks: list[np.ndarray] = []
     earth_pattern = config.earth_terminal_profile.pattern
-    for start in range(0, npix, config.chunk_size):
-        stop = min(start + config.chunk_size, npix)
+    chunk_size = resources["chunk_size"]
+    for start in range(0, npix, chunk_size):
+        stop = min(start + chunk_size, npix)
         cells = np.arange(start, stop, dtype=np.int64)
         centers = cached_healpix_wgs84_centers(config.order, cells)
         latitude_chunks.append(np.rad2deg(centers.geodetic_latitude_rad))
@@ -533,6 +537,8 @@ def evaluate_communications_coverage(
                 mask, times, cell_indices=cells, numeric_backend=config.numeric_backend,
             ))
             best_margin_chunks.append(best_margin)
+            # Release this tile before materializing the next full ledger.
+            del rf, gate, gate_flags, native_ranges, native_tile, available, reason_code
             continue
         for sample_index in range(times.size):
             delta = centers.ecef_km - positions_ecef[sample_index]

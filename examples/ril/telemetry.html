@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>OEL · Flight telemetry</title>
+<style>
+:root{color-scheme:dark;--ink:#eff6fc;--quiet:#99afc3;--line:#263c50;--mint:#5de4c9;--gold:#ffc477}
+*{box-sizing:border-box}body{background:#07131f;color:var(--ink);font:16px system-ui;margin:0}
+main{width:min(1064px,94%);margin:0 auto;padding:28px 0}header,.row,footer{display:flex;justify-content:space-between;gap:12px;align-items:center;flex-wrap:wrap}
+header{padding-bottom:19px;border-bottom:1px solid var(--line)}b{font-weight:650}header b,.mint,#status{color:var(--mint)}
+small,header,footer{letter-spacing:1.35px;text-transform:uppercase;font-weight:620;font-size:12px;color:var(--quiet)}
+h1{font-size:clamp(26px,4vw,43px);letter-spacing:-1.5px;font-weight:570;margin:22px 0 4px}p{color:var(--quiet);margin:6px 0 22px}
+#time,output,.value,#numbers{font-family:ui-monospace,monospace;font-variant-numeric:tabular-nums}#time{font-size:25px}
+.cards{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:14px}section{background:#0e2030;border:1px solid var(--line);border-radius:14px;padding:20px;min-width:0}
+.value{font-size:clamp(21px,4vw,32px);margin:14px 0}#numbers{font-size:13px;color:var(--quiet)}#estimate,.gold{color:var(--gold)}
+#plot{margin:14px 0}canvas{display:block;width:100%;height:218px;margin-top:10px}#facts section{padding:15px}output{display:block;font-size:21px;margin-top:7px}
+footer{margin:24px 0 10px;font-size:11px;letter-spacing:1px}button{background:var(--mint);border:0;color:#09222a;font-weight:700;border-radius:7px;width:80px;padding:9px;cursor:pointer}
+input{flex:1;accent-color:var(--mint);min-width:100px}#controls{margin:20px 0}#note{font-size:14px;min-height:20px;margin:12px 0;color:var(--quiet)}
+[hidden]{display:none!important}@media(max-width:680px){.cards{grid-auto-flow:row;grid-template-columns:1fr}#facts{grid-template-columns:1fr 1fr}section{padding:14px}canvas{height:175px}main{padding:16px 0}.value{margin:8px 0}#time{font-size:19px}}
+</style></head><body><main>
+<header><b>OEL &nbsp;/&nbsp; Flight telemetry</b><span id="role">Connecting</span><span id="status" role="status">Waiting</span></header>
+<div class="row"><h1>Attitude telemetry</h1><span id="time">T + —</span></div>
+<p id="intro">Waiting for an authorized sample.</p>
+<div class="cards">
+<section id="actual" hidden><div class="row"><small class="mint">Simulation truth</small><small>Body attitude</small></div><div class="value mint" id="truth"></div><span id="actualDetail"></span></section>
+<section><div class="row"><small class="gold">Onboard estimate</small><small id="quality"></small></div><div class="value" id="estimate">—</div><span id="detail">No sample</span></section>
+</div>
+<section id="plot"><div class="row"><small>Quaternion Y &nbsp; / &nbsp; dimensionless</small><small>Simulation time · s</small></div><canvas aria-label="Attitude history by simulation time"></canvas></section>
+<div id="facts" class="cards" hidden><section><small id="station">Ground station</small><output id="access"></output></section><section><small>Elevation</small><output id="elevation"></output></section><section><small>Battery</small><output id="power"></output></section><section><small>Pointing error</small><output id="error"></output></section></div>
+<div id="controls" class="row" hidden><button id="play">Play</button><input type="range" aria-label="Recording time" id="scrub" min="0" value="0"><span id="index"></span></div>
+<div id="note" aria-live="polite"></div>
+<footer><span>OEL · RIL &nbsp; / &nbsp; Passive body-from-inertial quaternion</span><span id="tick"></span></footer>
+</main><script>
+"use strict";
+const recording=null;
+const el=id=>document.getElementById(id), text=(id,x)=>el(id).textContent=x;
+const series=[], plot=document.querySelector("canvas");
+const quat=q=>Array.isArray(q)&&q.length===4&&q.every(Number.isFinite)&&Math.abs(Math.hypot(...q)-1)<1e-5;
+const fmt=(x,n,s="")=>Number.isFinite(x)?x.toFixed(n)+s:"—";
+function graph(){
+ const c=plot.getContext("2d"),w=plot.clientWidth,h=plot.clientHeight,d=devicePixelRatio||1;
+ plot.width=w*d;plot.height=h*d;c.scale(d,d);c.font="12px monospace";
+ const xmax=Math.max(90,series.at(-1)?.t||0),x=t=>48+t*(w-67)/xmax;
+ const v=series.flatMap(p=>[p.a,p.b]).filter(Number.isFinite);
+ // Shade only the runs of unavailable or held navigation, regardless of cause.
+ for(let i=0;i<series.length;){
+  if(series[i].n?.status==="fresh"){i++;continue}
+  const left=x(series[i].t);
+  while(i<series.length&&series[i].n?.status!=="fresh")i++;
+  const right=x((series[i]||series[i-1]).t);
+  c.fillStyle="#ffc47714";c.fillRect(left,6,Math.max(2,right-left),h-29);
+  c.fillStyle="#ffc477";c.font="11px system-ui";c.fillText("Nav gap",left+4,24);c.font="12px monospace"
+ }
+ const lo=Math.min(-.1,...v),hi=Math.max(.5,...v),y=z=>9+(hi-z)*(h-35)/(hi-lo);
+ for(let i=0;i<=4;i++){const z=lo+(hi-lo)*i/4;c.fillStyle="#a7bdd0";c.fillText(z.toFixed(2),0,y(z)+4);c.fillStyle="#294053";c.fillRect(43,y(z),w-56,1)}
+ for(let i=0;i<=6;i++){const t=i*xmax/6;c.fillStyle="#a7bdd0";c.fillText(t.toFixed(0),x(t)-6,h-4)}
+ for(const [k,color] of [["a","#5de4c9"],["b","#ffc477"]]){
+  let last=null;
+  for(const p of series){if(!Number.isFinite(p[k])){last=null;continue}
+   c.strokeStyle=color;c.fillStyle=color;c.lineWidth=k==="a"?3:2;
+   if(last&&p.t-last.t<=1.01){c.beginPath();c.moveTo(x(last.t),y(last[k]));c.lineTo(x(p.t),y(p[k]));c.stroke()}
+   c.beginPath();c.arc(x(p.t),y(p[k]),p===series.at(-1)?4:1.5,0,7);c.fill();last=p
+  }
+ }
+}
+function decode(packet){
+ const {role,sample:s}=packet, r=s.objects[0], n=r.navigation;
+ if(!["instructor","pilot"].includes(role)||s.profile!=="oel.ril.view.v1"||s.objects.length!==1||
+    !Number.isFinite(s.time_s)||!/^\d+$/.test(s.tick)||!/^\d+$/.test(s.generation)||
+    (role==="pilot"&&Object.keys(r).some(k=>!["id","navigation"].includes(k)))||
+    (n&&(!quat(n.q_bn_wxyz)||!["fresh","stale"].includes(n.status)))||(r.pose&&!quat(r.pose.q_bn_wxyz))) throw Error();
+ return {role,s,r,n,t:s.time_s,a:r.pose?.q_bn_wxyz[2],b:n?.q_bn_wxyz[2]};
+}
+function show(p){
+ const {role,s,r,n,t,a,b}=p, full=role==="instructor"&&!!r.pose;
+ text("role",role+" · "+r.id);text("time","T + "+fmt(t,1," s"));text("tick","Tick "+s.tick+" / revision "+s.revision);
+ text("status",recording?"Recording":s.status);el("actual").hidden=el("facts").hidden=!full;
+ text("intro",full?"Simulation attitude and the estimate published by the flight stack.":"Cockpit instruments · Published attitude from the flight stack.");
+ text("truth","Y  "+fmt(a,6));text("actualDetail","Current simulation sample");
+ text("estimate",n?"Y  "+fmt(b,6):"Unavailable");text("quality",n?.status||"No estimate");
+ text("detail",n?"Onboard time "+(Number(BigInt(n.generated_onboard_ns))/1e9).toFixed(3)+" s":"Waiting for navigation telemetry");
+ text("note",!n?"No current estimate. The gap stays open until telemetry returns.":n.status==="stale"?"Holding the last estimate for "+fmt(n.held_s,1," s."):"The attitude estimate is updating.");
+ const site=r.access?.[0]; text("station",site?.station||"Ground station"); text("access",site?site.visible?"In view":"Out of view":"—");text("elevation",fmt(site?.elevation_deg,1,"°"));
+ text("power",r.resources?fmt(r.resources.battery_soc*100,1,"%"):"—");text("error",fmt(r.mission?.error_rad,4," rad"));
+ if(!recording&&s.status!=="running"){
+  text("quality","Last received");text("note","Simulation "+s.status+". Showing the final available sample.")
+ }
+ graph();
+}
+function accept(packet){
+ const p=decode(packet),last=series.at(-1);
+ if(last&&(last.s.session!==p.s.session||last.s.generation!==p.s.generation||last.role!==p.role))throw Error();
+ if(last&&BigInt(p.s.tick)<BigInt(last.s.tick))throw Error();
+ if(!last||p.s.tick!==last.s.tick){series.push(p);if(series.length>512)series.shift();show(p)}
+ else if(p.s.status!==last.s.status){series[series.length-1]=p;show(p)}
+ return p.s.status==="running";
+}
+if(recording){
+ const slider=el("scrub");slider.max=recording.length-1;el("controls").hidden=false;let timer;
+ function seek(i){slider.value=i;series.length=0;for(let j=Math.max(0,i-511);j<=i;j++)series.push(decode(recording[j]));show(series.at(-1));text("index",i+" / "+slider.max)}
+ function stop(){clearInterval(timer);timer=null;text("play","Play")}
+ slider.oninput=()=>{stop();seek(+slider.value)};
+ el("play").onclick=()=>{if(timer)return stop();if(+slider.value===+slider.max)seek(0);text("play","Pause");timer=setInterval(()=>{seek(+slider.value+1);if(slider.value===slider.max)stop()},500)};
+ seek(Math.min(45,+slider.max));
+}else{
+ const token=location.hash.slice(1);history.replaceState(null,"",location.pathname);
+ let last=performance.now();
+ async function read(){
+  try{
+   const res=await fetch("/sample",{method:"POST",headers:{Authorization:"Bearer "+token},cache:"no-store",signal:AbortSignal.timeout(2300)});
+   if(!res.ok)throw Error();
+   const before=series.at(-1);if(!accept(await res.json()))return;
+   if(before!==series.at(-1))last=performance.now();
+   if(performance.now()-last>2400){text("status","No new sample");text("quality","Last received");text("note","Waiting for the simulation to advance.")}
+   setTimeout(read,125)
+  }catch{ text("status","Disconnected");text("note","Telemetry stopped. Values are the last received sample.");text("quality","Offline") }
+ }
+ read();
+}
+addEventListener("resize",graph);
+</script></body></html>

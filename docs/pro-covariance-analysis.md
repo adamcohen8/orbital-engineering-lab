@@ -58,7 +58,10 @@ covariances and transform them into the pair's RIC relative frame.
 screening method finds closest approach along the saved nominal trajectory,
 interpolates the combined position covariance, projects it into the plane
 normal to relative velocity, and estimates `Pc` as the local 2D Gaussian density
-over the hard-body disk.
+over the hard-body disk. If the nearest point is a clipped endpoint whose
+linear closest approach lies outside the saved segment, the screen retains
+the measured separation and withholds the encounter plane and Pc. A single
+sample or negligible relative speed also leaves Pc unavailable.
 
 ## Run
 

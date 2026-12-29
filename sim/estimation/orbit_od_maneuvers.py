@@ -22,6 +22,7 @@ def _detect_single_maneuver(
     observations: Sequence[Mapping[str, Any]],
     positions: np.ndarray,
     velocities: np.ndarray | None,
+    holdout_ref_vel: np.ndarray | None,
     position_sigmas: np.ndarray,
     velocity_sigmas: np.ndarray | None,
     fit_duration_s: float,
@@ -38,6 +39,11 @@ def _detect_single_maneuver(
     robust_loss: str,
     robust_f_scale: float,
     sigma_clip_threshold: float | None,
+    apply_fit_covariance: Any = None,
+    prior_mean_native: np.ndarray | None = None,
+    prior_covariance_native: np.ndarray | None = None,
+    covariance_scale_policy: str = "conservative",
+    numeric_backend: str = "rust",
 ) -> dict[str, Any]:
     frame_key = str(frame or "ric").strip().lower()
     if frame_key not in {"ric", "eci"}:
@@ -73,6 +79,9 @@ def _detect_single_maneuver(
         velocity_sigmas=velocity_sigmas[fit_mask] if velocity_sigmas is not None else None,
     )
 
+    if numeric_backend == "rust":
+        fit_covariance_factors = np.asarray(fit_covariance_factors, dtype=float)
+
     for idx, candidate_time_s in enumerate(candidate_times):
         candidate_id = int(idx)
         candidate_time = float(candidate_time_s)
@@ -103,7 +112,7 @@ def _detect_single_maneuver(
                 maneuver=maneuver,
             )
             sim_on_obs = _states_at_epochs(sim_t, sim_x, times[fit_mask])
-            return _whiten_state_observation_residuals(
+            row_whitened = _whiten_state_observation_residuals(
                 sim_on_obs,
                 observations=fit_observations,
                 reference_positions=positions[fit_mask],
@@ -111,7 +120,9 @@ def _detect_single_maneuver(
                 position_sigmas=position_sigmas[fit_mask],
                 velocity_sigmas=velocity_sigmas[fit_mask] if velocity_sigmas is not None else None,
                 covariance_factors=fit_covariance_factors,
+                numeric_backend=numeric_backend,
             )
+            return row_whitened if apply_fit_covariance is None else apply_fit_covariance(row_whitened)
 
         local_parameters = ParameterSet(
             [
@@ -134,6 +145,10 @@ def _detect_single_maneuver(
             robust_loss=robust_loss,
             robust_f_scale=robust_f_scale,
             sigma_clip_threshold=sigma_clip_threshold,
+            prior_mean_native=prior_mean_native,
+            prior_covariance_native=prior_covariance_native,
+            prior_parameter_names=base_parameters.names if prior_mean_native is not None else None,
+            covariance_scale_policy=covariance_scale_policy,
         )
         parameter_values = local_parameters.mapping(solve.x_native)
         maneuver = _maneuver_spec_from_values(
@@ -167,7 +182,7 @@ def _detect_single_maneuver(
         holdout_metrics = _state_error_metrics(
             pred_on_holdout,
             positions[holdout_mask],
-            velocities[holdout_mask] if velocities is not None else None,
+            holdout_ref_vel,
         )
         fit_rms_m = float(fit_metrics.get("position_rms_m", np.nan))
         holdout_rms_m = float(holdout_metrics.get("position_rms_m", np.nan))
@@ -283,6 +298,7 @@ def _detect_single_maneuver(
         holdout_mask=holdout_mask,
         positions=positions,
         velocities=velocities,
+        holdout_ref_vel=holdout_ref_vel,
         fit_duration_s=fit_duration_s,
         total_duration_s=total_duration_s,
     )
@@ -485,6 +501,7 @@ def _write_maneuver_detection_artifacts(
     holdout_mask: np.ndarray,
     positions: np.ndarray,
     velocities: np.ndarray | None,
+    holdout_ref_vel: np.ndarray | None,
     fit_duration_s: float,
     total_duration_s: float,
 ) -> dict[str, str]:
@@ -554,7 +571,7 @@ def _write_maneuver_detection_artifacts(
         times[holdout_mask] - fit_duration_s,
         pred_on_holdout,
         positions[holdout_mask],
-        velocities[holdout_mask] if velocities is not None else None,
+        holdout_ref_vel,
     )
     _write_error_plot(
         fit_plot_path,

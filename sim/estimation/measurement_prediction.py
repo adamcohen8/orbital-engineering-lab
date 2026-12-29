@@ -108,7 +108,8 @@ def _trajectory_values(trajectory: Any) -> tuple[str, str, np.ndarray, np.ndarra
     """Return identity and a sampled PV history without interpolating it."""
 
     if hasattr(trajectory, "times_s") and hasattr(trajectory, "states"):
-        times = np.asarray(trajectory.times_s, dtype=float)
+        raw_times = trajectory.times_s
+        times = np.asarray(raw_times, dtype=float)
         states = np.asarray(trajectory.states, dtype=float)
         object_id = getattr(trajectory, "object_id", None)
         frame = getattr(trajectory, "frame", None)
@@ -116,7 +117,8 @@ def _trajectory_values(trajectory: Any) -> tuple[str, str, np.ndarray, np.ndarra
         center = getattr(trajectory, "center", None)
         epoch = getattr(trajectory, "epoch", None)
     elif isinstance(trajectory, Mapping):
-        times = np.asarray(trajectory.get("times_s"), dtype=float)
+        raw_times = trajectory.get("times_s")
+        times = np.asarray(raw_times, dtype=float)
         states = np.asarray(trajectory.get("states"), dtype=float)
         object_id = trajectory.get("object_id")
         frame = trajectory.get("frame")
@@ -137,6 +139,10 @@ def _trajectory_values(trajectory: Any) -> tuple[str, str, np.ndarray, np.ndarra
         raise ValueError("trajectory states must be finite six-component Cartesian states")
     if not isinstance(metadata, Mapping):
         raise ValueError("trajectory metadata must be a mapping")
+    # Private list/tuple conversions can retain their validated order
+    # across requests. Preserve aliasing for all caller-provided arrays.
+    if type(raw_times) is list or type(raw_times) is tuple:
+        times = np.frombuffer(times.tobytes(), dtype=float)
     identity = {
         "object_id": object_id,
         "center": center,
@@ -152,11 +158,33 @@ def _trajectory_values(trajectory: Any) -> tuple[str, str, np.ndarray, np.ndarra
 def _state_at(trajectory: Any, times: np.ndarray, states: np.ndarray, time_s: float) -> np.ndarray:
     """Resolve an exact retained state or an explicit caller-owned provider."""
 
-    matches = np.flatnonzero(np.isclose(times, time_s, atol=1e-9, rtol=0.0))
+    start, candidates = 0, times
+    # _trajectory_values validated a finite, strictly increasing schedule.
+    # Read-only flags alone do not protect against prior writable aliases.
+    # Recheck borrowed storage after any provider calls. Keep the original
+    # scan when a distant subtraction could warn or raise on overflow.
+    if (
+        times.ndim == 1
+        and times.size > 4
+        and times.dtype == np.float64
+        and type(time_s) is float
+        and math.isfinite(float(times[0]) - time_s)
+        and math.isfinite(float(times[-1]) - time_s)
+        and (
+            (type(times.base) is bytes and times.flags.c_contiguous)
+            or (times[:-1] < times[1:]).all()
+        )
+    ):
+        split = int(times.searchsorted(time_s))
+        # Distance is monotone on each side of the insertion point. The
+        # nearest two on either side suffice to detect every ambiguity.
+        start = max(0, split - 2)
+        candidates = times[start : split + 2]
+    matches = np.flatnonzero(np.isclose(candidates, time_s, atol=1e-9, rtol=0.0))
     if len(matches) > 1:
         raise ValueError("Ambiguous trajectory sample within time tolerance")
     if len(matches):
-        return states[int(matches[0])].copy()
+        return states[start + int(matches[0])].copy()
     provider: Callable[[float], Any] | None = None
     if isinstance(trajectory, Mapping):
         candidate = trajectory.get("state_at")

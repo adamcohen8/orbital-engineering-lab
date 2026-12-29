@@ -107,19 +107,26 @@ impl Frame {
             derivatives: Mutex::new(Cache::new()),
         })
     }
-    fn elapsed_guard(&self, t: f64) -> PyResult<()> {
+    fn elapsed_guard(&self, t: f64, interpolate: bool) -> PyResult<()> {
         if self.dat_intervals.is_empty() || self.jd.is_none() || t == 0.0 {
             return Ok(());
         }
         let start = self.jd.unwrap() - 2400000.5;
-        let end = start + t / 86400.;
-        let (lo, hi) = (start.min(end), start.max(end));
-        for &(_, right) in &self.dat_intervals {
-            if lo < right && right <= hi {
+        let (lo, hi) = (t.min(0.), t.max(0.));
+        for &(left, right) in &self.dat_intervals {
+            let right_s = (right - start) * 86400.;
+            if lo < right_s && right_s <= hi {
                 return Err(error(format!(
                     "EOP-backed UTC elapsed time crosses a DAT leap-second boundary near MJD {:.9}; the current fixed-86400-second UTC conversion is not leap-second aware.",
                     right
                 )));
+            }
+            // A scalar JD can round an interior sample onto either exact knot.
+            if interpolate && (left - start) * 86400. < t && t < right_s {
+                let sample_mjd = self.jd.unwrap() + t / 86400. - 2400000.5;
+                if sample_mjd <= left || sample_mjd >= right {
+                    return Err(error(format!("EOP DAT changes within the requested interpolation bracket [{:.9}, {:.9}]; linear DAT interpolation is unsafe across a leap-second boundary.", left, right)));
+                }
             }
         }
         Ok(())
@@ -177,7 +184,7 @@ impl Frame {
             let jd = self
                 .jd
                 .ok_or_else(|| error("IAU76/80 frame requires an absolute epoch"))?;
-            self.elapsed_guard(t)?;
+            self.elapsed_guard(t, true)?;
             let sample_jd = jd + t / 86400.;
             let [xp, yp, dut, dat] = self.interp(sample_jd)?;
             let mut corrections = [self.values[4], self.values[5]];
@@ -321,6 +328,7 @@ pub(crate) struct NativeStageContext {
     jd: Option<f64>,
     fixed_jd: Option<f64>,
     dat: Option<f64>,
+    de440_clock: Option<Py<PyAny>>,
     resources: Vec<Resource>,
     fallback: Option<Py<PyAny>>,
     stale: AtomicBool,
@@ -330,7 +338,7 @@ pub(crate) struct NativeStageContext {
 impl NativeStageContext {
     #[new]
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature=(native, frames, codes, density_mode, density_values, geodetic, density_callback, body_callback, body_mode, jd, fixed_jd, dat, resource_paths, fallback, density_body_inputs=false, density_frame_inputs=false, nrlmsise00_inputs=None, shadow_frame_inputs=false, native_solar_time=false, precision_body_inputs=false))]
+    #[pyo3(signature=(native, frames, codes, density_mode, density_values, geodetic, density_callback, body_callback, body_mode, jd, fixed_jd, dat, resource_paths, fallback, density_body_inputs=false, density_frame_inputs=false, nrlmsise00_inputs=None, shadow_frame_inputs=false, native_solar_time=false, precision_body_inputs=false, de440_clock=None))]
     fn new(
         native: Option<Py<NativeEnvironmentContext>>,
         frames: Vec<FrameSpec>,
@@ -352,6 +360,7 @@ impl NativeStageContext {
         shadow_frame_inputs: bool,
         native_solar_time: bool,
         precision_body_inputs: bool,
+        de440_clock: Option<Py<PyAny>>,
     ) -> PyResult<Self> {
         if frames.len() != 5
             || density_mode > 2
@@ -428,6 +437,7 @@ impl NativeStageContext {
             jd,
             fixed_jd,
             dat,
+            de440_clock,
             resources: resource_paths
                 .into_iter()
                 .map(|path| Resource {
@@ -583,6 +593,10 @@ impl NativeStageContext {
         Ok(self.flat(py, t, state)?.to_vec())
     }
     #[staticmethod]
+    fn supports_de440_clock() -> bool {
+        true
+    }
+    #[staticmethod]
     fn supports_drag_only_solar_time() -> bool {
         true
     }
@@ -679,6 +693,7 @@ impl NativeStageContext {
         if let Some((_, _, solar)) = &self.nrlmsise00_inputs {
             visit.call(solar)?;
         }
+        visit.call(&self.de440_clock)?;
         visit.call(&self.body_callback)
     }
     fn __clear__(&mut self) {
@@ -686,6 +701,7 @@ impl NativeStageContext {
         self.fallback = None;
         self.density_callback = None;
         self.nrlmsise00_inputs = None;
+        self.de440_clock = None;
         self.body_callback = None;
         self.stale.store(true, Ordering::Relaxed);
     }
@@ -776,15 +792,20 @@ impl NativeStageContext {
 
     fn de440_bodies(&self, py: Python<'_>, t: f64) -> PyResult<([f64; 3], [f64; 3])> {
         if self.fixed_jd.is_none() {
-            self.frames[4].elapsed_guard(t)?;
+            let interpolate = self.dat.is_none() && !self.frames[3].eop.is_empty();
+            self.frames[4].elapsed_guard(t, interpolate)?;
         }
         let jd = self
             .fixed_jd
             .unwrap_or_else(|| self.jd.unwrap() + t / 86400.);
-        let dat = match self.dat {
-            Some(value) => value,
-            None => self.frames[3].interp(jd)?[3],
+        let dat = match (self.dat, &self.de440_clock) {
+            (Some(value), _) => value,
+            (None, Some(clock)) => clock.call1(py, (jd, py.None(), py.None()))?.extract::<f64>(py)?,
+            (None, None) => self.frames[3].interp(jd)?[3],
         };
+        if !dat.is_finite() {
+            return Err(error("DE440 TAI-UTC offset must be finite"));
+        }
         let mjd = jd - 2400000.5 + (32.184 + dat) / 86400.;
         let tt = (mjd - 51544.5) / 36525.;
         let correction = crate::earth_planets::tdb_correction(tt);
@@ -809,7 +830,7 @@ impl NativeStageContext {
                     self.de440_bodies(py, t)?
                 } else if self.body_mode == 2 || self.body_mode == 3 {
                     if self.fixed_jd.is_none() {
-                        self.frames[4].elapsed_guard(t)?;
+                        self.frames[4].elapsed_guard(t, false)?;
                     }
                     let jd = self
                         .fixed_jd

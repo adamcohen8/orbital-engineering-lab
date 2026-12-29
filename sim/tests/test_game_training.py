@@ -36,6 +36,18 @@ def test_training_tracker_records_cislunar_mean_motion_after_decomposition() -> 
     assert tracker.mean_motion_hist == [EARTH_MOON_MEAN_MOTION_RAD_S]
 
 
+def test_manual_game_without_training_stays_playable() -> None:
+    from sim.game.state import GamePhase, phase_from_score
+
+    config = SimulationConfig.from_yaml(Path(__file__).resolve().parents[1] / "game/configs/game_mode_basic.yaml")
+    training = RPOTrainingConfig.from_metadata(dict(config.scenario.metadata))
+    assert not training.enabled
+    score = RPOTrainingTracker(training).score()
+    assert phase_from_score(score) == GamePhase.PLAYING
+    assert score.pass_fail_reasons == ()
+    assert game_runner._game_loop_should_exit(session_done=True, score=score)
+
+
 def test_game_scoring_evidence_preserves_exact_score_mapping() -> None:
     score = RPOTrainingTracker(RPOTrainingConfig(enabled=True)).score()
     session = object.__new__(GamePhysicsSession)
@@ -99,6 +111,78 @@ def test_timed_firing_input_caps_pending_burn_to_one_step() -> None:
 
     assert first == pytest.approx(1.0)
     assert second == pytest.approx(0.0)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_training_keepout_checks_new_segments_and_resets(monkeypatch, backend) -> None:
+    from sim.game import training_history
+
+    checked = []
+    original = training_history._segment_crosses_sphere_km
+
+    def observe(positions, radius):
+        checked.append(len(positions))
+        return original(positions, radius)
+
+    monkeypatch.setattr(training_history, "_segment_crosses_sphere_km", observe)
+    cfg = RPOTrainingConfig(enabled=True, relative_frame="cislunar", keepout_radius_km=0.5)
+    tracker = RPOTrainingTracker(cfg, numeric_backend=backend)
+
+    def record(x, y):
+        i = len(tracker.t_s)
+        truth = {"target": np.zeros(6), "chaser": np.array([x, y, 0., 0., 0., 0.])}
+        tracker.record(SimulationSnapshot(i, float(i), truth, {}, {}, {}))
+
+    for _ in range(63):
+        record(-2.0, 0.5)
+    record(2.0, 0.5)
+    assert not tracker.score().keepout_violation  # Tangency is allowed.
+    record(-2.0, 0.25)  # Crossing between outside samples at a capacity change.
+    record(-3.0, 0.25)
+    assert tracker.score().keepout_violation
+    assert tracker.score().time_inside_keepout_s == 0.0
+    record(-4.0, 0.25)
+    assert tracker.score().keepout_violation
+    assert checked == [64, 3, 2]
+
+    tracker.config = replace(cfg, keepout_radius_km=0.25)
+    record(-5.0, 0.25)
+    assert not tracker.score().keepout_violation
+    assert checked[-1] == 68
+    tracker.config = cfg
+    record(-6.0, 0.25)
+    assert tracker.score().keepout_violation
+    tracker.clear()
+    for _ in range(70):
+        record(1.0, 0.0)
+    assert not tracker.score().keepout_violation
+    assert checked[-1] == 70
+    record(0.25, 0.0)
+    record(1.0, 0.0)
+    assert tracker.score().time_inside_keepout_s == 1.0
+
+
+def test_training_keepout_rechecks_list_only_history() -> None:
+    tracker = RPOTrainingTracker(RPOTrainingConfig(enabled=True, keepout_radius_km=0.5))
+    tracker.t_s.extend([0.0, 1.0])
+    tracker.rel_ric_hist.extend([np.array([x, 0., 0., 0., 0., 0.]) for x in (-1.0, 1.0)])
+    assert tracker.score().keepout_violation
+    tracker.rel_ric_hist[0][0] = 1.0
+    tracker.record_speed_multiplier_change()
+    assert not tracker.score().keepout_violation
+
+
+def test_training_keepout_rechecks_exceptional_segments_under_current_numpy_policy() -> None:
+    cfg = RPOTrainingConfig(enabled=True, relative_frame="cislunar", keepout_radius_km=0.5)
+    tracker = RPOTrainingTracker(cfg, numeric_backend="python")
+    for i, x in enumerate((-1e154, 1e154, 1e154)):
+        truth = {"target": np.zeros(6), "chaser": np.array([x, 0., 0., 0., 0., 0.])}
+        tracker.record(SimulationSnapshot(i, float(i), truth, {}, {}, {}))
+        if i == 1:
+            with np.errstate(all="ignore"):
+                tracker.score()
+    with np.errstate(over="raise"), pytest.raises(FloatingPointError, match="overflow"):
+        tracker.score()
 
 
 def test_training_tracker_scores_keepout_and_goal() -> None:
@@ -373,6 +457,36 @@ def test_training_tracker_requires_tutorial_coast_after_burn() -> None:
     assert score.level_passed is True
     assert score.coast_after_burn_satisfied is True
     assert score.coast_after_burn_s == pytest.approx(10.0)
+
+
+@pytest.mark.parametrize(
+    ("intervals", "expected_coast", "expected_pass"),
+    [
+        (((1.0, True), (11.0, False)), 10.0, True),
+        (((1.0, True), (2.0, False), (12.0, True)), 1.0, False),
+    ],
+)
+def test_coast_requirement_uses_thrust_on_interval_ending_at_sample(
+    intervals, expected_coast, expected_pass
+) -> None:
+    from types import SimpleNamespace
+
+    tracker = RPOTrainingTracker(
+        RPOTrainingConfig(enabled=True, relative_frame="cislunar", goal_range_km=2.0, required_coast_after_burn_s=10.0)
+    )
+    truth = {"target": np.zeros(6), "chaser": np.array([1.0, 0, 0, 0, 0, 0])}
+    for time_s, firing in ((0.0, False), *intervals):
+        tracker.record(
+            SimpleNamespace(
+                time_s=time_s,
+                truth=truth,
+                applied_thrust={"chaser": np.array([1.0e-5 if firing else 0.0, 0.0, 0.0])},
+            )
+        )
+    score = tracker.score()
+    assert score.coast_after_burn_s == pytest.approx(expected_coast)
+    assert score.level_passed is expected_pass
+    assert score.achieved_time_s == (11.0 if expected_pass else None)
 
 
 def test_ric_primer_only_enables_for_level_zero_guided_tutorial() -> None:
@@ -2730,6 +2844,22 @@ def test_pygame_input_mapping_sets_ric_axes_and_quit() -> None:
         def __getitem__(self, key):
             return False
 
+    class OpposingKeysPygame(FakePygame):
+        class event:
+            @staticmethod
+            def get():
+                return [FakeEvent(FakePygame.KEYDOWN, key) for key in ("a", "s", "left")]
+
+        class key:
+            @staticmethod
+            def get_pressed():
+                return {key: key != "space" for key in ("a", "d", "s", "w", "left", "right", "space")}
+
+    state = KeyboardCommandState()
+    game_runner._poll_pygame_input(OpposingKeysPygame, state, control_mode="ric_translation")
+    assert (state.pitch, state.yaw, state.roll) == (0.0, 0.0, 0.0)
+    assert not (state.pitch_event_pulse or state.yaw_event_pulse or state.roll_event_pulse)
+
     class QuickBurnTapPygame(FakePygame):
         class event:
             @staticmethod
@@ -2779,3 +2909,30 @@ def test_pygame_input_mapping_sets_ric_axes_and_quit() -> None:
 
     assert terminal_state.briefing_scroll_px == 288
     assert terminal_state.clip_record_save_requested is False
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("vehicle", ["chaser", "target"])
+@pytest.mark.parametrize(("impulse", "over"), [(1., False), (1.000001, True)])
+def test_operator_budget_matches_tracker_and_hud_at_one_ms(backend, vehicle, impulse, over):
+    from types import SimpleNamespace
+
+    from sim.game.operator import OPERATOR_IMPULSE_DURATION_S
+
+    cfg = RPOTrainingConfig(enabled=True, goal_range_km=0.1, max_delta_v_m_s=1., max_target_delta_v_m_s=1.)
+    tracker = RPOTrainingTracker(cfg, numeric_backend=backend)
+    plan = OperatorBurnPlan((OperatorBurn(100., (impulse, 0., 0.)),))
+    assert bool(validate_operator_burn_plan(plan, total_delta_v_budget_m_s=1.)) is over
+    target = np.array([7000., 0., 0., 0., 7.5, 0.])
+    chaser = target + np.array([0., -1., 0., 0., 0., 0.])
+    for t in (0., 100., 100. + OPERATOR_IMPULSE_DURATION_S):
+        accel = impulse / (1000. * OPERATOR_IMPULSE_DURATION_S) if t > 100. else 0.
+        tracker.record(SimpleNamespace(
+            time_s=t, truth={"target": target, "chaser": chaser},
+            applied_thrust={vehicle: np.array([accel, 0., 0.])},
+        ))
+    score = tracker.score()
+    assert score.level_failed is over
+    label = vehicle.title() + " dV"
+    assert ("FAIL " if over else "OK ") + label in game_runner._mission_checklist(cfg, score)
+    assert any(line.startswith(("FAIL " if over else "WARN ") + label) for line in game_runner._mission_metrics(cfg, score))

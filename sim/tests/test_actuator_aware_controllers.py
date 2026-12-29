@@ -80,6 +80,26 @@ def test_cmg_steering_wraps_and_caps_base_torque() -> None:
     assert np.allclose(cmd.torque_body_nm, np.array([0.2, -0.4, 0.1]))
 
 
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_cmg_wrapper_does_not_reapply_uncapped_wheel_allocation(backend: str) -> None:
+    from sim.actuators.attitude import AttitudeActuator, ReactionWheelLimits
+    from sim.control.attitude.baseline import ReactionWheelPDController
+
+    ctrl = CMGSteeringController(
+        base_controller=ReactionWheelPDController(numeric_backend=backend),
+        max_torque_nm=0.01,
+    )
+    actuator = AttitudeActuator(
+        reaction_wheels=ReactionWheelLimits(
+            max_torque_nm=np.ones(3), max_momentum_nms=np.ones(3), numeric_backend=backend
+        )
+    )
+    cmd = ctrl.act(_joint_belief(omega=(0.1, 0.0, 0.0)), t_s=0.0, budget_ms=1.0)
+    applied = actuator.apply(cmd, limits={}, dt_s=0.1)
+    np.testing.assert_allclose(cmd.torque_body_nm, [-0.01, 0.0, 0.0])
+    np.testing.assert_allclose(applied.torque_body_nm, cmd.torque_body_nm)
+
+
 def test_rcs_allocation_controller_outputs_achievable_acceleration() -> None:
     ctrl = RCSAllocationAwareController(
         base_controller=_ConstantController(thrust=[1.0e-3, 0.0, 0.0]),

@@ -28,6 +28,34 @@ def _fixture():
     return epochs, ephemeris, (first, second)
 
 
+def test_ephemeris_lookup_matches_full_columns_and_owns_results():
+    times = np.array([-12.25, 0.0, 0.1, 3.0, 12.875, 101.0])
+    rng = np.random.default_rng(9710)
+    moon, sun = rng.normal(size=(2, len(times), 6))
+    moon[:, 0] = -0.0
+    sun[::2, 4] = -0.0
+    ephemeris = CislunarEphemeris(times, moon, sun)
+    queries = np.concatenate((
+        times, (times[1:] + times[:-1]) / 2.0,
+        np.nextafter(times[:-1], np.inf), np.nextafter(times[1:], -np.inf),
+    ))
+    for t in queries:
+        result = ephemeris.state_at(t)
+        for actual, source in zip(result, (moon, sun), strict=True):
+            expected = np.array([np.interp(t, times, source[:, i]) for i in range(6)])
+            assert actual.dtype == expected.dtype and actual.shape == (6,)
+            assert actual.tobytes() == expected.tobytes()
+            assert actual.flags.owndata and actual.flags.writeable
+            actual.fill(42.0)
+    assert ephemeris.moon_states_km_s.tobytes() == moon.tobytes()
+    assert ephemeris.sun_states_km_s.tobytes() == sun.tobytes()
+    for t in (np.nextafter(times[0], -np.inf), np.nextafter(times[-1], np.inf)):
+        with pytest.raises(ValueError, match="outside"):
+            ephemeris.state_at(t)
+    with pytest.raises(ValueError, match="time_s must be finite"):
+        ephemeris.state_at(np.nan)
+
+
 def test_frozen_alignment_round_trip_does_not_realign_future_epochs():
     epochs, ephemeris, _states = _fixture()
     alignment = FrozenCircularAlignment.from_ephemeris(ephemeris)
@@ -290,3 +318,20 @@ def test_physical_fit_uses_only_eligible_absolute_measurements():
         estimate(replace(anchors, available=epochs > 1200.0))["qualification_status"]
         == "blocked_insufficient_absolute_observability"
     )
+
+
+def test_physical_transition_at_fractional_epochs_uses_native_force_plan():
+    _, ephemeris, states = _fixture()
+    native = CislunarEphemerisONP(ephemeris, 600., integrator="rk4")
+    reference = CislunarEphemerisONP(ephemeris, 600., integrator="rk4", numeric_backend="python")
+    x, phi = native.transition(states[0], 25.25, 85.5)
+    baseline, stm = reference.transition(states[0], 25.25, 85.5)
+    assert native.propagator.last_numeric_path == "rust_native_force_plan"
+    np.testing.assert_allclose(x, baseline, rtol=0., atol=2.e-9)
+    np.testing.assert_allclose(phi, stm, rtol=1.e-6, atol=1.e-6)
+
+
+def test_frozen_alignment_rejects_axis_scaling_that_breaks_the_inverse():
+    # A four-ppm stretch creates a round-trip error of over 3 km at lunar distance.
+    with pytest.raises(ValueError, match="orthonormal"):
+        FrozenCircularAlignment(0.0, np.diag([1.000004, 1.0, 1.0]), EARTH_MOON_CR3BP.mean_motion_rad_s)

@@ -3,8 +3,12 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
+import shutil
 import sqlite3
+import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack, closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -17,10 +21,11 @@ from sim.dynamics.orbit.two_body import propagate_two_body_rk4
 from sim.estimation.batch_least_squares import solve_batch_least_squares
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
 from sim.estimation.partitioning import validate_selected_observations
-from sim.estimation.weighting import prepare_covariance_whitener, whiten_residual_block
-from sim.ingestion import ingest_state_vector
+from sim.estimation.weighting import prepare_covariance_whitener, robust_weights, whiten_residual_block
+from sim.ingestion import MissionInputPacket, ingest_state_vector
 from sim.numeric_backend import normalize_numeric_backend
 from sim.optical_tracking import OPTICAL_ANGLE_CONTRACT, los_to_ra_dec, validate_optical_angle_packet
+from sim.utils.io import sha256_file
 
 IOD_RESULT_SCHEMA_VERSION = 1
 EARTH_RADIUS_KM = 6378.137
@@ -40,6 +45,25 @@ class IODHypothesis:
         return asdict(self)
 
 
+def _iod_mu(value: float) -> float:
+    mu = float(value)
+    if not math.isfinite(mu) or mu <= 0.0:
+        raise ValueError("IOD mu_km3_s2 must be finite and positive.")
+    return mu
+
+
+def _sightline(row: Mapping[str, Any]) -> tuple[np.ndarray, np.ndarray]:
+    """Use the same unit direction for range estimation and position reconstruction."""
+    observer = np.asarray(row["observer_eci_km"], dtype=float).reshape(3)
+    if not np.all(np.isfinite(observer)):
+        raise ValueError("IOD observer_eci_km must be finite.")
+    los = np.asarray(row["los_eci"], dtype=float).reshape(3)
+    norm = float(np.linalg.norm(los))
+    if not math.isfinite(norm) or norm == 0.0:
+        raise ValueError("IOD los_eci must have a finite nonzero norm.")
+    return observer, los / norm
+
+
 def solve_gibbs_iod(
     positions_eci_km: Sequence[Sequence[float]],
     *,
@@ -52,6 +76,9 @@ def solve_gibbs_iod(
     """Classical Gibbs position-triplet IOD at the middle observation."""
 
     r1, r2, r3 = _position_triplet(positions_eci_km)
+    if not math.isfinite(float(epoch_time_s)):
+        raise ValueError("Gibbs IOD epoch_time_s must be finite.")
+    mu = _iod_mu(mu_km3_s2)
     geometry = _position_geometry(r1, r2, r3)
     if float(geometry["coplanarity_deg"]) > float(max_coplanarity_deg):
         raise ValueError("Gibbs IOD requires a near-coplanar position triplet.")
@@ -71,7 +98,7 @@ def solve_gibbs_iod(
     d_norm = float(np.linalg.norm(d))
     if n_norm <= 1.0e-12 or d_norm <= 1.0e-12 or float(np.dot(n, d)) <= 0.0:
         raise ValueError("Gibbs IOD geometry is singular or directionally inconsistent.")
-    scale = float(np.sqrt(float(mu_km3_s2) / (n_norm * d_norm)))
+    scale = float(np.sqrt(mu / (n_norm * d_norm)))
     v2 = scale * (np.cross(d, r2) / np.linalg.norm(r2) + s)
     state = np.hstack((r2, v2))
     _require_finite_state(state)
@@ -82,7 +109,7 @@ def solve_gibbs_iod(
         state_eci_km_s=tuple(float(value) for value in state),
         source_observation_ids=tuple(str(item) for item in observation_ids),
         geometry=geometry,
-        provenance={"mu_km3_s2": float(mu_km3_s2), "velocity_epoch": "middle_position"},
+        provenance={"mu_km3_s2": mu, "velocity_epoch": "middle_position"},
     )
 
 
@@ -109,7 +136,7 @@ def solve_herrick_gibbs_iod(
     dt21 = float(times[1] - times[0])
     dt32 = float(times[2] - times[1])
     dt31 = float(times[2] - times[0])
-    mu = float(mu_km3_s2)
+    mu = _iod_mu(mu_km3_s2)
     term1 = -dt32 * (1.0 / (dt21 * dt31) + mu / (12.0 * np.linalg.norm(r1) ** 3)) * r1
     term2 = (dt32 - dt21) * (
         1.0 / (dt21 * dt32) + mu / (12.0 * np.linalg.norm(r2) ** 3)
@@ -148,7 +175,7 @@ def solve_lambert_position_iod(
         r3,
         float(times[2] - times[0]),
         mu_km3_s2=float(mu_km3_s2),
-        short_way=bool(short_way),
+        short_way=short_way,
     )
     if not solution.converged:
         raise ValueError("Lambert position IOD did not converge.")
@@ -184,10 +211,7 @@ def solve_gauss_angles_only_iod(
     t = np.array([float(row["time_s"]) for row in rows], dtype=float)
     if not np.all(np.isfinite(t)) or np.any(np.diff(t) <= 0.0):
         raise ValueError("Gauss angles-only observation epochs must be finite and strictly increasing.")
-    los = [np.asarray(row["los_eci"], dtype=float).reshape(3) for row in rows]
-    observers = [np.asarray(row["observer_eci_km"], dtype=float).reshape(3) for row in rows]
-    l1, l2, l3 = (item / np.linalg.norm(item) for item in los)
-    rsite1, rsite2, rsite3 = observers
+    (rsite1, l1), (rsite2, l2), (rsite3, l3) = map(_sightline, rows)
     tau1 = float(t[0] - t[1])
     tau3 = float(t[2] - t[1])
     tau = tau3 - tau1
@@ -211,7 +235,7 @@ def solve_gauss_angles_only_iod(
         + d[2, 1] * (tau * tau - tau1 * tau1) * tau1 / tau
     ) / (6.0 * d0)
     e_term = float(np.dot(rsite2, l2))
-    mu = float(mu_km3_s2)
+    mu = _iod_mu(mu_km3_s2)
     polynomial = np.zeros(9, dtype=float)
     polynomial[0] = 1.0
     polynomial[2] = -(a_term * a_term + 2.0 * a_term * e_term + np.dot(rsite2, rsite2))
@@ -298,15 +322,15 @@ def generate_constrained_lambert_angle_hypotheses(
     times = np.array([float(row["time_s"]) for row in rows], dtype=float)
     if not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
         raise ValueError("Constrained Lambert angle epochs must be finite and strictly increasing.")
+    mu = _iod_mu(mu_km3_s2)
+    sightlines = [_sightline(row) for row in rows]
     hypotheses: list[IODHypothesis] = []
     for radius in sorted({float(item) for item in radius_grid_km}):
         if not np.isfinite(radius) or radius <= EARTH_RADIUS_KM:
             continue
         positions: list[np.ndarray] = []
         ranges: list[float] = []
-        for row in rows:
-            observer = np.asarray(row["observer_eci_km"], dtype=float).reshape(3)
-            los = np.asarray(row["los_eci"], dtype=float).reshape(3)
+        for observer, los in sightlines:
             rho = _positive_range_for_radius(observer, los, radius)
             if rho is None:
                 positions = []
@@ -321,7 +345,7 @@ def generate_constrained_lambert_angle_hypotheses(
                     positions[0],
                     positions[2],
                     float(times[2] - times[0]),
-                    mu_km3_s2=float(mu_km3_s2),
+                    mu_km3_s2=mu,
                     short_way=short_way,
                 )
                 if not solution.converged:
@@ -329,7 +353,7 @@ def generate_constrained_lambert_angle_hypotheses(
                 state = _propagate_state(
                     np.hstack((positions[0], solution.v1_km_s)),
                     float(times[1] - times[0]),
-                    mu_km3_s2=float(mu_km3_s2),
+                    mu_km3_s2=mu,
                 )
             except ValueError:
                 continue
@@ -345,7 +369,7 @@ def generate_constrained_lambert_angle_hypotheses(
                         "slant_ranges_km": ranges,
                         "short_way": short_way,
                     },
-                    provenance={"mu_km3_s2": float(mu_km3_s2), "range_constraint": "radius_grid"},
+                    provenance={"mu_km3_s2": mu, "range_constraint": "radius_grid"},
                 )
             )
     return hypotheses
@@ -375,6 +399,27 @@ def run_angles_only_iod(
 
     numeric_backend = normalize_numeric_backend(numeric_backend, error_message="numeric_backend must be 'python' or 'rust'.")
 
+    for name, threshold in (
+        ("ambiguity_score_delta", ambiguity_score_delta),
+        ("min_arc_s", min_arc_s),
+        ("min_los_span_deg", min_los_span_deg),
+    ):
+        if not math.isfinite(float(threshold)) or float(threshold) < 0.0:
+            raise ValueError(f"{name} must be finite and non-negative.")
+    # Reject invalid controls before geometry exits or per-seed failures can
+    # misclassify a configuration error as an underconstrained observation arc.
+    for name, limit in (
+        ("max_hypotheses_to_refine", max_hypotheses_to_refine),
+        ("max_refinement_nfev", max_refinement_nfev),
+    ):
+        if isinstance(limit, bool) or not isinstance(limit, (int, np.integer)) or limit <= 0:
+            raise ValueError(f"{name} must be a positive integer.")
+    refinement_limit = int(max_hypotheses_to_refine)
+    robust_weights(np.zeros(1), loss=robust_loss, f_scale=2.0)
+    if sigma_clip_threshold is not None:
+        sigma_clip_threshold = float(sigma_clip_threshold)
+        if not math.isfinite(sigma_clip_threshold) or sigma_clip_threshold <= 0.0:
+            raise ValueError("sigma_clip_threshold must be finite and positive when provided.")
     normalized = validate_optical_angle_packet(packet)
     rows = list(normalized["observations"])
     count = len(rows)
@@ -433,9 +478,6 @@ def run_angles_only_iod(
         _write_iod_artifacts(output, report, [])
         return report
 
-    refinement_limit = int(max_hypotheses_to_refine)
-    if refinement_limit <= 0:
-        raise ValueError("max_hypotheses_to_refine must be positive.")
     ranked_seeds: list[tuple[float, IODHypothesis, dict[str, Any]]] = []
     for hypothesis in hypotheses:
         try:
@@ -482,6 +524,7 @@ def run_angles_only_iod(
                         physical["bound_earth_orbit"]
                         and physical["perigee_above_earth"]
                         and refinement["success"]
+                        and refinement["diagnostics"]["observability"]["data_full_rank"]
                     ),
                 }
             )
@@ -489,7 +532,7 @@ def run_angles_only_iod(
             method_failures.append(
                 {"method": "batch_refinement", "hypothesis_id": hypothesis.hypothesis_id, "reason": str(exc)}
             )
-    evaluated = _deduplicate_refined_hypotheses(evaluated)
+    evaluated = _deduplicate_refined_hypotheses(evaluated, common_epoch_s=float(fit_rows[0]["time_s"]))
     evaluated.sort(key=lambda item: (not bool(item["eligible"]), float(item["score"]), str(item["hypothesis_id"])))
     eligible = [item for item in evaluated if bool(item["eligible"])]
     if not eligible:
@@ -542,23 +585,18 @@ def run_angles_only_iod(
     }
     if numeric_backend == "rust":
         report["numeric_backend"] = numeric_backend
-    _write_iod_artifacts(output, report, evaluated)
+    mission_packet = None
     if selected is not None:
         state = np.asarray(selected["state_eci_km_s"], dtype=float)
         epoch_jd = float(normalized["initial_jd_utc"]) + float(selected["epoch_time_s"]) / 86400.0
-        packet_path = output / "iod_mission_input_packet.json"
-        ingest_state_vector(
+        mission_packet = ingest_state_vector(
             object_id=str(normalized["object_id"]),
             position=state[:3],
             velocity=state[3:],
             epoch_jd_utc=epoch_jd,
             source_label="oel_phase5_angles_only_iod",
-        ).write_json(packet_path)
-        report["artifacts"]["mission_input_packet"] = str(packet_path)
-        (output / "iod_report.json").write_text(
-            json.dumps(report, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
         )
+    _write_iod_artifacts(output, report, evaluated, mission_packet=mission_packet)
     return report
 
 
@@ -669,7 +707,10 @@ def _angle_residual_vector(
     residual_rows: list[np.ndarray] = []
     covariance_blocks: list[np.ndarray] = []
     native_states = None
-    if rows and normalize_numeric_backend(numeric_backend) == "rust":
+    if not rows:
+        return np.zeros(0, dtype=float)
+    native = normalize_numeric_backend(numeric_backend) == "rust"
+    if native:
         from sim.rust_estimation_backend import try_two_body_observation_states
 
         native_states = try_two_body_observation_states(
@@ -689,7 +730,10 @@ def _angle_residual_vector(
         )
         observer = np.asarray(row["observer_eci_km"], dtype=float)
         relative_position = predicted_state[:3] - observer
-        relative_positions.append(relative_position)
+        covariance_blocks.append(np.asarray(row["angular_covariance_deg2"], dtype=float))
+        if native:
+            relative_positions.append(relative_position)
+            continue
         ra_pred, dec_pred = los_to_ra_dec(relative_position)
         residual = _ra_dec_coordinate_residual_deg(
             ra_pred,
@@ -698,16 +742,16 @@ def _angle_residual_vector(
             observed_dec_deg=float(row["dec_deg"]),
         )
         residual_rows.append(residual)
-        covariance_blocks.append(np.asarray(row["angular_covariance_deg2"], dtype=float))
-    if not residual_rows:
-        return np.zeros(0, dtype=float)
-    if normalize_numeric_backend(numeric_backend) == "rust":
-        # Keep the native optical geometry path available for callers that
-        # need predicted angles as well.  The residual still uses the same
-        # wrapped Python contract before whitening.
+    if native:
+        # Project each direction once, then use the same wrapped coordinate
+        # convention as the scalar reference before whitening.
         from sim.rust_estimation_backend import measurement_whiten_variable_rows, optical_radec_predictions
 
-        predictions = optical_radec_predictions(np.asarray(relative_positions, dtype=float))
+        positions = np.asarray(relative_positions, dtype=float)
+        norms = np.linalg.norm(positions, axis=1)
+        if not np.isfinite(norms).all() or np.any(norms <= 0.0):
+            raise ValueError("Line-of-sight vector must be finite and nonzero.")
+        predictions = optical_radec_predictions(positions)
         native_rows = [
             _ra_dec_coordinate_residual_deg(
                 float(predictions[index, 0]),
@@ -823,9 +867,9 @@ def _physical_state_diagnostics(state: np.ndarray, *, mu_km3_s2: float) -> dict[
         "radius_km": rnorm,
         "speed_km_s": vnorm,
         "specific_energy_km2_s2": energy,
-        "semi_major_axis_km": semi_major,
+        "semi_major_axis_km": semi_major if math.isfinite(semi_major) else None,
         "eccentricity": eccentricity,
-        "perigee_radius_km": perigee,
+        "perigee_radius_km": perigee if math.isfinite(perigee) else None,
         "bound_earth_orbit": bool(energy < 0.0 and eccentricity < 1.0),
         "perigee_above_earth": bool(np.isfinite(perigee) and perigee > EARTH_RADIUS_KM),
     }
@@ -874,9 +918,8 @@ def _propagate_state(state: Sequence[float], dt_s: float, *, mu_km3_s2: float, m
     return x
 
 
-def _positive_range_for_radius(observer: np.ndarray, los: np.ndarray, radius_km: float) -> float | None:
-    lhat = los / np.linalg.norm(los)
-    projection = float(np.dot(observer, lhat))
+def _positive_range_for_radius(observer: np.ndarray, unit_los: np.ndarray, radius_km: float) -> float | None:
+    projection = float(np.dot(observer, unit_los))
     discriminant = projection * projection - (float(np.dot(observer, observer)) - radius_km * radius_km)
     if discriminant < 0.0:
         return None
@@ -923,51 +966,45 @@ def _deduplicate_hypotheses(hypotheses: Sequence[IODHypothesis]) -> list[IODHypo
     kept: list[IODHypothesis] = []
     for item in hypotheses:
         state = np.asarray(item.state_eci_km_s, dtype=float)
-        if any(np.linalg.norm(state - np.asarray(other.state_eci_km_s, dtype=float)) < 1.0e-4 for other in kept):
+        if any(
+            item.epoch_time_s == other.epoch_time_s
+            and np.linalg.norm(state - np.asarray(other.state_eci_km_s, dtype=float)) < 1.0e-4
+            for other in kept
+        ):
             continue
         kept.append(item)
     return kept
 
 
-def _deduplicate_refined_hypotheses(hypotheses: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Keep one representative for each converged orbit basin."""
+def _deduplicate_refined_hypotheses(
+    hypotheses: Sequence[dict[str, Any]], *, common_epoch_s: float,
+) -> list[dict[str, Any]]:
+    """Compare basins at the first fit epoch, independent of the packet time origin."""
 
     kept: list[dict[str, Any]] = []
-    ordered = sorted(hypotheses, key=lambda value: (float(value["score"]), str(value["hypothesis_id"])))
+    states: list[np.ndarray] = []
+    ordered = sorted(
+        hypotheses, key=lambda value: (not value["eligible"], float(value["score"]), str(value["hypothesis_id"]))
+    )
     for item in ordered:
         state = _propagate_state(
             item["state_eci_km_s"],
-            -float(item["epoch_time_s"]),
+            common_epoch_s - float(item["epoch_time_s"]),
             mu_km3_s2=EARTH_MU_KM3_S2,
         )
         duplicate = next(
             (
                 other
-                for other in kept
-                if np.linalg.norm(
-                    state[:3]
-                    - _propagate_state(
-                        other["state_eci_km_s"],
-                        -float(other["epoch_time_s"]),
-                        mu_km3_s2=EARTH_MU_KM3_S2,
-                    )[:3]
-                )
-                < 1.0
-                and np.linalg.norm(
-                    state[3:]
-                    - _propagate_state(
-                        other["state_eci_km_s"],
-                        -float(other["epoch_time_s"]),
-                        mu_km3_s2=EARTH_MU_KM3_S2,
-                    )[3:]
-                )
-                < 1.0e-3
+                for other, previous in zip(kept, states, strict=True)
+                if np.linalg.norm(state[:3] - previous[:3]) < 1.0
+                and np.linalg.norm(state[3:] - previous[3:]) < 1.0e-3
             ),
             None,
         )
         if duplicate is None:
             item["converged_seed_ids"] = [item["seed_hypothesis_id"]]
             kept.append(item)
+            states.append(state)
         else:
             duplicate.setdefault("converged_seed_ids", []).append(item["seed_hypothesis_id"])
     return kept
@@ -1033,15 +1070,85 @@ def _insufficient_report(
     return report
 
 
-def _write_iod_artifacts(output: Path, report: dict[str, Any], hypotheses: Sequence[Mapping[str, Any]]) -> None:
+def _check_previous_packet(report_path: Path) -> bool:
+    """Keep a previous solution from appearing beside a new non-unique result."""
+    packet = report_path.with_name("iod_mission_input_packet.json")
+    if not packet.is_symlink() and not packet.exists():
+        return False
+    conflict = FileExistsError(f"Cannot verify previous IOD output {packet}. Use a fresh output directory.")
+    if packet.is_symlink() or not packet.is_file() or report_path.is_symlink() or not report_path.is_file():
+        raise conflict
+    try:
+        previous = json.loads(report_path.read_text(encoding="utf-8"))
+    except ValueError as exc:
+        raise conflict from exc
+    if not (
+        isinstance(previous, dict)
+        and previous.get("kind") == "oel.initial_orbit_determination_result"
+        and previous.get("status") == "unique_solution"
+        and isinstance(previous.get("artifacts"), dict)
+        and previous["artifacts"].get("mission_input_packet") == str(packet)
+        and previous.get("mission_input_packet_sha256") == sha256_file(packet)
+    ):
+        raise conflict
+    return True
+
+
+def _write_iod_artifacts(
+    output: Path,
+    report: dict[str, Any],
+    hypotheses: Sequence[Mapping[str, Any]],
+    *,
+    mission_packet: MissionInputPacket | None = None,
+) -> None:
     report_path = output / "iod_report.json"
+    packet_path = output / "iod_mission_input_packet.json"
     csv_path = output / "iod_hypotheses.csv"
     review_path = output / "review/run.sqlite"
     report.setdefault("artifacts", {})
     report["artifacts"].update(
         {"report_json": str(report_path), "hypotheses_csv": str(csv_path), "review_sqlite": str(review_path)}
     )
-    report_path.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    with tempfile.TemporaryDirectory(dir=output, prefix=".iod-") as staging:
+        stage = Path(staging)
+        files = [csv_path]
+        if mission_packet is not None:
+            staged_packet = mission_packet.write_json(stage / packet_path.name)
+            report["artifacts"]["mission_input_packet"] = str(packet_path)
+            report["mission_input_packet_sha256"] = sha256_file(staged_packet)
+            files.append(packet_path)
+        (stage / report_path.name).write_text(json.dumps(report, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        files.append(report_path)
+        _write_iod_csv(stage / csv_path.name, hypotheses)
+
+        review_path.parent.mkdir(parents=True, exist_ok=True)
+        # Keep the existing review store and its other tables. Hold its IOD
+        # changes in a transaction while publishing the staged files.
+        with ExitStack() as rollback, closing(sqlite3.connect(review_path)) as connection:
+            with connection:
+                _update_iod_review(connection, hypotheses)
+                previous_packet = _check_previous_packet(report_path)
+                for target in files:
+                    if target.is_symlink():
+                        raise FileExistsError(f"Cannot replace linked IOD artifact {target}")
+                    if target.exists():
+                        if not os.access(target, os.W_OK):
+                            raise PermissionError(f"Cannot replace read-only IOD artifact {target}")
+                        backup = stage / (target.name + ".previous")
+                        shutil.copy2(target, backup)
+                        shutil.copymode(target, stage / target.name)
+                        (stage / target.name).replace(target)
+                        rollback.callback(backup.replace, target)
+                    else:
+                        (stage / target.name).replace(target)
+                        rollback.callback(target.unlink, missing_ok=True)
+                if previous_packet and mission_packet is None:
+                    retired = packet_path.replace(stage / packet_path.name)
+                    rollback.callback(retired.replace, packet_path)
+            rollback.pop_all()
+
+
+def _write_iod_csv(csv_path: Path, hypotheses: Sequence[Mapping[str, Any]]) -> None:
     fields = [
         "hypothesis_id",
         "method",
@@ -1068,30 +1175,32 @@ def _write_iod_artifacts(output: Path, report: dict[str, Any], hypotheses: Seque
                     "eccentricity": dict(item.get("physical_diagnostics", {})).get("eccentricity"),
                 }
             )
-    review_path.parent.mkdir(parents=True, exist_ok=True)
-    with sqlite3.connect(review_path) as connection:
-        connection.executescript(
-            """
-            DROP TABLE IF EXISTS iod_hypotheses;
-            CREATE TABLE iod_hypotheses (
-                hypothesis_id TEXT, method TEXT, eligible INTEGER, score REAL,
-                fit_angular_rms_arcsec REAL, holdout_angular_rms_arcsec REAL,
-                perigee_radius_km REAL, eccentricity REAL, state_json TEXT
-            );
-            """
+
+
+def _update_iod_review(connection: sqlite3.Connection, hypotheses: Sequence[Mapping[str, Any]]) -> None:
+    connection.executescript(
+        """
+        BEGIN;
+        DROP TABLE IF EXISTS iod_hypotheses;
+        CREATE TABLE iod_hypotheses (
+            hypothesis_id TEXT, method TEXT, eligible INTEGER, score REAL,
+            fit_angular_rms_arcsec REAL, holdout_angular_rms_arcsec REAL,
+            perigee_radius_km REAL, eccentricity REAL, state_json TEXT
+        );
+        """
+    )
+    for item in hypotheses:
+        connection.execute(
+            "INSERT INTO iod_hypotheses VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                str(item.get("hypothesis_id")),
+                str(item.get("method")),
+                int(bool(item.get("eligible"))),
+                float(item.get("score", math.nan)),
+                float(dict(item.get("fit_metrics", {})).get("angular_rms_arcsec", math.nan)),
+                float(dict(item.get("holdout_metrics", {})).get("angular_rms_arcsec", math.nan)),
+                dict(item.get("physical_diagnostics", {})).get("perigee_radius_km"),
+                float(dict(item.get("physical_diagnostics", {})).get("eccentricity", math.nan)),
+                json.dumps(item.get("state_eci_km_s")),
+            ),
         )
-        for item in hypotheses:
-            connection.execute(
-                "INSERT INTO iod_hypotheses VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    str(item.get("hypothesis_id")),
-                    str(item.get("method")),
-                    int(bool(item.get("eligible"))),
-                    float(item.get("score", math.nan)),
-                    float(dict(item.get("fit_metrics", {})).get("angular_rms_arcsec", math.nan)),
-                    float(dict(item.get("holdout_metrics", {})).get("angular_rms_arcsec", math.nan)),
-                    float(dict(item.get("physical_diagnostics", {})).get("perigee_radius_km", math.nan)),
-                    float(dict(item.get("physical_diagnostics", {})).get("eccentricity", math.nan)),
-                    json.dumps(item.get("state_eci_km_s")),
-                ),
-            )

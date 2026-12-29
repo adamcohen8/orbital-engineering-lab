@@ -96,6 +96,161 @@ def test_relative_sensor_releases_when_target_is_no_longer_available() -> None:
     np.testing.assert_array_equal(release.vector, [3.0])
 
 
+@pytest.mark.parametrize("relative", [False, True])
+def test_millisecond_latency_on_independently_rounded_long_clock_ticks(relative: bool) -> None:
+    noise = SensorNoiseConfig(sigma=np.zeros(1), latency_s=0.001)
+    rng = np.random.default_rng(1)
+    sensor = RelativeSensor("target", "range", noise, rng) if relative else OwnStateSensor(noise, rng)
+    env = {"world_truth": {"target": _truth(position=np.array([7003.0, 0.0, 0.0]))}}
+    sample, due = 86400.001, 86400.002
+    early = float(np.nextafter(due, sample))
+    assert sensor.measure(_truth(t_s=sample), env, sample) is None
+    assert sensor.measure(_truth(t_s=early), env, early) is None
+    delivered = sensor.measure(_truth(t_s=due), env, due)
+    assert delivered is not None and delivered.t_s == sample
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_delayed_sensor_matches_first_ready_scan(relative: bool) -> None:
+    def make_sensor():
+        noise = SensorNoiseConfig(sigma=np.array([1e-3]), latency_s=0.2)
+        rng = np.random.default_rng(37)
+        return RelativeSensor("target", "range_rate", noise, rng) if relative else OwnStateSensor(noise, rng)
+
+    sensor, reference = make_sensor(), make_sensor()
+
+    class UntrackedList(list):
+        pass
+
+    reference._latency_queue = UntrackedList()
+    observer = _truth()
+    env = {"world_truth": {"target": _truth(position=[7003, 0, 0])}}
+
+    def compare(t_s: float, latency_s: float, dropout: float = 0.0) -> None:
+        for model in (sensor, reference):
+            model.noise.latency_s = latency_s
+            model.noise.dropout_prob = dropout
+        actual = sensor.measure(observer, env, t_s)
+        expected = reference.measure(observer, env, t_s)
+        if expected is None:
+            assert actual is None
+        else:
+            assert actual is not None and actual.t_s == expected.t_s
+            assert actual.vector.tobytes() == expected.vector.tobytes()
+
+    for i in range(180):
+        compare(0.9 + i / 100, 0.2, 0.25)
+    for _ in range(25):
+        compare(3.0, 0.2, 1.0)
+    assert not sensor._latency_queue
+    # Newer samples with a shorter latency, or earlier timestamps on a
+    # rewound clock, may be delivered before the original head.
+    for t_s, delay in [(4.0, 3.0), (4.1, 0.1), (4.2, 0.0), (4.3, 3.0)]:
+        compare(t_s, delay)
+    for _ in range(5):
+        compare(8.0, 3.0, 1.0)
+    for t_s in (9.0, 8.0, 8.2):
+        compare(t_s, 0.2)
+    for _ in range(3):
+        compare(10.0, 0.2, 1.0)
+    assert not sensor._latency_queue and not reference._latency_queue
+    assert sensor.rng.bit_generator.state == reference.rng.bit_generator.state
+
+
+@pytest.mark.parametrize("drop", [False, True])
+def test_delayed_sensor_releases_cached_references_after_shared_queue_drains(drop):
+    import copy
+    import weakref
+
+    sensor = OwnStateSensor(SensorNoiseConfig(np.zeros(6), latency_s=1.0), np.random.default_rng(1))
+    for i in range(4):
+        assert sensor.measure(_truth(), {}, i / 10) is None
+    vector = weakref.ref(sensor._latency_queue[0][2])
+    other = copy.copy(sensor)
+    other.noise.dropout_prob = 1.0
+    for _ in range(4):
+        assert other.measure(_truth(), {}, 4.0) is not None
+    assert not sensor._latency_queue
+    sensor.noise.dropout_prob = float(drop)
+    sensor.noise.latency_s = 0.0
+    sensor.measure(_truth(), {}, 5.0)
+    assert vector() is None
+
+
+def test_delayed_queue_skips_repeated_cadence_checks_and_handles_replacement(monkeypatch) -> None:
+    from sim.sensors import models
+
+    sensor = OwnStateSensor(SensorNoiseConfig(np.zeros(6), latency_s=10.0), np.random.default_rng(1))
+    due = models._cadence_due
+    checks = 0
+
+    def count_check(*args):
+        nonlocal checks
+        checks += 1
+        return due(*args)
+
+    monkeypatch.setattr(models, "_cadence_due", count_check)
+    for i in range(100):
+        assert sensor.measure(_truth(), {}, i / 100) is None
+    assert checks == 100
+
+    sensor._latency_queue[50] = (0.1, 0.5, np.zeros(6))
+    released = sensor.measure(_truth(), {}, 1.0)
+    assert released is not None and released.t_s == 0.5
+    with pytest.raises(ValueError, match="sensor time_s must be finite"):
+        sensor.measure(_truth(), {}, float("nan"))
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_delayed_sensor_preserves_plain_list_state_and_copies(relative: bool) -> None:
+    import copy
+    import dataclasses
+    import pickle
+
+    noise = SensorNoiseConfig(sigma=np.array([1e-4]), latency_s=0.5)
+    rng = np.random.default_rng(2026)
+    sensor = RelativeSensor("target", "range", noise, rng) if relative else OwnStateSensor(noise, rng)
+    observer = _truth()
+    env = {"world_truth": {"target": _truth(position=[7003, 0, 0])}}
+    for t_s in (0.0, 0.1, 0.2):
+        assert sensor.measure(observer, env, t_s) is None
+    assert type(sensor._latency_queue) is list
+    state = dataclasses.asdict(sensor)
+    assert type(state["_latency_queue"]) is list
+    assert "_ordered_samples" not in state and "_ordered_samples" not in repr(sensor)
+    assert f"_latency_queue={sensor._latency_queue!r}" in repr(sensor)
+    shared = copy.copy(sensor)
+    assert shared._latency_queue is sensor._latency_queue
+    for protocol in range(pickle.HIGHEST_PROTOCOL + 1):
+        assert pickle.dumps(sensor, protocol) == pickle.dumps(shared, protocol)
+    for restored in (copy.deepcopy(sensor), pickle.loads(pickle.dumps(sensor))):
+        assert restored._latency_queue is not sensor._latency_queue
+        assert type(restored._latency_queue) is list
+        assert "_ordered_samples" not in vars(restored)
+        assert restored.measure(observer, env, 0.3) is None
+        restored._latency_queue.reverse()
+        delivered = restored.measure(observer, env, 0.55)
+        assert delivered is not None and delivered.t_s == 0.0
+    list.__setitem__(shared._latency_queue, 1, (0.1, 0.1, np.zeros(6)))
+    delivered = sensor.measure(observer, env, 0.3)
+    assert delivered is not None and delivered.t_s == 0.1
+
+
+def test_delayed_sensor_rechecks_edited_queue_in_original_order() -> None:
+    sensor = OwnStateSensor(SensorNoiseConfig(np.zeros(6), latency_s=5.0), np.random.default_rng(8))
+    for time_s in (0.0, 0.1, 0.2):
+        assert sensor.measure(_truth(), {}, time_s) is None
+    queue = sensor._latency_queue
+    # Changing the vector alone must not invoke NumPy array equality.
+    queue[1] = (5.0, 0.1, np.ones(6))
+    assert sensor.measure(_truth(), {}, 0.3) is None
+    queue[1:3] = [(0.0, 0.1, np.ones(6)), (1.0,)]
+    released = sensor.measure(_truth(), {}, 0.4)
+    assert released is not None and released.t_s == 0.1
+    with pytest.raises(ValueError, match="not enough values to unpack"):
+        sensor.measure(_truth(), {}, 0.5)
+
+
 def test_composite_acquires_all_delayed_channels_on_same_clock() -> None:
     noise = SensorNoiseConfig(sigma=np.zeros(1), latency_s=2.0)
     sensor = CompositeSensorModel([
@@ -282,6 +437,23 @@ def test_access_model_preserves_near_zenith_ground_mask() -> None:
     assert access.evaluate(np.zeros(3), target_eci, 0.0) == (False, "ground_elevation")
 
 
+def test_joint_sensor_seeded_error_is_independent_of_attitude_representation() -> None:
+    def sample(quaternion: list[float]) -> np.ndarray:
+        truth = _truth()
+        truth.attitude_quat_bn = np.asarray(quaternion)
+        measurement = JointStateSensor(rng=np.random.default_rng(3)).measure(truth, {}, 0.0)
+        assert measurement is not None
+        return measurement.vector[6:10]
+
+    identity = sample([1.0, 0.0, 0.0, 0.0])
+    antipode = sample([-1.0, 0.0, 0.0, 0.0])
+    half_turn = sample([0.0, 1.0, 0.0, 0.0])
+    np.testing.assert_allclose(antipode, -identity, atol=1e-14)
+    # At a half turn about X the X error appears in the scalar component.
+    assert abs(identity[1]) > 1e-8
+    assert half_turn[0] == pytest.approx(-identity[1], abs=1e-14)
+
+
 def test_joint_state_sensor_zero_noise_preserves_normalized_attitude_and_cadence() -> None:
     truth = _truth()
     sensor = JointStateSensor(
@@ -319,6 +491,27 @@ def test_noisy_own_state_sensor_noise_statistics_are_centered() -> None:
     assert np.all(np.std(errors[:, 3:], axis=0) > 0.0005)
 
 
+def test_knowledge_duplicate_ids_sorted_once_before_rng_and_estimator_setup() -> None:
+    configs = [
+        TrackedObjectConfig(target_id=name, estimator="invalid")
+        for name in ("z", "observer", "a", "z", "a", "observer", "a", "unique")
+    ]
+    rng = np.random.default_rng(5)
+    initial_state = rng.bit_generator.state
+    with pytest.raises(ValueError) as err:
+        ObjectKnowledgeBase("observer", configs, dt_s=1.0, rng=rng)
+    assert str(err.value) == "tracked object target_id values must be unique; duplicates: a, z."
+    assert rng.bit_generator.state == initial_state
+
+
+def test_knowledge_excludes_repeated_self_and_retains_track_insertion_order() -> None:
+    configs = [TrackedObjectConfig(name) for name in ("observer", "z", "observer", "a")]
+    knowledge = ObjectKnowledgeBase("observer", configs, dt_s=1.0, rng=np.random.default_rng(5))
+    assert knowledge.target_ids() == ["a", "z"]
+    beliefs = knowledge.update(_truth(), {"a": _truth(), "z": _truth()}, 0.0)
+    assert list(beliefs) == ["z", "a"]
+
+
 def test_object_knowledge_base_exposes_raw_state_measurement_snapshot() -> None:
     observer = _truth(position=np.array([7000.0, 0.0, 0.0]), velocity=np.array([0.0, 7.5, 0.0]))
     target = _truth(position=np.array([7001.0, 2.0, 3.0]), velocity=np.array([0.01, 7.49, -0.02]))
@@ -350,6 +543,19 @@ def test_object_knowledge_base_exposes_raw_state_measurement_snapshot() -> None:
     assert "target" in beliefs
     assert "target" in measurements
     assert np.allclose(measurements["target"], target_state)
+
+
+def test_missing_target_does_not_republish_raw_measurement() -> None:
+    knowledge = ObjectKnowledgeBase(
+        "chaser", [TrackedObjectConfig("target")], dt_s=1.0, rng=np.random.default_rng(5)
+    )
+    target = _truth(position=np.array([7001.0, 0.0, 0.0]))
+    first = knowledge.update(_truth(), {"target": target}, 0.0)["target"]
+    assert "target" in knowledge.measurement_snapshot()
+
+    knowledge.update(_truth(t_s=1.0), {}, 1.0)
+    assert knowledge.measurement_snapshot() == {}
+    np.testing.assert_array_equal(knowledge.snapshot()["target"].state, first.state)
 
 
 def test_knowledge_sensor_offset_velocity_includes_body_rotation() -> None:
@@ -446,6 +652,32 @@ def test_measured_state_estimator_trusts_latest_state_measurement() -> None:
     np.testing.assert_allclose(second.state, np.hstack((target1.position_eci_km, target1.velocity_eci_km_s)))
     assert np.all(np.diag(second.covariance) > 0.0)
     assert knowledge.consistency_summary()["target"]["update_count"] == 2
+
+
+def test_measured_state_consistency_includes_held_samples() -> None:
+    knowledge = ObjectKnowledgeBase(
+        "chaser",
+        [TrackedObjectConfig(
+            "target",
+            conditions=KnowledgeConditionConfig(refresh_rate_s=2.0),
+            sensor_noise=KnowledgeNoiseConfig(pos_sigma_km=np.zeros(3), vel_sigma_km_s=np.zeros(3)),
+            estimator="measured_state",
+        )],
+        dt_s=1.0,
+        rng=np.random.default_rng(5),
+    )
+    for t in (0.0, 1.0, 2.0):
+        target = _truth(position=np.array([7001.0, 7.5 * t, 0.0]), t_s=t)
+        belief = knowledge.update(_truth(t_s=t), {"target": target}, t)["target"]
+        if t == 1.0:
+            assert belief.last_update_t_s == 0.0
+            assert belief.state[1] == 0.0
+            assert knowledge.measurement_snapshot() == {}
+
+    summary = knowledge.consistency_summary()["target"]
+    assert summary["measurement_count"] == summary["update_count"] == 2
+    assert summary["track_age_s_mean"] == pytest.approx(1.0 / 3.0)
+    assert summary["pos_error_rms_km"] == pytest.approx(7.5 / np.sqrt(3.0))
 
 
 def test_measured_state_estimator_requires_state_measurement_model() -> None:

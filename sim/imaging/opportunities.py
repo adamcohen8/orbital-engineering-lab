@@ -17,6 +17,7 @@ import numpy as np
 
 from sim.analysis.history_adapters import AnalysisHistory
 from sim.dynamics.orbit.frames import FrameContext
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
 
 from .evaluator import (
     _declared_segments,
@@ -400,7 +401,8 @@ class BroadsideRefinementBudget:
 
 
 def _broadside_intervals(context, history, frames, point, request, payload, acquisition,
-                        supported_start, supported_end, gap, sampling, tolerance, budget):
+                        supported_start, supported_end, gap, sampling, tolerance, budget,
+                        *, numeric_backend=DEFAULT_RUST):
     """Evaluate the ordinary fixed-beam predicate around each broadside crossing."""
     steering = request["pointing"]
     side = acquisition.get("look_side", payload.get("look_side", "either"))
@@ -422,7 +424,8 @@ def _broadside_intervals(context, history, frames, point, request, payload, acqu
     for center, command in commands:
         support = _centered_stripmap_support(history, frames, point, request, payload, effective_acquisition,
                                             supported_start, supported_end, gap, sampling, tolerance,
-                                            budget, center, command)
+                                            budget, center, command,
+                                            numeric_backend=numeric_backend)
         if support is not None:
             yield center, command, support
 
@@ -442,6 +445,7 @@ def _independent_target_intervals(
     tolerance,
     required_duration=0.0,
     requested_epoch=None,
+    numeric_backend=DEFAULT_RUST,
 ):
     """Find support while independently pointing at one Earth point."""
     pointing_policy = request.get("pointing")
@@ -510,13 +514,20 @@ def _independent_target_intervals(
         discovery_cadence_s=sampling["discovery_cadence_s"],
         sample_times_s=sample_times,
         time_bounds_s=(search_start, search_end),
+        numeric_backend=numeric_backend,
     )
     return envelope_pointing, envelope_intervals, make_predicate
 
 
-def _pushbroom_window_command(history, frames, point, center, start, end, make_predicate, gap, sampling, tolerance):
+def _pushbroom_window_command(
+    history, frames, point, center, start, end, make_predicate, gap, sampling, tolerance,
+    *, numeric_backend=DEFAULT_RUST,
+):
     """Hold a local look through this candidate line and check its physical FOV."""
-    geometry = evaluate_point_geometry(history, frames, point, center, ImagingPointing.nadir())
+    geometry = evaluate_point_geometry(
+        history, frames, point, center, ImagingPointing.nadir(),
+        numeric_backend=numeric_backend,
+    )
     ray = geometry.pointing.local_nadir_sensor_from_ecef @ geometry.line_of_sight_ecef
     command = {
         "mode": "fixed_off_nadir",
@@ -532,6 +543,7 @@ def _pushbroom_window_command(history, frames, point, center, start, end, make_p
         transition_tolerance_s=tolerance, maximum_sample_gap_s=gap,
         discovery_cadence_s=sampling["discovery_cadence_s"],
         sample_times_s=samples, time_bounds_s=(start, end),
+        numeric_backend=numeric_backend,
     )
     if any(i.start_s <= start + _EPS and i.end_s >= end - _EPS for i in intervals):
         return command
@@ -540,7 +552,7 @@ def _pushbroom_window_command(history, frames, point, center, start, end, make_p
 
 def _centered_stripmap_support(history, frames, point, request, payload, acquisition,
                               supported_start, supported_end, gap, sampling, tolerance,
-                              budget, center, command):
+                              budget, center, command, *, numeric_backend=DEFAULT_RUST):
     pointing = _pointing(command, point)
     beam_predicate = _predicate(history, frames, point, request, payload, "stripmap", pointing,
                            {**acquisition, "payload": payload}, gap)
@@ -550,7 +562,12 @@ def _centered_stripmap_support(history, frames, point, request, payload, acquisi
         return beam_predicate(geometry)
 
     def supported(t):
-        return predicate(evaluate_point_geometry(history, frames, point, t, pointing))
+        return predicate(
+            evaluate_point_geometry(
+                history, frames, point, t, pointing,
+                numeric_backend=numeric_backend,
+            )
+        )
 
     if not supported(center):
         return None
@@ -587,6 +604,7 @@ def _centered_stripmap_support(history, frames, point, request, payload, acquisi
         time_bounds_s=(left, right), maximum_sample_gap_s=gap,
         discovery_cadence_s=sampling["discovery_cadence_s"],
         transition_tolerance_s=tolerance, minimum_duration_s=sampling["minimum_duration_s"] or 0.,
+        numeric_backend=numeric_backend,
     )
     for interval in intervals:
         if interval.start_s <= center <= interval.end_s and interval.duration_s > 0.:
@@ -609,6 +627,7 @@ def search_opportunities(
     _broadside_context=None,
     _refinement_budget=None,
     _target_discovery_index=None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> OpportunitySearchResult:
     """Search free-start collection windows over a completed history.
 
@@ -621,6 +640,7 @@ def search_opportunities(
         raise TypeError("history and frame_context must be canonical OEL objects.")
     if not isinstance(request, Mapping):
         raise TypeError("request must be a mapping.")
+    numeric_backend = normalize_numeric_backend(request.get("numeric_backend", numeric_backend))
     if max_candidates <= 0 or max_windows_per_interval <= 0:
         raise ValueError("opportunity budgets must be positive.")
     earth_point = _point(point)
@@ -757,6 +777,7 @@ def search_opportunities(
                     for center, command, support in _broadside_intervals(
                         _broadside_context, history, frame_context, earth_point, request, effective_payload,
                         acquisition, lo, hi, gap, sampling, tolerance, _refinement_budget,
+                        numeric_backend=numeric_backend,
                     ):
                         interval_index = len(interval_rows)
                         interval_rows.append({**asdict(support), "acquisition_id": acquisition_id,
@@ -814,6 +835,7 @@ def search_opportunities(
                         tolerance,
                         required_duration=required,
                         requested_epoch=requested_epoch,
+                        numeric_backend=numeric_backend,
                     )
                     for interval in target_intervals:
                         interval_index = interval_counter
@@ -848,6 +870,7 @@ def search_opportunities(
                                 command = _pushbroom_window_command(
                                     history, frame_context, earth_point, center, center - exposure / 2,
                                     center + exposure / 2, make_predicate, gap, sampling, tolerance,
+                                    numeric_backend=numeric_backend,
                                 )
                                 if command is None:
                                     continue
@@ -907,6 +930,7 @@ def search_opportunities(
                     transition_tolerance_s=tolerance, maximum_sample_gap_s=gap,
                     discovery_cadence_s=sampling["discovery_cadence_s"],
                     time_bounds_s=(supported_start, supported_end),
+                    numeric_backend=numeric_backend,
                 )
                 for interval in intervals:
                     interval_index = interval_counter
@@ -987,6 +1011,7 @@ def search_opportunities(
                 else "evaluator_predicate_continuous_support_then_sliding_windows"
             ),
             "opportunity_epoch_s": requested_epoch,
+            "numeric_backend": numeric_backend,
             "searched_window_count": len(searched_bounds),
             "declared_segments": declared_segments_used,
             "candidate_spacing_upper_bound_s": cadence,

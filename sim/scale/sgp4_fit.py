@@ -8,11 +8,12 @@ import numpy as np
 
 from sim.dynamics.orbit.elements import rv_to_coe_eci
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
+from sim.dynamics.orbit.ogp import ogp_propagate_teme_batch_rust
 from sim.dynamics.orbit.sgp4 import sgp4_propagate_teme, sgp4_unsupported_reason
 from sim.dynamics.orbit.tle import TLEElements
 from sim.estimation.batch_least_squares import solve_batch_least_squares
 from sim.estimation.parameters import EstimatedParameter, ParameterSet
-from sim.estimation.sgp4_od import _near_earth_bounds
+from sim.estimation.sgp4_od import _near_earth_bounds, _periodic_angle
 
 
 def fit_state_to_sgp4_mean_elements(
@@ -21,6 +22,7 @@ def fit_state_to_sgp4_mean_elements(
     velocity_teme_km_s: np.ndarray,
     epoch_jd_utc: float,
     template_elements: TLEElements,
+    propagation_backend: str = "rust",
     arc_duration_s: float = 1800.0,
     step_s: float = 120.0,
     position_sigma_km: float = 0.001,
@@ -49,14 +51,16 @@ def fit_state_to_sgp4_mean_elements(
     unsupported = sgp4_unsupported_reason(seed_elements)
     if unsupported:
         raise ValueError(unsupported)
+    if propagation_backend not in {"rust", "scalar"}:
+        raise ValueError("SGP4 trial fitting requires rust or scalar propagation.")
     seed_vector = _element_vector(seed_elements)
     parameters = ParameterSet(
         [
             EstimatedParameter("inclination_deg", seed_vector[0], scale=1.0, lower=0.0, upper=180.0),
-            EstimatedParameter("raan_deg", seed_vector[1], scale=1.0, lower=0.0, upper=360.0),
+            _periodic_angle("raan_deg", seed_vector[1]),
             EstimatedParameter("eccentricity", seed_vector[2], scale=0.01, lower=1.0e-8, upper=0.999),
-            EstimatedParameter("argp_deg", seed_vector[3], scale=1.0, lower=0.0, upper=360.0),
-            EstimatedParameter("mean_anomaly_deg", seed_vector[4], scale=1.0, lower=0.0, upper=360.0),
+            _periodic_angle("argp_deg", seed_vector[3]),
+            _periodic_angle("mean_anomaly_deg", seed_vector[4]),
             EstimatedParameter(
                 "mean_motion_rev_per_day",
                 seed_vector[5],
@@ -70,7 +74,7 @@ def fit_state_to_sgp4_mean_elements(
     def residual(vector: np.ndarray) -> np.ndarray:
         elements = _elements_from_vector(seed_elements, vector)
         try:
-            pos_err, vel_err = _state_errors(elements, times_s, epoch, truth_pos, truth_vel)
+            pos_err, vel_err = _state_errors(elements, times_s, epoch, truth_pos, truth_vel, propagation_backend)
         except ValueError:
             return np.full(times_s.size * 6, 1.0e9, dtype=float)
         return np.hstack(
@@ -80,7 +84,7 @@ def fit_state_to_sgp4_mean_elements(
             )
         ).reshape(-1)
 
-    seed_pos_err, seed_vel_err = _state_errors(seed_elements, times_s, epoch, truth_pos, truth_vel)
+    seed_pos_err, seed_vel_err = _state_errors(seed_elements, times_s, epoch, truth_pos, truth_vel, propagation_backend)
     solve = solve_batch_least_squares(
         parameters,
         residual,
@@ -91,7 +95,7 @@ def fit_state_to_sgp4_mean_elements(
     )
     estimated_vector = np.array(solve.x_native, dtype=float)
     estimated_elements = _elements_from_vector(seed_elements, estimated_vector)
-    final_pos_err, final_vel_err = _state_errors(estimated_elements, times_s, epoch, truth_pos, truth_vel)
+    final_pos_err, final_vel_err = _state_errors(estimated_elements, times_s, epoch, truth_pos, truth_vel, propagation_backend)
     initial_metrics = _state_error_metrics(seed_pos_err, seed_vel_err)
     final_metrics = _state_error_metrics(final_pos_err, final_vel_err)
     accepted_by_residual_gate = _fit_residual_gate_passed(
@@ -196,7 +200,17 @@ def _state_errors(
     epoch_jd_utc: float,
     truth_pos_km: np.ndarray,
     truth_vel_km_s: np.ndarray,
+    backend: str,
 ) -> tuple[np.ndarray, np.ndarray]:
+    if backend == "rust":
+        unsupported = sgp4_unsupported_reason(elements)
+        if unsupported:
+            raise ValueError(unsupported)
+        minutes = ((epoch_jd_utc + times_s / 86400.0) - elements.epoch_jd_utc) * 1440.0
+        batch = ogp_propagate_teme_batch_rust([elements], minutes, workers=1)
+        if not batch.success.all():
+            raise ValueError(str(batch.errors[~batch.success][0]))
+        return batch.position_teme_km[0] - truth_pos_km, batch.velocity_teme_km_s[0] - truth_vel_km_s
     pos_err = []
     vel_err = []
     for t_s, truth_pos, truth_vel in zip(times_s, truth_pos_km, truth_vel_km_s, strict=True):
@@ -248,13 +262,9 @@ def _rk4_two_body_step(r: np.ndarray, v: np.ndarray, dt_s: float) -> tuple[np.nd
 
 
 def _fit_times(duration_s: float, step_s: float) -> np.ndarray:
-    duration = max(float(duration_s), 0.0)
-    step = max(float(step_s), 1.0)
-    count = int(math.floor(duration / step)) + 1
-    times = np.arange(count, dtype=float) * step
-    if times[-1] < duration - 1.0e-9:
-        times = np.append(times, duration)
-    return times
+    from sim.scale.windows import campaign_time_grid
+
+    return campaign_time_grid(duration_s=duration_s, step_s=step_s)
 
 
 def _true_to_mean_anomaly_deg(true_anomaly_deg: float, eccentricity: float) -> float:

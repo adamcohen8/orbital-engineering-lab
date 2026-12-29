@@ -118,6 +118,63 @@ def test_query_validation_accepts_fractional_cadence_dwell_roundoff_only(backend
         validate_global_coverage_product(result)
 
 
+def test_query_batches_keep_sparse_order_and_boundary_evidence() -> None:
+    source = _synthetic_global_result()
+    times = np.cumsum(np.linspace(0.01, 0.19, 49))
+    mask = np.zeros((times.size, healpix_npix(5)), dtype=bool)
+    mask[::2, 3] = True
+    mask[:, 4] = True
+    mask[1::2, 5] = True
+    mask[::2, 6] = True
+    mask[-1, 8] = True
+    metrics = summarize_sampled_coverage_mask(mask, times)
+    counts = np.count_nonzero(mask, axis=1)
+    sparse = metrics.intervals
+    # Query validation accepts unsigned, non-native-width sparse vectors.
+    sparse = replace(
+        sparse,
+        interval_offset=sparse.interval_offset.astype(np.uint32),
+        cell_index=sparse.cell_index.astype(np.uint32),
+        start_sample_index=sparse.start_sample_index.astype(np.uint32),
+        end_sample_index_exclusive=sparse.end_sample_index_exclusive.astype(np.uint32),
+    )
+    result = replace(
+        source, times_s=times, cell_metrics=replace(metrics, intervals=sparse),
+        covered_cell_count=counts, instantaneous_covered_fraction=counts / mask.shape[1],
+        summary=dict(source.summary, sample_count=times.size, horizon_start_s=times[0], horizon_end_s=times[-1]),
+    )
+    cells = (3, 5, 6, 7, 8)
+    region = evaluate_coverage_queries(result, region_masks=[_region("subset", cells)]).regions[0]
+    expected = summarize_sampled_coverage_mask(mask[:, cells], times, cell_indices=np.asarray(cells))
+    for field in ("cell_index", "interval_offset", "start_sample_index", "end_sample_index_exclusive"):
+        actual = getattr(region.cell_metrics.intervals, field)
+        assert actual.dtype == np.dtype("<i8")
+        np.testing.assert_array_equal(actual, getattr(expected.intervals, field))
+        assert not np.shares_memory(actual, getattr(sparse, field))
+    np.testing.assert_array_equal(region.covered_cell_count, np.count_nonzero(mask[:, cells], axis=1))
+    np.testing.assert_array_equal(region.cell_metrics.dwell_s, expected.dwell_s)
+    metrics.max_complete_revisit_gap_s[6] += 1.0e-6
+    with pytest.raises(ValueError, match="max_complete_revisit_gap_s"):
+        validate_global_coverage_product(result)
+    # Within-cell touching remains invalid and is checked before derived metrics.
+    sparse.start_sample_index[1] = sparse.end_sample_index_exclusive[0]
+    with pytest.raises(ValueError, match="disjoint and maximal"):
+        validate_global_coverage_product(result)
+
+
+def test_query_with_no_covered_cells_has_empty_sparse_arrays() -> None:
+    source = _synthetic_global_result()
+    mask = np.zeros((source.times_s.size, healpix_npix(5)), dtype=bool)
+    result = replace(
+        source, cell_metrics=summarize_sampled_coverage_mask(mask, source.times_s),
+        covered_cell_count=np.zeros(mask.shape[0], dtype=np.int64),
+        instantaneous_covered_fraction=np.zeros(mask.shape[0]),
+    )
+    region = evaluate_coverage_queries(result, region_masks=[_region("empty", (1, 3))]).regions[0]
+    np.testing.assert_array_equal(region.cell_metrics.intervals.interval_offset, [0])
+    assert region.cell_metrics.intervals.start_sample_index.size == 0
+
+
 def test_wgs84_cell_center_round_trip_and_periodic_longitude() -> None:
     for order in (0, 5):
         centers = healpix_wgs84_centers(order)

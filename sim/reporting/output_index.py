@@ -274,7 +274,7 @@ def _single_run_claim_limits(summary: dict[str, Any]) -> list[str]:
         "- Engine completion means the configured duration or termination condition was reached; it is not, by itself, a mission-success verdict.",
         "- Results apply only to the configured deterministic models, inputs, cadence, and retained samples.",
     ]
-    if dict(summary.get("ground_station_access", {}) or {}):
+    if summary.get("ground_station_access_summary") or summary.get("ground_station_access"):
         lines.append("- Access windows use retained-sample bounds unless a refinement disposition says otherwise; run-boundary windows may be censored.")
     if dict(summary.get("orbital_analysis", {}) or {}).get("directed_links"):
         lines.append("- Link availability is conditional on the configured terminals, thresholds, geometry, and link-budget assumptions.")
@@ -368,6 +368,10 @@ def _single_run_total_dv(summary: dict[str, Any]) -> float:
             total_dv += float(dict(row or {}).get("total_dv_m_s", 0.0))
         except (TypeError, ValueError):
             pass
+    # Boundary impulses are recorded separately from integrated thrust.
+    impulses = dict(summary.get("impulsive_maneuvers", {}) or {})
+    for value in dict(impulses.get("total_delta_v_m_s_by_object", {}) or {}).values():
+        total_dv += float(value)
     return total_dv
 
 
@@ -380,7 +384,9 @@ def _single_run_next_command(summary: dict[str, Any]) -> str:
     review_db = str(summary.get("review_sqlite_path", "") or "").strip()
     if review_db:
         review_root = Path(review_db).parent.parent
-        if dict(summary.get("orbital_analysis", {}) or {}).get("directed_links"):
+        if summary.get("review_detail") == "compact":
+            query_name = "rendezvous_metrics" if _relative_range_summary(summary) else "run_metadata"
+        elif dict(summary.get("orbital_analysis", {}) or {}).get("directed_links"):
             query_name = "directed_link_summary"
         elif dict(summary.get("ground_station_access_summary", {}) or {}):
             query_name = "ground_access_summary"
@@ -539,6 +545,35 @@ def _sensitivity_metrics(payload: dict[str, Any]) -> list[str]:
         f"- Failed runs: `{_scalar(analysis.get('failed_run_count'))}`",
         f"- Top ranked parameter: `{top_driver}`",
     ]
+
+
+def _write_campaign_reports_before_review(
+    *, outdir: Path, workflow: str, title: str, payload: dict[str, Any],
+) -> dict[str, Any]:
+    """Finalize report bytes, returning the inventory for workflow hashing."""
+    from sim.review import workflow_manifest_path
+    from sim.utils.io import write_json
+
+    # Both campaign writers always request tables and saved queries. Include
+    # their paths in the reports without making the review hash its own files.
+    manifest = workflow_manifest_path(outdir)
+    review_outputs = {
+        "workflow_manifest_json": str(manifest),
+        "sqlite": str(manifest.parent / "run.sqlite"),
+        "schema_json": str(manifest.parent / "schema.json"),
+        "saved_views_json": str(manifest.parent / "saved_views.json"),
+    }
+    reports = {k: v for k, v in (payload.get("artifacts") or {}).items() if k not in review_outputs}
+    artifacts = {**reports, **review_outputs}
+    payload["artifacts"] = artifacts
+    index_path = write_output_index(
+        outdir=outdir, workflow=workflow, title=title, payload=payload, artifacts=artifacts,
+    )
+    artifacts["output_index_md"] = str(index_path)
+    reports["output_index_md"] = str(index_path)
+    if artifacts.get("summary_json"):
+        write_json(str(artifacts["summary_json"]), payload)
+    return reports
 
 
 def write_output_index(

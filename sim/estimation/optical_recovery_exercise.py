@@ -25,7 +25,8 @@ import numpy as np
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.two_body import propagate_two_body_rk4
 from sim.estimation.initial_orbit import run_angles_only_iod
-from sim.optical_tracking import adapt_optical_ra_dec_observations
+from sim.estimation.partitioning import validate_selected_observations
+from sim.optical_tracking import adapt_optical_ra_dec_observations, validate_optical_angle_packet
 
 _ZERO_ACCELERATION = np.zeros(3, dtype=float)
 _MAX_PROPAGATION_STEP_S = 30.0
@@ -88,12 +89,15 @@ def _candidate_prediction(candidate: Mapping[str, Any], row: Mapping[str, Any]) 
     return _angles_from_vector(state[:3] - np.asarray(row["observer_eci_km"], dtype=float))
 
 
-def _information_covariance(candidate: Mapping[str, Any], fit_rows: Sequence[Mapping[str, Any]]) -> np.ndarray:
-    """Estimate a local state covariance from fit-direction information."""
+def _information_covariance(
+    candidate: Mapping[str, Any], fit_rows: Sequence[Mapping[str, Any]]
+) -> np.ndarray | None:
+    """Return local covariance only when all six directions are resolved."""
+    from sim.estimation.arc_observability import analyze_arc_observability
 
     state = np.asarray(candidate["state_eci_km_s"], dtype=float)
     scales = np.array([1.0, 1.0, 1.0, 1.0e-3, 1.0e-3, 1.0e-3], dtype=float)
-    information = np.zeros((6, 6), dtype=float)
+    whitened = []
     for row in fit_rows:
         local = np.zeros((2, 6), dtype=float)
         for column, scale in enumerate(scales):
@@ -117,12 +121,15 @@ def _information_covariance(candidate: Mapping[str, Any], fit_rows: Sequence[Map
             )
             local[:, column] = _coordinate_difference_deg(p, m) / (2.0 * scale)
         covariance = np.asarray(row["angular_covariance_deg2"], dtype=float)
-        information += local.T @ np.linalg.inv(covariance) @ local
-    # The short-arc angles-only problem can be rank deficient.  A symmetric
-    # pseudoinverse records the observed local directions without inventing
-    # information in the null space.
-    covariance = np.linalg.pinv(information, rcond=1.0e-12)
-    return 0.5 * (covariance + covariance.T)
+        whitened.append(np.linalg.solve(np.linalg.cholesky(covariance), local))
+    # Forming normal equations squares the condition number. A truncated
+    # inverse then assigns zero variance to the discarded directions.
+    report = analyze_arc_observability(
+        np.vstack(whitened),
+        ("x", "y", "z", "vx", "vy", "vz"),
+        parameter_scales=scales,
+    )
+    return report.posterior_covariance
 
 
 def _uncertainty_region(
@@ -216,6 +223,7 @@ def assess_optical_recovery(
     ambiguity_score_delta: float = 0.25,
     max_hypotheses_to_refine: int = 8,
     max_refinement_nfev: int = 48,
+    numeric_backend: str = "rust",
     historical_case: bool = False,
     case_label: str = "fresh_public_case",
 ) -> dict[str, Any]:
@@ -226,21 +234,26 @@ def assess_optical_recovery(
     and are never passed back to the solver.
     """
 
-    normalized = adapt_optical_ra_dec_observations(
-        packet["observations"],
-        object_id=str(packet.get("object_id") or "target"),
-        initial_jd_utc=float(packet["initial_jd_utc"]),
-    )
+    if isinstance(fit_observation_count, bool) or not isinstance(fit_observation_count, (int, np.integer)):
+        raise ValueError("fit_observation_count must be an integer.")
+    if "kind" in packet:
+        normalized = validate_optical_angle_packet(packet)
+    else:
+        normalized = adapt_optical_ra_dec_observations(
+            packet["observations"],
+            object_id=str(packet.get("object_id") or "target"),
+            initial_jd_utc=float(packet["initial_jd_utc"]),
+        )
     rows = list(normalized["observations"])
     if not 3 <= int(fit_observation_count) < len(rows):
         raise ValueError("fit_observation_count must leave at least one held-out row")
-    root = Path(output_dir).expanduser().resolve()
-    root.mkdir(parents=True, exist_ok=True)
     fit_rows = rows[: int(fit_observation_count)]
     holdout_rows = rows[int(fit_observation_count) :]
+    validate_selected_observations(fit_rows, fitting=True)
+    validate_selected_observations(holdout_rows, fitting=False)
+    root = Path(output_dir).expanduser().resolve()
     # Withhold the actual directions and their epochs from every selection step.
-    selection_packet = {**normalized, "observations": fit_rows}
-    selection_limit = max(64, int(max_hypotheses_to_refine))
+    selection_packet = validate_optical_angle_packet({**normalized, "observations": fit_rows})
     with tempfile.TemporaryDirectory(prefix="oel-optical-selection-") as selection_dir:
         iod = run_angles_only_iod(
             selection_packet,
@@ -248,9 +261,9 @@ def assess_optical_recovery(
             output_dir=Path(selection_dir),
             fit_observation_count=int(fit_observation_count),
             ambiguity_score_delta=float(ambiguity_score_delta),
-            max_hypotheses_to_refine=selection_limit,
-            max_refinement_nfev=int(max_refinement_nfev),
-            numeric_backend="python",
+            max_hypotheses_to_refine=max_hypotheses_to_refine,
+            max_refinement_nfev=max_refinement_nfev,
+            numeric_backend=numeric_backend,
         )
     candidates = _candidate_rows(iod)
     scored: list[dict[str, Any]] = []
@@ -265,7 +278,11 @@ def assess_optical_recovery(
             }
             for row in holdout_rows
         ]
-        regions = [_uncertainty_region(candidate, row, covariance) for row in holdout_rows]
+        regions = (
+            [_uncertainty_region(candidate, row, covariance) for row in holdout_rows]
+            if covariance is not None
+            else []
+        )
         scored.append(
             {
                 "hypothesis_id": str(candidate["hypothesis_id"]),
@@ -276,8 +293,9 @@ def assess_optical_recovery(
                 "fit_score": float(candidate["fit_metrics"].get("normalized_rms", math.nan)),
                 "holdout_predictions": predictions,
                 "uncertainty_regions": regions,
-                "state_covariance": covariance.tolist(),
-                "covariance_rank": int(np.linalg.matrix_rank(covariance, tol=1.0e-12)),
+                "state_covariance": covariance.tolist() if covariance is not None else None,
+                "covariance_rank": 6 if covariance is not None else None,
+                "covariance_status": "available" if covariance is not None else "rank_deficient_fit",
             }
         )
     separations: list[dict[str, Any]] = []
@@ -313,7 +331,7 @@ def assess_optical_recovery(
         "candidate_selection": {
             "fit_only": True,
             "selection_holdout_weight": 0.0,
-            "selection_refinement_limit": selection_limit,
+            "selection_refinement_limit": int(max_hypotheses_to_refine),
             "actual_holdout_scored_after_fit": True,
         },
         "observation_partition": {
@@ -355,6 +373,7 @@ def assess_optical_recovery(
         result["iod_status"] = "ambiguous"
     else:
         result["iod_status"] = "unique_solution"
+    root.mkdir(parents=True, exist_ok=True)
     (root / "exercise_result.json").write_text(json.dumps(result, indent=2, sort_keys=True) + "\n")
     return result
 

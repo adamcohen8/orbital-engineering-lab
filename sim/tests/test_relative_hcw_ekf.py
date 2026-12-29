@@ -202,6 +202,18 @@ def test_hcw_relative_ekf_updates_at_measurement_epoch_then_propagates_to_output
     assert np.allclose(updated.state, expected)
 
 
+def test_relative_ekf_rejects_asymmetry_at_velocity_variance_scale() -> None:
+    estimator = _estimator()
+    covariance = np.diag([1.0e-8] * 3 + [1.0e-14] * 3)
+    covariance[4, 5] = 9.0e-15
+    with pytest.raises(ValueError, match="symmetric"):
+        estimator.set_measurement_covariance(covariance)
+    assert estimator.meas_noise_covariance is None
+    covariance[5, 4] = covariance[4, 5]
+    estimator.set_measurement_covariance(covariance)
+    np.testing.assert_array_equal(estimator.meas_noise_covariance, covariance)
+
+
 def test_hcw_relative_ekf_uses_full_epoch_measurement_covariance() -> None:
     estimator = _estimator()
     covariance = np.diag([1.0e-8] * 3 + [1.0e-12] * 3)

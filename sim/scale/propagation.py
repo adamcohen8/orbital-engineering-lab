@@ -14,6 +14,7 @@ from sim.dynamics.orbit.ogp import (
     ogp_regime_for_elements,
 )
 from sim.dynamics.orbit.sgp4 import transform_teme_to_output_frame
+from sim.numeric_backend import orbit_binary_identity, stage_receipt
 from sim.scale._output import staged_sqlite_store
 from sim.scale.planner import (
     ScalePlannerConfig,
@@ -32,12 +33,14 @@ from sim.scale.windows import build_propagation_windows, sample_count_for_window
 from sim.security.output_writes import OutputWriter
 
 _OGP_IMPLEMENTATION_FILES = (
+    "scale/store_catalog.py",
     "dynamics/orbit/frames.py",
     "dynamics/orbit/ogp.py",
     "dynamics/orbit/sdp4.py",
     "dynamics/orbit/_sdp4_equations.py",
     "dynamics/orbit/sgp4.py",
     "scale/propagation.py",
+    "scale/windows.py",
 )
 
 
@@ -155,14 +158,27 @@ def build_sgp4_products_for_windows(
             sample_error_count=0,
         )
 
+    # Preserve the planner's elapsed seconds for both full and incremental
+    # propagation. Subtracting two rounded Julian dates can shift the next
+    # grid by a JD unit and split one shared boundary into two epochs.
+    planned = {
+        (item.start_jd_utc, item.end_jd_utc, item.step_s): item
+        for item in _chunk_windows(cfg)
+    }
     for start_jd, end_jd, step_s in windows:
         step = float(step_s)
-        sample_count = sample_count_for_window(start_jd_utc=start_jd, end_jd_utc=end_jd, step_s=step)
-        sample_times_s = np.array(
-            [round((float(start_jd) - float(cfg.start_jd_utc)) * 86400.0, 9) + index * step for index in range(sample_count)],
-            dtype=float,
-        )
-        jd_grid = np.array([float(cfg.start_jd_utc) + float(t_s) / 86400.0 for t_s in sample_times_s], dtype=float)
+        window = planned.get((start_jd, end_jd, step))
+        if window is None:
+            # Explicit windows outside the plan only supply Julian dates.
+            start_offset = round((float(start_jd) - float(cfg.start_jd_utc)) * 86400.0, 9)
+            sample_count = sample_count_for_window(start_jd_utc=start_jd, end_jd_utc=end_jd, step_s=step)
+        else:
+            start_offset = window.start_offset_s
+            sample_count = window.sample_count
+        sample_times_s = start_offset + np.arange(sample_count, dtype=float) * step
+        if window is not None:
+            sample_times_s[-1] = window.last_sample_s
+        jd_grid = float(cfg.start_jd_utc) + sample_times_s / 86400.0
         time_grid = np.zeros((len(states), sample_count), dtype=float)
         for object_index, elements in enumerate(elements_by_state):
             time_grid[object_index, :] = (jd_grid - float(elements.epoch_jd_utc)) * 1440.0
@@ -170,6 +186,12 @@ def build_sgp4_products_for_windows(
             elements_by_state, time_grid,
             backend="rust" if cfg.propagation_backend == "rust" else "auto",
             **({"workers": cfg.propagation_workers} if cfg.propagation_backend == "rust" else {}),
+        )
+        stage = stage_receipt(
+            "ogp.batch", cfg.requested_propagation_backend, cfg.propagation_backend, [batch.backend],
+            binding=(batch.execution_metadata or {}).get("binding"),
+            binary=orbit_binary_identity() if batch.backend == "ogp_rust" else None,
+            fallback="Legacy scalar selects auto dispatch" if cfg.propagation_backend == "scalar" else None,
         )
         backend_labels.add(str(batch.backend))
         if batch.execution_metadata:
@@ -228,7 +250,13 @@ def build_sgp4_products_for_windows(
                     "start_jd_utc": start_jd,
                     "end_jd_utc": end_jd,
                     "step_s": step,
+                    "start_offset_s": start_offset,
+                    "last_sample_s": float(sample_times_s[-1]),
+                    "sample_count": sample_count,
                     "tle_digest": state.input_digest,
+                    # A reissued wheel can carry the same compiled bytes but
+                    # distinct version evidence required for native reuse.
+                    **({"binary": stage["binary"]} if cfg.propagation_backend == "rust" else {}),
                     "implementation_digest": _ogp_implementation_digest(cfg.propagation_backend),
                 }
             )
@@ -258,6 +286,10 @@ def build_sgp4_products_for_windows(
                         "propagator_name": "OGP-SDP4" if regime == "sdp4" else "OGP-SGP4",
                         "configured_model": cfg.propagation_model,
                         "configured_backend": cfg.propagation_backend,
+                        "implementation_digest": _ogp_implementation_digest(cfg.propagation_backend),
+                        "start_offset_s": start_offset,
+                        "last_sample_s": float(sample_times_s[-1]),
+                        "numeric_stage": stage,
                         "runtime_backend": runtime_backend,
                         **({"batch_execution": dict(batch.execution_metadata)} if batch.execution_metadata else {}),
                     },
@@ -292,6 +324,8 @@ def _ogp_telemetry(
         "model": cfg.propagation_model,
         "configured_backend": cfg.propagation_backend,
         "runtime_backends": list(runtime_backends),
+        "requested_backend": cfg.requested_propagation_backend,
+        "dispatch": "auto" if cfg.propagation_backend == "scalar" else cfg.propagation_backend,
         "sgp4_backend": _sgp4_backend_label(runtime_backends, sgp4_count),
         "sdp4_backend": ("rust" if cfg.propagation_backend == "rust" else "scalar_context") if sdp4_count else "",
         "object_counts": {
@@ -304,7 +338,7 @@ def _ogp_telemetry(
 
 
 @lru_cache(maxsize=2)
-def _ogp_implementation_digest(backend: str = "scalar") -> str:
+def _ogp_implementation_digest(backend: str = "rust") -> str:
     digest = hashlib.sha256()
     root = Path(__file__).resolve().parents[1]
     for relative in _OGP_IMPLEMENTATION_FILES:

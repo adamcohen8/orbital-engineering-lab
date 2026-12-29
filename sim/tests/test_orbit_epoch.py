@@ -116,6 +116,43 @@ class OrbitEpochTests(unittest.TestCase):
         np.testing.assert_allclose(actual, _true_equator_of_date_to_j2000(date_vector, jd))
         self.assertGreater(float(np.linalg.norm(actual - precession_only)), 1000.0)
 
+    def test_paired_stages_use_single_body_provider_for_missing_vector(self):
+        sun, moon = [0.0, 1.5e8, 0.0], [0.0, 0.0, 384400.0]
+        for fixed, provided in (
+            ({"sun_pos_eci_km": sun}, {"moon_pos_eci_km": moon}),
+            ({"moon_ephemeris_time_s": [0.0, 10.0], "moon_ephemeris_eci_km": [moon, moon]},
+             {"sun_pos_eci_km": sun}),
+        ):
+            for mode in ("analytic_enhanced", "external"):
+                with self.subTest(mode=mode, supplied=list(fixed)):
+                    calls = []
+
+                    def provider(jd, _env, calls=calls, provided=provided):
+                        calls.append(jd)
+                        return provided
+
+                    env = dict(fixed, jd_utc_start=2451545.0, ephemeris_callable=provider, ephemeris_mode=mode)
+                    stage = resolve_time_dependent_env(env, 5.0)
+                    np.testing.assert_array_equal(stage["sun_pos_eci_km"], sun)
+                    np.testing.assert_array_equal(stage["moon_pos_eci_km"], moon)
+                    self.assertEqual(calls, [2451545.0 + 5.0 / 86400.0])
+
+    def test_partial_provider_and_analytic_fallback_match_independent_force_stages(self):
+        for body, vector in (("sun", [0., 1.5e8, 0.]), ("moon", [0., 0., 384400.])):
+            with self.subTest(body=body):
+                calls = []
+
+                def provider(jd, _env, *, calls=calls, body=body, vector=vector):
+                    calls.append(jd)
+                    return {f"{body}_pos_eci_km": vector}
+
+                env = dict(jd_utc_start=2451545.0, ephemeris_mode="analytic_enhanced", ephemeris_callable=provider)
+                paired = resolve_time_dependent_env(env, 5.0)
+                self.assertEqual(calls, [2451545.0 + 5.0 / 86400.0])
+                for name in ("sun", "moon"):
+                    expected = resolve_body_position_eci_km(name, env, 5.0)
+                    np.testing.assert_array_equal(paired[f"{name}_pos_eci_km"], expected)
+
     def test_external_ephemeris_callable(self):
         def eph_cb(jd_utc: float, env: dict):
             return {

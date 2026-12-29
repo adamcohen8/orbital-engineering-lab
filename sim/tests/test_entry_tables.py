@@ -148,6 +148,28 @@ def test_table_path_integrates_force_once_without_legacy_drag_plugin():
     assert np.all(np.isfinite(out.attitude_quat_bn))
 
 
+def test_direct_dynamics_rejects_duplicate_table_and_drag_torque():
+    from sim.dynamics.attitude.disturbances import DisturbanceTorqueConfig, DisturbanceTorqueModel
+
+    def build(use_drag):
+        disturbance = DisturbanceTorqueModel(
+            mu_km3_s2=398600.4418,
+            inertia_kg_m2=np.eye(3),
+            config=DisturbanceTorqueConfig(use_drag=use_drag),
+        )
+        return OrbitalAttitudeDynamics(
+            mu_km3_s2=398600.4418,
+            inertia_kg_m2=np.eye(3),
+            disturbance_model=disturbance,
+            orbit_propagator=OrbitPropagator(integrator="rk4", plugins=[]),
+            coefficient_table=CoefficientTable.from_spec(_spec()),
+        )
+
+    assert build(False).disturbance_model.config.use_srp
+    with pytest.raises(ValueError, match="exclusive aerodynamic ownership"):
+        build(True)
+
+
 def test_scenario_rejects_duplicate_legacy_aero_fields():
     raw = {
         "objects": {

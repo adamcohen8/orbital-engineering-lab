@@ -72,6 +72,7 @@ objects:
         max_acceleration_m_s2: 0.02
         reference_object_id: target
         translation_mode: ric_hold
+        control_law: hcw_lqr
         goal_type: rpo.ric_hold
 simulator:
   duration_s: 900.0

@@ -5,7 +5,7 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from sim.control.orbit.hcw_pd import _as_gain_matrix, _as_state
-from sim.control.orbit.hcw_transfer import solve_linear_position_rendezvous
+from sim.control.orbit.hcw_transfer import _solve_linear_position_transfer
 from sim.control.orbit.lqr import HCWLQRController
 from sim.core.interfaces import Controller
 from sim.core.models import Command, StateBelief
@@ -174,25 +174,28 @@ class RICPDTransferController(Controller):
             return None
         return ric_curv_to_rect(x_curv, r0_km=r0), r_chief, v_chief
 
-    def _terminal_accel(self, x_effective: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
+    def _terminal_accel(self, x_effective: np.ndarray, x_rect: np.ndarray) -> tuple[np.ndarray, np.ndarray, float]:
         accel_pre_limit = -(self._terminal_gain @ x_effective)
-        accel_pre_limit -= self._relative_dynamics.system_matrix()[3:, :] @ x_effective
+        # A stationary off-axis target still has nonzero natural drift.
+        accel_pre_limit -= self._relative_dynamics.system_matrix()[3:, :] @ (self.state_signs * x_rect)
         accel, scale = _limit_vector(accel_pre_limit, float(self.max_accel_km_s2))
         return accel_pre_limit, accel, scale
 
     def _refresh_guidance(self, x_effective: np.ndarray, t_s: float, remaining_s: float) -> None:
-        solution = solve_linear_position_rendezvous(
-            x_effective,
+        # The STM acts on the deputy state. Propagating the tracking error
+        # would let the requested arrival point drift during the coast.
+        reference = self.state_signs * self.desired_state_ric
+        solution = _solve_linear_position_transfer(
+            x_effective + reference,
             np.zeros(3, dtype=float),
             self._relative_dynamics,
             float(remaining_s),
+            arrival_position_ric_km=reference[:3],
         )
-        self._target_velocity_ric_km_s = np.array(
-            solution.required_post_chaser_rel_velocity_ric_km_s,
-            dtype=float,
-        )
+        # Acquisition and braking both compare against the signed velocity error.
+        self._target_velocity_ric_km_s = solution.required_post_chaser_rel_velocity_ric_km_s - reference[3:]
         self._last_ideal_delta_v_ric_km_s = np.array(solution.required_delta_v_ric_km_s, dtype=float)
-        self._planned_arrival_velocity_ric_km_s = np.array(solution.rendezvous_state_ric[3:], dtype=float)
+        self._planned_arrival_velocity_ric_km_s = solution.rendezvous_state_ric[3:] - reference[3:]
         self._next_correction_t_s = float(t_s) + float(self.correction_interval_s)
 
     def act(self, belief: StateBelief, t_s: float, budget_ms: float) -> Command:
@@ -255,7 +258,7 @@ class RICPDTransferController(Controller):
         velocity_error = target_velocity - x_effective[3:]
 
         if terminal_active:
-            accel_pre_limit, accel_ric, limit_scale = self._terminal_accel(x_effective)
+            accel_pre_limit, accel_ric, limit_scale = self._terminal_accel(x_effective, x_rect)
         elif final_brake_active:
             phase = "final_brake"
             if self.final_brake_start_s > 0.0:
@@ -273,7 +276,7 @@ class RICPDTransferController(Controller):
                     target_velocity = np.array(self._target_velocity_ric_km_s, dtype=float)
                     velocity_error = target_velocity - x_effective[3:]
                 except ValueError:
-                    accel_pre_limit, accel_ric, limit_scale = self._terminal_accel(x_effective)
+                    accel_pre_limit, accel_ric, limit_scale = self._terminal_accel(x_effective, x_rect)
                     phase = "terminal_cleanup"
                 else:
                     accel_ric = self._zero3.copy()

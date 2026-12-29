@@ -19,6 +19,7 @@ import numpy as np
 from sim.dynamics.orbit.accelerations import OrbitContext
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.dynamics.orbit.propagator import OrbitPropagator, drag_plugin, srp_plugin
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend, orbit_binary_identity, stage_receipt
 
 SCHEMA = "oel.property_arc.model.v1"
 _ALLOWED = {
@@ -98,7 +99,7 @@ class PropertyArc:
     parameters or turn a profile into evidence.
     """
 
-    def __init__(self, model: Mapping[str, Any], times_s: list[float]):
+    def __init__(self, model: Mapping[str, Any], times_s: list[float], *, numeric_backend=DEFAULT_RUST):
         if not isinstance(model, Mapping):
             raise ValueError("model must be a mapping")
         unknown = set(model) - _ALLOWED
@@ -136,8 +137,18 @@ class PropertyArc:
             raise ValueError("Fixed Sun and density profiles support at most one day")
         drag = _profile_plugin(drag_plugin, dict(density_kg_m3=self.density_profile, drag_area_m2=self.area_profile))
         solar = _profile_plugin(srp_plugin, dict(srp_area_m2=self.srp_area_profile))
+        self._requested = None if numeric_backend is DEFAULT_RUST else numeric_backend
         self._propagator = OrbitPropagator(
-            model="two_body", integrator="rk4", numeric_backend="python", plugins=[drag, solar]
+            model="two_body", integrator="rk4", numeric_backend=normalize_numeric_backend(numeric_backend),
+            plugins=[drag, solar]
+        )
+
+    def numeric_stage(self):
+        """Report interpolation callbacks separately from a fully native force plan."""
+        path = self._propagator.last_numeric_path
+        return stage_receipt(
+            "property_arc.orbit", self._requested, self._propagator.numeric_backend, [path],
+            binding=path, binary=orbit_binary_identity() if path and path.startswith("rust") else None,
         )
 
     def _boundaries(self, start: float, end: float) -> list[float]:

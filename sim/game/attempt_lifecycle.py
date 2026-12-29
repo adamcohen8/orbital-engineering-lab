@@ -10,6 +10,7 @@ from sim.game.fsw_inputs import (
     GameOperatorInputAdapter,
     GamePilotInputAdapter,
 )
+from sim.game.manual import ATTITUDE_CONTROL_MODES
 from sim.game.operator import OPERATOR_IMPULSE_DURATION_S
 
 
@@ -142,6 +143,8 @@ def _start_game_attempt(
     root.setdefault("metadata", {}).setdefault("game", {})["ric_reference_object_id"] = str(
         ric_reference_object_id
     )
+    if str(control_mode).strip().lower() in ATTITUDE_CONTROL_MODES:
+        root["metadata"]["game"]["attitude_rate_deg_s"] = float(attitude_rate_deg_s)
     config = SimulationConfig.from_dict(root, source_path=config.source_path)
     from sim.game.backend import create_game_physics_session
 
@@ -153,6 +156,9 @@ def _start_game_attempt(
     if snapshot is None:
         raise RuntimeError("Game mode requires a single-run scenario.")
     game_cfg = dict(config.scenario.metadata.get("game", {}) or {})
+    # Arcade supplies a per-round override. Ordinary pursuit uses the level budget.
+    if defensive_target_profile is None:
+        defensive_target_profile = _game_defensive_target_profile(config)
     if defensive_target_profile is not None:
         target_id = str(training_cfg.target_object_id or "target")
         target_runtime = session._engine.agents[target_id].flight_software_runtime

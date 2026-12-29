@@ -26,7 +26,7 @@ GUIDANCE = {
     "handling.review_required": ("operator", "Establish authoritative handling metadata for this input; do not relabel data to bypass policy."),
     "approval.required": ("operator", "Supply an applicable operator-configured approval reference with the required scope; do not invent one."),
     "trust.required": ("operator", "Review source and paths and provide an applicable configured trust approval before importing code."),
-    "entitlement.required": ("operator", "Verify the required local Pro entitlement before retrying this operation."),
+    "entitlement.required": ("operator", "Verify access to the requested operation under the active deployment policy before retrying."),
     "path.not_authorized": ("operator", "Select an authorized path or have the operator configure appropriate roots; do not bypass containment."),
     "input.not_found": ("agent", "Check the selected input exists within authorized roots before retrying."),
     "output.already_exists": ("agent", "Inspect existing evidence and choose a new output target; do not overwrite or blindly repeat execution."),

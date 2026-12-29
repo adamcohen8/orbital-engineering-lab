@@ -74,6 +74,47 @@ def _load_rust_estimation_backend():
     return backend
 
 
+def _condition_identity_measurement(
+    x_pred: np.ndarray, p_pred: np.ndarray, z: np.ndarray, y: np.ndarray, s: np.ndarray,
+    *, identity: np.ndarray, noise: np.ndarray, numeric_backend: str,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Condition an EKF or UKF prediction on a direct full-state measurement."""
+    # Exact zero rows carry no information. Keeping them forces a singular
+    # solve whose pseudoinverse cutoff can discard valid velocity channels
+    # relative to large position variances.
+    active = np.any(s != 0.0, axis=1)
+    h, r, cross = identity, noise, p_pred
+    reduced = not np.all(active)
+    if reduced:
+        if not np.any(active):
+            return x_pred, p_pred, 0.0
+        block = np.ix_(active, active)
+        h, r, cross = h[active], r[block], p_pred[:, active]
+        z, y, s = z[active], y[active], s[block]
+
+    if numeric_backend == "rust":
+        try:
+            state, covariance, _, _, nis = _load_rust_estimation_backend().ekf_update(
+                x_pred, p_pred, z, h, r
+            )
+            return state, covariance, nis
+        except ValueError:
+            # Retain the host fallback for singular correlated observations.
+            pass
+    try:
+        k, s_y = _solve_innovation_gain_and_vector(s, cross, y)
+    except np.linalg.LinAlgError:
+        # Redundant nonzero rows can still make S singular. Determine
+        # rank in standard deviations so mixed units do not set the cutoff.
+        sigma = np.sqrt(np.diag(s))
+        scaled_inverse = np.linalg.pinv(s / np.outer(sigma, sigma))
+        k = ((cross / sigma) @ scaled_inverse) / sigma
+        s_y = (scaled_inverse @ (y / sigma)) / sigma
+    i_kh = identity - (k @ h if reduced else k)
+    posterior = i_kh @ p_pred @ i_kh.T + k @ r @ k.T
+    return x_pred + k @ y, 0.5 * (posterior + posterior.T), float(y.T @ s_y)
+
+
 @dataclass(frozen=True)
 class OrbitEKFUpdateDiagnostics:
     measurement_available: bool
@@ -180,45 +221,7 @@ class OrbitEKFEstimator(Estimator):
             raise ValueError("orbit measurement vector must contain finite values.")
         y = z - x_pred
         s = p_pred + self._r
-        if self.numeric_backend == "rust":
-            # The native path owns the repeated Joseph update and SPD solve.
-            # Preserve the Python pseudoinverse behavior only for the
-            # singular innovation matrices that the native Cholesky kernel
-            # deliberately rejects.
-            try:
-                x_upd, p_upd, y, s, nis = _load_rust_estimation_backend().ekf_update(
-                    x_pred,
-                    p_pred,
-                    z,
-                    self._i6,
-                    self._r,
-                )
-            except ValueError:
-                hp_t = p_pred
-                try:
-                    k, s_y = _solve_innovation_gain_and_vector(s, hp_t, y)
-                except np.linalg.LinAlgError:
-                    s_pinv = np.linalg.pinv(s)
-                    k = hp_t @ s_pinv
-                    s_y = s_pinv @ y
-                x_upd = x_pred + k @ y
-                i_kh = self._i6 - k
-                p_upd = i_kh @ p_pred @ i_kh.T + k @ self._r @ k.T
-                p_upd = 0.5 * (p_upd + p_upd.T)
-                nis = float(y.T @ s_y)
-        else:
-            hp_t = p_pred
-            try:
-                k, s_y = _solve_innovation_gain_and_vector(s, hp_t, y)
-            except np.linalg.LinAlgError:
-                s_pinv = np.linalg.pinv(s)
-                k = hp_t @ s_pinv
-                s_y = s_pinv @ y
-            x_upd = x_pred + k @ y
-            i_kh = self._i6 - k
-            p_upd = i_kh @ p_pred @ i_kh.T + k @ self._r @ k.T
-            p_upd = 0.5 * (p_upd + p_upd.T)
-            nis = float(y.T @ s_y)
+        x_upd, p_upd, nis = self._condition_measurement(x_pred, p_pred, z, y, s)
         self.last_update_diagnostics = OrbitEKFUpdateDiagnostics(
             measurement_available=True,
             update_applied=True,
@@ -231,6 +234,13 @@ class OrbitEKFEstimator(Estimator):
         if meas_t_s < output_t_s:
             x_upd, p_upd = self._predict(x_upd, p_upd, from_t_s=meas_t_s, to_t_s=output_t_s)
         return StateBelief(state=x_upd, covariance=p_upd, last_update_t_s=output_t_s)
+
+    def _condition_measurement(
+        self, x_pred: np.ndarray, p_pred: np.ndarray, z: np.ndarray, y: np.ndarray, s: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, float]:
+        return _condition_identity_measurement(
+            x_pred, p_pred, z, y, s, identity=self._i6, noise=self._r, numeric_backend=self.numeric_backend
+        )
 
     def _predict(
         self,

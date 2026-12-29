@@ -29,6 +29,7 @@ from sim.estimation.relative_hcw_ekf import (
     normalize_hcw_measurement_model,
 )
 from sim.numeric_backend import normalize_numeric_backend
+from sim.utils.frames import ric_dcm_ir_from_rv
 
 
 @dataclass(frozen=True)
@@ -556,7 +557,13 @@ def ya_closed_form_transition_matrix(
     mu_km3_s2: float = EARTH_MU_KM3_S2,
     numeric_backend: str = "rust",
 ) -> np.ndarray:
-    """Return the dimensional RIC STM implied by the Yamanaka-Ankersen solution."""
+    """Return the dimensional RIC STM implied by the Yamanaka-Ankersen solution.
+
+    A supplied endpoint must be on the same two-body conic at ``dt_s``.
+    The conic check compares eccentricity and angular momentum vectors
+    (absolute and relative tolerance 1e-7, respectively). The caller is
+    responsible for the endpoint epoch and any complete revolutions.
+    """
 
     chief0 = _state6(chief_start_eci_km_s, "chief_start_eci_km_s")
     if _normalize_numeric_backend(numeric_backend) == "rust":
@@ -581,6 +588,8 @@ def ya_closed_form_transition_matrix(
         chief1,
         mu_km3_s2=float(mu_km3_s2),
     )
+    if dt_s == 0.0 and np.array_equal(chief0, chief1):
+        return np.eye(6)
     to_normalized = _ric_to_ya_normalized_matrix(chief0)
     from_normalized = _ya_normalized_to_ric_matrix(chief1)
     return from_normalized @ normalized_phi @ to_normalized
@@ -593,19 +602,95 @@ def ya_normalized_state_transition_matrix(
     *,
     mu_km3_s2: float = EARTH_MU_KM3_S2,
 ) -> np.ndarray:
-    """Return YA STM in [xbar, xbar', ybar, ybar', zbar, zbar'] ordering."""
+    """Return YA STM in [xbar, xbar', ybar, ybar', zbar, zbar'] ordering.
+
+    Endpoints must have the same two-body conic. The caller supplies
+    the corresponding time of flight, including any full revolutions.
+    """
 
     chief0 = _state6(chief_start_eci_km_s, "chief_start_eci_km_s")
     chief1 = _state6(chief_end_eci_km_s, "chief_end_eci_km_s")
-    e0, f0 = _chief_eccentricity_and_true_anomaly(chief0, float(mu_km3_s2))
-    e1, f1 = _chief_eccentricity_and_true_anomaly(chief1, float(mu_km3_s2))
-    if abs(e1 - e0) > 1.0e-7:
-        raise ValueError("YA STM requires a two-body chief with constant eccentricity.")
-    h_norm = float(np.linalg.norm(np.cross(chief0[:3], chief0[3:6])))
+    e_vec, h = _chief_conic_vectors(chief0, float(mu_km3_s2))
+    e_end, h_end = _chief_conic_vectors(chief1, float(mu_km3_s2))
+    e0 = float(np.linalg.norm(e_vec))
+    h_norm = float(np.linalg.norm(h))
     if h_norm <= 1.0e-12:
         raise ValueError("YA STM requires nonzero chief angular momentum.")
+    # Equal scalar eccentricity alone does not define a common conic.
+    conic_tolerance = 1.0e-7
+    if np.linalg.norm(e_end - e_vec) > conic_tolerance:
+        raise ValueError("YA STM requires a two-body chief with constant eccentricity vector.")
+    if np.linalg.norm(h_end - h) > conic_tolerance * h_norm:
+        raise ValueError("YA STM requires a two-body chief with constant angular momentum vector.")
+    r0, r1 = chief0[:3], chief1[:3]
+    f0 = np.arctan2(np.dot(np.cross(e_vec, r0), h) / h_norm, np.dot(e_vec, r0))
+    # Use the initial periapsis for both anomalies. Near a circle even a
+    # small RK4 error can rotate the final eccentricity vector arbitrarily.
+    # The signed sweep follows h on retrograde orbits as well. Complete
+    # revolutions enter through integral_i, as f1 only occurs in sin/cos.
+    sweep = np.arctan2(np.dot(np.cross(r0, r1), h) / h_norm, np.dot(r0, r1))
+    f1 = f0 + sweep
+    if not np.isfinite(dt_s):
+        raise ValueError("YA STM requires finite dt.")
     integral_i = (float(mu_km3_s2) ** 2) * float(dt_s) / (h_norm**3)
-    return _ya_phi(float(e0), float(f1), integral_i) @ _ya_phi_inverse_at_initial(float(e0), float(f0))
+    final_basis = _ya_phi(float(e0), float(f1), integral_i)
+    initial_inverse = _ya_phi_inverse_at_initial(float(e0), float(f0))
+    if dt_s == 0.0 and np.array_equal(chief0, chief1):
+        return np.eye(6)
+    radius = float(np.linalg.norm(r0))
+    g0 = mu_km3_s2 * dt_s * dt_s / radius**3
+    # Small k amplifies cancellation in the in-track response near apoapsis.
+    k0 = h_norm**2 / (mu_km3_s2 * radius)
+    # The 1/(1-e²) inverse basis also loses precision near periapsis.
+    cutoff = 8 if 1.0 - e0 * e0 <= 0.125 else (128 if k0 <= 0.125 else 1024)
+    eta_sq = 1.0 - e0 * e0
+    # Once eps/(1-e²) exceeds ~2e-12, compose local series. Retain the
+    # secular basis for full revolutions and unusually long passages.
+    compose = eta_sq <= 1.0e-4 and abs(integral_i) * eta_sq**1.5 < 2.0 * np.pi
+    if dt_s != 0.0 and (g0 <= 1.0 / cutoff**2 or compose):
+        w = dt_s * h_norm / radius**2
+        b = dt_s * float(np.dot(r0, chief0[3:])) / radius**2
+        g = g0
+        q = 3.0 * mu_km3_s2 * dt_s / (h_norm * radius)
+        total = None
+        for _ in range(32):
+            # Rates use the remaining flight time as unit. Rescale to
+            # |step| sqrt(mu/r³) <= 1/8, retaining the sign in w, b and q.
+            span = max(1.0, 8.0 * float(np.sqrt(g)))
+            local, end = _ya_short_arc(w / span, b / span, g / span**2, q / span)
+            total = local if total is None else local @ total
+            if span == 1.0:
+                return total
+            remaining = span - 1.0
+            w, b, g, q = end * remaining
+            g *= remaining  # g scales quadratically with the time unit.
+    return final_basis @ initial_inverse
+
+
+def _ya_short_arc(w0: float, b0: float, g0: float, q0: float) -> tuple[np.ndarray, np.ndarray]:
+    """Evaluate the normalized YA matrix near identity without basis cancellation.
+
+    In u = t/dt the anomaly rate w, logarithmic radius rate b, scaled
+    gravity g and q = 3w/k have derivatives -2bw, w²-g-b², -3bg and -bq.
+    Use degree eight through |dt| sqrt(mu/r³) = 2^-7. The extension
+    through 2^-3 for nearly parabolic orbits uses degree 31. See relative.rs.
+    """
+    terms = 9 if g0 <= 1.0 / 128**2 else 32
+    w, b, g, q = np.zeros((4, terms))
+    w[0], b[0], g[0], q[0] = w0, b0, g0, q0
+    phi = np.zeros((terms, 6, 6))
+    phi[0] = np.eye(6)
+    for n in range(1, terms):
+        # Take coefficient n-1 of each product, then integrate the monomial.
+        reverse = slice(n - 1, None, -1)
+        w[n] = -2.0 * (b[:n] @ w[reverse]) / n
+        b[n] = (w[:n] @ w[reverse] - g[n - 1] - b[:n] @ b[reverse]) / n
+        g[n] = -3.0 * (b[:n] @ g[reverse]) / n
+        q[n] = -(b[:n] @ q[reverse]) / n
+        _, dx, _, dy, z, dz = (w[:n] @ phi[reverse].reshape(n, 36)).reshape(6, 6)
+        phi[n] = (dx, q[:n] @ phi[reverse, 0] + 2.0 * dy, dy, -2.0 * dx, dz, -z)
+        phi[n] /= n
+    return phi[::-1].sum(axis=0), np.array([x[::-1].sum() for x in (w, b, g, q)])
 
 
 def _propagate_chief_state(
@@ -631,17 +716,31 @@ def _integrate_state(
     max_step_s: float,
     derivative_func: object,
 ) -> np.ndarray:
+    if not np.isfinite(dt_s) or not np.isfinite(max_step_s) or max_step_s <= 0.0:
+        raise ValueError("Relative propagation requires finite dt and positive finite max_step_s.")
+    if not np.isfinite(mu_km3_s2) or mu_km3_s2 <= 0.0:
+        raise ValueError("Relative propagation requires finite positive mu.")
+    # All reference integrators pack the chief first. Check the derivative
+    # floor and the RIC frame even when the requested interval is zero.
+    if np.linalg.norm(state[:3]) <= 1.0e-9:
+        raise ValueError("Relative propagation requires nonzero chief radius.")
+    ric_dcm_ir_from_rv(state[:3], state[3:6])
     duration = abs(float(dt_s))
     if duration <= 0.0:
         return np.array(state, dtype=float).copy()
     direction = 1.0 if float(dt_s) >= 0.0 else -1.0
     step_limit = max(float(max_step_s), 1.0e-9)
+    if duration / step_limit > 10_000_000:
+        raise ValueError("chief propagation exceeds the bounded RK4 step budget")
     elapsed = 0.0
     out = np.array(state, dtype=float).copy()
     while elapsed < duration - 1.0e-12:
         h = min(step_limit, duration - elapsed) * direction
+        next_elapsed = elapsed + abs(h)
+        if not np.isfinite(next_elapsed) or next_elapsed <= elapsed:
+            raise ValueError("Relative RK4 step cannot advance elapsed time")
         out = _rk4_step(derivative_func, out, h, mu_km3_s2)
-        elapsed += abs(h)
+        elapsed = next_elapsed
     return out
 
 
@@ -757,9 +856,13 @@ def _th_relative_dynamics_matrix(
     return a_mat
 
 
-def _chief_eccentricity_and_true_anomaly(chief_state_eci_km_s: np.ndarray, mu_km3_s2: float) -> tuple[float, float]:
-    coes = rv_to_coe_eci(chief_state_eci_km_s[:3], chief_state_eci_km_s[3:6], mu_km3_s2=float(mu_km3_s2))
-    return float(coes.ecc), float(np.deg2rad(coes.true_anomaly_deg))
+def _chief_conic_vectors(chief: np.ndarray, mu: float) -> tuple[np.ndarray, np.ndarray]:
+    r, v = chief[:3], chief[3:]
+    # Preserve the COE domain checks, but avoid the singular periapsis of
+    # a nearly circular orbit when checking conic compatibility.
+    rv_to_coe_eci(r, v, mu_km3_s2=mu)
+    h = np.cross(r, v)
+    return np.cross(v, h) / mu - r / np.linalg.norm(r), h
 
 
 def _ric_to_ya_normalized_matrix(chief_state_eci_km_s: np.ndarray) -> np.ndarray:

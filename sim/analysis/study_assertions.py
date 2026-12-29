@@ -17,6 +17,7 @@ from typing import Any, Callable
 
 from sim.analysis.engineering_margins import (
     _availability_from_value,
+    _legacy_thermal_disabled,
     _normalize_availability_declaration,
     margin_for_comparison,
     metric_availability,
@@ -118,7 +119,10 @@ class StudyAssertionError(ValueError):
 def _finite_number(value: Any, field: str) -> float:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise StudyAssertionError(f"{field} must be a finite number.")
-    normalized = float(value)
+    try:
+        normalized = float(value)
+    except OverflowError as exc:
+        raise StudyAssertionError(f"{field} must be a finite number.") from exc
     if not math.isfinite(normalized):
         raise StudyAssertionError(f"{field} must be a finite number.")
     return normalized
@@ -132,6 +136,17 @@ def _scalar(value: Any, field: str) -> Any:
     if isinstance(value, list):
         return [_scalar(item, f"{field}[]") for item in value]
     raise StudyAssertionError(f"{field} must be a JSON scalar or array of scalars.")
+
+
+def _has_invalid_number(value: Any) -> bool:
+    if isinstance(value, list):
+        return any(_has_invalid_number(item) for item in value)
+    if isinstance(value, (int, float)):
+        try:
+            return not math.isfinite(value)
+        except OverflowError:
+            return True
+    return False
 
 
 def _contains_numeric(value: Any) -> bool:
@@ -258,12 +273,7 @@ def _pointer_tokens(pointer: str) -> tuple[str, ...]:
     return tuple(token.replace("~1", "/").replace("~0", "~") for token in pointer.split("/")[1:])
 
 
-def _availability_declaration(retained: Any, pointer: str) -> Any:
-    """Find the most specific declaration on a nested comparison path."""
-
-    tokens = _pointer_tokens(pointer)
-    if not tokens:
-        return None
+def _path_nodes(retained: Any, tokens: tuple[str, ...]) -> list[Any]:
     nodes: list[Any] = [retained]
     current = retained
     for token in tokens:
@@ -274,6 +284,16 @@ def _availability_declaration(retained: Any, pointer: str) -> Any:
         else:
             break
         nodes.append(current)
+    return nodes
+
+
+def _availability_declaration(retained: Any, pointer: str) -> Any:
+    """Find the most specific declaration on a nested comparison path."""
+
+    tokens = _pointer_tokens(pointer)
+    if not tokens:
+        return None
+    nodes = _path_nodes(retained, tokens)
     dotted = ".".join(tokens)
     encoded_tokens = pointer.split("/")[1:]
     declaration = None
@@ -319,18 +339,45 @@ def _availability_declaration(retained: Any, pointer: str) -> Any:
     return declaration
 
 
+def _measurement_declarations(retained: Any, pointer: str) -> tuple[str, list[Any]]:
+    """Keep wrapper constraints when selecting a measured value or one of its elements."""
+
+    declarations = [_availability_declaration(retained, pointer)]
+    metric_pointer = pointer
+    tokens = _pointer_tokens(pointer)
+    if "value" in tokens:
+        encoded = pointer.split("/")[1:]
+        for depth, (node, token) in enumerate(zip(_path_nodes(retained, tokens), tokens)):
+            if isinstance(node, list) and token.isdigit() and "value" in tokens[:depth]:
+                # Check each array ancestor, even if a specific element
+                # claims to be evaluated. Mirrored per-index declarations
+                # are containers, not availability records for the array.
+                array_state = _availability_declaration(retained, "/" + "/".join(encoded[:depth]))
+                if isinstance(array_state, list) or (
+                    isinstance(array_state, Mapping) and all(str(key).isdigit() for key in array_state)
+                ):
+                    continue
+                declarations.append(array_state)
+                continue
+            if token != "value" or not isinstance(node, Mapping) or "value" not in node:
+                continue
+            if depth:
+                parent = "/" + "/".join(encoded[:depth])
+                declaration = _availability_declaration(retained, parent)
+                # A mirrored path may continue through value to the member
+                # declaration already selected above.
+                if not isinstance(declaration, Mapping) or set(declaration) != {"value"}:
+                    declarations.append(declaration)
+                if all(part.isdigit() for part in tokens[depth + 1:]):
+                    metric_pointer = parent
+            if {"availability", "status", "units"}.intersection(node):
+                declarations.append(_availability_from_value(node))
+    return metric_pointer, declarations
+
+
 def _path_summary_contradiction(retained: Any, pointer: str) -> dict[str, Any] | None:
     tokens = _pointer_tokens(pointer)
-    nodes: list[Any] = [retained]
-    current = retained
-    for token in tokens:
-        if isinstance(current, Mapping) and token in current:
-            current = current[token]
-        elif isinstance(current, list) and token.isdigit() and int(token) < len(current):
-            current = current[int(token)]
-        else:
-            break
-        nodes.append(current)
+    nodes = _path_nodes(retained, tokens)
     for node in nodes:
         if isinstance(node, Mapping):
             contradiction = summary_consistency(node)
@@ -386,8 +433,17 @@ def _compare(actual: Any, operator: str, expected: Any, tolerance: float) -> tup
     if operator in {"in", "not_in"}:
         if not isinstance(expected, list):
             return False, "expected_list_required"
-        result = any(_compare(actual, "equals", item, tolerance)[0] for item in expected)
-        return (result if operator == "in" else not result), None
+        # A type mismatch does not establish non-membership. Mixed lists
+        # may still contain a comparable candidate.
+        comparable = False
+        for item in expected:
+            matches, reason = _compare(actual, "equals", item, tolerance)
+            if matches:
+                return operator == "in", None
+            comparable |= reason is None
+        if expected and not comparable:
+            return False, "type_mismatch"
+        return operator == "not_in", None
     if numeric is not None:
         left, right = numeric
         if operator == "equals":
@@ -406,9 +462,12 @@ def _compare(actual: Any, operator: str, expected: Any, tolerance: float) -> tup
         # Python's list equality silently equates True with 1 and ignores
         # comparison tolerance. Preserve the scalar rules at every depth.
         if isinstance(actual, list):
-            result = len(actual) == len(expected) and all(
-                _compare(left, "equals", right, tolerance)[0] for left, right in zip(actual, expected)
-            )
+            result = len(actual) == len(expected)
+            for left, right in zip(actual, expected):
+                matches, reason = _compare(left, "equals", right, tolerance)
+                if reason:
+                    return False, reason
+                result &= matches
         else:
             result = actual == expected
         return (result if operator == "equals" else not result), None
@@ -462,31 +521,46 @@ def evaluate_assertion(
         return result
     if packet_provenance:
         result["provenance"] = packet_provenance
-    declaration = _availability_declaration(retained, pointer)
-    availability_state: dict[str, Any] | None = None
-    if declaration is not None:
-        availability_state = _normalize_availability_declaration(declaration)
-        if availability_state.get("status") == "invalid":
-            result.update(status="error", reason=availability_state.get("reason", "invalid_metric_availability"))
+    metric_pointer, declarations = _measurement_declarations(retained, pointer)
+    availability_state: dict[str, Any] = {}
+    for declaration in declarations:
+        if declaration is None:
+            continue
+        state = _normalize_availability_declaration(declaration)
+        if state.get("status") == "invalid":
+            result.update(status="error", reason=state.get("reason", "invalid_metric_availability"))
             return result
-        declared_status = str(availability_state.get("status", "evaluated"))
+        declared_status = str(state.get("status", "evaluated"))
         result["availability"] = declared_status
-        provenance = _availability_provenance(availability_state)
+        provenance = _availability_provenance(state)
         if provenance:
             result.setdefault("provenance", {}).update(provenance)
         if declared_status != "evaluated":
             result.update(
                 status="not_evaluated",
-                reason=str(availability_state.get("reason", declared_status)),
+                reason=str(state.get("reason", declared_status)),
             )
             return result
+        if "units" in state and "units" in availability_state:
+            if _canonical_unit(state["units"]) != _canonical_unit(availability_state["units"]):
+                result.update(status="unsupported", reason="units_incompatible")
+                return result
+        availability_state.update(state)
     # Before the explicit availability contract was added, atmospheric screen
     # packets retained a zero-valued temperature field.  Reuse the metric
     # resolver for those known thermal quantities so that legacy evidence is
     # classified as disabled instead of passing a numeric assertion.
-    pointer_leaf = _pointer_tokens(pointer)[-1] if _pointer_tokens(pointer) else ""
+    metric_tokens = _pointer_tokens(metric_pointer)
+    pointer_leaf = metric_tokens[-1] if metric_tokens else ""
     if pointer_leaf in {"peak_temp_k", "peak_temperature_k", "temperature_k"}:
-        legacy_state = metric_availability(retained, ".".join(_pointer_tokens(pointer)))
+        quantity = ".".join(metric_tokens)
+        if metric_pointer == pointer:
+            legacy_state = metric_availability(retained, quantity)
+        else:
+            # Member declarations were checked above. Re-reading the parent
+            # as a scalar would reject arrays and mirrored value metadata.
+            disabled, reason = _legacy_thermal_disabled(retained, quantity, None)
+            legacy_state = {"status": "disabled", "reason": reason} if disabled else {"status": "evaluated"}
         if legacy_state.get("status") == "invalid":
             result.update(status="error", reason=legacy_state.get("reason", "invalid_metric_availability"))
             return result
@@ -520,12 +594,17 @@ def evaluate_assertion(
                 reason=str(wrapper_state.get("reason", wrapper_state["status"])),
             )
             return result
-        if availability_state and "units" in availability_state and "units" in wrapper_state:
+        if "units" in availability_state and "units" in wrapper_state:
             if _canonical_unit(availability_state["units"]) != _canonical_unit(wrapper_state["units"]):
                 result.update(status="unsupported", reason="units_incompatible")
                 return result
-        availability_state = {**(availability_state or {}), **wrapper_state}
+        availability_state.update(wrapper_state)
         actual = actual["value"]
+    # Validate the entire measurement before negating comparisons or
+    # retaining a non-finite number in the JSON outcome.
+    if _has_invalid_number(actual):
+        result.update(status="error", reason="metric_not_finite")
+        return result
     result["actual"] = actual
     if assertion["operator"] == "exists":
         result.update(status="passed", reason="evidence_pointer_present")
@@ -537,8 +616,8 @@ def evaluate_assertion(
     numeric_expected = _contains_numeric(expected)
     if _contains_numeric(actual) and numeric_expected:
         declared_units = _canonical_unit(str(assertion.get("units", "")))
-        inferred_units = _inferred_units(pointer)
-        availability_units = availability_state.get("units") if availability_state else None
+        inferred_units = _inferred_units(metric_pointer)
+        availability_units = availability_state.get("units")
         availability_units = _canonical_unit(str(availability_units)) if availability_units else None
         if availability_units and declared_units != availability_units:
             result.update(status="unsupported", reason="units_incompatible")
@@ -565,6 +644,9 @@ def evaluate_assertion(
                 float(assertion.get("tolerance", 0.0)),
             )
             if margin is not None:
+                if not math.isfinite(margin):
+                    result.update(status="error", reason="margin_not_finite")
+                    return result
                 result["margin"] = margin
                 result["margin_units"] = actual_units
     try:

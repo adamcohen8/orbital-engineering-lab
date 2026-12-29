@@ -298,7 +298,10 @@ def _interior_discovery_times(history_times_s: Sequence[float]) -> tuple[np.ndar
         np.linspace(left, right, subdivisions + 1, endpoint=True)[:-1]
         for left, right in zip(base[:-1], base[1:], strict=True)
     ]
-    return np.concatenate((*pieces, base[-1:])), subdivisions
+    grid = np.concatenate((*pieces, base[-1:]))
+    # A decimal propagation step can leave a terminal interval only one
+    # float apart. Keep both endpoints and discard repeated rounded nodes.
+    return grid[np.r_[True, np.diff(grid) > 0.0]], subdivisions
 
 
 class _CollectionEvaluator:
@@ -321,12 +324,15 @@ class _CollectionEvaluator:
         state = _interpolate_prepared(self.history, self._times, self._states, float(time_s))
         ecef_from_eci = eci_to_ecef_rotation_context(float(time_s), self.frame_context)
         target_eci = ecef_from_eci.T @ self.problem.target.ecef_km
-        pointing = sensor_frame_and_gimbal_vector if self._native_pointing is None else self._native_pointing.pointing
-        sensor_from_eci, gimbal_vector, gimbal_angle = pointing(
-            state,
-            target_eci,
-            pointing_mode=self.problem.sensor.pointing_mode,
-        )
+        mode = self.problem.sensor.pointing_mode
+        if self._native_pointing is None:
+            sensor_from_eci, gimbal_vector, gimbal_angle = sensor_frame_and_gimbal_vector(
+                state, target_eci, pointing_mode=mode, numeric_backend="python"
+            )
+        else:
+            sensor_from_eci, gimbal_vector, gimbal_angle = self._native_pointing.pointing(
+                state, target_eci, pointing_mode=mode
+            )
         sensor_from_ecef = sensor_from_eci @ ecef_from_eci.T
         observer_ecef = ecef_from_eci @ state[:3]
         sun_eci = self._sun.at_jd(self.frame_context.jd_utc_start + float(time_s) / 86400.0)
@@ -339,7 +345,7 @@ class _CollectionEvaluator:
         mode = self.problem.sensor.pointing_mode
         if self._native_pointing is not None:
             return self._native_pointing.gimbal(state, target, pointing_mode=mode)
-        local = local_nadir_frame_sensor_from_eci(state)
+        local = local_nadir_frame_sensor_from_eci(state, numeric_backend="python")
         if mode == "nadir_fixed":
             return np.array([0.0, 0.0, 1.0])
         los = target - state[:3]
@@ -376,6 +382,7 @@ class _CollectionEvaluator:
             gimbal_off_nadir_rad=gimbal_angle,
             required_slew_rate_rad_s=self.required_slew_rate(time_s),
             spacecraft_illumination_fraction=illumination,
+            numeric_backend=self.problem.numeric_backend,
         )
         row["time_s"] = float(time_s)
         return row, observer_ecef, sensor_from_ecef
@@ -383,13 +390,6 @@ class _CollectionEvaluator:
     def availability(self, time_s: float) -> tuple[bool, str]:
         row, _observer, _rotation = self.sample(time_s)
         return bool(row["available"]), str(row["reason"])
-
-
-def _window_sample_rows(rows: Sequence[Mapping[str, Any]], start_s: float, end_s: float) -> list[Mapping[str, Any]]:
-    selected = [row for row in rows if start_s - 1.0e-12 <= float(row["time_s"]) <= end_s + 1.0e-12]
-    if selected:
-        return selected
-    return [min(rows, key=lambda row: abs(float(row["time_s"]) - 0.5 * (start_s + end_s)))]
 
 
 def assess_collection_opportunities(
@@ -411,6 +411,7 @@ def assess_collection_opportunities(
             parsed.spacecraft.initial_state_eci_km_km_s,
             parsed.duration_s,
             parsed.propagation,
+            numeric_backend=parsed.numeric_backend,
         )
     else:
         if orbit_history.frame_model not in (None, "simple_gmst"):
@@ -436,8 +437,16 @@ def assess_collection_opportunities(
         if orbit_history.max_gap_s is not None and np.any(np.diff(orbit_history.times_s[relevant]) > orbit_history.max_gap_s):
             raise CollectionOpportunityError("Collection refinement would cross the declared max_gap_s.")
         incoming_velocities = orbit_history.velocity_eci_km_s[relevant].copy()
-        for event in orbit_history.events:
+        # At a stacked impulse the earliest pre-state must win at the knot.
+        for event in reversed(orbit_history.events):
             if event.sample_index < incoming_velocities.shape[0]:
+                # StateHistory represents one position per knot. A position
+                # reset would otherwise leak into the preceding Hermite arc.
+                if event.sample_index and not np.allclose(
+                    event.pre_state_eci[:3], orbit_history.position_eci_km[event.sample_index],
+                    rtol=0.0, atol=1.0e-9,
+                ):
+                    raise CollectionOpportunityError("Collection requires continuous position across events.")
                 incoming_velocities[event.sample_index] = np.asarray(event.pre_state_eci[3:], dtype=float)
         history = StateHistory.from_arrays(
             orbit_history.times_s[relevant],
@@ -461,6 +470,7 @@ def assess_collection_opportunities(
         evaluator_at_time=evaluator.availability,
         time_tolerance_s=parsed.transition_time_tolerance_s,
         max_iterations=parsed.transition_max_iterations,
+        numeric_backend=parsed.numeric_backend,
     )
     intervals = availability_intervals(times, available, reasons, transitions=transitions)
     candidates: list[dict[str, Any]] = []
@@ -469,18 +479,20 @@ def assess_collection_opportunities(
         collection_start = interval.start_s + parsed.sensor.settling_time_s
         collection_end = interval.end_s
         duration = max(0.0, collection_end - collection_start)
-        if duration > 0.0:
-            supporting = _window_sample_rows(sample_rows, collection_start, collection_end)
-            midpoint = 0.5 * (collection_start + collection_end)
-        else:
-            supporting = _window_sample_rows(sample_rows, interval.start_s, interval.end_s)
-            midpoint = 0.5 * (interval.start_s + interval.end_s)
+        evidence_start = collection_start if duration > 0.0 else interval.start_s
+        midpoint = 0.5 * (evidence_start + collection_end)
         midpoint_row, midpoint_observer, midpoint_rotation = evaluator.sample(midpoint)
+        # The settled interval may contain no discovery node. Its evaluated
+        # midpoint always belongs to the window, unlike a nearest grid row.
+        first = np.searchsorted(times, evidence_start, side="left")
+        stop = np.searchsorted(times, collection_end, side="right")
+        supporting = [*sample_rows[first:stop], midpoint_row]
         footprint = footprint_boundary_evidence(
             observer_ecef_km=midpoint_observer,
             dcm_sensor_from_ecef=midpoint_rotation,
             payload=parsed.sensor,
             target=parsed.target,
+            numeric_backend=parsed.numeric_backend,
         )
         generated_bytes = duration * parsed.sensor.data_generation_rate_bps / 8.0
         resource_screen = screen_collection_resources(
@@ -491,9 +503,11 @@ def assess_collection_opportunities(
         duration_pass = duration > 0.0 and duration + 1.0e-12 >= parsed.sensor.minimum_collection_duration_s
         disposition = (
             "accepted"
-            if duration_pass and resource_screen["resource_feasible"]
+            if duration_pass and midpoint_row["available"] and resource_screen["resource_feasible"]
             else "insufficient_collection_duration"
             if not duration_pass
+            else str(midpoint_row["reason"])
+            if not midpoint_row["available"]
             else str(resource_screen["reason"])
         )
         candidate = {

@@ -17,6 +17,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from bisect import bisect_left
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -353,9 +354,16 @@ def _record_value(record: Mapping[str, Any], *names: str, default: Any = None) -
 def coerce_observation(record: ImagingPointObservation | Mapping[str, Any], *, order: int = 6) -> ImagingPointObservation:
     """Normalize a review row or typed observation into one validated row."""
 
+    return _coerce_observation_with_cell(record, order=order)[0]
+
+
+def _coerce_observation_with_cell(
+    record: ImagingPointObservation | Mapping[str, Any], *, order: int
+) -> tuple[ImagingPointObservation, int]:
+    """Retain the cell computed during validation without retagging a literal point."""
+
     if isinstance(record, ImagingPointObservation):
-        record.cell(order)
-        return record
+        return record, record.cell(order)
     if not isinstance(record, Mapping):
         raise TypeError("imaging observations must be mappings or ImagingPointObservation values.")
     metrics = record.get("metrics")
@@ -402,8 +410,7 @@ def coerce_observation(record: ImagingPointObservation | Mapping[str, Any], *, o
             or _nested_ground_resolution_convention(record)
         ),
     )
-    observation.cell(order)
-    return observation
+    return observation, observation.cell(order)
 
 
 @dataclass(frozen=True)
@@ -1339,24 +1346,31 @@ def aggregate_imaging_windows(
     each to a falsely qualifying cell.
     """
 
-    normalized = tuple(coerce_observation(item, order=order) for item in observations)
+    normalized = tuple(_coerce_observation_with_cell(item, order=order) for item in observations)
     valid_cells = None if cell_indices is None else {int(value) for value in cell_indices}
-    denominator = len(valid_cells) if valid_cells is not None else len({item.cell(order) for item in normalized})
+    denominator = len(valid_cells) if valid_cells is not None else len({cell for _, cell in normalized})
     if denominator <= 0:
         denominator = healpix_npix(order)
     threshold_values = _metric_mapping(thresholds)
     directions = {str(key): str(value).lower() for key, value in dict(threshold_directions or {}).items()}
     mode_set = set(allowed_modes)
+    # Validated exposures have positive duration. Only starts in [start, end)
+    # can be fully contained. Preserve the input order for exact ties and for
+    # the insertion order of both winner dictionaries.
+    by_start = sorted(
+        (item.start_s, index)
+        for index, (item, cell) in enumerate(normalized)
+        if item.qualifying and (not mode_set or item.mode in mode_set)
+        and (valid_cells is None or cell in valid_cells)
+    )
     results: list[ImagingWindowResult] = []
     for window in windows:
         winners: dict[int, ImagingPointObservation] = {}
-        for item in normalized:
-            if not item.qualifying or (mode_set and item.mode not in mode_set):
-                continue
-            cell = item.cell(order)
-            if valid_cells is not None and cell not in valid_cells:
-                continue
-            if item.start_s < window.start_s or item.end_s > window.end_s:
+        first = bisect_left(by_start, (window.start_s,))
+        stop = bisect_left(by_start, (window.end_s,), lo=first)
+        for index in sorted(index for _, index in by_start[first:stop]):
+            item, cell = normalized[index]
+            if item.end_s > window.end_s:
                 continue
             if any(
                 name not in item.metrics or (item.metrics[name] < threshold if directions.get(name, "min") == "min" else item.metrics[name] > threshold)
@@ -1580,6 +1594,18 @@ def _imaging_metric_label(metric: str) -> str:
     return key.replace("_", " ").title()
 
 
+def _imaging_corner_authalic_rad(z_values: Sequence[float]) -> np.ndarray:
+    return np.asarray([float(np.arcsin(np.clip(z, -1.0, 1.0))) for z in z_values], dtype=float)
+
+
+@lru_cache(maxsize=1024)
+def _cached_corner_latitudes_deg(z_values: tuple[float, ...]) -> tuple[float, ...]:
+    # All cells on a ring share these four latitudes. Keep the quartet
+    # intact because the inverse's stopping criterion uses the whole vector.
+    geodetic = geodetic_latitude_from_authalic_rad(_imaging_corner_authalic_rad(z_values))
+    return tuple(np.rad2deg(geodetic))
+
+
 def _imaging_healpix_cell_corners(order: int, cell_index: int) -> tuple[np.ndarray, np.ndarray]:
     """Return the four geodetic WGS84 corners of one NESTED HEALPix cell.
 
@@ -1589,7 +1615,8 @@ def _imaging_healpix_cell_corners(order: int, cell_index: int) -> tuple[np.ndarr
     preserves the actual polar diamonds and equatorial quadrilaterals.
     """
 
-    from sim.analysis.healpix import geodetic_latitude_from_authalic_rad, healpix_npix, healpix_nside
+    from sim.analysis.healpix import geodetic_latitude_from_authalic_rad as inverse
+    from sim.analysis.healpix import healpix_npix, healpix_nside
 
     order_int = int(order)
     if isinstance(order, (bool, np.bool_)) or order_int != order:
@@ -1612,7 +1639,7 @@ def _imaging_healpix_cell_corners(order: int, cell_index: int) -> tuple[np.ndarr
         ix |= ((intra_face >> (2 * bit)) & 1) << bit
         iy |= ((intra_face >> (2 * bit + 1)) & 1) << bit
 
-    authalic_latitudes: list[float] = []
+    z_values: list[float] = []
     longitudes: list[float] = []
     for dx, dy in ((-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)):
         x = float(ix) + dx
@@ -1632,10 +1659,15 @@ def _imaging_healpix_cell_corners(order: int, cell_index: int) -> tuple[np.ndarr
             z = (2.0 * nside - jr) * 2.0 / (3.0 * nside)
             tmp = jpll[face] * nside + x - y
             longitude = np.pi * tmp / (4.0 * nside)
-        authalic_latitudes.append(float(np.arcsin(np.clip(z, -1.0, 1.0))))
+        z_values.append(z)
         longitudes.append(float((longitude + np.pi) % (2.0 * np.pi) - np.pi))
-    geodetic = geodetic_latitude_from_authalic_rad(np.asarray(authalic_latitudes, dtype=float))
-    return np.rad2deg(geodetic), np.rad2deg(np.asarray(longitudes, dtype=float))
+    # Reuse only the standard inverse. Keep alternate implementations live
+    # and give every caller its own writable arrays.
+    if inverse is geodetic_latitude_from_authalic_rad:
+        latitudes = np.asarray(_cached_corner_latitudes_deg(tuple(z_values)), dtype=float)
+    else:
+        latitudes = np.rad2deg(inverse(_imaging_corner_authalic_rad(z_values)))
+    return latitudes, np.rad2deg(np.asarray(longitudes, dtype=float))
 
 
 def _imaging_unwrap_longitudes(longitudes: np.ndarray, *, center_deg: float = 0.0) -> np.ndarray:
@@ -2713,6 +2745,57 @@ def _time_selection_equal(left: AbsoluteTimeSelection, right: AbsoluteTimeSelect
     return True
 
 
+def _fleet_metric_leaders(
+    members: tuple[ImagingProductMap, ...], direction: MetricDirection
+) -> np.ndarray | None:
+    """Return the unique leading member per cell, leaving ties to scalar ranking."""
+    if any(type(m) is not ImagingProductMap or type(m.result) is not ImagingMapResult for m in members):
+        return None
+    first = members[0].result
+    size = first.cell_indices.size
+    for coordinate in (first.latitude_deg, first.longitude_deg):
+        # The scalar constructor strips dtype metadata, whereas slicing or
+        # copying a coordinate vector retains it even for a float64 dtype.
+        if (
+            type(coordinate) is not np.ndarray or coordinate.dtype != np.float64
+            or coordinate.dtype.metadata is not None or coordinate.shape != (size,)
+        ):
+            return None
+    # Custom array-like inputs and IDs can have observable conversions. Keep
+    # their original cell-first access and comparison order.
+    for member in members:
+        result = member.result
+        if (
+            type(member.reference_epoch_jd_utc) is not float
+            or type(result.config) is not ImagingMapConfig
+            or type(result.covered) is not np.ndarray or result.covered.dtype != np.bool_
+            or type(result.best_metric) is not np.ndarray or result.best_metric.dtype != np.float64
+            or type(result.winner_end_s) is not np.ndarray or result.winner_end_s.dtype != np.float64
+            or any(a.shape != (size,) for a in (result.covered, result.best_metric, result.winner_end_s))
+            or type(result.winner_acquisition_id) is not tuple
+            or type(result.winner_observation_id) is not tuple
+        ):
+            return None
+        for value in result.winner_observation_id:
+            if value is not None and type(value) is not str:
+                return None
+    rejected = np.inf if direction == "min" else -np.inf
+    best = np.full(size, rejected)
+    leaders = np.full(size, -1, dtype=np.intp)
+    for index, member in enumerate(members):
+        result = member.result
+        values = result.best_metric
+        valid = result.covered & np.isfinite(values) & np.isfinite(result.winner_end_s)
+        values = np.where(valid, values, rejected)
+        # -1 denotes no valid evidence. A tie (-2) can be superseded by a
+        # later strict improvement. Leave all tie-break arithmetic scalar.
+        leaders[valid & (values == best)] = -2
+        improve = values < best if direction == "min" else values > best
+        np.copyto(best, values, where=improve)
+        leaders[improve] = index
+    return leaders
+
+
 def aggregate_imaging_products(
     products: Iterable[ImagingProductMap],
     *,
@@ -2852,7 +2935,20 @@ def aggregate_imaging_products(
         if np.any(~np.isin(region, cells)):
             raise ValueError("region_cell_indices must be a subset of the matching product grid.")
         cells = region
-    indices = {int(cell): index for index, cell in enumerate(first.result.cell_indices)}
+    grid = first.result.cell_indices
+    leaders = None
+    if (
+        len(members) >= 4 and type(grid) is np.ndarray and grid.ndim == 1
+        and grid.dtype == np.int64 and cells.size * 2 >= grid.size
+        and type(selected_metric) is str and selected_metric.strip().lower() != "access"
+        and np.all(grid[1:] > grid[:-1])
+    ):
+        leaders = _fleet_metric_leaders(members, selected_direction)
+    if leaders is None:
+        indices = {int(cell): index for index, cell in enumerate(grid)}
+    else:
+        source_rows = None if region_cell_indices is None else np.searchsorted(grid, cells)
+        leading_members = (leaders if source_rows is None else leaders[source_rows]).tolist()
     best_metric = np.full(cells.size, np.nan, dtype=float)
     covered = np.zeros(cells.size, dtype=bool)
     winners_analysis: list[str | None] = []
@@ -2860,7 +2956,27 @@ def aggregate_imaging_products(
     winners_acquisition: list[str | None] = []
     winner_completion_jd_utc = np.full(cells.size, np.nan, dtype=float)
     for output_index, cell in enumerate(cells):
-        source_index = indices[int(cell)]
+        if leaders is None:
+            source_index = indices[int(cell)]
+        else:
+            source_index = output_index if source_rows is None else int(source_rows[output_index])
+            leader = leading_members[output_index]
+            if leader == -1:
+                winners_analysis.append(None)
+                winners_observation.append(None)
+                winners_acquisition.append(None)
+                continue
+            if leader >= 0:
+                member = members[leader]
+                covered[output_index] = True
+                best_metric[output_index] = member.result.best_metric[source_index]
+                winner_completion_jd_utc[output_index] = (
+                    float(member.reference_epoch_jd_utc) + float(member.result.winner_end_s[source_index]) / 86400.0
+                )
+                winners_analysis.append(member.result.config.analysis_id)
+                winners_observation.append(member.result.winner_observation_id[source_index])
+                winners_acquisition.append(member.result.winner_acquisition_id[source_index])
+                continue
         selected_member: ImagingProductMap | None = None
         selected_value: float | None = None
         selected_tie_key: tuple[float, str, str] | None = None
@@ -2912,8 +3028,15 @@ def aggregate_imaging_products(
     area = WGS84_SURFACE_AREA_KM2 / healpix_npix(order)
     denominator_area = float(denominator.size * area)
     covered_area = float(np.count_nonzero(covered) * area)
-    latitudes = np.asarray([first.result.latitude_deg[indices[int(cell)]] for cell in cells], dtype=float)
-    longitudes = np.asarray([first.result.longitude_deg[indices[int(cell)]] for cell in cells], dtype=float)
+    if leaders is None:
+        latitudes = np.asarray([first.result.latitude_deg[indices[int(cell)]] for cell in cells], dtype=float)
+        longitudes = np.asarray([first.result.longitude_deg[indices[int(cell)]] for cell in cells], dtype=float)
+    elif source_rows is None:
+        latitudes = first.result.latitude_deg.copy()
+        longitudes = first.result.longitude_deg.copy()
+    else:
+        latitudes = first.result.latitude_deg[source_rows]
+        longitudes = first.result.longitude_deg[source_rows]
     summary = {
         "schema_version": IMAGING_WINDOW_SCHEMA_VERSION,
         "member_count": len(members),

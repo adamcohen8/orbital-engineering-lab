@@ -178,6 +178,15 @@ class ConstraintSet:
     evaluated_at: ClockTag
     constraints: tuple[EvaluatedConstraint, ...] = ()
 
+    @property
+    def command_interlocks_satisfied(self) -> bool:
+        """A command needs positive clearance from every applicable interlock."""
+        return all(
+            item.satisfied is True
+            for item in self.constraints
+            if item.kind is ConstraintKind.COMMAND_INTERLOCK
+        )
+
     def __post_init__(self) -> None:
         identities = [constraint.constraint_id for constraint in self.constraints]
         if len(identities) != len(set(identities)):

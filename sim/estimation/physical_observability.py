@@ -25,7 +25,9 @@ from typing import Any
 
 import numpy as np
 
+from sim.estimation.arc_calibration import _factor as _prior_factor
 from sim.estimation.arc_observability import (
+    _rank_cutoff,
     analyze_arc_observability,
     select_force_subset,
 )
@@ -156,13 +158,16 @@ def _validate_names(
     return result
 
 
-def _rank_and_svd(matrix: np.ndarray, rank_rtol: float) -> tuple[int, np.ndarray, np.ndarray]:
+def _rank_and_svd(
+    matrix: np.ndarray, rank_rtol: float, *, threshold: float | None = None
+) -> tuple[int, np.ndarray, np.ndarray]:
     if matrix.ndim != 2:
         raise ValueError("design matrix must be two-dimensional")
     _, singular_values, right_vectors = np.linalg.svd(matrix, full_matrices=matrix.shape[0] < matrix.shape[1])
     if singular_values.size == 0:
         return 0, singular_values, right_vectors
-    threshold = float(singular_values[0]) * max(float(rank_rtol), np.finfo(float).eps * max(matrix.shape))
+    if threshold is None:
+        threshold = _rank_cutoff(matrix, singular_values[0], rank_rtol)
     rank = int(np.sum(singular_values > threshold))
     return rank, singular_values, right_vectors
 
@@ -182,8 +187,10 @@ def _directions(
     names: Sequence[str],
     units: Sequence[str],
     rank_rtol: float,
+    *,
+    threshold: float | None = None,
 ) -> tuple[int, list[float], list[dict[str, Any]], list[dict[str, Any]]]:
-    rank, singular_values, right_vectors = _rank_and_svd(matrix, rank_rtol)
+    rank, singular_values, right_vectors = _rank_and_svd(matrix, rank_rtol, threshold=threshold)
     combinations: list[dict[str, Any]] = []
     null_directions: list[dict[str, Any]] = []
     for index in range(rank):
@@ -223,27 +230,36 @@ def _nuisance_residual(
     physical_indices: Sequence[int],
     nuisance_indices: Sequence[int],
     rank_rtol: float,
-) -> np.ndarray:
+    cancellation_floor: np.ndarray | None,
+    retained_basis: np.ndarray | None,
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
     physical = design[:, list(physical_indices)]
     if not nuisance_indices:
-        return physical.copy()
+        return physical.copy(), None, None
     nuisance = design[:, list(nuisance_indices)]
-    if nuisance.shape[1] == 0:
-        return physical.copy()
-    basis, singular_values, _ = np.linalg.svd(nuisance, full_matrices=False)
-    if singular_values.size == 0:
-        return physical.copy()
-    threshold = singular_values[0] * max(float(rank_rtol), np.finfo(float).eps * max(nuisance.shape))
-    nuisance_rank = int(np.sum(singular_values > threshold))
-    if nuisance_rank == 0:
-        return physical.copy()
-    projector_basis = basis[:, :nuisance_rank]
+    if retained_basis is None:
+        basis, singular_values, directions = np.linalg.svd(nuisance, full_matrices=False)
+        threshold = _rank_cutoff(nuisance, singular_values[0], rank_rtol)
+        retained_basis = directions[singular_values > threshold]
+    else:
+        # Refit the augmented nuisance directions from the remaining rows.
+        # Slicing the left singular vectors can amplify their roundoff when
+        # the withheld block carried nearly all of a direction's weight.
+        # Keep the original columns when all directions were selected.
+        restricted = nuisance if len(retained_basis) == nuisance.shape[1] else nuisance @ retained_basis.T
+        basis, singular_values, _ = np.linalg.svd(restricted, full_matrices=False)
+        # Use only machine precision here. A second relative rank decision
+        # could discard a still-present confounder after removing rows.
+        threshold = np.finfo(float).eps * max(nuisance.shape) * np.linalg.norm(nuisance)
+    projector_basis = basis[:, singular_values > threshold]
     residual = physical - projector_basis @ (projector_basis.T @ physical)
     # A relative SVD on the residual alone promotes cancellation noise to
     # full strength when the whole signal lies in the nuisance span.
-    floor = max(rank_rtol, np.finfo(float).eps * max(design.shape))
-    residual[:, np.linalg.norm(residual, axis=0) <= floor * np.linalg.norm(physical, axis=0)] = 0.0
-    return residual
+    if cancellation_floor is None:
+        floor = max(rank_rtol, np.finfo(float).eps * max(design.shape))
+        cancellation_floor = floor * np.linalg.norm(physical, axis=0)
+    residual[:, np.linalg.norm(residual, axis=0) <= cancellation_floor] = 0.0
+    return residual, cancellation_floor, retained_basis
 
 
 def _validate_covariance_shape(value: Any, *, name: str, dimension: int) -> np.ndarray:
@@ -481,6 +497,16 @@ def _augment_with_constraints(
         augmented_ids.extend(row["row_ids"])
         offset += block.shape[0]
 
+    # Keep independent variances on the linear-space whitening path, also
+    # when one-row constraints use the equivalent 1x1 matrix spelling.
+    blocks = [np.asarray(row["covariance"], dtype=float) for row in constraints]
+    if (measurement_covariance is None or measurement_covariance.ndim == 1) and all(
+        block.ndim == 1 or block.shape == (1, 1) for block in blocks
+    ):
+        base = np.ones(base_rows, dtype=float) if measurement_covariance is None else measurement_covariance
+        variances = np.concatenate([base, *(block.ravel() for block in blocks)])
+        return np.asfortranarray(augmented), variances, augmented_ids
+
     base_covariance = (
         np.eye(base_rows, dtype=float)
         if measurement_covariance is None
@@ -505,18 +531,24 @@ def _physical_diagnostics(
     physical_names: Sequence[str],
     nuisance_names: Sequence[str],
     rank_rtol: float,
+    physical_threshold: float | None = None,
+    cancellation_floor: np.ndarray | None = None,
+    retained_basis: np.ndarray | None = None,
 ) -> dict[str, Any]:
     """Compute data-only physical geometry from one arc report."""
 
     scaled_design = np.asarray(report.whitened_scaled_design, dtype=float)
     physical_indices = [parameter_names.index(name) for name in physical_names]
     nuisance_indices = [parameter_names.index(name) for name in nuisance_names]
-    physical_residual = _nuisance_residual(scaled_design, physical_indices, nuisance_indices, rank_rtol)
+    physical_residual, cancellation_floor, nuisance_basis = _nuisance_residual(
+        scaled_design, physical_indices, nuisance_indices, rank_rtol, cancellation_floor, retained_basis
+    )
     physical_rank, physical_singular, combinations, null_directions = _directions(
         physical_residual,
         physical_names,
         [parameter_units[parameter_names.index(name)] for name in physical_names],
         rank_rtol,
+        threshold=physical_threshold,
     )
     data_rank, _, _ = _rank_and_svd(scaled_design, rank_rtol)
     full_physical_rank = physical_rank == len(physical_names)
@@ -527,12 +559,13 @@ def _physical_diagnostics(
     else:
         conclusion = "only_combinations_identifiable_after_nuisance_projection"
 
+    # Compare rank at one resolution across both row and column withholding.
+    if physical_threshold is None:
+        physical_threshold = _rank_cutoff(physical_residual, physical_singular[0], rank_rtol)
     individual_withholding: list[dict[str, Any]] = []
     for local_index, name in enumerate(physical_names):
         retained = np.delete(physical_residual, local_index, axis=1)
-        # Keep the same singular-value cutoff after deleting a column.
-        threshold = physical_singular[0] * max(rank_rtol, np.finfo(float).eps * max(physical_residual.shape))
-        retained_rank = int(np.count_nonzero(np.linalg.svd(retained, compute_uv=False) > threshold))
+        retained_rank = int(np.count_nonzero(np.linalg.svd(retained, compute_uv=False) > physical_threshold))
         rank_loss = physical_rank - retained_rank
         individual_withholding.append(
             {
@@ -558,6 +591,9 @@ def _physical_diagnostics(
         "individual_withholding": individual_withholding,
         "individually_supported_parameters": supported_parameters,
         "physical_residual": physical_residual,
+        "physical_threshold": physical_threshold,
+        "cancellation_floor": cancellation_floor,
+        "nuisance_basis": nuisance_basis,
         "missing_constraint_or_observation": (
             "No physical direction survives nuisance projection."
             if physical_rank == 0
@@ -804,6 +840,9 @@ def analyze_physical_observability(request: dict[str, Any]) -> dict[str, Any]:
                 physical_names=physical_names,
                 nuisance_names=nuisance_names,
                 rank_rtol=rank_rtol,
+                physical_threshold=constrained_diagnostics["physical_threshold"],
+                cancellation_floor=constrained_diagnostics["cancellation_floor"],
+                retained_basis=constrained_diagnostics["nuisance_basis"],
             )
             constraint_withholding.append(
                 {
@@ -830,6 +869,12 @@ def analyze_physical_observability(request: dict[str, Any]) -> dict[str, Any]:
             )
 
     prior_present = raw_prior is not None
+    # Positive-definite measurement noise preserves the prior support in
+    # calibrate_arc. Use its correlation-scaled rank convention so small
+    # variances in mixed physical units are not mistaken for fixed parameters.
+    posterior_full_rank = posterior_report.posterior_covariance is not None and (
+        raw_prior is None or _prior_factor(raw_prior).shape[1] == parameter_count
+    )
     missing_reason = data_diagnostics["missing_constraint_or_observation"]
     prior_dict = posterior_report.to_dict()
     data_dict = data_report.to_dict()
@@ -901,7 +946,7 @@ def analyze_physical_observability(request: dict[str, Any]) -> dict[str, Any]:
             "source": "prior_covariance" if raw_prior is not None else "none",
             "data_only_conclusion": conclusion,
             "posterior_available": posterior_report.posterior_covariance is not None,
-            "posterior_full_rank": bool(posterior_report.posterior_covariance is not None),
+            "posterior_full_rank": posterior_full_rank,
             "variance_reduction": _jsonable(posterior_report.posterior_variance_reduction),
             "std_reduction": _jsonable(posterior_report.posterior_std_reduction),
             "prior_dominated_parameters": [name for name in physical_names if name not in supported_parameters]

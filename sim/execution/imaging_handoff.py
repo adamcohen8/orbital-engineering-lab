@@ -41,6 +41,12 @@ from sim.execution.confidence_software_state import (
     capture_software_state,
 )
 from sim.imaging.geometry import EarthPoint, ImagingPointing, compute_pointing, evaluate_point_geometry
+from sim.numeric_backend import (
+    DEFAULT_RUST,
+    normalize_numeric_backend,
+    orbit_binary_identity,
+    stage_receipt,
+)
 from sim.observations import ObservationPacket
 from sim.utils.geodesy import ecef_to_geodetic_deg_km
 
@@ -59,6 +65,13 @@ STATE_ORDER = tuple(FILTERED_ESTIMATE_STATE_ORDER)
 
 class ImagingHandoffError(ValueError):
     """The synthetic EO continuity study cannot satisfy its contract."""
+
+
+def _stable_digest(value: Any) -> str:
+    """Hash a canonical JSON value for state/schedule provenance binding."""
+
+    payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -114,8 +127,12 @@ def _propagate_history(
     maneuver_time_s: float | None = None,
     maneuver_delta_v_km_s: Sequence[float] | None = None,
     state_provider_id: str,
+    numeric_backend: str = DEFAULT_RUST,
+    numeric_paths: list[str] | None = None,
 ) -> tuple[np.ndarray, AnalysisHistory]:
     """Propagate through the maintained OEL ONP owner with explicit events."""
+
+    backend = normalize_numeric_backend(numeric_backend)
 
     times = np.asarray(times_s, dtype=float).reshape(-1)
     if times.size < 2 or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0.0):
@@ -132,7 +149,7 @@ def _propagate_history(
         not np.isfinite(maneuver_time_s) or maneuver_time_s < times[0] or maneuver_time_s > times[-1]
     ):
         raise ImagingHandoffError("maneuver_time_s must lie inside the retained history")
-    propagator = OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="python")
+    propagator = OrbitPropagator(model="two_body", integrator="rk4", numeric_backend=backend)
     context = OrbitContext(EARTH_MU_KM3_S2, mass_kg=250.0)
     environment: dict[str, Any] = {}
     if maneuver_time_s is not None:
@@ -147,6 +164,8 @@ def _propagate_history(
         start = float(times[index - 1])
         end = float(times[index])
         state = propagator.propagate(state, end - start, start, np.zeros(3), environment, context)
+        if numeric_paths is not None:
+            numeric_paths.append(str(propagator.last_numeric_path or "unknown"))
         if maneuver_time_s is not None and abs(end - float(maneuver_time_s)) <= 1.0e-12:
             state = state.copy()
             state[3:] += delta_v
@@ -166,7 +185,9 @@ def _propagate_history(
     return states, history
 
 
-def _truth_history() -> tuple[np.ndarray, AnalysisHistory]:
+def _truth_history(
+    *, numeric_backend: str = DEFAULT_RUST, numeric_paths: list[str] | None = None,
+) -> tuple[np.ndarray, AnalysisHistory]:
     times = np.arange(0.0, IMAGE_END_S + 10.0, 10.0, dtype=float)
     return _propagate_history(
         initial_state=(7000.0, 0.0, 0.0, 0.0, 7.5, 0.0),
@@ -174,6 +195,8 @@ def _truth_history() -> tuple[np.ndarray, AnalysisHistory]:
         maneuver_time_s=MANEUVER_TIME_S,
         maneuver_delta_v_km_s=(0.0, 0.02, 0.0),
         state_provider_id="truth:simulator",
+        numeric_backend=numeric_backend,
+        numeric_paths=numeric_paths,
     )
 
 
@@ -219,9 +242,11 @@ def fit_filtered_estimate(
     rng: np.random.Generator | None = None,
     fit_epochs_s: Sequence[float] = (300.0, 360.0, 420.0),
     measurement_noise_km: float = 0.5,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     """Fit a deliberately short synthetic PV arc with OEL's EKF owner."""
 
+    backend = normalize_numeric_backend(numeric_backend)
     generator = np.random.default_rng(160003) if rng is None else rng
     rows, selected_truth = _measurement_rows(
         truth_states,
@@ -237,12 +262,12 @@ def fit_filtered_estimate(
         initial_state_eci_km_s=initial,
         initial_covariance=initial_covariance,
         config=SequentialODConfig(
-            numeric_backend="python",
+            numeric_backend=backend,
             integration_substep_s=10.0,
             reinitialize_after_maneuver=False,
             innovation_gate_probability=0.999,
         ),
-        propagator=OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="python"),
+        propagator=OrbitPropagator(model="two_body", integrator="rk4", numeric_backend=backend),
         orbit_context=OrbitContext(EARTH_MU_KM3_S2, mass_kg=250.0),
         truth_states_eci_km_s=selected_truth,
         output_dir=output_dir,
@@ -262,22 +287,36 @@ def fit_filtered_estimate(
         "fit_epochs_s": [float(value) for value in fit_epochs_s],
         "measurement_noise_km": float(measurement_noise_km),
         "selected_truth": selected_truth,
+        "numeric_backend": backend,
+        "numeric_stage": result.get("dynamics", {}).get("numeric_stage"),
     }
 
 
-def _history_from_segment(state: Sequence[float], times_s: Sequence[float], *, provider: str) -> AnalysisHistory:
-    _, history = _propagate_history(initial_state=state, times_s=times_s, state_provider_id=provider)
+def _history_from_segment(
+    state: Sequence[float], times_s: Sequence[float], *, provider: str,
+    numeric_backend: str = DEFAULT_RUST, numeric_paths: list[str] | None = None,
+) -> AnalysisHistory:
+    _, history = _propagate_history(
+        initial_state=state, times_s=times_s, state_provider_id=provider,
+        numeric_backend=numeric_backend, numeric_paths=numeric_paths,
+    )
     return history
 
 
-def _transport(state, covariance, start_s, end_s):
+def _transport(
+    state, covariance, start_s, end_s, *, numeric_backend: str = DEFAULT_RUST,
+    numeric_paths: list[str] | None = None,
+):
+    backend = normalize_numeric_backend(numeric_backend)
     model = AugmentedONPDynamics(
-        propagator=OrbitPropagator(model="two_body", integrator="rk4", numeric_backend="python"),
+        propagator=OrbitPropagator(model="two_body", integrator="rk4", numeric_backend=backend),
         context=OrbitContext(EARTH_MU_KM3_S2, mass_kg=250.0),
         environment={},
         step_s=10.0,
     )
     _, phi, noise = model.predict(state, start_s, end_s - start_s)
+    if numeric_paths is not None:
+        numeric_paths.append(str(model.last_numeric_path or model.propagator.last_numeric_path or "unknown"))
     return phi @ np.asarray(covariance) @ phi.T + noise
 
 
@@ -289,10 +328,15 @@ def _apply_extra_pass(
     truth_history: AnalysisHistory,
     observation_noise_km: float,
     bias_km: float = 0.0,
+    numeric_backend: str = DEFAULT_RUST,
+    numeric_paths: list[str] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Propagate the consumer, then assimilate a declared extra PV pass."""
 
-    states, _ = _propagate_history(initial_state=state_at_handoff, times_s=times_s, state_provider_id="estimate:extra")
+    states, _ = _propagate_history(
+        initial_state=state_at_handoff, times_s=times_s, state_provider_id="estimate:extra",
+        numeric_backend=numeric_backend, numeric_paths=numeric_paths,
+    )
     index = int(np.searchsorted(times_s, EXTRA_PASS_TIME_S))
     if index >= times_s.size or abs(float(times_s[index]) - EXTRA_PASS_TIME_S) > 1.0e-12:
         raise ImagingHandoffError("extra-pass epoch must coincide with the consumer history")
@@ -319,7 +363,10 @@ def _apply_extra_pass(
         raise ImagingHandoffError("expected finite bias and positive observation noise")
     observed[:3] += bias_km
     measurement_covariance = np.diag([observation_noise_km**2] * 3 + [(observation_noise_km / 1000.0) ** 2] * 3)
-    prior = _transport(state_at_handoff, covariance, times_s[0], EXTRA_PASS_TIME_S)
+    prior = _transport(
+        state_at_handoff, covariance, times_s[0], EXTRA_PASS_TIME_S,
+        numeric_backend=numeric_backend, numeric_paths=numeric_paths,
+    )
     gain = np.linalg.solve(prior + measurement_covariance, prior.T).T
     updated = states[index] + gain @ (observed - states[index])
     residual = np.eye(6) - gain
@@ -329,7 +376,8 @@ def _apply_extra_pass(
     # boundary rather than retroactively changing earlier navigation commands.
     if index + 1 < times_s.size:
         continued, _ = _propagate_history(
-            initial_state=updated, times_s=times_s[index:], state_provider_id="estimate:extra"
+            initial_state=updated, times_s=times_s[index:], state_provider_id="estimate:extra",
+            numeric_backend=numeric_backend, numeric_paths=numeric_paths,
         )
         states[index:] = continued
     return states, 0.5 * (updated_covariance + updated_covariance.T)
@@ -373,9 +421,11 @@ def evaluate_imaging_decision(
     image_start_s: float = IMAGE_START_S,
     image_end_s: float = IMAGE_END_S,
     fov_half_angle_rad: float = FOV_HALF_ANGLE_RAD,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> ImagingDecision:
     """Score achieved target inclusion using truth geometry and commanded pointing."""
 
+    backend = normalize_numeric_backend(numeric_backend)
     frame = frame_context_from_mapping({}, jd_utc_start=INITIAL_JD_UTC, source="imaging_continuity")
     times = np.arange(float(image_start_s), float(image_end_s) + 0.5, 1.0)
     if times.size == 0 or image_end_s <= image_start_s:
@@ -386,7 +436,10 @@ def evaluate_imaging_decision(
     observations: list[tuple[float, float, float]] = []
     physical_visible = False
     for time_s in times:
-        physical = evaluate_point_geometry(truth_history, frame, target, float(time_s), ImagingPointing.nadir())
+        physical = evaluate_point_geometry(
+            truth_history, frame, target, float(time_s), ImagingPointing.nadir(),
+            numeric_backend=backend,
+        )
         physical_visible = physical_visible or bool(physical.visible)
         if not physical.visible:
             continue
@@ -445,6 +498,7 @@ def run_imaging_handoff_study(
     *,
     extra_pass_noise_km: float = 0.02,
     future_observation_bias_km: float = 0.0,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     """Run the complete synthetic EO handoff and decision study.
 
@@ -453,10 +507,35 @@ def run_imaging_handoff_study(
     commands before that observation are unchanged.
     """
 
-    truth_states, truth_history = _truth_history()
+    backend = normalize_numeric_backend(numeric_backend)
+    numeric_paths: list[str] = []
+    truth_states, truth_history = _truth_history(numeric_backend=backend, numeric_paths=numeric_paths)
     truth_times = truth_history.times_s
     rng = np.random.default_rng(160003)
-    fit = fit_filtered_estimate(truth_states, truth_times, rng=rng)
+    fit = fit_filtered_estimate(truth_states, truth_times, rng=rng, numeric_backend=backend)
+    fit_stage = fit.get("numeric_stage")
+    if isinstance(fit_stage, dict):
+        numeric_paths.extend(str(path) for path in fit_stage.get("observed", ()) if path)
+    upstream_state = {
+        "object_id": OBJECT_ID,
+        "frame": "ECI",
+        "state_order": list(STATE_ORDER),
+        "initial_state": truth_states[0].tolist(),
+        "truth_times_s": truth_times.tolist(),
+        "maneuver": {"time_s": MANEUVER_TIME_S, "delta_v_km_s": [0.0, 0.02, 0.0]},
+        "provider": "truth:simulator",
+    }
+    schedule = {
+        "handoff_time_s": HANDOFF_TIME_S,
+        "outage_start_s": HANDOFF_TIME_S,
+        "extra_pass_time_s": EXTRA_PASS_TIME_S,
+        "image_window_s": [IMAGE_START_S, IMAGE_END_S],
+        "target_epoch_s": TARGET_EPOCH_S,
+        "fov_half_angle_rad": FOV_HALF_ANGLE_RAD,
+        "state_provider_id": "consumer:split",
+    }
+    upstream_state_sha256 = _stable_digest(upstream_state)
+    schedule_sha256 = _stable_digest(schedule)
     memory_owner = _EstimatorMemory(update_count=fit["fit_observation_count"])
     software_state = capture_software_state(
         producer_id="imaging-filter",
@@ -487,6 +566,8 @@ def run_imaging_handoff_study(
             "physical_maneuver": {"time_s": MANEUVER_TIME_S, "delta_v_km_s": [0.0, 0.02, 0.0]},
             "source_estimator_state": "filtered_state_only; smoothed_state_excluded",
             "software_state_sha256": software_state["state_sha256"],
+            "upstream_state_sha256": upstream_state_sha256,
+            "schedule_sha256": schedule_sha256,
         },
     )
     checked_handoff = validate_filtered_estimate_bundle(handoff)
@@ -498,11 +579,15 @@ def run_imaging_handoff_study(
         initial_state=consumed["state"],
         times_s=consumer_times,
         state_provider_id="consumer:split",
+        numeric_backend=backend,
+        numeric_paths=numeric_paths,
     )
     continuous_states, _ = _propagate_history(
         initial_state=fit["filtered_state"],
         times_s=consumer_times,
         state_provider_id="consumer:continuous",
+        numeric_backend=backend,
+        numeric_paths=numeric_paths,
     )
     extra_states, extra_covariance = _apply_extra_pass(
         consumed["state"],
@@ -511,10 +596,18 @@ def run_imaging_handoff_study(
         truth_history=truth_history,
         observation_noise_km=float(extra_pass_noise_km),
         bias_km=float(future_observation_bias_km),
+        numeric_backend=backend,
+        numeric_paths=numeric_paths,
     )
     pass_index = int(np.searchsorted(consumer_times, EXTRA_PASS_TIME_S))
-    prior_at_image = _transport(consumed["state"], consumed["covariance"], HANDOFF_TIME_S, TARGET_EPOCH_S)
-    after_at_image = _transport(extra_states[pass_index], extra_covariance, EXTRA_PASS_TIME_S, TARGET_EPOCH_S)
+    prior_at_image = _transport(
+        consumed["state"], consumed["covariance"], HANDOFF_TIME_S, TARGET_EPOCH_S,
+        numeric_backend=backend, numeric_paths=numeric_paths,
+    )
+    after_at_image = _transport(
+        extra_states[pass_index], extra_covariance, EXTRA_PASS_TIME_S, TARGET_EPOCH_S,
+        numeric_backend=backend, numeric_paths=numeric_paths,
+    )
     extra_history = _state_history_from_array(extra_states, consumer_times, "consumer:extra-pass")
     perfect_history = _state_history_from_array(truth_states, truth_times, "navigation:perfect-knowledge")
     target = _target_from_truth(truth_history, TARGET_EPOCH_S)
@@ -525,6 +618,7 @@ def run_imaging_handoff_study(
             target=target,
             covariance=None,
             case_id="perfect_knowledge",
+            numeric_backend=backend,
         ),
         evaluate_imaging_decision(
             truth_history=truth_history,
@@ -532,6 +626,7 @@ def run_imaging_handoff_study(
             target=target,
             covariance=prior_at_image,
             case_id="estimated_knowledge",
+            numeric_backend=backend,
         ),
         evaluate_imaging_decision(
             truth_history=truth_history,
@@ -539,6 +634,7 @@ def run_imaging_handoff_study(
             target=target,
             covariance=after_at_image,
             case_id="estimated_knowledge_extra_pass",
+            numeric_backend=backend,
         ),
     ]
     blocked_target = EarthPoint(-45.0, 0.0, point_id="physically_blocked_target")
@@ -549,6 +645,7 @@ def run_imaging_handoff_study(
             target=blocked_target,
             covariance=None,
             case_id="physical_visibility_control",
+            numeric_backend=backend,
         )
     )
     split_delta = np.max(np.abs(split_states - continuous_states), axis=1)
@@ -560,8 +657,19 @@ def run_imaging_handoff_study(
         truth_history=truth_history,
         observation_noise_km=float(extra_pass_noise_km),
         bias_km=float(future_observation_bias_km) + 0.25,
+        numeric_backend=backend,
+        numeric_paths=numeric_paths,
     )
     alternate = _compare_commands(consumer_times, extra_states, alternate_states, target)
+    observed_paths = sorted(set(path for path in numeric_paths if path))
+    numeric_stage = stage_receipt(
+        "imaging.handoff",
+        numeric_backend,
+        backend,
+        observed_paths,
+        binding=observed_paths or None,
+        binary=orbit_binary_identity() if any(path.startswith("rust") for path in observed_paths) else None,
+    )
     report = {
         "schema": SCHEMA,
         "study": "orbit_estimate_carried_into_imaging_mission",
@@ -581,6 +689,18 @@ def run_imaging_handoff_study(
             "state_order": list(STATE_ORDER),
             "maneuver_applied_once": True,
             "truth_not_used_as_navigation": True,
+        },
+        "upstream": {
+            "state": upstream_state,
+            "state_sha256": upstream_state_sha256,
+            "schedule": schedule,
+            "schedule_sha256": schedule_sha256,
+        },
+        "numeric": {
+            "backend": numeric_stage,
+            "fit": fit_stage,
+            "future_observation_cutoff_s": EXTRA_PASS_TIME_S,
+            "future_smoothed_state_used": False,
         },
         "fit": {
             "estimator": "sim.estimation.sequential_od.run_sequential_orbit_od",
@@ -662,10 +782,13 @@ def _causal(row):
     )
 
 
-def run_imaging_handoff_study_in_memory_for_future_control(*, future_observation_bias_km: float) -> dict[str, float]:
+def run_imaging_handoff_study_in_memory_for_future_control(
+    *, future_observation_bias_km: float, numeric_backend: str = DEFAULT_RUST,
+) -> dict[str, float]:
     """Compare two actual measurement updates at the declared extra pass."""
-    truth, history = _truth_history()
-    fit = fit_filtered_estimate(truth, history.times_s)
+    backend = normalize_numeric_backend(numeric_backend)
+    truth, history = _truth_history(numeric_backend=backend)
+    fit = fit_filtered_estimate(truth, history.times_s, numeric_backend=backend)
     times = np.arange(HANDOFF_TIME_S, IMAGE_END_S + 10.0, 10.0)
     states = [
         _apply_extra_pass(
@@ -675,6 +798,7 @@ def run_imaging_handoff_study_in_memory_for_future_control(*, future_observation
             truth_history=history,
             observation_noise_km=0.02,
             bias_km=bias,
+            numeric_backend=backend,
         )[0]
         for bias in (0.0, future_observation_bias_km)
     ]
@@ -692,8 +816,20 @@ def verify_imaging_handoff_report(path: str | Path) -> dict[str, Any]:
     report = json.loads(report_path.read_text(encoding="utf-8"))
     if report.get("schema") != SCHEMA:
         raise ImagingHandoffError("unsupported imaging continuity report schema")
+    upstream = report.get("upstream")
+    if not isinstance(upstream, dict):
+        raise ImagingHandoffError("imaging report is missing upstream state/schedule binding")
+    if upstream.get("state_sha256") != _stable_digest(upstream.get("state")):
+        raise ImagingHandoffError("upstream state digest mismatch")
+    if upstream.get("schedule_sha256") != _stable_digest(upstream.get("schedule")):
+        raise ImagingHandoffError("schedule digest mismatch")
     bundle = report.get("handoff", {}).get("bundle")
     validate_filtered_estimate_bundle(bundle)
+    metadata = bundle.get("metadata", {}) if isinstance(bundle, dict) else {}
+    if metadata.get("upstream_state_sha256") != upstream.get("state_sha256"):
+        raise ImagingHandoffError("handoff upstream state binding mismatch")
+    if metadata.get("schedule_sha256") != upstream.get("schedule_sha256"):
+        raise ImagingHandoffError("handoff schedule binding mismatch")
     causal = report["verification"]["future_observation_causality"]
     if causal["status"] != "passed" or not _causal(causal):
         raise ImagingHandoffError("future observation control failed")

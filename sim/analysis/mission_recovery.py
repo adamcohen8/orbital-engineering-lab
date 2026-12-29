@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -16,8 +17,14 @@ from sim.dynamics.orbit.elements import (
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.lambert import solve_lambert_universal_variable
 from sim.dynamics.orbit.two_body import propagate_two_body_rk4
-from sim.orbital_calculator import mission_recovery_from_intrack_impulse, rocket_equation_mass_ratio
-from sim.presets.thrusters import resolve_thruster_max_thrust_n_from_specs
+from sim.orbital_calculator import (
+    apogee_perigee_from_elements,
+    mission_recovery_from_intrack_impulse,
+    rocket_equation_mass_ratio,
+)
+from sim.presets.thrusters import resolve_thruster_max_thrust_n_from_specs, resolve_thruster_preset_from_specs
+
+_SCALAR_RK4 = propagate_two_body_rk4
 
 
 class _UnsupportedOrbitTransferCandidate(ValueError):
@@ -55,8 +62,19 @@ def build_mission_recovery_summary(
             object_id=object_id,
             notes=[f"Object '{object_id}' needs finite initial and assessment states for orbit recovery."],
         )
-    initial_elements = rv_to_coe_eci(initial_state[:3], initial_state[3:6])
-    final_elements = rv_to_coe_eci(final_state[:3], final_state[3:6])
+    if np.linalg.norm(final_state[:3]) <= EARTH_RADIUS_KM:
+        return _unavailable_summary(
+            section=section, object_id=object_id, notes=["Assessment state is at or below Earth's surface."]
+        )
+    try:
+        initial_elements = rv_to_coe_eci(initial_state[:3], initial_state[3:6])
+        final_elements = rv_to_coe_eci(final_state[:3], final_state[3:6])
+    except ValueError as exc:
+        return _unavailable_summary(
+            section=section,
+            object_id=object_id,
+            notes=[f"Object '{object_id}' needs supported initial and assessment orbits for recovery. {exc}"],
+        )
     target_orbit_configured = bool(getattr(section, "target_orbit", {}) or {})
     target_elements = _resolve_target_orbit_elements(section=section, fallback_elements=initial_elements)
     target_reference_state = _state_from_elements(target_elements)
@@ -347,7 +365,10 @@ def _resolve_isp_s(*, cfg: Any, object_id: str, section: Any) -> float | None:
         return isp
     obj = object_section(cfg, object_id)
     specs = dict(getattr(obj, "specs", {}) or {}) if obj is not None else {}
-    return _finite_positive(specs.get("isp_s", specs.get("thruster_isp_s")))
+    if "isp_s" in specs or "thruster_isp_s" in specs:
+        return _finite_positive(specs.get("isp_s", specs.get("thruster_isp_s")))
+    preset = resolve_thruster_preset_from_specs(specs)
+    return None if preset is None else _finite_positive(preset.isp_s)
 
 
 def _resolve_max_thrust_n(*, cfg: Any, object_id: str, section: Any) -> float | None:
@@ -404,6 +425,23 @@ def _local_shape_target(elements: ClassicalOrbitalElements, state: np.ndarray) -
     return np.hstack(coe_to_rv_eci(**coes))
 
 
+def _intersects_earth(elements: ClassicalOrbitalElements) -> bool:
+    return apogee_perigee_from_elements(elements.a_km, elements.ecc).perigee_altitude_km <= 0.0
+
+
+def _recovery_departure(
+    state: np.ndarray, elements: ClassicalOrbitalElements, wait_s: float,
+) -> np.ndarray | None:
+    # A burn before impact can still be useful. Check both the coast endpoint
+    # and an intervening perigee, even if the endpoint has risen above Earth.
+    if _intersects_earth(elements):
+        perigee_time = _time_to_apsis_s(elements, "perigee")
+        if perigee_time is not None and perigee_time <= wait_s:
+            return None
+    departure = _propagate_state(state, wait_s) if wait_s else state
+    return departure if np.linalg.norm(departure[:3]) > EARTH_RADIUS_KM else None
+
+
 def _estimate_recovery(
     *,
     section: Any,
@@ -432,7 +470,8 @@ def _estimate_recovery(
             slot_tolerance_deg=float(getattr(section, "slot_tolerance_deg", 1.0)),
             max_phasing_orbits=int(getattr(section, "max_phasing_orbits", 5000)),
         )
-        notes.extend(calc.notes)
+        if goal != "orbit_slot":
+            notes.extend(calc.notes)
         notes.append("Disturbance was inferred from the simulated final orbit, not from a declared burn.")
         if mass_kg is None or isp_s is None:
             notes.append("Propellant estimate unavailable because spacecraft mass or Isp was not available.")
@@ -440,13 +479,45 @@ def _estimate_recovery(
             shape_wait_s = 0.0
         else:
             shape_wait_s = _time_to_apsis_s(final_elements, str(calc.disturbance_apsis))
+        if (
+            (goal == "orbit_slot" and (calc.disturbed_perigee_altitude_km <= 0.0 or _intersects_earth(final_elements)))
+            or (goal == "orbit_shape" and _intersects_earth(final_elements) and shape_wait_s is not None
+                and _recovery_departure(final_state, final_elements, shape_wait_s) is None)
+        ):
+            notes.append("Earth intersection prevents the required same-apsis recovery coast.")
+            return {
+                "available": False,
+                "method": "sim_state_inferred_intrack_impulse",
+                "recovery_delta_v_m_s": None,
+                "recovery_time_s": None,
+                "recovery_time_basis": "unavailable",
+                "propellant_kg": None,
+                "propellant_fraction": None,
+                "disturbance_delta_v_m_s": float(calc.disturbance_delta_v_m_s),
+                "disturbance_apsis": calc.disturbance_apsis,
+                "disturbed_period_s": float(calc.disturbed_period_s),
+                "slot_recovery_found": False,
+                "slot_recovery_time_s": None,
+                "slot_recovery_wait_time_s": None,
+                "best_slot_wait_time_s": None,
+                "local_orbit_shape_delta_v_m_s": local_delta_v_m_s,
+                "local_orbit_shape_position_error_km": local_position_error_km,
+                "notes": notes,
+            }
         if goal == "orbit_slot":
             slot = _slot_recovery_from_assessment(
                 calc=calc,
+                initial_state=initial_state,
+                final_state=final_state,
+                final_elements=final_elements,
+                apsis_wait_s=shape_wait_s,
                 assessment_time_s=assessment_time_s,
-                slot_tolerance_deg=float(getattr(section, "slot_tolerance_deg", 1.0)),
+                slot_tolerance_deg=_slot_tolerances(
+                    section=section, tolerances=getattr(section, "element_tolerances", {}) or {},
+                )["slot_phase_deg"],
                 max_phasing_orbits=int(getattr(section, "max_phasing_orbits", 5000)),
             )
+            notes.extend(_slot_search_notes(slot))
             recovery_time_s = slot["slot_recovery_wait_time_s"]
             if recovery_time_s is None:
                 recovery_time_s = slot["best_slot_wait_time_s"]
@@ -459,25 +530,17 @@ def _estimate_recovery(
             "method": "sim_state_inferred_intrack_impulse",
             "recovery_delta_v_m_s": float(calc.recovery_delta_v_m_s),
             "recovery_time_s": None if recovery_time_s is None else float(recovery_time_s),
-            "recovery_time_basis": "from_disturbance_apsis" if goal == "orbit_slot" else "from_assessment_state_to_same_apsis",
+            "recovery_time_basis": "from_assessment_state_to_slot" if goal == "orbit_slot" else "from_assessment_state_to_same_apsis",
             "propellant_kg": None if mass_kg is None or isp_s is None else float(calc.recovery_propellant_kg),
             "propellant_fraction": None if mass_kg is None or isp_s is None else float(calc.recovery_propellant_fraction),
             "disturbance_delta_v_m_s": float(calc.disturbance_delta_v_m_s),
             "disturbance_apsis": calc.disturbance_apsis,
             "disturbed_period_s": float(calc.disturbed_period_s),
-            "slot_recovery_found": bool(calc.slot_recovery_found),
-            "slot_recovery_orbits": calc.slot_recovery_orbits,
-            "slot_recovery_time_s": calc.slot_recovery_time_s,
-            "slot_recovery_phase_error_deg": calc.slot_recovery_phase_error_deg,
-            "best_slot_orbits": int(calc.best_slot_orbits),
-            "best_slot_time_s": float(calc.best_slot_time_s),
-            "best_slot_phase_error_deg": float(calc.best_slot_phase_error_deg),
+            **(_calculator_slot_fields(calc) if slot is None else slot),
             "local_orbit_shape_delta_v_m_s": local_delta_v_m_s,
             "local_orbit_shape_position_error_km": local_position_error_km,
             "notes": notes,
         }
-        if slot is not None:
-            row.update(slot)
         return row
     if mass_kg is None or isp_s is None:
         notes.append("Propellant estimate unavailable because spacecraft mass or Isp was not available.")
@@ -635,7 +698,11 @@ def _generate_recovery_candidates(
         analytic_start = len(candidates)
 
         def append_state_match(wait_s: float) -> None:
-            disturbed_state = _propagate_state(final_state, wait_s) if wait_s else final_state
+            disturbed_state = _recovery_departure(final_state, final_elements, wait_s)
+            if disturbed_state is None:
+                reason = "earth_intersection_before_burn"
+                candidate_rejections[reason] = candidate_rejections.get(reason, 0) + 1
+                return
             try:
                 candidate = _candidate_from_state_match(
                     candidate_id=f"candidate_{len(candidates) + 1:03d}",
@@ -669,7 +736,9 @@ def _generate_recovery_candidates(
             final_elements=final_elements,
             final_state=final_state,
         )
-        if in_track is not None:
+        if in_track is not None and not recovery_estimate["available"]:
+            candidate_rejections["earth_intersection_before_burn"] = 1
+        elif in_track is not None:
             candidates.extend(
                 _intrack_recovery_candidates(
                     section=section,
@@ -711,6 +780,7 @@ def _generate_recovery_candidates(
             assessment_time_s=assessment_time_s,
             initial_state=initial_state,
             final_state=final_state,
+            final_elements=final_elements,
             target_elements=target_elements,
             target_reference_state=target_reference_state,
             mass_kg=mass_kg,
@@ -729,7 +799,8 @@ def _generate_recovery_candidates(
             start_index=len(candidates) + 1,
         )
         candidates.extend(transfer_candidates)
-        candidate_rejections.update(transfer_rejections)
+        for reason, count in transfer_rejections.items():
+            candidate_rejections[reason] = candidate_rejections.get(reason, 0) + count
 
     unique: dict[tuple[str, float], dict[str, Any]] = {}
     for candidate in candidates:
@@ -750,6 +821,8 @@ def _generate_recovery_candidates(
     ranked = sorted(
         unique.values(),
         key=lambda item: (
+            # Apply the same eligibility rule before truncating the candidate list.
+            not _recommendable(item),
             not bool(item.get("feasible", False)),
             float(item.get("planned_delta_v_m_s", math.inf)),
             float(item.get("planned_time_s", math.inf)),
@@ -757,7 +830,18 @@ def _generate_recovery_candidates(
     )
     candidate_families = {str(item.get("source_family") or "") for item in ranked}
     if {"analytic_reconstitution", "orbit_transfer"}.issubset(candidate_families):
-        ranked = _retain_transfer_with_analytical_baseline(ranked, candidate_count)
+        if candidate_count > 1 or getattr(section, "target_orbit", None):
+            ranked = _retain_transfer_with_analytical_baseline(ranked, candidate_count)
+        else:
+            # One slot and a shared target. Honor a single requested objective
+            # before truncation. Multiple objectives keep the default ranking.
+            modes = set(planner_cfg.get("modes") or ())
+            if len(modes) == 1:
+                selected = _recommended_candidate(
+                    ranked, mode=next(iter(modes)), max_delta_v_m_s=max_delta_v_m_s, max_time_s=max_time_s,
+                )
+                if selected is not None:
+                    ranked = [selected]
     return (
         [
             {**candidate, "candidate_id": f"candidate_{idx:03d}"}
@@ -774,6 +858,7 @@ def _orbit_transfer_lambert_candidates(
     assessment_time_s: float,
     initial_state: np.ndarray,
     final_state: np.ndarray,
+    final_elements: ClassicalOrbitalElements,
     target_elements: ClassicalOrbitalElements,
     target_reference_state: np.ndarray,
     mass_kg: float | None,
@@ -810,12 +895,16 @@ def _orbit_transfer_lambert_candidates(
     candidates: list[dict[str, Any]] = []
     solver_rejections = 0
     unsupported_orbit_rejections = 0
+    departure_rejections = 0
     for departure_wait_s in departure_times:
         remaining = max_time_s - float(departure_wait_s)
         if remaining < min_tof:
             continue
         tof_values = _sample_transfer_axis(min_tof, min(max_tof, remaining), tof_samples)
-        departure_state = _propagate_state(final_state, float(departure_wait_s))
+        departure_state = _recovery_departure(final_state, final_elements, float(departure_wait_s))
+        if departure_state is None:
+            departure_rejections += len(tof_values) * len(branches) * (anomaly_samples if goal == "orbit_shape" else 1)
+            continue
         for tof_s in tof_values:
             total_time_s = float(departure_wait_s + tof_s)
             target_states = _orbit_transfer_target_states(
@@ -898,12 +987,30 @@ def _orbit_transfer_lambert_candidates(
     rejection_counts = {
         reason: count
         for reason, count in (
+            ("earth_intersection_before_burn", departure_rejections),
             ("lambert_solver", solver_rejections),
             ("unsupported_post_transfer_orbit", unsupported_orbit_rejections),
         )
         if count
     }
     return candidates, rejection_counts
+
+
+def _lambert_arc_intersects_earth(departure: np.ndarray, arrival: np.ndarray) -> bool:
+    """Screen the flown zero-revolution arc, including unbound Lambert conics."""
+    from sim.orbital_calculator import rv_to_robust_elements
+
+    if min(np.linalg.norm(departure[:3]), np.linalg.norm(arrival[:3])) <= EARTH_RADIUS_KM:
+        return True
+    try:
+        orbit = rv_to_robust_elements(*departure)
+    except ValueError as exc:
+        raise _UnsupportedOrbitTransferCandidate("Unsupported Lambert transfer orbit.") from exc
+    if orbit.perigee_altitude_km > 0.0:
+        return False
+    # A sub-surface perigee outside the traversed angle is harmless.
+    sweep_deg = _position_angle_error_deg(departure, arrival) % 360.0
+    return orbit.true_anomaly_deg is None or orbit.true_anomaly_deg + sweep_deg >= 360.0
 
 
 def _orbit_transfer_candidate_row(
@@ -942,9 +1049,18 @@ def _orbit_transfer_candidate_row(
     velocity_residual_m_s = None
     simulated_delta_v = None
     simulated_recovery_time = None
+    post_burn1 = np.hstack((departure_state[:3], departure_state[3:6] + burn1_km_s))
+    intersects_earth = _lambert_arc_intersects_earth(post_burn1, target_state)
+    # The transfer can clear Earth yet arrive at a high point of an
+    # Earth-intersecting orbit. Screen the target even without replay.
+    destination_intersects_earth = _intersects_earth(target_elements)
+    if intersects_earth or destination_intersects_earth:
+        feasible = False
     if simulate_candidates:
-        post_burn1 = np.hstack((departure_state[:3], departure_state[3:6] + burn1_km_s))
-        transfer_arrival = _propagate_state(post_burn1, time_of_flight_s)
+        try:
+            transfer_arrival = _propagate_state(post_burn1, time_of_flight_s, lambert_replay=True)
+        except ValueError as exc:
+            raise _UnsupportedOrbitTransferCandidate("Could not propagate the Lambert transfer arc.") from exc
         recovered_state = np.hstack((transfer_arrival[:3], transfer_arrival[3:6] + burn2_km_s))
         position_residual_km = float(np.linalg.norm(recovered_state[:3] - target_state[:3]))
         velocity_residual_m_s = float(np.linalg.norm(recovered_state[3:6] - target_state[3:6]) * 1000.0)
@@ -956,6 +1072,9 @@ def _orbit_transfer_candidate_row(
             raise _UnsupportedOrbitTransferCandidate(
                 "Simulated post-transfer state is outside the supported elliptical Earth-centered orbit domain."
             ) from exc
+        if _intersects_earth(recovered_elements):
+            destination_intersects_earth = True
+            feasible = False
         reference_elements = (
             rv_to_coe_eci(target_state[:3], target_state[3:6]) if goal == "orbit_slot" else target_elements
         )
@@ -989,6 +1108,10 @@ def _orbit_transfer_candidate_row(
         "Minimum delta-v claims apply only to the configured sampled search grid.",
         "Verified field reflects deterministic two-body propagation of the planned impulses.",
     ]
+    if intersects_earth:
+        notes.append("The Lambert transfer arc intersects Earth before arrival.")
+    if destination_intersects_earth:
+        notes.append("The post-transfer recovery orbit intersects Earth.")
     if collapsed:
         notes.append(
             f"Collapsed {collapsed} Lambert impulse(s) at or below "
@@ -1031,6 +1154,9 @@ def _orbit_transfer_candidate_row(
 
 def _candidate_rejection_warnings(candidate_rejections: dict[str, int]) -> list[str]:
     warnings: list[str] = []
+    impact_rejections = candidate_rejections.get("earth_intersection_before_burn", 0)
+    if impact_rejections:
+        warnings.append(f"Skipped {impact_rejections} recovery coasts reaching Earth before the burn.")
     local_rejections = candidate_rejections.get("unsupported_local_recovery_orbit", 0)
     if local_rejections:
         warnings.append(
@@ -1139,6 +1265,13 @@ def _sample_transfer_axis(start: float, stop: float, count: int) -> np.ndarray:
 
 
 def _best_orbit_transfer_candidates_per_time(candidates: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def rank(candidate: dict[str, Any]) -> tuple[bool, bool, float]:
+        return (
+            not candidate["feasible"],
+            not candidate["verified"],
+            float(candidate["planned_delta_v_m_s"]),
+        )
+
     best: dict[tuple[float, bool], dict[str, Any]] = {}
     for candidate in candidates:
         key = (
@@ -1146,9 +1279,7 @@ def _best_orbit_transfer_candidates_per_time(candidates: list[dict[str, Any]]) -
             bool(candidate.get("lambert_short_way", True)),
         )
         existing = best.get(key)
-        if existing is None or float(candidate.get("planned_delta_v_m_s", math.inf)) < float(
-            existing.get("planned_delta_v_m_s", math.inf)
-        ):
+        if existing is None or rank(candidate) < rank(existing):
             best[key] = candidate
     return list(best.values())
 
@@ -1202,6 +1333,8 @@ def _candidate_from_state_match(
         recovered_elements = rv_to_coe_eci(recovered_state[:3], recovered_state[3:6])
     except ValueError as exc:
         raise _UnsupportedOrbitTransferCandidate("Unsupported local velocity match.") from exc
+    if _intersects_earth(recovered_elements):
+        raise _UnsupportedOrbitTransferCandidate("Local velocity match leaves an Earth-intersecting orbit.")
     errors = _element_errors(initial_elements, recovered_elements, target_state, recovered_state)
     if "slot_phase_deg" in tolerances:
         errors["slot_phase_deg"] = _position_angle_error_deg(target_state, recovered_state)
@@ -1302,10 +1435,15 @@ def _intrack_recovery_candidates(
             )
         )
     if goal == "orbit_slot":
+        slot_tolerances = _slot_tolerances(section=section, tolerances=tolerances)
         slot = _slot_recovery_from_assessment(
             calc=calc,
+            initial_state=initial_state,
+            final_state=final_state,
+            final_elements=final_elements,
+            apsis_wait_s=shape_time,
             assessment_time_s=assessment_time_s,
-            slot_tolerance_deg=float(getattr(section, "slot_tolerance_deg", 1.0)),
+            slot_tolerance_deg=slot_tolerances["slot_phase_deg"],
             max_phasing_orbits=int(getattr(section, "max_phasing_orbits", 5000)),
         )
         slot_time = slot["slot_recovery_wait_time_s"]
@@ -1326,23 +1464,12 @@ def _intrack_recovery_candidates(
                 mass_kg=mass_kg,
                 isp_s=isp_s,
                 max_thrust_n=max_thrust_n,
-                tolerances=_slot_tolerances(section=section, tolerances=tolerances),
+                tolerances=slot_tolerances,
                 max_delta_v_m_s=max_delta_v_m_s,
                 max_time_s=max_time_s,
                 simulate_candidates=simulate_candidates,
-                notes=list(calc.notes)
-                + [
-                    "Candidate uses the orbital-calculator slot phasing search.",
-                    f"Best slot phase error deg: {float(calc.best_slot_phase_error_deg):.6g}.",
-                ],
-                extra={
-                    "slot_recovery_found": bool(calc.slot_recovery_found),
-                    "slot_recovery_orbits": calc.slot_recovery_orbits,
-                    "slot_recovery_phase_error_deg": calc.slot_recovery_phase_error_deg,
-                    "best_slot_orbits": int(calc.best_slot_orbits),
-                    "best_slot_phase_error_deg": float(calc.best_slot_phase_error_deg),
-                    **slot,
-                },
+                notes=_slot_search_notes(slot),
+                extra=slot,
             )
         )
     return rows
@@ -1396,6 +1523,10 @@ def _simple_impulse_candidate(
                 expected_element_errors["slot_phase_deg"] = _position_angle_error_deg(target_state, recovered_state)
         expected_final_elements = _elements_dict(recovered_elements)
         within_tolerances = _within_tolerances(expected_element_errors, tolerances)
+    elif goal == "orbit_slot" and extra and extra.get("slot_recovery_found") is False:
+        # A known phase miss rules out the estimate. A hit alone cannot
+        # establish all element tolerances without replay.
+        within_tolerances = False
     row = {
         "candidate_id": candidate_id,
         "source": source,
@@ -1450,25 +1581,30 @@ def _candidate_score(delta_v_m_s: float, recovery_time_s: float, max_delta_v_m_s
     return float((delta_v_m_s / dv_den) + (recovery_time_s / t_den))
 
 
-def _recommended_candidate_id(
+def _recommendable(candidate: dict[str, Any]) -> bool:
+    # An unsimulated estimate may lack evidence, but a known tolerance
+    # violation still rules it out. Replayed candidates require verification.
+    return bool(
+        candidate.get("feasible")
+        and candidate.get("within_tolerances") is not False
+        and (candidate.get("verified") or candidate.get("simulated_delta_v_m_s") is None)
+    )
+
+
+def _recommended_candidate(
     candidates: list[dict[str, Any]],
     *,
     mode: str,
     max_delta_v_m_s: float | None,
     max_time_s: float,
     preferred_source_family: str | None = None,
-) -> str | None:
+) -> dict[str, Any] | None:
     eligible = candidates
     if preferred_source_family is not None:
         eligible = [
             item for item in candidates if item.get("source_family") == preferred_source_family
         ]
-    # A simulated miss is evidence against the candidate. Only an explicitly
-    # unsimulated search may recommend a budget-feasible unverified estimate.
-    feasible = [
-        item for item in eligible
-        if item.get("feasible") and (item.get("verified") or item.get("simulated_delta_v_m_s") is None)
-    ]
+    feasible = [item for item in eligible if _recommendable(item)]
     if not feasible:
         return None
     verified = [item for item in feasible if bool(item.get("verified", False))]
@@ -1492,12 +1628,59 @@ def _recommended_candidate_id(
         selected = min(constrained, key=lambda item: float(item.get("score", math.inf)))
     else:
         selected = min(feasible, key=lambda item: (float(item.get("planned_delta_v_m_s", math.inf)), float(item.get("planned_time_s", math.inf))))
+    return selected
+
+
+def _recommended_candidate_id(
+    candidates: list[dict[str, Any]],
+    *,
+    mode: str,
+    max_delta_v_m_s: float | None,
+    max_time_s: float,
+    preferred_source_family: str | None = None,
+) -> str | None:
+    selected = _recommended_candidate(
+        candidates,
+        mode=mode,
+        max_delta_v_m_s=max_delta_v_m_s,
+        max_time_s=max_time_s,
+        preferred_source_family=preferred_source_family,
+    )
+    if selected is None:
+        return None
     return str(selected.get("candidate_id"))
+
+
+def _calculator_slot_fields(calc: Any) -> dict[str, Any]:
+    return {
+        "slot_recovery_found": bool(calc.slot_recovery_found),
+        "slot_recovery_orbits": calc.slot_recovery_orbits,
+        "slot_recovery_time_s": calc.slot_recovery_time_s,
+        "slot_recovery_phase_error_deg": calc.slot_recovery_phase_error_deg,
+        "best_slot_orbits": int(calc.best_slot_orbits),
+        "best_slot_time_s": float(calc.best_slot_time_s),
+        "best_slot_phase_error_deg": float(calc.best_slot_phase_error_deg),
+    }
+
+
+def _slot_search_notes(slot: dict[str, Any]) -> list[str]:
+    if slot["best_slot_phase_error_from_assessment_deg"] is None:
+        return ["Slot phasing requires positive reference and disturbed periods."]
+    return [
+        "Two-body slot phasing uses the observed assessment state.",
+        f"Best assessment phase error was {slot['best_slot_phase_error_deg']:.6g} deg.",
+        "The separate run-start calculator assumed an initial impulse and found a best phase error "
+        f"of {slot['run_start_calculator']['best_slot_phase_error_deg']:.6g} deg.",
+    ]
 
 
 def _slot_recovery_from_assessment(
     *,
     calc: Any,
+    initial_state: np.ndarray,
+    final_state: np.ndarray,
+    final_elements: ClassicalOrbitalElements,
+    apsis_wait_s: float | None,
     assessment_time_s: float,
     slot_tolerance_deg: float,
     max_phasing_orbits: int,
@@ -1506,6 +1689,7 @@ def _slot_recovery_from_assessment(
     reference_period = float(calc.reference_period_s)
     if disturbed_period <= 0.0 or reference_period <= 0.0:
         return {
+            "slot_recovery_found": False,
             "slot_recovery_wait_time_s": None,
             "slot_recovery_total_time_s": None,
             "slot_recovery_orbits_from_assessment": None,
@@ -1516,8 +1700,46 @@ def _slot_recovery_from_assessment(
             "best_slot_phase_error_from_assessment_deg": None,
         }
     elapsed = max(float(assessment_time_s), 0.0)
-    min_orbit = max(1, int(math.ceil((elapsed - 1e-9) / disturbed_period)))
-    max_orbit = max(int(max_phasing_orbits), min_orbit)
+    # Anchor the search to the observed line of apsides. The burn epoch
+    # need not be known and may be several revolutions before assessment.
+    zero_impulse = calc.disturbance_apsis == "circular"
+    if zero_impulse:
+        first_orbit = max(1, int(math.ceil((elapsed - 1e-9) / reference_period)))
+        first_wait = max(0.0, first_orbit * reference_period - elapsed)
+        # The in-track inference tolerates a small plane change. Only
+        # coplanar circular motion cancels from the position angle.
+        h0 = np.cross(initial_state[:3], initial_state[3:6])
+        hf = np.cross(final_state[:3], final_state[3:6])
+        coplanar = np.linalg.norm(np.cross(h0, hf)) <= 1e-12 * np.linalg.norm(h0) * np.linalg.norm(hf)
+        if final_elements.ecc <= 1e-12 and coplanar:
+            phase = _position_angle_error_deg(initial_state, final_state)
+            return_error = abs(_wrap_signed_deg(360.0 * (elapsed / reference_period) - phase))
+        else:
+            # Equal semimajor axes can still leave a cross-track or eccentric phase error.
+            # At the next full reference period the target is back at its
+            # initial position. Advance the measured ellipse to that epoch.
+            from sim.dynamics.orbit.tle import _solve_eccentric_anomaly
+
+            e = final_elements.ecc
+            mean = _mean_anomaly_from_true(math.radians(final_elements.true_anomaly_deg), e)
+            rate = math.sqrt(EARTH_MU_KM3_S2 / final_elements.a_km**3)
+            anomaly = _solve_eccentric_anomaly(mean + rate * first_wait, e)
+            elements = _elements_dict(final_elements)
+            elements["true_anomaly_deg"] = math.degrees(
+                math.atan2(math.sqrt(1 - e * e) * math.sin(anomaly), math.cos(anomaly) - e)
+            )
+            returned = np.hstack(coe_to_rv_eci(**elements))
+            return_error = abs(_position_angle_error_deg(initial_state, returned))
+    else:
+        # An apsis at assessment can already be a return. Before one
+        # disturbed period has elapsed, only the impulse itself is possible.
+        first_wait = disturbed_period if apsis_wait_s is None else apsis_wait_s
+        if first_wait <= 1e-9 and elapsed < disturbed_period - 1e-9:
+            first_wait = disturbed_period
+        apsis = _elements_dict(final_elements)
+        apsis["true_anomaly_deg"] = 180.0 if calc.disturbance_apsis == "apogee" else 0.0
+        apsis_state = np.hstack(coe_to_rv_eci(**apsis))
+        apsis_phase_deg = _position_angle_error_deg(initial_state, apsis_state)
     reference_mean_motion = 2.0 * math.pi / reference_period
     best_orbit: int | None = None
     best_error = float("inf")
@@ -1525,12 +1747,15 @@ def _slot_recovery_from_assessment(
     found_orbit: int | None = None
     found_error: float | None = None
     found_wait: float | None = None
-    for orbit_count in range(min_orbit, max_orbit + 1):
-        total_time = float(orbit_count * disturbed_period)
-        wait_time = total_time - elapsed
-        if wait_time < -1e-6:
-            continue
-        phase_error = abs(_wrap_signed_deg(math.degrees(reference_mean_motion * total_time)))
+    # Equal periods cannot improve the phase on a later return.
+    search_count = 1 if zero_impulse else int(max_phasing_orbits)
+    for orbit_count in range(1, search_count + 1):
+        wait_time = first_wait + (orbit_count - 1) * disturbed_period
+        total_time = elapsed + wait_time
+        if zero_impulse:
+            phase_error = return_error
+        else:
+            phase_error = abs(_wrap_signed_deg(math.degrees(reference_mean_motion * total_time) - apsis_phase_deg))
         if phase_error < best_error:
             best_error = phase_error
             best_orbit = orbit_count
@@ -1540,9 +1765,19 @@ def _slot_recovery_from_assessment(
             found_error = phase_error
             found_wait = max(wait_time, 0.0)
             break
-    best_total = None if best_orbit is None else float(best_orbit * disturbed_period)
-    found_total = None if found_orbit is None else float(found_orbit * disturbed_period)
+    best_total = None if best_wait is None else elapsed + best_wait
+    found_total = None if found_wait is None else elapsed + found_wait
     return {
+        # Summary times remain run-relative. The standalone calculator
+        # assumes an impulse at run start and can predict a different result.
+        "run_start_calculator": _calculator_slot_fields(calc),
+        "slot_recovery_found": found_orbit is not None,
+        "slot_recovery_orbits": found_orbit,
+        "slot_recovery_time_s": found_total,
+        "slot_recovery_phase_error_deg": found_error,
+        "best_slot_orbits": best_orbit,
+        "best_slot_time_s": best_total,
+        "best_slot_phase_error_deg": best_error,
         "slot_recovery_wait_time_s": None if found_wait is None else float(found_wait),
         "slot_recovery_total_time_s": found_total,
         "slot_recovery_orbits_from_assessment": found_orbit,
@@ -1600,13 +1835,38 @@ def _burn_duration_s(
     return float(abs(float(delta_v_m_s)) / acceleration_m_s2)
 
 
-def _propagate_state(state: np.ndarray, dt_s: float) -> np.ndarray:
+def _propagate_state(state: np.ndarray, dt_s: float, *, lambert_replay: bool = False) -> np.ndarray:
     if dt_s <= 0.0:
         return np.asarray(state, dtype=float).reshape(6).copy()
     out = np.asarray(state, dtype=float).reshape(6).copy()
-    max_step_s = 60.0
+    # A 60 s RK4 step can miss the 10 m Lambert verification gate even
+    # for a clear near-Hohmann transfer. Keep the other coast grids intact.
+    max_step_s = 30.0 if lambert_replay else 60.0
     steps = max(int(math.ceil(abs(float(dt_s)) / max_step_s)), 1)
     h = float(dt_s) / float(steps)
+    # Fixed-width point-mass coasts share the native RK4 arithmetic. Leave
+    # replaced scalar steppers and explicit underflow handling on their path.
+    if lambert_replay or (
+        propagate_two_body_rk4 is _SCALAR_RK4 and steps <= sys.maxsize and np.geterr()["under"] == "ignore"
+    ):
+        from sim.rust_targeting_backend import try_two_body_coast
+
+        try:
+            replay = try_two_body_coast(out, step_s=h, steps=steps, mu_km3_s2=EARTH_MU_KM3_S2)
+        except ValueError as exc:
+            # Replay rejected states from the unchanged input for the scalar
+            # zero-radius and nonfinite semantics. Keep Lambert errors strict.
+            if lambert_replay or str(exc) not in {
+                "targeting state must be finite", "position must be nonzero",
+                "state must contain only finite values",
+            }:
+                raise
+        except RuntimeError as exc:
+            if lambert_replay or not isinstance(exc.__cause__, ImportError):
+                raise
+        else:
+            if replay is not None:
+                return replay if lambert_replay else np.array(replay, dtype=float, copy=True)
     zero = np.zeros(3, dtype=float)
     for _ in range(steps):
         out = propagate_two_body_rk4(out, h, EARTH_MU_KM3_S2, zero)
@@ -1634,8 +1894,10 @@ def _inferred_intrack_impulse(
     disturbed_speed = math.sqrt(EARTH_MU_KM3_S2 * (2.0 / r0 - 1.0 / final_elements.a_km))
     circular_speed = math.sqrt(EARTH_MU_KM3_S2 / r0)
     sign = 1.0 if apsis == "perigee" else -1.0
+    # Apply the shape-wait noise floor before the calculator assigns an apsis.
+    magnitude = abs(disturbed_speed - circular_speed) * 1000.0
     return {
-        "disturbance_delta_v_m_s": float(sign * abs(disturbed_speed - circular_speed) * 1000.0),
+        "disturbance_delta_v_m_s": sign * magnitude if magnitude > 1e-9 else 0.0,
         "apsis_error_km": float(error),
         "plane_angle_deg": float(h_angle_deg),
     }

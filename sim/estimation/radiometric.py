@@ -9,6 +9,7 @@ import numpy as np
 from sim.dynamics.orbit.frames import FRAME_MODEL_SIMPLE_GMST, eci_to_ecef_rotation, simple_gmst_offset_rotation
 from sim.estimation.measurement_evidence import correction
 from sim.estimation.od_geometry import C, solve_retarded_leg
+from sim.numeric_backend import normalize_numeric_backend
 
 CONTRACT = "oel.radio.v1"
 
@@ -179,7 +180,7 @@ def _endpoint(link, tag, spacecraft, station, rx_clock, tx_clock):
     )
 
 
-def _count(row, start, end):
+def _count(row, start, end, *, numeric_backend="rust"):
     """Integrate phase analytically in transmit clock time, removing the large carrier first."""
     ratio = row["link"]["turnaround_ratio"]
     reference = row["reference_frequency_hz"]
@@ -199,24 +200,61 @@ def _count(row, start, end):
     # Constant clock corrections cancel from the difference of spans. Subtract
     # path durations, not two large absolute timestamps or carrier phases.
     motion = reference * (start["indicated_elapsed_s"] - end["indicated_elapsed_s"])
-    cycles = math.fsum([motion, *(p["excess_cycles"] for p in pieces)])
-    if row["signal"]["sign"] == "reference_minus_received":
-        cycles = -cycles
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        from sim.rust_radio_backend import doppler_count
+
+        metadata = np.asarray(
+            [
+                ratio,
+                reference,
+                dt,
+                lo,
+                hi,
+                start["indicated_elapsed_s"],
+                end["indicated_elapsed_s"],
+                1.0 if row["signal"]["sign"] == "received_minus_reference" else -1.0,
+            ],
+            dtype=np.dtype("<f8"),
+        )
+        ramp_values = np.asarray(
+            [value for ramp in ramps for value in (
+                ramp["start_s"], ramp["stop_s"], ramp["start_hz"], ramp["rate_hz_s"]
+            )],
+            dtype=np.dtype("<f8"),
+        )
+        cycles, average_hz, reference_cycles, motion_cycles = doppler_count(metadata, ramp_values)
+    else:
+        cycles = math.fsum([motion, *(p["excess_cycles"] for p in pieces)])
+        if row["signal"]["sign"] == "reference_minus_received":
+            cycles = -cycles
+        average_hz = cycles / dt
+        reference_cycles = reference * dt
+        motion_cycles = motion
     return dict(
         cycles=cycles,
-        average_hz=cycles / dt,
-        reference_cycles=reference * dt,
-        motion_cycles=motion,
+        average_hz=average_hz,
+        reference_cycles=reference_cycles,
+        motion_cycles=motion_cycles,
         ramp_intervals=pieces,
         sign=row["signal"]["sign"],
     )
 
 
 def predict_radio(
-    row, spacecraft, *, epoch_jd_utc=None, clock_adjustments=None, clock_drifts=None, range_bias_km=0.0, events=()
+    row,
+    spacecraft,
+    *,
+    epoch_jd_utc=None,
+    clock_adjustments=None,
+    clock_drifts=None,
+    range_bias_km=0.0,
+    events=(),
+    numeric_backend="rust",
 ):
     """Predict native values given an inertial position evaluator at elapsed times."""
     validate_radio(row)
+    numeric_backend = normalize_numeric_backend(numeric_backend)
     link = row["link"]
     rx, tx = link["receiver"], link["uplink"]
     clocks = clock_adjustments or {}
@@ -254,7 +292,7 @@ def predict_radio(
             value /= C
     else:
         start = at(tag - row["integration_interval_s"])
-        count = _count(row, start, end)
+        count = _count(row, start, end, numeric_backend=numeric_backend)
         timeline.update(start=start, count=count)
         value = count["cycles" if row["units"] == ["cycles"] else "average_hz"]
     first = timeline.get("start", end)
@@ -277,6 +315,7 @@ def radio_vectors(model, row, state):
     ):
         raise ValueError("Radio ground tracking currently requires simple GMST")
     dynamics = model.dynamics
+    numeric_backend = getattr(dynamics.propagator, "numeric_backend", "rust")
     clocks, drifts = {}, {}
     bias = 0.0
     ledger = []
@@ -315,6 +354,7 @@ def radio_vectors(model, row, state):
         clock_drifts=drifts,
         range_bias_km=bias,
         events=dynamics.events,
+        numeric_backend=numeric_backend,
     )
     if dynamics.schedule:
         earliest = min(leg["transmit_s"] for leg in timeline.get("start", timeline["end"])["legs"].values())
@@ -325,6 +365,7 @@ def radio_vectors(model, row, state):
             if (
                 p.kind in ("clock_offset", "clock_drift")
                 and p.station_id in (row["participants"][0], row["station_id"])
+                and (not p.signal_id or p.signal_id == row.get("signal_id"))
                 and any(earliest < t <= row["time_s"] for t in (p.active_from_s, p.retire_s) if t)
             ):
                 raise ValueError("Radio interval straddles a clock arc boundary")

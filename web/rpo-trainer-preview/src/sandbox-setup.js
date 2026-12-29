@@ -59,7 +59,7 @@ export function validateSandboxSetup(rawValues = {}) {
 
 export function sandboxSetupInputValues(setup = DEFAULT_SANDBOX_SETUP) {
   return Object.fromEntries(
-    SANDBOX_SETUP_FIELDS.map((field) => [field.key, Number(setup[field.key]).toPrecision(7).replace(/\.?0+$/, "")]),
+    SANDBOX_SETUP_FIELDS.map((field) => [field.key, String(Number(setup[field.key]))]),
   );
 }
 

@@ -6,6 +6,32 @@ This project follows semantic versioning. The notes below retain historical
 pre-1.0 behavior where relevant; v1.0.0 is the first stable public local
 release, and migration-sensitive behavior is called out explicitly.
 
+## 1.9.0 - 2026-12-29
+
+### Render in the Loop
+
+- Connect a live display to a running OEL session or embed a session in an
+  application. OEL owns simulation time and motion. A display can draw at its
+  own rate. Start with the [observer and integration kits](docs/ril/starters.md).
+- Build local tools with the [SDK](docs/ril/sdk.md), including Blender,
+  Godot, Unity and Unreal Engine integrations. Install optional editors
+  separately. Use the docking example or bind a validated scenario of your own.
+- Give multiple observers independent views, grant pilot control explicitly,
+  and [record and replay](docs/ril/recording.md) a run with its commands.
+- Feed timestamped [camera images](docs/ril/camera-input.md) to flight software,
+  inspect the response and replay the recorded inputs. The examples demonstrate
+  closed-loop simulation. They do not establish flight accuracy or hard
+  real-time guarantees.
+
+### Engineering workflows
+
+- Explore the [offline knowledge graph](docs/knowledge-graph.md) to find
+  capabilities, required inputs and compatible outputs in the installed build.
+- Evaluate [spacecraft resource use](docs/scheduled-resources.md) against
+  a retained schedule and its simulation history.
+- Source installations need a matching rebuild of both native extensions.
+  See the [native build guide](docs/native-source-build.md) before upgrading.
+
 ## 1.8.0 - 2026-12-22
 
 ### Recorded simulations in Blender

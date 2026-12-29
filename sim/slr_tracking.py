@@ -4,7 +4,7 @@ import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime, timedelta, timezone
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +27,22 @@ def _norm3(values: Sequence[float]) -> float:
     return math.sqrt(x * x + y * y + z * z)
 
 
+def _crd_indicator(token: Any, allowed: range, label: str) -> int:
+    """Read a CRD integer code without bool, truncation or truthiness coercion."""
+    value = str(token)
+    if not value.isascii() or not value.isdecimal() or int(value) not in allowed:
+        raise ValueError(f"Invalid CRD {label} indicator: {token!r}.")
+    return int(value)
+
+
+def _check_station_timescale(token: Any) -> None:
+    # ILRS CRD 2.01 §1.2. UTC(USNO), UTC(GPS), UTC(BIPM) and the
+    # station-specific UTC range. No conversion for obsolete scales.
+    scale = _crd_indicator(token, range(100), "H2 station time scale")
+    if scale < 10 and scale not in (3, 4, 7):
+        raise ValueError(f"Unsupported CRD H2 station time scale: {token!r}.")
+
+
 def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
     """Parse governed CRD v2 normal-point records without changing their correction semantics."""
 
@@ -38,6 +54,7 @@ def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
     target: dict[str, Any] | None = None
     session: dict[str, Any] | None = None
     sessions: list[dict[str, Any]] = []
+    previous_record = None
 
     for line_number, raw_line in enumerate(lines, start=1):
         line = raw_line.strip()
@@ -45,7 +62,26 @@ def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
             continue
         fields = line.split()
         record = fields[0].upper()
+        # ILRS CRD 2.01 §§1.1, 1.6–1.7. Never bind a point to stale
+        # station metadata, or accept a partial file as a complete arc.
+        if record == "00":
+            continue
+        if previous_record == "H9" and record != "H1":
+            raise ValueError(f"Unexpected CRD record after H9 at line {line_number}.")
+        if file_header is None and record != "H1":
+            raise ValueError(f"Expected CRD H1 before {record} at line {line_number}.")
+        if session is not None and record in {"H2", "H3", "H4", "H9"}:
+            raise ValueError(f"Missing CRD H8 before {record} at line {line_number}.")
+        if session is None and record in {"11", "12", "20", "H8"}:
+            raise ValueError(f"CRD {record} outside H4 session at line {line_number}.")
+        # The ILRS v2.01 monthly sample files repeat H1 after H8.
+        # OEL also combines daily files verbatim (H9 followed by H1).
+        # Each H1 must start a fresh station/target context.
+        if record == "H1" and previous_record not in (None, "H8", "H9"):
+            raise ValueError(f"Duplicate CRD H1 header at line {line_number}.")
+        previous_record = record
         if record == "H1":
+            station = target = None
             if len(fields) < 3 or fields[1].upper() != "CRD" or int(fields[2]) != 2:
                 raise ValueError("ILRS adapter requires CRD version 2 normal-point data.")
             file_header = {
@@ -57,6 +93,7 @@ def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
         elif record == "H2":
             if len(fields) < 6:
                 raise ValueError(f"Malformed H2 station header at line {line_number}.")
+            _check_station_timescale(fields[5])
             station = {
                 "code": fields[1].upper(),
                 "pad_id": fields[2],
@@ -84,26 +121,27 @@ def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
                 raise ValueError(f"H4 session at line {line_number} lacks H1/H2/H3 context.")
             if len(fields) < 22:
                 raise ValueError(f"Malformed H4 session header at line {line_number}.")
+            corrections = [bool(_crd_indicator(value, range(2), "H4 correction")) for value in fields[15:20]]
             start = _crd_datetime(fields[2:8])
             end = _crd_datetime(fields[8:14])
             session = {
                 "station": dict(station),
                 "target": dict(target),
-                "data_type": int(fields[1]),
+                "data_type": _crd_indicator(fields[1], range(3), "H4 data type"),
                 "start_utc": start.isoformat().replace("+00:00", "Z"),
                 "end_utc": end.isoformat().replace("+00:00", "Z"),
                 "start_jd_utc": datetime_to_julian_date(start),
                 "end_jd_utc": datetime_to_julian_date(end),
                 "data_release": int(fields[14]),
                 "correction_flags": {
-                    "tropospheric_refraction_applied": bool(int(fields[15])),
-                    "center_of_mass_applied": bool(int(fields[16])),
-                    "receive_amplitude_applied": bool(int(fields[17])),
-                    "station_system_delay_applied": bool(int(fields[18])),
-                    "spacecraft_system_delay_applied": bool(int(fields[19])),
+                    "tropospheric_refraction_applied": corrections[0],
+                    "center_of_mass_applied": corrections[1],
+                    "receive_amplitude_applied": corrections[2],
+                    "station_system_delay_applied": corrections[3],
+                    "spacecraft_system_delay_applied": corrections[4],
                 },
-                "range_type": int(fields[20]),
-                "data_quality_alert": int(fields[21]),
+                "range_type": _crd_indicator(fields[20], range(5), "H4 range type"),
+                "data_quality_alert": _crd_indicator(fields[21], range(3), "H4 data quality"),
                 "normal_points": [],
                 "meteorology": [],
                 "range_supplements": [],
@@ -130,6 +168,8 @@ def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
 
     if file_header is None:
         raise ValueError(f"No CRD v2 H1 header found in {source}.")
+    if previous_record != "H9":
+        raise ValueError(f"Missing CRD H9 footer in {source}.")
     normal_point_count = sum(len(item["normal_points"]) for item in sessions)
     if normal_point_count == 0:
         raise ValueError(f"No CRD normal-point records found in {source}.")
@@ -144,6 +184,24 @@ def parse_ilrs_crd_v2_normal_points(path: str | Path) -> dict[str, Any]:
         "normal_point_count": normal_point_count,
         "measurement_contract": SLR_TWO_WAY_CONTRACT,
     }
+
+
+def _require_single_slr_target(rows: Sequence[Mapping[str, Any]]) -> None:
+    """Reject conflicting H3 identifiers when fitting one orbit.
+
+    Synthetic rows need not have CRD metadata. Numeric IDs may be
+    zero-padded, and names can vary across observing stations.
+    """
+    for field in ("ilrs_id", "norad_id"):
+        identifiers = set()
+        for row in rows:
+            value = str(row.get("target_metadata", {}).get(field) or "").strip().upper()
+            if value.isdecimal():
+                value = value.lstrip("0")
+            if value and value != "NA":
+                identifiers.add(value)
+        if len(identifiers) > 1:
+            raise ValueError(f"Expected one SLR target, found conflicting CRD {field} values.")
 
 
 def adapt_ilrs_crd_normal_points(
@@ -189,15 +247,25 @@ def adapt_ilrs_crd_normal_points(
             )
             continue
         station_meta = _normalize_station_metadata(code, station_catalog[code])
-        if int(session["data_type"]) != 1:
+        if _crd_indicator(session["data_type"], range(3), "H4 data type") != 1:
             omitted_sessions.append(
                 {"session_index": session_index, "station_id": code, "reason": "not_normal_point_data"}
             )
             continue
-        if int(session["range_type"]) != 2:
+        if _crd_indicator(session["range_type"], range(5), "H4 range type") != 2:
             omitted_sessions.append({"session_index": session_index, "station_id": code, "reason": "not_two_way_range"})
             continue
+        if "timescale" in station:
+            _check_station_timescale(station["timescale"])
+        _validate_crd_station_identity(station, station_catalog[code])
+        quality = _crd_indicator(session["data_quality_alert"], range(3), "H4 data quality")
+        if quality == 2:
+            # §1.4.1 field 22. Keep the source inspectable, but never feed
+            # a compromised session into OD or silently drop observations.
+            raise ValueError(f"CRD session {session_index} has quality alert 2, unsuitable for scientific use.")
         flags = dict(session["correction_flags"])
+        if not all(isinstance(flag, bool) for flag in flags.values()):
+            raise ValueError("CRD H4 correction flags must be booleans.")
         for point_index, raw_point in enumerate(session["normal_points"]):
             point = dict(raw_point)
             raw_epoch_event = point.get("epoch_event")
@@ -259,7 +327,7 @@ def adapt_ilrs_crd_normal_points(
                     "bin_kurtosis": point.get("bin_kurtosis"),
                     "return_rate_percent": point.get("return_rate_percent"),
                     "signal_to_noise_ratio": point.get("signal_to_noise_ratio"),
-                    "data_quality_alert": int(session["data_quality_alert"]),
+                    "data_quality_alert": quality,
                     "correction_flags": flags,
                     "calibration_records": list(session["calibration_records"]),
                     "range_supplements": list(session["range_supplements"]),
@@ -544,17 +612,32 @@ def predict_slr_two_way_time_of_flight_s(
     }
 
 
+def _crd_time_fields(token: str) -> dict[str, Any]:
+    """Preserve the side of each whole-second transition and any lost digits."""
+    try:
+        exact = Decimal(token)
+    except InvalidOperation as exc:
+        raise ValueError("CRD records require numeric UTC seconds-of-day.") from exc
+    if not exact.is_finite() or not 0 <= exact < 86400:
+        raise ValueError("CRD records require ordinary UTC seconds-of-day. UTC leap seconds are unsupported.")
+    seconds = float(exact)
+    # CRD F18.12 can round up to the next SSC solution epoch in binary64.
+    if seconds.is_integer() and exact < int(seconds):
+        seconds = math.nextafter(seconds, -math.inf)
+    fields: dict[str, Any] = {"seconds_of_day": seconds}
+    if Decimal(str(seconds)) != exact:
+        # Only carry extra source text when needed for exact weather ages.
+        fields["seconds_of_day_decimal"] = token
+    return fields
+
+
 def _parse_normal_point(fields: list[str], *, session: Mapping[str, Any], line_number: int) -> dict[str, Any]:
     if len(fields) < 14:
         raise ValueError(f"Malformed CRD 11 normal-point record at line {line_number}.")
-    seconds_of_day = float(fields[1])
-    # A valid picosecond timestamp just before midnight can round to 86400
-    # in binary64. Keep the nearest representable value on the recorded day.
-    if seconds_of_day == 86400 and Decimal(fields[1]) < 86400:
-        seconds_of_day = math.nextafter(86400.0, 0.0)
-    epoch = _epoch_from_session(seconds_of_day, session)
+    timing = _crd_time_fields(fields[1])
+    epoch = _epoch_from_session(timing["seconds_of_day"], session)
     return {
-        "seconds_of_day": seconds_of_day,
+        **timing,
         "time_jd_utc": datetime_to_julian_date(epoch),
         "time_of_flight_s": float(fields[2]),
         "system_configuration_id": fields[3],
@@ -575,7 +658,7 @@ def _parse_meteorology(fields: list[str], *, line_number: int) -> dict[str, Any]
     if len(fields) < 6:
         raise ValueError(f"Malformed CRD 20 meteorology record at line {line_number}.")
     return {
-        "seconds_of_day": float(fields[1]),
+        **_crd_time_fields(fields[1]),
         "pressure_mbar": float(fields[2]),
         "temperature_k": float(fields[3]),
         "relative_humidity_percent": float(fields[4]),
@@ -597,20 +680,40 @@ def _parse_range_supplement(fields: list[str], *, line_number: int) -> dict[str,
     }
 
 
+def _validate_crd_station_identity(
+    station: Mapping[str, Any], entry: Mapping[str, Any], *, require_pad: bool = False
+) -> None:
+    """Bind all declared catalog ties to H2. Geodetic solutions require a pad."""
+    if require_pad or "cdp_pad_id" in entry:
+        pad = str(entry.get("cdp_pad_id", ""))
+        if not pad.isascii() or not pad.isdecimal() or pad != str(station.get("pad_id")):
+            raise ValueError("CRD station pad disagrees with the governed station identity")
+    for crd_key, catalog_key in (
+        ("system_number", "srp_system_number"),
+        ("occupation_number", "srp_occupation_number"),
+    ):
+        if entry.get(catalog_key) is None:
+            continue
+        actual = _crd_indicator(station.get(crd_key), range(100), f"H2 {crd_key}")
+        expected = _crd_indicator(entry[catalog_key], range(100), catalog_key)
+        if actual != expected:
+            raise ValueError("CRD system/occupation disagrees with the published instrument tie")
+
+
 def _normalize_station_metadata(code: str, raw: Mapping[str, Any]) -> dict[str, Any]:
     data = dict(raw)
-    xyz = np.asarray(data.get("ecef_m"), dtype=float).reshape(3)
-    if not np.all(np.isfinite(xyz)):
+    xyz = np.asarray(data.get("ecef_m"), dtype=float)
+    if xyz.shape != (3,) or not np.all(np.isfinite(xyz)):
         raise ValueError(f"station {code!r} requires finite ecef_m coordinates.")
-    source_url = str(data.get("source_url", "")).strip()
-    if not source_url:
+    source_url = data.get("source_url")
+    if not isinstance(source_url, str) or not source_url.strip():
         raise ValueError(f"station {code!r} requires source_url provenance.")
     return {
         "id": code,
         "ecef_km": [float(value) / 1000.0 for value in xyz],
         "coordinate_frame": str(data.get("coordinate_frame", "ITRF_approximate")),
         "coordinate_epoch": data.get("coordinate_epoch"),
-        "source_url": source_url,
+        "source_url": source_url.strip(),
         "source_path": data.get("source_path"),
         "quality": str(data.get("quality", "official_site_approximate_position")),
     }

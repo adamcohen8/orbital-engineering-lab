@@ -58,7 +58,8 @@ def apply_station_pole_tides(rows, *, eop_path, pole_model):
         point = np.array(row["station_metadata"]["ecef_km"]) * 1000.
         delta = station_pole_displacement_m(point, xp_arcsec=xp, yp_arcsec=yp,
                                            jd_tt=jd + (dat + 32.184)/86400., pole_model=pole_model)
-        row["station_metadata"]["ecef_km"] = ((point + delta) / 1000.).tolist()
+        # A CRD session may share one station dictionary across observations.
+        row["station_metadata"] = {**row["station_metadata"], "ecef_km": ((point + delta) / 1000.).tolist()}
         row["slr_station_pole_tide"] = dict(pole_model=pole_model, displacement_ecef_m=delta.tolist(),
             earth_orientation_sha256=source_hash, evaluation="observation_epoch_held_over_light_time")
     return result

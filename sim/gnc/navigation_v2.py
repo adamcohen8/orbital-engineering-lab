@@ -32,7 +32,6 @@ from sim.flight_software.contracts import (
 from sim.gnc.attitude_v2 import AttitudeNavigator, AttitudeSolution, SensorCalibration, SensorMounting
 from sim.gnc.contracts import BeliefState, EstimateValidity, StateEstimate
 from sim.utils.frames import eci_relative_to_ric_rect
-from sim.utils.quaternion import quaternion_to_dcm_bn
 
 
 class NavigationInitializationMode(str, Enum):
@@ -100,7 +99,7 @@ class OrbitNavigationSolution:
 
 
 class OrbitNavigator:
-    numeric_backend = "python"
+    numeric_backend = "rust"
 
     def __init__(
         self,
@@ -122,7 +121,14 @@ class OrbitNavigator:
         relative_mean_motion_rad_s: float = 0.0011,
         ekf_nis_limit: float = 30.0,
         retain_full_provenance: bool = True,
+        numeric_backend: str | None = None,
     ) -> None:
+        if numeric_backend is not None:
+            if not isinstance(numeric_backend, str) or numeric_backend.strip().lower() not in {"python", "rust"}:
+                raise ValueError("numeric_backend must be python or rust")
+            self.numeric_backend = numeric_backend.strip().lower()
+        elif self.numeric_backend not in {"python", "rust"}:
+            raise ValueError("numeric_backend must be python or rust")
         if not isinstance(initialization, NavigationInitializationMode):
             raise TypeError("initialization must be NavigationInitializationMode")
         if initialization is NavigationInitializationMode.LOADED and loaded_own_state is None:
@@ -165,6 +171,7 @@ class OrbitNavigator:
             self.ekf_step_s,
             self._ekf_process_noise,
             self._ekf_measurement_noise,
+            numeric_backend=self.numeric_backend,
         )
         self._relative_ekfs: dict[str, HCWRelativeEKFEstimator] = {}
         self._own_filter_belief: LegacyStateBelief | None = None
@@ -181,25 +188,65 @@ class OrbitNavigator:
             mountings=sensor_mountings,
             calibrations=sensor_calibrations,
             retain_full_provenance=retain_full_provenance,
+            numeric_backend=self.numeric_backend,
         )
         self._position = None if loaded_own_state is None else loaded_own_state.position_eci_m
         self._velocity = None if loaded_own_state is None else loaded_own_state.velocity_eci_m_s
         self._mass: float | None = None
         self._mass_epoch: ClockTag | None = None
         self._own_epoch = None if loaded_own_state is None else loaded_own_state.epoch
+        if (
+            initialization is NavigationInitializationMode.LOADED
+            and filter_kind is OrbitFilterKind.EKF
+            and loaded_own_state is not None
+        ):
+            self._own_filter_belief = LegacyStateBelief(
+                np.concatenate((loaded_own_state.position_eci_m, loaded_own_state.velocity_eci_m_s)) / 1000.0,
+                np.diag(self._ekf_initial_covariance),
+                _clock_seconds(loaded_own_state.epoch),
+            )
+            self._ekf_diagnostics["own_ekf_covariance_trace_si"] = float(
+                np.trace(self._own_filter_belief.covariance) * 1.0e6
+            )
         self._own_packets: list[PacketId] = []
         self._tracks: dict[str, RelativeStateEstimateSI] = {}
         self._faults: dict[str, str] = {}
         self._seen: set[PacketId] = set()
+        self._packet_history_unique = True
         self._last_sample: dict[str, ClockTag] = {}
         self._degraded = False
 
     def ingest(self, events: tuple[InputEvent, ...]) -> None:
-        self._attitude.ingest(events)
+        # Apply the same ideal own-state gate before the nested navigator
+        # can retain attitude, rate or position from a rejected packet.
+        attitude_events = tuple(
+            event for event in events
+            if not (
+                isinstance(event.payload, MeasurementEvent)
+                and isinstance(event.payload.payload, IdealOwnStateMeasurement)
+                and (
+                    self.initialization is not NavigationInitializationMode.IDEAL
+                    or event.payload.frame not in (self.inertial_frame, self.body_frame)
+                )
+            )
+        )
+        self._attitude.ingest(attitude_events)
         for event in events:
+            if event.kind is InputKind.MODELED_FAULT_INDICATION and event.has_invalid_envelope:
+                continue
             if event.packet_id in self._seen:
                 continue
-            self._seen.add(event.packet_id)
+            packet = event.packet_id
+            self._seen.add(packet)
+            if (
+                type(event) is not InputEvent
+                or type(packet) is not PacketId
+                or type(packet.source_id) is not str
+                or type(packet.boot_id) is not str
+                or type(packet.sequence) is not int
+            ):
+                # Custom identifiers need not have stable equality or hashing.
+                self._packet_history_unique = False
             if event.kind is InputKind.MODELED_FAULT_INDICATION:
                 self._ingest_fault(event.payload)
                 continue
@@ -213,6 +260,16 @@ class OrbitNavigator:
                 or event.delivery_time.validity is TimeValidity.INVALID
                 or measurement.sample_time.validity is TimeValidity.INVALID
             ):
+                continue
+            # Absolute states must be simultaneous for the ideal RIC transform.
+            # Reject mismatches before updating the sensor clock, so a stray
+            # future or foreign-clock packet cannot block a valid pair.
+            if (
+                self.initialization is NavigationInitializationMode.IDEAL
+                and isinstance(measurement.payload, IdealTrackedObjectStateMeasurement)
+                and (self._own_epoch is None or _elapsed_seconds(self._own_epoch, measurement.sample_time) != 0.0)
+            ):
+                self._degraded = True
                 continue
             if not self._chronological(measurement.sensor_id, measurement.sample_time):
                 self._degraded = True
@@ -269,7 +326,7 @@ class OrbitNavigator:
         own_estimate = (
             StateEstimate(
                 "own-orbit",
-                generated_at,
+                self._own_epoch if self._own_epoch is not None else generated_at,
                 self.inertial_frame,
                 tuple(own_fields),
                 source_packets=tuple(self._own_packets),
@@ -302,9 +359,19 @@ class OrbitNavigator:
             )
             for track in sorted(self._tracks.values(), key=lambda item: item.target_id)
         )
-        provenance = tuple(
-            dict.fromkeys((*self._own_packets, *(p for track in self._tracks.values() for p in track.source_packets)))
-        )
+        # ingest admits a packet through _seen only once and routes it to
+        # at most one history. Preserve track insertion order here even
+        # though the tracked estimates above are sorted by target ID.
+        if own_estimate and own_estimate.source_packets and len(tracked) == 1 and tracked[0].source_packets:
+            # Both tuples are nonempty, so concatenation makes a fresh tuple.
+            provenance = own_estimate.source_packets + tracked[0].source_packets
+        else:
+            packets = self._own_packets.copy()
+            for track in self._tracks.values():
+                packets.extend(track.source_packets)
+            provenance = tuple(packets)
+        if not getattr(self, "_packet_history_unique", False):
+            provenance = tuple(dict.fromkeys(provenance))
         belief = BeliefState(
             generated_at,
             own_state=own_estimate,
@@ -396,6 +463,7 @@ class OrbitNavigator:
             mountings=self._sensor_mountings,
             calibrations=self._sensor_calibrations,
             retain_full_provenance=self._retain_full_provenance,
+            numeric_backend=self.numeric_backend,
         )
         restored_attitude.restore_state(attitude_state)
         self._position = position
@@ -405,6 +473,9 @@ class OrbitNavigator:
         self._mass_epoch = _clock_from_dict(state.get("mass_epoch"))
         if self._mass_epoch is None and mass is not None:
             self._mass_epoch = self._own_epoch
+        # A supplied snapshot can repeat packet IDs or omit them from
+        # "seen". Retain first-occurrence deduplication after restoration.
+        self._packet_history_unique = False
         self._own_packets = [_packet_from_dict(item) for item in list(state.get("own_packets", []))]
         self._tracks = tracks
         self._faults = {str(key): str(value) for key, value in dict(state.get("faults", {})).items()}
@@ -545,13 +616,17 @@ class OrbitNavigator:
             if payload.range_rate_m_s is not None
             else (None if previous is None else previous.range_rate_m_s)
         )
-        los = payload.los_unit
-        if los is None and previous is not None and previous.range_m > 0.0:
-            los = tuple(value / previous.range_m for value in previous.position_m)
-        if range_m is None or range_rate is None or los is None:
+        if range_m is None or range_rate is None:
             return
         calibration = self._calibrations.get(measurement.sensor_id)
-        los_array = _calibrated_vector(los, calibration)
+        if payload.los_unit is None:
+            if previous is None or previous.range_m <= 0.0:
+                return
+            # The previous direction is already calibrated in relative axes.
+            # The observation owner expects both direction and rate in sensor axes.
+            los_array = transform.T @ (np.asarray(previous.position_m) / previous.range_m)
+        else:
+            los_array = _calibrated_vector(payload.los_unit, calibration)
         angular_rate = (None if payload.angular_rate_rad_s is None else
                         _calibrated_vector(payload.angular_rate_rad_s, calibration))
         position, velocity = self._relative_observation_state(los_array, transform, range_m, range_rate, angular_rate)
@@ -579,8 +654,6 @@ class OrbitNavigator:
             self._relative_filter_beliefs[target_id] = belief
             position = belief.state[:3] * 1000.0
             velocity = belief.state[3:] * 1000.0
-            range_m = float(np.linalg.norm(position))
-            range_rate = 0.0 if range_m <= 0.0 else float(position @ velocity) / range_m
             self._ekf_diagnostics[f"relative_{target_id}_covariance_trace_si"] = float(
                 np.trace(belief.covariance) * 1.0e6
             )
@@ -592,6 +665,9 @@ class OrbitNavigator:
                 position = predicted_position + self.alpha * residual
                 predicted_velocity = np.asarray(previous.velocity_m_s) + self.beta * residual / dt_s
                 velocity = predicted_velocity + self.alpha * (velocity - predicted_velocity)
+        if self.filter_kind in (OrbitFilterKind.EKF, OrbitFilterKind.ALPHA_BETA):
+            range_m = float(np.linalg.norm(position))
+            range_rate = 0.0 if range_m <= 0.0 else float(position @ velocity) / range_m
         packets = (
             (packet,)
             if previous is None or not self._retain_full_provenance
@@ -681,8 +757,8 @@ class OrbitNavigator:
         cross_track = _unit(np.cross(position, velocity))
         in_track = _unit(np.cross(cross_track, radial))
         inertial_to_relative = np.vstack((radial, in_track, cross_track))
-        inertial_to_body = quaternion_to_dcm_bn(np.asarray(attitude.attitude_quat_bn))
-        sensor_to_body = quaternion_to_dcm_bn(np.asarray(mounting.quat_body_from_sensor))
+        inertial_to_body = self._attitude._quaternion_to_dcm(np.asarray(attitude.attitude_quat_bn))
+        sensor_to_body = self._attitude._quaternion_to_dcm(np.asarray(mounting.quat_body_from_sensor))
         return inertial_to_relative @ inertial_to_body.T @ sensor_to_body
 
     def _ingest_fault(self, payload: object) -> None:
@@ -710,6 +786,7 @@ class OrbitNavigator:
                 self.ekf_step_s,
                 self._ekf_process_noise,
                 self._ekf_measurement_noise,
+                numeric_backend=self.numeric_backend,
             )
             self._relative_ekfs[target_id] = estimator
         return estimator
@@ -723,11 +800,17 @@ class OrbitNavigator:
             self._position = tuple(float(value) for value in self._own_filter_belief.state[:3] * 1000.0)
             self._velocity = tuple(float(value) for value in self._own_filter_belief.state[3:] * 1000.0)
             self._own_epoch = generated_at
+            self._ekf_diagnostics["own_ekf_covariance_trace_si"] = float(
+                np.trace(self._own_filter_belief.covariance) * 1.0e6
+            )
         for target_id, belief in tuple(self._relative_filter_beliefs.items()):
             if output_s <= belief.last_update_t_s:
                 continue
             updated = self._relative_ekf(target_id).update(belief, None, output_s)
             self._relative_filter_beliefs[target_id] = updated
+            self._ekf_diagnostics[f"relative_{target_id}_covariance_trace_si"] = float(
+                np.trace(updated.covariance) * 1.0e6
+            )
             previous = self._tracks.get(target_id)
             if previous is None:
                 continue

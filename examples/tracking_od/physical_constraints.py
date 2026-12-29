@@ -181,7 +181,7 @@ def _propagate(
     propagator = OrbitPropagator(
         model="two_body",
         integrator="rk4",
-        numeric_backend="python",
+        numeric_backend="rust",
         plugins=[drag_plugin, srp_plugin],
     )
     context = OrbitContext(EARTH_MU_KM3_S2, mass, drag_area, _BASE_CD, _BASE_CR)
@@ -287,7 +287,7 @@ def _u3_request(
             "owner": "sim.dynamics.orbit.propagator",
             "propagator": "OrbitPropagator",
             "integrator": "rk4",
-            "numeric_backend": "python",
+            "numeric_backend": "rust",
             "forces": ["two_body", "drag_plugin", "srp_plugin"],
             "partials": "independent central perturbations; augmented CD/SRP cross-check",
         },
@@ -339,7 +339,7 @@ def _augmented_partial_cross_check(
     propagator = OrbitPropagator(
         model="two_body",
         integrator="rk4",
-        numeric_backend="python",
+        numeric_backend="rust",
         plugins=[drag_plugin, srp_plugin],
     )
     environment = {

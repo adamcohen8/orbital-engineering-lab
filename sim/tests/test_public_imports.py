@@ -109,7 +109,9 @@ def test_single_run_import_keeps_unrelated_od_and_controller_families_lazy() -> 
 import json
 import sys
 import sim.single_run
+from sim.estimation.weighting import prepare_covariance_whitener
 
+prepare_covariance_whitener([[4.0]], dimension=1)
 blocked = [
     "sim.control.orbit.advanced",
     "sim.control.orbit.hcw_mpc",

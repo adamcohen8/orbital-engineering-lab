@@ -42,6 +42,32 @@ def test_phase1_accepted_state_product_is_valid_and_promotable() -> None:
     assert compute_product_id(product) == product["product_id"]
 
 
+@pytest.mark.parametrize(("cross", "valid"), [(1.0e-14, True), (2.0e-14, False)])
+def test_state_product_checks_velocity_correlation_at_its_own_scale(cross: float, valid: bool) -> None:
+    product = _load(ACCEPTED_PRODUCT)
+    state = product["payload"]["state"]
+    variances = [1.0e-6] * 3 + [1.0e-14] * 3
+    matrix = [[variance if i == j else 0.0 for j in range(6)] for i, variance in enumerate(variances)]
+    matrix[3][4] = matrix[4][3] = cross
+    product["payload"]["covariance"] = {
+        "present": True,
+        "frame": state["frame"],
+        "epoch_jd_utc": state["epoch"]["value"],
+        "component_order": state["component_order"],
+        "units": state["units"],
+        "matrix": matrix,
+        "mathematically_valid": True,
+        "calibrated": False,
+        "calibration_scope": None,
+    }
+
+    report = validate_product(_with_identity(product), source_path=ACCEPTED_PRODUCT)
+
+    assert report.valid is valid
+    assert report.promotable is valid
+    assert [issue.code for issue in report.errors] == ([] if valid else ["covariance.not_psd"])
+
+
 def test_phase1_fixture_matrix_covers_every_quality_and_freshness_state() -> None:
     base = _load(ACCEPTED_PRODUCT)
     matrix = _load(FIXTURE_MATRIX)
@@ -122,6 +148,23 @@ def test_current_integrity_fails_when_source_hash_does_not_match() -> None:
 
     assert report.valid is False
     assert any(issue.code == "provenance.source_hash_mismatch" for issue in report.errors)
+
+
+def test_partial_source_verification_does_not_promote_a_product() -> None:
+    product = _load(ACCEPTED_PRODUCT)
+    artifacts = product["provenance"]["source_artifacts"]
+    artifacts.append({
+        "artifact_id": "supporting_context",
+        "path": FIXTURE_MATRIX.name,
+        "sha256": handoff.sha256_file(FIXTURE_MATRIX),
+    })
+    _with_identity(product)
+    assert validate_product(product, source_path=ACCEPTED_PRODUCT).promotable
+    del artifacts[0]["path"]
+    assert compute_product_id(product) == product["product_id"]
+    report = validate_product(product, source_path=ACCEPTED_PRODUCT)
+    assert report.valid and not report.promotable
+    assert any(issue.code == "provenance.not_verifiable" for issue in report.blockers)
 
 
 def test_skipping_source_verification_never_upgrades_promotability() -> None:

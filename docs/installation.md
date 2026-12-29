@@ -4,6 +4,11 @@ This is the authoritative managed- and source-installation guide for Orbital
 Engineering Lab. OEL supports CPython 3.10 through 3.14 on its declared Windows,
 macOS, and Linux compatibility targets. Python 3.14 is recommended.
 
+Rust is OEL's primary numerical engine. The core installation requires the
+compatible `oel-rust-orbit` and `oel-rust-game` wheels described below.
+Python hosts the interfaces and editable flight software templates. A successful
+wheel check establishes availability. Use stage receipts to verify execution.
+
 Python 3.10 retains legacy functional compatibility with Pillow 12.3.0, whose
 known advisories, together with the legacy filelock used by ML/full profiles,
 block dependency security qualification, including core, media
@@ -16,7 +21,7 @@ No Python 3.10 managed bundle or clean-audit claim is provided. See
 
 The managed installation instructions below target macOS arm64 with CPython 3.11.
 Check the selected release for a matching signed bundle. To use the
-[v1.8.0 Blender workflow](blender.md), verify the installed
+[v1.9.0 Render in the Loop workflow](ril/README.md), verify the installed
 engine version before transferring a study. If the managed channel offers
 only an earlier version, use the [matching source](#developer-source-installation)
 and build both native wheels from that checkout.

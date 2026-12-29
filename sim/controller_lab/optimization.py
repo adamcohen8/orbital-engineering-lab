@@ -624,13 +624,16 @@ def _evaluate_particle_swarm(
                             break
                         except Exception:
                             break
-                    progress_event_callback(dict(evt or {}))
+                        progress_event_callback(dict(evt or {}))
             if parallel_error is not None:
                 raise parallel_error
         finally:
             shutdown = getattr(ex, "shutdown", None)
             if ex is not None and parallel_error is None and callable(shutdown):
                 shutdown(wait=True, cancel_futures=False)
+    except TimeoutError:
+        # The bounded executor's deadline must also stop serial work.
+        raise
     except (OSError, PermissionError, NotImplementedError, EOFError, BrokenProcessPool) as exc:
         reason = format_parallel_fallback_reason(exc)
         logger.warning("Parallel PSO evaluation unavailable, finishing missing particles serially: %s", exc)
@@ -673,15 +676,25 @@ def _pso_contract_digest(
     base_variant: ControllerVariant,
     source_config_path: str,
     particles: int,
+    case_roots: list[dict[str, Any]] | None = None,
 ) -> str:
+    # Presets can change the effective plant without changing the case YAML.
+    if case_roots is None:
+        case_roots = [load_simulation_yaml(case.config_path).to_dict() for case in suite.cases]
     case_inputs = []
-    for case in suite.cases:
+    for case, root in zip(suite.cases, case_roots, strict=True):
         path = Path(case.config_path)
+        try:
+            resolved = json.dumps(root, sort_keys=True, separators=(",", ":"), default=str)
+        except TypeError:
+            # YAML metadata may mix numeric and text keys that JSON cannot sort.
+            resolved = yaml.safe_dump(root, sort_keys=True)
         case_inputs.append(
             {
                 "name": case.name,
                 "path": str(path),
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+                "resolved_case_sha256": hashlib.sha256(resolved.encode("utf-8")).hexdigest(),
             }
         )
     source = Path(source_config_path) if source_config_path else None
@@ -847,6 +860,7 @@ def _run_controller_bench_optimization(
         base_variant=base_variant,
         source_config_path=source_config_path,
         particles=particles,
+        case_roots=optimization_task_roots,
     )
     checkpoint_payload = _load_pso_checkpoint(checkpoint_path, contract_digest=contract_digest)
     resumed_from_checkpoint = checkpoint_payload is not None
@@ -1063,6 +1077,8 @@ def _run_controller_bench_optimization(
                 gbest_f = float(pbest_f[g_idx])
             history.append(gbest_f)
             _write_checkpoint(completed_iteration=iteration)
+        if not math.isfinite(gbest_f):
+            raise ValueError("Controller bench PSO found no finite objective cost. Check cost inputs and case evidence.")
         _write_checkpoint(completed_iteration=int(opt.iterations), status="completed")
     finally:
         for bar in worker_bars:

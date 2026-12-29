@@ -5,19 +5,24 @@ from __future__ import annotations
 import socket
 import struct
 import zlib
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from hashlib import sha256
 from typing import Callable
 
 from sim.flight_software import (
     BootEvent,
+    DataValidity,
     FlightSoftwareInputBatch,
     FlightSoftwareOutput,
     FlightSoftwareSnapshot,
+    IdealOwnStateMeasurement,
+    InputEvent,
+    InputKind,
     SatelliteFlightSoftware,
     ShutdownEvent,
     StackIdentity,
+    TimeValidity,
 )
 from sim.flight_software.schemas import canonical_json_bytes, from_primitive
 
@@ -83,6 +88,40 @@ def _packet_evidence(packet: bytes, *, prefix: str) -> dict[str, object]:
     }
 
 
+def reference_adcs_measurement(batch: FlightSoftwareInputBatch) -> IdealOwnStateMeasurement:
+    """Validate the maintained wire subset without selecting among multiple observations."""
+    if len(batch.events) != 1:
+        raise ValueError("reference ADCS requires exactly one input event")
+    event = batch.events[0]
+    if (
+        event.kind is not InputKind.MEASUREMENT
+        or not isinstance(event.payload.payload, IdealOwnStateMeasurement)
+        or event.payload.payload.attitude_quat_body_from_inertial is None
+        or event.payload.payload.angular_rate_body_rad_s is None
+        or event.quality.validity is not DataValidity.VALID
+        or any(
+            tag.validity is not TimeValidity.VALID
+            for tag in (batch.invocation_time, event.source_time, event.delivery_time, event.payload.sample_time)
+        )
+    ):
+        raise ValueError("reference ADCS requires a valid ideal own-state attitude and angular rate")
+    return event.payload.payload
+
+
+def _reference_wrench_feedback(event: InputEvent, satellite_id: str) -> bool:
+    # These runtime records remain in OEL evidence. The reference application
+    # has no Software Bus inputs for its own actuator acknowledgements or state.
+    return (
+        event.kind is InputKind.ACTUATOR_RECEIPT
+        and event.packet_id.source_id == f"{satellite_id}/command_bus"
+        and event.payload.command_id.source_id == "cfs/wrench"
+    ) or (
+        event.kind is InputKind.ACTUATOR_TELEMETRY
+        and event.packet_id.source_id == f"{satellite_id}/wrench/telemetry"
+        and event.payload.actuator_id == "wrench"
+    )
+
+
 class CfsSatelliteFlightSoftwareAdapter(SatelliteFlightSoftware):
     """A cFS endpoint presented through the same in-process stack protocol."""
 
@@ -116,6 +155,13 @@ class CfsSatelliteFlightSoftwareAdapter(SatelliteFlightSoftware):
     def step(self, batch: FlightSoftwareInputBatch) -> FlightSoftwareOutput:
         if not self._booted:
             raise RuntimeError("cFS flight-software endpoint is not booted")
+        if self.identity.stack_id == "cfs.reference_adcs":
+            events = tuple(event for event in batch.events if not _reference_wrench_feedback(event, self.satellite_id))
+            batch = replace(batch, events=events)
+            try:
+                reference_adcs_measurement(batch)
+            except ValueError as exc:
+                raise self._failure(str(exc)) from exc
         raw = self._exchange(V2PacketKind.INPUT_BATCH, batch, expected=V2PacketKind.OUTPUT)
         try:
             output = from_primitive(FlightSoftwareOutput, raw)

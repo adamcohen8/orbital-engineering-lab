@@ -30,6 +30,8 @@ from sim.api import SimulationWorkspace
 from sim.config import load_simulation_yaml
 from sim.controller_lab import run_controller_bench, validate_controller_bench_config
 from sim.controller_lab.agent import inspect_controller_bench_output
+from sim.controller_lab.config import _parse_envelope, _parse_optimization
+from sim.execution.worker_budget import worker_budget_context
 from sim.installation.provenance import execution_provenance
 from sim.installation.workspace import WORKSPACE_FILENAME, load_workspace
 from sim.resource_limits import estimate_resource_requirements
@@ -548,7 +550,10 @@ def _require_validated(
     actual = str(receipt["result"]["validation_id"])
     if validation_id not in (None, "") and validation_id != actual:
         raise PermissionError("The supplied validation_id is stale or does not match the current candidate.")
-    return load_candidate(manifest, workspace_root=workspace_root), receipt
+    candidate = load_candidate(manifest, workspace_root=workspace_root)
+    if candidate.candidate_sha256 != receipt["candidate"]["candidate_sha256"]:
+        raise PermissionError("Candidate identity changed during validation.")
+    return candidate, receipt
 
 
 def _require_candidate_current(candidate: Any) -> None:
@@ -843,7 +848,7 @@ def _materialize_bench(
     for case in list(raw.get("cases", []) or []):
         if not isinstance(case, dict) or not case.get("config_path"):
             continue
-        case_path = Path(str(case["config_path"]))
+        case_path = Path(str(case["config_path"]).strip())
         if not case_path.is_absolute():
             case["config_path"] = str((source.parent / case_path).resolve())
     raw["output_dir"] = str(output / "bench")
@@ -863,6 +868,47 @@ def _materialize_bench(
         handle.write(yaml.safe_dump(execution_raw, sort_keys=False).encode("utf-8"))
         execution_path = Path(handle.name)
     return generated, execution_path, execution_path
+
+
+def _require_bench_candidate(candidate: Any, suite_path: Path) -> None:
+    """Require the declared Python stack on the actual bench target for every case."""
+    from copy import deepcopy
+
+    from sim.config import scenario_config_from_dict
+    from sim.controller_lab import load_controller_bench_config
+    from sim.controller_lab.variants import _apply_controller_variant
+
+    entry = candidate.source.entrypoint
+    if entry is None:
+        return
+    with tempfile.TemporaryDirectory(prefix="oel-fswdk-bench-") as scratch:
+        suite = load_controller_bench_config(suite_path, generated_cases_root=scratch)
+        target = suite.controller_target
+        for case in suite.cases:
+            root = load_simulation_yaml(case.config_path).to_dict()
+            for variant in suite.variants:
+                # PSO executes only derivatives of the selected base variant.
+                if suite.optimization.enabled and variant.name != suite.optimization.base_variant:
+                    continue
+                materialized = deepcopy(root)
+                _apply_controller_variant(materialized, target, variant)
+                obj = scenario_config_from_dict(materialized).objects.get(target.object_id)
+                section = obj.flight_software if obj is not None and obj.enabled and obj.kind == "satellite" else None
+                # Cadence sweeps are intentional. Pointers and overrides must
+                # still leave at least one enabled instance of the candidate.
+                if (
+                    target.slot == "flight_software"
+                    and section is not None
+                    and section.module == entry.module
+                    and section.class_name == entry.class_name
+                    and section.hardware_profile == candidate.hardware_profile
+                ):
+                    break
+            else:
+                raise ValueError(
+                    f"Controller Bench case {case.name!r} must exercise the candidate entrypoint "
+                    f"with its declared hardware profile on {target.object_id!r}."
+                )
 
 
 def run_bench(
@@ -896,10 +942,14 @@ def run_bench(
     suite, physical_suite, execution_cleanup = _materialize_bench(candidate, output, writer=binding)
     sys.path.insert(0, str(candidate.workspace_root))
     try:
-        with bind_output_writer(None):
+        # PSO plans its own campaign even if parallel_enabled is false.
+        with bind_output_writer(None), worker_budget_context(
+            object_workers_per_run=0, campaign_workers=1, total_process_budget=1
+        ):
             preflight = validate_controller_bench_config(physical_suite)
             if not preflight.get("passed", False):
                 raise ValueError("Controller Bench preflight failed: " + "; ".join(preflight.get("errors", [])))
+            _require_bench_candidate(candidate, physical_suite)
             summary = run_controller_bench(
                 physical_suite,
                 show_progress=show_progress,
@@ -942,7 +992,7 @@ def _bounded_bench_run_count(path: Path) -> int:
     if not isinstance(raw, dict):
         raise ValueError("Controller Bench plan must be an object.")
     parallel = dict(raw.get("parallel", {}) or {})
-    if bool(parallel.get("enabled", False)):
+    if raw.get("parallel_enabled", False) or parallel.get("enabled", False):
         raise ValueError("FSWDK Controller Bench execution is serial; parallel bench plans are not supported.")
     cases = list(raw.get("cases", []) or [])
     variants = list(raw.get("variants", []) or [])
@@ -952,23 +1002,22 @@ def _bounded_bench_run_count(path: Path) -> int:
         for values in dict(dict(variant or {}).get("sweep", {}) or {}).values():
             combinations *= max(1, len(values) if isinstance(values, list) else 1)
         variant_runs += combinations
-    envelope = dict(raw.get("envelope", {}) or {})
+    envelope = _parse_envelope(raw.get("envelope"))
     generated_cases = 0
-    if bool(envelope.get("enabled", False)):
-        base_count = len(list(envelope.get("base_cases", []) or [])) or len(cases)
+    if envelope.enabled:
+        base_count = len(envelope.base_cases) or len(cases)
         combinations = 1
-        for variation in list(envelope.get("variations", []) or []):
-            combinations *= max(1, len(list(dict(variation or {}).get("values", []) or [])))
+        for variation in envelope.variations:
+            combinations *= len(variation.values)
         generated_cases = base_count * combinations
-        maximum = int(envelope.get("max_cases", 0) or 0)
+        maximum = envelope.max_cases
         if maximum > 0:
             generated_cases = min(generated_cases, maximum)
     total_cases = len(cases) + generated_cases
-    optimization = dict(raw.get("optimization", {}) or {})
-    if bool(optimization.get("enabled", False)):
-        particles = int(optimization.get("particles", 0) or 0)
-        iterations = int(optimization.get("iterations", 0) or 0)
-        return total_cases * particles * (iterations + 1)
+    optimization = _parse_optimization(raw.get("optimization"))
+    if optimization.enabled:
+        # The optimizer reruns the winning variant once for each case.
+        return total_cases * (optimization.particles * (optimization.iterations + 1) + 1)
     return total_cases * variant_runs
 
 
@@ -992,13 +1041,21 @@ def promote_baseline(
     slug = name.strip().lower().replace(" ", "_")
     if not slug or any(character not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for character in slug):
         raise ValueError("Baseline name must use lowercase letters, digits, underscores, or hyphens.")
-    target_root = (
-        Path(registry_dir).resolve() if registry_dir is not None else candidate.manifest_path.parent / "baselines"
-    )
+    legacy_root = candidate.manifest_path.parent / "baselines"
+    target_root = Path(registry_dir).resolve() if registry_dir is not None else legacy_root
+    if registry_dir is None and candidate.kind == "python_stack" and legacy_root.is_relative_to(candidate.source.root):
+        # Keep new registry files out of the hashed source tree, like validation receipts.
+        target_root = candidate.manifest_path.parent / ".oel" / "baselines"
+        if target_root.resolve() != target_root:
+            raise ValueError("The default baseline registry may not contain symbolic links.")
     target_root.relative_to(candidate.workspace_root)
     target = target_root / f"{slug}.json"
-    if target.exists():
+    if target.exists() or (registry_dir is None and (legacy_root / target.name).exists()):
         raise FileExistsError("Immutable FSWDK baselines may not be overwritten.")
+    evidence_bytes = evidence_path.read_bytes()
+    packet = json.loads(evidence_bytes)
+    if not isinstance(packet, dict) or packet.get("candidate") != candidate.identity():
+        raise ValueError("Baseline evidence must belong to the current candidate.")
     payload = {
         "schema": "oel.fswdk.baseline.v1",
         "name": slug,
@@ -1006,7 +1063,7 @@ def promote_baseline(
         "candidate": candidate.identity(),
         "execution_provenance": _execution_identity(candidate),
         "evidence_path": str(evidence_path),
-        "evidence_sha256": sha256_file(evidence_path),
+        "evidence_sha256": hashlib.sha256(evidence_bytes).hexdigest(),
         "promotion_approved": True,
         "non_claims": list(FSWDK_NON_CLAIMS),
     }
@@ -1350,11 +1407,31 @@ def _write_qualification_traceability(
 def inspect_evidence(path: str | Path) -> dict[str, Any]:
     source = Path(path).expanduser().resolve()
     if source.is_dir():
-        candidates = sorted(source.rglob("fsw_*packet.json")) + sorted(source.rglob("fsw_run_manifest.json"))
+        candidates = []
+        for directory, subdirs, files in os.walk(source):
+            root = Path(directory)
+            if "fsw_qualification_packet.json" in subdirs:
+                raise ValueError("Expected a file for the FSWDK qualification packet.")
+            if "fsw_qualification_packet.json" in files:
+                direct = [root / "fsw_qualification_packet.json"]
+            else:
+                direct = [
+                    root / name
+                    for name in files
+                    if name == "fsw_run_manifest.json" or Path(name).match("fsw_*packet.json")
+                ]
+            if direct:
+                # The enclosing packet owns its gate outputs, including any passing smoke runs.
+                subdirs.clear()
+                candidates.extend(direct)
+                if len(candidates) > 1:
+                    raise ValueError("Multiple FSWDK evidence packets found. Specify an explicit packet path.")
         if not candidates:
             raise FileNotFoundError("No FSWDK evidence packet was found in the requested directory.")
-        source = candidates[-1]
+        source = candidates[0]
     raw = json.loads(source.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("FSWDK evidence must be a JSON object.")
     return {
         "schema": AGENT_EVIDENCE_PACKET_SCHEMA_ID,
         "status": raw.get("status", "incomplete"),

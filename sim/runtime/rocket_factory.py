@@ -11,7 +11,7 @@ from sim.aero import aero_spec_get, resolve_vehicle_aero_properties
 from sim.aero.tables import CoefficientTable
 from sim.config import SimulationScenarioConfig
 from sim.core.models import StateBelief
-from sim.digital_twin.mass_properties import resolve_inertia_kg_m2
+from sim.digital_twin.mass_properties import resolve_center_of_mass_body_m, resolve_inertia_kg_m2
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, EARTH_RADIUS_KM
 from sim.dynamics.orbit.frames import frame_context_from_environment, frame_context_from_mapping, transform_position
 from sim.numeric_backend import normalize_numeric_backend
@@ -210,6 +210,7 @@ def _create_rocket_runtime(
         alpha_limit_deg=float(aero_dyn.get("alpha_limit_deg", 20.0)),
         beta_limit_deg=float(aero_dyn.get("beta_limit_deg", 20.0)),
         coefficient_table=coefficient_table,
+        table_center_body_m=tuple(resolve_center_of_mass_body_m(r_specs)),
     )
     rocket_inertia_kg_m2 = resolve_inertia_kg_m2(
         r_specs,

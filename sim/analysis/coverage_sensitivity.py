@@ -68,9 +68,10 @@ class CoverageSensitivityResult:
 
 
 def _mean_covered_fraction(product: CoverageProduct) -> float:
-    duration = float(product.times_s[-1] - product.times_s[0])
+    times = np.asarray(product.times_s, dtype=float)
+    duration = float(times[-1] - times[0])
     return float(
-        np.dot(product.instantaneous_covered_fraction[:-1], np.diff(product.times_s))
+        np.dot(product.instantaneous_covered_fraction[:-1], np.diff(times))
         / duration
     )
 

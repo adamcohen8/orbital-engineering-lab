@@ -98,3 +98,32 @@ def test_noninteger_kernel_boundaries_are_rejected_without_advancing(invalid_ns)
 def test_event_tie_break_values_require_integers(field: str) -> None:
     with pytest.raises(ValueError, match="order and sequence must be integers"):
         SatelliteEvent(0, SatelliteEventPhase.OUTPUT_SAMPLE, "sample", **{field: 0.5})
+
+
+def test_physics_callback_cannot_insert_work_inside_an_advancing_interval() -> None:
+    kernel = SatelliteEventKernel()
+    kernel.schedule(SatelliteEvent(10, SatelliteEventPhase.OUTPUT_SAMPLE, "sample"))
+
+    def advance(start: int, end: int) -> None:
+        with pytest.raises(ValueError, match="processed past"):
+            kernel.schedule(SatelliteEvent(5, SatelliteEventPhase.TASK_RELEASE, "late"))
+
+    trace = kernel.run_until(10, advance_physics=advance, handle_event=lambda _: None)
+    assert [entry.time_ns for entry in trace] == [10, 10, 10]
+
+
+def test_final_advance_drains_new_endpoint_events_and_preserves_phase_order_across_calls() -> None:
+    kernel = SatelliteEventKernel()
+    handled = []
+
+    def advance(start: int, end: int) -> None:
+        kernel.schedule(SatelliteEvent(end, SatelliteEventPhase.OUTPUT_SAMPLE, "sample"))
+
+    kernel.run_until(10, advance_physics=advance, handle_event=handled.append)
+    assert [event.event_id for event in handled] == ["sample"]
+    assert kernel.next_event_time_ns is None
+    with pytest.raises(ValueError, match="already processed phase"):
+        kernel.schedule(SatelliteEvent(10, SatelliteEventPhase.TASK_RELEASE, "late"))
+    kernel.schedule(SatelliteEvent(11, SatelliteEventPhase.TASK_RELEASE, "next"))
+    kernel.run_until(11, advance_physics=advance, handle_event=handled.append)
+    assert [event.event_id for event in handled] == ["sample", "next", "sample"]

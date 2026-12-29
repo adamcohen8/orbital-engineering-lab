@@ -182,7 +182,7 @@ def de440_sun_moon_from_utc_kernel(
         + 0.000005 * np.sin(606.9777 * t_tt + 4.0212)
         + 0.000005 * np.sin(52.9691 * t_tt + 0.4444)
         + 0.000002 * np.sin(21.3299 * t_tt + 5.5431)
-        + 0.000010 * np.sin(628.3076 * t_tt + 4.2490)
+        + 0.000010 * t_tt * np.sin(628.3076 * t_tt + 4.2490)
     ) / 86400.0
     jd_tdb = mjd_tdb + 2400000.5
     earthmoon, moon, sun, earthmoon_row, moon_row, sun_row = de440_light_core_kernel(

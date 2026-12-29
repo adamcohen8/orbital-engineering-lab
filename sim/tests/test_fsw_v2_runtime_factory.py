@@ -84,6 +84,46 @@ def _scenario(stack: str, params: dict | None = None) -> dict:
     }
 
 
+def test_wheels_alone_report_storage_without_requesting_magnetic_unload() -> None:
+    from sim.flight_software import (
+        ActuatorTelemetryPayload,
+        FlightSoftwareInputBatch,
+        InputEvent,
+        InputKind,
+        PacketId,
+        Quality,
+    )
+    from sim.runtime.satellites.factory import build_satellite_flight_software_runtime
+
+    raw = _scenario("fsw.attitude_reference", {
+        "wheel_max_momentum_n_m_s": [2.0], "wheel_initial_momentum_n_m_s": [-1.8, 0.0, 0.0],
+        "numeric_backend": "python",
+    })
+    raw["objects"]["sat"]["flight_software"]["hardware_profile"] = "hardware.reaction_wheels.v1"
+    scenario = SimulationConfig.from_dict(raw).scenario
+    runtime = build_satellite_flight_software_runtime(
+        object_id="sat", agent_cfg=scenario.objects["sat"], scenario_cfg=scenario, mass_kg=100.0
+    )
+    reading = runtime.hardware["attitude"].advance(
+        ActuatorDemand("attitude", DemandMode.IDLE, None, None), start_time_ns=0, end_time_ns=100_000_000
+    )
+    now = runtime.clock_tag(100_000_000)
+    event = InputEvent(
+        PacketId("ops", "boot", 0), InputKind.ACTUATOR_TELEMETRY, now, now, Quality(),
+        ActuatorTelemetryPayload("attitude", reading.device_state),
+    )
+    truth = StateTruth(
+        np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]),
+        np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3), 100.0, 0.1,
+    )
+    events = (runtime._ideal_own_state_event(truth, now), event)
+    output = runtime.stack.step(FlightSoftwareInputBatch("sat", 1, now, events))
+    fields = {field.name: field.value for record in output.telemetry for field in record.fields}
+    assert fields["adcs_operational_mode"] == "nominal"
+    assert [command.actuator_id for command in output.commands] == ["attitude"]
+    assert fields["wheel_momentum_fraction"] == pytest.approx(0.9)
+
+
 def test_retimed_world_truth_reuses_snapshot_forecasts_without_sharing_mutable_truth() -> None:
     class CountingDynamics:
         def __init__(self) -> None:
@@ -158,6 +198,24 @@ def test_v2_stack_factory_runs_complete_stack(stack: str, params: dict) -> None:
     assert runtime is not None
     assert runtime.stack.identity.stack_id == stack
     assert runtime.evidence.invocations
+
+
+@pytest.mark.parametrize("backend", [None, "rust", "python"])
+def test_translation_stack_selects_trainer_only_for_game_metadata(backend):
+    from sim.flight_software.reference_stacks import OrbitReferenceFlightSoftwareStack
+    from sim.flight_software.rust_game_stacks import RustOrbitReferenceFlightSoftwareStack
+
+    raw = _scenario("fsw.orbit_reference", {"translation_mode": "stationkeeping"})
+    if backend is not None:
+        raw["metadata"] = {"game": {"backend": backend}}
+    session = SimulationSession.from_config(SimulationConfig.from_dict(raw))
+    session.run()
+    stack = session._engine.agents["sat"].flight_software_runtime.stack
+    expected = RustOrbitReferenceFlightSoftwareStack if backend == "rust" else OrbitReferenceFlightSoftwareStack
+    assert type(stack) is expected
+    if backend is None:
+        assert stack._navigator.numeric_backend == "rust"
+        assert stack._native_actuator_pipeline
 
 
 def test_custom_stack_factory_receives_only_declared_params() -> None:
@@ -243,6 +301,73 @@ def test_attitude_profiles_build_and_run_physical_adcs_hardware(
     else:
         assert {"gimbal_x_angle_rad", "gimbal_y_angle_rad", "gimbal_z_angle_rad"} <= state_field_names
         assert any(abs(value) > 0.0 for value in runtime.hardware["attitude"].gimbal_angle_rad)
+
+
+def test_momentum_unload_uses_each_wheels_speed_limited_capacity() -> None:
+    from sim.flight_software import ActuatorTelemetryPayload, InputEvent, InputKind, PacketId, Quality
+    from sim.gnc.operations_v2 import AdcsOperationalMode
+    from sim.runtime.satellites.factory import build_satellite_flight_software_runtime
+
+    raw = _scenario("fsw.attitude_reference", {
+        "wheel_max_momentum_n_m_s": [1.0],
+        "wheel_inertia_kg_m2": [0.001, 0.002, 0.02],
+        "wheel_max_speed_rad_s": [100.0],
+        "wheel_initial_momentum_n_m_s": [0.09, 0.0, 0.0],
+        "numeric_backend": "python",
+    })
+    raw["objects"]["sat"]["flight_software"]["hardware_profile"] = "hardware.reaction_wheels_magnetorquer.v1"
+    scenario = SimulationConfig.from_dict(raw).scenario
+    runtime = build_satellite_flight_software_runtime(
+        object_id="sat", agent_cfg=scenario.objects["sat"], scenario_cfg=scenario, mass_kg=100.0
+    )
+    wheel = runtime.hardware["attitude"]
+    reading = wheel.advance(
+        ActuatorDemand("attitude", DemandMode.IDLE, None, None), start_time_ns=0, end_time_ns=100_000_000
+    )
+    now = runtime.clock_tag(100_000_000)
+    event = InputEvent(
+        PacketId("ops", "boot", 0), InputKind.ACTUATOR_TELEMETRY, now, now, Quality(),
+        ActuatorTelemetryPayload("attitude", reading.device_state),
+    )
+    manager = runtime.stack._adcs
+    mode = manager.update((event,), angular_rate_norm_rad_s=0.0, navigation_valid=True, actuator_fault=False)
+    assert manager.config.wheel_max_momentum_n_m_s == pytest.approx((0.1, 0.2, 1.0))
+    assert manager.momentum_fraction == pytest.approx(0.9)
+    assert mode is AdcsOperationalMode.MOMENTUM_UNLOAD
+    assert manager.unload_dipole((0.0, 0.0, 3.0e-5))[1] < 0.0
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_attitude_factory_keeps_pointing_below_configured_detumble_entry(backend: str) -> None:
+    from types import SimpleNamespace
+
+    from sim.runtime.satellites.factory import build_satellite_flight_software_runtime
+    from sim.tests.fsw_v2_helpers import batch, ideal_event
+
+    section = SimpleNamespace(
+        stack="fsw.attitude_reference",
+        hardware_profile="hardware.ideal_wrench.v1",
+        task_period_s=0.1,
+        checkpoint=None,
+        mission_load=None,
+        params={
+            "quaternion_bn": (0.0, 0.0, 0.0, 1.0),
+            "detumble_entry_rate_rad_s": 1.0,
+            "numeric_backend": backend,
+        },
+    )
+    runtime = build_satellite_flight_software_runtime(
+        object_id="sat",
+        agent_cfg=SimpleNamespace(flight_software=section),
+        scenario_cfg=SimpleNamespace(simulator=SimpleNamespace(initial_jd_utc=None)),
+        mass_kg=100.0,
+    )
+    assert runtime is not None
+    nominal = runtime.stack.step(batch(1, ideal_event(0, 1, rate=(0.6, 0.0, 0.0))))
+    detumbling = runtime.stack.step(batch(2, ideal_event(1, 2, rate=(1.1, 0.0, 0.0))))
+    # The x rate needs damping, while pointing adds a z correction only in nominal mode.
+    assert nominal.commands[0].payload.torque_n_m[2] > 0.0
+    assert detumbling.commands[0].payload.torque_n_m[2] == 0.0
 
 
 def test_combined_wheel_torquer_profile_builds_operational_momentum_management_hardware() -> None:

@@ -5,10 +5,13 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from decimal import Decimal, InvalidOperation
 
 import numpy as np
 
-from .common import read_text, xml_root
+from sim.interchange.ccsds_tdm import _NUMBER, CcsdsTdmError, _check_measurement_rounding, _format_tdm_assignment
+
+from .common import join_kvn_lines, read_text, xml_root
 from .contracts import MAX_SAMPLES, DataIOError
 from .time import parse_time
 
@@ -68,10 +71,14 @@ class TrackingDocument:
     comments: tuple[str, ...] = ()
 
 
-def parse_tracking(raw: str) -> TrackingDocument:
+def parse_tracking(raw: str, *, integer_count_segment: int | None = None) -> TrackingDocument:
     header, segments, comments = {}, [], []
     active, data, section = header, None, "header"
-    for line in raw.splitlines():
+    # Validate before stripping or splitting fields. Otherwise an embedded
+    # separator in a comment can be re-exported as a real observation.
+    for line in raw.splitlines(keepends=True):
+        if not line.rstrip("\r\n").isprintable():
+            raise DataIOError("TDM records must contain printable characters and use CR or LF line breaks.")
         line = line.strip()
         if not line:
             continue
@@ -119,6 +126,23 @@ def parse_tracking(raw: str) -> TrackingDocument:
                 raise DataIOError("TDM observation must be a finite numeric value.") from exc
             if not np.isfinite(number):
                 raise DataIOError("TDM observation must be finite.")
+            if not parts[1].isascii() or not _NUMBER.fullmatch(parts[1]):
+                raise DataIOError("TDM observation must be a finite numeric value.")
+            try:
+                _check_measurement_rounding(
+                    key, parts[1], number, field=f"TDM {key}", azel=active.get("ANGLE_TYPE") == "AZEL"
+                )
+            except CcsdsTdmError as exc:
+                raise DataIOError(str(exc)) from exc
+            if key == "DOPPLER_COUNT" and (integer_count_segment == len(segments) - 1 or number.is_integer()):
+                # Check the original token before the radio adapter differences
+                # cumulative counts. A fractional reading can round to an
+                # integer in binary64 even below 2**53.
+                try:
+                    if not number.is_integer() or Decimal(parts[1]) != number:
+                        raise DataIOError("Expected exact cumulative integer count.")
+                except InvalidOperation as exc:
+                    raise DataIOError("Invalid cumulative count.") from exc
             data.append({"keyword": key, "epoch": parts[0], "value": number, "tai_seconds": epoch.tai_seconds})
         else:
             allowed = HEADER if section == "header" else META
@@ -193,23 +217,23 @@ def read_tracking(path, *, format):
                     raise DataIOError("Observable units are defined by the TDM profile and metadata.")
                 lines.append(f"{child[1].tag} = {child[0].text} {child[1].text}")
             lines.append("DATA_STOP")
-        raw = "\n".join(lines)
+        raw = join_kvn_lines(lines)
     return parse_tracking(raw)
 
 
 def encode_tracking(document: TrackingDocument, *, format: str):
-    lines = [f"{key} = {value}" for key, value in document.header.items()]
+    lines = [_format_tdm_assignment(key, value) for key, value in document.header.items()]
     lines += ["COMMENT " + comment for comment in document.comments]
     for segment in document.segments:
         lines += [
             "META_START",
-            *[f"{key} = {value}" for key, value in segment["metadata"].items()],
+            *[_format_tdm_assignment(key, value) for key, value in segment["metadata"].items()],
             "META_STOP",
             "DATA_START",
         ]
-        lines += [f"{r['keyword']} = {r['epoch']} {r['value']:.17g}" for r in segment["observations"]]
+        lines += [f"{r['keyword']} = {r['epoch']} {_observation_text(r)}" for r in segment["observations"]]
         lines.append("DATA_STOP")
-    raw = "\n".join(lines) + "\n"
+    raw = join_kvn_lines(lines)
     parse_tracking(raw)
     if format == "tdm-kvn":
         return raw.encode()
@@ -230,9 +254,18 @@ def encode_tracking(document: TrackingDocument, *, format: str):
         for row in item["observations"]:
             observation = ET.SubElement(data, "observation")
             ET.SubElement(observation, "EPOCH").text = row["epoch"]
-            ET.SubElement(observation, row["keyword"]).text = format_float(row["value"])
+            ET.SubElement(observation, row["keyword"]).text = _observation_text(row)
     ET.indent(root)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+def _observation_text(row):
+    value = row["value"]
+    if row["keyword"] == "DOPPLER_COUNT" and float(value).is_integer():
+        # 17 significant digits recover the float but can change the exact
+        # count in the decimal token seen by a subsequent radio import.
+        return str(int(value))
+    return format_float(value)
 
 
 def format_float(value):

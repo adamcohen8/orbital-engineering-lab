@@ -4,13 +4,12 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from contextlib import closing, nullcontext
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
 
 from sim.reporting.runtime_telemetry import insert_applied_torque
-from sim.review.generated_artifacts import clear_generated_review_artifacts
 from sim.security.output_writes import staged_output_file
 
 
@@ -24,12 +23,10 @@ def write_review(
     outdir = Path(context.outdir)
     logical_outdir = shared._logical_output_dir(outdir, writer=writer, logical_output_dir=logical_output_dir)
     directory = outdir / "review"
-    temporary = directory / "run.sqlite.tmp"
     if writer is None:
         directory.mkdir(parents=True, exist_ok=True)
-        temporary.unlink(missing_ok=True)
         target = directory / "run.sqlite"
-        db_context = nullcontext(temporary)
+        db_context = shared._local_review_stage(directory)
     else:
         logical_directory = logical_outdir / "review"
         shared._mkdir_output(logical_directory, physical_root=outdir, writer=writer)
@@ -37,27 +34,22 @@ def write_review(
         db_context = staged_output_file(target)
     schema = target.with_name("schema.json")
     stamp = payload["summary"]["generated_utc"]
-    try:
-        with db_context as db_path:
-            _write_database(
-                db_path,
-                payload=payload,
-                context=context,
-                artifacts=artifacts,
-                config_json=config_json,
-                config_sha256=config_sha256,
-                logical_outdir=logical_outdir,
-                writer=writer,
-            )
-            if writer is None:
-                clear_generated_review_artifacts(directory)
-                db_path.replace(target)
-                db_path = target
+    with db_context as db_path:
+        _write_database(
+            db_path,
+            payload=payload,
+            context=context,
+            artifacts=artifacts,
+            config_json=config_json,
+            config_sha256=config_sha256,
+            logical_outdir=logical_outdir,
+            writer=writer,
+        )
+        if writer is None:
+            shared._publish_local_review(db_path, target, generated_utc=stamp)
+        else:
             with shared._schema_output_context(schema) as schema_path:
                 shared._write_schema_json(schema_path, generated_utc=stamp, db_path=db_path)
-    finally:
-        if writer is None:
-            temporary.unlink(missing_ok=True)
     return {"sqlite": str(target), "schema_json": str(schema)}
 
 
@@ -102,6 +94,7 @@ def _write_database(db_path, *, payload, context, artifacts, config_json, config
                 FOREIGN KEY(object_id,sample_index) REFERENCES planetary_state(object_id,sample_index))""")
         shared._insert_run_metadata(
             conn,
+            artifacts=artifacts,
             cfg=context.cfg,
             summary=summary,
             outdir=logical_outdir,

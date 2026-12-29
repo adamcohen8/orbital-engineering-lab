@@ -165,6 +165,34 @@ def _propagate(propagator: OrbitPropagator, state: np.ndarray, start_s: float, e
             dtype=float,
         )
         elapsed += step
+        # Let the first ordinary step validate inputs and record dispatch. For
+        # these autonomous trials the native history uses the identical Rust
+        # rk4_step_validated loop. Batch only whole, exactly counted steps and
+        # leave any fractional last step to the ordinary clock above.
+        if (
+            elapsed == _INTEGRATION_STEP_S
+            and 3 * _INTEGRATION_STEP_S <= duration <= 2**53
+            and float(_INTEGRATION_STEP_S).is_integer()
+            and type(propagator) is OrbitPropagator
+            and propagator.integrator == "rk4"
+            and propagator.last_numeric_path == "rust_native_zonal"
+            and (not propagator.plugins or (len(propagator.plugins) == 1 and propagator.plugins[0] is j2_plugin))
+        ):
+            from sim.rust_orbit_backend import propagate_history_eci
+
+            remaining = int(duration // _INTEGRATION_STEP_S) - 1
+            while remaining:
+                count = min(remaining, 4096)  # Bound temporary history even for long forecasts.
+                current = propagate_history_eci(
+                    current,
+                    _INTEGRATION_STEP_S,
+                    count,
+                    _CONTEXT.mu_km3_s2,
+                    include_j2=bool(propagator.plugins),
+                    command_accel_eci_km_s2=np.zeros(3),
+                )[-1].copy()
+                elapsed += count * _INTEGRATION_STEP_S
+                remaining -= count
     return current
 
 
@@ -422,8 +450,8 @@ def _regime_packet(
         "issue_time_s": float(times_s[-1]),
         "forecast_horizons_s": horizons_s.tolist(),
         "forecast_epochs_s": (times_s[-1] + horizons_s).tolist(),
-        "state_components": STATE_COMPONENTS,
-        "state_units": STATE_UNITS,
+        "state_components": STATE_COMPONENTS.copy(),
+        "state_units": STATE_UNITS.copy(),
         "filtered_forecast_errors": filtered_errors.tolist(),
         "filtered_forecast_covariances": filtered_covariances.tolist(),
         "smoothed_forecast_errors": smoothed_errors.tolist(),

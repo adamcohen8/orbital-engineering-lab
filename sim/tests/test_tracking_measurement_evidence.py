@@ -433,3 +433,22 @@ def test_equatorial_range_rate_is_clock_derivative(speed):
     np.testing.assert_allclose(result["predicted"], [1000.0, expected], atol=1e-8, rtol=0)
     assert result["innovation"][1] == pytest.approx(-expected, abs=1e-8)
     assert result["jacobian"][0][-1] == pytest.approx(expected, abs=1e-8)
+
+
+@pytest.mark.parametrize("fault", [{"observer_eci_km": [100.0]}, {"dec_deg": 120.0}])
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_invalid_optical_geometry_is_rejected_before_prediction(fault, backend):
+    model = TrackingMeasurementModel(dynamics())
+    model.dynamics.propagator.numeric_backend = backend
+    row = dict(
+        kind="optical",
+        measurement_id="optical",
+        time_s=0.0,
+        measurement_semantics="reduced_geometric",
+        observer_eci_km=[0.0, 0.0, 0.0],
+        ra_deg=0.0,
+        dec_deg=0.0,
+        angular_covariance_deg2=np.eye(2).tolist(),
+    )
+    with pytest.raises(ValueError, match="observer_eci_km|declination"):
+        model({**row, **fault}, STATE, with_jacobian=False)

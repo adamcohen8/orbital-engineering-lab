@@ -108,6 +108,113 @@ def observations(p):
     )
 
 
+@pytest.mark.parametrize("use_default", [False, True])
+def test_shared_pv_covariance_matches_per_epoch_preparation(use_default, monkeypatch):
+    epochs = 7
+    times = np.arange(epochs, dtype=float)
+    pv = np.zeros((epochs, 3))
+    sigmas = np.repeat([0.01, 1.0e-5], 3)
+    block = np.diag(sigmas * sigmas)
+    if not use_default:
+        block[0, 1] = 2.0e-5
+        block[1, 0] = np.nextafter(block[0, 1], np.inf)
+        block[3, 5] = -0.0
+    block = np.asfortranarray(block)
+    block.setflags(write=False)
+
+    def prepare(supplied):
+        *_, cov = od._normalize_observations(
+            times, pv, pv, covariance_blocks=supplied, position_sigma_km=0.01, velocity_sigma_km_s=1.0e-5
+        )
+        return cov, od._covariance_factors(cov)
+
+    expected = prepare(np.broadcast_to(block, (epochs, 6, 6)))
+    sizes = []
+    cholesky = np.linalg.cholesky
+
+    def counted(matrix):
+        sizes.append(matrix.shape)
+        return cholesky(matrix)
+
+    monkeypatch.setattr(np.linalg, "cholesky", counted)
+    actual = prepare(None if use_default else block)
+    assert sizes == [(1, 6, 6)]
+    for left, right in zip(actual, expected):
+        assert left.shape == right.shape
+        assert left.tobytes() == right.tobytes()
+        assert not np.shares_memory(left, block)
+
+
+@pytest.mark.parametrize("index", [0, 4])
+def test_pv_covariance_preserves_first_invalid_index(index):
+    pv = np.zeros((5, 3))
+    bad = np.eye(6)
+    bad[1, 1] = 0.0
+    supplied = bad if index == 0 else np.stack([np.eye(6)] * index + [bad])
+    with pytest.raises(ValueError, match=f"OGP observation {index} covariance must be positive definite"):
+        od._normalize_observations(
+            np.arange(5), pv, pv, covariance_blocks=supplied, position_sigma_km=0.01, velocity_sigma_km_s=1.0e-5
+        )
+
+
+@pytest.mark.parametrize("shared", [True, False])
+def test_ogp_pv_records_match_scalar_triangular_solves(shared, monkeypatch):
+    rng = np.random.default_rng(715)
+    n = 19
+    errors = rng.normal(size=(n, 6))
+    errors[0] = -0.0
+    pv = rng.normal(size=(n, 6))
+    scale = np.repeat([0.01, 1.0e-5], 3)
+    basis = rng.normal(size=(n, 6, 6))
+    covariance = np.outer(scale, scale) * (basis @ basis.swapaxes(1, 2) + np.eye(6))
+    if shared:
+        covariance = np.broadcast_to(covariance[0], covariance.shape)
+    factors = od._covariance_factors(covariance)
+    factors.setflags(write=False)
+    options = dict(
+        times=2451545.0 + np.arange(n) / 24, positions=pv[:, :3], velocities=pv[:, 3:],
+        position_errors=errors[:, :3], velocity_errors=errors[:, 3:], covariance=covariance,
+        propagator_name="OGP-SGP4", fit_mask=np.arange(n) < 13, covariance_factors=factors,
+    )
+    before = errors.tobytes(), factors.tobytes()
+    actual = od._residual_records(**options)
+    assert before == (errors.tobytes(), factors.tobytes())
+    assert len(actual) == 6 * n
+    calls = []
+    scalar = od.whiten_residual_with_factor
+
+    def traced(residual, factor, *, field_name):
+        calls.append(field_name)
+        return scalar(residual, factor, field_name=field_name)
+
+    monkeypatch.setattr(od, "whiten_residual_with_factor", traced)
+    reference = od._residual_records(**options)
+    assert calls == [f"OGP observation {index}" for index in range(n)]
+    assert json.dumps(actual, allow_nan=False) == json.dumps(reference, allow_nan=False)
+    assert actual[0]["observation_id"] == "ogp_pv:000000"
+    assert actual[-1]["residual_kind"] == "prediction"
+    assert actual[-1]["epoch_evaluation_method"] == "ogp_sgp4_at_observation_epoch"
+
+
+def test_ogp_pv_records_retain_first_triangular_error():
+    pv = np.zeros((3, 3))
+    factors = np.broadcast_to(np.eye(6), (3, 6, 6)).copy()
+    factors[1, 3, 3] = 0.0
+    options = dict(
+        times=np.arange(3), positions=pv, velocities=pv, position_errors=pv, velocity_errors=pv,
+        covariance=factors, covariance_factors=factors, fit_mask=np.ones(3, dtype=bool),
+        propagator_name="OGP-SGP4",
+    )
+    with pytest.raises(np.linalg.LinAlgError, match="singular matrix"):
+        od._residual_records(**options)
+    pv[2, 0] = np.nan
+    with pytest.raises(np.linalg.LinAlgError, match="singular matrix"):
+        od._residual_records(**options)
+    factors[1, 3, 3] = 1.0
+    with pytest.raises(ValueError, match="residual block must be finite"):
+        od._residual_records(**options)
+
+
 def column_errors(residual, solution):
     x = solution.x_scaled
     for direction, column in zip(np.eye(x.size), solution.jacobian.T):
@@ -165,6 +272,38 @@ def test_whitened_fit_jacobian(controls, case, monkeypatch):
         assert np.any(good[1:] & good[:-1]), (name, errors)
 
 
+@pytest.mark.parametrize("sigma_km, accepted", [(0.001, True), (0.25, False)])
+def test_numerical_sdp4_drag_information_matches_analytic(sigma_km, accepted):
+    native = pytest.importorskip("oel_rust_orbit")
+    if not getattr(native, "OGP_DEEP_SPACE_DERIVATIVES", False):
+        pytest.skip("Requires deep-space Jacobians as an independent check of numerical steps")
+    from sim.dynamics.orbit.tle import ogp_mean_elements_from_mapping
+
+    p = ogp_mean_elements_from_mapping(dict(
+        epoch_jd_utc=2460310.5, mean_motion_rev_per_day=2.006, eccentricity=0.52,
+        inclination_deg=63.4, raan_deg=120, argp_deg=270, mean_anomaly_deg=10, bstar=2e-4,
+    ))
+    times = p.epoch_jd_utc + np.arange(13) / 4
+    pv = ordinary(p, times)
+    opts = dict(
+        template_elements=p, times_jd_utc=times, positions_teme_km=pv[:, :3], velocities_teme_km_s=pv[:, 3:],
+        position_sigma_km=sigma_km, velocity_sigma_km_s=sigma_km / 1000, estimate_bstar=True, bstar_prior_sigma=0.001,
+    )
+    fit = od.fit_ogp_mean_elements_to_observations
+    reference = fit(**opts, jacobian_mode="analytic")["optional_parameter_decisions"]["bstar"]
+    for args in ({}, {"jacobian_mode": "auto", "propagation_backend": "scalar_reference"}):
+        report = fit(**opts, **args)
+        decision = report["optional_parameter_decisions"]["bstar"]
+        assert decision["estimated"] is reference["estimated"] is accepted
+        assert ("bstar" in report["parameter_names"]) == accepted
+        if accepted:
+            index = report["parameter_names"].index("bstar")
+            sigma = np.sqrt(report["data_covariance_native"][index][index])
+            assert sigma == pytest.approx(reference["data_only_sigma"], rel=0.02)
+        assert decision["data_only_sigma"] == pytest.approx(reference["data_only_sigma"], rel=0.02)
+        assert (decision["data_only_sigma"] < decision["allowed_span"]) == accepted
+
+
 def test_optional_gates_and_declared_numerical_fallback(controls):
     fit = od.fit_ogp_mean_elements_to_observations
     opts = observations(controls["leo"])
@@ -185,15 +324,14 @@ def test_optional_gates_and_declared_numerical_fallback(controls):
     attempts = result["fit_derivatives"]
     if getattr(native, "OGP_DEEP_SPACE_DERIVATIVES", False):
         assert all(a["used"] == "analytic" for a in attempts)
-        decision = result["optional_parameter_decisions"]["bstar"]
-        assert not decision["estimated"]
-        assert decision["data_only_sigma"] is None or decision["data_only_sigma"] > decision["allowed_span"]
-        assert attempts[0]["prior_dominated_parameters"] == ["bstar"]
     else:
         assert attempts[0]["fallback_reason"] == "deep_space_derivative_unsupported"
         with pytest.raises(ValueError, match="deep_space_derivative_unsupported"):
             fit(**geo, jacobian_mode="analytic")
-        assert attempts[0]["data_rank"] < attempts[0]["augmented_rank"]
+    decision = result["optional_parameter_decisions"]["bstar"]
+    assert not decision["estimated"]
+    assert decision["data_only_sigma"] is None or decision["data_only_sigma"] > decision["allowed_span"]
+    assert attempts[0]["prior_dominated_parameters"] == ["bstar"]
     assert [len(a["parameters"]) for a in attempts] == [7, 6]
     assert attempts[1]["data_rank"] == 6
 

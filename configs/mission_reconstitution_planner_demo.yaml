@@ -38,7 +38,12 @@ objects:
       hardware_profile: hardware.ideal_wrench.v1
       params:
         max_acceleration_m_s2: 0.02
-        translation_mode: stationkeeping
+        translation_mode: scheduled_burn
+        scheduled_burns:
+        - start_time_s: 10.0
+          duration_s: 10.0
+          frame: ric
+          delta_v_m_s: [0.0, 0.1, 0.0]
 simulator:
   duration_s: 120.0
   dt_s: 1.0

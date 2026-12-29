@@ -27,7 +27,7 @@ def maneuver_problem(*, lag=None, fault=None, periodic=False):
     jd = 2459580.5
     sim.update(duration_s=360.0, initial_jd_utc=jd)
     sim["dynamics"]["attitude"]["enabled"] = False
-    sim["dynamics"]["orbit"]["numeric_backend"] = "python"
+    sim["dynamics"]["orbit"]["numeric_backend"] = "rust"
     commands = (
         [
             dict(id="first", time_s=60.0, delta_v_eci_km_s=[0.0, 0.001, 0.0]),

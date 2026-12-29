@@ -19,6 +19,8 @@ from sim.execution.imaging_handoff import (
 
 def test_imaging_handoff_closes_knowledge_gap_and_replays(tmp_path):
     report = run_imaging_handoff_study(tmp_path)
+    assert report["numeric"]["backend"]["omitted"] is True
+    assert report["numeric"]["backend"]["requested"] is None
     decisions = {row["case_id"]: row for row in report["decisions"]}
 
     assert decisions["perfect_knowledge"]["passed"]

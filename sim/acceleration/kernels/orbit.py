@@ -12,15 +12,22 @@ EARTH_J4 = -1.61098761e-6
 
 @njit_or_identity(cache=True)
 def two_body_accel_eci(r_eci_km: np.ndarray, mu_km3_s2: float) -> np.ndarray:
-    r2 = r_eci_km[0] * r_eci_km[0] + r_eci_km[1] * r_eci_km[1] + r_eci_km[2] * r_eci_km[2]
+    x = np.float64(r_eci_km[0])
+    y = np.float64(r_eci_km[1])
+    z = np.float64(r_eci_km[2])
+    r2 = x * x + y * y + z * z
     out = np.zeros(3, dtype=np.float64)
-    if r2 <= 0.0:
+    if not np.isfinite(mu_km3_s2) or mu_km3_s2 < 0.0:
+        raise ValueError("mu_km3_s2 must be finite and nonnegative")
+    if r2 == 0.0:
+        if mu_km3_s2 > 0.0:
+            raise ValueError("two-body gravity is undefined at zero radius")
         return out
     r = np.sqrt(r2)
     scale = -mu_km3_s2 / (r * r2)
-    out[0] = scale * r_eci_km[0]
-    out[1] = scale * r_eci_km[1]
-    out[2] = scale * r_eci_km[2]
+    out[0] = scale * x
+    out[1] = scale * y
+    out[2] = scale * z
     return out
 
 
@@ -31,9 +38,9 @@ def j2_accel_eci(
     j2: float = EARTH_J2,
     re_km: float = EARTH_RADIUS_KM,
 ) -> np.ndarray:
-    x = r_eci_km[0]
-    y = r_eci_km[1]
-    z = r_eci_km[2]
+    x = np.float64(r_eci_km[0])
+    y = np.float64(r_eci_km[1])
+    z = np.float64(r_eci_km[2])
     r2 = x * x + y * y + z * z
     out = np.zeros(3, dtype=np.float64)
     if r2 <= 0.0:
@@ -55,9 +62,9 @@ def j3_accel_eci(
     j3: float = EARTH_J3,
     re_km: float = EARTH_RADIUS_KM,
 ) -> np.ndarray:
-    x = r_eci_km[0]
-    y = r_eci_km[1]
-    z = r_eci_km[2]
+    x = np.float64(r_eci_km[0])
+    y = np.float64(r_eci_km[1])
+    z = np.float64(r_eci_km[2])
     r2 = x * x + y * y + z * z
     out = np.zeros(3, dtype=np.float64)
     if r2 <= 0.0:
@@ -83,9 +90,9 @@ def j4_accel_eci(
     j4: float = EARTH_J4,
     re_km: float = EARTH_RADIUS_KM,
 ) -> np.ndarray:
-    x = r_eci_km[0]
-    y = r_eci_km[1]
-    z = r_eci_km[2]
+    x = np.float64(r_eci_km[0])
+    y = np.float64(r_eci_km[1])
+    z = np.float64(r_eci_km[2])
     r2 = x * x + y * y + z * z
     out = np.zeros(3, dtype=np.float64)
     if r2 <= 0.0:
@@ -119,9 +126,9 @@ def zonal_accel_eci(
     removes repeated radius reductions, square roots, and temporary arrays.
     """
 
-    x = r_eci_km[0]
-    y = r_eci_km[1]
-    z = r_eci_km[2]
+    x = np.float64(r_eci_km[0])
+    y = np.float64(r_eci_km[1])
+    z = np.float64(r_eci_km[2])
     r2 = x * x + y * y + z * z
     out = np.zeros(3, dtype=np.float64)
     if r2 <= 0.0:
@@ -188,6 +195,9 @@ def rk4_zonal_step_state(
         include_j4,
         k1,
     )
+    # EKF also calls this kernel with a zero-position placeholder. Only
+    # reject a singular trial stage reached from a nonzero initial position.
+    check_radius = mu_km3_s2 > 0.0 and (x_eci[0] != 0.0 or x_eci[1] != 0.0 or x_eci[2] != 0.0)
     half_step = 0.5 * dt_s
     for index in range(6):
         x_stage[index] = half_step * k1[index]
@@ -200,6 +210,7 @@ def rk4_zonal_step_state(
         include_j3,
         include_j4,
         k2,
+        check_radius,
     )
     for index in range(6):
         x_stage[index] = half_step * k2[index]
@@ -212,6 +223,7 @@ def rk4_zonal_step_state(
         include_j3,
         include_j4,
         k3,
+        check_radius,
     )
     for index in range(6):
         x_stage[index] = dt_s * k3[index]
@@ -224,6 +236,7 @@ def rk4_zonal_step_state(
         include_j3,
         include_j4,
         k4,
+        check_radius,
     )
     result = np.empty(6, dtype=np.float64)
     step_scale = dt_s / 6.0
@@ -266,7 +279,10 @@ def _zonal_derivative_into(
     include_j3: bool,
     include_j4: bool,
     dx: np.ndarray,
+    check_radius: bool = False,
 ) -> None:
+    if check_radius and x_eci[0] == x_eci[1] == x_eci[2] == 0.0:
+        raise ValueError("two-body gravity is undefined at zero radius")
     dx[0] = x_eci[3]
     dx[1] = x_eci[4]
     dx[2] = x_eci[5]

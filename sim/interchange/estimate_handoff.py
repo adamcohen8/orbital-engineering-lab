@@ -31,6 +31,7 @@ import numpy as np
 
 from sim.dynamics.planetary.resources import semantic_digest
 from sim.estimation.covariance import validate_covariance
+from sim.numeric_backend import normalize_numeric_backend
 
 SCHEMA = "oel.estimate_handoff.v1"
 SCHEMA_VERSION = 1
@@ -135,12 +136,22 @@ def _cross_covariance(value: Any, columns: int, name: str) -> np.ndarray:
     return array
 
 
-def _symmetrize_covariance(value: np.ndarray, name: str) -> np.ndarray:
-    result = 0.5 * (np.asarray(value, dtype=float) + np.asarray(value, dtype=float).T)
+def _check_covariance(value: np.ndarray, name: str) -> None:
     try:
-        validate_covariance(result, 6, name=name)
+        validate_covariance(value, 6, name=name)
     except ValueError as exc:
         raise EstimateHandoffError(str(exc)) from exc
+
+
+def _input_covariance(value: Any, name: str) -> np.ndarray:
+    matrix = _matrix(value, (6, 6), name)
+    _check_covariance(matrix, name)
+    return _matrix(0.5 * (matrix + matrix.T), (6, 6), name)
+
+
+def _symmetrize_covariance(value: np.ndarray, name: str) -> np.ndarray:
+    result = 0.5 * (np.asarray(value, dtype=float) + np.asarray(value, dtype=float).T)
+    _check_covariance(result, name)
     return result
 
 
@@ -162,7 +173,7 @@ class StateDistribution:
 
     def __post_init__(self) -> None:
         state = _readonly(_vector(self.state))
-        covariance = _readonly(_symmetrize_covariance(_matrix(self.covariance, (6, 6), "covariance"), "covariance"))
+        covariance = _readonly(_input_covariance(self.covariance, "covariance"))
         cross = None
         if self.parameter_cross_covariance is not None:
             array = np.asarray(self.parameter_cross_covariance, dtype=float)
@@ -251,14 +262,13 @@ class OriginMap:
             raise EstimateHandoffError("origin-map offsets and rotation rate must be finite")
         if not np.allclose(rotation.T @ rotation, np.eye(3), rtol=1e-10, atol=1e-12):
             raise EstimateHandoffError("origin-map rotation must be orthonormal")
-        if abs(float(np.linalg.det(rotation))) < 1e-12:
-            raise EstimateHandoffError("origin-map rotation must be invertible")
+        # Both inverse backends transform angular rates in right-handed axes.
+        if np.linalg.det(rotation) <= 0.0:
+            raise EstimateHandoffError("origin-map rotation must be right-handed")
         mapping_covariance = None
         if self.mapping_covariance is not None:
             mapping_covariance = _readonly(
-                _symmetrize_covariance(
-                    _matrix(self.mapping_covariance, (6, 6), "mapping_covariance"), "mapping_covariance"
-                )
+                _input_covariance(self.mapping_covariance, "mapping_covariance")
             )
         mapping_cross = None
         if self.mapping_cross_covariance is not None:
@@ -309,24 +319,47 @@ class OriginMap:
             ]
         )
 
-    def inverse(self) -> OriginMap:
+    def inverse(self, *, numeric_backend: str = "rust") -> OriginMap:
         """Return the exact inverse for an affine rotating-axis map."""
 
         rotation = np.asarray(self.rotation, dtype=float)
         position = np.asarray(self.position_offset_km, dtype=float)
         velocity = np.asarray(self.velocity_offset_km_s, dtype=float)
         rate = np.asarray(self.rotation_rate_rad_s, dtype=float)
-        inverse_rotation = rotation.T
-        inverse_rate = -inverse_rotation @ rate
-        inverse_position = -inverse_rotation @ position
-        inverse_velocity = inverse_rotation @ (np.cross(rate, position) - velocity)
         covariance = None
         cross = None
-        if self.mapping_covariance is not None:
-            inverse_jacobian = np.linalg.inv(self.jacobian)
-            covariance = inverse_jacobian @ self.mapping_covariance @ inverse_jacobian.T
-            if self.mapping_cross_covariance is not None:
-                cross = inverse_jacobian @ self.mapping_cross_covariance
+        backend = normalize_numeric_backend(numeric_backend)
+        if backend == "rust":
+            from sim.rust_handoff_backend import inverse as native_inverse
+
+            (
+                inverse_rotation,
+                inverse_position,
+                inverse_velocity,
+                inverse_rate,
+                covariance,
+                cross,
+            ) = native_inverse(
+                rotation,
+                position,
+                velocity,
+                rate,
+                self.mapping_covariance,
+                self.mapping_cross_covariance,
+            )
+        else:
+            inverse_rotation = rotation.T
+            inverse_rate = -inverse_rotation @ rate
+            inverse_position = -inverse_rotation @ position
+            inverse_velocity = inverse_rotation @ (np.cross(rate, position) - velocity)
+            if self.mapping_covariance is not None:
+                inverse_jacobian = np.linalg.inv(self.jacobian)
+                covariance = inverse_jacobian @ self.mapping_covariance @ inverse_jacobian.T
+                # The mapped state and the inverse offset share the same error.
+                target_cross = self.mapping_covariance
+                if self.mapping_cross_covariance is not None:
+                    target_cross = self.jacobian @ self.mapping_cross_covariance + target_cross
+                cross = -target_cross @ inverse_jacobian.T
         return OriginMap(
             source_center_id=self.target_center_id,
             target_center_id=self.source_center_id,
@@ -337,7 +370,7 @@ class OriginMap:
             velocity_offset_km_s=inverse_velocity,
             rotation=inverse_rotation,
             rotation_rate_rad_s=inverse_rate,
-            mapping_covariance=covariance,
+            mapping_covariance=None if covariance is None else _symmetrize_covariance(covariance, "mapping_covariance"),
             mapping_cross_covariance=cross,
             requires_cross_covariance=self.requires_cross_covariance,
             source_ephemeris_digest=self.target_ephemeris_digest,
@@ -424,7 +457,7 @@ class EstimateHandoff:
         if state_order != STATE_ORDER:
             raise EstimateHandoffError(f"state_order must be {STATE_ORDER!r}")
         state = _readonly(_vector(self.estimated_state, "estimated_state"))
-        covariance = _readonly(_symmetrize_covariance(_matrix(self.covariance, (6, 6), "covariance"), "covariance"))
+        covariance = _readonly(_input_covariance(self.covariance, "covariance"))
         physical = None if self.physical_state is None else _readonly(_vector(self.physical_state, "physical_state"))
         mass = None if self.mass_kg is None else _finite_scalar(self.mass_kg, "mass_kg")
         if mass is not None and mass <= 0:
@@ -681,25 +714,63 @@ def _mapped_covariance(
     return _symmetrize_covariance(result, "mapped covariance")
 
 
-def map_distribution(distribution: StateDistribution, origin_map: OriginMap) -> StateDistribution:
+def _handoff_jacobian(origin_map: OriginMap, numeric_backend: str) -> np.ndarray:
+    if numeric_backend == "rust":
+        from sim.rust_handoff_backend import jacobian
+
+        return jacobian(origin_map.rotation, origin_map.rotation_rate_rad_s)
+    return origin_map.jacobian
+
+
+def map_distribution(
+    distribution: StateDistribution,
+    origin_map: OriginMap,
+    *,
+    numeric_backend: str = "rust",
+) -> StateDistribution:
     """Map a prediction/filter distribution and all declared cross terms."""
 
     if not isinstance(distribution, StateDistribution) or not isinstance(origin_map, OriginMap):
         raise EstimateHandoffError("map_distribution requires a StateDistribution and OriginMap")
-    jacobian = origin_map.jacobian
-    state = jacobian @ distribution.state + origin_map.offset
-    parameter_cross = (
-        None if distribution.parameter_cross_covariance is None else jacobian @ distribution.parameter_cross_covariance
-    )
-    cross_time = (
-        None
-        if distribution.cross_time_covariance is None
-        else jacobian @ distribution.cross_time_covariance @ jacobian.T
-    )
+    backend = normalize_numeric_backend(numeric_backend)
+    jacobian = _handoff_jacobian(origin_map, backend)
+    if backend == "rust":
+        from sim.rust_handoff_backend import covariance_map, cross_time_map, parameter_cross_map, state_map
+
+        state = state_map(distribution.state, jacobian, origin_map.offset)
+        covariance = covariance_map(
+            distribution.covariance,
+            jacobian,
+            origin_map.mapping_covariance,
+            origin_map.mapping_cross_covariance,
+        )
+        parameter_cross = (
+            None
+            if distribution.parameter_cross_covariance is None
+            else parameter_cross_map(distribution.parameter_cross_covariance, jacobian)
+        )
+        cross_time = (
+            None
+            if distribution.cross_time_covariance is None
+            else cross_time_map(distribution.cross_time_covariance, jacobian)
+        )
+    else:
+        state = jacobian @ distribution.state + origin_map.offset
+        parameter_cross = (
+            None
+            if distribution.parameter_cross_covariance is None
+            else jacobian @ distribution.parameter_cross_covariance
+        )
+        cross_time = (
+            None
+            if distribution.cross_time_covariance is None
+            else jacobian @ distribution.cross_time_covariance @ jacobian.T
+        )
+        covariance = _mapped_covariance(distribution.covariance, origin_map)
     transition = (
         None
         if distribution.transition is None or not origin_map.invertible
-        else map_transition(distribution.transition, origin_map)
+        else map_transition(distribution.transition, origin_map, numeric_backend=backend)
     )
     metadata = dict(distribution.metadata)
     metadata["coordinate_map"] = {
@@ -710,7 +781,7 @@ def map_distribution(distribution: StateDistribution, origin_map: OriginMap) -> 
     }
     return StateDistribution(
         state=state,
-        covariance=_mapped_covariance(distribution.covariance, origin_map),
+        covariance=_symmetrize_covariance(covariance, "mapped covariance"),
         parameter_cross_covariance=parameter_cross,
         cross_time_covariance=cross_time,
         transition=transition,
@@ -722,6 +793,8 @@ def map_transition(
     transition: np.ndarray,
     start_map: OriginMap,
     end_map: OriginMap | None = None,
+    *,
+    numeric_backend: str = "rust",
 ) -> np.ndarray:
     """Map a state transition with distinct start and end coordinate maps."""
 
@@ -729,6 +802,15 @@ def map_transition(
     end_map = start_map if end_map is None else end_map
     if not start_map.invertible or not end_map.invertible:
         raise EstimateHandoffError("smoother transition mapping requires invertible coordinate maps")
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        from sim.rust_handoff_backend import transition_map
+
+        return transition_map(
+            transition,
+            _handoff_jacobian(start_map, backend),
+            _handoff_jacobian(end_map, backend),
+        )
     try:
         result = end_map.jacobian @ transition @ np.linalg.inv(start_map.jacobian)
     except np.linalg.LinAlgError as exc:
@@ -741,6 +823,8 @@ def map_transition(
 def map_filter_memory(
     filter_memory: Mapping[str, Any] | None,
     origin_map: OriginMap,
+    *,
+    numeric_backend: str = "rust",
 ) -> dict[str, Any] | None:
     """Map standard filter memory fields while retaining owner metadata.
 
@@ -756,28 +840,60 @@ def map_filter_memory(
     result = deepcopy(_jsonable(dict(filter_memory), "filter_memory"))
     state_keys = ("state", "estimated_state", "predicted_state", "filtered_state", "reference_state")
     covariance_keys = ("covariance", "predicted_covariance", "filtered_covariance")
-    jacobian = origin_map.jacobian
+    backend = normalize_numeric_backend(numeric_backend)
+    jacobian = _handoff_jacobian(origin_map, backend)
+    if backend == "rust":
+        from sim.rust_handoff_backend import covariance_map, cross_time_map, parameter_cross_map, state_map
+
+        def map_state(value):
+            return state_map(value, jacobian, origin_map.offset)
+
+        def map_covariance(value):
+            return covariance_map(
+                value,
+                jacobian,
+                origin_map.mapping_covariance,
+                origin_map.mapping_cross_covariance,
+            )
+
+        def map_parameter_cross(value):
+            return parameter_cross_map(value, jacobian)
+
+        def map_cross_time(value):
+            return cross_time_map(value, jacobian)
+    else:
+        def map_state(value):
+            return jacobian @ value + origin_map.offset
+
+        def map_covariance(value):
+            return _mapped_covariance(value, origin_map)
+
+        def map_parameter_cross(value):
+            return jacobian @ value
+
+        def map_cross_time(value):
+            return jacobian @ value @ jacobian.T
     for key in state_keys:
         if key in result:
-            result[key] = (jacobian @ _vector(result[key], f"filter_memory.{key}") + origin_map.offset).tolist()
+            result[key] = map_state(_vector(result[key], f"filter_memory.{key}")).tolist()
     for key in covariance_keys:
         if key in result:
-            result[key] = _mapped_covariance(_matrix(result[key], (6, 6), f"filter_memory.{key}"), origin_map).tolist()
+            result[key] = map_covariance(_matrix(result[key], (6, 6), f"filter_memory.{key}")).tolist()
     if "parameter_cross_covariance" in result:
         cross = np.asarray(result["parameter_cross_covariance"], dtype=float)
         if cross.ndim != 2 or cross.shape[0] != 6 or not np.all(np.isfinite(cross)):
             raise EstimateHandoffError("filter_memory.parameter_cross_covariance is invalid")
-        result["parameter_cross_covariance"] = (jacobian @ cross).tolist()
+        result["parameter_cross_covariance"] = map_parameter_cross(cross).tolist()
     if "cross_time_covariance" in result:
-        result["cross_time_covariance"] = (
-            jacobian
-            @ _matrix(result["cross_time_covariance"], (6, 6), "filter_memory.cross_time_covariance")
-            @ jacobian.T
+        result["cross_time_covariance"] = map_cross_time(
+            _matrix(result["cross_time_covariance"], (6, 6), "filter_memory.cross_time_covariance")
         ).tolist()
     if "transition" in result:
         if origin_map.invertible:
             result["transition"] = map_transition(
-                _matrix(result["transition"], (6, 6), "filter_memory.transition"), origin_map
+                _matrix(result["transition"], (6, 6), "filter_memory.transition"),
+                origin_map,
+                numeric_backend=backend,
             ).tolist()
         else:
             result.pop("transition")
@@ -812,6 +928,7 @@ def map_estimate_handoff(
     origin_map: OriginMap,
     *,
     event: Mapping[str, Any] | None = None,
+    numeric_backend: str = "rust",
 ) -> EstimateHandoff:
     """Map an estimate at one epoch and preserve estimator continuity data."""
 
@@ -823,13 +940,41 @@ def map_estimate_handoff(
         raise EstimateHandoffError("origin-map source frame differs from current estimate representation")
     if origin_map.epoch_tai_s is not None and origin_map.epoch_tai_s != handoff.boundary_epoch_tai_s:
         raise EstimateHandoffError("origin-map epoch differs from the estimate boundary epoch")
-    state = origin_map.jacobian @ handoff.estimated_state + origin_map.offset
+    backend = normalize_numeric_backend(numeric_backend)
+    jacobian = _handoff_jacobian(origin_map, backend)
+    if backend == "rust":
+        from sim.rust_handoff_backend import covariance_map, cross_time_map, parameter_cross_map, state_map
+
+        state = state_map(handoff.estimated_state, jacobian, origin_map.offset)
+        covariance = covariance_map(
+            handoff.covariance,
+            jacobian,
+            origin_map.mapping_covariance,
+            origin_map.mapping_cross_covariance,
+        )
+    else:
+        state = jacobian @ handoff.estimated_state + origin_map.offset
+        covariance = _mapped_covariance(handoff.covariance, origin_map)
     physical = (
-        None if handoff.physical_state is None else origin_map.jacobian @ handoff.physical_state + origin_map.offset
+        None
+        if handoff.physical_state is None
+        else (
+            state_map(handoff.physical_state, jacobian, origin_map.offset)
+            if backend == "rust"
+            else jacobian @ handoff.physical_state + origin_map.offset
+        )
     )
-    predicted = None if handoff.predicted is None else map_distribution(handoff.predicted, origin_map)
-    filtered = None if handoff.filtered is None else map_distribution(handoff.filtered, origin_map)
-    memory = map_filter_memory(handoff.filter_memory, origin_map)
+    predicted = (
+        None
+        if handoff.predicted is None
+        else map_distribution(handoff.predicted, origin_map, numeric_backend=backend)
+    )
+    filtered = (
+        None
+        if handoff.filtered is None
+        else map_distribution(handoff.filtered, origin_map, numeric_backend=backend)
+    )
+    memory = map_filter_memory(handoff.filter_memory, origin_map, numeric_backend=backend)
     transition_source = handoff.mapped_transition
     if transition_source is None and handoff.filtered is not None:
         transition_source = handoff.filtered.transition
@@ -838,7 +983,7 @@ def map_estimate_handoff(
     transition = (
         None
         if transition_source is None or not origin_map.invertible
-        else map_transition(transition_source, origin_map)
+        else map_transition(transition_source, origin_map, numeric_backend=backend)
     )
     if event is None:
         event = {
@@ -871,19 +1016,27 @@ def map_estimate_handoff(
         source_frame=origin_map.source_frame,
         target_frame=origin_map.target_frame,
         estimated_state=state,
-        covariance=_mapped_covariance(handoff.covariance, origin_map),
+        covariance=_symmetrize_covariance(covariance, "mapped covariance"),
         physical_state=physical,
         parameter_cross_covariance=(
             None
             if handoff.parameter_cross_covariance is None
-            else origin_map.jacobian @ handoff.parameter_cross_covariance
+            else (
+                parameter_cross_map(handoff.parameter_cross_covariance, jacobian)
+                if backend == "rust"
+                else jacobian @ handoff.parameter_cross_covariance
+            )
         ),
         predicted=predicted,
         filtered=filtered,
         cross_time_covariance=(
             None
             if handoff.cross_time_covariance is None
-            else origin_map.jacobian @ handoff.cross_time_covariance @ origin_map.jacobian.T
+            else (
+                cross_time_map(handoff.cross_time_covariance, jacobian)
+                if backend == "rust"
+                else jacobian @ handoff.cross_time_covariance @ jacobian.T
+            )
         ),
         mapped_transition=transition,
         event_history=events,
@@ -1040,11 +1193,13 @@ def continue_handoff(
 def map_continuation_memory(
     handoff: EstimateHandoff,
     origin_map: OriginMap,
+    *,
+    numeric_backend: str = "rust",
     **continuation_kwargs: Any,
 ) -> ContinuationDecision:
     """Check continuation after applying the declared coordinate map to memory."""
 
-    mapped = map_estimate_handoff(handoff, origin_map)
+    mapped = map_estimate_handoff(handoff, origin_map, numeric_backend=numeric_backend)
     return continue_handoff(mapped, **continuation_kwargs)
 
 

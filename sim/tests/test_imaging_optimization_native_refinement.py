@@ -84,6 +84,10 @@ def test_native_stage_products_replace_coarse_products_and_replay(tmp_path: Path
     assert result["refinement"]["final_stage_id"] == "fine"
     assert result["refinement"]["proof_status"] == "verified"
     assert result["coarse_result"]["recommended_design_id"] == "design-a"
+    for row in result["candidates"]:
+        final = result["refinement"]["scores"][row["id"]]
+        for key in ("limiting_cell_id", "worst_gap_is_observed_side_bound", "score_sha256"):
+            assert row[key] == final[key]
     assert (output / "coarse-maps").is_dir()
     assert len(list((output / "coarse-maps").iterdir())) == 2
     with monkeypatch.context() as patch:

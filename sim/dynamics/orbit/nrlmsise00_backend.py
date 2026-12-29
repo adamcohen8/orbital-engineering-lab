@@ -14,12 +14,13 @@ from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.dynamics.orbit.epoch import datetime_to_julian_date
 from sim.dynamics.orbit.nrlmsise00_coeff import PAVGM, PD, PDL, PDM, PMA, PS, PT, PTL, PTM
 from sim.dynamics.orbit.space_weather_data import (
-    _load_swdata as _load_swdata,
-)
-from sim.dynamics.orbit.space_weather_data import (
+    _HistoryWeather,
     _msis_ap_history,
     _validate_weather_value,
     _weather_table,
+)
+from sim.dynamics.orbit.space_weather_data import (
+    _load_swdata as _load_swdata,
 )
 
 
@@ -259,8 +260,25 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
     ap = env.get("nrlmsise00_ap", env.get("ap"))
     ap_a = env.get("nrlmsise00_ap_a")
     sw_path = env.get("nrlmsise00_sw_path", env.get("msis_sw_path"))
+    cache = None
     if sw_path not in (None, "") and (f107a is None or f107 is None or ap is None or ap_a is None):
-        sw, date_index = _weather_table(env, sw_path, _resolve_table_path)
+        table = _weather_table(env, sw_path, _resolve_table_path)
+        sw, date_index = table
+        # One bounded history pins a read-only table. With no overrides, all
+        # drivers depend only on the UTC day and three-hour Ap slot. Keep
+        # standalone path resolution and mutable overrides on the live path.
+        if (
+            f107a is None and f107 is None and ap is None and ap_a is None
+            and type(env) is dict and type(dt_utc) is datetime
+        ):
+            weather = env.get("_history_sw_table")
+            if type(weather) is _HistoryWeather and weather.table is table:
+                cache = weather
+                bin_key = (dt_utc.date(), dt_utc.hour // 3)
+                last = cache.nrl_inputs
+                if last is not None and last[0] is table and last[1] == bin_key:
+                    _, _, adjusted, flux, daily, history = last
+                    return adjusted, flux, daily, history.copy()
 
         def row_for_day(day):
             return date_index.get((day.year, day.month, day.day), -1)
@@ -293,6 +311,9 @@ def _solar_geomagnetic_inputs(dt_utc: datetime, env: dict) -> tuple[float, float
         ap_a_arr = np.concatenate(([0.0], np.asarray(
             [_validate_weather_value(value, "env['nrlmsise00_ap_a']") for value in vals], dtype=float
         )))
+    if cache is not None:
+        # Publish only successful validations. Callers own their writable Ap array.
+        cache.nrl_inputs = (table, bin_key, f107a, f107, ap, ap_a_arr.copy())
     return f107a, f107, ap, ap_a_arr
 
 
@@ -1382,7 +1403,10 @@ class _NRLMSISE00:
                 )
             )
         output = self._gtd7d(input_, self.flags)
-        return float(max(0.0, 1000.0 * output.d[6]))
+        density = 1000.0 * output.d[6]
+        if not math.isfinite(density):
+            raise ValueError("NRLMSISE-00 returned non-finite density.")
+        return float(max(0.0, density))
 
 
 _THREAD_STATE = local()
@@ -1441,6 +1465,8 @@ def nrlmsise00_density(
         if solar_env.get("jd_utc_start") is None:
             solar_env["jd_utc_start"] = jd_utc - t_s / 86400.0
         lst_hr = _nrlmsise00_local_solar_time_hr(lon_deg, dt_utc, t_s, solar_env)
+    if not math.isfinite(float(lst_hr)):
+        raise ValueError("NRLMSISE-00 local solar time must be finite.")
     sec = dt_utc.hour * 3600.0 + dt_utc.minute * 60.0 + dt_utc.second + dt_utc.microsecond * 1e-6
     input_ = _Input(
         doy=int(math.floor(_day_of_year(dt_utc))),

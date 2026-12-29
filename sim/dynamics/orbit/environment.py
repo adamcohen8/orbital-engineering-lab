@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 from sim.earth_reference import EARTH_J2 as EARTH_J2
 from sim.earth_reference import EARTH_MU_KM3_S2 as EARTH_MU_KM3_S2
 from sim.earth_reference import EARTH_RADIUS_KM as EARTH_RADIUS_KM
@@ -30,7 +32,12 @@ def srp_pressure_n_m2(env: dict | None = None) -> float:
 
     env = env or {}
     if env.get("srp_pressure_n_m2") is not None:
-        return float(env["srp_pressure_n_m2"])
-    if env.get("solar_irradiance_w_m2") is not None:
-        return float(env["solar_irradiance_w_m2"]) / SPEED_OF_LIGHT_M_S
-    return SOLAR_PRESSURE_N_M2
+        key = "srp_pressure_n_m2"
+    elif env.get("solar_irradiance_w_m2") is not None:
+        key = "solar_irradiance_w_m2"
+    else:
+        return SOLAR_PRESSURE_N_M2
+    value = float(env[key])
+    if not math.isfinite(value) or value < 0.0 or isinstance(env[key], bool):
+        raise ValueError(f"{key} must be finite and nonnegative.")
+    return value if key == "srp_pressure_n_m2" else value / SPEED_OF_LIGHT_M_S

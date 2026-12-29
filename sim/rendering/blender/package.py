@@ -20,6 +20,9 @@ def library_bytes() -> bytes:
         b"from .assets import register_asset, twin_summary\nfrom .models import builtin_asset\n",
     }
     for name in (
+        "live.py",
+        "live_rig.py",
+        "live_panel.py",
         "earth.py",
         "earth_material.py",
         "native.py",
@@ -51,6 +54,11 @@ def library_bytes() -> bytes:
         "replay.py",
     ):
         files[name] = (common / name).read_bytes()
+    # Ship the same read-only wire client without importing the engine or worker.
+    files["ril/__init__.py"] = b""
+    for name in ("requests.py", "presentation.py", "contracts/__init__.py", "transports/__init__.py",
+                 "transports/framing.py", "transports/loopback.py", "transports/polling.py"):
+        files["ril/" + name] = (here.parents[1] / "ril" / name).read_bytes()
     buffer = BytesIO()
     with ZipFile(buffer, "w") as archive:
         for name, body in sorted(files.items()):

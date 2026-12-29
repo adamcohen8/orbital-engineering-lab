@@ -188,9 +188,14 @@ def inventory(db, *, where=None, through=None, level=None, offset=0, limit=50):
     keys = KEY[: KEY.index(level) + 1] if level else ()
     names = ", ".join(keys)
     projection = f"{names}, " if keys else ""
-    order = f" GROUP BY {names} ORDER BY {names}" if keys else ""
-    counts = ",".join(f"COUNT(CASE WHEN status='{s}' THEN 1 END)" for s in STATUSES)
-    sql = f"SELECT {projection}COUNT(*), {counts} FROM evidence WHERE {condition}{order} LIMIT ? OFFSET ?"
+    if keys == KEY:
+        # Each primary key is a singleton group. Skip aggregation over all preceding pages.
+        order = f" ORDER BY {names}"
+        counts = "1, " + ",".join(f"status IS '{s}'" for s in STATUSES)
+    else:
+        order = f" GROUP BY {names} ORDER BY {names}" if keys else ""
+        counts = "COUNT(*), " + ",".join(f"COUNT(CASE WHEN status='{s}' THEN 1 END)" for s in STATUSES)
+    sql = f"SELECT {projection}{counts} FROM evidence WHERE {condition}{order} LIMIT ? OFFSET ?"
     rows = [dict(zip((*keys, "rows", *STATUSES), r)) for r in db.execute(sql, (*args, limit + 1, offset))]
     return dict(groups=rows[:limit], next_offset=offset + limit if len(rows) > limit else None)
 

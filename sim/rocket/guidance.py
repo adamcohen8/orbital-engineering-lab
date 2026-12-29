@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -68,6 +68,16 @@ def _apo_peri_alt_km(
     return ra - EARTH_RADIUS_KM, rp - EARTH_RADIUS_KM, a_km, e
 
 
+def _horizontal_azimuth_dir(r_hat: np.ndarray, azimuth_deg: float) -> np.ndarray:
+    k_hat = np.array([0.0, 0.0, 1.0], dtype=float)
+    east_hat = _unit(_cross3(k_hat, r_hat))
+    if _norm3(east_hat) <= 0.0:
+        east_hat = np.array([0.0, 1.0, 0.0], dtype=float)
+    north_hat = _unit(_cross3(r_hat, east_hat))
+    az = np.deg2rad(float(azimuth_deg))
+    return _unit(np.cos(az) * north_hat + np.sin(az) * east_hat)
+
+
 @dataclass(frozen=True)
 class OpenLoopPitchProgramGuidance(RocketGuidanceLaw):
     """Simple launch guidance: hold vertical, then pitch over and follow velocity direction."""
@@ -82,12 +92,10 @@ class OpenLoopPitchProgramGuidance(RocketGuidanceLaw):
     def command(
         self, state: RocketState, sim_cfg: RocketSimConfig, vehicle_cfg: RocketVehicleConfig
     ) -> GuidanceCommand:
-        t = state.t_s
+        # Pitch timing starts at release. Keep the absolute clock for frames and atmosphere.
+        t = state.t_s if state.launch_time_s is None else state.t_s - state.launch_time_s
         r_hat = _unit(state.position_eci_km)
         v_hat = _unit(state.velocity_eci_km_s)
-        east_hat = _unit(_cross3(np.array([0.0, 0.0, 1.0]), r_hat))
-        if _norm3(east_hat) <= 0.0:
-            east_hat = np.array([0.0, 1.0, 0.0])
 
         if t <= self.vertical_hold_s:
             x_cmd = r_hat
@@ -96,7 +104,8 @@ class OpenLoopPitchProgramGuidance(RocketGuidanceLaw):
                 _clip_scalar((t - self.pitch_start_s) / max(self.pitch_end_s - self.pitch_start_s, 1e-9), 0.0, 1.0)
             )
             pitch_rad = np.deg2rad(alpha * self.pitch_final_deg)
-            x_cmd = _unit(np.cos(pitch_rad) * r_hat + np.sin(pitch_rad) * east_hat)
+            horizontal = _horizontal_azimuth_dir(r_hat, sim_cfg.launch_azimuth_deg)
+            x_cmd = _unit(np.cos(pitch_rad) * r_hat + np.sin(pitch_rad) * horizontal)
         else:
             if _norm3(v_hat) > 0.0:
                 x_cmd = _unit(v_hat)
@@ -146,21 +155,15 @@ class ClosedLoopInsertionGuidance(RocketGuidanceLaw):
     _last_radial_speed_km_s: float = 0.0
 
     def _horizontal_azimuth_dir(self, r_hat: np.ndarray, azimuth_deg: float) -> np.ndarray:
-        k_hat = np.array([0.0, 0.0, 1.0], dtype=float)
-        east_hat = _unit(_cross3(k_hat, r_hat))
-        if _norm3(east_hat) <= 0.0:
-            east_hat = np.array([0.0, 1.0, 0.0], dtype=float)
-        north_hat = _unit(_cross3(r_hat, east_hat))
-        az = np.deg2rad(float(azimuth_deg))
-        return _unit(np.cos(az) * north_hat + np.sin(az) * east_hat)
+        return _horizontal_azimuth_dir(r_hat, azimuth_deg)
 
     def _cmd_from_axis(self, thrust_axis_eci: np.ndarray, throttle: float, r_hat: np.ndarray) -> GuidanceCommand:
         q_cmd = _quat_from_body_x_and_hint(_unit(thrust_axis_eci), z_hint_eci=r_hat)
-        thr = float(_clip_scalar(throttle, self.min_throttle, self.max_throttle))
+        thr = 0.0 if throttle <= 0.0 else float(_clip_scalar(throttle, self.min_throttle, self.max_throttle))
         return GuidanceCommand(throttle=thr, attitude_quat_bn_cmd=q_cmd, torque_body_nm_cmd=np.zeros(3))
 
     def _apply_speed_cap(self, throttle: float, v_mag_km_s: float, r_norm_km: float) -> float:
-        if self.max_throttle <= 0.0:
+        if throttle <= 0.0 or self.max_throttle <= 0.0:
             return 0.0
         frac = float(_clip_scalar(self.speed_cap_frac_of_escape, 0.5, 0.999))
         v_esc = float(np.sqrt(2.0 * EARTH_MU_KM3_S2 / max(r_norm_km, 1e-9)))
@@ -192,7 +195,7 @@ class ClosedLoopInsertionGuidance(RocketGuidanceLaw):
         vehicle_cfg: RocketVehicleConfig,
         sim_cfg: RocketSimConfig,
     ) -> float:
-        thr = float(_clip_scalar(throttle, self.min_throttle, self.max_throttle))
+        thr = 0.0 if throttle <= 0.0 else float(_clip_scalar(throttle, self.min_throttle, self.max_throttle))
         if (not self.hyperbolic_guard_enabled) or thr <= 0.0:
             return thr
         r = np.array(state.position_eci_km, dtype=float).reshape(3)
@@ -238,7 +241,8 @@ class ClosedLoopInsertionGuidance(RocketGuidanceLaw):
             c_energy = 0.5 * v2 - float(EARTH_MU_KM3_S2 / r_norm) - eps_lim
             thr_limit = min(thr_limit, _thr_limit_from_c(c_energy))
 
-        return float(_clip_scalar(min(thr, thr_limit), self.min_throttle, self.max_throttle))
+        # If no running throttle satisfies the guard, shut down.
+        return 0.0 if thr_limit < self.min_throttle else min(thr, thr_limit)
 
     def _desired_plane_normal(self) -> np.ndarray | None:
         if self.desired_inc_deg is None or self.desired_raan_deg is None:
@@ -356,6 +360,42 @@ class HoldAttitudeGuidance(RocketGuidanceLaw):
         )
 
 
+@dataclass
+class SampledGuidance(RocketGuidanceLaw):
+    """Hold the wrapped command between launch-relative releases on a fixed step grid.
+
+    Modifiers outside this wrapper still run every propagation step. The
+    wrapped law sees the actual release state and the original simulator
+    configuration. Use a fresh instance per launch.
+    """
+
+    base_guidance: RocketGuidanceLaw
+    period_s: float
+    _held: GuidanceCommand | None = field(default=None, init=False, repr=False)
+    _last_tick: int = field(default=-1, init=False, repr=False)
+
+    def command(
+        self, state: RocketState, sim_cfg: RocketSimConfig, vehicle_cfg: RocketVehicleConfig
+    ) -> GuidanceCommand:
+        from sim.config.scenario.primitives import _rocket_guidance_stride
+
+        dt = sim_cfg.dt_s
+        stride = _rocket_guidance_stride(self.period_s, dt)
+        elapsed = state.t_s - (state.launch_time_s or 0.0)
+        tick = round(elapsed / dt)
+        if tick < 0 or abs(elapsed - tick * dt) > dt * 1e-6:
+            raise ValueError("Sampled guidance requires launch-aligned propagation steps")
+        if tick != self._last_tick:
+            if tick and tick != self._last_tick + 1:
+                raise ValueError("Sampled guidance requires consecutive propagation steps")
+            if tick % stride == 0:
+                self._held = self.base_guidance.command(state, sim_cfg, vehicle_cfg)
+            self._last_tick = tick
+        if self._held is None:
+            raise ValueError("Sampled guidance requires a command at launch")
+        return self._held
+
+
 @dataclass(frozen=True)
 class TVCSteeringGuidance(RocketGuidanceLaw):
     """Wrap a guidance law and convert its desired thrust axis into a body-frame TVC command."""
@@ -368,6 +408,10 @@ class TVCSteeringGuidance(RocketGuidanceLaw):
     ) -> GuidanceCommand:
         cmd = self.base_guidance.command(state, sim_cfg, vehicle_cfg)
         if cmd.attitude_quat_bn_cmd is None:
+            return cmd
+        if self.pass_through_attitude and sim_cfg.attitude_mode.strip().lower() == "cheater":
+            # The engine applies this attitude before thrust. Its nominal
+            # axis already points at the target. Preserve any explicit TVC.
             return cmd
         thrust_axis_body = _unit(np.asarray(vehicle_cfg.thrust_axis_body, dtype=float))
         c_cmd_bn = quaternion_to_dcm_bn(np.asarray(cmd.attitude_quat_bn_cmd, dtype=float))

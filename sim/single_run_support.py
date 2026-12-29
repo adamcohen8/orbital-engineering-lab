@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import logging
+from copy import copy
 from dataclasses import dataclass, replace
+from math import ulp
 from time import perf_counter
 from typing import Any
 
@@ -14,6 +16,7 @@ from sim.dynamics.orbit.environment import EARTH_RADIUS_KM
 from sim.dynamics.orbit.epoch import TIME_DEPENDENT_ENV_CACHE_KEY
 from sim.dynamics.reentry import evaluate_reentry_termination, locate_reentry_termination_crossing
 from sim.execution.passive_history import PassiveHistoryCache, _trajectory_only_interval_widths
+from sim.rocket.engine import G0_M_S2
 from sim.rocket.navigation import build_rocket_nav_state, rocket_heating_flow
 from sim.rocket.touchdown import RocketTouchdown
 from sim.runtime.satellites.flight_software_runtime import SatellitePhysicalCommand
@@ -205,7 +208,8 @@ class _RocketStepper:
                 dt_s=step_dt_s,
             ),
         )
-        launch_auth = bool(mission_out.get("launch_authorized", True))
+        # Authorization gates pad release only. Mission decisions still apply in flight.
+        launch_auth = agent.rocket_state.launch_time_s is not None or bool(mission_out.get("launch_authorized", True))
         agent.waiting_for_launch = not launch_auth
         if not launch_auth:
             previous = agent.truth
@@ -228,6 +232,8 @@ class _RocketStepper:
                 metrics={},
             )
 
+        if agent.rocket_state.launch_time_s is None:
+            agent.rocket_state.launch_time_s = float(t_s)
         cmd = agent.rocket_guidance.command(agent.rocket_state, agent.rocket_sim.sim_cfg, agent.rocket_sim.vehicle_cfg)
         if "landing_gear_commands" in mission_out:
             cmd = replace(cmd, landing_gear_commands=tuple(mission_out["landing_gear_commands"]))
@@ -241,6 +247,13 @@ class _RocketStepper:
         if agent.belief is not None:
             agent.belief.state[:6] = _truth_state6(agent.truth, agent.belief.state[:6])
             agent.belief.last_update_t_s = agent.rocket_state.t_s
+        return self.interval_result(agent, throttle=throttle, start_s=start.t_s, touchdown=touchdown)
+
+    def interval_result(
+        self, agent: AgentRuntime, *, throttle: float, start_s: float, touchdown: RocketTouchdown | None,
+    ) -> _RocketStepResult:
+        """Describe a propagated interval without issuing another command."""
+        e = self.engine
         thrust_n = float(getattr(agent.rocket_state, "_last_step_thrust_n", 0.0))
         missing_acceleration = object()
         step_acceleration = getattr(agent.rocket_state, "_last_step_thrust_accel_eci_km_s2", missing_acceleration)
@@ -273,7 +286,8 @@ class _RocketStepper:
             "tvc_gimbal_deg": float(getattr(agent.rocket_state, "_last_step_tvc_gimbal_deg", 0.0)),
             "aero_force_n": float(getattr(agent.rocket_state, "_last_step_aero_force_n", 0.0)),
             "aero_moment_nm": float(getattr(agent.rocket_state, "_last_step_aero_moment_nm", 0.0)),
-            "thrust_to_weight": float(nav.thrust_to_weight),
+            # The final state may already have jettisoned the thrusting stage.
+            "thrust_to_weight": accel_mag * 1e3 / G0_M_S2,
             "propellant_remaining_kg": float(nav.propellant_remaining_kg),
             "propellant_remaining_fraction": float(nav.propellant_remaining_fraction),
             "guidance_phase_code": self._guidance_phase_code(agent.rocket_guidance),
@@ -283,7 +297,7 @@ class _RocketStepper:
             throttle=throttle,
             thrust_eci_km_s2=accel,
             torque_body_nm=np.array(getattr(agent.rocket_state, "_last_step_torque_body_nm", e.zero3), dtype=float).reshape(3),
-            delta_v_m_s=accel_mag * (agent.rocket_state.t_s - start.t_s) * 1e3,
+            delta_v_m_s=accel_mag * (agent.rocket_state.t_s - start_s) * 1e3,
             max_accel_km_s2=accel_mag,
             burned=bool(accel_mag > 1e-15),
             stage_index=float(agent.rocket_state.active_stage_index),
@@ -793,6 +807,17 @@ class _KnowledgeSynchronizer:
                 measurement_hist[sample_index, :n] = meas[:n]
 
 
+def _select_earliest_termination(engine: Any, candidates: list[tuple[float, str, str]]) -> None:
+    engine.termination_time_s, engine.termination_reason, engine.termination_object_id = min(
+        candidates, key=lambda event: event[0],
+    )
+    # Insertion is sampled at the trial endpoint before event localization.
+    insertion_time = getattr(engine, "rocket_insertion_time_s", None)
+    if insertion_time is not None and insertion_time > engine.termination_time_s:
+        engine.rocket_inserted = False
+        engine.rocket_insertion_time_s = None
+
+
 def _check_reentry_or_impact(monitor: Any, *, t_s: float) -> bool:
     engine = monitor.engine
     candidates = []
@@ -802,15 +827,102 @@ def _check_reentry_or_impact(monitor: Any, *, t_s: float) -> bool:
     if not candidates:
         return False
     # Preserve reentry precedence when the checks agree on the time.
-    engine.termination_time_s, engine.termination_reason, engine.termination_object_id = min(
-        candidates, key=lambda event: event[0],
-    )
+    _select_earliest_termination(engine, candidates)
     return True
 
 
 class _TerminationMonitor:
     def __init__(self, engine: Any) -> None:
         self.engine = engine
+        self._insertion_start_s: float | None = 0.0
+
+    def resolve_collision_step(self, results, events, *, end_s: float) -> float:
+        """Check each continuous arc and the zero-duration jump between arcs.
+
+        The collision owner supplies both sides of each impulse. A private
+        two-row window reuses the normal atmospheric recorder, termination
+        checks and output clipping without adding samples to the owner grid.
+        """
+        e = self.engine
+        k = e.current_index
+        trial = copy(e)
+        trial.agents = {aid: copy(agent) for aid, agent in e.agents.items()}
+        trial.current_index = 1
+        trial.t_s = e.t_s[k:k + 2].copy()
+        trial.truth_hist = {aid: rows[k:k + 2].copy() for aid, rows in e.truth_hist.items()}
+        trial.reentry_active_by_object = e.reentry_active_by_object.copy()
+        trial.reentry_metric_hists = {
+            aid: {key: arr[k:k + 2].copy() for key, arr in metrics.items()}
+            for aid, metrics in e.reentry_metric_hists.items()
+        }
+        trial.heating_metric_hists = {
+            aid: {key: arr[k:k + 2].copy() for key, arr in metrics.items()}
+            for aid, metrics in e.heating_metric_hists.items()
+        }
+        # Only passive trajectory-only pairs can use spherical collisions.
+        trial.belief_hist = trial.thrust_hist = trial.torque_hist = trial.desired_attitude_hist = {}
+        monitor = _TerminationMonitor(trial)
+        endpoints = [
+            (event["time_s"], event, side)
+            for event in events
+            for side in ("pre_velocity_eci_km_s", "post_velocity_eci_km_s")
+        ]
+        endpoints.append((end_s, None, None))
+        committed = 0
+        for epoch, event, side in endpoints:
+            trial.t_s[1] = epoch
+            if side == "post_velocity_eci_km_s":
+                committed += 1
+            for result in results:
+                aid = result.object_id
+                truth = result.truth.copy()
+                if event is not None:
+                    slot = event["object_ids"].index(aid)
+                    truth.position_eci_km = np.asarray(event["position_eci_km"][slot])
+                    truth.velocity_eci_km_s = np.asarray(event[side][slot])
+                truth.t_s = epoch
+                trial.agents[aid].truth = truth
+                # Attitude and mass are constant in the collision envelope.
+                rows = trial.truth_hist[aid]
+                rows[1] = rows[0]
+                rows[1, :3] = truth.position_eci_km
+                rows[1, 3:6] = truth.velocity_eci_km_s
+                trial._record_reentry_metrics(
+                    aid=aid, truth=truth, sample_index=1, dt_s=epoch - trial.t_s[0],
+                )
+            if _check_reentry_or_impact(monitor, t_s=epoch) or event is None:
+                break
+            trial.t_s[0] = epoch
+            for rows in trial.truth_hist.values():
+                rows[0] = rows[1]
+            for group in (trial.reentry_metric_hists, trial.heating_metric_hists):
+                for metrics in group.values():
+                    for arr in metrics.values():
+                        arr[0], arr[1] = arr[1], np.nan
+
+        parts = trial._build_payload_parts()
+        stamp = float(parts.t_s[-1])
+        index = k if stamp == e.t_s[k] else k + 1
+        for target, source in (
+            (e.reentry_metric_hists, parts.reentry_metrics),
+            (e.heating_metric_hists, parts.heating_metrics),
+        ):
+            for aid, metrics in source.items():
+                for key, arr in metrics.items():
+                    target[aid][key][index] = arr[-1]
+        e.reentry_active_by_object.update(trial.reentry_active_by_object)
+        if trial.terminated_early:
+            e.terminated_early = True
+            e.termination_time_s = trial.termination_time_s
+            e.termination_reason = trial.termination_reason
+            e.termination_object_id = trial.termination_object_id
+            del events[committed:]
+            for result in results:
+                row = parts.truth_hist[result.object_id][-1]
+                result.truth.t_s = stamp
+                result.truth.position_eci_km = row[:3].copy()
+                result.truth.velocity_eci_km_s = row[3:6].copy()
+        return stamp
 
     def check_rocket_touchdown(
         self, *, t_s: float, object_id: str, contact: RocketTouchdown,
@@ -823,11 +935,19 @@ class _TerminationMonitor:
             candidates.append((e.termination_time_s, e.termination_reason, e.termination_object_id))
         if _check_reentry_or_impact(self, t_s=t_s):
             candidates.append((e.termination_time_s, e.termination_reason, e.termination_object_id))
-        e.termination_time_s, e.termination_reason, e.termination_object_id = min(
-            candidates, key=lambda event: event[0],
-        )
+        _select_earliest_termination(e, candidates)
         e.terminated_early = True
         if (e.termination_time_s, e.termination_reason, e.termination_object_id) == candidates[0]:
+            # Only the selected contact replaces the trial interval in reports.
+            # Its average thrust can differ when the trial spans burnout.
+            terminal_agent = replace(
+                e.agents[object_id], rocket_state=contact.state, truth=_rocket_state_to_truth(contact.state),
+            )
+            start_index = e.current_index - 1
+            e.rocket_terminal_step = e.rocket_stepper.interval_result(
+                terminal_agent, throttle=float(e.throttle_hist[object_id][start_index]),
+                start_s=float(e.t_s[start_index]), touchdown=contact,
+            )
             e.rocket_terminal_state = {"object_id": object_id, **contact.evidence}
             event = contact.state.gear_touchdown if contact.state.gear_terminal is not None else contact.evidence
             e.rocket_touchdown = {"object_id": object_id, **event}
@@ -898,6 +1018,10 @@ class _TerminationMonitor:
             return False
         metrics_by_object = getattr(e, "reentry_metric_hists", {}) or {}
         sample_index = int(getattr(e, "current_index", 0))
+        # Reentry telemetry is independent of termination. An object override
+        # can enable a threshold even when the global policy is disabled.
+        if metrics_by_object and not reentry_cfg.termination.enabled and not reentry_cfg.termination_by_object:
+            return False
         earliest: tuple[float, str, str] | None = None
         for aid, metrics_by_key in metrics_by_object.items():
             agent = e.agents.get(aid)
@@ -943,6 +1067,7 @@ class _TerminationMonitor:
             or rocket.rocket_state is None
             or rocket.rocket_sim is None
         ):
+            self._insertion_start_s = None
             return
         rs = rocket.rocket_state
         sim_cfg = rocket.rocket_sim.sim_cfg
@@ -957,11 +1082,16 @@ class _TerminationMonitor:
             applied_dt_s = float(e.dt if dt_s is None else dt_s)
             if not np.isfinite(applied_dt_s) or applied_dt_s <= 0.0:
                 raise ValueError("rocket insertion update dt_s must be positive and finite.")
-            e.rocket_insertion_hold_s += applied_dt_s
-            if (not e.rocket_inserted) and e.rocket_insertion_hold_s >= float(sim_cfg.insertion_hold_time_s):
+            # Start at the first qualifying sample. The interval ending
+            # at final separation still belonged to the powered stack.
+            if self._insertion_start_s is None or getattr(rs, "_last_step_stage_sep", False):
+                self._insertion_start_s = float(t_s)
+            e.rocket_insertion_hold_s = float(t_s) - self._insertion_start_s
+            if not e.rocket_inserted and e.rocket_insertion_hold_s >= sim_cfg.insertion_hold_time_s - ulp(t_s):
                 e.rocket_inserted = True
                 e.rocket_insertion_time_s = float(t_s)
         else:
+            self._insertion_start_s = None
             e.rocket_insertion_hold_s = 0.0
         has_rocket_inserted_satellite = any(
             bool(getattr(agent_cfg, "enabled", False))

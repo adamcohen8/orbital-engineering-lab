@@ -10,8 +10,9 @@ measurement owners.
 
 `discretize_process_noise_history` applies an existing
 `ProcessNoiseModel` at each declared interval. It preserves the named physical
-components, optional local state and Jacobian, and the existing Van Loan
-discretization. The result can be passed to covariance transport. A state or
+components, optional local state and Jacobian, and the frozen generator.
+Rust integrates the continuous covariance equation. An explicit
+`numeric_backend="python"` uses the SciPy Van Loan reference. The result can be passed to covariance transport. A state or
 force model must provide the local Jacobian. The helper does not estimate one.
 
 `onp_transition_history` is the physical ONP adapter. It replays an existing

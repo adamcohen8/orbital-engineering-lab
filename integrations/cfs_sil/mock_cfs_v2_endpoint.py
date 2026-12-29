@@ -9,16 +9,19 @@ from dataclasses import replace
 
 import numpy as np
 
-from integrations.cfs_sil.v2_codec import V2PacketKind, decode_v2_packet, encode_v2_packet
+from integrations.cfs_sil.v2_codec import (
+    V2PacketKind,
+    decode_v2_packet,
+    encode_v2_packet,
+    reference_adcs_measurement,
+)
 from sim.flight_software import (
     ActuatorCommand,
     BootEvent,
     FlightSoftwareInputBatch,
     FlightSoftwareOutput,
     FrameId,
-    IdealOwnStateMeasurement,
     IdealWrenchCommand,
-    InputKind,
     PacketId,
     ValidityInterval,
 )
@@ -48,38 +51,33 @@ class MockCfsV2Endpoint:
         raise ValueError(f"mock cFS v2 endpoint does not support {request.kind.name}")
 
     def _step(self, batch: FlightSoftwareInputBatch) -> FlightSoftwareOutput:
-        measurement = None
-        for event in batch.events:
-            if event.kind is InputKind.MEASUREMENT and hasattr(event.payload, "payload"):
-                candidate = event.payload.payload
-                if isinstance(candidate, IdealOwnStateMeasurement):
-                    measurement = candidate
-        commands = ()
-        if measurement is not None:
-            quaternion = np.asarray(measurement.attitude_quat_body_from_inertial, dtype=float)
-            if quaternion[0] < 0.0:
-                quaternion *= -1.0
-            torque = -self.kp * quaternion[1:] - self.kd * np.asarray(
-                measurement.angular_rate_body_rad_s,
-                dtype=float,
-            )
-            norm = float(np.linalg.norm(torque))
-            if norm > self.max_torque_n_m > 0.0:
-                torque *= self.max_torque_n_m / norm
-            command_id = PacketId("cfs/wrench", self.boot_id, self.command_sequence)
-            self.command_sequence += 1
-            expires = replace(batch.invocation_time, ticks=batch.invocation_time.ticks + 1_000_000_000)
-            command = ActuatorCommand(
-                command_id,
-                batch.satellite_id,
-                "wrench",
-                batch.invocation_time,
-                ValidityInterval(batch.invocation_time, expires),
-                FrameId(f"OEL/ACTUATOR/{batch.satellite_id}/wrench", "frames-v1"),
-                IdealWrenchCommand((0.0, 0.0, 0.0), tuple(float(value) for value in torque)),
-            )
-            commands = (command,)
-        return FlightSoftwareOutput(batch.satellite_id, batch.invocation_id, commands)
+        measurement = reference_adcs_measurement(batch)
+        quaternion = np.asarray(measurement.attitude_quat_body_from_inertial, dtype=float)
+        if quaternion[0] < 0.0:
+            quaternion *= -1.0
+        torque = -self.kp * quaternion[1:] - self.kd * np.asarray(
+            measurement.angular_rate_body_rad_s,
+            dtype=float,
+        )
+        norm = float(np.linalg.norm(torque))
+        if norm > self.max_torque_n_m > 0.0:
+            torque *= self.max_torque_n_m / norm
+        command_id = PacketId("cfs/wrench", self.boot_id, self.command_sequence)
+        self.command_sequence += 1
+        # Match OEL_ADCS_VALID_TIMEOUT_MS and the bridge's whole-tick ceiling.
+        period_ns = batch.invocation_time.tick_period_ns
+        validity_ticks = (500_000_000 + period_ns - 1) // period_ns
+        expires = replace(batch.invocation_time, ticks=batch.invocation_time.ticks + validity_ticks)
+        command = ActuatorCommand(
+            command_id,
+            batch.satellite_id,
+            "wrench",
+            batch.invocation_time,
+            ValidityInterval(batch.invocation_time, expires),
+            FrameId(f"OEL/ACTUATOR/{batch.satellite_id}/wrench", "frames-v1"),
+            IdealWrenchCommand((0.0, 0.0, 0.0), tuple(float(value) for value in torque)),
+        )
+        return FlightSoftwareOutput(batch.satellite_id, batch.invocation_id, (command,))
 
 
 def main() -> int:

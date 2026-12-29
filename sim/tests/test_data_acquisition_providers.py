@@ -31,6 +31,25 @@ def test_history_is_reused_offline_and_only_missing_intervals_are_queried(tmp_pa
     assert first["artifacts"][0] in second["artifacts"] and len(network.calls) == 4
 
 
+def test_expired_exact_request_does_not_mask_a_fresh_environment_feed(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+
+    from sim.tests.data_acquisition_helpers import eop
+
+    now = datetime(2025, 1, 1, tzinfo=timezone.utc)
+    monkeypatch.setattr("sim.data_acquisition.store.utcnow", lambda: now)
+    network = FakeNetwork([eop(), eop()])
+    svc = service(tmp_path, network, clock=lambda: now.timestamp())
+    first = dict(provider="celestrak", product="eop", start="2024-01-10T00:00:00Z", stop="2024-01-11T00:00:00Z")
+    original = svc.fetch(first)
+    now += timedelta(days=1)
+    refreshed = svc.fetch(dict(first, stop="2024-01-12T00:00:00Z"))
+    assert original["artifacts"] != refreshed["artifacts"]
+    assert svc.plan(first)["cached_artifacts"] == refreshed["artifacts"]
+    assert svc.fetch(first, offline=True)["artifacts"] == refreshed["artifacts"]
+    assert len(network.calls) == 2
+
+
 def test_environment_cache_reuse_requires_requested_coverage(tmp_path):
     from sim.tests.data_acquisition_helpers import eop
 
@@ -116,6 +135,43 @@ def test_publication_cutoff_uses_a_local_filtered_view_of_retained_history(tmp_p
     assert again["artifacts"] == result["artifacts"] and len(network.calls) == 2
 
 
+def test_history_cutoff_checks_original_bytes_even_when_reusing_an_offline_view(tmp_path):
+    svc, network = configured(tmp_path, [[gp(day=10), gp(day=11)]])
+    original = svc.fetch(history())
+    size = svc.store.get(original["artifacts"][0])[0]["bytes"]
+    cutoff = history(published_before="2024-01-10T00:00:00Z", max_bytes=3)
+    with pytest.raises(AcquisitionError) as exc:
+        svc.fetch(cutoff, offline=True)
+    assert exc.value.code == "SIZE_LIMIT"
+    assert len(svc.store.receipts()) == 1
+
+    allowed = dict(cutoff, max_bytes=size)
+    view = svc.fetch(allowed, offline=True)
+    assert svc.fetch(allowed, offline=True)["artifacts"] == view["artifacts"]
+    with pytest.raises(AcquisitionError) as exc:
+        svc.fetch(cutoff, offline=True)
+    assert exc.value.code == "SIZE_LIMIT"
+
+    one = history(published_before="2024-01-11T00:00:00Z", max_bytes=size, max_records=1)
+    selected = svc.fetch(one, offline=True)
+    assert svc.inspect(selected["artifacts"][0])["inspection"]["record_count"] == 1
+    assert len(network.calls) == 2
+
+
+def test_mixed_history_checks_aggregate_source_bytes_before_deriving_views(tmp_path):
+    svc, _ = configured(tmp_path, [[gp(day=10), gp(day=11)], []])
+    original = svc.fetch(history())
+    size = svc.store.get(original["artifacts"][0])[0]["bytes"]
+    request = history(stop="2024-01-13T00:00:00Z", published_before="2024-01-11T00:00:00Z", max_bytes=size)
+    with pytest.raises(AcquisitionError) as exc:
+        svc.fetch(request)
+    assert exc.value.code == "SIZE_LIMIT"
+    receipts = svc.store.receipts()
+    assert len(receipts) == 2 and not any(r.get("derived_query_view") for r in receipts)
+    retry = dict(request, max_bytes=sum(r["bytes"] for r in receipts))
+    assert len(svc.fetch(retry, offline=True)["artifacts"]) == 2
+
+
 def test_cache_is_scoped_to_actual_account_not_alias(tmp_path):
     svc, network = configured(tmp_path, [[gp()]])
     svc.fetch(history())
@@ -123,6 +179,20 @@ def test_cache_is_scoped_to_actual_account_not_alias(tmp_path):
     assert not svc.plan(history(connection="alias"))["missing_requests"]
     svc.connections.add("other", "different@example.invalid", "fake-password")
     assert svc.plan(history(connection="other"))["missing_requests"]
+
+
+def test_selection_preserves_empty_history_fragments_without_discarding_valid_records(tmp_path):
+    svc, _ = configured(tmp_path, [[gp(day=11)], []])
+    initial = svc.fetch(history())
+    combined = svc.fetch(history(stop="2024-01-13T00:00:00Z"))
+    empty, = set(combined["artifacts"]) - set(initial["artifacts"])
+    args = dict(object_ids=[123456789], at="2024-01-12T00:00:00Z")
+    selected = svc.select(combined["artifacts"], **args)
+    assert selected["selection"]["freshness"][0]["age_s"] == 86400
+    assert set(selected["source_receipts"]) == set(combined["artifacts"])
+    with pytest.raises(AcquisitionError) as exc:
+        svc.select([empty], **args)
+    assert exc.value.code == "SELECTION_MISSING"
 
 
 def test_empty_complete_history_is_retained_without_claiming_orbit_coverage(tmp_path):

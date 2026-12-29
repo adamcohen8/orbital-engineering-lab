@@ -88,13 +88,16 @@ def _sweep_labels(paths: list[str]) -> dict[str, str]:
         candidate_parts = [tokens[-1]] if tokens else ["value"]
         idx = 2
         label = _slug_token("_".join(candidate_parts))
-        while label in used:
-            if idx <= len(tokens):
-                candidate_parts.insert(0, tokens[-idx])
-                idx += 1
-            else:
-                candidate_parts = tokens
+        while label in used and idx <= len(tokens):
+            candidate_parts.insert(0, tokens[-idx])
+            idx += 1
             label = _slug_token("_".join(candidate_parts))
+        # A shorter path can already be the suffix chosen for a longer path.
+        base = label
+        suffix = 2
+        while label in used:
+            label = f"{base}_{suffix}"
+            suffix += 1
         used.add(label)
         labels[path] = label
     return labels
@@ -311,7 +314,29 @@ def _numeric_bound_shape(value: Any) -> Any:
     return float(value)
 
 
-def _parse_optimization(raw: Any) -> ControllerBenchOptimizationConfig:
+def _optimization_path_tokens(path: str, pointer: dict[str, Any]) -> tuple[str, ...]:
+    # Match _apply_optimization_vector and _deep_set. Only list indices
+    # treat "00" and "0" as the same destination.
+    tokens = []
+    current: Any = pointer
+    for token in path.removeprefix("controller.").split("."):
+        if not token:
+            continue
+        if isinstance(current, list) and token.isdigit():
+            index = int(token)
+            token = str(index)
+            current = current[index] if index < len(current) else None
+        else:
+            current = current.get(token) if isinstance(current, dict) else None
+        tokens.append(token)
+    if not tokens:
+        raise ValueError("optimization parameter path must specify a controller field.")
+    return tuple(tokens)
+
+
+def _parse_optimization(
+    raw: Any, *, variants: tuple[ControllerVariant, ...] = ()
+) -> ControllerBenchOptimizationConfig:
     if raw is None:
         return ControllerBenchOptimizationConfig()
     d = _as_dict(raw, "optimization")
@@ -332,6 +357,8 @@ def _parse_optimization(raw: Any) -> ControllerBenchOptimizationConfig:
         upper_flat = np.array(_flatten_numeric_tree(upper), dtype=float)
         if lower_flat.size == 0 or lower_flat.size != upper_flat.size:
             raise ValueError(f"optimization parameter '{name}' lower/upper bounds must have matching shape.")
+        if not np.all(np.isfinite(lower_flat)) or not np.all(np.isfinite(upper_flat)):
+            raise ValueError(f"optimization parameter '{name}' bounds must be finite.")
         if np.any(upper_flat <= lower_flat):
             raise ValueError(f"optimization parameter '{name}' upper bound must be greater than lower bound.")
         parameters.append(ControllerBenchOptimizationParameter(name=name, path=path, lower=lower, upper=upper))
@@ -362,6 +389,16 @@ def _parse_optimization(raw: Any) -> ControllerBenchOptimizationConfig:
             raise ValueError("controller bench optimization currently supports only algorithm: pso.")
         if not parameters:
             raise ValueError("optimization.enabled requires at least one parameter.")
+        names = [parameter.name for parameter in parameters]
+        if len(set(names)) != len(names):
+            raise ValueError("optimization parameter names must be unique.")
+        base = str(d.get("base_variant", "") or "").strip()
+        pointer = next((v.pointer for v in variants if not base or v.name == base), {})
+        paths = sorted((_optimization_path_tokens(p.path, pointer), p.path) for p in parameters)
+        # A prefix sorts immediately before its first descendant.
+        for (left, first), (right, second) in zip(paths, paths[1:]):
+            if left == right[: len(left)]:
+                raise ValueError(f"optimization parameter paths overlap: '{first}' and '{second}'.")
         particles = int(d.get("particles", 8))
         iterations = int(d.get("iterations", 10))
         if particles < 1 or iterations < 1:
@@ -386,6 +423,8 @@ def _parse_optimization(raw: Any) -> ControllerBenchOptimizationConfig:
                 raise ValueError("optimization cost scales/radius must be finite and positive.")
             if any(not np.isfinite(value) or value < 0.0 for value in weights):
                 raise ValueError("optimization cost weights must be finite and nonnegative.")
+            if not np.isfinite(cost.miss_time_penalty_s) or cost.miss_time_penalty_s < 0.0:
+                raise ValueError("optimization.cost.miss_time_penalty_s must be finite and nonnegative.")
     return ControllerBenchOptimizationConfig(
         enabled=enabled,
         algorithm=str(d.get("algorithm", "pso") or "pso").strip().lower(),
@@ -657,7 +696,7 @@ def load_controller_bench_config(
         parallel_enabled=bool(raw.get("parallel_enabled", False)),
         parallel_workers=int(raw.get("parallel_workers", 0)),
         parallel_backend=parallel_backend,
-        optimization=_parse_optimization(raw.get("optimization")),
+        optimization=_parse_optimization(raw.get("optimization"), variants=tuple(variants)),
         envelope=envelope,
         envelope_manifest=envelope_manifest,
         engineering=_parse_engineering(raw.get("engineering")),
@@ -712,10 +751,13 @@ def _expand_envelope_cases(
         "generated_case_count": 0,
         "generated_cases": [],
     }
+    by_name = {case.name: case for case in cases}
+    if len(by_name) != len(cases):
+        raise ValueError("Controller bench cases must have unique names.")
     if not envelope.enabled:
         return cases, manifest
 
-    by_name = {case.name: case for case in cases}
+    used_names = set(by_name)
     if envelope.base_cases:
         missing = [name for name in envelope.base_cases if name not in by_name]
         if missing:
@@ -752,6 +794,9 @@ def _expand_envelope_cases(
                 json.dumps(sampled, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
             ).hexdigest()[:12]
             case_name = f"{case_name}__{case_identity}"
+            if case_name in used_names:
+                raise ValueError(f"Duplicate controller bench envelope case name: {case_name!r}.")
+            used_names.add(case_name)
             root.setdefault("metadata", {})
             if isinstance(root["metadata"], dict):
                 root["metadata"]["controller_bench_envelope"] = {

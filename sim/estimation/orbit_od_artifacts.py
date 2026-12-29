@@ -2,6 +2,7 @@
 import io
 
 from sim.estimation.covariance import is_well_conditioned_covariance as _is_covariance_valid
+from sim.estimation import weighting as _weighting
 from sim.numeric_backend import normalize_numeric_backend
 from sim.security.output_writes import staged_output_file, write_output_text
 # ruff: noqa: F401,F403,F405,I001
@@ -9,10 +10,18 @@ from .orbit_od_common import *
 
 def _coerce_observation_packet(packet: ObservationPacket | Mapping[str, Any]) -> ObservationPacket:
     if isinstance(packet, ObservationPacket):
-        return packet
+        return observation_packet_from_dict(packet.data)
     if hasattr(packet, "to_dict"):
         return observation_packet_from_dict(packet.to_dict())
     return observation_packet_from_dict(packet)
+
+
+def _observation_packet_metadata(packet: ObservationPacket, key: str) -> dict[str, Any]:
+    # Keep each candidate's nested provenance independent without copying the
+    # entire observation arc for each metadata field on every solver trial.
+    from copy import deepcopy
+
+    return dict(deepcopy(packet.data.get(key, {})) or {})
 
 
 def _candidate_packet(
@@ -48,11 +57,11 @@ def _candidate_packet(
     obj["state_estimate"] = {
         "method": "dynamics_orbit_least_squares",
         "estimated_parameter_values": dict(parameter_values),
-        "source_observation_summary": dict(source_packet.to_dict().get("summary", {}) or {}),
+        "source_observation_summary": _observation_packet_metadata(source_packet, "summary"),
     }
     packet["source"] = {
         "type": "dynamics_orbit_determination",
-        "observation_source": dict(source_packet.to_dict().get("source", {}) or {}),
+        "observation_source": _observation_packet_metadata(source_packet, "source"),
     }
     warnings = list(packet.get("warnings", []) or [])
     warnings.append("State estimate comes from OEL-dynamics least-squares OD over structured ECI observations.")
@@ -653,6 +662,39 @@ def _whiten_state_observation_residuals(
     covariance_factors: Sequence[np.ndarray] | None = None,
     numeric_backend: str = "rust",
 ) -> np.ndarray:
+    # Dynamics and maneuver fits reuse one rectangular stack of validated
+    # Cholesky factors across trials. Form the same row-major differences in
+    # bulk before passing them through the usual native checks and whitening.
+    if type(covariance_factors) is np.ndarray and type(observations) is list and observations:
+        count = len(observations)
+        pv = reference_velocities is not None and velocity_sigmas is not None
+        width = 6 if pv else 3
+
+        def matches(array, *shape):
+            return type(array) is np.ndarray and array.dtype == np.float64 and array.shape == shape
+
+        if (
+            matches(covariance_factors, count, width, width)
+            and matches(simulated_states, count, 6)
+            and matches(reference_positions, count, 3)
+            and matches(position_sigmas, count)
+            and (not pv or (matches(reference_velocities, count, 3) and matches(velocity_sigmas, count)))
+        ):
+            try:
+                with np.errstate(all="raise"):
+                    residuals = np.empty((count, width), dtype=float)
+                    np.subtract(simulated_states[:, :3], reference_positions, out=residuals[:, :3])
+                    if pv:
+                        np.subtract(simulated_states[:, 3:], reference_velocities, out=residuals[:, 3:])
+            except FloatingPointError:
+                # Preserve row order and the caller's warning/exception policy.
+                pass
+            else:
+                if normalize_numeric_backend(numeric_backend) == "rust":
+                    from sim.rust_estimation_backend import measurement_whiten_variable_rows
+
+                    return measurement_whiten_variable_rows(residuals, covariance_factors)
+
     residual_blocks: list[np.ndarray] = []
     factor_blocks: list[np.ndarray] = []
     for index, observation in enumerate(observations):
@@ -696,6 +738,39 @@ def _whiten_state_observation_residuals(
     )
 
 
+_DEFAULT_OBSERVATION_COVARIANCE = _weighting.observation_covariance
+_DEFAULT_PREPARE_WHITENER = _weighting.prepare_covariance_whitener
+_DEFAULT_SIGMA_COVARIANCE = _weighting.covariance_from_sigmas
+_DEFAULT_VALIDATE_BLOCK = _weighting.validate_covariance_block
+
+
+def _state_factor_key(
+    observation: Mapping[str, Any], sigmas: list[float]
+) -> bytes | tuple[float, ...] | None:
+    """Recognize normalized observation inputs without coercing custom objects."""
+    if type(observation) is not dict or type(observation.get("observation_id", "")) is not str:
+        return None
+    uncertainty = observation.get("uncertainty", {})
+    if type(uncertainty) is not dict or type(uncertainty.get("representation", "")) is not str:
+        return None
+    matrix = uncertainty.get("matrix")
+    if matrix is None:
+        return tuple(sigmas)
+    if (uncertainty.get("representation") != "covariance"
+            or type(uncertainty.get("source", "")) is not str
+            or type(matrix) is not list or len(matrix) != len(sigmas)):
+        return None
+    for row in matrix:
+        if type(row) is not list or len(row) != len(sigmas):
+            return None
+        for value in row:
+            if type(value) is not float:
+                return None
+    # Use every bit, including the sign of zeros. The row width is fixed
+    # within one fit or holdout, and explicit covariance overrides sigmas.
+    return np.asarray(matrix, dtype=float).tobytes()
+
+
 def _prepare_state_observation_factors(
     *,
     observations: Sequence[Mapping[str, Any]],
@@ -703,10 +778,38 @@ def _prepare_state_observation_factors(
     velocity_sigmas: np.ndarray | None,
 ) -> tuple[np.ndarray, ...]:
     factors: list[np.ndarray] = []
+    # Replaced owners can depend on the observation ID, field name or call
+    # order. Preserve every call in that case, even for identical matrices.
+    standard = (
+        observation_covariance is _DEFAULT_OBSERVATION_COVARIANCE
+        and prepare_covariance_whitener is _DEFAULT_PREPARE_WHITENER
+        and _weighting.covariance_from_sigmas is _DEFAULT_SIGMA_COVARIANCE
+        and _weighting.validate_covariance_block is _DEFAULT_VALIDATE_BLOCK
+    )
+    # Keep only the previous validated input for this partition. No sharing
+    # of writable outputs, and no cache across calls or parameter changes.
+    previous_key = None
+    previous_covariance = None
+    reusable = False
+    lower = float(np.finfo(float).tiny) ** 0.25
+    upper = 1.0 / lower
     for index, observation in enumerate(observations):
         sigmas = [float(position_sigmas[index])] * 3
         if velocity_sigmas is not None:
             sigmas.extend([float(velocity_sigmas[index])] * 3)
+        key = _state_factor_key(observation, sigmas) if standard else None
+        if key is not None and key == previous_key and previous_covariance is not None:
+            # Check only on a repeat. Keep extremes on the ordinary path so
+            # warnings from squaring or normalization recur for every row.
+            # The fourth root leaves room for products and quotients.
+            if not reusable:
+                reusable = (
+                    (not isinstance(key, bytes) or key == previous_covariance.T.tobytes())
+                    and all(v == 0.0 or lower <= abs(v) <= upper for v in previous_covariance.flat)
+                )
+            if reusable:
+                factors.append(factors[-1].copy())
+                continue
         covariance, _source = observation_covariance(
             observation,
             sigmas=sigmas,
@@ -719,6 +822,9 @@ def _prepare_state_observation_factors(
                 field_name=f"observation {observation.get('observation_id', index)!r} covariance",
             )
         )
+        previous_key = key
+        previous_covariance = covariance
+        reusable = False
     return tuple(factors)
 
 

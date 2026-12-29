@@ -170,6 +170,8 @@ initial_state:
 Legacy fields `relative_ric_rect` and `relative_ric_curv` are still accepted for
 target-relative initialization. `relative_to_target_ric.reference_frame` may
 select target-relative or Moon/lunar-relative RIC handling in the runtime path.
+Moon-relative RIC requires `simulator.dynamics.orbit.model: cr3bp` because
+the initializer uses the Moon's fixed position in the rotating Earth–Moon frame.
 Validation requires a finite length-6 state and `frame` equal to `rect` or
 `curv`; see `sim/config/plugin_validation.py` and
 `_resolve_chaser_relative_ric_init` in `sim/runtime_support.py`.

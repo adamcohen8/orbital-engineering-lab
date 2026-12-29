@@ -86,6 +86,12 @@ def trajectory_from_state_product(path) -> Trajectory:
             "object_specs": payload.get("object_specs", {}),
             "model_assumptions": payload.get("model_assumptions", {}),
             "resource_state": payload.get("resource_state", {}),
+            # Completed-run specs describe launch, while the resource state
+            # binds the mass at this trajectory's one selected sample.
+            **(
+                {"mass_kg_by_sample": [payload["resource_state"]["mass_kg"]]}
+                if payload.get("resource_state") else {}
+            ),
             "oel_product_binding": {"product": product, "source": source_receipt(path)},
         },
     )

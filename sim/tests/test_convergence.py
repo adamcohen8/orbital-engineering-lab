@@ -94,6 +94,32 @@ def test_missing_metric_is_incomplete_and_never_zero() -> None:
     assert metric["fine"]["value"] is None
 
 
+@pytest.mark.parametrize("change", ["failed", "solver", "discrete"])
+def test_observed_order_requires_comparable_successful_levels(change):
+    plan = _plan()
+    rows = [_runner(level.to_mapping()) for level in plan.levels]
+    if change == "failed":
+        rows[1]["status"] = "failed"
+    elif change == "solver":
+        rows[1]["metadata"] = {"solver_owner": "different"}
+    else:
+        rows[1]["metrics"]["accepted"] = False
+    result = evaluate_convergence(plan, rows)
+    assert not result.passed
+    assert result.metrics["peak_temperature_k"]["convergence_order"] is None
+
+
+def test_optional_missing_metric_is_neither_a_failure_of_the_plan_nor_a_passed_measurement():
+    plan = _plan(metrics=[
+        {"name": "accepted", "kind": "discrete"},
+        {"name": "unreported", "required": False},
+    ])
+    result = run_convergence(plan, _runner)
+    assert result.passed
+    assert result.metrics["unreported"]["passed_pair_count"] == 0
+    assert result.metrics["unreported"]["missing_pair_count"] == 2
+
+
 def test_checkpoint_resume_reuses_completed_levels(tmp_path) -> None:
     calls = []
 

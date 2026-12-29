@@ -1,9 +1,28 @@
 from __future__ import annotations
 
 import hashlib
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 from typing import Any
+
+
+def source_git_output(root: Path, *args: str, timeout: float = 5.0) -> str | None:
+    """Query only the source checkout. A nested export must not inherit its parent's identity."""
+    try:
+        # Explicit paths also support linked worktrees, where .git is a file.
+        result = subprocess.run(
+            ["git", "--git-dir=.git", "--work-tree=.", *args],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return None
+    # A successful empty status indicates a clean checkout. An absent checkout is unknown.
+    return result.stdout.strip() if result.returncode == 0 else None
 
 
 @lru_cache(maxsize=1)

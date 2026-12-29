@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from fractions import Fraction
 
 from .delivery import _open, _seal
@@ -82,7 +83,26 @@ def evidence_series(rows, *, quantity, unit, frame, cutoff_s, epoch_utc, revisio
     )
 
 
-def _evaluate(data, claim):
+def _ordered_times(data):
+    # A seal verifies content, not row order. Keep the full scan for other
+    # packets, including malformed fields that could affect selection errors.
+    if type(data) is not dict:
+        return None
+    rows = data.get("rows")
+    if type(rows) is not list:
+        return None
+    times = []
+    for row in rows:
+        if type(row) is not dict or type(row.get("id")) is not str:
+            return None
+        t = row.get("time_s")
+        if type(t) not in (int, float) or (times and t < times[-1]):
+            return None
+        times.append(t)
+    return times
+
+
+def _evaluate(data, claim, *, times=None):
     required = {"id", "stat", "op", "value", "unit", "start_s", "end_s"}
     if not required <= claim.keys() or claim.keys() - required - {
         "left_closed",
@@ -125,9 +145,17 @@ def _evaluate(data, claim):
     if ids is not None and (not isinstance(ids, list) or not ids or len(set(ids)) != len(ids)):
         raise ValueError("Expected a nonempty list of distinct row IDs")
     requested = None if ids is None else {_name(x) for x in ids}
+    candidates = data["rows"]
+    if times is not None:
+        # Keep ties at both ends. The original predicates below decide
+        # open/closed boundaries and ID membership in evidence order.
+        lo = bisect_left(times, lower)
+        hi = bisect_right(times, upper)
+        if lo or hi < len(times):
+            candidates = candidates[lo:hi]
     selected = [
         r
-        for r in data["rows"]
+        for r in candidates
         if (requested is None or r["id"] in requested)
         and (lower <= r["time_s"] if left else lower < r["time_s"])
         and (r["time_s"] <= upper if right else r["time_s"] < upper)
@@ -206,7 +234,8 @@ def check_claims(series, claims, *, expected_sha256):
     data = _open(series, SERIES, expected_sha256)
     if len({_name(c["id"]) for c in claims}) != len(claims):
         raise ValueError("Duplicate claim ID")
-    results = [_evaluate(data, c) for c in claims]
+    times = _ordered_times(data) if len(claims) > 1 else None
+    results = [_evaluate(data, c, times=times) for c in claims]
     return _seal(
         dict(
             schema="oel.orbint.claim_review.v1",

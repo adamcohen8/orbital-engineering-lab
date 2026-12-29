@@ -80,10 +80,13 @@ def test_replay_rejects_a_summary_forgery_with_an_updated_manifest(tmp_path, mon
         optimizer.replay(output)
 
 
-def test_coupled_member_evidence_is_scoped_to_each_evaluated_fleet(tmp_path, monkeypatch):
+@pytest.mark.parametrize("nested", [False, True])
+def test_coupled_member_evidence_is_scoped_to_each_evaluated_fleet(tmp_path, monkeypatch, nested):
     monkeypatch.setattr(optimizer, "require_pro_feature", lambda _: None)
     payload, members = _problem(tmp_path)
-    payload["propagation"] = {"mode": "onp", "execution": {"coupled": True}}
+    payload["propagation"] = {"mode": "onp"}
+    controls = payload["propagation"] if nested else payload
+    controls["execution"] = {"coupled": True}
     payload["design_space"] = {"designs": [{"design_id": "alone", "members": ["A"]},
                                          {"design_id": "coupled", "members": ["A", "B"]}]}
     observed = []

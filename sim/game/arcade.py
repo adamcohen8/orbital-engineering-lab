@@ -236,7 +236,7 @@ def _arcade_round_briefing_lines(
         lines.append("Boss round: elliptical target orbit, randomized true anomaly, TH projection.")
     if next_goal_range_km is not None:
         lines.append(f"Next pursuit target: close within {format_distance_km(float(next_goal_range_km))}.")
-    lines.append("Fuel resets. The target picks a new fixed evasion direction.")
+    lines.append("Fuel resets. Track the target as it retreats.")
     return tuple(lines)
 
 

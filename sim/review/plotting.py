@@ -95,8 +95,10 @@ class EvidencePlotter:
         limit: int = 1000,
         **kwargs: Any,
     ) -> ReviewPlotArtifact:
-        sql = f"SELECT * FROM {_quote_identifier(table)} LIMIT {max(int(limit), 1)}"
-        return self.auto(sql=sql, x=x, y=y, **kwargs)
+        # Leave one more row visible to ReviewWorkspace.query for truncation detection.
+        sql = f"SELECT * FROM {_quote_identifier(table)}"
+        max_rows = min(max(int(limit), 1), int(kwargs.pop("max_rows", 5000)))
+        return self.auto(sql=sql, x=x, y=y, max_rows=max_rows, **kwargs)
 
     def saved_query(
         self,
@@ -110,7 +112,11 @@ class EvidencePlotter:
         if saved is None:
             raise ValueError(f"Unknown saved review query '{name}'.")
         saved = saved.for_workspace(self.workspace)
-        return self.auto(sql=saved.sql, x=x, y=y, title=kwargs.pop("title", saved.description), **kwargs)
+        result = self.workspace.query(
+            saved.sql, max_rows=max(int(kwargs.get("max_rows", 5000)), 1), max_vm_steps=saved.max_vm_steps
+        )
+        kwargs.setdefault("title", saved.description)
+        return self._auto_from_result(saved.sql, result, x, y, kwargs.pop("plot_type", "line"), kwargs)
 
     def recipe(self, recipe_id: str, **kwargs: Any) -> ReviewPlotArtifact:
         recipe = EVIDENCE_PLOT_RECIPES.get(recipe_id)
@@ -119,8 +125,6 @@ class EvidencePlotter:
                 f"Unknown evidence plot recipe '{recipe_id}'. "
                 f"Available recipes: {', '.join(sorted(EVIDENCE_PLOT_RECIPES))}."
             )
-        if "planetary_environment" in self.workspace.tables() and "planetary_state" not in recipe.required_tables:
-            raise ValueError(f"Recipe {recipe_id!r} cannot consume planetary evidence; select a planetary recipe or explicit neutral SQL")
         self._require_tables(recipe.required_tables, recipe_id=recipe.recipe_id)
         recipe = _finite_recipe_for_workspace(
             self.workspace,
@@ -178,6 +182,12 @@ class EvidencePlotter:
         **kwargs: Any,
     ) -> ReviewPlotArtifact:
         result = self.workspace.query(sql, max_rows=max(int(kwargs.get("max_rows", 5000)), 1))
+        return self._auto_from_result(sql, result, x, y, plot_type, kwargs)
+
+    def _auto_from_result(
+        self, sql: str, result: ReviewQueryResult, x: str, y: str | Sequence[str] | None,
+        plot_type: str, kwargs: dict[str, Any],
+    ) -> ReviewPlotArtifact:
         spec = default_plot_spec(
             sql, result, x=x, y=y, artifact_id=str(kwargs.pop("artifact_id", "") or "")
         )
@@ -247,6 +257,8 @@ class EvidencePlotter:
 
     def _require_tables(self, tables: Sequence[str], *, recipe_id: str) -> None:
         available = set(self.workspace.tables())
+        if "planetary_environment" in available and "planetary_state" not in tables:
+            raise ValueError(f"Recipe {recipe_id!r} cannot consume planetary evidence; select a planetary recipe or explicit neutral SQL")
         missing = [table for table in tables if table not in available]
         if missing:
             raise ValueError(
@@ -267,10 +279,10 @@ def _adapt_thermal_recipe(workspace: ReviewWorkspace, recipe: ReviewPlotRecipe) 
     rid = recipe.recipe_id
     if not rid.startswith("spacecraft_thermal_"):
         return recipe
-    table = {
-        str(item["name"])
-        for item in workspace.table_columns().get(recipe.required_tables[0], [])
-    } if recipe.required_tables else set()
+    # table_columns() enumerates the same review tables as tables(). Use
+    # that catalog for optional sources as well as available fields.
+    tables = workspace.table_columns()
+    table = {str(item["name"]) for item in tables.get(recipe.required_tables[0], [])}
     if rid == "spacecraft_thermal_energy_balance":
         fields = (
             "solar_heat_w", "internal_heat_w", "radiated_heat_w", "stored_heat_w",
@@ -287,7 +299,7 @@ def _adapt_thermal_recipe(workspace: ReviewWorkspace, recipe: ReviewPlotRecipe) 
             sql="SELECT " + ", ".join(selected) + " FROM spacecraft_resources ORDER BY object_id, time_s",
             y_columns=tuple(available),
         )
-    if rid == "spacecraft_thermal_network" and "resource_link_flows" in set(workspace.tables()):
+    if rid == "spacecraft_thermal_network" and "resource_link_flows" in tables:
         return replace(
             recipe,
             sql=(
@@ -306,7 +318,6 @@ def _adapt_thermal_recipe(workspace: ReviewWorkspace, recipe: ReviewPlotRecipe) 
             ),
         )
     if rid == "spacecraft_thermal_temperature_activity":
-        tables = set(workspace.tables())
         record_blocks = []
         if "resource_events" in tables:
             record_blocks.append(
@@ -375,7 +386,7 @@ def _adapt_thermal_recipe(workspace: ReviewWorkspace, recipe: ReviewPlotRecipe) 
             recipe,
             sql="SELECT " + ", ".join(selected) + " FROM spacecraft_thermal_faces ORDER BY object_id, face_id, time_s",
         )
-    if rid == "spacecraft_thermal_heat_flow" and "resource_link_flows" in set(workspace.tables()):
+    if rid == "spacecraft_thermal_heat_flow" and "resource_link_flows" in tables:
         return replace(
             recipe,
             sql=(
@@ -401,21 +412,33 @@ def _finite_recipe_for_workspace(
     max_rows: int,
 ) -> ReviewPlotRecipe:
     """Drop optional recipe series that contain no finite recorded values."""
+    return _probe_recipe_series(workspace, recipe, max_rows=max_rows)[0]
 
+
+def _probe_recipe_series(
+    workspace: ReviewWorkspace,
+    recipe: ReviewPlotRecipe,
+    *,
+    max_rows: int,
+) -> tuple[ReviewPlotRecipe, ReviewQueryResult | None]:
+    """Return the selected series and the bounded query used for selection."""
     if len(recipe.y_columns) == 1 and not recipe.recipe_id.startswith("spacecraft_thermal_"):
-        return recipe
+        return recipe, None
     probe = workspace.query(recipe.sql, max_rows=max(int(max_rows), 1))
     usable = tuple(
         column for column in recipe.y_columns
-        if any(_finite_float(row.get(column)) is not None for row in probe.rows)
+        if any(
+            (value := row.get(column)) is not None and _finite_float(value) is not None
+            for row in probe.rows
+        )
     )
     if usable == tuple(recipe.y_columns):
-        return recipe
+        return recipe, probe
     if not usable:
         raise ValueError(
             f"Recipe '{recipe.recipe_id}' has no finite values in its recorded thermal series."
         )
-    return replace(recipe, y_columns=usable)
+    return replace(recipe, y_columns=usable), probe
 
 
 def numeric_columns(result: ReviewQueryResult) -> list[str]:
@@ -878,6 +901,8 @@ def _draw_ric_rectangular_2d(plt: Any, result: ReviewQueryResult, spec: ReviewPl
     grouped: dict[str, list[dict[str, Any]]] = {}
     for row in result.rows:
         group = str(row.get(group_column) or "relative trajectory") if group_column else "relative trajectory"
+        if group_column == "pair_id":
+            group = _relative_pair_label(row, group)
         grouped.setdefault(group, []).append(row)
 
     planes = (
@@ -1055,6 +1080,16 @@ def _draw_plot(ax: Any, result: ReviewQueryResult, spec: ReviewPlotSpec) -> None
             _draw_series(ax, group_rows, spec.x_column, y_column, plot_type, label=label)
 
 
+def _relative_pair_label(row: dict[str, Any], label: str) -> str:
+    # For ordinary IDs the single separator already identifies the pair.
+    # Quote both IDs when either contains a colon so their boundary is unambiguous.
+    if label.count(":") > 1 and "deputy_id" in row and "chief_id" in row:
+        deputy, chief = row["deputy_id"], row["chief_id"]
+        if label == f"{deputy}:{chief}":
+            return f"{deputy!r}:{chief!r}"
+    return label
+
+
 def _grouped_plot_rows(
     rows: list[dict[str, Any]], group_column: str,
 ) -> dict[str | None, list[dict[str, Any]]]:
@@ -1064,6 +1099,8 @@ def _grouped_plot_rows(
     for row in rows:
         value = row.get(group_column)
         group = "n/a" if value is None or value == "" else str(value)
+        if group_column == "pair_id":
+            group = _relative_pair_label(row, group)
         groups.setdefault(group, []).append(row)
     return groups
 

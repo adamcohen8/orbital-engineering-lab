@@ -65,6 +65,20 @@ pub(crate) fn validate_adaptive_sample_sequence(
     Ok(())
 }
 
+/// Match OrbitPropagator's rewind check. In nested schedules the owner
+/// clock can start a new interval just before the accumulated substep end.
+pub(crate) fn sampled_step_hint(
+    end: f64,
+    next_start: Option<&f64>,
+    hint: Option<f64>,
+) -> Option<f64> {
+    if next_start.is_some_and(|&time| time < end - 1.0e-12) {
+        None
+    } else {
+        hint
+    }
+}
+
 /// Visit a caller-owned sequence of adaptive zonal intervals, carrying
 /// the suggested next step exactly as the ordinary ONP propagator does.
 pub fn sampled_adaptive_history(
@@ -116,7 +130,7 @@ pub fn sampled_adaptive_history(
             (State::from_array(values).map_err(str::to_owned)?, info)
         };
         state = next;
-        next_h = info.suggested_next_step_s;
+        next_h = sampled_step_hint(time + width, times.get(index + 1), info.suggested_next_step_s);
         infos.extend([
             info.accepted_steps as f64,
             info.rejected_steps as f64,

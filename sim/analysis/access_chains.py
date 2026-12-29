@@ -5,6 +5,8 @@ from collections import defaultdict
 from dataclasses import asdict, dataclass
 from math import isfinite
 
+import numpy as np
+
 from sim.analysis.healpix import healpix_npix
 
 SCHEMA = "oel.access-chains.v1"
@@ -23,9 +25,9 @@ class Link:
     @classmethod
     def from_scenario(cls, row):
         def endpoint(prefix):
-            object_id = row.get(f"{prefix}_object_id")
+            object_id = str(row.get(f"{prefix}_object_id") or "").strip()
             if object_id:
-                return "spacecraft", str(object_id).strip()
+                return "spacecraft", object_id
             return "fixed_wgs84_site", str(row[f"{prefix}_ground_station_id"]).strip()
 
         return cls(
@@ -261,6 +263,50 @@ def _validate_windows(rows, start, end):
         previous = row["end_s"]
 
 
+def _availability_masks(link_ids, link_rows, sensor):
+    # A user-defined margin comparison or truth test could change another
+    # sample. Restrict indexing to plain scenario and SQLite evidence, and
+    # fall back for the whole chain if any leg needs scalar traversal.
+    if type(link_rows) is not dict:
+        return None
+    if sensor is not None:
+        if type(sensor) is not dict or type(sensor["available"]) not in (list, tuple):
+            return None
+        if any(type(value) is not bool and type(value) is not int for value in sensor["available"]):
+            return None
+    masks = {}
+    for key in link_ids:
+        evidence = link_rows[key]
+        if type(evidence) is not dict or type(evidence["samples"]) not in (list, tuple):
+            return None
+        flags = bytearray()
+        for row in evidence["samples"]:
+            if type(row) is not dict:
+                return None
+            value = row.get("available")
+            if type(value) is not bool and type(value) is not int:
+                return None
+            margin = row.get("margin_db")
+            if type(margin) is not float and type(margin) is not int and margin is not None:
+                return None
+            flags.append(bool(value))
+        masks[key] = np.frombuffer(flags, dtype=np.bool_)
+    return masks
+
+
+def _sample_candidates(path, link_rows, masks):
+    if masks is None:
+        return enumerate(zip(*(link_rows[key]["samples"] for key in path.links), strict=True))
+    columns = [link_rows[key]["samples"] for key in path.links]
+    selected = masks[path.links[0]].copy()
+    for key in path.links[1:]:
+        selected &= masks[key]
+    if selected.all():
+        return enumerate(zip(*columns, strict=True))
+    indices = np.flatnonzero(selected).tolist()
+    return ((index, tuple(column[index] for column in columns)) for index in indices)
+
+
 def evaluate_chain(chain, catalog, link_rows, *, sensor=None, exclude_ground_stations=()):
     """Evaluate bounded same-run evidence, preserving both interval and sample semantics."""
     excluded = set(exclude_ground_stations)
@@ -291,6 +337,10 @@ def evaluate_chain(chain, catalog, link_rows, *, sensor=None, exclude_ground_sta
     paths = []
     baseline_paths = []
     ranking_by_index = {}
+    # Reuse retained-sample masks only when alternatives share legs. Windows
+    # alone do not describe sample availability at a censored horizon.
+    shared = sum(len(path.links) for path in chain.paths) > len(link_ids)
+    masks = _availability_masks(link_ids, link_rows, sensor) if shared else None
     for path in sorted(chain.paths, key=lambda item: item.path_id):
         used = {endpoint[1] for key in path.links for endpoint in (catalog[key].source, catalog[key].destination)
                 if endpoint[0] == "fixed_wgs84_site"}
@@ -307,8 +357,10 @@ def evaluate_chain(chain, catalog, link_rows, *, sensor=None, exclude_ground_sta
         })
         if is_excluded:
             continue
-        for index, samples in enumerate(zip(*(link_rows[key]["samples"] for key in path.links), strict=True)):
-            if not all(row["available"] for row in samples) or sensor is not None and not sensor["available"][index]:
+        for index, samples in _sample_candidates(path, link_rows, masks):
+            if masks is None and not all(row["available"] for row in samples):
+                continue
+            if sensor is not None and not sensor["available"][index]:
                 continue
             margins = [row["margin_db"] for row in samples]
             if any(value is None or not isfinite(value) for value in margins):

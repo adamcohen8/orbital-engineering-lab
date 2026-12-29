@@ -11,7 +11,12 @@ import numpy as np
 
 from sim.dynamics.orbit.ogp_sensitivity import AXES, BASIS, OUTPUTS, UNITS
 from sim.dynamics.orbit.tle import TLEElements
-from sim.rust_ogp_backend import _numeric_elements, _sensitivity_class, resolve_ogp_batch_workers
+from sim.rust_ogp_backend import (
+    _numeric_elements,
+    _sensitivity_class,
+    _validate_ogp_minutes,
+    resolve_ogp_batch_workers,
+)
 
 _DEFAULT_BUDGET = 64 << 20
 _ROW = np.dtype(
@@ -129,11 +134,13 @@ def _blocks(elements, minutes, source_ids, workers, budget, *, dense):
             shape = (len(group), n)
             start = perf_counter()
             if shared:
-                axis = np.asarray(minutes[j : j + n])
+                axis = minutes[j : j + n]
             elif isinstance(minutes, np.ndarray):
                 axis = minutes[i : i + len(group), j : j + n]
             else:
-                axis = np.asarray([row[j : j + n] for row in minutes[i : i + len(group)]])
+                axis = [row[j : j + n] for row in minutes[i : i + len(group)]]
+            _validate_ogp_minutes(axis)
+            axis = np.asarray(axis)
             if axis.dtype.kind not in "iuf" or axis.shape != ((n,) if shared else shape):
                 raise ValueError("Expected numeric minutes for each sample")
             wire = np.asarray(axis, dtype="<f8").tobytes()

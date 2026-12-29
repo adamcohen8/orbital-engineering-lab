@@ -31,8 +31,17 @@ def propagate_two_body_rk4(
     x = np.asarray(x_eci, dtype=float)
     accel_cmd = np.asarray(accel_cmd_eci_km_s2, dtype=float)
 
-    k1 = two_body_derivative(x, mu_km3_s2, accel_cmd)
-    k2 = two_body_derivative(x + 0.5 * dt_s * k1, mu_km3_s2, accel_cmd)
-    k3 = two_body_derivative(x + 0.5 * dt_s * k2, mu_km3_s2, accel_cmd)
-    k4 = two_body_derivative(x + dt_s * k3, mu_km3_s2, accel_cmd)
+    # As in the accelerated RK4 kernel, preserve the EKF's zero-position
+    # placeholder and free drift, but never coast into a singular stage.
+    check_radius = mu_km3_s2 > 0.0 and (x[0] != 0.0 or x[1] != 0.0 or x[2] != 0.0)
+
+    def derivative(stage: np.ndarray) -> np.ndarray:
+        if check_radius and stage[0] == stage[1] == stage[2] == 0.0:
+            raise ValueError("two-body gravity is undefined at zero radius")
+        return two_body_derivative(stage, mu_km3_s2, accel_cmd)
+
+    k1 = derivative(x)
+    k2 = derivative(x + 0.5 * dt_s * k1)
+    k3 = derivative(x + 0.5 * dt_s * k2)
+    k4 = derivative(x + dt_s * k3)
     return x + (dt_s / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)

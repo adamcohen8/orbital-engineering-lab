@@ -1,0 +1,30 @@
+{
+  "id": "decision:qualification-evidence-v1",
+  "revision": 1,
+  "state": "active",
+  "scope": "OEL qualification claims",
+  "effective_from": "1.9.0",
+  "owner": "OEL validation maintainers",
+  "supersedes": [],
+  "facts": {
+    "current_evidence_required_for_maturity": true,
+    "single_run_proves_qualification": false,
+    "qualification_is_envelope_specific": true,
+    "physics_correctness_and_timing_are_separate_claims": true
+  },
+  "aliases": [
+    "certify flight hardware", "mission authorization", "qualification",
+    "maturity evidence",
+    "validation envelope",
+    "current evidence",
+    "physics parity"
+  ],
+  "summary": "Qualification and maturity claims require current evidence for the exact source, configuration, workload and validation envelope. A single run, a declared registry entry or a timing result does not establish qualification.",
+  "sources": [
+    "AGENTS.md",
+    "docs/validation-claims.md"
+  ],
+  "rules": [
+    "KG007"
+  ]
+}

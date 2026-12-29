@@ -1567,7 +1567,7 @@ def run_game_mode(
                     arcade_seed=arcade_seed_value if arcade_enabled else None,
                     arcade_round_index=arcade_round_index if arcade_enabled else None,
                     recording_path=recording_path,
-                    replay_history=tracker_replay_history(trainer),
+                    replay_history={**tracker_replay_history(trainer), "controlled_object_id": controlled_object_id},
                 )
                 print(f"Saved game debrief: {debrief_path}")
             if command_state.open_debrief_requested and phase_is_terminal(phase) and debrief_path is not None:

@@ -12,7 +12,7 @@ from sim.analysis.scheduled_resources import assess_scheduled_resources
 result = assess_scheduled_resources(
     schedule="outputs/mission_schedule",
     history=history,
-    resource_specs={"numeric_backend": "python", "power": power, "thermal": thermal},
+    resource_specs={"numeric_backend": "rust", "power": power, "thermal": thermal},
     activity_power_w={"observation": 180.0, "downlink": 120.0},
 )
 print(result.summary["feasibility"])
@@ -23,7 +23,11 @@ served and unmet energy for each activity. A complete observation receives its
 declared data volume only when its entire service interval is supplied. An
 interrupted observation produces no complete product. Downlink delivery is
 limited to data produced by completed observations and to the realized
-downlink service.
+downlink service. When the schedule supplies a storage capacity, the recorder
+must have room for the entire product at observation completion. A shortfall
+marks the observation interrupted with reason `storage_capacity`. Its served
+energy remains in the ledger, existing packets stay in place and no partial
+product enters storage.
 
 The resource owner splits intervals at activity boundaries, delivery deadlines,
 retained history samples, trajectory discontinuities, control ticks and its

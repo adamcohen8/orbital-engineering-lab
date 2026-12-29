@@ -11,6 +11,7 @@ from sim.dynamics.orbit.propagator import OrbitPropagator
 from sim.estimation.augmented_dynamics import AugmentedONPDynamics
 from sim.estimation.deep_space_covariance import (
     JointTrackingUpdate,
+    MultiArcCovariance,
     calibrate_onp_process_noise,
     combine_uncertainty_budget,
     discretize_process_noise_history,
@@ -91,6 +92,37 @@ def test_multi_arc_transport_preserves_events_boundaries_and_cross_time_blocks()
             np.asarray([[[1.0]]]),
             event_covariances=np.asarray([[[0.0]], [[-0.1]]]),
         )
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_multi_arc_rejects_one_sided_process_cross_term(backend):
+    process = np.eye(3)
+    process[0, 1] = 0.8
+    with pytest.raises(ValueError, match="process covariance.*symmetric"):
+        propagate_multi_arc_covariance(np.eye(3), np.eye(3)[None], process[None], numeric_backend=backend)
+
+
+def test_multi_arc_cross_blocks_preserve_tolerance_and_error_order():
+    covariance = np.stack([np.eye(2)] * 3)
+    cross = np.zeros((3, 3, 2, 2), order="F")
+    for i in range(3):
+        cross[i, i] = covariance[i]
+    cross[0, 2, 0, 1] = cross[2, 0, 1, 0] = 0.25
+
+    def history():
+        return MultiArcCovariance(covariance, covariance, ("a",) * 3, {"a": (0, 3)}, cross)
+
+    assert history().cross_covariances is cross
+    cross[2, 0, 0, 1] = 1e-10
+    assert history().cross_covariances[2, 0, 0, 1] == 1e-10
+    cross[2, 0, 0, 1] = np.nextafter(1e-10, np.inf)
+    cross[1, 1, 0, 0] += 2e-12
+    # Row zero's symmetry violation precedes row one's bad diagonal.
+    with pytest.raises(ValueError, match="must be block symmetric"):
+        history()
+    cross[2, 0, 0, 1] = 0.0
+    with pytest.raises(ValueError, match="diagonal blocks must equal"):
+        history()
 
 
 def test_multi_arc_rejects_noncontiguous_arc_identity():
@@ -505,3 +537,62 @@ def test_joint_tracking_rejects_asymmetry_in_small_velocity_block():
     prior[1, 2] = 1e-15
     with pytest.raises(ValueError, match="symmetric"):
         solve_joint_tracking_update([0.0], [[1, 1, 1]], prior, [[1]])
+
+
+@pytest.mark.parametrize("dimension,count", [(1, 1), (6, 5), (13, 4)])
+@pytest.mark.parametrize("cross", [False, True])
+def test_native_multi_arc_all_blocks(dimension, count, cross):
+    rng = np.random.default_rng(423)
+    phi = np.eye(dimension) + rng.normal(0, 0.04, (count - 1, dimension, dimension))
+    factors = rng.normal(0, 0.02, (count, dimension, dimension))
+    noise = factors @ factors.transpose(0, 2, 1)
+    initial = np.eye(dimension) + noise[0]
+    options = dict(
+        arc_ids=["A" if i < 2 else "B" for i in range(count)],
+        event_covariances=noise,
+        boundary_process_covariances={1: 99 * initial, 2: noise[1]} if count > 2 else {},
+        include_cross_covariances=cross,
+    )
+    args = initial, phi, noise[1:]
+    reference = propagate_multi_arc_covariance(*args, **options, numeric_backend="python")
+    native = propagate_multi_arc_covariance(*args, **options, numeric_backend="rust")
+    assert native.arc_ranges == reference.arc_ranges
+    for field in ("covariances", "transitions_from_initial", "event_covariances", "cross_covariances"):
+        expected = getattr(reference, field)
+        if expected is None:
+            assert getattr(native, field) is None
+        else:
+            np.testing.assert_allclose(getattr(native, field), expected, atol=1e-12, rtol=0)
+    if cross:
+        joint = native.cross_covariances.transpose(0, 2, 1, 3).reshape(count * dimension, -1)
+        assert np.linalg.eigvalsh(joint).min() >= -1e-12
+
+
+def test_multi_arc_strict_native_binding(monkeypatch):
+    import sim.rust_estimation_backend as binding
+
+    monkeypatch.setattr(binding, "_extension", lambda: object())
+    args = np.eye(2), np.empty((0, 2, 2))
+    with pytest.raises(RuntimeError, match="estimation_multi_arc_bytes"):
+        propagate_multi_arc_covariance(*args, numeric_backend="rust")
+    with pytest.raises(ValueError, match="numeric_backend"):
+        propagate_multi_arc_covariance(*args, numeric_backend="invalid")
+    assert propagate_multi_arc_covariance(*args, numeric_backend="python").epoch_count == 1
+
+
+@pytest.mark.parametrize("across", [True, False])
+def test_native_covariance_smoothing_matches_reference_with_coupled_axes(across):
+    count = 6
+    n = 5
+    rng = np.random.default_rng(137)
+    filtered = np.stack([np.diag(rng.uniform(.1, 1., n)) for _ in range(count)])
+    transitions = rng.normal(size=(count - 1, n, n))
+    predicted = np.empty_like(filtered)
+    predicted[0] = filtered[0]
+    predicted[1:] = transitions @ filtered[:-1] @ transitions.transpose(0, 2, 1) + np.eye(n)
+    kwargs = dict(arc_ids=list("aaabbb"), smooth_across_arc_boundaries=across)
+    args = filtered, predicted, transitions
+    result = smooth_covariance_chain(*args, **kwargs)
+    reference = smooth_covariance_chain(*args, numeric_backend="python", **kwargs)
+    np.testing.assert_allclose(result, reference, atol=1e-14, rtol=1e-12)
+    assert np.min(np.linalg.eigvalsh(result)) > 0.

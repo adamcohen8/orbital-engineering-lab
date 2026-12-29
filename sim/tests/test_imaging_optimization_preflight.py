@@ -132,3 +132,29 @@ def test_fixed_member_cannot_mix_orbit_sources() -> None:
     )
     with pytest.raises(OptimizationPreflightError, match="exactly one orbital source"):
         validate_controls(problem, base)
+
+
+@pytest.mark.parametrize("mode", ["onp", "ogp"])
+def test_template_epoch_reaches_generated_orbit_when_no_override(tmp_path: Path, mode: str) -> None:
+    from sim.imaging.constellation_optimization import validate
+    from sim.imaging.optimization_design import expand_designs, preparation_config
+
+    problem, base = _read("constellation_generated_onp.json")
+    for name in ("scenario_template", "imaging_request", "quality_request"):
+        problem[name] = str(base / problem[name])
+    problem["propagation"] = {"mode": mode}
+    source = tmp_path / "design.json"
+    source.write_text(json.dumps(problem), encoding="utf-8")
+    normalized = validate(source)
+    candidates = expand_designs(normalized)["candidates"]
+    group = preparation_config(normalized, candidates)["groups"][0]
+    assert group["epoch_jd_utc"] == 2461041.5
+    if mode == "ogp":
+        assert group["members"][0]["ogp_mean_elements"]["epoch_jd_utc"] == 2461041.5
+
+
+def test_service_window_checks_explicit_duration_before_template_duration() -> None:
+    problem, base = _read("constellation_generated_onp.json")
+    problem["propagation"]["duration_s"] = 900.0
+    with pytest.raises(OptimizationPreflightError, match="shorter than service"):
+        validate_controls(problem, base)

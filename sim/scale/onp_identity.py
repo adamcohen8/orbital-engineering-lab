@@ -8,10 +8,14 @@ ONP_INITIAL_STATE_FRAME = "eci"
 ONP_INITIAL_STATE_FRAME_TRANSFORM = "teme_to_eci_iau80"
 
 
-def onp_materialization_signature(*, refinement_step_s: float) -> str:
+def onp_materialization_signature(*, refinement_step_s: float, backend: str = "rust") -> str:
     """Return the identity of config inputs that shape a generated ONP case."""
 
+    from sim.scale.propagation import _ogp_implementation_digest
+
     payload = {
+        "ogp_backend": backend,
+        "ogp_implementation": _ogp_implementation_digest(backend),
         "schema_version": ONP_REFINEMENT_SCHEMA_VERSION,
         "refinement_step_s": float(refinement_step_s),
         "initial_state_frame": ONP_INITIAL_STATE_FRAME,

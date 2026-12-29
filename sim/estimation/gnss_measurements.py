@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any, Mapping
 
 import numpy as np
 
+from sim import rust_gnss_backend
 from sim.estimation.gnss_products import OMEGA, C, ProductGap, gps_seconds
 from sim.estimation.receiver_quality import GNSSSignalQualityModel, normalize_gnss_signal_quality_model
+from sim.numeric_backend import normalize_numeric_backend
 
 FREQUENCIES = {"G": {"1": 1575.42e6, "2": 1227.60e6, "5": 1176.45e6}, "E": {"1": 1575.42e6, "5": 1176.45e6}}
 
@@ -51,26 +54,46 @@ class SignalPair:
         return f, np.array([f[0] ** 2, -(f[1] ** 2)]) / (f[0] ** 2 - f[1] ** 2)
 
 
-def ionosphere_free(values, covariance, weights):
+def _finite_pair(values):
+    if type(values) is np.ndarray and values.dtype.type is np.float64:
+        return values.shape == (2,) and math.isfinite(values[0]) and math.isfinite(values[1])
+    return np.shape(values) == (2,) and np.isfinite(values).all()
+
+
+def _validate_covariance(q):
+    if not np.allclose(q, q.T) or not np.isfinite(q).all():
+        raise ValueError("Invalid dual-frequency covariance")
+    np.linalg.cholesky(q)
+
+
+@lru_cache(maxsize=64)
+def _validate_fixed_covariance(raw):
+    # Code and phase observations repeat the same noise matrix many times.
+    # Cache successful checks by exact content, never by mutable array identity.
+    q = np.frombuffer(raw, dtype=float).reshape(2, 2)
+    with np.errstate(all="raise"):
+        _validate_covariance(q)
+
+
+def ionosphere_free(values, covariance, weights, *, numeric_backend="rust"):
     """Apply the same linear transform to measurements and full noise covariance."""
     a = np.asarray(weights, float)
     q = np.asarray(covariance, float)
-    if (
-        np.shape(values) != (2,)
-        or not np.isfinite(values).all()
-        or not np.isfinite(a).all()
-        or a.shape != (2,)
-        or q.shape != (2, 2)
-        or not np.allclose(q, q.T)
-        or not np.isfinite(q).all()
-    ):
+    if not _finite_pair(values) or not _finite_pair(a) or q.shape != (2, 2):
         raise ValueError("Invalid dual-frequency covariance")
-    np.linalg.cholesky(q)
+    try:
+        _validate_fixed_covariance(q.tobytes())
+    except FloatingPointError:
+        # Re-evaluate exceptional inputs under the caller's warning/error policy.
+        _validate_covariance(q)
+    if normalize_numeric_backend(numeric_backend) == "rust":
+        return rust_gnss_backend.ionosphere_free(values, covariance, weights)
     return float(a @ values), float(a @ q @ a)
 
 
 def observations(
-    document, pairs, *, receipt, source_corrections, receiver_clock_applied, first=0, stop=None, cislunar=False
+    document, pairs, *, receipt, source_corrections, receiver_clock_applied, first=0, stop=None, cislunar=False,
+    numeric_backend="rust",
 ):
     """Preserve native code, phase and lock flags even if a pair is incomplete."""
     if document.kind != "observation" or not receipt or type(receiver_clock_applied) is not bool:
@@ -119,7 +142,10 @@ def observations(
             if not np.isfinite(codes).all() or np.min(codes) <= 0:
                 epoch["excluded"].append(dict(sv=sv, reason="invalid pseudorange", native=native))
                 continue
-            code, var = ionosphere_free(codes - pair.code_bias_m, np.eye(2) * pair.sigma_code_m**2, w)
+            code, var = ionosphere_free(
+                codes - pair.code_bias_m, np.eye(2) * pair.sigma_code_m**2, w,
+                numeric_backend=numeric_backend,
+            )
             item = dict(
                 sv=sv,
                 native=native,
@@ -140,7 +166,10 @@ def observations(
                 item["loss"] = any(flag & 1 for flag in lli)
                 if not any(flag & 2 for flag in lli):
                     phase = np.array([native[k]["value"] for k in pair.phase]) * C / f - pair.phase_bias_m
-                    item["phase_m"], item["phase_var"] = ionosphere_free(phase, np.eye(2) * pair.sigma_phase_m**2, w)
+                    item["phase_m"], item["phase_var"] = ionosphere_free(
+                        phase, np.eye(2) * pair.sigma_phase_m**2, w,
+                        numeric_backend=numeric_backend,
+                    )
                     item["geometry_free_m"] = float(phase[0] - phase[1])
                 else:
                     item["phase_exclusion"] = "unresolved half-cycle"
@@ -199,8 +228,9 @@ def path(
     )
 
 
-def code_block(epoch, product, position, clock, *, isb=0.0, allow_missing=False):
+def code_block(epoch, product, position, clock, *, isb=0.0, allow_missing=False, numeric_backend="rust"):
     """A positive receiver clock increases pseudorange. Satellite clock is subtracted."""
+    normalize_numeric_backend(numeric_backend)
     rx_offset = np.asarray(epoch.get("receiver_offset_m", [0.0, 0.0, 0.0]))
     if rx_offset.shape != (3,) or not np.isfinite(rx_offset).all():
         raise ValueError("Expected receiver antenna offset in ECEF meters")
@@ -249,6 +279,7 @@ def acquire(
     systems=("G",),
     max_condition=1e5,
     signal_quality_model: GNSSSignalQualityModel | Mapping[str, Any] | None = None,
+    numeric_backend="rust",
 ):
     """Iterated code-only solution from an independent seed or Earth's center."""
     if systems not in (("G",), ("E",), ("G", "E")) or not np.isfinite(max_condition) or max_condition <= 1:
@@ -261,7 +292,10 @@ def acquire(
     if initial_ecef_m is not None:
         x[:3] = initial_ecef_m
     for iteration in range(15):
-        rows, excluded = code_block(epoch, product, x[:3], x[3], isb=x[4] if n == 5 else 0.0, allow_missing=True)
+        rows, excluded = code_block(
+            epoch, product, x[:3], x[3], isb=x[4] if n == 5 else 0.0,
+            allow_missing=True, numeric_backend=numeric_backend,
+        )
         if quality_model is not None:
             rejected = [m for m, *_ in rows if not quality_model.accepts(m)]
             excluded.extend(dict(sv=m["sv"], reason="signal-quality policy", native=m["native"]) for m in rejected)

@@ -227,13 +227,20 @@ def p676_13_specific_attenuation(
     )
 
 
-@lru_cache(maxsize=1)
 def _p676_oxygen_effective_height_coefficients(path: Path) -> np.ndarray:
     if not path.is_file():
         raise FileNotFoundError(
             "Set OEL_P676_ANNEX2_PART1 to an authorized local ITU-R P.676-13 Annex 2 Part 1 file."
         )
-    return _validate_oxygen_table(np.loadtxt(path, dtype=float))
+    if path.suffix in {".gz", ".bz2", ".xz", ".lzma"}:
+        return _validate_oxygen_table(np.loadtxt(path, dtype=float))
+    return _parse_oxygen_table(path.read_bytes())
+
+
+@lru_cache(maxsize=1)
+def _parse_oxygen_table(content: bytes) -> np.ndarray:
+    # A replacement at the same path must invalidate the parsed table.
+    return _validate_oxygen_table(np.loadtxt(BytesIO(content), dtype=float))
 
 
 def _validate_oxygen_table(values: np.ndarray) -> np.ndarray:
@@ -439,7 +446,6 @@ def p838_3_specific_rain_attenuation(
         elevation_deg=elevation_deg,
         polarization_tilt_deg=polarization_tilt_deg,
     )
-    rate = np.broadcast_to(rate, k.shape)
     return k * rate**alpha
 
 
@@ -631,8 +637,12 @@ def p618_14_scintillation_fade_depth(
     reference_sigma = 3.6e-3 + 1.0e-4 * wet
     effective_path_m = 2000.0 / (np.sqrt(sine**2 + 2.35e-4) + sine)
     x = 1.22 * diameter**2 * efficiency * frequency / effective_path_m
+    # P.618-14 section 2.4.1, step 6 specifies zero fade at x >= 7.
+    # Mask before the square root, including in mixed-elevation batches.
     antenna_averaging = np.sqrt(
-        3.86 * (x**2 + 1.0) ** (11.0 / 12.0) * np.sin((11.0 / 6.0) * np.arctan(1.0 / x)) - 7.08 * x ** (5.0 / 6.0)
+        3.86 * (x**2 + 1.0) ** (11.0 / 12.0) * np.sin((11.0 / 6.0) * np.arctan(1.0 / x)) - 7.08 * x ** (5.0 / 6.0),
+        out=np.zeros_like(x),
+        where=x < 7.0,
     )
     signal_sigma = reference_sigma * frequency ** (7.0 / 12.0) * antenna_averaging / sine**1.2
     log_probability = np.log10(percentage)

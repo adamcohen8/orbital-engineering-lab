@@ -14,6 +14,7 @@ from integrations.oel_mcp.agent_guidance import BOOTSTRAP_URI, WORKFLOWS_URI
 from integrations.oel_mcp.approval_grants import (
     ApprovalDecision,
     DurableOperationLedger,
+    _grant_id_revoked,
     canonical_request_digest,
     derive_operation_id,
 )
@@ -147,7 +148,7 @@ class BaseOELMCPHandlers:
             scope in grant.scopes
             and contract.tool_id in grant.tool_ids
             and grant.bounded
-            and grant.grant_id not in store.revoked_ids
+            and not _grant_id_revoked(store, grant.grant_id)
             and not grant.revoked
             and (grant.expires_at is None or now < grant.expires_at.astimezone(timezone.utc))
             for grant in store.grants
@@ -169,7 +170,7 @@ class BaseOELMCPHandlers:
         for grant in store.grants:
             if scope not in grant.scopes or contract.tool_id not in grant.tool_ids:
                 continue
-            if grant.grant_id in store.revoked_ids or grant.revoked:
+            if _grant_id_revoked(store, grant.grant_id) or grant.revoked:
                 continue
             if grant.expires_at is not None and now >= grant.expires_at.astimezone(timezone.utc):
                 continue

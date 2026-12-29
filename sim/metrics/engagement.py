@@ -29,10 +29,84 @@ def _sampled_dwell_time_s(mask: np.ndarray, time_s: np.ndarray) -> float:
     return float(np.sum(dt[valid] * inside[: n - 1][valid]))
 
 
-def compute_engagement_metrics(log: SimLog, keepout_radius_km: float | None = None) -> EngagementMetrics:
-    object_ids = sorted(log.truth_by_object.keys())
-    t = log.t_s
+def _batched_pair_metrics(
+    truth: dict[str, np.ndarray],
+    object_ids: list[str],
+    t: np.ndarray | None,
+    keepout_radius_km: float | None,
+) -> tuple[float, float] | None:
+    # Amortize NumPy calls across partners for aligned, ordinary float logs.
+    # Bound the position stack to 6 MiB. Only one object's partners are live.
+    if len(object_ids) < 16 or type(truth) is not dict or np.geterr()["under"] != "ignore":
+        return None
+    first = truth[object_ids[0]]
+    if type(first) is not np.ndarray or first.ndim != 2:
+        return None
+    n = first.shape[0]
+    if not n or len(object_ids) * n > 262_144:
+        return None
+    rows = []
+    for oid in object_ids:
+        a = truth[oid]
+        if (
+            type(a) is not np.ndarray
+            or a.dtype != np.float64
+            or a.ndim != 2
+            or a.shape[0] != n
+            or a.shape[1] < 3
+            or not a.flags.c_contiguous
+        ):
+            return None
+        rows.append(a[:, :3])
+    positions = np.stack(rows)
+    # Preserve scalar processing and floating-point diagnostics for nonfinite
+    # values and magnitudes that could overflow differencing, squaring or sums.
+    if not np.max(np.abs(positions)) <= 1e100:
+        return None
 
+    if keepout_radius_km is not None:
+        if (
+            type(keepout_radius_km) not in (float, np.float64)
+            or not np.isfinite(keepout_radius_km)
+            or type(t) is not np.ndarray
+            or t.ndim != 1
+            or t.dtype != np.float64
+            or not np.max(np.abs(t[:n]), initial=0.0) <= 1e100
+        ):
+            return None
+        dt = np.diff(t[:n])
+        valid = dt > 0.0
+        all_valid = bool(np.all(valid))
+        weights = dt[valid]
+
+    min_sep = np.inf
+    time_inside = 0.0
+    for i in range(len(object_ids) - 1):
+        d = np.linalg.norm(positions[i] - positions[i + 1 :], axis=2)
+        closest = float(np.min(d))
+        min_sep = min(min_sep, closest)
+        if keepout_radius_km is not None and weights.size and closest < keepout_radius_km:
+            inside = d[:, : dt.size] < keepout_radius_km
+            # Match _sampled_dwell_time_s: remove invalid intervals before
+            # the contiguous time reduction, then add pairs in sorted order.
+            if not all_valid:
+                inside = np.ascontiguousarray(inside[:, valid])
+            for dwell in np.sum(weights * inside, axis=1):
+                time_inside += float(dwell)
+    return min_sep, time_inside
+
+
+def _pair_metrics(
+    log: SimLog,
+    object_ids: list[str],
+    t: np.ndarray | None = None,
+    keepout_radius_km: float | None = None,
+) -> tuple[float, float]:
+    batched = _batched_pair_metrics(log.truth_by_object, object_ids, t, keepout_radius_km)
+    if batched is not None:
+        return batched
+
+    # Partial histories from early termination use each pair's aligned prefix.
     min_sep = np.inf
     time_inside = 0.0
     for i, oid_i in enumerate(object_ids):
@@ -50,6 +124,13 @@ def compute_engagement_metrics(log: SimLog, keepout_radius_km: float | None = No
                 time_inside += _sampled_dwell_time_s(d < keepout_radius_km, t)
     if np.isinf(min_sep):
         min_sep = 0.0
+    return min_sep, time_inside
+
+
+def compute_engagement_metrics(log: SimLog, keepout_radius_km: float | None = None) -> EngagementMetrics:
+    object_ids = sorted(log.truth_by_object.keys())
+    t = log.t_s
+    min_sep, time_inside = _pair_metrics(log, object_ids, t, keepout_radius_km)
 
     fuel_used = {}
     overruns = {}

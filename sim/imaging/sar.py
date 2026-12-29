@@ -26,6 +26,8 @@ import math
 from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
+
 from .sar_ground_response import (
     _PROCESSING_WEIGHT_ALIASES,
     DIRECTIONAL_HALF_POWER_CONVENTION,
@@ -854,6 +856,7 @@ def nesz_db_from_physics(
     two_way_gain_history_linear: tuple[float, ...] | None = None,
     integration_sample_times_s: tuple[float, ...] | None = None,
     integration_sample_weights_s: tuple[float, ...] | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> float:
     """Compute distributed-surface NESZ from a transparent power ledger.
 
@@ -871,6 +874,62 @@ def nesz_db_from_physics(
     supplied by the caller.  An end-to-end calibrated NESZ table should not be
     passed through this PhysicsNESZ loss path.
     """
+
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        from importlib import import_module
+
+        native = getattr(import_module("oel_rust_orbit"), "imaging_sar_nesz_from_physics", None)
+        if native is None:
+            raise RuntimeError(
+                "Rust imaging kernel imaging_sar_nesz_from_physics is unavailable; "
+                "install a wheel that includes imaging kernels"
+            )
+        value = float(
+            native(
+                float(inputs.effective_transmit_power_w),
+                float(inputs.tx_gain_linear),
+                float(inputs.rx_gain_linear),
+                float(inputs.wavelength_m),
+                float(inputs.slant_range_m),
+                float(inputs.system_noise_temperature_k),
+                float(inputs.noise_bandwidth_hz),
+                float(inputs.resolution_cell_area_m2),
+                float(inputs.loss_linear),
+                float(inputs.processing_gain_linear),
+                None
+                if inputs.reference_aperture_angle_rad is None
+                else float(inputs.reference_aperture_angle_rad),
+                float(inputs.aperture_gain_exponent),
+                None if inputs.pulse_energy_j is None else float(inputs.pulse_energy_j),
+                None
+                if inputs.pulse_repetition_frequency_hz is None
+                else float(inputs.pulse_repetition_frequency_hz),
+                None if inputs.coherent_pulses is None else float(inputs.coherent_pulses),
+                None if aperture_angle_span_rad is None else float(aperture_angle_span_rad),
+                None if slant_range_m is None else float(slant_range_m),
+                None
+                if resolution_cell_area_m2 is None
+                else float(resolution_cell_area_m2),
+                None if coherent_pulses is None else float(coherent_pulses),
+                None
+                if coherent_weighting_loss_linear is None
+                else float(coherent_weighting_loss_linear),
+                None if slant_range_history_m is None else [float(value) for value in slant_range_history_m],
+                None
+                if two_way_gain_history_linear is None
+                else [float(value) for value in two_way_gain_history_linear],
+                None
+                if integration_sample_times_s is None
+                else [float(value) for value in integration_sample_times_s],
+                None
+                if integration_sample_weights_s is None
+                else [float(value) for value in integration_sample_weights_s],
+            )
+        )
+        if not math.isfinite(value):
+            raise RuntimeError("Rust SAR NESZ kernel returned a non-finite value")
+        return value
 
     use_waveform_energy = inputs.pulse_energy_j is not None
     if use_waveform_energy and inputs.pulse_repetition_frequency_hz is None:
@@ -960,7 +1019,8 @@ def nesz_db_from_physics(
 
 
 def sar_metrics_from_powers(
-    *, signal_power_linear: float, clutter_power_linear: float, noise_power_linear: float
+    *, signal_power_linear: float, clutter_power_linear: float, noise_power_linear: float,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> Mapping[str, float]:
     """Return calibrated image-power SNR, CNR, and SCR in dB.
 
@@ -968,6 +1028,24 @@ def sar_metrics_from_powers(
     represented as signed infinity where the corresponding ratio is defined.
     """
 
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        from importlib import import_module
+
+        native = getattr(import_module("oel_rust_orbit"), "imaging_sar_metrics_from_powers", None)
+        if native is None:
+            raise RuntimeError(
+                "Rust imaging kernel imaging_sar_metrics_from_powers is unavailable; "
+                "install a wheel that includes imaging kernels"
+            )
+        values = tuple(
+            float(value) for value in native(
+                float(signal_power_linear), float(clutter_power_linear), float(noise_power_linear)
+            )
+        )
+        if len(values) != 3:
+            raise RuntimeError("Rust SAR metrics kernel returned an unexpected metric count")
+        return {"snr_db": values[0], "cnr_db": values[1], "scr_db": values[2]}
     signal = _nonnegative(signal_power_linear, "signal_power_linear")
     clutter = _nonnegative(clutter_power_linear, "clutter_power_linear")
     noise = _nonnegative(noise_power_linear, "noise_power_linear")
@@ -983,6 +1061,7 @@ def _scene_metrics(
     nesz_db: float | None,
     scene: CalibratedSurface | ReferenceScatterer | None,
     effective_resolution_cell_area_m2: float | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[float | None, float | None, float | None]:
     if scene is None:
         return None, None, None
@@ -1015,6 +1094,7 @@ def _scene_metrics(
         signal_power_linear=scene.rcs_m2,
         clutter_power_linear=clutter_power,
         noise_power_linear=noise_equivalent_power,
+        numeric_backend=numeric_backend,
     )
     return metrics["snr_db"], metrics["cnr_db"], metrics["scr_db"]
 
@@ -1056,6 +1136,7 @@ def evaluate_sar_quality(
     minimum_scr_db: float | None = None,
     maximum_resolution_m: float | None = None,
     ground_response: SARGroundResponse | None = None,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> SARQualityResult:
     """Evaluate one qualifying stripmap or spotlight observation.
 
@@ -1065,6 +1146,7 @@ def evaluate_sar_quality(
     geometry can be queried when radiometric inputs are unavailable.
     """
 
+    backend = normalize_numeric_backend(numeric_backend)
     beamwidth = mode.nominal_stripmap_beamwidth_rad if mode.mode == "stripmap" else None
     aperture_angle = geometry.aperture_angle_span_rad
     if beamwidth is not None:
@@ -1286,6 +1368,7 @@ def evaluate_sar_quality(
                     slant_range_history_m=geometry.slant_range_history_m,
                     two_way_gain_history_linear=geometry.two_way_gain_history_linear,
                     integration_sample_times_s=integration_times,
+                    numeric_backend=backend,
                 )
             else:
                 nesz_db = _finite(float(sensitivity), "nesz_db")
@@ -1304,6 +1387,7 @@ def evaluate_sar_quality(
             nesz_db=nesz_db,
             scene=scene,
             effective_resolution_cell_area_m2=effective_cell_area,
+            numeric_backend=backend,
         )
     if (
         isinstance(scene, ReferenceScatterer)

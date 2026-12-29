@@ -50,6 +50,14 @@ class ResourceContract:
     maturity: str = "supported"
 
 
+def _utf8_size(text: str) -> int:
+    # Listing the catalog only needs byte counts. Plain ASCII text uses one
+    # byte per character, so avoid encoding the entire tool schema on each list.
+    if type(text) is str and text.isascii():
+        return len(text)
+    return len(text.encode("utf-8"))
+
+
 @dataclass(frozen=True)
 class PublishedResource:
     contract: ResourceContract
@@ -57,7 +65,7 @@ class PublishedResource:
 
     @property
     def size(self) -> int:
-        return len(self.text.encode("utf-8"))
+        return _utf8_size(self.text)
 
 
 PUBLIC_RESOURCE_CONTRACTS = (
@@ -174,7 +182,7 @@ def build_public_resource_catalog(
     published: list[PublishedResource] = []
     for contract in PUBLIC_RESOURCE_CONTRACTS:
         text = loaders[contract.uri]()
-        size = len(text.encode("utf-8"))
+        size = _utf8_size(text)
         limit = MAX_TOOL_CATALOG_BYTES if contract.uri == PUBLIC_RESOURCE_URIS[0] else MAX_RESOURCE_BYTES
         if size > limit:
             raise ValueError(f"Packaged MCP resource exceeds the {limit}-byte limit: {contract.uri}")

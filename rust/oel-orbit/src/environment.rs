@@ -688,16 +688,18 @@ pub fn de440_chebyshev_batch(
     if x_rows.len() != expected || y_rows.len() != expected || z_rows.len() != expected {
         return Err("DE440 table coefficient shape is invalid".to_owned());
     }
+    // Single-epoch callers may supply a full table. Keep their short-circuit
+    // scan and amortize checking the ordering only across repeated lookups.
+    let ordered = times_jd_tdb.len() > 1
+        && row_starts_jd_tdb.len() > 1
+        && row_starts_jd_tdb.is_sorted()
+        && row_ends_jd_tdb.is_sorted();
     let mut out = Vec::with_capacity(times_jd_tdb.len() * 3);
     for &jd in times_jd_tdb {
         if !jd.is_finite() {
             return Err("DE440 query epochs must be finite".to_owned());
         }
-        let row = row_starts_jd_tdb
-            .iter()
-            .zip(row_ends_jd_tdb)
-            .position(|(&start, &end)| start <= jd && jd <= end)
-            .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))?;
+        let row = de440_row_index(jd, row_starts_jd_tdb, row_ends_jd_tdb, ordered)?;
         let x = de440_row_position::<false>(
             jd, row_starts_jd_tdb[row], row, coeff_count, segments, span_days,
             x_rows, y_rows, z_rows,
@@ -705,6 +707,19 @@ pub fn de440_chebyshev_batch(
         out.extend_from_slice(&x);
     }
     Ok(out)
+}
+
+// Coverage is closed on both sides. The first end >= jd selects the
+// earlier record at shared boundaries, even when intervals overlap.
+// With nondecreasing starts, no later row can cover a gap at this index.
+fn de440_row_index(jd: f64, starts: &[f64], ends: &[f64], ordered: bool) -> Result<usize, String> {
+    if ordered {
+        let i = ends.partition_point(|&end| end < jd);
+        (i < starts.len() && starts[i] <= jd).then_some(i)
+    } else {
+        starts.iter().zip(ends).position(|(&a, &b)| a <= jd && jd <= b)
+    }
+    .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))
 }
 
 // Both callers validate table dimensions before selecting a row.
@@ -756,15 +771,7 @@ impl De440BodyTable {
     fn position(&self, jd: f64) -> Result<[f64; 3], String> {
         let starts = &self.row_starts_jd_tdb;
         let ends = &self.row_ends_jd_tdb;
-        // Coverage is closed on both sides. At a shared boundary the
-        // original first-match scan chooses the earlier record.
-        let row = if self.ordered {
-            let i = ends.partition_point(|&end| end < jd);
-            (i < starts.len() && starts[i] <= jd).then_some(i)
-        } else {
-            starts.iter().zip(ends).position(|(&a, &b)| a <= jd && jd <= b)
-        }
-        .ok_or_else(|| format!("JD_TDB {jd} is outside DE440 light coverage"))?;
+        let row = de440_row_index(jd, starts, ends, self.ordered)?;
         de440_row_position::<true>(
             jd, starts[row], row, self.coeff_count, self.segments, self.span_days,
             &self.x_rows, &self.y_rows, &self.z_rows,
@@ -1279,6 +1286,37 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
         .map_err(PyValueError::new_err)
     }
 
+    #[pyfunction]
+    #[allow(clippy::too_many_arguments)]
+    fn environment_de440_chebyshev_batch_bytes(
+        py: Python<'_>,
+        times: &[u8],
+        starts: &[u8],
+        ends: &[u8],
+        coeff_count: usize,
+        segments: usize,
+        span_days: f64,
+        x: &[u8],
+        y: &[u8],
+        z: &[u8],
+    ) -> PyResult<Py<PyBytes>> {
+        use crate::numeric_bytes::{decode_f64_bytes, output_bytes};
+
+        let positions = de440_chebyshev_batch(
+            decode_f64_bytes(times)?.as_ref(),
+            decode_f64_bytes(starts)?.as_ref(),
+            decode_f64_bytes(ends)?.as_ref(),
+            coeff_count,
+            segments,
+            span_days,
+            decode_f64_bytes(x)?.as_ref(),
+            decode_f64_bytes(y)?.as_ref(),
+            decode_f64_bytes(z)?.as_ref(),
+        )
+        .map_err(PyValueError::new_err)?;
+        output_bytes(py, &positions)
+    }
+
     module.add_function(wrap_pyfunction!(environment_rotation_batch, module)?)?;
     module.add_function(wrap_pyfunction!(environment_state_batch, module)?)?;
     module.add_function(wrap_pyfunction!(environment_geodetic_batch, module)?)?;
@@ -1299,6 +1337,7 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
     module.add_function(wrap_pyfunction!(environment_jb_lower_atmosphere, module)?)?;
     module.add_function(wrap_pyfunction!(environment_jb_upper_atmosphere, module)?)?;
     module.add_function(wrap_pyfunction!(environment_de440_chebyshev_batch, module)?)?;
+    module.add_function(wrap_pyfunction!(environment_de440_chebyshev_batch_bytes, module)?)?;
     module.add_class::<NativeEnvironmentContext>()?;
     Ok(())
 }
@@ -1361,6 +1400,26 @@ mod tests {
         }
         assert!(super::de440_chebyshev_position(0., 0., 1., &[1.], &[f64::NAN], &[1.]).is_err());
         assert!(super::de440_prevalidated_position(2., 0., 1., &[1.], &[1.], &[1.]).is_err());
+    }
+
+    #[test]
+    fn de440_batch_keeps_first_match_and_error_order() {
+        let sample = |epochs: &[f64], starts: &[f64], ends: &[f64]| {
+            let c = &[1., 2., 3.];
+            de440_chebyshev_batch(epochs, starts, ends, 1, 1, 2., c, c, c)
+        };
+        let starts = &[0., 2., 3.];
+        let ends = &[2., 4., 5.];
+        let result = sample(&[5., 2., 3.5, 0., 4., 4.5], starts, ends).unwrap();
+        let expected = [3e3_f64, 1e3, 2e3, 1e3, 2e3, 3e3];
+        assert_eq!(result, expected.map(|x| [x; 3]).concat());
+        // Unsorted records and duplicate starts still select the first match.
+        let result = sample(&[2., 1., 3.], &[2., 0., 0.], &[4., 2., 2.]).unwrap();
+        assert_eq!(result, [[1e3; 3], [2e3; 3], [1e3; 3]].concat());
+        let error = sample(&[1., 2.5, f64::NAN], &[0., 3., 5.], &[2., 5., 7.]).unwrap_err();
+        assert_eq!(error, "JD_TDB 2.5 is outside DE440 light coverage");
+        let error = sample(&[f64::NAN, 6.], starts, ends).unwrap_err();
+        assert_eq!(error, "DE440 query epochs must be finite");
     }
 
     #[test]

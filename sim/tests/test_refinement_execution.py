@@ -261,6 +261,60 @@ def test_thermal_resolution_uses_resource_interval_count_and_ignores_disabled_at
     assert resolution["effective_step_source"] == "resource_interval_count"
 
 
+@pytest.mark.parametrize(
+    ("times", "limit", "count", "largest_step"),
+    [
+        ([0.0, 0.5, 0.9375], 0.125, 8, 0.125),  # Shorter final interval, same subdivision count.
+        ([0.0, 1.0, 2.125], 0.5, 5, 0.5),  # Longest interval does not give the largest step.
+        ([0.0, 1.0, 1.0, float("nan"), 3.0, 2.0, 3.0], 0.5, 4, 0.5),
+        ([0.0, 1.0, 2.0], 2.0**-64, 2**65, 2.0**-64),
+        ([0.0, 1.0 + 5e-13], 1.0, 1, 1.0 + 5e-13),
+        ([0.0, 0.0], 0.125, 0, None),
+    ],
+)
+def test_thermal_resolution_preserves_interval_subdivisions(times, limit, count, largest_step):
+    class Config:
+        def to_dict(self):
+            return {"objects": {"probe": {"specs": {"thermal": {"enabled": True, "max_step_s": limit}}}}}
+
+    result = _scenario_resolution(Config(), {"time_s": times}, limit, thermal=True)
+    assert type(result["resource_interval_count"]) is int
+    assert result["resource_interval_count"] == count
+    assert result["effective_step_s"] == result["resource_effective_step_max_s"] == largest_step
+
+
+def test_trajectory_resolution_uses_exact_ceiling_and_preserves_splitter_errors(monkeypatch):
+    from sim.execution import passive_history
+
+    class Config:
+        def to_dict(self):
+            return {
+                "simulator": {"dt_s": 2.0},
+                "objects": {"probe": {
+                    "runtime_profile": "trajectory_only",
+                    "specs": {"thermal": {"enabled": True, "max_step_s": 1.0}},
+                }},
+            }
+
+    # The trajectory grid uses an unadjusted ceiling even for one parent.
+    times = [0.0, 1.0 + 5e-13, 2.0 + 1e-12]
+    result = _scenario_resolution(Config(), {"time_s": times}, 1.0, thermal=True)
+    assert result["effective_step_source"] == "trajectory_resource_interval_count"
+    assert result["resource_interval_count"] == 4
+    assert result["effective_step_s"] == times[1] / 2
+
+    # At this epoch a 2 s increment rounds to the start and must fail.
+    with pytest.raises(RuntimeError, match="nonpositive interval"):
+        _scenario_resolution(Config(), {"time_s": [1e17, 1e17 + 16]}, 1.0, thermal=True)
+
+    def custom_widths(start, stop, step):
+        raise RuntimeError("custom splitter")
+
+    monkeypatch.setattr(passive_history, "_trajectory_only_interval_widths", custom_widths)
+    with pytest.raises(RuntimeError, match="custom splitter"):
+        _scenario_resolution(Config(), {"time_s": times}, 1.0, thermal=True)
+
+
 def test_thermal_adapter_runs_existing_owner_and_retains_resource_metric(tmp_path: Path, monkeypatch) -> None:
     import sim.execution.refinement as refinement
 
@@ -444,3 +498,62 @@ def test_cli_executes_real_atmospheric_owner_and_retains_actual_steps(tmp_path: 
     assert evidence["status"] == "completed"
     assert evidence["records"][-1]["metadata"]["solver_owner"] == "sim.analysis.aero_mission.run_case"
     assert all(record["effective_resolution"]["effective_step_s"] is not None for record in evidence["records"])
+
+
+@pytest.mark.parametrize("parent", ["orbit", "attitude"])
+def test_thermal_refinement_rejects_repeated_trajectory_resource_grid(parent):
+    from sim.analysis.convergence import evaluate_convergence, validate_convergence_plan
+    from sim.api import SimulationConfig
+    from sim.execution.refinement import (
+        _estimate_simulation_budget,
+        _physical_base_sha256,
+        _simulation_record,
+        run_thermal_refinement,
+    )
+
+    base = SimulationConfig.from_yaml(Path(__file__).parents[2] / "configs/spacecraft_resources_demo.yaml")
+    if parent == "orbit":
+        base = base.with_value("simulator.dynamics.orbit.orbit_substep_s", 1.0)
+    else:
+        # Attitude defaults to enabled in the simulator when omitted.
+        base = base.with_value("simulator.dynamics.attitude", {"attitude_substep_s": 1.0})
+    base = base.with_value("objects.spacecraft.specs.power.max_step_s", 10.0)
+    parameter = "objects.spacecraft.specs.thermal.max_step_s"
+    plan = validate_convergence_plan(_plan(
+        parameter=parameter, levels=[{"value": v} for v in (5.0, 2.0, 1.0)],
+    ))
+    digest = _physical_base_sha256(base, plan)
+    payload = {
+        "time_s": [0.0, 10.0],
+        "spacecraft_resources": {"spacecraft": [{"temperature_k": 290.0}]},
+    }
+    records = [
+        _simulation_record(
+            plan, level.to_mapping(), base.with_value(parameter, level.value), payload,
+            domain="thermal", thermal=True, physical_base_sha256=digest, budget_estimate={},
+        )
+        for level in plan.levels
+    ]
+    result = evaluate_convergence(plan, records)
+    assert not result.passed
+    assert all(pair["reason"] == "effective_step_not_refined" for pair in result.pairs)
+    for record in records:
+        resolution = record["effective_resolution"]
+        assert resolution["resource_interval_count"] == 10
+        assert resolution["effective_step_s"] == 1.0
+        resolution["effective_step_source"] = "resource_interval_count"
+    prior = evaluate_convergence(plan, records).to_mapping()
+    with pytest.raises(RefinementExecutionError, match="predates trajectory resource subdivision"):
+        run_thermal_refinement(plan, base, resume_from=prior)
+
+    # Ten one-second calls each require two thermal steps, even though
+    # ceil(10 / 0.75) is only fourteen. Include a shortened final interval.
+    config = base.with_value(parameter, 0.75)
+    budget = _estimate_simulation_budget(config, thermal=True)
+    resolution = _scenario_resolution(
+        config, {"time_s": [0.0, 10.0, 11.25]}, 0.75, thermal=True, resource_object_id="spacecraft",
+    )
+    assert budget["resource_step_count_per_outer"] == 20
+    assert budget["step_count"] == 20 * 600
+    assert resolution["resource_interval_count"] == 23
+    assert resolution["effective_step_s"] == 0.5

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import operator
 from dataclasses import dataclass, field
 from functools import lru_cache
 from threading import RLock
@@ -8,7 +9,8 @@ from typing import Callable
 
 import numpy as np
 
-from sim.acceleration.settings import acceleration_enabled_from_mode, acceleration_settings_from_mode
+from sim import rust_orbit_backend
+from sim.acceleration.settings import acceleration_enabled_from_mode
 from sim.dynamics.orbit.accelerations import (
     OrbitContext,
     accel_drag_resolved,
@@ -186,6 +188,32 @@ def j4_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> np
     return accel_j4(x_eci[:3], ctx.mu_km3_s2)
 
 
+def _current_harmonic_table(env: dict):
+    """Invalidate both derived tables when the caller edits inline gravity."""
+    compiled = env.get("_compiled_spherical_harmonics_terms")
+    if compiled is None:
+        return None
+    raw = env.get("spherical_harmonics_terms") or ()
+    if not raw and not env.get("_inline_harmonics_cached") and (
+        "spherical_harmonics_terms" not in env or env.get("_real_spherical_harmonics_cache") is not None
+    ):
+        # A precompiled-only field or legacy coefficient file has no inline source.
+        return compiled
+    if raw:
+        env["_inline_harmonics_cached"] = True
+    # Configured fields normally reuse the same frozen term objects. Compare
+    # against the compiled tuple, not the parsed list which may alias raw.
+    if tuple(raw) == compiled.terms:
+        return compiled
+    terms = parse_spherical_harmonic_terms(raw)
+    if tuple(terms) == compiled.terms:
+        return compiled
+    env.pop("_parsed_spherical_harmonics_terms", None)
+    env.pop("_compiled_spherical_harmonics_terms", None)
+    env.pop("_inline_harmonics_cached", None)
+    return None
+
+
 def _evaluate_spherical_harmonics_plugin(
     t_s: float,
     x_eci: np.ndarray,
@@ -216,11 +244,13 @@ def _evaluate_spherical_harmonics_plugin(
     Optional env fields:
     - spherical_harmonics_fd_step_km
     """
+    compiled = _current_harmonic_table(env)
     terms = env.get("_parsed_spherical_harmonics_terms")
     if terms is None:
         terms = parse_spherical_harmonic_terms(env.get("spherical_harmonics_terms"))
         if terms:
             env["_parsed_spherical_harmonics_terms"] = terms
+            env["_inline_harmonics_cached"] = True
     if not terms and bool(env.get("spherical_harmonics_use_real_coefficients", False)):
         n_max = int(env.get("spherical_harmonics_max_degree", 8))
         m_max = int(env.get("spherical_harmonics_max_order", n_max))
@@ -248,7 +278,6 @@ def _evaluate_spherical_harmonics_plugin(
             terms = cached_terms[1]
     if not terms:
         return np.zeros(3)
-    compiled = env.get("_compiled_spherical_harmonics_terms")
     if compiled is None:
         compiled = compile_spherical_harmonic_terms(terms)
         if compiled is not None:
@@ -459,8 +488,18 @@ def _compiled_srp_acceleration():
     return srp_acceleration_kernel
 
 
+def _check_third_body_geometry(state: np.ndarray, body: np.ndarray) -> None:
+    # Only active gravity terms require both separations to be nonzero.
+    # Keep the standalone acceleration helpers' zero-vector convention.
+    if (body[0] == body[1] == body[2] == 0.0) or (
+        body[0] == state[0] and body[1] == state[1] and body[2] == state[2]
+    ):
+        raise ValueError("singular third-body gravity geometry")
+
+
 def third_body_moon_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> np.ndarray:
     moon = resolve_body_position_eci_km("moon", env, t_s)
+    _check_third_body_geometry(x_eci, moon)
     if env.get("_rust_numeric_backend") == "rust":
         from sim.rust_environment_backend import try_third_body_acceleration
 
@@ -472,6 +511,7 @@ def third_body_moon_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitC
 
 def third_body_sun_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: OrbitContext) -> np.ndarray:
     sun = resolve_sun_position_eci_km(env, t_s)
+    _check_third_body_geometry(x_eci, sun)
     if env.get("_rust_numeric_backend") == "rust":
         from sim.rust_environment_backend import try_third_body_acceleration
 
@@ -500,6 +540,19 @@ def third_body_planets_plugin(t_s: float, x_eci: np.ndarray, env: dict, ctx: Orb
     return acc
 
 
+def _sample_end_indices(sample_ends):
+    # Keep the Rust schedule checks authoritative for ordering and bounds.
+    ends = []
+    for value in sample_ends:
+        if isinstance(value, (bool, np.bool_)):
+            raise ValueError("sample_ends must contain integer indices")
+        try:
+            ends.append(operator.index(value))
+        except TypeError as exc:
+            raise ValueError("sample_ends must contain integer indices") from exc
+    return ends
+
+
 def _uniform_stage_grid(start, width, steps):
     """Bound a uniform exact half-step schedule to 32,769 epochs."""
     if (32 <= steps <= 16384 and float(width) > 0 and np.isfinite(float(width))
@@ -524,7 +577,6 @@ class OrbitPropagator:
     )
     _rkf78_h_next: float | None = field(default=None, init=False, repr=False)
     _rkf78_last_t_s: float | None = field(default=None, init=False, repr=False)
-    _acceleration_enabled_cache: bool | None = field(default=None, init=False, repr=False)
     _python_dispatch_key: tuple | None = field(default=None, init=False, repr=False)
     _zonal_rk4_fast_path_checked: bool = field(default=False, init=False, repr=False)
     _zonal_rk4_fast_path_flags_cache: tuple[bool, bool, bool] | None = field(default=None, init=False, repr=False)
@@ -623,6 +675,7 @@ class OrbitPropagator:
     def __setstate__(self, state: dict) -> None:
         self.__dict__.update(state)
         self._python_dispatch_key = None
+        self._staged_force_plan_cache_key = None
         self._rust_force_context_cache = None
         self._rust_environment_context_cache = None
         self._rust_mechanical_context_cache = None
@@ -671,7 +724,9 @@ class OrbitPropagator:
         acceleration = accel_two_body(state[:3], ctx.mu_km3_s2) + np.asarray(
             command_accel_eci_km_s2, dtype=float
         ).reshape(3)
-        accelerate_spherical_harmonics = self._acceleration_enabled() and spherical_harmonics_plugin in self.plugins
+        accelerate_spherical_harmonics = self._acceleration_enabled() and any(
+            plugin is spherical_harmonics_plugin for plugin in self.plugins
+        )
         plugin_env = env
         if str(self.numeric_backend).strip().lower() == "rust":
             # The plugin itself decides whether its prepared numeric kernel is
@@ -685,6 +740,16 @@ class OrbitPropagator:
             else:
                 acceleration += plugin(t_s, state, plugin_env, ctx)
         return acceleration
+
+    def _native_history_harmonics_supported(self, x_eci, t_s, env, ctx):
+        if spherical_harmonics_plugin not in self.plugins:
+            return True
+        from sim.rust_orbit_backend import native_harmonic_degree_limit
+
+        if _current_harmonic_table(env) is None:
+            spherical_harmonics_plugin(t_s, np.asarray(x_eci, dtype=float), env, ctx)
+        harmonic = env.get("_compiled_spherical_harmonics_terms")
+        return harmonic is not None and harmonic.all_normalized and harmonic.n_max <= native_harmonic_degree_limit()
 
     def try_propagate_fixed_steps(
         self, x_eci: np.ndarray, dt_s: float, steps: int, t_s: float,
@@ -707,16 +772,12 @@ class OrbitPropagator:
             make_plan,
             native_force_plan_codes,
         )
-        from sim.rust_orbit_backend import _command, _state, native_harmonic_degree_limit
+        from sim.rust_orbit_backend import _command, _state
 
         if native_force_plan_codes(self, env) is None:
             return None
-        if spherical_harmonics_plugin in self.plugins:
-            if env.get("_compiled_spherical_harmonics_terms") is None:
-                spherical_harmonics_plugin(t_s, np.asarray(x_eci, dtype=float), env, ctx)
-            harmonic = env.get("_compiled_spherical_harmonics_terms")
-            if harmonic is None or not harmonic.all_normalized or harmonic.n_max > native_harmonic_degree_limit():
-                return None
+        if not self._native_history_harmonics_supported(x_eci, t_s, env, ctx):
+            return None
         history = HistoryResources()
         history.grid = _uniform_stage_grid(t_s, dt_s, steps)
         # Campaign transport has a smaller fixed capacity. Local geometry
@@ -755,16 +816,12 @@ class OrbitPropagator:
             make_plan,
             native_force_plan_codes,
         )
-        from sim.rust_orbit_backend import _command, _state, native_harmonic_degree_limit
+        from sim.rust_orbit_backend import _command, _state
 
         if native_force_plan_codes(self, env) is None:
             return None
-        if spherical_harmonics_plugin in self.plugins:
-            if env.get("_compiled_spherical_harmonics_terms") is None:
-                spherical_harmonics_plugin(t_s, np.asarray(x_eci, dtype=float), env, ctx)
-            harmonic = env.get("_compiled_spherical_harmonics_terms")
-            if harmonic is None or not harmonic.all_normalized or harmonic.n_max > native_harmonic_degree_limit():
-                return None
+        if not self._native_history_harmonics_supported(x_eci, t_s, env, ctx):
+            return None
         widths = np.asarray(step_widths, dtype="<f8").reshape(-1)
         if step_times is None:
             times = np.empty(widths.size, dtype="<f8")
@@ -783,7 +840,7 @@ class OrbitPropagator:
         function = getattr(force_context, "sampled_history", None)
         if not callable(function):
             return None
-        ends = [int(value) for value in sample_ends]
+        ends = _sample_end_indices(sample_ends)
         from sim.dynamics.orbit.rust_precision_force_plan import immutable_sampled_stages
         with history.stages():
             stage_callback = immutable_sampled_stages(self, stage_callback, np.asarray(x_eci,dtype=float), times, widths, ends)
@@ -819,6 +876,8 @@ class OrbitPropagator:
 
         if immutable_builtin_plan_signature(self, env, ctx) is None:
             return None
+        if not self._native_history_harmonics_supported(x_eci, t_s, env, ctx):
+            return None
         history = HistoryResources()
         *_, stage_callback, force_context = make_plan(self, x_eci, t_s, env, ctx, history)
         function = getattr(force_context, "sampled_adaptive_history", None)
@@ -829,7 +888,7 @@ class OrbitPropagator:
             h_init = None
         widths = np.asarray(step_widths, dtype="<f8").reshape(-1)
         times = np.asarray(step_times, dtype="<f8").reshape(-1)
-        ends = [int(value) for value in sample_ends]
+        ends = _sample_end_indices(sample_ends)
         with history.stages():
             raw, infos = function(
                 _state(x_eci), times.tobytes(), widths.tobytes(), ends,
@@ -925,7 +984,7 @@ class OrbitPropagator:
             if native_plan and any(plugin is spherical_harmonics_plugin for plugin in self.plugins):
                 from sim.rust_orbit_backend import native_harmonic_degree_limit
 
-                if env.get("_compiled_spherical_harmonics_terms") is None:
+                if _current_harmonic_table(env) is None:
                     spherical_harmonics_plugin(t_s, np.asarray(x_eci, dtype=float), env, ctx)
                 harmonic_terms = env.get("_compiled_spherical_harmonics_terms")
                 native_plan = bool(
@@ -1041,12 +1100,17 @@ class OrbitPropagator:
             raise ValueError(f"Unsupported orbit model {self.model!r}.")
         if integrator not in {"rk4", "rkf78", "adaptive", "dopri5"}:
             raise ValueError(f"Unsupported orbit integrator {self.integrator!r}.")
+        # Validate before accelerated dispatch or an adaptive zero-duration
+        # return. The Python reference also supports free drift at mu=0.
+        if not math.isfinite(ctx.mu_km3_s2) or ctx.mu_km3_s2 < 0.0:
+            raise ValueError("mu_km3_s2 must be finite and nonnegative")
+        if ctx.mu_km3_s2 > 0.0 and x_eci[0] == x_eci[1] == x_eci[2] == 0.0:
+            raise ValueError("two-body gravity is undefined at zero radius")
         # The Python API exposes a mutable plugin list and integrator. Never
         # reuse a previous RK4 dispatch decision for different equations.
         dispatch_key = (integrator, tuple(map(id, self.plugins)), self.acceleration_mode)
         if self._python_dispatch_key != dispatch_key:
             self._python_dispatch_key = dispatch_key
-            self._acceleration_enabled_cache = None
             self._zonal_rk4_fast_path_checked = False
             self._zonal_rk4_fast_path_flags_cache = None
             self._builtin_rk4_fast_path_checked = False
@@ -1093,7 +1157,9 @@ class OrbitPropagator:
                 ctx=ctx,
             )
 
-        accelerate_spherical_harmonics = acceleration_enabled and spherical_harmonics_plugin in self.plugins
+        accelerate_spherical_harmonics = acceleration_enabled and any(
+            plugin is spherical_harmonics_plugin for plugin in self.plugins
+        )
 
         def deriv(t_local: float, x_local: np.ndarray) -> np.ndarray:
             dx = np.empty(6, dtype=float)
@@ -1134,11 +1200,12 @@ class OrbitPropagator:
         return rk4_step_state(deriv_fn=deriv, t_s=t_s, x=x_eci, dt_s=dt_s)
 
     def _acceleration_enabled(self) -> bool:
-        if self._acceleration_enabled_cache is None:
-            self._acceleration_enabled_cache = bool(acceleration_settings_from_mode(self.acceleration_mode).enabled)
-        if self._acceleration_enabled_cache:
+        # The active context and OEL_ACCELERATION can change independently
+        # of this propagator's configured mode, including between stages.
+        enabled = acceleration_enabled_from_mode(self.acceleration_mode)
+        if enabled:
             _load_rk4_zonal_step_state()
-        return bool(self._acceleration_enabled_cache)
+        return enabled
 
     def _zonal_rk4_fast_path_flags(self) -> tuple[bool, bool, bool] | None:
         if self._zonal_rk4_fast_path_checked:
@@ -1346,6 +1413,7 @@ class OrbitPropagator:
             "sun_pos_eci_km",
             "moon_pos_eci_km",
             "sun_dir_eci",
+            "sun_dir_eci_unit",
         )
         if any(key in env for key in unsafe_keys):
             return None
@@ -1472,7 +1540,9 @@ class OrbitPropagator:
             FORCE_THIRD_BODY_SUN,
         )
 
-        compiled_harmonics = env.get("_compiled_spherical_harmonics_terms")
+        compiled_harmonics = (
+            _current_harmonic_table(env) if any(p is spherical_harmonics_plugin for p in self.plugins) else None
+        )
         if spherical_harmonics_plugin in self.plugins and (
             compiled_harmonics is None or not compiled_harmonics.all_normalized
         ):
@@ -1675,9 +1745,11 @@ class OrbitPropagator:
                 ) or (
                     needs_moon and (moon is None or "moon_ephemeris_time_s" in stage_env or "moon_ephemeris_eci_km" in stage_env)
                 ):
-                    if needs_moon:
+                    if needs_moon and needs_sun:
                         sun, moon = resolve_sun_moon_positions(stage_env, stage_time)
-                    elif needs_sun:
+                    elif needs_moon:
+                        moon = resolve_body_position_eci_km("moon", stage_env, stage_time)
+                    else:
                         sun = resolve_sun_position_eci_km(stage_env, stage_time)
                 if needs_sun:
                     self._compiled_sun_positions[stage_index] = _validated_position_vector(sun, "sun_pos_eci_km")
@@ -1794,7 +1866,9 @@ class OrbitPropagator:
             FORCE_THIRD_BODY_SUN,
         )
 
-        compiled_harmonics = env.get("_compiled_spherical_harmonics_terms")
+        compiled_harmonics = (
+            _current_harmonic_table(env) if any(p is spherical_harmonics_plugin for p in self.plugins) else None
+        )
         plugin_code = {
             j2_plugin: FORCE_J2,
             j3_plugin: FORCE_J3,
@@ -1812,8 +1886,10 @@ class OrbitPropagator:
             ) == FRAME_MODEL_IAU76_80_EOP
         except ValueError:
             return None
+        # Selection below uses identity. Callable equality may alias a
+        # wrapped built-in or return a non-scalar and must not select codes.
         staged_cache_key = (
-            tuple(self.plugins),
+            tuple(map(id, self.plugins)),
             bool(compiled_harmonics is not None and compiled_harmonics.all_normalized),
             eop_aerodynamics,
         )
@@ -2222,3 +2298,33 @@ class OrbitPropagator:
             while len(self._builtin_time_env_cache) > 8:
                 self._builtin_time_env_cache.pop(next(iter(self._builtin_time_env_cache)))
         return stage_env
+
+
+# Capture the scalar entry points before a caller can override them. Native
+# trial batches bypass both methods, so matching the propagator type alone
+# cannot establish that a batch would evaluate the same dynamics.
+_ORBIT_PROPAGATE = OrbitPropagator.propagate
+_ORBIT_STEP = OrbitPropagator._propagate
+_RUST_RK4_STEP = rust_orbit_backend.rk4_step_eci
+_RUST_RK4_ZONAL_STEP = rust_orbit_backend.rk4_zonal_step_eci
+
+
+def _uses_builtin_propagation(propagator: OrbitPropagator) -> bool:
+    return (
+        type(propagator) is OrbitPropagator
+        and getattr(propagator.propagate, "__func__", None) is _ORBIT_PROPAGATE
+        and getattr(propagator._propagate, "__func__", None) is _ORBIT_STEP
+        and propagator.propagate.__self__ is propagator
+        and propagator._propagate.__self__ is propagator
+    )
+
+
+def _uses_builtin_rk4(propagator: OrbitPropagator) -> bool:
+    return (
+        _uses_builtin_propagation(propagator)
+        and type(propagator.numeric_backend) is str and propagator.numeric_backend == "rust"
+        and type(propagator.model) is str and propagator.model == "two_body"
+        and type(propagator.integrator) is str and propagator.integrator == "rk4"
+        and rust_orbit_backend.rk4_step_eci is _RUST_RK4_STEP
+        and rust_orbit_backend.rk4_zonal_step_eci is _RUST_RK4_ZONAL_STEP
+    )

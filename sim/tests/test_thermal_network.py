@@ -10,7 +10,7 @@ from scipy.integrate import solve_ivp
 from sim.api import SimulationConfig, SimulationSession
 from sim.spacecraft_resources import SpacecraftResources, validate_resource_specs
 from sim.spacecraft_resources.model import SIGMA
-from sim.tests.test_spacecraft_resources import advance, specs, truth
+from sim.tests.test_spacecraft_resources import ENV, advance, specs, truth
 
 
 def node(name, temperature, capacity=1000, heat=0):
@@ -66,6 +66,26 @@ def test_two_node_equilibrium_and_conservation(backend):
     assert row["thermal_node.radiator.conducted_heat_w"] == pytest.approx(heat)
     assert row["stored_heat_w"] == pytest.approx(0, abs=1e-9)
     assert abs(row["thermal_balance_residual_w"]) < 1e-9
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_signed_link_flows_keep_distinct_ids_with_double_underscores(backend):
+    # Both transfers formerly used A__B__C, canceling in a total by link ID.
+    cfg = thermal(
+        [node("A", 310), node("B__C", 300), node("A__B", 290), node("C", 300)],
+        links=[
+            {"from": "A", "to": "B__C", "conductance_w_k": 2},
+            {"from": "A__B", "to": "C", "conductance_w_k": 2},
+            {"from": "B__C", "to": "C", "conductance_w_k": 1},
+        ],
+    )
+    model = SpacecraftResources.from_specs({"thermal": cfg, "numeric_backend": backend})
+    row = advance(model, h=1).resource_state
+    flows = row["resource_link_flows"]
+    assert len({flow["link_id"] for flow in flows}) == 3
+    assert flows[2]["link_id"] == "B__C__C"
+    assert flows[0]["heat_energy_j"] > 0
+    assert flows[1]["heat_energy_j"] == pytest.approx(-flows[0]["heat_energy_j"])
 
 
 @pytest.mark.parametrize("backend", ["rust", "python"])
@@ -171,6 +191,68 @@ def test_schedule_splits_short_step_at_late_epoch(backend):
     assert row["interval_start_s"] == change_s
     assert row["time_s"] == end_s
     assert row["load_demand_w"] == 100
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_short_surface_pulse_survives_nearby_regular_split(backend):
+    # At this epoch the two pulse edges are four clock ULPs apart.
+    # The generated midpoint is between them, inside the tick tolerance.
+    start = 100_000_000.0
+    width = 2.0**-24
+    first = start + 0.5 - width / 2
+    heater = dict(
+        face("body"), id="heater", infrared_emissivity=0,
+        applied_flux_schedule=[
+            {"time_s": first, "flux_w_m2": 1 / width},
+            {"time_s": first + width, "flux_w_m2": 0},
+        ],
+    )
+    cfg = thermal([node("body", 300, capacity=1)], surfaces=[heater])
+    cfg["max_step_s"] = 0.5
+    model = SpacecraftResources.from_specs({"thermal": cfg, "numeric_backend": backend})
+    row = model.advance(truth(t=start), truth(t=start + 1), ENV, 1.0, subdivide=True)
+
+    assert row["applied_heat_energy_j"] == pytest.approx(1.0)
+    assert row["thermal_face.heater.applied_heat_energy_j"] == pytest.approx(1.0)
+    assert row["temperature_k"] == pytest.approx(301.0)
+    assert row["thermal_node.body.peak_time_s"] == first + width
+
+
+@pytest.mark.parametrize("backend", ["rust", "python"])
+def test_regular_thermal_substeps_survive_late_epoch_clock_tolerance(backend):
+    start = 100_000_000.0
+    step = 2.0**-23  # Eight clock ULPs, exactly representable at this epoch.
+    cfg = thermal(
+        [node("hot", 350, step), node("cold", 250, step)],
+        links=[{"from": "hot", "to": "cold", "conductance_w_k": 1}],
+    )
+    cfg["max_step_s"] = step
+    model = SpacecraftResources.from_specs({"thermal": cfg, "numeric_backend": backend})
+    row = model.advance(truth(t=start), truth(t=start + 8 * step), ENV, 8 * step, subdivide=True)
+
+    assert len(row["resource_link_flows"]) == 8
+    # Backward Euler divides the hot node's excess above the mean by three per step.
+    assert row["thermal_node.hot.temperature_k"] == pytest.approx(300 + 50 / 3**8, abs=1e-10)
+
+
+def test_nearby_schedule_cannot_stretch_regular_thermal_step():
+    start = 100_000_000.0
+    step = 2.0**-23
+    change = start + 1.75 * step
+    heater = dict(
+        face("body"), id="heater", infrared_emissivity=0,
+        applied_flux_schedule=[{"time_s": change, "flux_w_m2": 1.0}],
+    )
+    cfg = thermal(
+        [node("body", 300), node("sink", 300)], surfaces=[heater],
+        links=[{"from": "body", "to": "sink", "conductance_w_k": 1}],
+    )
+    cfg["max_step_s"] = step
+    model = SpacecraftResources.from_specs({"thermal": cfg})
+    row = model.advance(truth(t=start), truth(t=start + 8 * step), ENV, 8 * step, subdivide=True)
+    flows = row["resource_link_flows"]
+    assert change in [r["time_s"] for r in flows]
+    assert max(r["time_s"] - r["interval_start_s"] for r in flows) <= step
 
 
 def test_oriented_faces_absorb_sun_and_earth_on_opposite_sides():

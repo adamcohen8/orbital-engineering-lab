@@ -320,13 +320,20 @@ def _hcw_state_transition_matrix(mean_motion_rad_s: float, dt_s: float) -> np.nd
     nt = n * dt
     c = float(np.cos(nt))
     s = float(np.sin(nt))
+    if nt <= 1.0 / 1024.0:
+        # Half-angle identity and the sine remainder avoid short-arc cancellation.
+        u = nt * nt
+        one_minus_c = 2.0 * float(np.sin(0.5 * nt)) ** 2
+        drift = -nt * u * (1.0 - u / 20.0 + u * u / 840.0)
+    else:
+        one_minus_c, drift = 1.0 - c, 6.0 * (s - nt)
     return np.array(
         [
-            [4.0 - 3.0 * c, 0.0, 0.0, s / n, 2.0 * (1.0 - c) / n, 0.0],
-            [6.0 * (s - nt), 1.0, 0.0, -2.0 * (1.0 - c) / n, (4.0 * s - 3.0 * nt) / n, 0.0],
+            [4.0 - 3.0 * c, 0.0, 0.0, s / n, 2.0 * one_minus_c / n, 0.0],
+            [drift, 1.0, 0.0, -2.0 * one_minus_c / n, (4.0 * s - 3.0 * nt) / n, 0.0],
             [0.0, 0.0, c, 0.0, 0.0, s / n],
             [3.0 * n * s, 0.0, 0.0, c, 2.0 * s, 0.0],
-            [-6.0 * n * (1.0 - c), 0.0, 0.0, -2.0 * s, 4.0 * c - 3.0, 0.0],
+            [-6.0 * n * one_minus_c, 0.0, 0.0, -2.0 * s, 4.0 * c - 3.0, 0.0],
             [0.0, 0.0, -n * s, 0.0, 0.0, c],
         ],
         dtype=float,

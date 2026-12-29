@@ -56,3 +56,34 @@ def test_fallback_central_steps_count_only_feasible_trials():
     assert solution.success
     assert solution.nfev == 4
     np.testing.assert_allclose(solution.jac, np.diag([4., 1.]))
+
+
+@pytest.mark.parametrize("scheme", ["forward", "central"])
+@pytest.mark.parametrize("batched", [False, True])
+def test_small_steps_use_represented_native_displacement(scheme, batched):
+    params = ParameterSet([EstimatedParameter("x", 7000., scale=3.)])
+    result = solve_batch_least_squares(
+        params, lambda x: x - 7000., jacobian_scheme=scheme, jacobian_step_native=[2.25e-12],
+        residual_batch_fn_native=(lambda xs: xs - 7000.) if batched else None,
+        derivative_tolerance=.01 if scheme == "central" else None,
+        covariance_scale_policy="absolute",
+    )
+    np.testing.assert_allclose(result.jacobian, [[3.]])
+    np.testing.assert_allclose(result.covariance_native, [[1.]])
+    with pytest.raises(ValueError, match="not representable"):
+        solve_batch_least_squares(
+            params, lambda x: x - 7002., jacobian_scheme=scheme, jacobian_step_native=[1.e-13],
+            residual_batch_fn_native=(lambda xs: xs - 7002.) if batched else None,
+        )
+
+
+def test_fallback_rounds_backward_step_in_native_units_at_upper_bound():
+    from sim.estimation.batch_least_squares import _solve_gauss_newton_fallback
+
+    x = np.array([7000. / 3.])
+    result = _solve_gauss_newton_fallback(
+        lambda v: v * 3. - 7000., x0_scaled=x, lower_scaled=np.zeros(1), upper_scaled=x,
+        max_nfev=4, xtol=1.e-9, jacobian_step_scaled=np.array([1.25e-12 / 3.]),
+        native_scales=np.array([3.]), central=True,
+    )
+    np.testing.assert_allclose(result.jac, [[3.]])

@@ -169,11 +169,13 @@ def _relative_frame_key(value: str) -> str:
     return "ric"
 
 
-def _cr3bp_state_to_moon_ric_rect(deputy_state: np.ndarray, chief_state: np.ndarray) -> np.ndarray:
+def _cr3bp_state_to_moon_ric_rect(
+    deputy_state: np.ndarray, chief_state: np.ndarray, *, numeric_backend: str = "rust"
+) -> np.ndarray:
     moon = cr3bp_moon_state_km_s()
     deputy = np.array(deputy_state, dtype=float).reshape(6) - moon
     chief = np.array(chief_state, dtype=float).reshape(6) - moon
-    return eci_relative_to_ric_rect(deputy, chief)
+    return eci_relative_to_ric_rect(deputy, chief, numeric_backend=numeric_backend)
 
 
 def _moon_ric_basis_rows(chief_states: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -219,7 +221,9 @@ def _cr3bp_states_to_moon_ric_rect_rows(
     return np.hstack((dr_ric, dv_ric))
 
 
-def _moon_ric_rect_state_to_cr3bp(rel_moon_ric: np.ndarray, chief_state: np.ndarray) -> np.ndarray:
+def _moon_ric_rect_state_to_cr3bp(
+    rel_moon_ric: np.ndarray, chief_state: np.ndarray, *, numeric_backend: str = "rust"
+) -> np.ndarray:
     moon = cr3bp_moon_state_km_s()
     chief_abs = np.array(chief_state, dtype=float).reshape(6)
     chief_moon = chief_abs - moon
@@ -227,8 +231,17 @@ def _moon_ric_rect_state_to_cr3bp(rel_moon_ric: np.ndarray, chief_state: np.ndar
         np.array(rel_moon_ric, dtype=float).reshape(6),
         chief_moon[:3],
         chief_moon[3:],
+        numeric_backend=numeric_backend,
     )
     return deputy_moon + moon
+
+
+def _cr3bp_projection_step_options(step_s: float) -> dict[str, Any]:
+    # Draw-point spacing can reach minutes near perilune. Preserve the cheap
+    # single RK4 step for short gaps, but control error across sparse gaps.
+    if step_s <= CR3BP_TARGET_ORBIT_INTERNAL_STEP_S:
+        return {}
+    return {"integrator": "rkf78", "h_init": step_s, "adaptive_rtol": 1.0e-9, "adaptive_atol": 1.0e-11}
 
 
 def _nonlinear_cr3bp_moon_ric_coast_prediction(
@@ -241,17 +254,19 @@ def _nonlinear_cr3bp_moon_ric_coast_prediction(
 ) -> np.ndarray:
     options = _prediction_backend_options(numeric_backend)
     reference = np.array(target_state, dtype=float).reshape(6)
-    deputy = _moon_ric_rect_state_to_cr3bp(rel0, reference)
+    deputy = _moon_ric_rect_state_to_cr3bp(rel0, reference, **options)
     rows: list[np.ndarray] = []
     current_t = float(current_t_s)
     previous_t = 0.0
     for target_t in np.array(times, dtype=float).reshape(-1):
         step_s = float(target_t - previous_t)
         if step_s > 0.0:
-            deputy = _dashboard_dep("propagate_cr3bp_state", propagate_cr3bp_state)(deputy, step_s, current_t, **options)
-            reference = _dashboard_dep("propagate_cr3bp_state", propagate_cr3bp_state)(reference, step_s, current_t, **options)
+            step_options = _cr3bp_projection_step_options(step_s)
+            propagate = _dashboard_dep("propagate_cr3bp_state", propagate_cr3bp_state)
+            deputy = propagate(deputy, step_s, current_t, **options, **step_options)
+            reference = propagate(reference, step_s, current_t, **options, **step_options)
             current_t += step_s
-        rows.append(_cr3bp_state_to_moon_ric_rect(deputy, reference))
+        rows.append(_cr3bp_state_to_moon_ric_rect(deputy, reference, **options))
         previous_t = float(target_t)
     return np.vstack(rows) if rows else np.empty((0, 6), dtype=float)
 
@@ -266,7 +281,7 @@ def _linearized_cr3bp_moon_ric_coast_prediction(
 ) -> np.ndarray:
     options = _prediction_backend_options(numeric_backend)
     reference = np.array(target_state, dtype=float).reshape(6)
-    deputy0 = _moon_ric_rect_state_to_cr3bp(rel0, reference)
+    deputy0 = _moon_ric_rect_state_to_cr3bp(rel0, reference, **options)
     delta0 = deputy0 - reference
     stm = np.eye(6, dtype=float)
     rows: list[np.ndarray] = []
@@ -275,10 +290,12 @@ def _linearized_cr3bp_moon_ric_coast_prediction(
     for target_t in np.array(times, dtype=float).reshape(-1):
         step_s = float(target_t - previous_t)
         if step_s > 0.0:
-            reference, stm = _dashboard_dep("propagate_cr3bp_reference_stm", propagate_cr3bp_reference_stm)(reference, stm, step_s, current_t, **options)
+            reference, stm = _dashboard_dep("propagate_cr3bp_reference_stm", propagate_cr3bp_reference_stm)(
+                reference, stm, step_s, current_t, **options, **_cr3bp_projection_step_options(step_s)
+            )
             current_t += step_s
         deputy_linear = reference + stm @ delta0
-        rows.append(_cr3bp_state_to_moon_ric_rect(deputy_linear, reference))
+        rows.append(_cr3bp_state_to_moon_ric_rect(deputy_linear, reference, **options))
         previous_t = float(target_t)
     return np.vstack(rows) if rows else np.empty((0, 6), dtype=float)
 
@@ -300,7 +317,9 @@ def _linearized_cr3bp_moon_ric_stm_table(
     for target_t in np.array(times, dtype=float).reshape(-1):
         step_s = float(target_t - previous_t)
         if step_s > 0.0:
-            reference, stm = _dashboard_dep("propagate_cr3bp_reference_stm", propagate_cr3bp_reference_stm)(reference, stm, step_s, current_t, **options)
+            reference, stm = _dashboard_dep("propagate_cr3bp_reference_stm", propagate_cr3bp_reference_stm)(
+                reference, stm, step_s, current_t, **options, **_cr3bp_projection_step_options(step_s)
+            )
             current_t += step_s
         references.append(reference.copy())
         stms.append(stm.copy())
@@ -318,13 +337,14 @@ def _linearized_cr3bp_moon_ric_projection_from_stm_table(
     stms: np.ndarray,
     basis_axes: np.ndarray | None = None,
     basis_omega: np.ndarray | None = None,
+    numeric_backend: str = "rust",
 ) -> np.ndarray:
     reference0 = np.array(target_state, dtype=float).reshape(6)
     reference_rows = np.array(references, dtype=float).reshape(-1, 6)
     stm_rows = np.array(stms, dtype=float).reshape(-1, 6, 6)
     if reference_rows.size == 0 or stm_rows.size == 0:
         return np.empty((0, 6), dtype=float)
-    deputy0 = _moon_ric_rect_state_to_cr3bp(rel0, reference0)
+    deputy0 = _moon_ric_rect_state_to_cr3bp(rel0, reference0, numeric_backend=numeric_backend)
     delta0 = deputy0 - reference0
     deputy_rows = reference_rows + np.einsum("nij,j->ni", stm_rows, delta0)
     return _cr3bp_states_to_moon_ric_rect_rows(

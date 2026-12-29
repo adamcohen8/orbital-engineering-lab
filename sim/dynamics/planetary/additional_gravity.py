@@ -93,7 +93,7 @@ def _earth_gravity(body, selection):
     )
 
 
-def _clock(epoch, body_id="earth", frame_id="PREPARED_CLOCK"):
+def _clock(epoch, body_id="earth", frame_id="PREPARED_CLOCK", *, assumed_tai_minus_utc_s=None):
     return PreparedRotation(
         frame_id,
         body_id,
@@ -105,10 +105,11 @@ def _clock(epoch, body_id="earth", frame_id="PREPARED_CLOCK"):
             "source": "time conversion only",
         },
         epoch,
+        assumed_tai_minus_utc_s=assumed_tai_minus_utc_s,
     )
 
 
-def _earth_frame(selection, gravity, epoch, duration):
+def _earth_frame(selection, gravity, epoch, duration, *, assumed_tai_minus_utc_s=None):
     from sim.dynamics.orbit.accelerations import OrbitContext
     from sim.dynamics.orbit.propagator import OrbitPropagator, spherical_harmonics_plugin
     from sim.dynamics.orbit.rust_force_plan import make_plan
@@ -130,8 +131,15 @@ def _earth_frame(selection, gravity, epoch, duration):
     # Coverage is checked using the same frame preparation used by ordinary Earth ONP.
     callback(0.0, x.tolist())
     callback(float(duration), x.tolist())
+    if assumed_tai_minus_utc_s is not None:
+        from sim.dynamics.orbit.frames import FrameContext
+
+        frame = FrameContext(model="iau76_80_eop", jd_utc_start=epoch, eop_path=receipt.path)
+        if frame.at(0.0).dat_s != assumed_tai_minus_utc_s:
+            raise ValueError("Additional Earth gravity EOP disagrees with assumed TAI-UTC")
     receipt.verify()
-    return _clock(epoch, "earth", selection["frame_id"]), callback, receipt
+    clock = _clock(epoch, "earth", selection["frame_id"], assumed_tai_minus_utc_s=assumed_tai_minus_utc_s)
+    return clock, callback, receipt
 
 
 @dataclass
@@ -182,7 +190,8 @@ def prepare_additional_gravity(cfg):
         )
     s = cfg.simulator
     origin = external_body(s.central_body)
-    clock = _clock(s.initial_jd_utc)
+    assumed = (s.planetary or {}).get("assumed_tai_minus_utc_s")
+    clock = _clock(s.initial_jd_utc, assumed_tai_minus_utc_s=assumed)
     sources, inputs, frames, receipts = [], [], [], []
     for selected in s.additional_gravity["sources"]:
         body = external_body(selected["body_id"])
@@ -193,17 +202,22 @@ def prepare_additional_gravity(cfg):
         )
         frame_config = selected["gravity_frame"]
         if frame_config["model"] == "earth":
-            frame, callback, eop = _earth_frame(frame_config, gravity, s.initial_jd_utc, s.duration_s)
+            frame, callback, eop = _earth_frame(
+                frame_config, gravity, s.initial_jd_utc, s.duration_s, assumed_tai_minus_utc_s=assumed
+            )
             frame_metadata = {
                 "body_id": "earth",
                 "frame_id": frame.frame_id,
                 "model": "iau76_80_eop",
                 "inertial_axes": "J2000",
                 "eop_sha256": eop.sha256,
+                **({"assumed_tai_minus_utc_s": assumed} if assumed is not None else {}),
             }
             receipts.append(eop)
         else:
-            frame = prepare_rotation(body.body_id, frame_config, s.initial_jd_utc, duration_s=s.duration_s)
+            frame = prepare_rotation(
+                body.body_id, frame_config, s.initial_jd_utc, duration_s=s.duration_s, assumed_tai_minus_utc_s=assumed
+            )
             frame.evaluate(s.duration_s)
             callback = None
             frame_metadata = frame.metadata()

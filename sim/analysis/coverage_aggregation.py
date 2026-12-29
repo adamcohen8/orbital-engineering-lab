@@ -123,6 +123,64 @@ def _dense_mask(product: CoverageProduct) -> np.ndarray:
     if intervals.interval_offset.shape != (sparse_cells.size + 1,):
         raise ValueError("Coverage member interval offsets are malformed.")
     mask = np.zeros((sample_count, cell_count), dtype=bool)
+    # For very sparse products, keep writing only covered slices. Otherwise
+    # a single sequential pass over the mask is cheaper than Python dispatch
+    # per interval. Limit that pass to 512 mask bytes per interval.
+    starts = np.asarray(intervals.start_sample_index)
+    if starts.size * 512 >= mask.size and starts.size:
+        stops = np.asarray(intervals.end_sample_index_exclusive)
+        # validate_global_coverage_product guarantees maximal disjoint runs
+        # per cell, so no two transitions can occupy the same sample and cell.
+        # Bound temporary index arrays by blocking on the worst case (one
+        # transition per sample per cell).
+        block_size = max(1, 262_144 // sample_count)
+        for first in range(0, sparse_cells.size, block_size):
+            block = sparse_cells[first : first + block_size]
+            offsets = np.asarray(
+                intervals.interval_offset[first : first + block.size + 1], dtype=np.intp
+            )
+            span = slice(int(offsets[0]), int(offsets[-1]))
+            begin, end = starts[span], stops[span]
+            if np.any(begin < 0) or np.any(begin >= end) or np.any(end > sample_count):
+                raise ValueError("Coverage member contains an invalid sparse interval.")
+            columns = np.repeat(block, np.diff(offsets))
+            mask[begin, columns] = True
+            internal = end < sample_count
+            mask[end[internal], columns[internal]] = True
+        # Prefix XOR turns transitions into the original half-open intervals.
+        for sample in range(1, sample_count):
+            mask[sample] ^= mask[sample - 1]
+        return mask
+
+    # For short sparse visits, scatter just the covered samples. Bound both
+    # interval and sample index vectors, keeping slices for long visits or
+    # very small products where building the vectors costs more.
+    # Keep subclass indexing semantics (e.g. masked scalar errors) intact.
+    if (
+        64 <= starts.size <= 262_144
+        and type(product.times_s) is np.ndarray
+        and type(intervals.cell_index) is np.ndarray
+        and type(intervals.interval_offset) is np.ndarray
+        and type(intervals.start_sample_index) is np.ndarray
+        and type(intervals.end_sample_index_exclusive) is np.ndarray
+    ):
+        stops = np.asarray(intervals.end_sample_index_exclusive)
+        if np.any(starts < 0) or np.any(starts >= stops) or np.any(stops > sample_count):
+            raise ValueError("Coverage member contains an invalid sparse interval.")
+        begin = starts.astype(np.intp, copy=False)
+        lengths = stops.astype(np.intp, copy=False) - begin
+        total = int(lengths.sum())
+        if total <= 262_144:
+            offsets = np.asarray(intervals.interval_offset, dtype=np.intp)
+            columns = np.repeat(sparse_cells, np.diff(offsets))
+            # Translate each interval's range in the packed vector back to
+            # its original half-open sample range without touching any gaps.
+            packed_starts = np.cumsum(lengths) - lengths
+            rows = np.repeat(begin - packed_starts, lengths)
+            rows += np.arange(total, dtype=np.intp)
+            mask[rows, np.repeat(columns, lengths)] = True
+            return mask
+
     for sparse_index, cell in enumerate(sparse_cells):
         begin = int(intervals.interval_offset[sparse_index])
         end = int(intervals.interval_offset[sparse_index + 1])
@@ -332,6 +390,7 @@ def _summary(
     finite_revisit = metrics.max_complete_revisit_gap_s[
         np.isfinite(metrics.max_complete_revisit_gap_s)
     ]
+    times = np.asarray(times, dtype=float)
     duration = float(times[-1] - times[0])
     fraction = covered.astype(float) / cells
     revisit_percentiles = {

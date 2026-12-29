@@ -32,6 +32,8 @@ def _float_value(value: Any, *, field_name: str) -> float:
 
 
 def _float_list(value: Iterable[Any], *, length: int, field_name: str) -> list[float]:
+    if isinstance(value, (str, bytes, bytearray, Mapping)):
+        raise ValueError(f"{field_name} must contain exactly {length} numeric values.")
     out = [
         _float_value(item, field_name=f"{field_name}[{index}]")
         for index, item in enumerate(value)
@@ -538,6 +540,9 @@ class ScenarioBuilder:
         name = str(scenario_name or "").strip()
         if not name:
             raise ValueError("scenario_name must be non-empty.")
+        # Keep references, never cached ids. These are private subtrees of
+        # the current root and expire when their owning containers change.
+        self._catalog_nodes: list[dict[str, Any]] = []
         self._root: dict[str, Any] = {
             "scenario_name": name,
             "scenario_description": str(description or ""),
@@ -563,6 +568,8 @@ class ScenarioBuilder:
         return self
 
     def metadata(self, **values: Any) -> ScenarioBuilder:
+        if "object_imports" in values:
+            self._catalog_nodes = []
         self._root.setdefault("metadata", {}).update(values)
         return self
 
@@ -663,12 +670,17 @@ class ScenarioBuilder:
         if preset:
             entry["preset"] = str(preset)
         self._root.setdefault("objects", {})[oid] = entry
+        self._catalog_nodes = []
         return self
 
     def import_object(self, imported: Any, *, object_id: str | None = None, replace: bool = False, allow_model_change: bool = False) -> ScenarioBuilder:
         """Attach a selected external state through the modular object IO owner."""
-        from sim.data_io.objects.composition import compose_object
-        self._root = compose_object(self._root, imported, object_id=object_id, replace=replace, allow_model_change=allow_model_change)
+        from sim.data_io.objects.composition import _compose_builder_object
+
+        self._root, self._catalog_nodes = _compose_builder_object(
+            self._root, imported, getattr(self, "_catalog_nodes", []), object_id=object_id,
+            replace=replace, allow_model_change=allow_model_change,
+        )
         return self
 
     def target_satellite(self, **kwargs: Any) -> ScenarioBuilder:
@@ -768,7 +780,11 @@ class ScenarioBuilder:
             pointer["class_name"] = str(class_name)
         if function:
             pointer["function"] = str(function)
-        self._object_entry(object_id)["orbit_control"] = pointer
+        # A shallow builder copy may still own the earlier catalog entry.
+        oid = str(object_id or "").strip()
+        entry = self._object_entry(oid)
+        self._catalog_nodes = []
+        self._root["objects"][oid] = {**entry, "orbit_control": pointer}
         return self
 
     def to_dict(self) -> dict[str, Any]:

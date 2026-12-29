@@ -29,8 +29,18 @@ def gravity_metadata(raw):
     headers, masks, temporal = {}, {}, set()
     supplied_context = {}
     header_keys = {"product_type", "modelname", "earth_gravity_constant", "radius", "max_degree", "norm", "tide_system"}
-    for binary in io.BytesIO(raw):
-        parts = binary.decode("utf-8").split()
+    # Match _load_icgem_gfc_model. Everything before the optional
+    # begin_of_head marker is commentary, including example coefficients.
+    # Stream the scan to avoid a second full-sized copy of a gravity model.
+    lines = io.TextIOWrapper(io.BytesIO(raw), encoding="utf-8")
+    for line in lines:
+        fields = line.split(maxsplit=1)
+        if fields and fields[0].lower() == "begin_of_head":
+            break
+    else:
+        lines.seek(0)
+    for line in lines:
+        parts = line.split()
         if not parts:
             continue
         key = parts[0].lower()
@@ -86,6 +96,15 @@ def gravity_metadata(raw):
 
 
 def inspect_bytes(raw: bytes, *, kind: str, format: str, provider: str = "local"):
+    return _inspect_with_weather(raw, kind=kind, format=format, provider=provider)[0]
+
+
+_DEFAULT_INSPECT = inspect_bytes
+
+
+def _inspect_with_weather(raw, *, kind, format, provider):
+    """Keep parsed weather available to the caller without adding rows to receipts."""
+    weather_rows = None
     result = {"inspector_version": INSPECTOR_VERSION, "kind": kind, "format": format,
               "parsed": False, "compatible": False, "reasons": [], "coverage": None}
     try:
@@ -133,6 +152,7 @@ def inspect_bytes(raw: bytes, *, kind: str, format: str, provider: str = "local"
                           quality_counts=dict(Counter(r["F10.7_DATA_TYPE"] for r in rows)),
                           required_history_days=3, supported_consumers=["nrlmsise00", "msis86"],
                           flux_policy="Existing MSIS consumer: previous observed F10.7, current adjusted centered-81-day F10.7")
+            weather_rows = rows
         elif kind == "opaque" and format == "opaque":
             result["reasons"] = ["Stored as opaque bytes; no OEL compatibility has been established"]
         else:
@@ -141,7 +161,7 @@ def inspect_bytes(raw: bytes, *, kind: str, format: str, provider: str = "local"
         # Never echo provider contents/HTML or arbitrary exceptions into agent output.
         result["reasons"] = ["Source failed its declared format/convention checks"]
         result["failure_type"] = type(exc).__name__
-    return result
+    return result, weather_rows
 
 
 def require_compatible(inspection):

@@ -8,6 +8,7 @@ import numpy as np
 MAX_OPERATOR_BURN_DELTA_V_M_S = 5.0
 MIN_OPERATOR_BURN_SPACING_S = 10.0
 OPERATOR_IMPULSE_DURATION_S = 1.0e-3
+DELTA_V_BUDGET_TOLERANCE_M_S = 1.0e-9
 _TIME_RE = re.compile(r"\bT\s*=\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:s|sec|secs|second|seconds)?\b", re.IGNORECASE)
 _COMPONENT_RE = re.compile(
     r"([-+]?(?:\d+(?:\.\d*)?|\.\d+))\s*(?:m\s*/\s*s|mps|m\/s)?\s*([RIC])\b",
@@ -90,7 +91,10 @@ def validate_operator_burn_plan(
                 errors.append(
                     f"Burn {idx}: time must be at least {min_spacing:.0f} seconds after Burn {prev_idx}."
                 )
-    if total_delta_v_budget_m_s is not None and plan.total_delta_v_m_s > float(total_delta_v_budget_m_s) + 1.0e-9:
+    if (
+        total_delta_v_budget_m_s is not None
+        and plan.total_delta_v_m_s > float(total_delta_v_budget_m_s) + DELTA_V_BUDGET_TOLERANCE_M_S
+    ):
         errors.append(f"Plan total delta-v exceeds {float(total_delta_v_budget_m_s):.1f} m/s budget.")
     return tuple(errors)
 

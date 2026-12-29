@@ -170,6 +170,9 @@ def run_controller_bench(
                                     plain_progress(completed_count, total_runs, detail)
                     if parallel_error is not None:
                         raise parallel_error
+            except TimeoutError:
+                # Propagate the campaign deadline before handling startup failures.
+                raise
             except (OSError, PermissionError, NotImplementedError, EOFError, BrokenProcessPool) as exc:
                 parallel_active = False
                 parallel_fallback_reason = format_parallel_fallback_reason(exc)

@@ -1,8 +1,6 @@
-"""Explicit opt-in bindings for the Rust estimation and measurement kernels.
+"""Bindings for the primary Rust estimation and measurement kernels.
 
-The Python estimators own input normalization and policy.  This adapter only
-packs validated NumPy arrays, calls the optional extension, and reconstructs
-arrays with the caller's shapes.  The default backend remains Python.
+The host owns input normalization, solver policy and evidence.
 """
 
 from __future__ import annotations
@@ -21,7 +19,7 @@ def _extension():
     except ImportError as exc:  # pragma: no cover - exercised by install checks
         raise RuntimeError(
             "Rust estimation backend requested but oel_rust_orbit is unavailable; "
-            "install the optional oel_rust_orbit wheel first"
+            "install the compatible oel_rust_orbit wheel first"
         ) from exc
 
 
@@ -53,6 +51,106 @@ def _require(function_name: str):
             "rebuild the wheel with the estimation kernels"
         )
     return function
+
+
+def augmented_trials(state, steps, dt, slots):
+    n = len(state)
+    raw = _require("augmented_trials_bytes")(_f64_bytes(state), _f64_bytes(steps), float(dt), slots)
+    return _f64_from_bytes(raw, (1 + 2 * len(steps), 2, n))
+
+
+def augmented_transition(steps, endpoints):
+    n = len(steps)
+    raw = _require("augmented_transition_bytes")(_f64_bytes(steps), _f64_bytes(endpoints))
+    return _f64_from_bytes(raw, (n, n))
+
+
+def augmented_generator(steps, accelerations, densities, slots):
+    n = len(steps)
+    raw = _require("augmented_generator_bytes")(
+        _f64_bytes(steps), _f64_bytes(accelerations), densities.tolist(), slots
+    )
+    return _f64_from_bytes(raw, (2, n, n))
+
+
+def augmented_accumulate(phi, transition, noise, local_noise, *, sensitivity=None, response=None):
+    """Transport the full STM and either total noise or the three independent RTN channels."""
+    n = len(phi)
+    previous, local = _f64_bytes(transition), b""
+    if sensitivity is not None:
+        previous += _f64_bytes(sensitivity)
+        local = _f64_bytes(response)
+    raw = _require("augmented_accumulate_bytes")(
+        n, _f64_bytes(phi), previous + _f64_bytes(noise), local + _f64_bytes(local_noise)
+    )
+    values = _f64_from_bytes(raw, (len(raw) // 8,))
+    cumulative = values[:n*n].reshape(n, n)
+    if sensitivity is None:
+        return cumulative, values[n*n:].reshape(n, n)
+    end = n*n + 3*n
+    return cumulative, values[n*n:end].reshape(n, 3), values[end:].reshape(3, n, n)
+
+
+def stochastic_integrals(generator, channels, dt_s, forcing=None):
+    """Integrate multiple diffusion channels and optional constant forcing together."""
+    n = len(generator)
+    channels = np.asarray(channels, dtype=float)
+    forcing = np.empty((n, 0)) if forcing is None else np.asarray(forcing, dtype=float)
+    if (np.shape(generator) != (n, n) or channels.ndim != 3 or channels.shape[1:] != (n, n)
+            or forcing.ndim != 2 or forcing.shape[0] != n):
+        raise ValueError("incompatible stochastic integration shapes")
+    raw = _require("estimation_stochastic_integrals_bytes")(
+        n, _f64_bytes(generator), _f64_bytes(channels), _f64_bytes(forcing), float(dt_s)
+    )
+    result = _f64_from_bytes(raw, (channels.size + forcing.size,))
+    return result[:channels.size].reshape(channels.shape), result[channels.size:].reshape(forcing.shape)
+
+
+def rts_rows(states, covariances):
+    """Pack each state immediately before its corresponding covariance."""
+    return np.concatenate((np.asarray(states)[:, None, :], covariances), axis=1)
+
+
+def rts_smooth(filtered, predicted, links, modes, *, lag, normalize, stabilize, singular=None, with_cross=False):
+    """Packed state and covariance histories with a host covariance policy per step."""
+    count, width, n = filtered.shape
+    if (width != n + 1 or predicted.shape != (count - 1, width, n)
+            or links.shape != (count - 1, n, n) or len(modes) != count - 1):
+        raise ValueError("incompatible smoother history shapes")
+
+    def project(raw):
+        return _f64_bytes(stabilize(_f64_from_bytes(raw, (n, n))))
+
+    def on_singular(left, right):
+        if singular is None:
+            raise ValueError("smoothing requires positive-definite predicted covariances")
+        return _f64_bytes(singular(_f64_from_bytes(left, (n, n)), _f64_from_bytes(right, (n, n))))
+
+    if with_cross and getattr(_extension(), "RTS_CROSS_TIME_VERSION", None) != 1:
+        raise RuntimeError("rebuild the orbit wheel with RTS cross-time covariance support")
+    raw = _require("estimation_rts_bytes")(
+        n, _f64_bytes(filtered), _f64_bytes(predicted), _f64_bytes(links), bytes(modes),
+        count - 1 if lag is None else min(lag, count - 1), normalize, project, on_singular,
+        **({"with_cross": True} if with_cross else {}),
+    )
+    if with_cross:
+        values = _f64_from_bytes(raw, (filtered.size + links.size,))
+        result = values[:filtered.size].reshape(filtered.shape)
+        return result[:, 0], result[:, 1:], values[filtered.size:].reshape(links.shape)
+    result = _f64_from_bytes(raw, filtered.shape)
+    return result[:, 0], result[:, 1:]
+
+
+def multi_arc_covariance(initial, transitions, contributions, *, with_cross):
+    """Transport a validated matrix chain and optional cross-time blocks in one call."""
+    n = len(initial)
+    count = len(transitions) + 1
+    raw = _require("estimation_multi_arc_bytes")(
+        n, _f64_bytes(initial), _f64_bytes(transitions), _f64_bytes(contributions), bool(with_cross)
+    )
+    rows = 2 + (count if with_cross else 0)
+    result = _f64_from_bytes(raw, (rows, count, n, n))
+    return result[0], result[1], result[2:] if with_cross else None
 
 
 def try_two_body_observation_states(
@@ -323,6 +421,34 @@ def measurement_whiten_variable_rows(
 
     if len(residual_blocks) != len(factor_blocks):
         raise ValueError("residual_blocks and factor_blocks must have the same length")
+    # Joint designs pass transposed columns and repeated references to one
+    # lower factor. Detect that identity before NumPy materializes the stack.
+    # Keep irregular inputs and older wheels on the existing path.
+    if (
+        type(residual_blocks) is np.ndarray
+        and residual_blocks.ndim == 2
+        and residual_blocks.dtype == np.float64
+        and type(factor_blocks) is list
+        and len(factor_blocks) > 1
+    ):
+        rows, dimension = residual_blocks.shape
+        lower = factor_blocks[0]
+        if (
+            dimension > 0
+            and type(lower) is np.ndarray
+            and lower.dtype == np.float64
+            and lower.shape == (dimension, dimension)
+            and all(block is lower for block in factor_blocks)
+            and np.isfinite(residual_blocks).all()
+            and np.isfinite(lower).all()
+        ):
+            shared = getattr(_extension(), "measurement_whiten_shared_columns_bytes", None)
+            if shared is not None:
+                # Group independent right-hand sides contiguously for Rust,
+                # then restore the original block-major order and storage.
+                raw = shared(_f64_bytes(residual_blocks.T), _f64_bytes(lower), rows, dimension)
+                result = np.frombuffer(raw, dtype="<f8").reshape(dimension, rows)
+                return result.T.flatten().reshape(-1)
     uniform = _uniform_whitening_blocks(residual_blocks, factor_blocks)
     if uniform is not None:
         residual_values, factor_values, dimensions = uniform

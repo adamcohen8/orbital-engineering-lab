@@ -52,6 +52,51 @@ def test_cislunar_actual_dashboard_forecasts(mode, active):
     np.testing.assert_allclose(b[:, 3:], a[:, 3:], rtol=0.0, atol=1e-11)
 
 
+@pytest.mark.parametrize("mode", ("linearized", "nonlinear"))
+@pytest.mark.parametrize("backend", ("python", "rust"))
+def test_perilune_preview_agrees_with_dense_sampling(backend, mode):
+    d = dashboard(backend, mode)
+    # Southern NRHO seed phased by 843600 s, shortly before perilune.
+    d.reference_state_eci = np.array([
+        379608.4481997245, -2920.6322094942757, 2433.944809801568,
+        -0.05274749185723359, 1.4145676270082297, 0.6882166065999208,
+    ])
+    d.cr3bp_active_prediction_horizon_s = None
+    rel = np.array([-3.0, 4.0, 0.5, 0.0, 0.0, 2e-6])
+    sparse = d._coast_prediction_from_cached("chaser", rel, active_burn=True)
+    # Compare the same six-hour model against uniform 45 s RK4 sampling.
+    dense = d._coast_prediction_from(rel, cr3bp_dt_s=45.0, max_draw_points=481)
+    assert sparse.shape == (60, 6)
+    assert dense.shape == (481, 6)
+    np.testing.assert_allclose(sparse[-1, :3], dense[-1, :3], rtol=0.0, atol=1e-4)
+    np.testing.assert_allclose(sparse[-1, 3:], dense[-1, 3:], rtol=0.0, atol=1e-8)
+
+
+@pytest.mark.parametrize("backend", ("python", "rust"))
+def test_cislunar_release_restores_full_coast_forecast(backend):
+    d = dashboard(backend)
+    rel = np.array([-3.0, 4.0, 0.5, 0.0, 0.0, 2e-6])
+    active = d._coast_prediction_from_cached("chaser", rel, active_burn=True)
+    coast = d._coast_prediction_from_cached("chaser", rel, active_burn=False)
+    assert active.shape == (60, 6)
+    assert coast.shape == (120, 6)
+    np.testing.assert_array_equal(coast, d._coast_prediction_from(rel))
+
+
+@pytest.mark.parametrize("backend", ("python", "rust"))
+def test_elliptic_release_discards_live_burn_seed(backend):
+    d = dashboard(backend)
+    d.coast_prediction_model = "tschauner_hempel"
+    d.reference_state_eci = np.array([9000.0, 0.0, 0.0, 0.0, 6.0, 0.0])
+    d.coast_prediction_horizon_s = 600.0
+    rel = np.array([-3.0, 4.0, 0.5, 0.0, 0.0, 2e-6])
+    burn = rel.copy()
+    burn[4] += 1e-5
+    d._coast_prediction_from_cached("chaser", burn, active_burn=True)
+    coast = d._coast_prediction_from_cached("chaser", rel, active_burn=False)
+    np.testing.assert_array_equal(coast, d._coast_prediction_from(rel))
+
+
 @pytest.mark.parametrize("backend", ("python", "rust"))
 def test_native_cache_reuse_and_invalidation(backend):
     d = dashboard(backend)
@@ -79,7 +124,7 @@ def test_native_cache_reuse_and_invalidation(backend):
 def test_elliptic_forecast_schedule(func, times):
     chief = np.array([7000.0, 2000.0, 0.0, -2.0, 7.8, 0.2])
     rel = np.array([1.0, 2.0, 3.0, 0.001, -0.002, 0.0001])
-    left = func(rel, times, chief)
+    left = func(rel, times, chief, numeric_backend="python")
     right = func(rel, times, chief, numeric_backend="rust")
     assert left.shape == right.shape == (len(times), 6)
     np.testing.assert_allclose(right, left, rtol=1e-12, atol=1e-11)

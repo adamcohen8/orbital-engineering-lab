@@ -37,6 +37,8 @@ def _prepare(dynamics, truth, elapsed, env, native):
 
     prop = dynamics.orbit_propagator
     codes = [_CODES[plugin] for plugin in prop.plugins]
+    step = dynamics._effective_substep(dynamics.orbit_substep_s, elapsed)
+    widths = dynamics._substep_sequence(elapsed, step)
     if all(code in (6, 7, 8) for code in codes):
         key = (float(dynamics.mu_km3_s2), tuple(codes))
         cached = getattr(prop, "_rust_forecast_zonal_context", None)
@@ -48,6 +50,16 @@ def _prepare(dynamics, truth, elapsed, env, native):
         def stage(_time, _state):
             return [1., 0., 0., 0., 1., 0., 0., 0., 1.] + [0.] * 10
     else:
+        if len(widths) > 1 and ("sun_ephemeris_time_s" in env or "moon_ephemeris_time_s" in env):
+            # The batch ABI accumulates widths from one start. Use the ordinary
+            # step owner when the sampled ephemeris needs corrected stage clocks.
+            from sim.dynamics.model import _orbit_substep_schedule
+
+            clock = float(truth.t_s)
+            for start, width in _orbit_substep_schedule(clock, elapsed, widths):
+                if start != clock:
+                    return None
+                clock += width
         local_env = dict(env)
         if dynamics.drag_area_m2 is not None and "drag_area_m2" not in local_env:
             local_env["drag_area_m2"] = float(dynamics.drag_area_m2)
@@ -59,8 +71,8 @@ def _prepare(dynamics, truth, elapsed, env, native):
         if native_force_plan_codes(prop, local_env) is None:
             return None
         if 1 in codes:
-            from sim.dynamics.orbit.propagator import spherical_harmonics_plugin
-            if local_env.get("_compiled_spherical_harmonics_terms") is None:
+            from sim.dynamics.orbit.propagator import _current_harmonic_table, spherical_harmonics_plugin
+            if _current_harmonic_table(local_env) is None:
                 spherical_harmonics_plugin(truth.t_s, x, local_env, orbit_context)
             terms = local_env.get("_compiled_spherical_harmonics_terms")
             if (terms is None or not terms.all_normalized
@@ -69,8 +81,6 @@ def _prepare(dynamics, truth, elapsed, env, native):
         _, _, _, dims, _, stage, context = make_plan(prop, x, truth.t_s, local_env, orbit_context)
         if context is None or (1 in codes and dims[0] > native_harmonic_degree_limit()):
             return None
-    step = dynamics._effective_substep(dynamics.orbit_substep_s, elapsed)
-    widths = dynamics._substep_sequence(elapsed, step)
     return context, stage, np.r_[truth.position_eci_km, truth.velocity_eci_km_s].tolist(), float(truth.t_s), widths
 
 

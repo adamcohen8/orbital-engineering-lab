@@ -370,6 +370,38 @@ pub fn relative_mpc_cost_batch(
     Ok(costs)
 }
 
+/// Integrate J * dω/dt = motor - dry - viscous * ω for a held motor torque.
+/// At a stop the dry torque changes sign or balances the motor at rest.
+/// This prevents friction alone from accelerating a rotor through zero.
+#[cfg(feature = "python")]
+fn wheel_speed_after_drag(
+    mut speed: f64,
+    motor: f64,
+    dry: f64,
+    viscous: f64,
+    inertia: f64,
+    mut dt: f64,
+) -> f64 {
+    let mut drive = motor - dry;
+    if dry != 0.0 && speed * drive < 0.0 {
+        let stop = if viscous == 0.0 {
+            -inertia * speed / drive
+        } else {
+            (-viscous * speed / drive).ln_1p() / viscous * inertia
+        };
+        if stop <= dt {
+            dt -= stop;
+            speed = 0.0;
+            drive = motor - motor.clamp(-dry.abs(), dry.abs());
+        }
+    }
+    if viscous == 0.0 {
+        return speed + dt * (drive / inertia);
+    }
+    let exponent = -viscous * dt / inertia;
+    speed * exponent.exp() - drive * (exponent.exp_m1() / viscous)
+}
+
 /// Validate the packed reaction-wheel boundary before entering the detached
 /// native loop.  Keep this separate from the PyO3 adapter so the invariants
 /// are unit-testable without importing Python or relying on an installed
@@ -883,7 +915,7 @@ mod python {
         )
         .map_err(PyValueError::new_err)?;
         let output = py.detach(|| {
-            let alpha = if dt_s <= 0.0 || torque_tau_s <= 0.0 {
+            let alpha = if torque_tau_s <= 0.0 {
                 1.0
             } else {
                 (dt_s / torque_tau_s).clamp(0.0, 1.0)
@@ -894,22 +926,18 @@ mod python {
             let mut realized = vec![0.0; wheels];
             for i in 0..wheels {
                 let cmd = command[i].clamp(-maximum_torque[i], maximum_torque[i]);
-                let lagged = if dt_s <= 0.0 || torque_tau_s <= 0.0 {
+                let lagged = if torque_tau_s <= 0.0 {
                     cmd
                 } else {
                     old_motor[i] + alpha * (cmd - old_motor[i])
                 };
                 motor[i] = lagged.clamp(-maximum_torque[i], maximum_torque[i]);
-                let sign = if omega[i] > 0.0 {
-                    1.0
-                } else if omega[i] < 0.0 {
-                    -1.0
-                } else if omega[i].is_nan() {
-                    f64::NAN
+                let dry = if omega[i] == 0.0 {
+                    motor[i].clamp(-coulomb[i], coulomb[i])
                 } else {
-                    0.0
+                    coulomb[i].copysign(omega[i])
                 };
-                let friction = viscous[i] * omega[i] + coulomb[i] * sign;
+                let friction = viscous[i] * omega[i] + dry;
                 let mut net = motor[i] - friction;
                 let old_momentum = inertia[i] * omega[i];
                 if (old_momentum >= maximum_momentum[i] && net > 0.0)
@@ -926,8 +954,12 @@ mod python {
                     net = 0.0;
                     motor[i] = friction;
                 }
-                next_omega[i] = (omega[i] + dt_s * (net / inertia[i]))
-                    .clamp(-maximum_speed[i], maximum_speed[i]);
+                let speed = if net == 0.0 || dt_s == 0.0 {
+                    omega[i]
+                } else {
+                    wheel_speed_after_drag(omega[i], motor[i], dry, viscous[i], inertia[i], dt_s)
+                };
+                next_omega[i] = speed.clamp(-maximum_speed[i], maximum_speed[i]);
                 momentum[i] =
                     (inertia[i] * next_omega[i]).clamp(-maximum_momentum[i], maximum_momentum[i]);
                 next_omega[i] = momentum[i] / inertia[i];

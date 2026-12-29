@@ -7,7 +7,9 @@ import pytest
 
 from sim.orbital_calculator import (
     circular_orbit_from_altitude,
+    classical_coe_to_rv,
     mission_recovery_from_intrack_impulse,
+    phasing_drift_from_altitude_change,
     repeat_ground_track_approximation,
     rocket_equation_mass_ratio,
     rv_to_robust_elements,
@@ -22,6 +24,14 @@ def _circular_state() -> tuple[float, float, float, float, float, float]:
 
 @pytest.mark.parametrize("value", [True, False, np.bool_(True), np.bool_(False)])
 def test_public_orbital_calculators_reject_boolean_numeric_inputs(value: object) -> None:
+    with pytest.raises(ValueError):
+        rv_to_robust_elements(7000.0, value, 0.0, 0.0, 7.5, 0.0)
+    with pytest.raises(ValueError):
+        classical_coe_to_rv(7000.0, 0.05, 40.0, 10.0, 20.0, value)
+    with pytest.raises(ValueError):
+        phasing_drift_from_altitude_change(400.0, value)
+    with pytest.raises(ValueError):
+        mission_recovery_from_intrack_impulse(400.0, value, 100.0, 220.0)
     with pytest.raises(ValueError):
         circular_orbit_from_altitude(value)
     with pytest.raises(ValueError):

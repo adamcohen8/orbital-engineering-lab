@@ -1,0 +1,45 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OEL · Docking instructor</title>
+<style>
+body{margin:0 auto;background:#09131e;color:#ecf5ff;max-width:830px;padding:5vw;font:16px system-ui}
+header,section,footer{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px}
+header,footer{color:#82d9c2;font:13px monospace;letter-spacing:1px}
+h1{font-size:clamp(28px,6vw,52px);margin:18px 0}
+#phase{text-transform:capitalize}svg{display:block;width:100%;background:#101f2d;border:1px solid #294257;border-radius:14px}
+text{font:16px monospace;fill:#b5cde1}section{margin:24px 0;color:#b5cde1}b{display:block;color:#fff;font:24px monospace;margin-top:5px}
+</style>
+<header>OEL / DOCKING INSTRUCTOR <span id="link">connecting</span></header>
+<h1 id="phase">Waiting for the owner</h1>
+<svg viewBox="0 0 660 320" aria-label="Side view of the docking approach">
+<defs><pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><path d="M28 0H0V28" stroke="#20394b" fill="none"/></pattern></defs>
+<rect width="100%" height="100%" fill="url(#grid)"/>
+<path d="M36 160H624" stroke="#7296b0" stroke-dasharray="4 6"/>
+<path d="M42 104H167L210 132H260V188H210L167 216H42Z" fill="#4676ac"/>
+<path d="M42 104V216M163 104V216M233 132V188" stroke="#90c9ff" stroke-width="6"/>
+<path d="M260 126V194" stroke="#86ebce" stroke-width="7"/>
+<g id="probe" visibility="hidden">
+<path d="M0 -19H37L70 -45H196L225 -26V26L196 45H70L37 19H0Z" fill="#ed9857"/>
+<path d="M12 -20V20M77 -45V45M184 -45V45" stroke="#ffce93" stroke-width="6"/>
+<text x="104" y="-66">CHASER</text></g>
+<text x="48" y="246">TARGET</text><text x="48" y="42">+Z →</text>
+</svg>
+<section><div>Time<b id="clock">—</b></div><div>Relative X<b id="x">—</b></div><div>Relative Z<b id="z">—</b></div><div>Tick<b id="tick">—</b></div></section>
+<footer>READ ONLY · ILLUSTRATIVE GEOMETRY <span>20 Hz OWNER</span></footer>
+<script type="module">
+/*SDK*/
+const key = location.hash.slice(1);
+history.replaceState(null, "", "/");
+const el = id => document.getElementById(id);
+const stop = observe(key, frame => {
+  const [x,,z] = frame.m;
+  el("phase").textContent = frame.phase;
+  el("clock").textContent = (Number(frame.time_ns)/1e9).toFixed(2)+" s";
+  el("tick").textContent = frame.tick;
+  el("x").textContent = (x*1000).toFixed(2)+" mm";
+  el("z").textContent = z.toFixed(4)+" m";
+  el("probe").setAttribute("transform","translate("+(260+(z-1)*440)+" "+(160-x*440)+")");
+  el("probe").setAttribute("visibility","visible");
+}, state => { el("link").textContent = state; });
+addEventListener("pagehide",stop);
+</script></html>

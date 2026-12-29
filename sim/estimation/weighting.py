@@ -4,7 +4,6 @@ from collections.abc import Mapping, Sequence
 from typing import Any
 
 import numpy as np
-from scipy.linalg import solve_triangular
 
 from sim.estimation.covariance import validate_covariance
 
@@ -44,8 +43,11 @@ def validate_covariance_block(
         if np.any(diagonal <= 0.0):
             raise ValueError(f"{field_name} must be positive definite for whitening.")
         scales = np.sqrt(diagonal)
-        normalized = symmetric / np.outer(scales, scales)
-        if float(np.min(np.linalg.eigvalsh(normalized))) <= 0.0:
+        with np.errstate(over="ignore", under="ignore"):
+            normalized = symmetric / np.outer(scales, scales)
+        # Finite entries can imply an overflowing correlation. Keep infinities
+        # out of LAPACK and require an explicitly positive spectrum.
+        if not np.isfinite(normalized).all() or not np.all(np.linalg.eigvalsh(normalized) > 0.0):
             raise ValueError(f"{field_name} must be positive definite for whitening.")
     return symmetric
 
@@ -104,14 +106,23 @@ def whiten_residual_with_factor(
     matrix = np.asarray(factor, dtype=float)
     if matrix.shape != (vector.size, vector.size):
         raise ValueError(f"{field_name} factor must have shape {(vector.size, vector.size)}.")
-    return solve_triangular(matrix, vector, lower=True, check_finite=True)
+    from scipy.linalg import solve_triangular
+
+    result = solve_triangular(matrix, vector, lower=True, check_finite=True)
+    if not np.isfinite(result).all():
+        raise ValueError("whitened residuals must contain only finite values")
+    return result
 
 
 def covariance_from_sigmas(sigmas: Sequence[float] | np.ndarray) -> np.ndarray:
     values = np.asarray(sigmas, dtype=float).reshape(-1)
     if not np.all(np.isfinite(values)) or np.any(values <= 0.0):
         raise ValueError("sigma values must be finite and positive.")
-    return np.diag(values * values)
+    with np.errstate(over="ignore", under="ignore"):
+        variances = values * values
+    if not np.all(np.isfinite(variances)) or np.any(variances <= 0.0):
+        raise ValueError("sigma values must yield finite and positive variances.")
+    return np.diag(variances)
 
 
 def observation_covariance(
@@ -185,13 +196,36 @@ def _tracking_noise(row):
     return row["covariance"]
 
 
+def _plain_tracking_inputs(*inputs):
+    """Rule selectors must stay fixed through row access and covariance coercion."""
+    pending = list(inputs)
+    seen = set()
+    while pending:
+        value = pending.pop()
+        kind = type(value)
+        if value is None or kind is str or kind is float or kind is int or kind is bool:
+            continue
+        if kind is not dict and kind is not list and kind is not tuple:
+            return False
+        if id(value) in seen:
+            continue
+        seen.add(id(value))
+        if kind is dict:
+            if any(type(key) is not str for key in value):
+                return False
+            pending.extend(value.values())
+        else:
+            pending.extend(value)
+    return True
+
+
 def prepare_tracking_groups(groups, editing, fit_stop):
     """Subset joint blocks by principal indices and scale both covariance axes."""
     from scipy.linalg import block_diag
 
     from sim.estimation.ground_systematics import elevation_weighted_covariance, tracking_elevation_policy
     from sim.estimation.measurement_evidence import components
-    from sim.estimation.partitioning import tracking_decision, tracking_rules
+    from sim.estimation.partitioning import _index_tracking_rules, tracking_decision, tracking_rules
 
     if not isinstance(editing, dict) or set(editing) - {"rules", "elevation", "withhold_station"}:
         raise ValueError("Unknown tracking editing policy")
@@ -201,6 +235,9 @@ def prepare_tracking_groups(groups, editing, fit_stop):
         raise ValueError("Expected station to withhold")
     rules = tracking_rules(editing.get("rules", []))
     model = tracking_elevation_policy(editing["elevation"]) if "elevation" in editing else {}
+    if (len(rules) >= 16 and np.geterrcall() is None
+            and _plain_tracking_inputs(groups, editing, fit_stop, rules, model)):
+        rules = _index_tracking_rules(rules)
     selected, side, ledger = [], [], {}
     for group in groups:
         rows = group["epoch_rows"]

@@ -26,7 +26,9 @@ from sim.analysis.mission_scheduling import (
     MissionSchedulingError,
     MissionSchedulingProblem,
     MissionSchedulingResult,
+    _integer,
     _parse_json_bytes,
+    _sequence,
     solve_mission_schedule,
     verify_mission_scheduling_artifacts,
     write_mission_scheduling_artifacts,
@@ -256,6 +258,9 @@ class MissionSchedulingSourcePlan:
             },
             "source plan",
         )
+        assets = _sequence(value.get("assets", ()), "assets")
+        collections = _sequence(value.get("collection_sources", ()), "collection_sources")
+        links = _sequence(value.get("link_sources", ()), "link_sources")
         return cls(
             schema_version=str(
                 value.get("schema_version", MISSION_SCHEDULING_SOURCE_PLAN_SCHEMA)
@@ -264,13 +269,13 @@ class MissionSchedulingSourcePlan:
             epoch_jd_utc=value.get("epoch_jd_utc", float("nan")),
             horizon_start_s=value.get("horizon_start_s", float("nan")),
             horizon_end_s=value.get("horizon_end_s", float("nan")),
-            assets=tuple(AssetScheduleConstraints.from_mapping(item) for item in value.get("assets", ())),
+            assets=tuple(AssetScheduleConstraints.from_mapping(item) for item in assets),
             collection_sources=tuple(
                 CollectionEvidenceSource.from_mapping(item)
-                for item in value.get("collection_sources", ())
+                for item in collections
             ),
             link_sources=tuple(
-                LinkEvidenceSource.from_mapping(item) for item in value.get("link_sources", ())
+                LinkEvidenceSource.from_mapping(item) for item in links
             ),
             orbit_history_semantic_sha256=value.get("orbit_history_semantic_sha256"),
             require_observation_delivery_by_horizon=value.get(
@@ -319,20 +324,16 @@ class MissionSchedulingSourcePlan:
                     f"Link source {source.source_id!r} requires explicit pointing_unit_eci because asset "
                     f"{source.asset_id!r} enables slew constraints."
                 )
-        if isinstance(self.maximum_candidates, bool) or int(self.maximum_candidates) != self.maximum_candidates:
-            raise MissionSchedulingError("maximum_candidates must be an integer.")
-        if not 1 <= int(self.maximum_candidates) <= MAX_PUBLIC_MISSION_OPPORTUNITIES:
+        maximum = _integer(self.maximum_candidates, "maximum_candidates")
+        if not 1 <= maximum <= MAX_PUBLIC_MISSION_OPPORTUNITIES:
             raise MissionSchedulingError(
                 f"maximum_candidates must lie within [1, {MAX_PUBLIC_MISSION_OPPORTUNITIES}]."
             )
-        object.__setattr__(self, "maximum_candidates", int(self.maximum_candidates))
-        if (
-            isinstance(self.minimum_selected_observations, bool)
-            or int(self.minimum_selected_observations) != self.minimum_selected_observations
-            or int(self.minimum_selected_observations) < 0
-        ):
+        object.__setattr__(self, "maximum_candidates", maximum)
+        minimum = _integer(self.minimum_selected_observations, "minimum_selected_observations")
+        if minimum < 0:
             raise MissionSchedulingError("minimum_selected_observations must be a nonnegative integer.")
-        object.__setattr__(self, "minimum_selected_observations", int(self.minimum_selected_observations))
+        object.__setattr__(self, "minimum_selected_observations", minimum)
 
     def to_dict(self) -> dict[str, Any]:
         value = asdict(self)

@@ -27,6 +27,8 @@ from typing import Any, Protocol, runtime_checkable
 import numpy as np
 from scipy import sparse
 
+from sim.numeric_backend import normalize_numeric_backend
+
 from .batch_least_squares import BatchLeastSquaresResult, solve_batch_least_squares
 from .cartesian_od import ODLayout
 from .covariance import validate_covariance
@@ -180,25 +182,70 @@ class JointStateLayout:
         if set(transitions) != set(self.spacecraft):
             raise ValueError("supply one transition for every spacecraft block")
         n = self.dimension
-        matrix = sparse.lil_matrix((n, n), dtype=float)
-        for object_id in self.spacecraft:
+        # Subclasses may override block positions or strides. Retain virtual
+        # slice lookups and LIL assignment semantics for custom layouts.
+        custom = None if type(self) is JointStateLayout else sparse.lil_matrix((n, n), dtype=float)
+
+        # Standard blocks contribute disjoint coordinates. Collect six-element
+        # columns once instead of revalidating the layout and assigning
+        # through SciPy's sparse slice machinery for every sensitivity.
+        shared_start = 6 * len(self.spacecraft)
+        shared_columns = {name: shared_start + i for i, name in enumerate(self.shared)}
+        row_starts: list[int] = []
+        columns: list[int] = []
+        values: list[np.ndarray] = []
+        for i, object_id in enumerate(self.spacecraft):
             row = transitions[object_id]
             phi = np.asarray(getattr(row, "transition", getattr(row, "stm", None)), dtype=float)
-            if phi.shape != (6, 6) or not np.all(np.isfinite(phi)):
+            if phi.shape != (6, 6) or not np.isfinite(phi).all():
                 raise ValueError("spacecraft transition must be a finite 6x6 matrix")
-            sl = self.state_block(object_id)
-            matrix[sl, sl] = phi
+            start = 6 * i
+            if custom is None:
+                row_starts.extend([start] * 6)
+                columns.extend(range(start, start + 6))
+                values.extend(phi.T.copy())
+            else:
+                sl = self.state_block(object_id)
+                custom[sl, sl] = phi
             partials = getattr(row, "parameter_sensitivities", getattr(row, "partials", {})) or {}
+            # An adapter's items() may repeat a key. Validate each entry in order
+            # and replace its previous column, since CSR would sum duplicates.
+            assigned = {} if custom is None and type(partials) is not dict else None
+            known_names = shared_columns if custom is None and assigned is None else self.shared
             for name, value in partials.items():
-                if name not in self.shared:
+                if name not in known_names:
                     raise ValueError(f"transition returned unknown shared parameter {name!r}")
                 column = np.asarray(value, dtype=float).reshape(-1)
-                if column.size != 6 or not np.all(np.isfinite(column)):
+                if column.size != 6 or not np.isfinite(column).all():
                     raise ValueError("shared parameter sensitivity must contain six finite values")
-                matrix[sl, self.shared_block(name)] = column[:, None]
-        for name in self.shared:
-            matrix[self.shared_block(name), self.shared_block(name)] = 1.0
-        return matrix.tocsr()
+                if custom is None:
+                    if assigned is None:
+                        index = shared_columns[name]
+                    else:
+                        index = shared_start + self.shared.index(name)
+                        if index in assigned:
+                            values[assigned[index]] = column.copy()
+                            continue
+                        assigned[index] = len(values)
+                    row_starts.append(start)
+                    columns.append(index)
+                    values.append(column.copy())
+                else:
+                    custom[sl, self.shared_block(name)] = column[:, None]
+        if custom is not None:
+            for name in self.shared:
+                custom[self.shared_block(name), self.shared_block(name)] = 1.0
+            return custom.tocsr()
+
+        # As with LIL slice assignments, omit both signs of zero. Shared
+        # parameters contribute a sparse identity, even without sensitivities.
+        blocks = np.asarray(values)
+        block, offset = np.nonzero(blocks)
+        shared = np.arange(shared_start, n)
+        rows = np.concatenate((np.asarray(row_starts)[block] + offset, shared))
+        cols = np.concatenate((np.asarray(columns)[block], shared))
+        data = np.concatenate((blocks[block, offset], np.ones(len(shared))))
+        return sparse.csr_matrix((data, (rows, cols)), shape=(n, n))
 
     def sparse_transition(self, transitions: Mapping[str, Any]) -> sparse.csr_matrix:
         return self.transition(transitions)
@@ -606,7 +653,15 @@ def _measurement_call(
     result = _call_with_optional_kwargs(
         fn, np.asarray(state, dtype=float), float(observation.epoch_s), observation, layout=layout, context=context
     )
-    return _coerce_measurement_prediction(result, len(state))
+    prediction = _coerce_measurement_prediction(result, len(state))
+    # Check every row before stacking, including finite differences and sigma points.
+    if not prediction.valid:
+        raise ValueError(
+            f"measurement {observation.measurement_id or observation.epoch_s} is not valid for the supplied trajectory"
+        )
+    if prediction.value.size != observation.value.size:
+        raise ValueError("measurement prediction dimension does not match observation")
+    return prediction
 
 
 def _measurement_value(
@@ -807,10 +862,12 @@ class JointEstimate:
 
 
 def batch_estimate(
-    problem: JointODProblem, *, max_nfev: int = 40, robust_loss: str = "linear", rank_rtol: float = 0.0
+    problem: JointODProblem, *, max_nfev: int = 40, robust_loss: str = "linear", rank_rtol: float = 0.0,
+    numeric_backend: str = "rust",
 ) -> JointEstimate:
     """Fit one complete multi-spacecraft arc with full covariance weighting."""
 
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
     x0 = problem.initial_state
     p0 = problem.initial_covariance
     if np.min(np.linalg.eigvalsh(p0)) <= 0.0:
@@ -831,14 +888,14 @@ def batch_estimate(
                 prediction = _measurement_call(
                     problem.measurement_model, predicted_state, row, layout=problem.layout, context=problem.context
                 )
-                if not prediction.valid:
-                    raise ValueError(
-                        f"measurement {row.measurement_id or row.epoch_s} is not valid for the supplied trajectory"
-                    )
-                if prediction.value.size != row.value.size:
-                    raise ValueError("measurement prediction dimension does not match observation")
                 raw.append(prediction.value - row.value)
-            pieces.append(whiten_residual_with_factor(np.concatenate(raw), factor, field_name="observation covariance"))
+            values = np.concatenate(raw)
+            if backend == "rust":
+                from sim.rust_joint_backend import whiten_joint_blocks
+
+                pieces.append(whiten_joint_blocks([values], [factor]))
+            else:
+                pieces.append(whiten_residual_with_factor(values, factor, field_name="observation covariance"))
         return np.concatenate(pieces)
 
     result = solve_batch_least_squares(
@@ -857,7 +914,12 @@ def batch_estimate(
         raise ValueError(f"batch estimator did not produce a finite covariance: {result.message}")
     diagnostics = dict(result.diagnostics)
     diagnostics.update(
-        {"estimator": "batch", "observation_count": len(problem.observations), "success": result.success}
+        {
+            "estimator": "batch",
+            "observation_count": len(problem.observations),
+            "success": result.success,
+            "numeric_backend": backend,
+        }
     )
     return JointEstimate(
         result.x_native, covariance, problem.frame, problem.layout, result.data_covariance_native, diagnostics, result
@@ -920,10 +982,16 @@ class FilterResult:
 
 
 def _sigma_points(
-    state: np.ndarray, covariance: np.ndarray, alpha: float, beta: float, kappa: float
+    state: np.ndarray, covariance: np.ndarray, alpha: float, beta: float, kappa: float,
+    *, numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     x = np.asarray(state, dtype=float).reshape(-1)
     p = _symmetrize_psd(covariance, x.size, name="filter covariance")
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
+    if backend == "rust":
+        from sim.rust_joint_backend import ukf_sigma_points
+
+        return ukf_sigma_points(x, p, alpha=alpha, beta=beta, kappa=kappa)
     n = x.size
     lam = alpha * alpha * (n + kappa) - n
     scale = n + lam
@@ -956,7 +1024,16 @@ def _joseph_update(
     innovation: np.ndarray,
     jacobian: np.ndarray,
     measurement_covariance: np.ndarray,
+    *, numeric_backend: str = "rust",
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
+    if backend == "rust":
+        from sim.rust_joint_backend import ekf_update_innovation
+
+        updated, posterior, _innovation, innovation_covariance, _nis = ekf_update_innovation(
+            state, covariance, innovation, jacobian, measurement_covariance
+        )
+        return updated, _symmetrize_psd(posterior, len(state), name="posterior covariance"), innovation_covariance
     s = jacobian @ covariance @ jacobian.T + measurement_covariance
     cross = covariance @ jacobian.T
     gain = _solve_gain(cross, s)
@@ -977,8 +1054,13 @@ def filter_estimate(
     ukf_kappa: float = 0.0,
     smooth: bool = True,
     break_on_events: bool = False,
+    smoothing_backend: str = "rust",
+    numeric_backend: str = "rust",
 ) -> FilterResult:
-    """Run a joint EKF or UKF and an optional fixed-interval RTS smoother."""
+    """Run a joint EKF or UKF with independently selectable forward and RTS backends."""
+
+    backend = normalize_numeric_backend(smoothing_backend, field_name="smoothing_backend")
+    forward_backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
 
     mode = str(estimator).strip().lower()
     if mode not in {"ekf", "ukf"}:
@@ -1030,20 +1112,57 @@ def filter_estimate(
                 innovation,
                 jacobian,
                 measurement_covariance,
+                numeric_backend=forward_backend,
             )
         else:
-            sigma, weights_mean, weights_cov = _sigma_points(x, p, ukf_alpha, ukf_beta, ukf_kappa)
+            sigma, weights_mean, weights_cov = _sigma_points(
+                x, p, ukf_alpha, ukf_beta, ukf_kappa, numeric_backend=forward_backend
+            )
             predicted_sigma = np.array(
                 [_joint_step(problem, point, previous_epoch, row.epoch_s).state for point in sigma]
             )
-            predicted = np.sum(weights_mean[:, None] * predicted_sigma, axis=0)
+            from sim.estimation.orbit_ukf import _recombine_sigma_points, _symmetric_sigma_points
+
+            predicted, predicted_covariance = _recombine_sigma_points(
+                predicted_sigma, weights_mean, weights_cov, step.process_noise, numeric_backend=forward_backend,
+            )
             offsets = predicted_sigma - predicted
-            predicted_covariance = step.process_noise.copy()
             cross = np.zeros_like(p)
             for index in range(len(sigma)):
-                predicted_covariance += weights_cov[index] * np.outer(offsets[index], offsets[index])
                 cross += weights_cov[index] * np.outer(sigma[index] - x, offsets[index])
             predicted_covariance = _symmetrize_psd(predicted_covariance, len(x), name="predicted covariance")
+            # The independent increment contributes to the current sensor
+            # distribution, but not the previous/current lag covariance above.
+            if np.any(step.process_noise):
+                # Keep the displacements before adding the mean. Rounding the
+                # absolute sigma points can erase a small unobserved increment.
+                offsets, weights_mean, weights_cov = _sigma_points(
+                    np.zeros_like(predicted), predicted_covariance, ukf_alpha, ukf_beta, ukf_kappa,
+                    numeric_backend=forward_backend,
+                )
+                if forward_backend == "rust":
+                    # Native points follow the center in interleaved positive/negative pairs.
+                    predicted_sigma = _symmetric_sigma_points(predicted, offsets[1::2])
+                else:
+                    # Native-unit eigenvectors can lose a small correlated
+                    # variance. Retry in correlation coordinates only when
+                    # the redraw fails to preserve the supplied moments.
+                    scales = np.sqrt(np.diag(predicted_covariance))
+                    scales[scales == 0.0] = 1.0
+                    units = np.outer(scales, scales)
+                    represented = (offsets.T * weights_cov) @ offsets
+                    if np.any(np.abs(represented - predicted_covariance) > 1.0e-10 * units):
+                        offsets, weights_mean, weights_cov = _sigma_points(
+                            np.zeros_like(predicted), predicted_covariance / units,
+                            ukf_alpha, ukf_beta, ukf_kappa, numeric_backend=forward_backend,
+                        )
+                        offsets *= scales
+                    # Eigensolver roundoff cannot excite a deterministic axis.
+                    offsets[:, np.diag(predicted_covariance) == 0.0] = 0.0
+                    # Keep the Python callback order (all positive, then
+                    # all negative) with the native symmetric rounding rule.
+                    paired = _symmetric_sigma_points(predicted, offsets[1:len(x) + 1])
+                    predicted_sigma = np.vstack((paired[:1], paired[1::2], paired[2::2]))
             measurement_sigma = np.array(
                 [
                     np.concatenate(
@@ -1061,21 +1180,26 @@ def filter_estimate(
                     for point in predicted_sigma
                 ]
             )
-            predicted_measurement = np.sum(weights_mean[:, None] * measurement_sigma, axis=0)
+            predicted_measurement, innovation_covariance = _recombine_sigma_points(
+                measurement_sigma, weights_mean, weights_cov, measurement_covariance,
+                numeric_backend=forward_backend,
+            )
             measurement_offsets = measurement_sigma - predicted_measurement
-            innovation_covariance = measurement_covariance.copy()
             state_measurement_cross = np.zeros((len(x), predicted_measurement.size), dtype=float)
             for index in range(len(sigma)):
-                innovation_covariance += weights_cov[index] * np.outer(
-                    measurement_offsets[index], measurement_offsets[index]
-                )
                 state_measurement_cross += weights_cov[index] * np.outer(offsets[index], measurement_offsets[index])
             gain = _solve_gain(state_measurement_cross, innovation_covariance)
             innovation = np.concatenate([grouped_row.value for grouped_row in rows]) - predicted_measurement
             updated = predicted + gain @ innovation
-            posterior = _symmetrize_psd(
-                predicted_covariance - gain @ innovation_covariance @ gain.T, len(x), name="posterior covariance"
+            # Recombine corrected deviations and independent sensor noise.
+            # Subtracting K S K.T from the prior loses precise observations
+            # when their variance is below the prior's floating-point spacing.
+            _, posterior = _recombine_sigma_points(
+                offsets - measurement_offsets @ gain.T,
+                weights_mean, weights_cov, gain @ measurement_covariance @ gain.T,
+                numeric_backend=forward_backend,
             )
+            posterior = _symmetrize_psd(posterior, len(x), name="posterior covariance")
         boundaries = tuple(step.event_boundaries)
         records.append(
             FilterRecord(
@@ -1099,7 +1223,21 @@ def filter_estimate(
     filtered_covariances = [record.filtered_covariance.copy() for record in records]
     smoothed_states = filtered_states.copy()
     smoothed_covariances = filtered_covariances.copy()
-    if smooth and len(records) > 1:
+    if smooth and len(records) > 1 and backend == "rust":
+        from sim.rust_estimation_backend import rts_rows, rts_smooth
+
+        # Both forward filters save the actual cross covariance. UKF must
+        # retain the sigma-point cross term instead of rebuilding an EKF STM.
+        following = records[1:]
+        smoothed_states, smoothed_covariances = rts_smooth(
+            rts_rows(filtered_states, filtered_covariances),
+            rts_rows([r.predicted_state for r in following], [r.predicted_covariance for r in following]),
+            np.stack([r.cross_covariance_from_previous for r in following]),
+            [0 if r.smoothing_boundary else 2 for r in following], lag=None, normalize=False,
+            stabilize=lambda p: _symmetrize_psd(p, len(x), name="smoothed covariance"),
+            singular=_solve_gain,
+        )
+    elif smooth and len(records) > 1:
         for index in range(len(records) - 2, -1, -1):
             next_record = records[index + 1]
             if (
@@ -1375,6 +1513,8 @@ def multi_arc_filter_estimate(
     estimator: str = "ekf",
     smooth: bool = True,
     break_on_events: bool = False,
+    smoothing_backend: str = "rust",
+    numeric_backend: str = "rust",
 ) -> MultiArcFilterResult:
     """Run chronological filters independently on each declared arc.
 
@@ -1387,6 +1527,7 @@ def multi_arc_filter_estimate(
     arc_values = tuple(arcs)
     if not arc_values:
         raise ValueError("at least one arc is required")
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
     object_layout = _coerce_layout(layout)
     arc_ids = tuple(arc.arc_id for arc in arc_values)
     if len(set(arc_ids)) != len(arc_ids):
@@ -1415,7 +1556,14 @@ def multi_arc_filter_estimate(
             measurement_model=measurement_model,
             frame=frame,
         )
-        result = filter_estimate(problem, estimator=estimator, smooth=smooth, break_on_events=break_on_events)
+        result = filter_estimate(
+            problem,
+            estimator=estimator,
+            smooth=smooth,
+            break_on_events=break_on_events,
+            smoothing_backend=smoothing_backend,
+            numeric_backend=backend,
+        )
         results[arc.arc_id] = result
         state_blocks.append(result.filtered_state)
         sl = slice(arc_index * object_layout.dimension, (arc_index + 1) * object_layout.dimension)
@@ -1426,7 +1574,12 @@ def multi_arc_filter_estimate(
         multi_layout,
         np.concatenate(state_blocks),
         covariance,
-        {"estimator": str(estimator).strip().lower(), "continuity": "not_estimated", "arc_count": len(arc_values)},
+        {
+            "estimator": str(estimator).strip().lower(),
+            "continuity": "not_estimated",
+            "arc_count": len(arc_values),
+            "numeric_backend": backend,
+        },
     )
 
 
@@ -1439,6 +1592,7 @@ def multi_arc_batch_estimate(
     layout: JointStateLayout | ODLayout,
     continuity_covariance: np.ndarray | None = None,
     max_nfev: int = 40,
+    numeric_backend: str = "rust",
 ) -> MultiArcEstimate:
     """Estimate independent arc starts with optional continuity constraints.
 
@@ -1450,6 +1604,7 @@ def multi_arc_batch_estimate(
     arc_values = tuple(arcs)
     if not arc_values:
         raise ValueError("at least one arc is required")
+    backend = normalize_numeric_backend(numeric_backend, field_name="numeric_backend")
     object_layout = _coerce_layout(layout)
     dimension = object_layout.dimension
     if any(len(arc.initial_state) != dimension for arc in arc_values):
@@ -1501,20 +1656,32 @@ def multi_arc_batch_estimate(
                 else _adapter_step(arc.dynamics, local, arc.start_epoch_s, row.epoch_s).state
             )
             prediction = _measurement_call(measurement_model, local_state, row, layout=object_layout, context=None)
-            pieces.append(
-                whiten_residual_with_factor(prediction.value - row.value, factor, field_name="observation covariance")
-            )
+            values = prediction.value - row.value
+            if backend == "rust":
+                from sim.rust_joint_backend import whiten_joint_blocks
+
+                pieces.append(whiten_joint_blocks([values], [factor]))
+            else:
+                pieces.append(
+                    whiten_residual_with_factor(values, factor, field_name="observation covariance")
+                )
         if continuity_factor is not None:
             ordered = sorted(arc_values, key=lambda arc: arc.start_epoch_s)
             for left, right in zip(ordered, ordered[1:]):
                 left_start = state[arc_layout.block(left.arc_id)]
                 left_end = _adapter_step(left.dynamics, left_start, left.start_epoch_s, left.end_epoch_s).state
                 right_start = state[arc_layout.block(right.arc_id)]
-                pieces.append(
-                    whiten_residual_with_factor(
-                        left_end - right_start, continuity_factor, field_name="continuity covariance"
+                values = left_end - right_start
+                if backend == "rust":
+                    from sim.rust_joint_backend import whiten_joint_blocks
+
+                    pieces.append(whiten_joint_blocks([values], [continuity_factor]))
+                else:
+                    pieces.append(
+                        whiten_residual_with_factor(
+                            values, continuity_factor, field_name="continuity covariance"
+                        )
                     )
-                )
         return np.concatenate(pieces) if pieces else np.empty(0)
 
     result = solve_batch_least_squares(
@@ -1531,7 +1698,12 @@ def multi_arc_batch_estimate(
         result.x_native,
         result.covariance_native,
         arc_layout,
-        {"estimator": "multi_arc_batch", "arc_count": len(arc_values), "observation_count": len(observations)},
+        {
+            "estimator": "multi_arc_batch",
+            "arc_count": len(arc_values),
+            "observation_count": len(observations),
+            "numeric_backend": backend,
+        },
         result,
     )
 

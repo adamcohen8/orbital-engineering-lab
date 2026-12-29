@@ -455,7 +455,7 @@ def _diag6(value: np.ndarray, field_name: str) -> np.ndarray:
 
 
 def _normalize_numeric_backend(value: str) -> str:
-    normalized = normalize_numeric_backend("python" if value is None else value, error_message="numeric_backend must be 'python' or 'rust'.")
+    normalized = normalize_numeric_backend(value, error_message="numeric_backend must be 'python' or 'rust'.")
     return normalized
 
 
@@ -492,11 +492,13 @@ def _measurement_covariance(value: np.ndarray, dimension: int) -> np.ndarray:
         raise ValueError(f"meas_noise_covariance must be a finite {dimension}x{dimension} matrix.")
     if not np.allclose(covariance, covariance.T, rtol=1.0e-10, atol=1.0e-14):
         raise ValueError("meas_noise_covariance must be symmetric.")
-    symmetric = 0.5 * (covariance + covariance.T)
+    # Check symmetry in normalized coordinates before averaging away
+    # discrepancies that are large relative to the velocity variances.
     try:
-        return validate_covariance(symmetric, dimension, name="meas_noise_covariance")
+        validate_covariance(covariance, dimension, name="meas_noise_covariance")
     except ValueError as exc:
-        raise ValueError("meas_noise_covariance must be positive semidefinite.") from exc
+        raise ValueError("meas_noise_covariance must be symmetric positive semidefinite.") from exc
+    return 0.5 * (covariance + covariance.T)
 
 
 def _normalize_measurement_origin(value: str) -> str:

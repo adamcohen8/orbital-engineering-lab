@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import ulp
 from typing import Any
 
 import numpy as np
@@ -91,6 +92,12 @@ def coe_to_rv_eci(
     return q_pf_to_eci @ r_pf, q_pf_to_eci @ v_pf
 
 
+def _escape_energy_roundoff(gravity_term: float) -> float:
+    # At escape the kinetic and gravity terms cancel. Norms and squaring
+    # can leave a few ULPs of either sign even for an exact parabola.
+    return 8.0 * ulp(gravity_term)
+
+
 def rv_to_coe_eci(
     r_eci_km: np.ndarray,
     v_eci_km_s: np.ndarray,
@@ -124,8 +131,9 @@ def rv_to_coe_eci(
     equatorial = n_norm <= 1e-12 * h_norm
     e_vec = (np.cross(v, h) / mu) - (r / r_norm)
     ecc = norm3(e_vec)
-    energy = 0.5 * v_norm * v_norm - mu / r_norm
-    if abs(energy) <= 1e-15:
+    gravity_term = mu / r_norm
+    energy = 0.5 * v_norm * v_norm - gravity_term
+    if abs(energy) <= max(1e-15, _escape_energy_roundoff(gravity_term)):
         raise ValueError("Parabolic COEs are not supported.")
     a_km = float(-mu / (2.0 * energy))
     if a_km <= 0.0 or ecc >= 1.0:
@@ -200,17 +208,52 @@ def coes_mapping_to_rv_eci(
     )
 
 
+def _projected_anomaly_deg(
+    coes: dict[str, Any],
+    position_eci_km: np.ndarray,
+    *,
+    mu_km3_s2: float = EARTH_MU_KM3_S2,
+) -> float | None:
+    """Measure position in the target's perifocal plane, unless normal to it."""
+    r0, v0 = coes_mapping_to_rv_eci(coes, true_anomaly_deg=0.0, mu_km3_s2=mu_km3_s2)
+    direction = position_eci_km / np.linalg.norm(position_eci_km)
+    x = direction @ (r0 / np.linalg.norm(r0))
+    y = direction @ (v0 / np.linalg.norm(v0))
+    if np.hypot(x, y) <= 1e-12:
+        return None
+    return float(np.degrees(np.arctan2(y, x)))
+
+
 def coes_target_state_at_current_true_anomaly(
     target_coes: dict[str, Any],
     current_state_eci_6: np.ndarray,
     *,
     mu_km3_s2: float = EARTH_MU_KM3_S2,
+    phase_convention: str = "projected_circular",
 ) -> np.ndarray:
+    """Match true anomaly, projecting the position direction for circular orbits.
+
+    For historical controller replay only, true_anomaly_v1 copies the
+    scalar angle even when a circular orbit has an arbitrary periapsis.
+    """
+    if phase_convention not in ("projected_circular", "true_anomaly_v1"):
+        raise ValueError("unsupported stationkeeping phase_convention")
     x = np.array(current_state_eci_6, dtype=float).reshape(6)
     current_coes = rv_to_coe_eci(x[:3], x[3:6], mu_km3_s2=mu_km3_s2)
+    target = dict(target_coes or {})
+    anomaly_deg = current_coes.true_anomaly_deg
+    if phase_convention == "projected_circular" and (
+        current_coes.ecc <= 1e-10 or float(target.get("ecc", target.get("e", 0.0))) <= 1e-10
+    ):
+        # A circular orbit has no unique periapsis. Match the physical
+        # direction instead of transferring an angle between arbitrary
+        # origins. Retain the conventional phase if the projection vanishes.
+        projected = _projected_anomaly_deg(target, x[:3], mu_km3_s2=mu_km3_s2)
+        if projected is not None:
+            anomaly_deg = projected
     r_tgt, v_tgt = coes_mapping_to_rv_eci(
-        target_coes,
-        true_anomaly_deg=current_coes.true_anomaly_deg,
+        target,
+        true_anomaly_deg=anomaly_deg,
         mu_km3_s2=mu_km3_s2,
     )
     return np.hstack((r_tgt, v_tgt))

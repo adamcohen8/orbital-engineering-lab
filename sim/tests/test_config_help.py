@@ -27,6 +27,19 @@ def test_config_help_fuzzy_matches_ephemeris_typo():
     assert "spice" in text
 
 
+def test_shadow_help_example_matches_scenario_contract():
+    import yaml
+
+    from sim.config.scenario.simulator import _normalize_dynamics_section, _normalize_environment_section
+
+    entry = find_config_help("srp eclipse")[0][1]
+    simulator = yaml.safe_load(entry.example)["simulator"]
+    assert _normalize_dynamics_section(simulator["dynamics"])["orbit"]["srp"] is True
+    assert entry.path == "simulator.environment.srp_shadow_model"
+    assert _normalize_environment_section(simulator["environment"])["srp_shadow_model"] == "conical"
+    assert "conical_ellipsoid" in {option.value for option in entry.resolved_options()}
+
+
 def test_config_help_lists_dynamic_plot_topics():
     text = format_config_help("plot preset")
 
@@ -243,3 +256,97 @@ def test_config_help_context_handles_placeholder_and_list_paths():
         mc_text = format_config_help("variation mode", config_data=data)
         assert "monte_carlo.variations[0].mode: choice" in mc_text
         assert "monte_carlo.variations[1].mode: uniform" in mc_text
+
+
+def test_exact_stock_display_selects_only_the_top_entry():
+    from sim.config import help as catalog
+
+    query = "  PLOT--style "
+    ranked = find_config_help(query, limit=5, scope="public")
+    assert len(ranked) > 1
+    assert catalog._display_matches(query, "public") == ranked[:1]
+
+
+def test_context_help_honors_replaced_lookup(monkeypatch):
+    from sim.config import help as catalog
+
+    calls = []
+
+    def restrict(query, *, limit, scope):
+        calls.append((query, limit, scope))
+        return []
+
+    monkeypatch.setattr(catalog, "find_config_help", restrict)
+    assert format_config_help("central body", scope="public").startswith("No config help match")
+    assert calls == [("central body", 5, "public")]
+
+
+def test_context_help_uses_replaced_scorer(monkeypatch):
+    from sim.config import help as catalog
+
+    monkeypatch.setattr(catalog, "_score", lambda query, entry: 0.0)
+    assert format_config_help("central body").startswith("No config help match")
+
+
+def test_context_help_keeps_custom_aliases_lazy_and_unhashed(monkeypatch):
+    from sim.config import help as catalog
+
+    class Alias(str):
+        __hash__ = None
+
+    entry = catalog.ConfigHelpEntry("first", "Title", "Description", aliases=(Alias("label"), None))
+    monkeypatch.setattr(catalog, "CONFIG_HELP_ENTRIES", (entry,))
+    for query in ("first", "label"):
+        assert find_config_help(query) == [(1.0, entry)]
+        assert "Field: first" in format_config_help(query)
+
+
+def test_context_help_does_not_cache_alias_subclass_normalization(monkeypatch):
+    from sim.config import help as catalog
+
+    class MutableAlias(str):
+        label = "initial"
+
+        def lower(self):
+            return self.label
+
+    alias = MutableAlias("alias")
+    entry = catalog.ConfigHelpEntry("first", "Title", "Description", aliases=(alias,))
+    monkeypatch.setattr(catalog, "CONFIG_HELP_ENTRIES", (entry,))
+    assert find_config_help("initial") == [(1.0, entry)]
+    alias.label = "changed"
+    assert find_config_help("changed") == [(1.0, entry)]
+
+
+def test_exact_context_help_respects_scope_and_stable_ties(monkeypatch):
+    from sim.config import help as catalog
+
+    def entry(path, visibility="public"):
+        return catalog.ConfigHelpEntry(
+            path, "Shared Name", "Description", aliases=("shared.alias",), visibility=visibility
+        )
+
+    hidden, first, second = entry("hidden", "pro"), entry("first"), entry("second")
+    monkeypatch.setattr(catalog, "CONFIG_HELP_ENTRIES", (hidden, first, second))
+    assert find_config_help("shared alias", scope="public") == [(1.0, first), (1.0, second)]
+
+    data = {"first": "current", "second": "other"}
+    for query in ("first", "Shared NAME", "  Shared--Alias "):
+        rendered = format_config_help(query, scope="public", config_data=data)
+        assert "Field: first" in rendered
+        assert "first: current" in rendered
+        assert "Other possible matches" not in rendered
+    assert "Field: hidden" in format_config_help("shared alias", scope="all")
+    monkeypatch.setattr(catalog, "CONFIG_HELP_ENTRIES", (second, first))
+    assert "Field: second" in format_config_help("shared alias", scope="public")
+
+
+def test_context_help_fuzzy_fallback_preserves_ranked_alternatives(monkeypatch):
+    from sim.config import help as catalog
+
+    entries = tuple(catalog.ConfigHelpEntry(key, key, "Description") for key in ("orbit aa", "orbit ab", "orbit ac"))
+    monkeypatch.setattr(catalog, "CONFIG_HELP_ENTRIES", entries)
+    assert format_config_help("orbit ax").endswith(
+        "Other possible matches:\n  - orbit ab (orbit ab)\n  - orbit ac (orbit ac)"
+    )
+    assert format_config_help("...").startswith("No config help match")

@@ -7,7 +7,7 @@ import numpy as np
 from sim.core.interfaces import SensorModel
 from sim.core.models import Measurement, StateTruth
 from sim.sensors.access import _cadence_due
-from sim.utils.quaternion import normalize_quaternion
+from sim.utils.quaternion import normalize_quaternion, quaternion_multiply
 
 
 @dataclass
@@ -53,9 +53,11 @@ class JointStateSensor(SensorModel):
         pos = truth.position_eci_km + self.rng.normal(0.0, self.pos_sigma_km, size=3)
         vel = truth.velocity_eci_km_s + self.rng.normal(0.0, self.vel_sigma_km_s, size=3)
 
-        q = np.array(truth.attitude_quat_bn, dtype=float, copy=True)
-        q[1:] += self.rng.normal(0.0, self.quat_sigma, size=3)
-        q = normalize_quaternion(q)
+        # Preserve the identity-attitude noise scale and RNG sequence.
+        # Apply the same body-frame error even at a half turn or sign flip.
+        noise = self.rng.normal(0.0, self.quat_sigma, size=3)
+        delta = np.array([1.0, *noise])
+        q = normalize_quaternion(quaternion_multiply(truth.attitude_quat_bn, delta))
 
         w = truth.angular_rate_body_rad_s + self.rng.normal(0.0, self.omega_sigma_rad_s, size=3)
 

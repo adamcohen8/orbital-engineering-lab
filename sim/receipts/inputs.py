@@ -16,7 +16,7 @@ import math
 import os
 import re
 import shutil
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
@@ -208,7 +208,8 @@ class _Capture:
         self.base = _checked_base(base)
         self.policy = policy
         self.path_base = _policy_input_base(self.base, policy)
-        self.records: list[_Record] = []
+        self.records: dict[str, _Record] = {}
+        self._next_suffix: dict[str, int] = {}
         self.by_source: dict[Path, _Record] = {}
         self.by_inline: dict[str, _Record] = {}
         self.logical_sources: dict[str, Path] = {}
@@ -228,16 +229,19 @@ class _Capture:
 
     def allocate_id(self, preferred: str, source: Path | None = None) -> str:
         cleaned = _portable_id(preferred)
-        used = {record.identifier for record in self.records}
+        used = self.records
         if cleaned not in used:
             return cleaned
         if source is not None:
             candidate = f"{cleaned}-{_source_token(source)}"
             if candidate not in used:
                 return candidate
-        index = 2
+        # Records only accumulate during capture. Earlier suffixes remain
+        # occupied, but another preferred ID may have taken the next one.
+        index = self._next_suffix.get(cleaned, 2)
         while f"{cleaned}-{index}" in used:
             index += 1
+        self._next_suffix[cleaned] = index + 1
         return f"{cleaned}-{index}"
 
     def allocate_logical(
@@ -302,7 +306,7 @@ class _Capture:
             roles=[role],
             files=files,
         )
-        self.records.append(record)
+        self.records[record.identifier] = record
         self.by_source[source] = record
         self.file_count += len(files) if is_directory else 1
         if self.file_count > _MAX_FILES:
@@ -419,7 +423,8 @@ class _Capture:
     def add_inline(self, value: Any, *, role: str, format_hint: str | None = None) -> _Record:
         plain = _plain(value)
         encoded = _canonical_json_bytes(plain)
-        key = hashlib.sha256(encoded).hexdigest() + ":" + role
+        digest = hashlib.sha256(encoded).hexdigest()
+        key = digest + ":" + role
         if key in self.by_inline:
             record = self.by_inline[key]
             _add_role(record, role)
@@ -431,13 +436,13 @@ class _Capture:
             logical_path=None,
             kind="inline",
             format=format_hint or "typed",
-            sha256=hashlib.sha256(encoded).hexdigest(),
+            sha256=digest,
             bytes=len(encoded),
             roles=[role],
             inline=plain,
             has_inline=True,
         )
-        self.records.append(record)
+        self.records[record.identifier] = record
         self.by_inline[key] = record
         if record.bytes > _INLINE_LIMIT:
             self.add_reason(f"{role}: inline value exceeds {_INLINE_LIMIT} bytes; export it as a declared file")
@@ -526,7 +531,7 @@ def capture(
     context.scan_value(source, root=context.path_base, location="study")
     context.finish()
     portable = _rewrite_study(source, context=context, root=context.path_base, location="study")
-    manifest = _manifest(context.records, portable)
+    manifest = _manifest(context.records.values(), portable)
     return portable, manifest, list(context.reasons)
 
 
@@ -621,7 +626,7 @@ def relocate(
     return rewrite(result, "study")
 
 
-def _manifest(records: list[_Record], portable: dict[str, Any]) -> dict[str, Any]:
+def _manifest(records: Iterable[_Record], portable: dict[str, Any]) -> dict[str, Any]:
     ordered = sorted(records, key=lambda record: record.identifier)
     entries = {record.identifier: record.as_manifest() for record in ordered}
     return {
@@ -631,7 +636,7 @@ def _manifest(records: list[_Record], portable: dict[str, Any]) -> dict[str, Any
         "study_sha256": _digest(portable),
         "entry_count": len(entries),
         "entries": entries,
-        "inputs": [entries[key] for key in sorted(entries)],
+        "inputs": list(entries.values()),
     }
 
 
@@ -746,7 +751,7 @@ def _find_source_for_logical(
     source.pop("receipt", None)
     context.scan_value(source, root=context.path_base, location="study")
     context.finish()
-    for record in context.records:
+    for record in context.records.values():
         if record.logical_path == logical and record.source is not None:
             return record.source
     return None

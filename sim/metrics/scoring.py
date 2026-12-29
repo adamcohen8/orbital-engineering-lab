@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from sim.core.models import SimLog
+from sim.metrics.engagement import _pair_metrics
 
 
 @dataclass(frozen=True)
@@ -19,23 +20,7 @@ class ScoreSummary:
 def compute_scores(log: SimLog) -> ScoreSummary:
     object_ids = sorted(log.truth_by_object.keys())
 
-    min_sep = np.inf
-    for i, oid_i in enumerate(object_ids):
-        ri = log.truth_by_object[oid_i][:, :3]
-        for oid_j in object_ids[i + 1 :]:
-            rj = log.truth_by_object[oid_j][:, :3]
-            # Termination and per-object diagnostics can leave histories with
-            # different lengths.  Compare only the aligned prefix rather than
-            # failing the entire score on a partial series.
-            n = min(ri.shape[0], rj.shape[0])
-            if n == 0:
-                continue
-            dist = np.linalg.norm(ri[:n] - rj[:n], axis=1)
-            finite_dist = dist[np.isfinite(dist)]
-            if finite_dist.size:
-                min_sep = min(min_sep, float(np.min(finite_dist)))
-    if np.isinf(min_sep):
-        min_sep = 0.0
+    min_sep, _ = _pair_metrics(log, object_ids)
 
     overruns = {}
     mean_runtime = {}

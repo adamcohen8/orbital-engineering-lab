@@ -18,6 +18,9 @@ class SingleRunHistoryStore:
 
     def __init__(self, engine: _SingleRunEngine) -> None:
         self.engine = engine
+        # Ledger identity, committed length and the corresponding dedup keys.
+        # Entries are valid only while the owner appends detached records.
+        self.resource_keys: dict[str, tuple[list, int, set[tuple]]] = {}
 
     def ensure_belief_width(self, aid: str, width: int) -> None:
         engine = self.engine
@@ -84,8 +87,14 @@ class SingleRunHistoryStore:
             and 0 <= start_i
             and start_i + count_i <= arr.shape[0]
         ):
-            retained = arr[start_i : start_i + count_i, ...].copy()
-            arr[:count_i, ...] = retained
+            # Move toward lower addresses in one contiguous 1-D view.
+            # NumPy can assign overlapping 1-D slices directly, whereas a
+            # multidimensional assignment can allocate a retained-size copy.
+            flat = arr.ravel()
+            row_size = arr.size // arr.shape[0]
+            first = start_i * row_size
+            size = count_i * row_size
+            flat[:size] = flat[first : first + size]
             arr[count_i:, ...] = fill
             return arr
         retained = arr[start_i : start_i + count_i, ...].copy()
@@ -117,6 +126,18 @@ class SingleRunHistoryStore:
                 retained.append(row)
         return retained
 
+    def retire_live_history(self, time_ns: int) -> None:
+        """Retire consumed packets each interval, independent of array capacity."""
+        engine = self.engine
+        if engine.docking_stepper is not None:
+            # The event log is a separate absolute cursor used for rejoin.
+            del engine.docking_stepper.samples[:-1]
+        # Parallel object executors own append-only evidence offsets.
+        if engine.object_execution_plan.get("selected_backend") == "serial":
+            for agent in engine.agents.values():
+                if agent.flight_software_runtime is not None:
+                    agent.flight_software_runtime.retire_live_history(time_ns)
+
     def compact_if_needed(self, *, keep_latest: int | None = None) -> None:
         engine = self.engine
         if engine.history_mode != "dynamic" or engine.current_index < engine.n - 1:
@@ -132,6 +153,8 @@ class SingleRunHistoryStore:
             engine.ground_segment.ground.retain_from(retained_start_time_s)
         for aid, rows in getattr(engine, "resource_hist", {}).items():
             engine.resource_hist[aid] = [row for row in rows if row["time_s"] >= retained_start_time_s]
+        # Drop keys and references to discarded prefixes before replacing ledgers.
+        self.resource_keys.clear()
         for field, records in getattr(engine, "resource_records", {}).items():
             engine.resource_records[field] = [
                 row for row in records if float(row["time_s"]) >= retained_start_time_s - 1.0e-9
@@ -199,7 +222,12 @@ class SingleRunHistoryStore:
         # The config estimate cannot see belief columns added during execution.
         allocated_bytes = engine.history_memory_estimate.array_bytes * grow_to // engine.n
         if allocated_bytes > next_estimate.array_bytes:
-            next_estimate = replace(next_estimate, array_bytes=allocated_bytes, estimated_peak_bytes=2 * allocated_bytes)
+            extra_bytes = allocated_bytes - next_estimate.array_bytes
+            next_estimate = replace(
+                next_estimate,
+                array_bytes=allocated_bytes,
+                estimated_peak_bytes=next_estimate.estimated_peak_bytes + 2 * extra_bytes,
+            )
         enforce_history_memory_budget(next_estimate)
 
         grown = {}

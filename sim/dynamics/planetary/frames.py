@@ -13,6 +13,15 @@ import numpy as np
 from .resources import read_json, require_time_coverage
 
 
+def _initial_tt_seconds(epoch_jd_utc: float, dat: int) -> float:
+    return (epoch_jd_utc - 2451545.0) * 86400.0 + dat + 32.184
+
+
+def _planetary_tai_seconds(initial_tt_s: float, elapsed_s: float) -> float:
+    """Convert J2000 TT to the handoff clock measured from 1970 TAI."""
+    return (2451545.0 - 2440587.5) * 86400 + initial_tt_s - 32.184 + elapsed_s
+
+
 @dataclass(frozen=True)
 class PreparedRotation:
     frame_id: str
@@ -56,7 +65,7 @@ class PreparedRotation:
         object.__setattr__(
             self,
             "initial_tt_s",
-            (epoch_jd_utc - 2451545.0) * 86400.0 + dat + 32.184,
+            _initial_tt_seconds(epoch_jd_utc, dat),
         )
 
     def native_input(self):

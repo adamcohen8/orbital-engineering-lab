@@ -284,7 +284,7 @@ def inspect_native_build(candidate: FlightSoftwareCandidate) -> dict:
 
 
 def validate_native(candidate: FlightSoftwareCandidate, *, trusted_plugins: bool = False) -> tuple[list, dict]:
-    from .candidate import load_simulation_yaml
+    from .candidate import load_simulation_yaml, serial_smoke_execution
 
     issues = []
     checks = {
@@ -299,7 +299,7 @@ def validate_native(candidate: FlightSoftwareCandidate, *, trusted_plugins: bool
         cfg = load_simulation_yaml(candidate.verification.smoke_case)
         if cfg.analysis.enabled or cfg.monte_carlo.enabled:
             raise ValueError("Native smoke must use one deterministic serial scenario.")
-        if str(getattr(cfg.simulator, "object_execution_policy", "serial")) not in {"serial", "configured"}:
+        if not serial_smoke_execution(cfg.simulator.execution):
             raise ValueError("Native smoke must use deterministic serial stepping.")
         raw = yaml.safe_load(candidate.verification.smoke_case.read_text())
         sections = [obj.get("flight_software", {}) for obj in raw["objects"].values() if obj.get("enabled", True)]
@@ -579,6 +579,12 @@ def build_candidate(
             pointer_digest = sha256_output(pointer)
         else:
             pointer_digest = sha256_file(pointer)
+        # The pointer carries its own pre-publication identity. The separate
+        # build receipt must describe the candidate after pointer publication.
+        published = load_candidate(manifest, workspace_root=workspace_root)
+        if _content_pointer_candidate_identity(published) != _content_pointer_candidate_identity(candidate):
+            raise PermissionError("Native candidate changed during build publication.")
+        receipt["candidate"] = published.identity()
         receipt["artifacts"].append(
             {
                 "artifact_id": "native_build_pointer",

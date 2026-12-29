@@ -7,6 +7,8 @@ import numpy as np
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2, MOON_MU_KM3_S2
 from sim.dynamics.orbit.integrators import AdaptiveStepInfo, integrate_adaptive, rk4_step_state
 
+# Match the primary-distance clamp in rust/oel-orbit/src/cr3bp.rs.
+_PRIMARY_DISTANCE_FLOOR_ND = 1.0e-12
 EARTH_MOON_DISTANCE_KM = 384400.0
 EARTH_MOON_MU = MOON_MU_KM3_S2 / (EARTH_MU_KM3_S2 + MOON_MU_KM3_S2)
 EARTH_MOON_MEAN_MOTION_RAD_S = float(np.sqrt((EARTH_MU_KM3_S2 + MOON_MU_KM3_S2) / (EARTH_MOON_DISTANCE_KM**3)))
@@ -373,8 +375,8 @@ def cr3bp_derivative_nondimensional(state_nd: np.ndarray, *, mu: float = EARTH_M
     mu1 = 1.0 - mu2
     r1 = float(np.sqrt((x + mu2) ** 2 + y * y + z * z))
     r2 = float(np.sqrt((x - mu1) ** 2 + y * y + z * z))
-    r1 = max(r1, 1.0e-12)
-    r2 = max(r2, 1.0e-12)
+    r1 = max(r1, _PRIMARY_DISTANCE_FLOOR_ND)
+    r2 = max(r2, _PRIMARY_DISTANCE_FLOOR_ND)
     d_omega_dx = x - mu1 * (x + mu2) / (r1**3) - mu2 * (x - mu1) / (r2**3)
     d_omega_dy = y - mu1 * y / (r1**3) - mu2 * y / (r2**3)
     d_omega_dz = -mu1 * z / (r1**3) - mu2 * z / (r2**3)
@@ -399,8 +401,8 @@ def cr3bp_potential_hessian_nondimensional(state_nd: np.ndarray, *, mu: float = 
     x2 = x - mu1
     r1_sq = x1 * x1 + y * y + z * z
     r2_sq = x2 * x2 + y * y + z * z
-    r1 = max(float(np.sqrt(r1_sq)), 1.0e-12)
-    r2 = max(float(np.sqrt(r2_sq)), 1.0e-12)
+    r1 = max(float(np.sqrt(r1_sq)), _PRIMARY_DISTANCE_FLOOR_ND)
+    r2 = max(float(np.sqrt(r2_sq)), _PRIMARY_DISTANCE_FLOOR_ND)
     r1_3 = r1**3
     r2_3 = r2**3
     r1_5 = r1**5
@@ -423,21 +425,28 @@ def cr3bp_potential_hessian_nondimensional(state_nd: np.ndarray, *, mu: float = 
 
 
 def _collinear_libration_x(mu: float, *, point: str) -> float:
+    from scipy.optimize import brentq
+
+    # Each interval contains exactly one equilibrium. An unconstrained
+    # Newton step can cross a primary and converge to the wrong point.
+    # Do not report an ideal equilibrium inside the distance clamp of
+    # either propagator. Include one ulp for rounding near |x| = 1.
+    eps = max(_PRIMARY_DISTANCE_FLOOR_ND + float(np.finfo(float).eps), min(mu, 1 - mu) * 1e-8)
+    brackets = {
+        "l1": (-mu + eps, 1 - mu - eps),
+        "l2": (1 - mu + eps, 3.0),
+        "l3": (-3.0, -mu - eps),
+    }
     key = str(point or "l1").strip().lower()
-    if key != "l1":
+    if key not in brackets:
         raise ValueError(f"Unsupported collinear libration point '{point}'.")
-    x = 1.0 - float(mu) - (float(mu) / 3.0) ** (1.0 / 3.0)
-    for _ in range(50):
-        f = _collinear_equilibrium_f(x, float(mu))
-        h = 1.0e-7
-        df = (_collinear_equilibrium_f(x + h, float(mu)) - _collinear_equilibrium_f(x - h, float(mu))) / (2.0 * h)
-        if abs(df) <= 1.0e-14:
-            break
-        step = f / df
-        x -= step
-        if abs(step) <= 1.0e-14:
-            break
-    return float(x)
+    low, high = brackets[key]
+    if _collinear_equilibrium_f(low, mu) > 0 or _collinear_equilibrium_f(high, mu) < 0:
+        raise ValueError(
+            f"CR3BP {key.upper()} cannot be resolved outside the primary distance floor "
+            f"({_PRIMARY_DISTANCE_FLOOR_ND:g} normalized units)."
+        )
+    return float(brentq(_collinear_equilibrium_f, low, high, args=(mu,), xtol=np.finfo(float).eps))
 
 
 def _collinear_equilibrium_f(x: float, mu: float) -> float:

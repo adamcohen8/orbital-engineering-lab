@@ -346,11 +346,109 @@ def test_schedule_change_between_output_samples_is_integrated_at_its_boundary() 
     assert row["interval_start_s"] == pytest.approx(0.4)
 
 
-def test_controlled_loads_are_rejected_by_the_single_native_onp_resource_abi() -> None:
+_CONTROL_KERNELS = (
+    "resource_control_prepare_bytes",
+    "resource_control_allocate_bytes",
+    "resource_control_observe_bytes",
+)
+
+
+@pytest.mark.parametrize("backend", [None, "rust", "python"])
+def test_controlled_load_dispatch_priority_and_trip_timing(monkeypatch, backend) -> None:
+    from unittest.mock import Mock
+
+    import oel_rust_orbit as native
+
+    config = _config(two_loads=True)
+    if backend is None:
+        del config["numeric_backend"]
+    else:
+        config["numeric_backend"] = backend
+    power = config["power"]
+    power["panels"][0]["efficiency"] = 0.0
+    power.update(max_discharge_w=24.0, discharge_efficiency=0.8)
+    power["controlled_loads"].reverse()  # Lowest priority requests power first.
+
+    spies = {name: Mock(wraps=getattr(native, name)) for name in _CONTROL_KERNELS}
+    for name, spy in spies.items():
+        monkeypatch.setattr(native, name, spy)
+    model = SpacecraftResources.from_specs(config)
+    row = _advance(model, _truth(), 2.0).resource_state
+    assert model.numeric_backend == ("rust" if backend is None else backend)
+    for name, spy in spies.items():
+        assert spy.call_count == (0 if backend == "python" else 8), name
+
+    # For the first second the 24 W bus supplies 20 W to the payload
+    # and 4 W to the radio. The battery loses 24/0.8 - 24 = 6 W.
+    # Heat is 20*0.75 + 4*0.25 + 6 = 22 W. The 100 J/K node needs
+    # 10 J to trip, then continues heating until the one-second tick.
+    assert row["battery_energy_wh"] == pytest.approx(100 - 30 / 3600, abs=1e-11)
+    assert row["battery_loss_energy_j"] == pytest.approx(6, abs=1e-11)
+    assert row["internal_heat_energy_j"] == pytest.approx(22, abs=1e-11)
+    assert row["thermal_node.payload.temperature_k"] == pytest.approx(300.22, abs=1e-11)
+    events = row["resource_events"]
+    assert sorted(event["load_id"] for event in events) == ["payload", "radio"]
+    for event in events:
+        assert (event["kind"], event["status"], event["time_s"]) == ("thermal_limit", "suspend", 1.0)
+        assert event["detail_json"]["threshold_time_s"] == pytest.approx(10 / 22, abs=1e-11)
+
+    # Both loads are withheld from 1 to 2 s. Only the
+    # radio had enabled demand that the battery could not serve.
+    fields = ("requested", "enabled", "served", "unmet", "withheld")
+    for load, expected in (("payload", [40, 20, 20, 0, 20]), ("radio", [20, 10, 4, 6, 10])):
+        energies = [row[f"resource_load.{load}.{field}_energy_j"] for field in fields]
+        assert energies == pytest.approx(expected, abs=1e-11)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize(
+    "radio_priority,payload_priority,served",
+    [
+        (2**53, 2**53 + 1, (2, 20, 2)),  # Adjacent priorities collapse in a float.
+        (2**63, 2**64, (2, 20, 2)),  # Both saturate a signed 64-bit integer.
+        (10**400, 10**400 + 1, (2, 20, 2)),
+        (2**64, 2**64, (10, 14, 0)),  # Equal priorities retain declaration order.
+        (0, 0, (10, 8, 0)),  # Baseline wins the zero-priority tie.
+        (-2**64, -(2**63), (0, 18, 0)),  # Both follow the baseline.
+    ],
+    ids=["adjacent", "above-i64", "above-f64", "positive-tie", "baseline-tie", "negative"],
+)
+def test_controlled_load_integer_order_includes_baseline_and_heater(
+    backend, radio_priority, payload_priority, served,
+) -> None:
+    config = _config(two_loads=True)
+    config["numeric_backend"] = backend
+    power = config["power"]
+    power["panels"][0]["efficiency"] = 0.0
+    power.update(baseline_load_w=6.0, max_discharge_w=24.0)
+    power["controlled_loads"].reverse()
+    radio, payload = power["controlled_loads"]
+    radio.pop("thermal_control")
+    radio["priority"] = radio_priority
+    payload["priority"] = payload_priority
+    payload["thermal_control"].update(heater_load_w=2.0, heater_on_below_k=301.0)
+
+    # 24 W available for a 6 W bus, 10 W radio, 20 W payload and 2 W heater.
+    model = SpacecraftResources.from_specs(config)
+    row = _advance(model, _truth(), 0.25).resource_state
+    assert row["load_served_w"] == 24.0
+    assert (
+        row["resource_load.radio.load_served_w"],
+        row["resource_load.payload.load_served_w"],
+        row["resource_control.heater.payload.served_w"],
+    ) == served
+    assert [load.priority for load in model.control_set.loads] == [radio_priority, payload_priority]
+
+
+@pytest.mark.parametrize("kernel", _CONTROL_KERNELS)
+def test_native_controlled_loads_reject_missing_control_kernel(monkeypatch, kernel) -> None:
+    import oel_rust_orbit as native
+
     config = _config()
     config["numeric_backend"] = "rust"
-    with pytest.raises(ValueError, match="controlled_loads.*numeric_backend=python"):
-        SpacecraftResources.from_specs(config)
+    monkeypatch.delattr(native, kernel)
+    with pytest.raises(RuntimeError, match=kernel):
+        _advance(SpacecraftResources.from_specs(config), _truth(), 0.25)
 
 
 def test_starved_heater_does_not_add_thermal_heat_or_fake_energy() -> None:

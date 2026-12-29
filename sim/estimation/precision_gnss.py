@@ -17,7 +17,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
@@ -328,6 +328,23 @@ def apply_process_noise(orbit: Any, profile: GNSSProcessNoiseProfile | None) -> 
     return updated
 
 
+def _force_inputs_digest(orbit: AugmentedONPDynamics) -> str:
+    """Bind the live ONP inputs in addition to the caller's model description."""
+    from sim.estimation.sequential_od import _checkpoint_dynamics_digest
+
+    prop = orbit.propagator
+    if "asset_sha256" in orbit.model_identity and "forces" in orbit.model_identity:
+        # The precision Earth owner already binds its environment by content.
+        # Keep local asset paths out of the portable receipt identity.
+        return _digest({
+            "model": prop.model,
+            "integrator": prop.integrator,
+            "context": asdict(orbit.context),
+            "forces": [getattr(f, "__name__", type(f).__name__) for f in prop.plugins],
+        })
+    return _checkpoint_dynamics_digest(prop, orbit.context, orbit.environment)
+
+
 def recover_precision_gnss(
     epochs: Sequence[Mapping[str, Any]],
     product: Any,
@@ -376,7 +393,7 @@ def recover_precision_gnss(
     # The generic sequential report stringifies callable instances. Precision
     # Earth plugins can contain absolute EOP and tide-file paths in repr().
     # Their full physical settings and content hashes live in force_model.
-    identity = precision_orbit.identity()
+    identity = copy.deepcopy(precision_orbit.identity())
     model = identity.get("model", {})
     if "asset_sha256" in model and "forces" in model:
         result["dynamics"]["plugins"] = list(model["forces"])
@@ -387,6 +404,7 @@ def recover_precision_gnss(
         "config": config.to_mapping(),
         "native_onp": True,
         "force_model": identity,
+        "force_inputs_sha256": _force_inputs_digest(precision_orbit),
         "holdout_isolation": True,
         "covariance_status": selected.covariance_status if selected is not None else "formal_unscaled",
     }
@@ -401,7 +419,12 @@ def forecast_precision_gnss(
     profile: GNSSProcessNoiseProfile | None = None,
     state_source: str = "filtered",
 ) -> dict[str, Any]:
-    """Propagate a completed GNSS solution to future epochs with native ONP Q."""
+    """Propagate a completed GNSS solution to future epochs with native ONP Q.
+
+    The process_noise_applied flag records a nonzero orbital process covariance
+    contribution on any step. Receiver clock noise is separate. The profile
+    and profile_sha256 fields identify an optional acceleration-density override.
+    """
     if not isinstance(result, Mapping) or result.get("precision_gnss", {}).get("schema") != SCHEMA:
         raise ValueError("forecast requires a precision GNSS result")
     metadata = result["precision_gnss"]
@@ -416,6 +439,9 @@ def forecast_precision_gnss(
         metadata["force_model"]
     ):
         raise ValueError("forecast force model does not match the fitted result")
+    inputs_digest = metadata.get("force_inputs_sha256")
+    if inputs_digest is not None and inputs_digest != _force_inputs_digest(precision_orbit):
+        raise ValueError("forecast force model inputs do not match the fitted result")
     times = np.asarray(times_s, dtype=float)
     if times.ndim != 1 or not len(times) or not np.all(np.isfinite(times)) or np.any(np.diff(times) <= 0):
         raise ValueError("forecast times must be finite and strictly increasing")
@@ -452,8 +478,10 @@ def forecast_precision_gnss(
         raise ValueError("GNSS result state layout does not match its event ledger")
     states, covariances = [], []
     current_time = origin
+    orbit_noise_applied = False
     for end in times:
         state, phi, q = dynamics.predict(state, current_time, float(end - current_time))
+        orbit_noise_applied = orbit_noise_applied or bool(np.any(q[:6, :6]))
         covariance = dynamics.stabilize(phi @ covariance @ phi.T + q)
         states.append(state.copy())
         covariances.append(covariance.copy())
@@ -468,8 +496,8 @@ def forecast_precision_gnss(
         "state_source": state_source,
         "profile": None if selected is None else selected.to_mapping(include_digest=True),
         "profile_sha256": None if selected is None else selected.digest,
-        "force_model": precision_orbit.identity(),
-        "process_noise_applied": selected is not None,
+        "force_model": copy.deepcopy(precision_orbit.identity()),
+        "process_noise_applied": orbit_noise_applied,
         "measurement_assimilated": False,
     }
 

@@ -7,10 +7,11 @@ sensor, actuator-realization, or runtime implementation types.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from hashlib import sha256
 from math import isfinite, sqrt
+from types import MappingProxyType as _MappingProxyType
 from typing import Literal, Protocol, runtime_checkable
 
 CONTRACT_VERSION = "1.0"
@@ -104,6 +105,14 @@ def _require_finite(name: str, value: float) -> float:
 
 
 def _require_vector(name: str, value: tuple[float, ...], *, length: int) -> tuple[float, ...]:
+    # Runtime packets already contain tuples of floats. Preserve conversion
+    # and indexed error order for subclasses, other iterables and bad samples.
+    if type(value) is tuple and len(value) == length:
+        for item in value:
+            if type(item) is not float or not isfinite(item):
+                break
+        else:
+            return value
     result = tuple(_require_finite(f"{name}[{index}]", item) for index, item in enumerate(value))
     if len(result) != length:
         raise ValueError(f"{name} must contain exactly {length} values")
@@ -498,6 +507,50 @@ class DockingPortMeasurement:
             raise TypeError("peer_capture_armed must be boolean")
 
 
+def _check_image_size(width: int, height: int) -> None:
+    _require_int("width", width, minimum=1)
+    _require_int("height", height, minimum=1)
+    if width * height > 4096 * 2160:
+        raise ValueError("camera frame exceeds the RGB8 pixel limit")
+
+
+@dataclass(frozen=True, slots=True)
+class CameraFrame:
+    """Immutable, tightly packed RGB8 measurement in top-left row order."""
+
+    width: int
+    height: int
+    pixels: bytes = field(repr=False)
+    schema: Literal["camera_rgb8.v1"] = "camera_rgb8.v1"
+
+    def __post_init__(self) -> None:
+        _check_image_size(self.width, self.height)
+        if self.schema != "camera_rgb8.v1":
+            raise ValueError("invalid camera frame schema")
+        if type(self.pixels) is not bytes or len(self.pixels) != self.width * self.height * 3:
+            raise ValueError("require exactly width * height * 3 immutable RGB8 bytes")
+
+    @property
+    def rgb(self) -> memoryview:
+        """Read-only H × W × 3 view. NumPy consumers can use np.asarray(frame.rgb)."""
+        return memoryview(self.pixels).cast("B", (self.height, self.width, 3))
+
+
+@dataclass(frozen=True, slots=True)
+class CameraFrameDigest:
+    """Compact delivery evidence. Never a substitute for a live image."""
+
+    width: int
+    height: int
+    sha256: str
+    schema: Literal["camera_rgb8_digest.v1"] = "camera_rgb8_digest.v1"
+
+    def __post_init__(self) -> None:
+        _check_image_size(self.width, self.height)
+        if len(self.sha256) != 64 or any(c not in "0123456789abcdef" for c in self.sha256):
+            raise ValueError("invalid camera frame digest")
+
+
 MeasurementPayload = (
     GyroMeasurement
     | StarTrackerMeasurement
@@ -509,6 +562,8 @@ MeasurementPayload = (
     | IdealTrackedObjectStateMeasurement
     | VehicleResourceMeasurement
     | DockingPortMeasurement
+    | CameraFrame
+    | CameraFrameDigest
 )
 
 
@@ -775,6 +830,16 @@ InputPayload = (
 )
 
 
+_INPUT_PAYLOAD_TYPES = _MappingProxyType({
+    InputKind.MEASUREMENT: MeasurementEvent,
+    InputKind.PILOT_INPUT: PilotInputPayload,
+    InputKind.GROUND_COMMAND: GroundCommandPayload,
+    InputKind.ACTUATOR_RECEIPT: ActuatorCommandReceipt,
+    InputKind.ACTUATOR_TELEMETRY: ActuatorTelemetryPayload,
+    InputKind.MODELED_FAULT_INDICATION: ModeledFaultIndicationPayload,
+})
+
+
 @dataclass(frozen=True, slots=True)
 class InputEvent:
     packet_id: PacketId
@@ -785,19 +850,66 @@ class InputEvent:
     payload: InputPayload
     schema: Literal["oel.flight_software.input_event.v1"] = "oel.flight_software.input_event.v1"
 
+    @property
+    def has_invalid_envelope(self) -> bool:
+        return (
+            self.quality.validity is DataValidity.INVALID
+            or self.source_time.validity is TimeValidity.INVALID
+            or self.delivery_time.validity is TimeValidity.INVALID
+        )
+
     def __post_init__(self) -> None:
         if not isinstance(self.kind, InputKind):
             raise TypeError("kind must be InputKind")
-        expected = {
-            InputKind.MEASUREMENT: MeasurementEvent,
-            InputKind.PILOT_INPUT: PilotInputPayload,
-            InputKind.GROUND_COMMAND: GroundCommandPayload,
-            InputKind.ACTUATOR_RECEIPT: ActuatorCommandReceipt,
-            InputKind.ACTUATOR_TELEMETRY: ActuatorTelemetryPayload,
-            InputKind.MODELED_FAULT_INDICATION: ModeledFaultIndicationPayload,
-        }.get(self.kind)
+        expected = _INPUT_PAYLOAD_TYPES.get(self.kind)
         if expected is not None and not isinstance(self.payload, expected):
             raise TypeError(f"{self.kind.value} event payload must be {expected.__name__}")
+
+
+@dataclass(frozen=True, slots=True)
+class CameraSample:
+    """One valid exposure delivered to this invocation, with its onboard clock tags."""
+
+    packet_id: PacketId
+    captured_at: ClockTag
+    delivered_at: ClockTag
+    image: CameraFrame
+
+    @classmethod
+    def from_event(cls, event: InputEvent, satellite_id: str, now: ClockTag) -> CameraSample:
+        """Check the same instrument, sample and clock constraints at enqueue and use."""
+        measurement = event.payload
+        if (
+            event.kind is not InputKind.MEASUREMENT
+            or not isinstance(measurement, MeasurementEvent)
+            or not isinstance(measurement.payload, CameraFrame)
+            or event.quality.validity is not DataValidity.VALID
+        ):
+            raise ValueError("camera input requires a valid RGB8 measurement")
+        sensor = measurement.sensor_id
+        if (
+            not sensor.startswith(f"{satellite_id}/")
+            or event.packet_id.source_id != sensor
+            or event.source_time != measurement.sample_time
+            or measurement.frame != FrameId(f"OEL/CAMERA/{sensor}", "frames-v1")
+        ):
+            raise ValueError("camera identity or sample time mismatch")
+        for tag in (event.source_time, event.delivery_time, now):
+            if (
+                tag.validity is not TimeValidity.VALID
+                or tag.scale is not ClockScale.ONBOARD
+                or tag.clock_id != f"{satellite_id}/onboard"
+                or tag.tick_period_ns != now.tick_period_ns
+                or tag.reset_counter != now.reset_counter
+            ):
+                raise ValueError("invalid camera clock")
+        if not event.source_time.ticks < event.delivery_time.ticks <= now.ticks:
+            raise ValueError("invalid camera delivery time")
+        return cls(event.packet_id, event.source_time, event.delivery_time, measurement.payload)
+
+    @property
+    def rgb(self) -> memoryview:
+        return self.image.rgb
 
 
 @dataclass(frozen=True, slots=True)
@@ -815,6 +927,26 @@ class FlightSoftwareInputBatch:
         identities = [event.packet_id for event in self.events]
         if len(identities) != len(set(identities)):
             raise ValueError("input batch cannot contain duplicate packet identities")
+
+    def camera(self, name: str) -> CameraSample | None:
+        """Return the newest valid exposure for this satellite in this batch only."""
+        _require_nonempty("name", name)
+        sensor = f"{self.satellite_id}/{name}"
+        newest = None
+        for event in self.events:
+            measurement = event.payload
+            if (
+                event.kind is not InputKind.MEASUREMENT
+                or not isinstance(measurement, MeasurementEvent)
+                or measurement.sensor_id != sensor
+                or not isinstance(measurement.payload, CameraFrame)
+                or event.quality.validity is not DataValidity.VALID
+            ):
+                continue
+            sample = CameraSample.from_event(event, self.satellite_id, self.invocation_time)
+            if newest is None or sample.captured_at.ticks > newest.captured_at.ticks:
+                newest = sample
+        return newest
 
 
 @dataclass(frozen=True, slots=True)
@@ -1031,6 +1163,8 @@ BOUNDARY_RECORD_TYPES = (
     IdealTrackedObjectStateMeasurement,
     VehicleResourceMeasurement,
     DockingPortMeasurement,
+    CameraFrame,
+    CameraFrameDigest,
     ActuatorTelemetryPayload,
     MeasurementEvent,
     ControlAxisSample,

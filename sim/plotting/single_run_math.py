@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from typing import Literal
 
 import numpy as np
 
+from sim.dynamics.orbit.elements import _escape_energy_roundoff
 from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
 from sim.utils.quaternion import quaternion_to_dcm_bn
 
@@ -71,6 +73,30 @@ def _quat_error_series_deg(
     return err_deg
 
 
+def _thrust_alignment_indices(thrust_hist: np.ndarray, n_s: int) -> Iterable[int]:
+    """Skip exact coasts. Leave threshold and validity decisions to the scalar owners."""
+    if (
+        type(thrust_hist) is not np.ndarray
+        or thrust_hist.dtype != np.float64
+        or thrust_hist.ndim != 2
+        or thrust_hist.shape[1] != 3
+        or type(n_s) is not int
+        or n_s > len(thrust_hist)
+        or np.geterrcall() is not None  # A floating-point callback can edit later rows.
+    ):
+        return range(n_s)
+    # Both signs of zero give a zero norm. Include every other value, even
+    # subnormals and nonfinite samples. Compare before the Boolean reduction.
+    try:
+        with np.errstate(invalid="raise"):
+            candidates = np.any(thrust_hist[:n_s] != 0.0, axis=1)
+    except FloatingPointError:
+        return range(n_s)
+    if candidates.all():
+        return range(n_s)
+    return map(int, np.flatnonzero(candidates))
+
+
 def _thrust_alignment_error_deg_series(
     *,
     truth_hist: np.ndarray,
@@ -87,7 +113,7 @@ def _thrust_alignment_error_deg_series(
     else:
         axis_body = axis_body / norm_axis
     err_deg = np.full(n_s, np.nan, dtype=float)
-    for k in range(n_s):
+    for k in _thrust_alignment_indices(thrust_hist, n_s):
         a_cmd = np.array(thrust_hist[k, :3], dtype=float)
         a_norm = float(np.linalg.norm(a_cmd))
         if a_norm <= 1e-15 or not np.all(np.isfinite(a_cmd)):
@@ -136,16 +162,18 @@ def _classical_orbital_elements_series(
         if h <= h_tol:
             continue
         v2 = float(np.dot(v_vec, v_vec))
-        eps = 0.5 * v2 - mu_km3_s2 / r
-        if abs(eps) > 1e-14:
+        gravity_term = mu_km3_s2 / r
+        eps = 0.5 * v2 - gravity_term
+        if abs(eps) > max(1e-14, _escape_energy_roundoff(gravity_term)):
             out["a"][idx] = float(-mu_km3_s2 / (2.0 * eps))
         e_vec = np.cross(v_vec, h_vec) / mu_km3_s2 - r_vec / r
         ecc = float(np.linalg.norm(e_vec))
         out["ecc"][idx] = ecc
-        out["inc"][idx] = _safe_angle_deg(h_vec[2] / h)
 
         n_vec = np.cross(k_hat, h_vec)
         n_norm = float(np.linalg.norm(n_vec))
+        # Retain the tilt when h_z / |h| rounds to either equatorial limit.
+        out["inc"][idx] = float(np.degrees(np.arctan2(n_norm, h_vec[2])))
         if n_norm > n_tol:
             out["raan"][idx] = _safe_angle_deg(n_vec[0] / n_norm, flip=n_vec[1] < 0.0)
         if n_norm > n_tol and ecc > e_tol:

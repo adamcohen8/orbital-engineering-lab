@@ -29,6 +29,10 @@ from .contracts import (
 )
 
 
+def _no_cancellation():
+    pass
+
+
 def silhouette(triangles, direction, resolution=128, *, numeric_backend="rust"):
     triangles = np.asarray(triangles, dtype=float)
     if triangles.ndim != 3 or triangles.shape[1:] != (3, 3) or not np.all(np.isfinite(triangles)):
@@ -81,6 +85,14 @@ def silhouette(triangles, direction, resolution=128, *, numeric_backend="rust"):
     return float(len(indices) * np.prod(step)), centroid[0] * x + centroid[1] * y
 
 
+def _heldout_directions(sample_count):
+    # With 31 training samples, the usual 31-point grid repeats every knot.
+    # Interleave the half-step latitudes of a denser grid for this case.
+    if sample_count == 31:
+        return fibonacci_sphere_directions(62, include_body_axes=False)[::2]
+    return fibonacci_sphere_directions(31, include_body_axes=False)
+
+
 def _build_profile(
     mesh_path,
     output_dir,
@@ -94,7 +106,7 @@ def _build_profile(
     tolerance=0.05,
     numeric_backend="rust",
     resume=False,
-    cancellation_check=lambda: None,
+    cancellation_check=_no_cancellation,
     progress=None,
 ):
     if not 12 <= sample_count <= 2048 or not 16 <= resolution <= 512:
@@ -124,7 +136,10 @@ def _build_profile(
     # recorded because it affects the numerical implementation; a missing
     # field in an older checkpoint/profile therefore means the Python path.
     if numeric_backend == "rust":
+        from sim.numeric_backend import orbit_binary_identity
+
         identity["numeric_backend"] = "rust"
+        identity["native_binary"] = orbit_binary_identity()
     fingerprint = digest(identity)
     checkpoint = out / "checkpoint.json"
     if resume:
@@ -157,19 +172,22 @@ def _build_profile(
         if numeric_backend == "rust" and start_index < len(directions):
             from sim.rust_spacecraft_backend import silhouette_batch as rust_silhouette_batch
 
-            pending_areas, pending_cps = rust_silhouette_batch(
-                triangles,
-                directions[start_index:],
-                resolution,
-            )
-            for offset, (area, cp) in enumerate(zip(pending_areas, pending_cps)):
-                i = start_index + offset
+            # Poll before dispatching any native work. Preserve one poll per
+            # checkpointed direction and bound work lost on cancellation.
+            batch_size = len(directions) if cancellation_check is _no_cancellation else 16
+            for first in range(start_index, len(directions), batch_size):
                 cancellation_check()
-                state["samples"].append({"area": float(area), "cp": np.asarray(cp).tolist()})
-                state["samples_digest"] = digest(state["samples"])
-                write_json(checkpoint, state)
-                if progress:
-                    progress(i + 1, len(directions), "Precomputing projected silhouette")
+                pending_areas, pending_cps = rust_silhouette_batch(
+                    triangles, directions[first : first + batch_size], resolution,
+                )
+                for offset, (area, cp) in enumerate(zip(pending_areas, pending_cps, strict=True)):
+                    if offset:
+                        cancellation_check()
+                    state["samples"].append({"area": float(area), "cp": np.asarray(cp).tolist()})
+                    state["samples_digest"] = digest(state["samples"])
+                    write_json(checkpoint, state)
+                    if progress:
+                        progress(first + offset + 1, len(directions), "Precomputing projected silhouette")
         else:
             for i in range(start_index, len(directions)):
                 cancellation_check()
@@ -195,7 +213,7 @@ def _build_profile(
                 profile.save(staged_profile_path)
         # Independent directions avoid testing only table knots. Absolute errors
         # are normalized by maximum sampled area to remain meaningful edge-on.
-        heldout = fibonacci_sphere_directions(31, include_body_axes=False)
+        heldout = _heldout_directions(sample_count)
         normalizer = max(float(profile.projected_area_m2.max()), 1e-12)
         mesh_extent = max(float(np.linalg.norm(np.ptp(triangles.reshape(-1, 3), axis=0))), 1e-12)
         rows = []

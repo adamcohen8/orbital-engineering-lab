@@ -2,12 +2,29 @@
 from __future__ import annotations
 
 import copy
+import math
 
 import numpy as np
 
 from sim.dynamics.orbit.epoch import datetime_to_julian_date, julian_date_to_datetime
 from sim.frame_time import parse_epoch, tai_minus_utc
 from sim.slr_tracking import _normal_point_midnight
+
+
+def slr_table_epoch_jd(row):
+    """Select whole-second SSC intervals and daily reflector tables.
+
+    Recover the observation's UTC second before recombining the two parts.
+    A scalar JD can round across a transition by tens of microseconds.
+    Rows without a precise offset retain their original scalar comparison.
+    Never use this table key for continuous station motion or propagation.
+    """
+    jd = float(row["time_jd_utc"])
+    if "epoch_offset_s" not in row:
+        return jd
+    midnight = math.floor(jd - 0.5) + 0.5
+    second = math.floor((jd - midnight) * 86400.0 + float(row["epoch_offset_s"]))
+    return midnight + second / 86400.0
 
 
 def require_single_utc_offset(packet, *, rows=None, epoch_jd_utc=None):

@@ -414,6 +414,9 @@ def _parse_covariance_matrix(value: Any, field_name: str) -> list[list[float]]:
         if not isinstance(row_raw, list) or len(row_raw) != 6:
             raise ValueError(f"{field_name}[{i}] must contain 6 values.")
         rows.append([_parse_float(item, f"{field_name}[{i}]") for item in row_raw])
+    from sim.estimation.covariance import validate_covariance
+
+    validate_covariance(np.asarray(rows, dtype=float), 6, name=field_name)
     return rows
 
 

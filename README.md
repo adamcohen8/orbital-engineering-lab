@@ -60,8 +60,9 @@ It does not assess image quality or reschedule missed activities.
 ## Install And Run
 
 These managed installation steps target **macOS arm64 with CPython 3.11**.
-For [Blender replays in v1.8.0](docs/blender.md), follow the source
-installation instructions in the guide and install Blender separately.
+Start with [Render in the Loop in v1.9.0](docs/ril/README.md) to observe a live
+simulation or connect a local application. For [Blender replays](docs/blender.md),
+follow the source installation instructions and install Blender separately.
 On Windows, Linux or Intel Mac, use the
 [source installation](#source-installation-for-contributors).
 

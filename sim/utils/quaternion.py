@@ -4,6 +4,20 @@ from math import isfinite as _isfinite
 
 import numpy as np
 
+# Match the Rust attitude kernel. The exact factor lifts even the smallest
+# nonzero float to 2**-474 so its square is a normal double.
+_TINY_RESCALE = 2.0**600
+_MIN_NORMAL = float(np.finfo(float).tiny)
+
+
+def _rescale_tiny_rows(values: np.ndarray) -> np.ndarray:
+    tiny = np.all(np.abs(values) < np.sqrt(_MIN_NORMAL), axis=1)
+    if not np.any(tiny):
+        return values
+    scaled = values.copy()
+    scaled[tiny] *= _TINY_RESCALE
+    return scaled
+
 
 def _finite_quaternion(x: np.ndarray) -> bool:
     # For four doubles, scalar checks avoid a NumPy mask and reduction.
@@ -15,6 +29,9 @@ def normalize_quaternion(q: np.ndarray) -> np.ndarray:
     if not _finite_quaternion(x):
         return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
     n2 = float(np.dot(x, x))
+    if n2 < _MIN_NORMAL:
+        x = x * _TINY_RESCALE
+        n2 = float(np.dot(x, x))
     if n2 <= 0.0 or not _isfinite(n2):
         return np.array([1.0, 0.0, 0.0, 0.0], dtype=float)
     n = float(np.sqrt(n2))
@@ -23,7 +40,12 @@ def normalize_quaternion(q: np.ndarray) -> np.ndarray:
     return x / n
 
 
-def _sign_continuous_quaternion_history(attitudes: np.ndarray, *, copy: bool = True) -> np.ndarray:
+def _sign_continuous_quaternion_history(
+    attitudes: np.ndarray,
+    *,
+    copy: bool = True,
+    numeric_backend: str = "rust",
+) -> np.ndarray:
     """Choose quaternion signs for continuity between adjacent samples.
 
     Quaternions ``q`` and ``-q`` encode the same attitude, but a sign flip in
@@ -33,11 +55,20 @@ def _sign_continuous_quaternion_history(attitudes: np.ndarray, *, copy: bool = T
     remains continuous at exact sample epochs.
     """
 
+    backend = str(numeric_backend).strip().lower()
+    if backend not in {"python", "rust"}:
+        raise ValueError("numeric_backend must be python or rust")
+    if backend == "rust":
+        from sim.rust_attitude_backend import quaternion_history_sign_continuous
+
+        return quaternion_history_sign_continuous(attitudes, copy=copy)
+
     values = np.array(attitudes, dtype=float, copy=copy)
     if values.ndim != 2 or values.shape[1] != 4:
         raise ValueError("attitude history must have shape (samples, 4).")
     if values.shape[0] > 1:
-        adjacent_dots = np.sum(values[:-1] * values[1:], axis=1)
+        directions = _rescale_tiny_rows(values)
+        adjacent_dots = np.sum(directions[:-1] * directions[1:], axis=1)
         signs = np.concatenate(([1.0], np.cumprod(np.where(adjacent_dots < 0.0, -1.0, 1.0))))
         values *= signs[:, None]
     return values
@@ -93,7 +124,9 @@ def quaternion_to_dcm_bn(q_bn: np.ndarray) -> np.ndarray:
         q0, q1, q2, q3 = 1.0, 0.0, 0.0, 0.0
     else:
         n2 = float(np.dot(x, x))
-        if n2 <= 0.0 or not _isfinite(n2):
+        if n2 < _MIN_NORMAL:
+            q0, q1, q2, q3 = normalize_quaternion(x)
+        elif not _isfinite(n2):
             q0, q1, q2, q3 = 1.0, 0.0, 0.0, 0.0
         elif n2 == 1.0:
             q0, q1, q2, q3 = x
@@ -112,16 +145,25 @@ def quaternion_to_dcm_bn(q_bn: np.ndarray) -> np.ndarray:
     )
 
 
-def quaternion_to_dcm_bn_batch(q_bn: np.ndarray) -> np.ndarray:
+def quaternion_to_dcm_bn_batch(q_bn: np.ndarray, *, numeric_backend: str = "rust") -> np.ndarray:
     """Convert a finite quaternion history to body-from-navigation DCMs.
 
     The formula and scalar-first convention match :func:`quaternion_to_dcm_bn`.
     Batch normalization is performed once across the history so callers that
     retain many attitude samples avoid a Python call per sample.
     """
+    backend = str(numeric_backend).strip().lower()
+    if backend not in {"python", "rust"}:
+        raise ValueError("numeric_backend must be python or rust")
+    if backend == "rust":
+        from sim.rust_attitude_backend import quaternion_to_dcm_bn_batch as native_batch
+
+        return native_batch(q_bn)
+
     values = np.asarray(q_bn, dtype=float)
     if values.ndim != 2 or values.shape[1] != 4 or not np.all(np.isfinite(values)):
         raise ValueError("q_bn must be a finite array with shape (samples, 4).")
+    values = _rescale_tiny_rows(values)
     norms = np.linalg.norm(values, axis=1)
     if np.any(~np.isfinite(norms)) or np.any(norms <= 0.0):
         raise ValueError("q_bn must contain finite, nonzero quaternion norms.")

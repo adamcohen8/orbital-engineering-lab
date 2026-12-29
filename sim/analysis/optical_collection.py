@@ -16,6 +16,7 @@ from sim.analysis.sensor_footprint_geometry import (
     fov_boundary_rays_sensor,
     intersect_rays_wgs84,
 )
+from sim.numeric_backend import DEFAULT_RUST, normalize_numeric_backend
 from sim.utils.geodesy import ecef_to_enu_rotation, ecef_to_geodetic_deg_km, geodetic_to_ecef_km
 
 OPTICAL_COLLECTION_MODEL = "oel.transparent-optical-collection.v1"
@@ -290,10 +291,27 @@ def _degrees_or_none(value: float | None) -> float | None:
     return None if value is None else math.degrees(value)
 
 
-def local_nadir_frame_sensor_from_eci(state_eci_km_km_s: Sequence[float]) -> np.ndarray:
+def local_nadir_frame_sensor_from_eci(
+    state_eci_km_km_s: Sequence[float], *, numeric_backend: str = DEFAULT_RUST,
+) -> np.ndarray:
     state = np.asarray(state_eci_km_km_s, dtype=float)
     if state.shape != (6,) or not np.all(np.isfinite(state)):
         raise ValueError("A local nadir frame requires one finite Cartesian state.")
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        # ``optical_pointing`` owns the same local frame arithmetic.  The
+        # nadir-fixed mode does not inspect the target, but the ABI retains a
+        # target vector for its target-track sibling.
+        from importlib import import_module
+
+        native = getattr(import_module("oel_rust_orbit"), "optical_pointing", None)
+        if native is None:
+            raise RuntimeError("Rust optical pointing kernel optical_pointing is unavailable")
+        axes, _gimbal, _angle = native(state.tolist(), [0.0, 0.0, 0.0], "nadir_fixed")
+        result = np.asarray(axes, dtype=float).reshape(3, 3)
+        if not np.all(np.isfinite(result)):
+            raise RuntimeError("Rust optical pointing returned non-finite local frame")
+        return result
     position_norm = float(np.linalg.norm(state[:3]))
     if not math.isfinite(position_norm) or position_norm <= 0.0:
         raise ValueError("A local nadir frame requires nonzero position.")
@@ -315,7 +333,8 @@ def local_nadir_frame_sensor_from_eci(state_eci_km_km_s: Sequence[float]) -> np.
 
 
 def sensor_frame_and_gimbal_vector(
-    state_eci_km_km_s: Sequence[float], target_eci_km: Sequence[float], *, pointing_mode: str
+    state_eci_km_km_s: Sequence[float], target_eci_km: Sequence[float], *, pointing_mode: str,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> tuple[np.ndarray, np.ndarray, float]:
     state = np.asarray(state_eci_km_km_s, dtype=float)
     target = np.asarray(target_eci_km, dtype=float)
@@ -323,7 +342,20 @@ def sensor_frame_and_gimbal_vector(
         raise ValueError("Pointing requires a finite three-component target position.")
     if pointing_mode not in ("nadir_fixed", "target_track_gimbal"):
         raise ValueError("Unsupported pointing mode.")
-    local = local_nadir_frame_sensor_from_eci(state)
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        from importlib import import_module
+
+        native = getattr(import_module("oel_rust_orbit"), "optical_pointing", None)
+        if native is None:
+            raise RuntimeError("Rust optical pointing kernel optical_pointing is unavailable")
+        axes, gimbal, angle = native(state.tolist(), target.tolist(), pointing_mode)
+        sensor = np.asarray(axes, dtype=float).reshape(3, 3)
+        vector = np.asarray(gimbal, dtype=float).reshape(3)
+        if not np.all(np.isfinite(sensor)) or not np.all(np.isfinite(vector)) or not math.isfinite(float(angle)):
+            raise RuntimeError("Rust optical pointing returned non-finite values")
+        return sensor, vector, float(angle)
+    local = local_nadir_frame_sensor_from_eci(state, numeric_backend=backend)
     if pointing_mode == "nadir_fixed":
         # The target may be off boresight while still inside a fixed sensor's
         # hard FOV.  A fixed mounting commands no gimbal motion.
@@ -334,21 +366,50 @@ def sensor_frame_and_gimbal_vector(
         raise ValueError("Target tracking requires a distinct finite target position.")
     line_of_sight /= distance
     gimbal_vector = local @ line_of_sight
-    gimbal_angle = math.acos(float(np.clip(gimbal_vector[2], -1.0, 1.0)))
+    gimbal_angle = math.atan2(math.hypot(gimbal_vector[0], gimbal_vector[1]), gimbal_vector[2])
     z_axis = line_of_sight
-    x_axis = local[0] - float(local[0] @ z_axis) * z_axis
-    x_norm = float(np.linalg.norm(x_axis))
-    if x_norm <= 1.0e-12:
-        x_axis = local[1] - float(local[1] @ z_axis) * z_axis
-        x_norm = float(np.linalg.norm(x_axis))
-    x_axis /= x_norm
+    # Avoid subtracting nearly equal vectors when tracking along local +X or -X.
+    normal = np.cross(z_axis, local[0])
+    if np.linalg.norm(normal) <= 1.0e-12:
+        normal = np.cross(z_axis, local[1])
+    x_axis = np.cross(normal, z_axis)
+    x_axis /= np.linalg.norm(x_axis)
     y_axis = np.cross(z_axis, x_axis)
     return np.vstack((x_axis, y_axis, z_axis)), gimbal_vector, gimbal_angle
 
 
 def optical_quality_metrics(
-    *, slant_range_km: float, incidence_angle_rad: float, payload: OpticalPayload
+    *, slant_range_km: float, incidence_angle_rad: float, payload: OpticalPayload,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, float]:
+    backend = normalize_numeric_backend(numeric_backend)
+    if backend == "rust":
+        from importlib import import_module
+
+        native = getattr(import_module("oel_rust_orbit"), "imaging_optical_quality_metrics", None)
+        if native is None:
+            raise RuntimeError(
+                "Rust imaging kernel imaging_optical_quality_metrics is unavailable; "
+                "install a wheel that includes imaging kernels"
+            )
+        values = np.asarray(
+            native(
+                float(slant_range_km), float(incidence_angle_rad),
+                float(payload.wavelength_m), float(payload.aperture_m),
+                float(payload.focal_length_m), float(payload.detector_pitch_m),
+            ),
+            dtype=float,
+        ).reshape(-1)
+        if values.size != 5 or not np.all(np.isfinite(values)):
+            raise RuntimeError("Rust optical quality kernel returned invalid metrics")
+        diffraction_m, ground_sample_distance_m, sampling_limited_m, effective_m, projection = values
+        return {
+            "diffraction_limited_resolution_m": float(diffraction_m),
+            "ground_sample_distance_m": float(ground_sample_distance_m),
+            "sampling_limited_resolution_m": float(sampling_limited_m),
+            "effective_resolution_m": float(effective_m),
+            "projection_cosine": float(projection),
+        }
     range_m = float(slant_range_km) * 1000.0
     projection = max(math.cos(float(incidence_angle_rad)), 1.0e-6)
     diffraction_m = 1.22 * payload.wavelength_m * range_m / payload.aperture_m / projection
@@ -365,7 +426,7 @@ def optical_quality_metrics(
 
 def footprint_boundary_evidence(
     *, observer_ecef_km: Sequence[float], dcm_sensor_from_ecef: Sequence[Sequence[float]], payload: OpticalPayload,
-    target: GroundTarget,
+    target: GroundTarget, numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
     observer = np.asarray(observer_ecef_km, dtype=float)
     rotation = np.asarray(dcm_sensor_from_ecef, dtype=float)
@@ -377,7 +438,7 @@ def footprint_boundary_evidence(
         raise ValueError("dcm_sensor_from_ecef must be a proper orthonormal rotation.")
     rays_sensor = fov_boundary_rays_sensor(payload.pattern, samples_per_edge=payload.boundary_samples_per_edge)
     rays_ecef = rays_sensor @ rotation
-    intersection = intersect_rays_wgs84(observer, rays_ecef)
+    intersection = intersect_rays_wgs84(observer, rays_ecef, numeric_backend=normalize_numeric_backend(numeric_backend))
     latitude: list[float | None] = []
     longitude: list[float | None] = []
     for hit, point in zip(intersection.hit, intersection.point_ecef_km, strict=True):
@@ -400,8 +461,14 @@ def footprint_boundary_evidence(
         area_km2 = 0.5 * abs(float(np.dot(east, np.roll(north, -1)) - np.dot(north, np.roll(east, -1))))
         count = payload.boundary_samples_per_edge
         corners = relative_enu[[0, count, 2 * count, 3 * count], :2]
-        width_km = 0.5 * (float(np.linalg.norm(corners[1] - corners[0])) + float(np.linalg.norm(corners[2] - corners[3])))
-        height_km = 0.5 * (float(np.linalg.norm(corners[3] - corners[0])) + float(np.linalg.norm(corners[2] - corners[1])))
+        if payload.pattern.kind == "axisymmetric_hard_cone":
+            # The cone boundary starts at +X and runs through +Y, -X, -Y.
+            # Its orthogonal spans join opposite samples, not adjacent ones.
+            width_km = float(np.linalg.norm(corners[2] - corners[0]))
+            height_km = float(np.linalg.norm(corners[3] - corners[1]))
+        else:
+            width_km = 0.5 * (float(np.linalg.norm(corners[1] - corners[0])) + float(np.linalg.norm(corners[2] - corners[3])))
+            height_km = 0.5 * (float(np.linalg.norm(corners[3] - corners[0])) + float(np.linalg.norm(corners[2] - corners[1])))
     return {
         "disposition": "complete" if complete else "partial" if bool(np.any(intersection.hit)) else "no_intersection",
         "boundary_hit": intersection.hit.tolist(),
@@ -418,7 +485,9 @@ def evaluate_collection_sample(
     *, observer_ecef_km: Sequence[float], target: GroundTarget, dcm_sensor_from_ecef: Sequence[Sequence[float]],
     payload: OpticalPayload, constraints: CollectionConstraints, sun_ecef_km: Sequence[float],
     gimbal_off_nadir_rad: float, required_slew_rate_rad_s: float, spacecraft_illumination_fraction: float,
+    numeric_backend: str = DEFAULT_RUST,
 ) -> dict[str, Any]:
+    backend = normalize_numeric_backend(numeric_backend)
     surface_constraints = constraints.surface
     if not surface_constraints.illumination_enabled:
         surface_constraints = SurfaceServiceConstraints(
@@ -441,6 +510,7 @@ def evaluate_collection_sample(
         slant_range_km=float(geometry.range_km[0]),
         incidence_angle_rad=float(geometry.incidence_angle_rad[0]),
         payload=payload,
+        numeric_backend=backend,
     )
     base_reason = PRIMARY_REASON_NAMES[int(geometry.primary_reason_code[0])]
     reason = base_reason

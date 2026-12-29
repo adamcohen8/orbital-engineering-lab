@@ -3,6 +3,7 @@ from __future__ import annotations
 from unittest.mock import patch
 
 import numpy as np
+import pytest
 
 from sim.core.models import StateTruth
 from sim.dynamics.model import OrbitalAttitudeDynamics
@@ -94,12 +95,14 @@ def test_precession_nutation_terms_are_shared_across_frame_consumers() -> None:
     assert _precession_nutation_matrix_approx.cache_info().misses == 1
 
 
-def test_local_solar_time_reuses_epoch_only_terms() -> None:
+def test_local_solar_time_reuses_epoch_only_terms(tmp_path) -> None:
     from datetime import datetime, timezone
 
+    eop = tmp_path / "eop.txt"
+    eop.touch()
     env = {
         "density_frame_model": "iau76_80_eop",
-        "density_eop_path": "/tmp/eop.txt",
+        "density_eop_path": str(eop),
         "dut1_s": 0.2,
         "dat_s": 37.0,
     }
@@ -119,6 +122,36 @@ def test_local_solar_time_reuses_epoch_only_terms() -> None:
     assert sidereal.call_count == 1
     assert sun.call_count == 1
     assert _local_solar_time_epoch_terms.cache_info().hits == 1
+
+
+@pytest.mark.parametrize("model, frame", [("msis86", "iau76_80_eop"), ("jacchia70", "simple")])
+def test_atmospheric_epoch_caches_follow_eop_replacement(tmp_path, model, frame):
+    from sim.dynamics.orbit.atmosphere import density_from_model
+
+    def table(dut1_s):
+        return (
+            "NUM_OBSERVED_POINTS 2\n"
+            f"2024 1 1 60310 0 0 {dut1_s} 0 0 0 0 0 37\n"
+            f"2024 1 2 60311 0 0 {dut1_s} 0 0 0 0 0 37\n"
+        )
+
+    def density(path):
+        env = {
+            "density_frame_model": frame, "density_eop_path": str(path), "jd_utc_start": 2460311.0,
+            "f107": 150.0, "f107a": 150.0, "ap": 4.0,
+        }
+        return density_from_model(model, np.array([6500.0, 1000.0, 1600.0]), 0.0, env)
+
+    eop = tmp_path / "eop.txt"
+    fresh = tmp_path / "fresh.txt"
+    eop.write_text(table(-0.4), encoding="utf-8")
+    original = density(eop)
+    eop.write_text(table(0.4), encoding="utf-8")
+    fresh.write_text(table(0.4), encoding="utf-8")
+    refreshed = density(eop)
+    expected = density(fresh)
+    assert expected != original
+    assert refreshed == expected
 
 
 def test_de440_stage_environment_cache_is_keyed_by_model_inputs() -> None:

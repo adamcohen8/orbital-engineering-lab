@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,23 @@ def _packet(path: Path, settings: Mapping[str, Any] | None = None) -> dict[str, 
     )
 
 
+def _fit_count(settings: Mapping[str, Any], rows: list[dict[str, Any]]) -> int:
+    fit_only = settings.get("fit_only", False)
+    if not isinstance(fit_only, bool):
+        raise ValueError("optical fit_only must be boolean")
+    count = settings.get("fit_observation_count")
+    if count is not None:
+        if isinstance(count, bool) or not isinstance(count, int):
+            raise ValueError("optical fit_observation_count must be an integer")
+        return count
+    if fit_only:
+        return len(rows)
+    partitions = [row["partition"] for row in rows]
+    if "fit" in partitions and "holdout" in partitions:
+        return partitions.count("fit")
+    return max(3, len(rows) - max(1, len(rows) // 3))
+
+
 def resolve_settings(method: str, settings: Mapping[str, Any], sources: Mapping[str, Path]) -> dict[str, Any]:
     if method != METHODS[0]:
         raise ValueError(f"unsupported optical batch method {method!r}")
@@ -81,22 +99,10 @@ def resolve_settings(method: str, settings: Mapping[str, Any], sources: Mapping[
             "max_refinement_nfev": 48,
         },
     )
-    if "fit_observation_count" not in out and not bool(out.get("fit_only", False)):
+    if out.get("fit_observation_count") is None:
         source = source_name(out, source_map, fields=_SOURCE_FIELDS)
         if source is not None:
-            rows = list(_packet(source_map[source], out).get("observations", []) or [])
-            if len(rows) >= 4:
-                declared_fit = [
-                    row for row in rows if str(row.get("partition", "unassigned") or "unassigned").lower() == "fit"
-                ]
-                declared_holdout = [
-                    row for row in rows if str(row.get("partition", "unassigned") or "unassigned").lower() == "holdout"
-                ]
-                out["fit_observation_count"] = (
-                    len(declared_fit)
-                    if declared_fit and declared_holdout
-                    else max(3, len(rows) - max(1, len(rows) // 3))
-                )
+            out["fit_observation_count"] = _fit_count(out, _packet(source_map[source], out)["observations"])
     return out
 
 
@@ -135,18 +141,8 @@ def validate(method: str, settings: Mapping[str, Any], sources: Mapping[str, Pat
     rows = list(packet.get("observations", []) or [])
     if len(rows) < 3:
         raise ValueError("optical batch requires at least three observations")
-    fit_only = bool(raw_settings.get("fit_only", False))
-    fit_count = raw_settings.get("fit_observation_count")
-    if fit_count is None:
-        declared_fit = [row for row in rows if str(row.get("partition", "unassigned") or "unassigned").lower() == "fit"]
-        declared_holdout = [
-            row for row in rows if str(row.get("partition", "unassigned") or "unassigned").lower() == "holdout"
-        ]
-        fit_count = (
-            len(declared_fit) if declared_fit and declared_holdout else max(3, len(rows) - max(1, len(rows) // 3))
-        )
-    if isinstance(fit_count, bool) or not isinstance(fit_count, int):
-        raise ValueError("optical fit_observation_count must be an integer")
+    fit_count = _fit_count(raw_settings, rows)
+    fit_only = raw_settings.get("fit_only", False)
     if fit_only:
         if fit_count != len(rows) or fit_count < 3:
             raise ValueError("optical fit_only requires all observations and at least three rows")
@@ -164,6 +160,9 @@ def validate(method: str, settings: Mapping[str, Any], sources: Mapping[str, Pat
     if model != "optical_ra_dec":
         raise ValueError("optical_batch requires measurement_model='optical_ra_dec'")
     solver = nested(raw_settings, "solver")
+    delta = raw_settings.get("ambiguity_score_delta", solver.get("ambiguity_score_delta", 0.25))
+    if isinstance(delta, bool) or not isinstance(delta, (int, float)) or not math.isfinite(delta) or delta < 0:
+        raise ValueError("optical ambiguity_score_delta must be finite and non-negative")
     for field in ("max_hypotheses_to_refine", "max_refinement_nfev"):
         value = raw_settings.get(field, solver.get(field, 8 if field.startswith("max_hypotheses") else 48))
         if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
@@ -177,8 +176,6 @@ def _solver_options(settings: Mapping[str, Any], fit_count: int) -> dict[str, An
         "ambiguity_score_delta": settings.get("ambiguity_score_delta", solver.get("ambiguity_score_delta", 0.25)),
         "max_hypotheses_to_refine": settings.get("max_hypotheses_to_refine", solver.get("max_hypotheses_to_refine", 8)),
         "max_refinement_nfev": settings.get("max_refinement_nfev", solver.get("max_refinement_nfev", 48)),
-        "historical_case": bool(settings.get("historical_case", False)),
-        "case_label": str(settings.get("case_label", "od_batch_optical")),
     }
     return options
 
@@ -190,9 +187,8 @@ def run(method: str, settings: Mapping[str, Any], sources: Mapping[str, Path], o
     assert name is not None
     packet = _packet(source_map[name], settings)
     rows = list(packet.get("observations", []) or [])
-    fit_count = settings.get("fit_observation_count")
-    if fit_count is None:
-        fit_count = max(3, len(rows) - max(1, len(rows) // 3))
+    fit_count = _fit_count(settings, rows)
+    options = _solver_options(settings, fit_count)
     output = output_root(output_dir)
     if bool(settings.get("fit_only", False)):
         # The angles-only solver's fit-only mode is retained for explicit
@@ -203,7 +199,7 @@ def run(method: str, settings: Mapping[str, Any], sources: Mapping[str, Path], o
         report = run_angles_only_iod(
             packet,
             output_dir=output,
-            fit_observation_count=int(fit_count),
+            **options,
             fit_only=True,
             robust_loss="huber",
             sigma_clip_threshold=6.0,
@@ -212,7 +208,9 @@ def run(method: str, settings: Mapping[str, Any], sources: Mapping[str, Path], o
         report = assess_optical_recovery(
             packet,
             output_dir=output,
-            **_solver_options(settings, int(fit_count)),
+            historical_case=bool(settings.get("historical_case", False)),
+            case_label=str(settings.get("case_label", "od_batch_optical")),
+            **options,
         )
     common_report = dict(report)
     candidates = list(report.get("candidates", []) or [])
@@ -220,6 +218,12 @@ def run(method: str, settings: Mapping[str, Any], sources: Mapping[str, Path], o
         (item for item in candidates if item.get("hypothesis_id") == report.get("best_fit_candidate_id")),
         candidates[0] if candidates else None,
     )
+    if report.get("iod_status") in {"insufficiently_constrained", "ambiguous"}:
+        # Row counts alone cannot establish a usable optical solution.
+        common_report["quality_gates"] = {
+            "evidence_status": "review_required",
+            "iod_status": report["iod_status"],
+        }
     if best is not None:
         holdout_predictions = [
             {**dict(item), "partition": "holdout"} for item in list(best.get("holdout_predictions", []) or [])

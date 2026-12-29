@@ -1,0 +1,268 @@
+{
+  "cap:aero_pass": {
+    "title": "Evaluate an atmospheric pass",
+    "aliases": [
+      "atmospheric pass",
+      "bounded atmospheric pass",
+      "aerodynamic pass",
+      "entry pass"
+    ],
+    "summary": "Evaluate one validated bounded atmospheric-pass configuration and retain a digest-bound scalar summary with time-indexed samples. The study adapter delegates the domain calculation to sim.analysis.aero_mission and classifies completed, infeasible and inconclusive outcomes.",
+    "source": "docs/study-graph.md#The `aero_pass` capability",
+    "inputs": [
+      {
+        "product": "aero_pass_problem",
+        "unit": "configuration-defined",
+        "frame": "configuration-defined",
+        "time": "declared atmospheric-pass interval",
+        "condition": "The study document contains exactly one validated config object."
+      }
+    ],
+    "outputs": [
+      {
+        "product": "aero_pass",
+        "unit": "mixed declared metrics including kg, m/s, km, W/m^2, K and s",
+        "frame": "configuration-defined mission frame",
+        "time": "sample index and declared pass time",
+        "condition": "Samples and summary include input, result and sample semantic digests."
+      }
+    ],
+    "requires": [
+      "The configuration must pass aero_mission validation before execution.",
+      "The selected fidelity and pass count must remain within the local nominal step budget.",
+      "Unavailable metrics remain explicitly unavailable in the evidence."
+    ],
+    "limits": [
+      "The bounded adapter is model-dependent.",
+      "The result is not flight qualification or an operational recommendation.",
+      "A completed evidence packet does not establish accuracy outside its declared configuration and fidelity."
+    ],
+    "links": [
+      ["implemented_by", "module:sim.analysis.aero_mission", "sim/analysis/aero_mission.py#def run_case"],
+      ["exposed_through", "command:sim/study.py#execute", "sim/study.py#execute", "Use the local study execution catalog."],
+      ["tested_by", "test_file:sim/tests/test_aero_study_execution.py", "sim/tests/test_aero_study_execution.py#def test_aero_pass_executes_and_recomputes"]
+    ]
+  },
+  "cap:aero_comparison": {
+    "title": "Compare atmospheric passes",
+    "aliases": [
+      "atmospheric pass comparison",
+      "compare entry cases",
+      "aero trade",
+      "fuel comparison"
+    ],
+    "summary": "Evaluate two to eight bounded atmospheric cases under matched physical assumptions, rank eligible cases by the supported fuel-minimization objective, and retain per-case eligibility and comparison evidence.",
+    "source": "docs/study-graph.md#`aero_comparison` evaluates",
+    "inputs": [
+      {
+        "product": "aero_comparison_problem",
+        "unit": "configuration-defined",
+        "frame": "configuration-defined",
+        "time": "declared atmospheric-pass interval",
+        "condition": "The problem contains two to eight cases with a direct-propulsion baseline."
+      },
+      {
+        "product": "aero_pass",
+        "unit": "mixed declared metrics including kg, m/s, km, W/m^2, K and s",
+        "frame": "configuration-defined mission frame",
+        "time": "sample index and declared pass time",
+        "condition": "An upstream pass is optional and, when supplied, must bind the baseline result digest."
+      }
+    ],
+    "outputs": [
+      {
+        "product": "aero_comparison",
+        "unit": "fuel kg and declared case metrics",
+        "frame": "configuration-defined mission frame",
+        "time": "case results over the declared pass interval",
+        "condition": "The packet retains case eligibility, objective availability, ranking and claim limits."
+      }
+    ],
+    "requires": [
+      "Every case must match the baseline on resolved physical assumptions outside the declared strategy fields.",
+      "Only the fuel_kg minimize objective is supported by this local adapter.",
+      "A supplied aero_pass parent must match both the baseline configuration and result semantic digest."
+    ],
+    "limits": [
+      "The comparison ranks only the supplied bounded cases.",
+      "It does not establish global optimality or flight readiness.",
+      "Infeasible and unavailable-objective cases remain in evidence and are excluded from eligibility."
+    ],
+    "links": [
+      ["implemented_by", "module:sim.analysis.study_execution", "sim/analysis/study_execution.py#def _aero_comparison"],
+      ["depends_on", "cap:aero_pass", "sim/analysis/study_graph.py#CAPABILITY_GRAPH_CONTRACTS", "The parent binds the baseline result semantic digest."],
+      ["exposed_through", "command:sim/study.py#execute", "sim/study.py#execute", "Use the local study execution catalog."],
+      ["tested_by", "test_file:sim/tests/test_aero_study_execution.py", "sim/tests/test_aero_study_execution.py#def test_aero_comparison_binds_upstream_result_digest"]
+    ]
+  },
+  "cap:conjunction_assessment": {
+    "title": "Inspect a CDM or assess a bounded two-object conjunction",
+    "aliases": [
+      "conjunction assessment",
+      "closest approach",
+      "miss distance",
+      "collision probability",
+      "CDM assessment",
+      "encounter geometry"
+    ],
+    "summary": "Assess a bounded two-object encounter from trajectory histories and declared covariances, refining time of closest approach, constructing encounter geometry, optionally evaluating educational 2D collision probability, and retaining explicit evidence and dispositions.",
+    "source": "docs/conjunction-assessment.md#Conjunction Assessment",
+    "inputs": [
+      {
+        "product": "trajectory",
+        "unit": "position km and velocity km/s",
+        "frame": "common ECI frame, with EME2000 or GCRF for the bounded CDM profile",
+        "time": "absolute epoch-tagged history over the search window",
+        "condition": "The window must bracket an interior closest approach for covariance projection and Pc."
+      },
+      {
+        "product": "covariance",
+        "unit": "6x6 mixed km and km/s covariance",
+        "frame": "ECI Cartesian covariance at TCA",
+        "time": "declared time of closest approach",
+        "condition": "Each covariance must be finite, symmetric and positive semidefinite."
+      }
+    ],
+    "outputs": [
+      {
+        "product": "conjunction_assessment",
+        "unit": "miss distance km, relative speed km/s, collision probability dimensionless",
+        "frame": "encounter frame derived from the relative ECI state",
+        "time": "refined TCA within the declared search window",
+        "condition": "The evidence records geometry, covariance projection, convergence and candidate rescreening when requested."
+      }
+    ],
+    "requires": [
+      "The assessment supports a bounded two-object profile and rejects unsupported CDM shapes and units.",
+      "A boundary closest approach is reported as an incomplete search and withholds Pc.",
+      "The declared covariance applies at TCA and is not propagated when a candidate moves TCA."
+    ],
+    "limits": [
+      "This is an inspectable research and education workflow, not an operational catalog-screening service.",
+      "Educational Pc assumes Gaussian independent errors, linear relative motion through the encounter, plane projection and a circular combined body.",
+      "A candidate disposition is not risk acceptance, a maneuver recommendation or safety certification."
+    ],
+    "links": [
+      ["implemented_by", "py:sim.analysis.conjunction_workflow.assess_conjunction", "sim/analysis/conjunction_workflow.py#def assess_conjunction"],
+      ["exposed_through", "command:sim/conjunction.py#assess", "sim/conjunction.py#assess"],
+      ["exposed_through", "mcp:oel.assess_conjunction.v1", "integrations/oel_mcp/standalone_tools.py#oel.assess_conjunction.v1"],
+      ["uses", "stage:conjunction.hermite", "sim/numeric_capabilities.py#register(\"conjunction.hermite\"", "Rust is the default geometry interpolation path when the native capability is available."],
+      ["uses", "stage:conjunction.integrand", "sim/numeric_capabilities.py#register(\"conjunction.integrand\"", "Rust is the default conditional-Gaussian integrand path."],
+      ["tested_by", "test_file:sim/tests/test_conjunction_analysis.py", "sim/tests/test_conjunction_analysis.py#def test_tca_refinement_recovers_linear_analytic_solution"]
+    ]
+  },
+  "cap:constellation_design": {
+    "title": "Compare a bounded set of Walker or shell constellations and ground networks",
+    "aliases": [
+      "constellation design",
+      "Walker constellation trade",
+      "ground-network design",
+      "coverage trade",
+      "satellite constellation comparison"
+    ],
+    "summary": "Generate and rank an explicit small inventory of Walker Delta, Walker Star or circular-shell candidates, propagate members with ONP, evaluate ideal-nadir coverage and same-epoch ground links, and retain transparent score and replay evidence.",
+    "source": "docs/constellation-design.md#Constellation And Ground-Network Design",
+    "inputs": [
+      {
+        "product": "design_problem",
+        "unit": "angles deg, distances km, RF quantities in declared SI units",
+        "frame": "ECI propagation with WGS84 ground sites",
+        "time": "absolute Julian UTC epoch and uniform seconds over the declared duration",
+        "condition": "The problem contains one to eight explicit candidates and bounded coverage, link and objective settings."
+      },
+      {
+        "product": "trajectory",
+        "unit": "generated position km and velocity km/s histories",
+        "frame": "ECI",
+        "time": "sampled scenario seconds",
+        "condition": "The local adapter generates this product from each candidate through ONP."
+      }
+    ],
+    "outputs": [
+      {
+        "product": "constellation_design",
+        "unit": "coverage and network fractions dimensionless, link quantities in declared SI units",
+        "frame": "Earth-fixed ground-site geometry and ECI member histories",
+        "time": "sampled scenario seconds",
+        "condition": "Evidence includes every supplied candidate's score components, feasibility, rank and resource estimates."
+      }
+    ],
+    "requires": [
+      "The candidate inventory, sample count, integration work, coverage grid and link calculations must remain within public bounds.",
+      "The default numeric backend is Rust for ONP, global coverage and directed-link kernels; explicit Python selects the reference implementation.",
+      "No recommendation is emitted when all supplied candidates miss declared service thresholds."
+    ],
+    "limits": [
+      "The result is a bounded design trade over the supplied candidates, not a global constellation optimizer.",
+      "Sensor attitude is ideal analytic nadir and ground links omit weather, terrain, interference, protocols, reliability and schedule contention.",
+      "The workflow is engineering analysis support, not operational qualification or deployment authority."
+    ],
+    "links": [
+      ["implemented_by", "py:sim.analysis.constellation_design.solve_constellation_design", "sim/analysis/constellation_design.py#def solve_constellation_design"],
+      ["exposed_through", "command:sim/constellation_design.py#solve", "sim/constellation_design.py#solve"],
+      ["exposed_through", "mcp:oel.run_constellation_design.v1", "integrations/oel_mcp/standalone_tools.py#oel.run_constellation_design.v1"],
+      ["demonstrated_by", "example:examples/constellation_design/public_walker_ground_network_trade.json", "examples/constellation_design/public_walker_ground_network_trade.json#oel.constellation_design_problem.v1"],
+      ["uses", "stage:orbit.step", "sim/numeric_capabilities.py#register(\"orbit.step\"", "The default ONP member propagation path."],
+      ["uses", "py:sim.rust_coverage_backend.try_surface_targets_tile", "sim/analysis/global_coverage.py#from sim.rust_coverage_backend import try_surface_targets_tile", "Native tiled coverage where admitted."],
+      ["tested_by", "test_file:sim/tests/test_constellation_design.py", "sim/tests/test_constellation_design.py#def test_solve_is_deterministic_and_retains_transparent_ranking_evidence"],
+      ["tested_by", "test_file:sim/tests/test_constellation_design.py", "sim/tests/test_constellation_design.py#def test_artifacts_replay_authoritatively_and_reject_tampering"]
+    ]
+  },
+  "cap:orbit_lifetime": {
+    "title": "Propagate one deterministic drag-decay case or compare frozen atmosphere assumptions",
+    "aliases": [
+      "orbit lifetime",
+      "drag decay",
+      "reentry threshold",
+      "atmosphere comparison",
+      "deorbit lifetime"
+    ],
+    "summary": "Propagate one declared low-orbit spacecraft case with ONP drag, refine configured altitude crossings, retain JSON and CSV evidence, and compare atmosphere models while holding other inputs fixed.",
+    "source": "docs/orbit-lifetime.md#Deterministic Orbit Lifetime Analysis",
+    "inputs": [
+      {
+        "product": "trajectory",
+        "unit": "ECI position km and velocity km/s",
+        "frame": "ECI",
+        "time": "absolute epoch plus declared duration in seconds",
+        "condition": "The initial state, horizon, cadence, thresholds and spacecraft assumptions must be finite and bounded."
+      },
+      {
+        "product": "environment",
+        "unit": "atmospheric density kg/m^3 and model-specific declared parameters",
+        "frame": "geocentric altitude domain with frozen atmosphere inputs",
+        "time": "constant or declared atmosphere parameters over the study horizon",
+        "condition": "A comparison changes only the normalized atmosphere record."
+      }
+    ],
+    "outputs": [
+      {
+        "product": "orbit_lifetime",
+        "unit": "altitude km, density kg/m^3, acceleration km/s^2 and event time s",
+        "frame": "ECI state with geocentric altitude events",
+        "time": "sampled scenario seconds and refined threshold crossings",
+        "condition": "The packet retains the effective atmosphere, terminal outcome, resource use, event brackets and implementation identity."
+      }
+    ],
+    "requires": [
+      "The selected atmosphere model and its altitude domain must cover the declared propagation interval.",
+      "The default Rust backend prepares the ONP RK4 force and stage context when the selected force model supports it.",
+      "Replay must use the exact retained artifacts and normalized problem identity."
+    ],
+    "limits": [
+      "A horizon-complete result does not predict infinite lifetime and is not extrapolated beyond the final authoritative state.",
+      "Threshold events are instantaneous geocentric-altitude crossings, not regulatory findings or surviving-debris assessments.",
+      "Parity and fixed-state external comparisons are bounded evidence, not independent propagated-lifetime qualification."
+    ],
+    "links": [
+      ["implemented_by", "py:sim.analysis.orbit_lifetime.assess_orbit_lifetime", "sim/analysis/orbit_lifetime.py#def assess_orbit_lifetime"],
+      ["exposed_through", "command:sim/orbit_lifetime.py#analyze", "sim/orbit_lifetime.py#analyze"],
+      ["exposed_through", "mcp:oel.run_orbit_lifetime.v1", "integrations/oel_mcp/standalone_tools.py#oel.run_orbit_lifetime.v1"],
+      ["demonstrated_by", "example:examples/orbit_lifetime/public_low_orbit_decay_problem.json", "examples/orbit_lifetime/public_low_orbit_decay_problem.json#oel.orbit_lifetime_problem.v1"],
+      ["demonstrated_by", "example:examples/orbit_lifetime/public_atmosphere_comparison.json", "examples/orbit_lifetime/public_atmosphere_comparison.json#oel.orbit_lifetime_comparison_problem.v1"],
+      ["uses", "stage:orbit.step", "sim/numeric_capabilities.py#register(\"orbit.step\"", "The default native ONP RK4 integration path."],
+      ["tested_by", "test_file:sim/tests/test_orbit_lifetime.py", "sim/tests/test_orbit_lifetime.py#def test_decay_reaches_all_thresholds_and_stops_at_refined_reentry"],
+      ["tested_by", "test_file:sim/tests/test_orbit_lifetime.py", "sim/tests/test_orbit_lifetime.py#def test_single_and_comparison_artifacts_replay_and_fail_closed"]
+    ]
+  }
+}

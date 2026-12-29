@@ -77,6 +77,14 @@ def test_desktop_preserves_unrelated_app(tmp_path):
     assert (app / "user-file").read_text() == "preserve"
 
 
+def test_linux_empty_data_home_uses_default_menu(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("XDG_DATA_HOME", "")
+    target = publish_trainer(installed(tmp_path), home=tmp_path, system="linux")["path"]
+    assert Path(target) == tmp_path / ".local/share/applications/oel-rpo-trainer.desktop"
+    assert not (tmp_path / "applications").exists()
+
+
 def test_linux_entry_and_core_opt_out(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "menu"))
     paths = installed(tmp_path)
@@ -120,12 +128,15 @@ def test_core_profile_does_not_create_trainer_icons(tmp_path, system, monkeypatc
     assert not (tmp_path / "Applications").exists()
 
 
-def test_windows_publication_embeds_icon_before_stable_launcher_payload(tmp_path, monkeypatch):
+@pytest.mark.parametrize("empty_appdata", [False, True])
+def test_windows_publication_embeds_icon_before_stable_launcher_payload(tmp_path, monkeypatch, empty_appdata):
     import pip._vendor.distlib as distlib
     import pip._vendor.distlib.scripts as scripts
 
     paths = installed(tmp_path)
-    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.chdir(tmp_path)
+    roaming = tmp_path / ("AppData/Roaming" if empty_appdata else "roaming")
+    monkeypatch.setenv("APPDATA", "" if empty_appdata else str(roaming))
     stock = Path(distlib.__file__).with_name("w64.exe").read_bytes()
     icon_calls = []
 
@@ -188,6 +199,9 @@ def test_windows_publication_embeds_icon_before_stable_launcher_payload(tmp_path
     assert icon_calls == [icon]
     shortcut_command, shortcut_options = calls[-1]
     assert shortcut_options["env"]["OEL_TRAINER_ICON"] == str(icon)
+    assert Path(shortcut_options["env"]["OEL_TRAINER_LINK"]) == (
+        roaming / "Microsoft/Windows/Start Menu/Programs/RPO Trainer.lnk"
+    )
     assert '$s.IconLocation="$env:OEL_TRAINER_ICON,0"' in shortcut_command[-1]
 
 
@@ -324,7 +338,7 @@ def test_windows_desktop_script_forwards_to_activation_bound_launcher_each_launc
 def test_trainer_dispatch_uses_managed_engine_and_writable_cwd(tmp_path, monkeypatch):
     paths = installed(tmp_path)
     source = tmp_path / "source"
-    monkeypatch.setattr(cli, "_selected_engine", lambda *args: ("0.30.0", source, Path(sys.executable), "developer"))
+    monkeypatch.setattr(cli, "_selected_engine", lambda *args: ("0.30.0", source, Path(sys.executable), "developer", False))
     calls = []
     monkeypatch.setattr(
         cli.subprocess, "run", lambda argv, **kw: calls.append((argv, kw)) or SimpleNamespace(returncode=0)

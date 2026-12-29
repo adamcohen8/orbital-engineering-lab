@@ -260,7 +260,7 @@ class UncertaintyLedger:
             raise ValueError("uncertainty source IDs must be unique in a ledger")
         source_map = {item.source_id: item for item in sources}
         for source in sources:
-            unknown = sorted(set(source.dependencies) - set(source_ids))
+            unknown = sorted({dep for dep in source.dependencies if dep not in source_map})
             if unknown:
                 raise ValueError(f"source {source.source_id!r} has unknown dependencies: {unknown}")
         # A dependency is provenance, not a second covariance contribution,

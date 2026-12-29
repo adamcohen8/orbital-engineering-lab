@@ -54,6 +54,43 @@ def test_exports_read_saved_evidence_without_modifying_it(tmp_path, format):
     assert hashlib.sha256(db.read_bytes()).hexdigest() == before
 
 
+@pytest.mark.parametrize(
+    ("default", "override", "achieved"),
+    [("general", "", False), ("special", "general", False), ("general", "special", True)],
+)
+def test_review_does_not_export_static_ogp_attitude(tmp_path, default, override, achieved):
+    from sim.data_io.objects import export_object
+
+    run = make_review(tmp_path / "run", frame="ECI")
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        config = json.loads(conn.execute("SELECT config_json FROM run_metadata").fetchone()[0])
+        config["simulator"]["dynamics"]["orbit"] = {"propagation_method": default}
+        config["objects"] = {"SAT": {"propagation_method": override}}
+        raw = json.dumps(config, sort_keys=True)
+        conn.execute(
+            "UPDATE run_metadata SET config_json=?, config_sha256=?",
+            (raw, hashlib.sha256(raw.encode()).hexdigest()),
+        )
+        conn.execute("INSERT INTO time_samples SELECT sample_index, time_s FROM object_state")
+
+    assert read_review(run).trajectory.states.shape == (3, 6)
+    output = tmp_path / "attitude.aem"
+    if achieved:
+        export_review(run, output, format="aem-kvn")
+        assert output.is_file()
+    else:
+        with pytest.raises(DataIOError, match="OGP"):
+            export_review(run, output, format="aem-kvn")
+        assert not output.exists()
+
+    power = tmp_path / "power.json"
+    export_object(run, power, format="power-history", object_id="SAT")
+    history = json.loads(power.read_text())
+    assert history["attitude_source_kind"] == ("achieved" if achieved else "not_required")
+    assert len(history["samples"]) == 3
+    assert all((sample["attitude_quat_bn"] is not None) == achieved for sample in history["samples"])
+
+
 def test_review_covariance_and_exact_selection_preserve_cross_terms(tmp_path):
     run = make_review(tmp_path / "run", covariance=True)
     selection = read_review(run, start_s=30, stop_s=60)
@@ -247,6 +284,26 @@ def test_cli_sample_export_receipt_matches_epoch_and_covariance(tmp_path, capsys
         assert result["sample_index"] == 1
 
 
+def test_opm_from_completed_run_product_preserves_the_selected_mass(tmp_path):
+    from sim.handoff import export_completed_run_state
+
+    run = make_review(tmp_path / "run")
+    with sqlite3.connect(run / "review/run.sqlite") as db:
+        config = json.loads(db.execute("SELECT config_json FROM run_metadata").fetchone()[0])
+        config["objects"] = {"SAT": {"kind": "satellite", "role": "target", "specs": {"mass_kg": 120.0}}}
+        text = json.dumps(config, sort_keys=True)
+        db.execute(
+            "UPDATE run_metadata SET config_json=?, config_sha256=?, review_schema_version='1'",
+            (text, hashlib.sha256(text.encode()).hexdigest()),
+        )
+    path = tmp_path / "state.json"
+    export_completed_run_state(run, output_path=path, object_id="SAT")
+    trajectory = trajectory_from_state_product(path)
+    assert trajectory.metadata["object_specs"]["mass_kg"] == 120.0
+    assert trajectory.metadata["resource_state"]["mass_kg"] == 100.0
+    assert float(opm_from_trajectory(trajectory, sample_index=0).physical["MASS"]) == 100.0
+
+
 def test_state_product_exports_preserve_product_quality_without_reexecution(tmp_path):
     product = ROOT / "sim/interchange/examples/state_estimate_accepted_current.json"
     trajectory = trajectory_from_state_product(product)
@@ -312,3 +369,15 @@ def test_export_table_precision_rejects_invalid_requests_even_on_empty_results(t
         with pytest.raises(ValueError, match="precision override column|Decimal places"):
             export_review_table(run, tmp_path / "output", query="SELECT 1.0 AS x WHERE 0", **args)
         assert not (tmp_path / "output").exists()
+
+
+def test_single_sample_cannot_be_published_as_power_history(tmp_path):
+    from sim.data_io.objects import export_object
+
+    run = make_review(tmp_path / "run", times=[0.0])
+    with sqlite3.connect(run / "review/run.sqlite") as conn:
+        conn.execute("INSERT INTO time_samples SELECT sample_index, time_s FROM object_state")
+    output = tmp_path / "power.json"
+    with pytest.raises(DataIOError, match="History samples must contain between 2 and"):
+        export_object(run, output, format="power-history", object_id="SAT")
+    assert not output.exists()

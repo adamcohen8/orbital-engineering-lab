@@ -122,6 +122,46 @@ def test_text_overlaps_preserve_issue_order_padding_and_legend_exclusions() -> N
     ]
 
 
+@pytest.mark.parametrize("vertical", [False, True])
+@pytest.mark.parametrize("padding", [0.0, 1.0, np.nextafter(1.0, 0.0)])
+def test_text_overlap_sweep_matches_display_order_all_pairs(vertical, padding):
+    boxes = []
+    for i in range(120):
+        position = (i * 41) % 120
+        x, y = float(position * 5), float(i % 3)
+        width, height = (6.0 if i % 2 else 15.0), 8.0
+        if vertical:
+            x, y, width, height = y, x, height, width
+        box = Bbox.from_bounds(x, y, width, height)
+        boxes.append(quality._TextBox(str(i), "legend" if i % 5 == 0 else "x_tick", None, box))
+
+    expected = []
+    for i, a in enumerate(boxes):
+        for b in boxes[i + 1:]:
+            if a.kind != b.kind:
+                continue
+            w = float(min(a.bbox.x1, b.bbox.x1) - max(a.bbox.x0, b.bbox.x0))
+            h = float(min(a.bbox.y1, b.bbox.y1) - max(a.bbox.y0, b.bbox.y0))
+            if w > padding and h > padding:
+                expected.append(((a.key, b.key), w, h))
+    issues = quality._text_overlap_issues(boxes, policy=PlotQualityPolicy(collision_padding_px=padding))
+    assert expected
+    assert [(issue.artists, issue.value["overlap_width_px"], issue.value["overlap_height_px"])
+            for issue in issues] == expected
+
+
+def test_text_overlap_nonfinite_bounds_keep_scalar_orientation():
+    boxes = [
+        quality._TextBox(str(i), "annotation", None, Bbox.from_extents(0, i * 20, 10, i * 20 + 10))
+        for i in range(40)
+    ]
+    boxes.append(quality._TextBox("nan", "annotation", None, Bbox.from_extents(0, np.nan, 10, 10)))
+    issues = quality._text_overlap_issues(boxes, policy=PlotQualityPolicy())
+    assert [(issue.artists, issue.value) for issue in issues] == [
+        (("0", "nan"), {"overlap_width_px": 10.0, "overlap_height_px": 10.0})
+    ]
+
+
 def test_legend_coverage_matches_scalar_containment_at_edges_and_gaps() -> None:
     vertices = np.array([
         [0, -1], [1, 1], [0, 1], [1, -1], [0.5, 0], [np.nextafter(1.0, 2.0), 0],
@@ -136,6 +176,21 @@ def test_legend_coverage_matches_scalar_containment_at_edges_and_gaps() -> None:
         for points in (vertices, vertices[::-2], vertices[:0], np.ma.array(vertices, mask=False)):
             expected = sum(1 for x, y in points if bbox.contains(float(x), float(y)))
             assert quality._count_legend_vertices(points, bbox) == expected
+
+
+def test_quality_policy_reflows_axis_margins_after_formatting() -> None:
+    fig, ax = plt.subplots(figsize=(8, 4))
+    try:
+        ax.plot([0.0, 10.0], [2145.0005, 2145.0025])
+        ax.set_ylabel("Recorded distance (m)")
+        fig.tight_layout()
+        limits = ax.get_ylim()
+        report = apply_plot_quality_policy(fig)
+        assert report.automated_status == "passed", report.issues
+        assert "reflowed layout for clipped axis text" in report.repairs
+        assert ax.get_ylim() == limits
+    finally:
+        plt.close(fig)
 
 
 def test_quality_assessment_detects_below_minimum_font_size() -> None:

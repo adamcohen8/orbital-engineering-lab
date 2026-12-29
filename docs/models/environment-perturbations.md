@@ -194,7 +194,7 @@ earlier. The maintained MSIS-86 profile uses daily Ap (switch 9 set to +1).
 An explicit `msis86_ap` overrides the table's daily value.
 
 At the rotation axis, solar time follows the longitude convention returned by
-the geodetic conversion. The Python, optional Numba, and optional Rust paths
+the geodetic conversion. The Rust, Python reference and optional Numba paths
 share this input contract. MSIS-86 retains its legacy solar-time convention.
 
 The drag acceleration is:

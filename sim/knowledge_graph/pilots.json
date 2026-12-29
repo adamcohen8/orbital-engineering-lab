@@ -1,0 +1,16 @@
+{
+  "cap:fit_review": [
+    [
+      "demonstrated_by",
+      "example:fit-review",
+      "docs/data-io.md#oel io fit-review outputs/onp"
+    ]
+  ],
+  "cap:scheduled_resources": [
+    [
+      "demonstrated_by",
+      "example:fixed-schedule-assessment",
+      "docs/scheduled-resources.md#result = assess_scheduled_resources"
+    ]
+  ]
+}

@@ -38,6 +38,13 @@ def _write(path: Path, value: object) -> Path:
     return path
 
 
+@pytest.mark.parametrize("horizon", [1.5, True])
+def test_receipt_rejects_inexact_horizon_for_precomputed_proxies(horizon):
+    settings = {"mode": "fit", "records_data": _rows(), "horizon_days": [horizon]}
+    with pytest.raises(ValueError, match="horizon_days"):
+        validate("receiver_calibration", settings, {})
+
+
 def test_receipt_fit_is_source_bound_and_serializable(tmp_path: Path) -> None:
     source = _write(tmp_path / "development.json", _rows())
     settings = {
@@ -159,6 +166,11 @@ def test_precision_bridge_rejects_future_history_and_source_mismatch(tmp_path: P
     )
     assert attached["receiver_calibration"]["causal"] is True
     assert attached["receiver_calibration"]["model_sha256"] == result["model_sha256"]
+    for packet in (forecast, {"times_s": forecast["times_s"]}):
+        matched = apply_receiver_calibration_forecast(
+            packet, model, [current], issue_id="eval-00", issue_time_s=origin
+        )
+        assert matched["receiver_calibration"] == attached["receiver_calibration"]
     with pytest.raises(ValueError, match="future"):
         apply_receiver_calibration_forecast(
             forecast,
@@ -191,3 +203,109 @@ def test_adapter_rejects_unknown_fields_and_embedded_method(tmp_path: Path) -> N
             {"method": "receiver_calibration", "records_source": "development"},
             {"development": source},
         )
+
+
+def test_raw_receiver_history_uses_frozen_maturity_grid(tmp_path: Path) -> None:
+    from sim.estimation.receiver_calibration import fit_causal_receiver_calibration
+
+    model = fit_causal_receiver_calibration(_rows()["records"], horizon_days=(2,), time_step_s=3600.0)
+    origin = 200 * 86_400.0
+    forecast = {"forecast_origin_s": origin, "times_s": [origin + 3600], "issue_id": "now"}
+    prior = {"issue_id": "prior", "issue_time_s": origin - 7200}
+    current = {"issue_id": "now", "issue_time_s": origin}
+    raw = [
+        {**prior, "state": [5, 6], "forecasts": {"2": [10, 12]}},
+        {**current, "state": [7, 8], "forecasts": {}},
+    ]
+    mature = [{**prior, "proxy": None}, {**current, "proxy": [3, 4]}]
+    expected = apply_receiver_calibration_forecast(forecast, model, mature)
+    assert expected["receiver_calibration"]["proxy_count"] == 1
+    assert apply_receiver_calibration_forecast(forecast, model, raw) == expected
+
+    settings = {"mode": "apply", "model_data": model.to_mapping(), "history_data": raw}
+    result = run("receiver_calibration", settings, {}, tmp_path / "apply")
+    assert result["forecasts"]["forecasts"][-1]["mean"] == expected["receiver_calibration"]["mean"]
+    for key, value in (("horizon_days", [1]), ("time_step_s", 86400)):
+        with pytest.raises(ValueError, match=key):
+            validate("receiver_calibration", {**settings, key: value}, {})
+
+
+def test_receiver_issue_override_cannot_admit_future_history() -> None:
+    from sim.estimation.receiver_calibration import fit_causal_receiver_calibration
+
+    model = fit_causal_receiver_calibration(_rows()["records"])
+    origin = 200 * 86_400.0
+    forecast = {"forecast_origin_s": origin, "times_s": [origin + 3600], "issue_id": "now"}
+    future = {"issue_id": "now", "issue_time_s": origin + 1800, "proxy": [3, 4]}
+    with pytest.raises(ValueError, match="forecast_origin_s"):
+        apply_receiver_calibration_forecast(forecast, model, [future], issue_time_s=origin + 1800)
+
+
+@pytest.mark.parametrize("inline", [True, False])
+def test_fit_and_predict_splits_only_the_original_archive(tmp_path: Path, inline: bool) -> None:
+    archive = _rows()
+    rows = archive["records"]
+    settings = {"mode": "fit_and_predict", "fit_until_s": rows[15]["issue_time_s"]}
+    if inline:
+        settings["records_data"] = archive
+        sources = {}
+    else:
+        settings["records_source"] = "archive"
+        sources = {"archive": _write(tmp_path / "archive.json", archive)}
+    result = run("receiver_calibration", settings, sources, tmp_path / "combined")
+    # Three additional issue days are purged after the 16 fitted rows.
+    predictions = result["forecasts"]["forecasts"]
+    assert [row["issue_id"] for row in predictions] == [row["issue_id"] for row in rows[19:]]
+    assert predictions[0]["proxy_count"] == 1
+
+    # A separately supplied history with the same source binding is independent.
+    with pytest.raises(ValueError, match="overlaps frozen training IDs"):
+        run("receiver_calibration", dict(settings, history_data=_rows()), sources, tmp_path / "overlap")
+
+    rows[-1]["issue_id"] = rows[0]["issue_id"]
+    with pytest.raises(ValueError, match="overlaps frozen training IDs"):
+        run("receiver_calibration", dict(settings, records_data=archive), {}, tmp_path / "reused-id")
+
+
+def test_fit_and_predict_needs_labels_only_for_fitting_and_excludes_rejected_rows(tmp_path: Path) -> None:
+    archive = _rows()
+    rows = archive["records"]
+    settings = {"mode": "fit_and_predict", "fit_until_s": rows[15]["issue_time_s"], "records_data": archive}
+    for row in rows[16:]:
+        del row["target_error"]
+    rows[19].update(status="rejected", proxy=[1.0e6, 1.0e6])
+    result = run("receiver_calibration", settings, {}, tmp_path / "combined")
+    predictions = result["forecasts"]["forecasts"]
+    assert [row["issue_id"] for row in predictions] == [row["issue_id"] for row in rows[20:]]
+    assert predictions[0]["proxy_count"] == 1
+    del rows[15]["target_error"]
+    with pytest.raises(ValueError, match="target_error"):
+        validate("receiver_calibration", settings, {})
+
+
+@pytest.mark.parametrize("mode", ["fit_and_predict", "apply"])
+@pytest.mark.parametrize("history", ["inline", "file", "selector"])
+def test_null_prediction_history_never_falls_back_to_other_rows(tmp_path, mode, history):
+    from sim.estimation.receiver_calibration import fit_causal_receiver_calibration
+
+    archive = _rows()
+    rows = archive["records"]
+    if mode == "fit_and_predict":
+        settings = {"mode": mode, "fit_until_s": rows[15]["issue_time_s"], "records_data": archive}
+    else:
+        model = fit_causal_receiver_calibration(rows[:16], source=archive["source"])
+        settings = {"mode": mode, "model_data": model.to_mapping(), "records_data": {**archive, "records": rows[19:]}}
+    sources = {}
+    if history == "inline":
+        settings["history_data"] = None
+    elif history == "file":
+        settings["history_source"] = "forecast"
+        sources["forecast"] = _write(tmp_path / "forecast.json", None)
+    else:
+        settings["history_source"] = None
+    output = tmp_path / "combined"
+    with pytest.raises(ValueError, match="prediction history cannot be null"):
+        validate("receiver_calibration", settings, sources)
+    with pytest.raises(ValueError, match="prediction history cannot be null"):
+        run("receiver_calibration", settings, sources, output)
+    assert not (output / "receiver_calibration_receipt.json").exists()

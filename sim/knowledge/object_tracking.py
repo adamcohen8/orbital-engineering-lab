@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from array import array
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -31,7 +32,7 @@ KnowledgeSummaryValue = Any
 
 
 def _normalize_tracking_numeric_backend(value: str | None) -> str:
-    backend = normalize_numeric_backend("python" if value is None else value, error_message="knowledge numeric_backend must be python or rust")
+    backend = normalize_numeric_backend(value, error_message="knowledge numeric_backend must be python or rust")
     return backend
 
 
@@ -408,6 +409,7 @@ class _Track:
             if _normalize_measurement_model(self.measurement_model) != "state":
                 raise ValueError("measured_state estimator requires measurement_model='state'.")
             if meas is None:
+                self._record_consistency(target_truth, None, t_s)
                 return self.belief
             self.belief = StateBelief(
                 state=np.array(meas.vector, dtype=float).reshape(6).copy(),
@@ -866,8 +868,8 @@ class ObjectKnowledgeBase:
         self._rng = np.random.default_rng() if rng is None else rng
         self._tracks: dict[str, _Track] = {}
 
-        target_ids = [str(cfg.target_id) for cfg in tracked_objects if str(cfg.target_id) != str(observer_id)]
-        duplicates = sorted({target_id for target_id in target_ids if target_ids.count(target_id) > 1})
+        target_counts = Counter(str(cfg.target_id) for cfg in tracked_objects if str(cfg.target_id) != str(observer_id))
+        duplicates = sorted(target_id for target_id, count in target_counts.items() if count > 1)
         if duplicates:
             raise ValueError(f"tracked object target_id values must be unique; duplicates: {', '.join(duplicates)}.")
 
@@ -952,6 +954,8 @@ class ObjectKnowledgeBase:
         for target_id, track in self._tracks.items():
             tgt = world_truth.get(target_id)
             if tgt is None:
+                # A held belief is still available, but no new sample was acquired.
+                track.last_measurement_vector = None
                 continue
             b = track.step(observer_truth, tgt, t_s, observer_belief)
             if b is not None:

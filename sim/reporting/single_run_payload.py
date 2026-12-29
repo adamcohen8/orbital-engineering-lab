@@ -207,24 +207,31 @@ def _summarize_fsw_actuator_realizations(
             float(np.linalg.norm(np.asarray(row.get("realized_force_n", (0.0, 0.0, 0.0)), dtype=float)))
             for row in rows
         ]
-        continuous_force_norms = [
-            norm
-            for row, norm in zip(rows, force_norms, strict=True)
-            if any(
-                str(field.get("name", "")) == "throttle"
-                for field in list(row.get("device_state", []) or [])
-                if isinstance(field, dict)
-            )
-        ]
+        continuous_force_norms = []
+        rcs_active = 0
+        peak_rcs_request = 0.0
+        for row, norm in zip(rows, force_norms, strict=True):
+            fields = {
+                field.get("name") for field in row.get("device_state", []) or [] if isinstance(field, dict)
+            }
+            if "throttle" in fields:
+                continuous_force_norms.append(norm)
+            if "valve_open" in fields:
+                # A commanded valve can be open even when the propellant
+                # budget suppressed the entire realized force.
+                if norm > 1e-15:
+                    rcs_active += 1
+                requested = row.get("requested_force_n", (0.0, 0.0, 0.0))
+                peak_rcs_request = max(peak_rcs_request, float(np.linalg.norm(requested)))
         summary[str(object_id)] = {
             "actuator_stack_samples": len(rows),
             "fault_stuck_off_samples": 0,
-            "rcs_active_samples": 0,
+            "rcs_active_samples": rcs_active,
             "magnetorquer_active_samples": 0,
             "cmg_active_samples": 0,
             "wheel_desaturation_samples": 0,
             "max_gimbal_angle_rad": 0.0,
-            "max_commanded_rcs_thruster_force_n": 0.0,
+            "max_commanded_rcs_thruster_force_n": peak_rcs_request,
             "max_electric_propulsion_thrust_n": max(continuous_force_norms, default=0.0),
             "saturated_samples": sum(bool(row.get("saturated", False)) for row in rows),
         }
@@ -331,12 +338,30 @@ def _summarize_reentry_metrics(
     return summary
 
 
+def knowledge_measurement_models(cfg: SimulationScenarioConfig, histories: dict[str, Any]) -> dict[str, str]:
+    """Resolve the coordinates of raw samples, including padded six-column histories."""
+    if not histories:
+        return {}
+    from sim.knowledge.object_tracking import resolve_knowledge_models
+
+    models = {}
+    for observer, section in iter_object_sections(cfg, enabled_only=True):
+        if observer not in histories:
+            continue
+        estimation = (section.knowledge or {}).get("estimation") or {}
+        _, models[observer] = resolve_knowledge_models(
+            estimation.get("type", "ekf"), estimation.get("measurement_model", "state")
+        )
+    return models
+
+
 def build_single_run_payload(context: SingleRunPayloadContext) -> dict[str, Any]:
     if context.cfg.simulator.central_body != "earth":
         from sim.reporting.planetary import build_payload
         return build_payload(context)
     from sim.installation.provenance import execution_provenance
 
+    models = knowledge_measurement_models(context.cfg, context.knowledge_measurement_hist)
     frame_context = frame_context_from_mapping(
         dict(getattr(context.cfg.simulator, "frames", {}) or {}),
         jd_utc_start=context.cfg.simulator.initial_jd_utc,
@@ -366,10 +391,11 @@ def build_single_run_payload(context: SingleRunPayloadContext) -> dict[str, Any]
     )
     reference_object_id = default_reference_object_id(context.cfg, available_ids=context.object_ids)
     primary_pair = default_pair_object_ids(context.cfg, available_ids=context.object_ids)
+    active_ids = set(context.object_ids)
     object_runtime_profiles = {
         str(object_id): str(getattr(section, "runtime_profile", "flight_software") or "flight_software")
         for object_id, section in iter_object_sections(context.cfg)
-        if str(object_id) in context.object_ids
+        if str(object_id) in active_ids
     }
     summary = {
         "scenario_name": context.cfg.scenario_name,
@@ -483,6 +509,7 @@ def build_single_run_payload(context: SingleRunPayloadContext) -> dict[str, Any]
         "knowledge_by_observer": {
             o: {t: a.tolist() for t, a in bt.items()} for o, bt in context.knowledge_hist.items()
         },
+        **({"knowledge_measurement_models_by_observer": models} if context.knowledge_measurement_hist else {}),
         "knowledge_measurements_by_observer": {
             o: {t: a.tolist() for t, a in bt.items()} for o, bt in context.knowledge_measurement_hist.items()
         },

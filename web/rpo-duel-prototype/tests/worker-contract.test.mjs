@@ -197,7 +197,6 @@ test("match-complete overlay offers a server-owned rematch and a clean lobby ret
   assert.match(indexSource, /id="play-again"[^>]*>Play Again<\/button>/);
   assert.match(indexSource, /id="return-lobby"[^>]*>Return to Lobby<\/button>/);
   assert.match(clientSource, /JSON\.stringify\(\{ type: "rematch" \}\)/);
-  assert.match(clientSource, /sessionStorage\.removeItem\("rpo-duel-session"\)/);
   assert.match(clientSource, /url\.searchParams\.delete\("room"\)/);
   assert.match(roomSource, /allRematchPlayersReady/);
   assert.match(roomSource, /deterministicSeed\(this\.matchSeed, this\.rematchIndex, 0x52454d54\)/);

@@ -332,13 +332,16 @@ def _sampled_variance(plan: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
             "replicate_count": 0,
             "factors": {},
         }
-    replicate_ids = sorted({row["replicate"] for row in fixed_rows})
+    # Keep observation order within each replicate and for the pooled variance.
+    by_replicate: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+    for row in fixed_rows:
+        by_replicate[row["replicate"]].append(row)
     estimates: dict[str, dict[str, list[float]]] = {
         identifier: {"first": [], "total": []} for identifier in independent
     }
     all_values = [float(row["outputs"][output_id]) for row in fixed_rows]
-    for replicate in replicate_ids:
-        sample = [row for row in fixed_rows if row["replicate"] == replicate]
+    for replicate in sorted(by_replicate):
+        sample = by_replicate[replicate]
         values = [float(row["outputs"][output_id]) for row in sample]
         variance = _variance(values)
         if len(values) < 2 or variance == 0:
@@ -387,7 +390,7 @@ def _sampled_variance(plan: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
         else "insufficient_replicates",
         "factor_ids": independent,
         "case_count": len(fixed_rows),
-        "replicate_count": len(replicate_ids),
+        "replicate_count": len(by_replicate),
         "total_variance": _variance(all_values) if all_values else None,
         "fixed_factors": {identifier: plan["baseline"][identifier] for identifier in fixed_ids},
         "factors": report_factors,

@@ -649,7 +649,7 @@ the main time step cleanly. When attitude dynamics are enabled,
 
 `resource_profile` is optional and defaults to config behavior. Set it to
 `laptop-safe`, `standard`, `aggressive`, or `off` to select the runtime resource
-profile from the scenario file.
+profile from the scenario file. Quote `"off"` so YAML reads it as a string.
 
 `acceleration.mode` is optional and defaults to `off`. Set it to `auto` to use
 available optional numeric acceleration for supported kernels, or `numba` to
@@ -732,7 +732,7 @@ automatically.
 
 ```yaml
 simulator:
-  resource_profile: off
+  resource_profile: "off"
   execution:
     policy: auto
     object_parallelism:
@@ -795,7 +795,7 @@ simulator:
       min_objects: 2
 ```
 
-The complete object-step scope supports both Python and optional Rust dynamics;
+The complete object-step scope supports both Rust and Python reference dynamics;
 it does not require a native wheel. Attitude, control, sensing, estimation and
 flight software remain part of their ordinary object-step lifecycle. Each
 thread receives an independent engine snapshot and independent copies of step
@@ -831,7 +831,7 @@ explicitly to require that optimization:
 
 ```yaml
 simulator:
-  resource_profile: off
+  resource_profile: "off"
   execution:
     policy: parallel
     object_parallelism:
@@ -1377,6 +1377,10 @@ simulator:
             s_nm: 0.0
             normalized: true
 ```
+
+For inline terms, `spherical_harmonics.normalized` sets the default for
+coefficients that omit their own `normalized` flag. An explicit term flag takes
+precedence. With both flags omitted, inline coefficients are unnormalized.
 
 The `hpop_ggm03` source expects an explicit coefficient file path in public
 distributions:

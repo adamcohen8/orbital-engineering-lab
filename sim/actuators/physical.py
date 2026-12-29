@@ -231,12 +231,17 @@ class ReactionWheelHardware(_NativeIntervalCacheState):
         if requested.size != self.axes_body.shape[0]:
             raise ValueError("reaction-wheel command count must match configured wheels")
         clipped = np.clip(requested, -self.max_torque_n_m, self.max_torque_n_m)
+        # Differencing stored momentum can amplify roundoff over short
+        # intervals. Only an actual torque or momentum clip can saturate.
+        limited = requested != clipped
         if interval_s > 0.0:
+            candidate = self.momentum_n_m_s + clipped * interval_s
             next_momentum = np.clip(
-                self.momentum_n_m_s + clipped * interval_s,
+                candidate,
                 -self.max_momentum_n_m_s,
                 self.max_momentum_n_m_s,
             )
+            limited |= candidate != next_momentum
             realized_wheel_torque = (next_momentum - self.momentum_n_m_s) / interval_s
             self.momentum_n_m_s = next_momentum
         else:
@@ -260,7 +265,7 @@ class ReactionWheelHardware(_NativeIntervalCacheState):
                 TelemetryField(f"wheel_{index}_speed_rad_s", float(value), "rad/s")
                 for index, value in enumerate(self.momentum_n_m_s / self.inertia_kg_m2)
             )),
-            saturated=bool(np.any(np.abs(requested - realized_wheel_torque) > 1.0e-15)),
+            saturated=bool(np.any(limited & (np.abs(requested - realized_wheel_torque) > 1.0e-15))),
         )
 
     def snapshot_state(self) -> dict[str, object]:

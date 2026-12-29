@@ -126,7 +126,7 @@ def test_to_object_specs_uses_supported_mass_and_resource_contracts() -> None:
     from sim.spacecraft_resources import validate_resource_specs
 
     assert validate_mass_properties(specs).ok
-    thermal, power = validate_resource_specs({"numeric_backend": "python", **specs})
+    thermal, power = validate_resource_specs({"numeric_backend": specs["numeric_backend"], **specs})
     assert thermal["enabled"] is True
     assert power == {}
 
@@ -147,7 +147,7 @@ def test_power_hardware_is_retained_in_object_specs_and_case_data() -> None:
     value["thermal"]["network"]["loss_node"] = "primary_structure"
     vehicle = VehicleDefinition.from_mapping(value)
     specs = vehicle.to_object_specs()
-    assert specs["numeric_backend"] == "python"
+    assert specs["numeric_backend"] == "rust"
     assert specs["power"]["enabled"] is True
     assert specs["power"]["panels"][0]["area_m2"] == pytest.approx(0.5)
     from sim.analysis.aero_mission import _resources, validate_case

@@ -72,27 +72,48 @@ def _require_compiled_acceleration() -> None:
         pytest.skip("compiled force-plan instrumentation requires the optional accel backend")
 
 
-def _assert_compiled_steps_are_numerically_equivalent(plugins: list, step_count: int = 12) -> None:
+def _assert_compiled_steps_are_numerically_equivalent(plugins: list, drag_frame: str, step_count: int = 12) -> None:
     _require_compiled_acceleration()
     state, env, context = _case()
+    # Only fixed-z drag supports the fused NRLMSISE kernel. Retain the
+    # full EOP cases to check both fallback and native integration.
+    env["drag_frame_model"] = drag_frame
     command = np.zeros(3, dtype=float)
+    reference = OrbitPropagator(plugins=plugins, numeric_backend="python", acceleration_mode="off")
+    accelerated = OrbitPropagator(plugins=plugins, numeric_backend="python", acceleration_mode="auto")
+    native = OrbitPropagator(plugins=plugins, numeric_backend="rust")
+    for step in range(step_count):
+        args = (state, 10.0, float(step * 10), command, env, context)
+        with acceleration_context("off", allow_env_override=False):
+            expected = reference.propagate(*args)
+        with acceleration_context("auto", allow_env_override=False), patch.object(
+            accelerated, "_try_propagate_staged_compiled", wraps=accelerated._try_propagate_staged_compiled
+        ) as fallback:
+            actual = accelerated.propagate(*args)
+        assert fallback.call_count == (0 if drag_frame == "simple" else 1)
+        assert reference.last_numeric_path == accelerated.last_numeric_path == "python"
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-11)
+        np.testing.assert_allclose(native.propagate(*args), expected, rtol=0.0, atol=2.0e-11)
+        assert native.last_numeric_path == "rust_native_force_plan"
+        state = expected
+
+
+def test_fused_lunar_gravity_with_fixed_solar_time_ignores_stale_sun_history():
+    _require_compiled_acceleration()
+    state, env, context = _case()
+    env.pop("moon_pos_eci_km")
+    env.pop("sun_pos_eci_km")
+    env.update(drag_frame_model="simple", nrlmsise00_lst_hr=6.)
+    prop = OrbitPropagator(numeric_backend="python", acceleration_mode="auto",
+                           plugins=[drag_plugin, third_body_moon_plugin])
     with acceleration_context("auto", allow_env_override=False):
-        reference = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="auto")
-        assert reference._builtin_rk4_fast_path_enabled()
-        accelerated = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="auto")
-        for step in range(step_count):
-            t_s = float(step * 10)
-            expected = reference._propagate_builtin_rk4(
-                x_eci=state,
-                dt_s=10.0,
-                t_s=t_s,
-                command_accel_eci_km_s2=command,
-                env=env,
-                ctx=context,
-            )
-            actual = accelerated.propagate(state, 10.0, t_s, command, env, context)
-            np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-11)
-            state = expected
+        reference = prop.propagate(state, 10., 0., np.zeros(3), env, context)
+        env.update(sun_ephemeris_time_s=[0., 1.], sun_ephemeris_eci_km=[[1.49e8, 0., 0.], [1.49e8, 1., 0.]])
+        actual = prop.propagate(state, 10., 0., np.zeros(3), env, context)
+        np.testing.assert_array_equal(actual, reference)
+        prop.plugins.append(third_body_sun_plugin)
+        with pytest.raises(ValueError, match="sun ephemeris time .* outside supplied coverage"):
+            prop.propagate(state, 10., 0., np.zeros(3), env, context)
 
 
 def test_sun_only_compiled_stage_ignores_unrelated_moon_history() -> None:
@@ -115,8 +136,9 @@ def test_sun_only_compiled_stage_ignores_unrelated_moon_history() -> None:
     assert np.all(np.isfinite(result))
 
 
-def test_compiled_force_plan_is_numerically_equivalent_for_drag_and_full_force_subsets() -> None:
-    _assert_compiled_steps_are_numerically_equivalent([spherical_harmonics_plugin, drag_plugin])
+@pytest.mark.parametrize("drag_frame", ["simple", "iau76_80_eop"])
+def test_compiled_force_plan_is_numerically_equivalent_for_drag_and_full_force_subsets(drag_frame) -> None:
+    _assert_compiled_steps_are_numerically_equivalent([spherical_harmonics_plugin, drag_plugin], drag_frame)
     _assert_compiled_steps_are_numerically_equivalent(
         [
             spherical_harmonics_plugin,
@@ -124,8 +146,22 @@ def test_compiled_force_plan_is_numerically_equivalent_for_drag_and_full_force_s
             srp_plugin,
             third_body_sun_plugin,
             third_body_moon_plugin,
-        ]
+        ],
+        drag_frame,
     )
+
+
+def test_python_force_dispatch_honors_context_changes_on_reused_propagator():
+    _require_compiled_acceleration()
+    state, _, context = _case()
+    prop = OrbitPropagator(numeric_backend="python", acceleration_mode="auto", plugins=[j2_plugin])
+    args = (state, 10., 0., np.zeros(3), {}, context)
+    kernel = propagator_module._load_rk4_zonal_step_state()
+    with patch.object(propagator_module, "rk4_zonal_step_state", wraps=kernel) as step:
+        for mode, calls in (("auto", 1), ("off", 1), ("auto", 2)):
+            with acceleration_context(mode, allow_env_override=False):
+                prop.propagate(*args)
+                assert step.call_count == calls
 
 
 def test_staged_zonal_uses_central_mu_when_harmonic_mu_is_overridden() -> None:
@@ -141,17 +177,11 @@ def test_staged_zonal_uses_central_mu_when_harmonic_mu_is_overridden() -> None:
         third_body_moon_plugin,
     ]
     command = np.zeros(3, dtype=float)
-    reference = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="off")
-    accelerated = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="auto")
+    reference = OrbitPropagator(plugins=plugins, numeric_backend="python", acceleration_mode="off")
+    accelerated = OrbitPropagator(plugins=plugins, numeric_backend="python", acceleration_mode="auto")
+    with acceleration_context("off", allow_env_override=False):
+        expected = reference.propagate(state, 10.0, 0.0, command, env, context)
     with acceleration_context("auto", allow_env_override=False):
-        expected = reference._propagate_builtin_rk4(
-            x_eci=state,
-            dt_s=10.0,
-            t_s=0.0,
-            command_accel_eci_km_s2=command,
-            env=env,
-            ctx=context,
-        )
         actual = accelerated._try_propagate_staged_compiled(
             x_eci=state,
             dt_s=10.0,
@@ -162,6 +192,53 @@ def test_staged_zonal_uses_central_mu_when_harmonic_mu_is_overridden() -> None:
         )
     assert actual is not None
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-11)
+
+
+def test_staged_force_codes_use_identity_when_replacing_a_builtin():
+    _require_compiled_acceleration()
+    state, env, context = _case()
+
+    class Wrapper:
+        calls = 0
+
+        def __eq__(self, other):
+            return other is j2_plugin
+
+        def __call__(self, *args):
+            self.calls += 1
+            return np.zeros(3)
+
+    prop = OrbitPropagator(numeric_backend="python", acceleration_mode="auto",
+                           plugins=[j2_plugin, j3_plugin, j4_plugin, third_body_sun_plugin])
+    args = state, 10., 0., np.zeros(3), env, context
+    with acceleration_context("auto", allow_env_override=False):
+        prop.propagate(*args)
+        wrapped = Wrapper()
+        prop.plugins[0] = wrapped
+        actual = prop.propagate(*args)
+        assert wrapped.calls == 4
+        expected = OrbitPropagator(numeric_backend="python", acceleration_mode="auto",
+                                   plugins=prop.plugins[1:]).propagate(*args)
+        np.testing.assert_array_equal(actual, expected)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+def test_custom_force_never_compares_against_harmonic_plugin(backend):
+    _require_compiled_acceleration()
+    if backend == "rust":
+        pytest.importorskip("oel_rust_orbit")
+    state, _, context = _case()
+
+    class CustomForce:
+        def __eq__(self, other):
+            raise AssertionError("Custom plugin comparison")
+
+        def __call__(self, *args):
+            return np.zeros(3)
+
+    prop = OrbitPropagator(numeric_backend=backend, plugins=[CustomForce()])
+    with acceleration_context("auto", allow_env_override=False):
+        assert np.isfinite(prop.propagate(state, 1., 0., np.zeros(3), {}, context)).all()
 
 
 @pytest.mark.parametrize("solar_input", ["explicit", "sampled", "analytic", "override"])
@@ -266,17 +343,11 @@ def test_eop_drag_avoids_the_incomplete_compiled_rotation_path() -> None:
     state, env, context = _case()
     command = np.zeros(3, dtype=float)
     plugins = [spherical_harmonics_plugin, drag_plugin]
+    reference = OrbitPropagator(plugins=plugins, numeric_backend="python", acceleration_mode="off")
+    with acceleration_context("off", allow_env_override=False):
+        expected = reference.propagate(state, 10.0, 0.0, command, env, context)
     with acceleration_context("auto", allow_env_override=False):
-        reference = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="auto")
-        expected = reference._propagate_builtin_rk4(
-            x_eci=state,
-            dt_s=10.0,
-            t_s=0.0,
-            command_accel_eci_km_s2=command,
-            env=env,
-            ctx=context,
-        )
-        accelerated = OrbitPropagator(integrator="rk4", plugins=plugins, acceleration_mode="auto")
+        accelerated = OrbitPropagator(plugins=plugins, numeric_backend="python", acceleration_mode="auto")
         original_rotation = OrbitPropagator._accelerated_compiled_rotation
 
         rotation_calls: list[float] = []
@@ -285,9 +356,12 @@ def test_eop_drag_avoids_the_incomplete_compiled_rotation_path() -> None:
             rotation_calls.append(float(t_s))
             return original_rotation(env, t_s, model_key=model_key, path_key=path_key)
 
-        with patch.object(OrbitPropagator, "_accelerated_compiled_rotation", staticmethod(counted_rotation)):
+        with patch.object(OrbitPropagator, "_accelerated_compiled_rotation", staticmethod(counted_rotation)), patch.object(
+            accelerated, "_propagate_builtin_rk4", wraps=accelerated._propagate_builtin_rk4
+        ) as fallback:
             actual = accelerated.propagate(state, 10.0, 0.0, command, env, context)
 
+    fallback.assert_called_once()
     np.testing.assert_allclose(actual, expected, rtol=0.0, atol=2.0e-11)
     assert rotation_calls == []
 
@@ -345,6 +419,12 @@ def test_compiled_force_plan_reuses_exact_previous_endpoint_environment() -> Non
     assert resolver.call_count == 5
 
 
+@pytest.mark.parametrize("key", ["sun_dir_eci", "sun_dir_eci_unit"])
+def test_compiled_endpoint_cache_excludes_mutable_sun_directions(key):
+    env = {key: np.array([1.0, 0.0, 0.0])}
+    assert OrbitPropagator._compiled_endpoint_environment_signature(env, (drag_plugin, srp_plugin)) is None
+
+
 def test_compiled_endpoint_cache_rejects_spice_configuration_and_callbacks() -> None:
     plugins = (srp_plugin, third_body_sun_plugin, third_body_moon_plugin)
     spice_env = {
@@ -369,7 +449,9 @@ def test_compiled_endpoint_cache_rejects_spice_configuration_and_callbacks() -> 
 
 
 def test_compiled_force_plan_falls_back_for_disturbed_ap_and_lower_atmosphere() -> None:
+    _require_compiled_acceleration()
     state, env, context = _case()
+    env["drag_frame_model"] = "simple"
     command = np.zeros(3, dtype=float)
     with acceleration_context("auto", allow_env_override=False):
         disturbed_env = dict(env)
@@ -378,7 +460,12 @@ def test_compiled_force_plan_falls_back_for_disturbed_ap_and_lower_atmosphere() 
             integrator="rk4",
             plugins=[spherical_harmonics_plugin, drag_plugin],
             acceleration_mode="auto",
+            numeric_backend="python",
         )
+        # Prove the quiet, high-altitude control reaches the fused kernel.
+        assert propagator._try_propagate_compiled_builtin_rk4(
+            x_eci=state, dt_s=10.0, t_s=0.0, command_accel_eci_km_s2=command, env=env, ctx=context,
+        ) is not None
         assert (
             propagator._try_propagate_compiled_builtin_rk4(
                 x_eci=state,
@@ -419,9 +506,12 @@ def _assert_staged_propagation_is_exact(
     dt_s: float = 10.0,
 ) -> None:
     state, env, context = _case()
-    env = {**env, **env_updates}
+    _require_compiled_acceleration()
+    # EOP drag/lift force callbacks would bypass the staged kernels.
+    env = {**env, "drag_frame_model": "simple", **env_updates}
     command = np.array([1.0e-9, -2.0e-9, 3.0e-9], dtype=float)
     kwargs = {
+        "numeric_backend": "python",
         "integrator": integrator,
         "plugins": plugins,
         "adaptive_atol": 1.0e-12,
@@ -432,8 +522,13 @@ def _assert_staged_propagation_is_exact(
         expected = reference.propagate(state, dt_s, 12.3, command, env, context)
     with acceleration_context("auto", allow_env_override=False):
         accelerated = OrbitPropagator(acceleration_mode="auto", **kwargs)
-        actual = accelerated.propagate(state, dt_s, 12.3, command, env, context)
+        with patch.object(
+            accelerated, "_staged_compiled_derivative", wraps=accelerated._staged_compiled_derivative
+        ) as derivative:
+            actual = accelerated.propagate(state, dt_s, 12.3, command, env, context)
 
+    assert reference.last_numeric_path == accelerated.last_numeric_path == "python"
+    assert derivative.called
     assert np.array_equal(actual, expected)
     if integrator == "rkf78":
         assert accelerated.last_adaptive_step_info == reference.last_adaptive_step_info

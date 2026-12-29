@@ -91,8 +91,10 @@ For each outer rocket step:
 1. Build mission decision context from belief-derived own state and
    observer-owned knowledge.
 2. Run mission modules, mission strategy, and mission execution.
-3. If launch is not authorized, hold the rocket on the pad with zero thrust
-   and advance rocket time.
+3. Before release, hold the rocket on the pad with zero thrust and advance
+   rocket time until launch is authorized. Record the first release time in
+   `launch_time_s`. Later window closure cannot return the rocket to the pad.
+   The open-loop pitch program measures elapsed time from release.
 4. Run rocket guidance and apply mission throttle overrides.
 5. Clamp throttle and propagate through `RocketAscentSimulator.step`.
 6. Resolve stage propellant consumption and stage separation.
@@ -156,7 +158,9 @@ Insertion is achieved when:
 - altitude is within `target_altitude_tolerance_km` of `target_altitude_km`,
 - eccentricity is less than or equal to `target_eccentricity_max`,
 - all vehicle stages are complete,
-- the condition holds for `insertion_hold_time_s`.
+- the condition holds for `insertion_hold_time_s`, starting at the first
+  sample satisfying all three conditions. The final powered interval
+  cannot contribute to the coast hold.
 
 
 ## Telemetry
@@ -177,7 +181,10 @@ Rocket single-run outputs should report:
 - summary fields under `summary.rocket_metrics_summary`.
 
 Applied thrust history must use the actual achieved thrust vector, including
-TVC deflection, not only the nominal vehicle thrust axis.
+TVC deflection, not only the nominal vehicle thrust axis. The single-run
+thrust-to-weight metric reports the magnitude of that interval's net thrust
+acceleration in standard gravities. This keeps the thrust and accelerated
+mass consistent through stage separation.
 
 Guidance phase codes currently use:
 

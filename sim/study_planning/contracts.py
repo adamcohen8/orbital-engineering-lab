@@ -118,7 +118,12 @@ def _validate_document_payload(
             ContractIssue(code="schema.invalid", path=item.path, message=item.message)
             for item in validate_schema(payload, schema)
         )
-    issues.extend(_semantic_issues(payload, schema_id=schema_id))
+    if not issues:
+        issues.extend(_semantic_issues(payload, schema_id=schema_id))
+    elif schema_id == STUDY_CAPABILITY_MANIFEST_SCHEMA_ID:
+        # The digest is independent of shape. Report it alongside policy
+        # failures without traversing malformed capability bindings.
+        issues.extend(_capability_manifest_digest_issues(payload))
     return ContractReport(
         schema=schema_id,
         valid=not issues,
@@ -198,7 +203,7 @@ def bind_study_plan(
             "max_wall_time_s" not in envelope
             or isinstance(wall_time, bool)
             or not isinstance(wall_time, (int, float))
-            or not math.isfinite(float(wall_time))
+            or (isinstance(wall_time, float) and not math.isfinite(wall_time))
         ):
             raise StudyContractError(
                 "Study contract validation failed: "
@@ -400,7 +405,7 @@ def _request_semantic_issues(document: Mapping[str, Any]) -> list[ContractIssue]
     return issues
 
 
-def _capability_manifest_semantic_issues(document: Mapping[str, Any]) -> list[ContractIssue]:
+def _capability_manifest_digest_issues(document: Mapping[str, Any]) -> list[ContractIssue]:
     issues: list[ContractIssue] = []
     expected = canonical_sha256(_without_identity(document, "manifest_sha256"))
     if document.get("manifest_sha256") != expected:
@@ -411,6 +416,11 @@ def _capability_manifest_semantic_issues(document: Mapping[str, Any]) -> list[Co
                 "The declared manifest digest does not match the complete manifest content.",
             )
         )
+    return issues
+
+
+def _capability_manifest_semantic_issues(document: Mapping[str, Any]) -> list[ContractIssue]:
+    issues = _capability_manifest_digest_issues(document)
     for index, capability in enumerate(document.get("capabilities", [])):
         if not isinstance(capability, Mapping):
             continue

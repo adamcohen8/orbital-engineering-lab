@@ -17,7 +17,7 @@ from typing import Any, Iterator
 import yaml
 from jsonschema import Draft202012Validator
 
-from sim.config import load_simulation_yaml, validate_scenario_plugins
+from sim.config import SimulationScenarioConfig, load_simulation_yaml, validate_scenario_plugins
 
 from .contracts import (
     CANDIDATE_SCHEMA_ID,
@@ -339,6 +339,16 @@ def inspect_candidate(manifest: str | Path, *, workspace_root: str | Path = ROOT
     }
 
 
+def serial_smoke_execution(execution: dict[str, Any]) -> bool:
+    """Check the normalized simulator execution section used by the runtime."""
+    objects = execution.get("object_parallelism", {})
+    return (
+        execution.get("policy", "configured") in {"serial", "configured"}
+        and not (objects.get("enabled") and objects.get("backend") != "serial")
+        and not execution.get("ogp_parallelism", {}).get("enabled")
+    )
+
+
 @contextmanager
 def _workspace_import_path(workspace_root: Path) -> Iterator[None]:
     value = str(workspace_root)
@@ -352,6 +362,25 @@ def _workspace_import_path(workspace_root: Path) -> Iterator[None]:
         if added:
             sys.path.remove(value)
         importlib.invalidate_caches()
+
+
+def require_python_smoke_binding(cfg: SimulationScenarioConfig, candidate: Any) -> None:
+    """Require an enabled instance of the declared Python stack at its nominal cadence."""
+    entry = candidate.source.entrypoint
+    for obj in cfg.objects.values():
+        section = obj.flight_software
+        if (
+            obj.enabled
+            and section is not None
+            and section.module == entry.module
+            and section.class_name == entry.class_name
+            and section.hardware_profile == candidate.hardware_profile
+            and section.task_period_s == candidate.task_period_s
+        ):
+            return
+    raise ValueError(
+        "Smoke scenario must enable the candidate entrypoint with its declared hardware profile and task period."
+    )
 
 
 def validate_candidate(
@@ -396,10 +425,10 @@ def validate_candidate(
         checks["smoke_config"] = "schema_valid"
         if bool(cfg.analysis.enabled) or bool(cfg.monte_carlo.enabled):
             raise ValueError("Public candidate smoke scenarios may not enable analysis or Monte Carlo workflows.")
-        object_policy = str(getattr(cfg.simulator, "object_execution_policy", "serial") or "serial")
-        if object_policy not in {"serial", "configured"}:
+        if not serial_smoke_execution(cfg.simulator.execution):
             raise ValueError("Public candidate smoke scenarios must use deterministic serial object execution.")
         checks["public_execution_boundary"] = "passed"
+        require_python_smoke_binding(cfg, candidate)
         if trusted_import:
             with _workspace_import_path(candidate.workspace_root):
                 clear_candidate_imports(candidate.source.entrypoint.module, source_root=candidate.source.root)

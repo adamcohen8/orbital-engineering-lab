@@ -15,7 +15,7 @@ from typing import Any
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
 from sim.dynamics.orbit.tle import parse_tle_lines
 from sim.frame_time import FrameTimeError, TimeScale, parse_epoch
-from sim.scenarios import ScenarioArtifact
+from sim.scenarios import ScenarioArtifact, _boolean_value
 
 PACKET_VERSION = 1
 _JD_TO_S = 86400.0
@@ -86,12 +86,18 @@ def _scenario_root(
     name = str(scenario_name or "").strip()
     if not name:
         raise ValueError("scenario_name must be non-empty.")
-    duration_value = float(duration_s)
-    dt_value = float(dt_s)
-    if not math.isfinite(duration_value) or not math.isfinite(dt_value) or duration_value <= 0.0 or dt_value <= 0.0:
+    duration_value = _finite_float(duration_s, "duration_s")
+    dt_value = _finite_float(dt_s, "dt_s")
+    if duration_value <= 0.0 or dt_value <= 0.0:
         raise ValueError("duration_s and dt_s must be positive.")
+    flags = {
+        "j2": j2, "j3": j3, "j4": j4, "drag": drag, "srp": srp,
+        "third_body_sun": third_body_sun, "third_body_moon": third_body_moon,
+    }
+    for key, flag in flags.items():
+        _boolean_value(flag, f"simulator.dynamics.orbit.{key}")
     sh = _normalize_spherical_harmonics_block(spherical_harmonics)
-    if sh and any(bool(flag) for flag in (j2, j3, j4)):
+    if sh and any((j2, j3, j4)):
         raise ValueError("spherical_harmonics cannot be combined with j2, j3, or j4.")
     simulator: dict[str, Any] = {
         "duration_s": duration_value,
@@ -99,14 +105,8 @@ def _scenario_root(
         "dynamics": {
             "orbit": {
                 "model": str(dynamics_model or "two_body"),
-                "orbit_substep_s": float(dt_s),
-                "j2": bool(j2),
-                "j3": bool(j3),
-                "j4": bool(j4),
-                "drag": bool(drag),
-                "srp": bool(srp),
-                "third_body_sun": bool(third_body_sun),
-                "third_body_moon": bool(third_body_moon),
+                "orbit_substep_s": dt_value,
+                **flags,
             },
             "attitude": {"enabled": False},
             "rocket": {"enabled": False},
@@ -153,7 +153,7 @@ def _normalize_spherical_harmonics_block(value: Mapping[str, Any] | None) -> dic
     if not value:
         return None
     raw = dict(value)
-    enabled = bool(raw.get("enabled", True))
+    enabled = _boolean_value(raw.get("enabled", True), "spherical_harmonics.enabled")
     if not enabled:
         return None
     out = {"enabled": True}

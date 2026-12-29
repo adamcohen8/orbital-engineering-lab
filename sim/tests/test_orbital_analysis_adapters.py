@@ -129,7 +129,9 @@ def test_ogp_adapter_requires_eci_and_does_not_invent_attitude() -> None:
         attitude_source_kind="replay",
         attitude_provider_id="catalog_sat.attitude_replay",
     )
-    assert replay.link_endpoint(require_attitude=True).attitude_source_kind == "replay"
+    endpoint = replay.link_endpoint(require_attitude=True)
+    assert endpoint.attitude_source_kind == "replay"
+    assert endpoint.initial_jd_utc == history.initial_jd_utc
     with pytest.raises(ValueError, match="ECI output product"):
         history_from_ogp_product(_OGPProduct(output_frame="teme", samples=samples))
     mismatched = [dict(row) for row in samples]
@@ -150,7 +152,7 @@ def _attitude_for_boresight(boresight_eci: np.ndarray) -> np.ndarray:
     return dcm_to_quaternion_bn(np.vstack((body_x, body_y, body_z)))
 
 
-def test_global_coverage_uses_provider_backed_transition_refinement() -> None:
+def _coverage_transition_inputs():
     times = np.array([0.0, 10.0])
     frame_context = FrameContext(jd_utc_start=2451545.0)
     position_ecef = np.array([WGS84_A_KM + 500.0, 0.0, 0.0])
@@ -174,6 +176,12 @@ def test_global_coverage_uses_provider_backed_transition_refinement() -> None:
         order=5, half_angle_rad=float(np.deg2rad(20.0)), quat_body_from_sensor=(1.0, 0.0, 0.0, 0.0),
         transition_time_tolerance_s=0.1, transition_max_iterations=20,
     )
+    return config, history, frame_context
+
+
+def test_global_coverage_uses_provider_backed_transition_refinement() -> None:
+    config, history, frame_context = _coverage_transition_inputs()
+    times = history.times_s
     evaluator = global_coverage_refinement_evaluator(
         history, order=5, half_angle_rad=config.half_angle_rad,
         quat_body_from_sensor=config.quat_body_from_sensor, max_range_km=None,
@@ -194,6 +202,33 @@ def test_global_coverage_uses_provider_backed_transition_refinement() -> None:
     assert acquisitions
     assert all(0.0 < row.start_s < 10.0 for row in acquisitions)
     assert result.summary["transition_refinement"]["evaluator_call_count"] > 0
+
+
+@pytest.mark.parametrize("numeric_backend", ["python", "rust"])
+def test_history_coverage_refinement_respects_numeric_backend(monkeypatch, numeric_backend):
+    from sim import rust_coverage_backend
+    from sim.analysis.history_adapters import evaluate_history_global_coverage
+
+    config, history, frame_context = _coverage_transition_inputs()
+    native = rust_coverage_backend.surface_targets_ecef
+    calls = 0
+
+    def observe_native(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        if numeric_backend == "python":
+            raise RuntimeError("Native coverage unavailable")
+        return native(*args, **kwargs)
+
+    monkeypatch.setattr(rust_coverage_backend, "surface_targets_ecef", observe_native)
+    result = evaluate_history_global_coverage(
+        replace(config, numeric_backend=numeric_backend), history=history, frame_context=frame_context,
+    )
+    assert (calls > 0) == (numeric_backend == "rust")
+    interval = next(row for row in result.refined_intervals if row.cell_index == 4351)
+    assert interval.acquisition_disposition == "provider_refined"
+    assert interval.start_s == pytest.approx(9.2578125)
+    assert interval.duration_s > 0.0
 
 
 def test_history_coverage_rejects_mismatched_frame_epoch() -> None:
@@ -473,3 +508,104 @@ def test_orbital_analysis_rejects_duplicate_ids_and_quoted_boolean(tmp_path) -> 
     base["outputs"]["orbital_analysis"]["coverage"] = [{**item, "include_cell_csv": "false"}]
     with pytest.raises(ValueError, match="include_cell_csv must be a boolean"):
         SimulationConfig.from_dict(base)
+
+
+@pytest.mark.parametrize("backend", ["python", "rust"])
+@pytest.mark.parametrize("stacked", [False, True])
+def test_scenario_link_refinement_keeps_future_impulse_out_of_incoming_arc(tmp_path, backend, monkeypatch, stacked):
+    from types import SimpleNamespace
+
+    from sim.reporting import run_payload_assembly
+    from sim.reporting.orbital_analysis import run_scenario_orbital_analysis
+
+    if backend == "rust":
+        native = pytest.importorskip("oel_rust_orbit")
+        if not hasattr(native, "link_endpoint_kinematics"):
+            pytest.skip("installed Rust wheel predates directed link kernels")
+
+    link = {
+        "analysis_id": "tx_to_rx", "link_id": "tx_to_rx", "tx_object_id": "tx", "rx_object_id": "rx",
+        "tx_terminal": {"terminal_id": "tx.rf", "pattern": {"kind": "constant", "gain_dbi": 20.0}},
+        "rx_terminal": {"terminal_id": "rx.rf", "pattern": {"kind": "constant", "gain_dbi": 20.0}},
+        "carrier_frequency_hz": 2.0e9, "tx_power_w": 10.0, "data_rate_bps": 1.0e6,
+        "system_noise_temperature_k": 300.0, "required_eb_n0_db": 5.0,
+        "max_range_km": 105.0, "transition_time_tolerance_s": 0.001, "transition_max_iterations": 20,
+        "include_margin_plot": False, "numeric_backend": backend,
+    }
+    section = SimpleNamespace(enabled=True, coverage=[], directed_links=[link], access_chains=[])
+    cfg = SimpleNamespace(
+        simulator=SimpleNamespace(initial_jd_utc=2451545.0, dynamics={"attitude": {"enabled": False}}, frames={}),
+        outputs=SimpleNamespace(orbital_analysis=section), scenario_name="impulse", ground_stations=[],
+    )
+    # The range grows from 100 to 110 km at 1 km/s. Only at t=10 does the
+    # transmitter gain another 0.1 km/s. The 105 km exit is at t=5.
+    burn = {
+        "maneuver_id": "burn", "object_id": "tx", "sample_index": 1, "time_s": 10.0,
+        "frame": "eci", "delta_v_eci_m_s": [0.0, 100.0, 0.0],
+        "pre_state_eci": [7000, 110, 0, 0, 1, 0], "post_state_eci": [7000, 110, 0, 0, 1.1, 0],
+    }
+    engine = SimpleNamespace(cfg=cfg, outdir=tmp_path, bridge_hist={}, rocket=None)
+    assembler = run_payload_assembly.SingleRunPayloadAssembler(engine, initialization_metadata_builder=lambda: {})
+    parts = SimpleNamespace(
+        t_s=np.array([0.0, 10.0, 20.0]), target_reference_orbit_truth=None,
+        belief_hist={}, thrust_hist={}, torque_hist={}, desired_attitude_hist={}, knowledge_hist={},
+        knowledge_measurement_hist={}, rocket_metrics={}, reentry_metrics={}, heating_metrics={},
+        truth_hist={
+            "tx": np.array([[7000, 100, 0, 0, 1, 0], burn["post_state_eci"], [7000, 121, 0, 0, 1.1, 0]]),
+            "rx": np.array([[7000, 0, 0, 0, 0, 0]] * 3),
+        },
+    )
+    # Exercise the real payload-to-context handoff, omitting unrelated artifact writers.
+    monkeypatch.setattr(
+        run_payload_assembly, "write_single_run_artifacts",
+        lambda payload, context: run_scenario_orbital_analysis(context=context),
+    )
+    burns = [burn]
+    if stacked:
+        intermediate = [7000, 110, 0, 0, 1.15, 0]
+        burns = [
+            dict(burn, maneuver_id="z", delta_v_eci_m_s=[0, 150, 0], post_state_eci=intermediate),
+            dict(burn, maneuver_id="a", delta_v_eci_m_s=[0, -50, 0], pre_state_eci=intermediate),
+        ]
+    result = assembler.write_artifacts({"impulsive_maneuvers": burns}, parts)
+    (window,) = result["directed_links"][0]["windows"]
+    assert window["end_s"] == pytest.approx(5.0, abs=0.001)
+
+
+def test_scenario_history_selection_uses_live_catalog_and_retains_frame_checks():
+    from types import SimpleNamespace
+
+    from sim.reporting.orbital_analysis import _histories, _object_lookup
+
+    class LegacyFrames(dict):
+        def get(self, *args):
+            raise AssertionError("custom mapping should be normalized before lookup")
+
+    cfg = SimpleNamespace(
+        scenario_name="selection",
+        simulator=SimpleNamespace(dynamics={}, initial_jd_utc=2451545.0),
+        objects={"b": SimpleNamespace(runtime_profile="trajectory_only")},
+    )
+    truth = {name: np.zeros((2, 14)) for name in ("c", "b", "a")}
+    truth["a"][:, 6] = 1.0
+    context = SimpleNamespace(
+        cfg=cfg, t_s=np.array([0.0, 1.0]), truth_hist=truth,
+        object_state_frames=LegacyFrames(c="eci"), object_propagation={"c": {}},
+    )
+    assert _object_lookup(truth) is truth
+    assert _object_lookup(cfg.objects) is cfg.objects
+    assert type(_object_lookup(context.object_state_frames)) is dict
+    result = _histories(context, object_ids={"c", "b", "a"})
+    assert list(result) == ["a", "b", "c"]
+    assert result["a"].attitude_source_kind == "achieved"
+    assert np.shares_memory(result["a"].position_eci_km, truth["a"])
+    assert result["b"].attitude_quat_bn is None
+    assert result["c"].product_kind == "ogp_scenario_history"
+    assert result["c"].attitude_quat_bn is None
+
+    context.object_state_frames = {"c": "teme"}
+    with pytest.raises(ValueError, match="canonical ECI history for 'c'"):
+        _histories(context, object_ids={"c", "missing"})
+    del truth["c"]
+    with pytest.raises(ValueError, match="without retained truth history"):
+        _histories(context, object_ids={"c"})

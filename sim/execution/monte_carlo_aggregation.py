@@ -87,10 +87,27 @@ def run_monte_carlo_campaign(
     parallel_fallback_reason = campaign_result.get("parallel_fallback_reason")
     checkpoint_meta = dict(campaign_result.get("checkpoint", {}) or {})
 
-    for p in sorted(prepared, key=lambda x: int(x["iteration"])):
-        i = int(p["iteration"])
-        cres = dict(completed.get(i, {}) or {})
-        ro_summary = dict(cres.get("summary", {}) or {})
+    # Validate the entire batch before writing summaries or retiring any review stores.
+    if len(prepared) != total_iters or len(completed) != total_iters:
+        raise RuntimeError(
+            f"Monte Carlo expected {total_iters} trials, got {len(prepared)} prepared and {len(completed)} completed"
+        )
+    if any(type(p.get("iteration")) is not int for p in prepared) or any(type(i) is not int for i in completed):
+        raise RuntimeError("Monte Carlo iteration IDs must be integers")
+    prepared.sort(key=lambda p: p["iteration"])
+    for i, p in enumerate(prepared):
+        if p["iteration"] != i:
+            raise RuntimeError(f"Monte Carlo preparation is missing or duplicates an iteration at index {i}")
+        result = completed.get(i)
+        if (not isinstance(result, dict) or result.get("status", "completed") != "completed"
+                or not isinstance(result.get("summary"), dict)):
+            raise RuntimeError(f"Monte Carlo iteration {i} has no completed result with a summary")
+        if "iteration" in result and (type(result["iteration"]) is not int or result["iteration"] != i):
+            raise RuntimeError(f"Monte Carlo result does not match iteration {i}")
+
+    for i, p in enumerate(prepared):
+        cres = completed[i]
+        ro_summary = dict(cres["summary"])
         closest_approach_km = safe_float(cres.get("closest_approach_km"))
         closest_approach_km_runs.append(closest_approach_km)
         run_entry = dict(cres.get("payload", {}) or {})
@@ -170,8 +187,9 @@ def run_monte_carlo_campaign(
                 continue
             dv_budget = satellite_initial_delta_v_budget_m_s(section)
             if np.isfinite(dv_budget):
-                dv_used = safe_float(run_detail["total_dv_m_s_by_object"].get(oid), default=0.0)
-                run_detail["delta_v_remaining_m_s_by_object"][oid] = max(dv_budget - max(dv_used, 0.0), 0.0)
+                dv_used = safe_float(run_detail["total_dv_m_s_by_object"].get(oid))
+                if np.isfinite(dv_used):
+                    run_detail["delta_v_remaining_m_s_by_object"][oid] = max(dv_budget - max(dv_used, 0.0), 0.0)
         for reason in run_detail["fail_reasons"]:
             failure_mode_counts[str(reason)] = int(failure_mode_counts.get(str(reason), 0) + 1)
         run_details.append(run_detail)
@@ -292,10 +310,13 @@ def run_monte_carlo_campaign(
         payload=agg,
         payload_kind="monte_carlo",
     )
+    from sim.reporting.output_index import _write_campaign_reports_before_review
     from sim.review import write_workflow_review
 
-    artifacts = dict(agg.get("artifacts", {}) or {})
-    review_artifacts = dict(artifacts)
+    review_artifacts = _write_campaign_reports_before_review(
+        outdir=outdir, workflow="monte_carlo",
+        title=str(agg.get("scenario_name", cfg.scenario_name) or "monte_carlo"), payload=agg,
+    )
     range_plot_status = review_artifacts.pop("relative_range_timeseries_status", None)
     review_summary = {
         "iterations": len(runs),
@@ -307,7 +328,7 @@ def run_monte_carlo_campaign(
     }
     if range_plot_status is not None:
         review_summary["relative_range_timeseries_status"] = range_plot_status
-    review_outputs = write_workflow_review(
+    write_workflow_review(
         output_dir=outdir,
         workflow_type="monte_carlo",
         title=str(agg.get("scenario_name", cfg.scenario_name) or "monte_carlo"),
@@ -344,20 +365,4 @@ def run_monte_carlo_campaign(
             "campaign_metrics": _monte_carlo_review_metric_rows(runs),
         },
     )
-    artifacts.update(review_outputs)
-    agg["artifacts"] = artifacts
-    from sim.reporting.output_index import write_output_index
-
-    index_path = write_output_index(
-        outdir=outdir,
-        workflow="monte_carlo",
-        title=str(agg.get("scenario_name", cfg.scenario_name) or "monte_carlo"),
-        payload=agg,
-        artifacts=artifacts,
-    )
-    artifacts["output_index_md"] = str(index_path)
-    agg["artifacts"] = artifacts
-    summary_json = str(dict(agg.get("artifacts", {}) or {}).get("summary_json", "") or "")
-    if summary_json:
-        write_json(summary_json, agg)
     return agg

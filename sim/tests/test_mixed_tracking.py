@@ -55,6 +55,33 @@ def test_joint_recovery_and_lineage(mode, tmp_path):
         validate_problem(raw)
 
 
+@pytest.mark.parametrize("systems", ["GE", "EG"])
+def test_mixed_receiver_code_requires_bias_even_when_systems_alternate(systems):
+    from types import SimpleNamespace
+
+    from sim.data_io.time import parse_time
+    from sim.estimation.mixed_gnss import bind_gnss, precise_input
+    from sim.frame_time import epoch_julian_date
+
+    epochs, product, _, _ = runpy.run_path(str(EXAMPLES / "spaceborne_gnss.py"))["fixture"]()
+    problem = {
+        "gnss_product": precise_input(product),
+        "epoch_jd_utc": epoch_julian_date(parse_time(epochs[0]["epoch"], "GPS"), "UTC"),
+    }
+    rows = []
+    for i, system in enumerate(systems):
+        epoch = epochs[i]
+        epoch["signals"] = [item for item in epoch["signals"] if item["sv"].startswith(system)]
+        rows.append(dict(kind="gnss", mode="code", station_id="rx", time_s=i * 10.0, receiver_epoch=epoch))
+    clock = AugmentedParameter("clock", "gnss_clock", "m", 0.01, station_id="rx")
+    model = SimpleNamespace(dynamics=SimpleNamespace(parameters=[clock]))
+    with pytest.raises(ValueError, match="mixed-system offset"):
+        bind_gnss(copy.deepcopy(rows), problem, model)
+    model.dynamics.parameters.append(AugmentedParameter("isb", "inter_system_bias", "m", 0.01, station_id="rx"))
+    bind_gnss(rows, problem, model)
+    assert all(len(row["vector"]) == 5 for row in rows)
+
+
 def test_joint_weight_and_principal_submatrix():
     raw = mixed()
     # A, B, C, RX. Correlated noise on the two cameras and the range.
@@ -326,3 +353,114 @@ def test_station_and_pass_offsets_are_indistinguishable_even_with_prior():
     assert trials["attribution"] == "withheld"
     assert trials["trials"]["prior_toggle"]["data_rank"] == 8
     assert trials["trials"]["fixed/pass_A"]["identifiable"]
+
+
+def test_tracking_rule_index_retains_first_match_across_selectors():
+    from sim.estimation.partitioning import _index_tracking_rules, tracking_decision, tracking_rules
+
+    selectors = [
+        {"quality": "bad"},
+        {"station_id": "A", "pass_id": "early", "start_s": 1, "stop_s": 2},
+        {"start_s": 2, "stop_s": 3},
+        {"measurement_id": "r-4", "kind": "slr"},
+        {"signal_id": "range"},
+        {"kind": "slr"},
+    ]
+    selectors.extend({"station_id": f"other-{i}"} for i in range(16))
+    rules = tracking_rules([
+        dict(id=f"rule-{i}", action="reject", reason="review", match=match)
+        for i, match in enumerate(selectors)
+    ])
+    indexed = _index_tracking_rules(rules)
+    assert indexed is not rules
+    for t in range(7):
+        for station in ("A", "B"):
+            for quality in ("bad", "good"):
+                for kind in ("slr", "radio", "optical"):
+                    row = dict(time_s=float(t), kind=kind, measurement_id=f"r-{t}",
+                               station_id=station, pass_id="early", quality=quality)
+                    if kind == "radio":
+                        row["observable"] = "range"
+                    actual = tracking_decision(row, indexed, 2)
+                    assert actual == tracking_decision(row, rules, 2)
+
+    # The original scan accepts an unhashable string subclass.
+    class Label(str):
+        __hash__ = None
+
+    row = dict(time_s=0.0, kind="slr", quality=Label("bad"))
+    assert tracking_decision(row, indexed, 2)["rule"] == "rule-0"
+
+
+def test_tracking_rule_index_preserves_full_ledger_and_rebuilds_on_edit():
+    import json
+
+    from sim.estimation.weighting import prepare_tracking_groups
+
+    rules = [dict(id=f"rule-{i}", reason="recheck", action="downweight", weight=0.25,
+                  match={"measurement_id": f"r-{i}"}) for i in range(20)]
+    rules.insert(3, dict(id="time", reason="outage", action="exclude", match={"start_s": 2, "stop_s": 2}))
+    editing = dict(rules=rules, withhold_station="A")
+    groups = []
+    for i in range(12):
+        rows = [dict(measurement_id=f"r-{2*i+j}", station_id=station, time_s=float(i),
+                     kind="slr", sigma_range_km=0.001) for j, station in enumerate(("A", "B"))]
+        groups.append(dict(epoch_rows=rows, time_s=float(i), independent_measurements=False,
+                           epoch_covariance=[[1.0e-6, -0.0], [-0.0, 1.0e-6]]))
+
+    def check():
+        # A streaming input uses the original ordered scan.
+        reference = prepare_tracking_groups(iter(groups), editing, 8.0)
+        result = prepare_tracking_groups(groups, editing, 8.0)
+        assert json.dumps(result) == json.dumps(reference)
+        assert result[1][0]["epoch_rows"][0] is groups[0]["epoch_rows"][0]
+        return result[2]
+
+    ledger = check()
+    assert ledger["r-1"]["rule"] == "rule-1"
+    assert ledger["r-4"]["rule"] == "time"
+    assert ledger["r-23"]["rule"] == "default"
+    rules[1]["match"]["measurement_id"] = "r-23"
+    assert check()["r-1"]["rule"] == "default"
+
+
+@pytest.mark.parametrize("callback", ["sigma", "covariance", "row"])
+def test_tracking_rule_index_preserves_nested_policy_edits(callback):
+    from sim.estimation.weighting import prepare_tracking_groups
+
+    def prepare(streaming):
+        rules = [dict(id=f"rule-{i}", reason="quality", action="reject",
+                      match={"measurement_id": f"other-{i}"}) for i in range(16)]
+
+        def edit():
+            rules[0]["match"]["measurement_id"] = "r"
+
+        class Sigma(float):
+            def __pow__(self, exponent):
+                edit()
+                return float(self) ** exponent
+
+        class CovarianceEntry:
+            def __float__(self):
+                edit()
+                return 1.e-6
+
+        class Row(dict):
+            def __getitem__(self, key):
+                edit()
+                return super().__getitem__(key)
+
+        row = dict(kind="slr", measurement_id="r", time_s=0.0, sigma_range_km=0.001)
+        group = dict(epoch_rows=[row], independent_measurements=True, time_s=0.0)
+        if callback == "sigma":
+            row["sigma_range_km"] = Sigma(0.001)
+        elif callback == "covariance":
+            group["epoch_covariance"] = [[CovarianceEntry()]]
+        else:
+            group["epoch_rows"] = [Row(row)]
+        groups = [group]
+        return prepare_tracking_groups(iter(groups) if streaming else groups, dict(rules=rules), 1.0)
+
+    reference = prepare(True)
+    assert reference[2]["r"]["prefit"] == "reject"
+    assert prepare(False) == reference

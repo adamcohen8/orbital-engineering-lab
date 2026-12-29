@@ -215,15 +215,20 @@ def _source_for(
 
 
 def _read_json(path: Path) -> dict[str, Any]:
+    return _read_json_bytes(path)[0]
+
+
+def _read_json_bytes(path: Path) -> tuple[dict[str, Any], bytes]:
     try:
+        data = path.read_bytes()
         value = json.loads(
-            path.read_text(encoding="utf-8"), parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token))
+            data.decode("utf-8"), parse_constant=lambda token: (_ for _ in ()).throw(ValueError(token))
         )
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
         raise OdReceiptError(f"source {path} is not finite JSON: {exc}") from exc
     if not isinstance(value, Mapping):
         raise OdReceiptError(f"source {path} must contain a JSON object")
-    return dict(value)
+    return dict(value), data
 
 
 def _schema(value: Mapping[str, Any]) -> str:
@@ -302,19 +307,23 @@ def _precision_initial_state(settings: Mapping[str, Any]) -> list[float] | None:
     return [float(item) for item in value]
 
 
-def _precision_offsets(settings: Mapping[str, Any], sources: Mapping[str, Path]) -> dict[str, float]:
+def _precision_offsets(
+    settings: Mapping[str, Any], sources: Mapping[str, Path]
+) -> tuple[dict[str, float], str | None]:
     inline = settings.get("center_of_mass_offsets_km")
     source = _setting_source(settings, sources, "center_of_mass")
     if inline is not None and source is not None:
         raise OdReceiptError("specify one center_of_mass source or inline center_of_mass_offsets_km")
+    digest = None
     if source is not None:
-        payload = _read_json(source)
+        payload, data = _read_json_bytes(source)
+        digest = _digest_bytes(data)
         if isinstance(payload.get("offsets_km"), Mapping):
             inline = payload["offsets_km"]
         else:
             inline = payload
     if inline is None:
-        return {}
+        return {}, None
     if not isinstance(inline, Mapping) or not inline:
         raise OdReceiptError("center_of_mass_offsets_km must be a non-empty mapping")
     result = {}
@@ -324,7 +333,7 @@ def _precision_offsets(settings: Mapping[str, Any], sources: Mapping[str, Path])
         if type(value) not in (int, float) or not math.isfinite(float(value)):
             raise OdReceiptError("center-of-mass offsets must be finite numbers")
         result[key] = float(value)
-    return result
+    return result, digest
 
 
 def _validate_precision_settings(settings: Mapping[str, Any], sources: Mapping[str, Path], source: Path) -> None:
@@ -524,7 +533,7 @@ def _run_slr(
 
         gravity, eop, de440 = _precision_resources(settings, sources)
         options = _precision_options(settings)
-        offsets = _precision_offsets(settings, sources)
+        offsets, offset_sha = _precision_offsets(settings, sources)
         resources = output / "solver" / "precision_resources"
         resources.mkdir(parents=True, exist_ok=False)
         shutil.copyfile(gravity, resources / "gravity.txt")
@@ -535,7 +544,7 @@ def _run_slr(
             de440_path=de440,
             options=options,
             center_of_mass_offsets_km=offsets or None,
-            source_sha256=problem.crd_sha256,
+            source_sha256=offset_sha,
         )
         solver = fit_precision_slr_gls(
             problem,

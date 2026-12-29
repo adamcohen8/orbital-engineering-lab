@@ -462,22 +462,29 @@ def evaluate_range_hypotheses(
 ) -> tuple[RangeHypothesis, ...]:
     """Score distinct range/range-rate branches from a sparse optical track.
 
-    The first two optical directions define a local angular-rate estimate.  No
-    branch is silently collapsed: every input hypothesis is returned with its
-    held-out chi-square and maximum normalized direction error.
+    The first two directions initialize each branch and its local angular
+    rate. At least one later observation is required. Only those later rows
+    contribute to the chi-square, maximum normalized error and acceptance.
     """
 
     rows = tuple(observations)
     if len(rows) < 2 or any(row.kind != "optical" for row in rows):
         raise ValueError("At least two optical observations are required for range hypotheses")
+    if len(rows) == 2:
+        raise ValueError("Range hypotheses require a later scoring direction after the two initial observations")
     _require_sun_model(model)
     if rows[0].observer.frame != SUN_FRAME or rows[1].observer.frame != SUN_FRAME:
         raise ValueError("Sparse optical endpoints must use the heliocentric signal frame")
     _validate_endpoint_epoch(model, rows[0].observer)
     _validate_endpoint_epoch(model, rows[1].observer)
+    if rows[0].light_time or rows[1].light_time:
+        raise ValueError("Sparse optical initialization requires two instantaneous directions (light_time=False)")
     t0, t1 = rows[0].epoch_s, rows[1].epoch_s
     if t1 <= t0:
         raise ValueError("Sparse optical epochs must increase")
+    if any(row.epoch_s <= t1 for row in rows[2:]):
+        raise ValueError("Sparse optical scoring epochs must follow both initialization directions")
+    rows[1].observer.at(t1)  # Retain endpoint coverage validation for the second seed direction.
     sigma_limit = _positive_scalar(sigma_limit, "sigma_limit")
     observer0 = rows[0].observer.at(t0)
     direction0 = np.array(
@@ -495,6 +502,9 @@ def evaluate_range_hypotheses(
         ]
     )
     direction_rate = (direction1 - direction0) / (t1 - t0)
+    # A unit direction changes tangentially. The finite chord has a radial
+    # component that would otherwise change the specified range rate.
+    direction_rate -= direction0 * (direction0 @ direction_rate)
     result = []
     for index, pair in enumerate(hypotheses):
         if len(pair) != 2:
@@ -504,15 +514,14 @@ def evaluate_range_hypotheses(
         state = np.r_[
             observer0[:3] + distance * direction0, observer0[3:] + range_rate * direction0 + distance * direction_rate
         ]
-        # The first direction initializes the branch; all later rows are
-        # scoring data, so the branch identity remains visible to the caller.
         residuals = []
-        for row in rows[1:]:
+        for row in rows[2:]:
             predicted = _predict_from_state(model, state, t0, row)
             error = np.asarray(predicted) - np.asarray(row.value)
             error[0] = _wrap_angle(error[0])
             residuals.extend(error / np.asarray(row.sigma))
         residuals = np.asarray(residuals, dtype=float)
+        max_sigma = float(np.max(np.abs(residuals)))
         result.append(
             RangeHypothesis(
                 f"range-branch-{index:02d}",
@@ -520,8 +529,8 @@ def evaluate_range_hypotheses(
                 range_rate,
                 state,
                 float(residuals @ residuals),
-                float(np.max(np.abs(residuals))) if residuals.size else 0.0,
-                bool(residuals.size == 0 or np.max(np.abs(residuals)) <= sigma_limit),
+                max_sigma,
+                max_sigma <= sigma_limit,
             )
         )
     return tuple(result)

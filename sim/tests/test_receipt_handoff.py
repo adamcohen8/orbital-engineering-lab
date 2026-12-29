@@ -64,6 +64,36 @@ def test_plain_serializes_clock_scale_to_yaml_scalar():
     assert yaml.safe_load(yaml.safe_dump(normalized)) == {"scale": "onboard"}
 
 
+def test_receipt_serialization_preserves_safe_dump_bytes_and_types():
+    from sim.receipts.runtime import serialized
+
+    values = [
+        None, "null", True, "true", False, "false", 1, "1", 1.0, "1.0", -0.0, 1e20,
+        "", " ", "on", "2026-10-17", "=value", "<<", "---", "...", "x: y", "x # y",
+        "single'quote", 'double"quote', "line\n next", "wrapped " * 30, "😀é", "\x00\t\r",
+    ]
+    rows = [{"label": str(value), "value": value, "repeat": value} for value in values]
+    for document in [*values, {"rows": rows * 2, "repeated": values + values}]:
+        expected = yaml.safe_dump(core.plain(document), sort_keys=False, allow_unicode=True)
+        assert serialized(document) == expected.encode()
+    with pytest.raises(ValueError, match="ambiguous receipt key"):
+        serialized({1: "integer", "1": "string"})
+
+
+def test_receipt_dumper_matches_yaml_for_special_keys_and_cache_limits():
+    from sim.receipts.runtime import _ReceiptDumper
+
+    texts = [
+        "a\x85b", "a\u2028b", "a\u2029b", "a\n b", "a \nb", "\ufeff", "\ud800",
+        "#", "?", ":", "=", "!!str", "--", "word:word", "é" * 300, "a " * 140,
+        *("x" * n for n in (79, 80, 81, 121, 122, 123, 124, 255, 256, 257)),
+        *(f"sensor_{i}" for i in range(1030)),
+    ]
+    document = [{text: [text, text], "nested": {text: "another " * 12}} for text in texts]
+    expected = yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+    assert yaml.dump(document, Dumper=_ReceiptDumper, sort_keys=False, allow_unicode=True) == expected
+
+
 def _states(root):
     with sqlite3.connect((root / "review/run.sqlite").as_uri() + "?mode=ro", uri=True) as db:
         return db.execute("select * from relative_state order by time_s").fetchall()
@@ -150,6 +180,23 @@ def test_tamper_before_output_and_failed_reference(tmp_path):
     broken = core.issue(study, manifest={}, environment={}, reference={}, status="failed")
     with pytest.raises(ValueError, match="incomplete"):
         core.check(broken, {}, {})
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["--save-study", "--export-study", "--study-output", "--study-input-root", "--new-od", "--data-source", "--study-set"],
+)
+@pytest.mark.parametrize("value", ["", "  "])
+def test_cli_rejects_empty_study_arguments_before_dispatch(option, value):
+    import argparse
+
+    from sim.receipts import cli
+
+    parser = argparse.ArgumentParser()
+    cli.add_arguments(parser)
+    with pytest.raises(SystemExit) as stopped:
+        parser.parse_args([option, value])
+    assert stopped.value.code == 2
 
 
 def test_cli_normal_command_and_authoring(tmp_path, monkeypatch, capsys):

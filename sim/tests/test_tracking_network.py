@@ -93,6 +93,70 @@ def test_geometry_generation_uses_station_enu_and_records_access_provenance():
         )
 
 
+@pytest.mark.parametrize(
+    ("cadence", "epochs", "independent_samples"),
+    [
+        (None, (0, 10, 20), 3),
+        (5.0, (0, 5, 10, 15, 20, 25), 3),
+        (20.0, (0, 20), 2),
+        (30.0, (0,), 1),
+        (60.0, (0,), 1),
+    ],
+)
+def test_generated_pass_counts_only_observations_before_loss_of_access(cadence, epochs, independent_samples):
+    overhead = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]
+    hidden = [-7000.0, 0.0, 0.0, 0.0, -7.5, 0.0]
+    (item,) = generate_candidate_passes(
+        [0.0, 10.0, 20.0, 30.0],
+        [overhead, overhead, overhead, hidden],
+        [{"station_id": "north", "latitude_deg": 0.0, "longitude_deg": 0.0}],
+        earth_rotation_rate_rad_s=0.0,
+        sensor_sigma_km=1.0,
+        cadence_s=cadence,
+    )
+    assert item.metadata["sample_count"] == 3
+    assert item.end_s == 30.0
+    assert schedule_feasibility((item,), _constraints(station_outages={"north": ((30.0, 40.0),)})) == (True, ())
+    assert tuple(item.start_s + i * item.cadence_s for i in range(item.to_dict()["observation_count"])) == epochs
+    assert item.quality_sigma_km == pytest.approx(1.0 / np.sqrt(independent_samples))
+
+
+@pytest.mark.parametrize(
+    ("origin", "step", "visible", "cadence", "expected"),
+    [
+        (0.0, 0.1, 3, 0.3, 1),
+        (86400.0, 0.1, 3, 0.3, 1),
+        (86400.0, 0.1, 3, 0.1, 3),
+        (86400.0, 0.1, 3, 0.299999, 2),
+        (10000.0, 0.1, 3, 0.3, 1),
+        (10000.0, 0.1, 2, None, 2),
+        (3600.0, 0.2, 3, None, 3),
+    ],
+)
+def test_fractional_pass_count_is_independent_of_epoch_origin(origin, step, visible, cadence, expected):
+    epochs = [origin + i * step for i in range(4)]
+    overhead = [7000.0, 0.0, 0.0, 0.0, 7.5, 0.0]
+    hidden = [-7000.0, 0.0, 0.0, 0.0, -7.5, 0.0]
+    (item,) = generate_candidate_passes(
+        epochs,
+        [overhead] * visible + [hidden] * (len(epochs) - visible),
+        [{"station_id": "north", "latitude_deg": 0.0, "longitude_deg": 0.0}],
+        earth_rotation_rate_rad_s=0.0,
+        sensor_sigma_km=1.0,
+        cadence_s=cadence,
+    )
+    assert item.end_s == epochs[visible]
+    assert item.observation_count == expected
+    assert item.quality_sigma_km == pytest.approx(1.0 / np.sqrt(expected))
+
+
+def test_outage_keys_cannot_silently_replace_an_earlier_blocked_window():
+    with pytest.raises(TrackingNetworkError, match="Duplicate station_outages"):
+        _constraints(station_outages={"north": ((0.0, 5.0),), " north ": ((5.0, 10.0),)})
+    constraints = _constraints(station_outages={" north ": ((5.0, 10.0), (0.0, 5.0))})
+    assert schedule_feasibility(_fixture_passes(1), constraints) == (False, ("station_outage",))
+
+
 def test_small_fixture_exhaustively_finds_minimum_cost_qualifying_schedule_and_equal_geometry_alternatives():
     passes = _fixture_passes()
     constraints = _constraints()
@@ -126,6 +190,35 @@ def test_budgeted_search_retains_incumbent_and_reports_unsearched_scope():
     assert result.evaluated_schedule_count >= 1
     assert result.explored_scope["complete_power_set"] is False
     assert result.remaining_limitations
+
+
+def test_interleaved_station_setup_conflicts_keep_chronology_and_reason_order():
+    from dataclasses import replace
+
+    base = _fixture_passes(1)[0]
+
+    def booking(station, number, start, setup=0.0):
+        return replace(
+            base, pass_id=f"{station}-{number}", station_id=station,
+            start_s=start, end_s=start + 5.0, setup_time_s=setup,
+        )
+
+    # Time order first encounters z, then b, then a. Station a has two
+    # conflicts. Station b exactly satisfies the combined setup requirement.
+    selected = [
+        booking("a", 3, 10.0), booking("b", 2, 9.0), booking("z", 2, 5.5),
+        booking("a", 2, 5.0), booking("b", 1, 1.0, 2.0),
+        booking("a", 1, 2.0), booking("z", 1, 0.0),
+    ]
+    constraints = _constraints(setup_time_s=1.0, station_outages={"b": ((2.0, 3.0),)})
+    assert schedule_feasibility(iter(selected), constraints, candidates=selected + [selected[0]]) == (
+        False,
+        (
+            "station_outage", "station_minutes_budget",
+            "station_setup_or_overlap:a", "station_setup_or_overlap:z",
+            "simultaneous_pass_limit", "duplicate_candidate_id",
+        ),
+    )
 
 
 def test_station_outage_boundary_and_infeasible_requirement_are_visible():
@@ -194,6 +287,28 @@ def test_paired_confirmation_reuses_noise_draws_and_preserves_failed_stress_case
     assert confirmation.screening_errors["selected"]["count"] == 4.0
 
 
+def test_station_bias_covariance_is_validated_before_adding_measurement_noise():
+    sigmas = {" north ": 0.01, "east": 0.01, "south": 0.01}
+    assert _constraints(station_bias_sigma_km=sigmas).station_bias_sigma_km["north"] == 0.01
+    # Pairwise valid correlations but a negative joint eigenvalue.
+    with pytest.raises(TrackingNetworkError, match="positive semidefinite"):
+        _constraints(
+            station_bias_sigma_km=sigmas,
+            station_bias_correlation={"north": {"east": -0.9, "south": -0.9}, "east": {"south": -0.9}},
+        )
+    # A common bias is allowed to have rank one.
+    _constraints(
+        station_bias_sigma_km=sigmas,
+        station_bias_correlation={"north": {"east": 1.0, "south": 1.0}, "east": {"south": 1.0}},
+    )
+
+
+@pytest.mark.parametrize("limit", [-np.inf, True])
+def test_invalid_position_limit_cannot_disable_screening(limit):
+    with pytest.raises(TrackingNetworkError, match="position_requirement_km"):
+        _constraints(position_requirement_km=limit)
+
+
 def test_invalid_prior_and_bad_geometry_are_rejected():
     with pytest.raises(TrackingNetworkError):
         NetworkConstraints(horizon_start_s=0.0, horizon_end_s=1.0, prior_covariance=np.zeros((6, 6)))
@@ -223,3 +338,26 @@ def test_confirmation_requires_all_frozen_draws():
     )
     assert confirmation.preferred_schedule_by_case["nominal"] is None
     assert [r["seed"] for r in confirmation.rows] == [1, 2]
+
+
+@pytest.mark.parametrize("minimum", [0, 1, 2])
+def test_complete_budgeted_search_keeps_feasible_greedy_trials(minimum):
+    passes = _fixture_passes(2)
+    settings = dict(minimum_passes=minimum, station_minutes_budget=1.0, position_requirement_km=4.0)
+    exact, bounded = (
+        search_tracking_network(
+            passes, _constraints(exhaustive_limit=limit, **settings), max_evaluations=4, retain_all_feasible=True
+        )
+        for limit in (2, 1)
+    )
+    assert bounded.search_mode == "budgeted" and bounded.explored_scope["complete_power_set"]
+    assert bounded.all_feasible_schedules == exact.all_feasible_schedules
+    assert bounded.selected_schedule == exact.selected_schedule
+    assert bounded.status == exact.status
+
+
+def test_unsearched_network_is_not_declared_infeasible():
+    result = search_tracking_network(_fixture_passes(3), _constraints(minimum_passes=1), max_evaluations=1)
+    assert not result.selected_schedule.qualifies
+    assert result.stop_reason == "search_exhausted"
+    assert result.status == "bounded"

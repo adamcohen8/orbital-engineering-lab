@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from sim.control.orbit.hcw_pd import HCWPDController
 from sim.control.orbit.ric_pd import RICPDTransferController
 from sim.core.models import StateBelief
 from sim.utils.frames import ric_curv_to_rect
@@ -122,3 +123,42 @@ def test_ric_pd_transfer_snapshot_restores_guidance_phase_state() -> None:
 
     assert actual.mode_flags["phase"] == expected.mode_flags["phase"]
     np.testing.assert_allclose(actual.thrust_eci_km_s2, expected.thrust_eci_km_s2)
+
+
+@pytest.mark.parametrize("transfer", (False, True))
+def test_terminal_feedback_cancels_nonzero_radial_hold_drift(transfer: bool) -> None:
+    kwargs = dict(
+        max_accel_km_s2=1.0e-4,
+        mean_motion_rad_s=0.001,
+        desired_state_ric=np.array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    )
+    ctrl = RICPDTransferController(transfer_time_s=4800.0, **kwargs) if transfer else HCWPDController(**kwargs)
+    cmd = ctrl.act(_belief(kwargs["desired_state_ric"]), t_s=0.0, budget_ms=1.0)
+    # R_ddot = 3 n^2 R + 2 n I_dot + u_R must vanish at a static RIC hold.
+    np.testing.assert_allclose(cmd.thrust_eci_km_s2, [-3.0e-6, 0.0, 0.0], atol=1.0e-15)
+
+
+@pytest.mark.parametrize("model", ("hcw", "ss_j2"))
+def test_transfer_plans_for_the_requested_offset_at_arrival(model: str) -> None:
+    target = np.array([1.0, 0.0, 0.5, 0.0, 0.0, 0.0002])
+    state = np.array([0.0, -1.0, 0.0, 0.0001, 0.0, 0.0])
+    ctrl = RICPDTransferController(
+        max_accel_km_s2=1.0e-4,
+        mean_motion_rad_s=0.001,
+        transfer_time_s=np.pi / 0.002,
+        dynamics_model=model,
+        reference_radius_km=7000.0,
+        reference_inclination_rad=0.8,
+        desired_state_ric=target,
+    )
+    flags = ctrl.guide_relative_state(
+        state, np.array([7000.0, 0.0, 0.0]), np.array([0.0, 7.5, 0.0]), t_s=0.0
+    ).mode_flags
+    assert flags["phase"] == "guided_burn"
+    delta_v = np.asarray(flags["ideal_delta_v_ric_km_s"])
+    np.testing.assert_allclose(flags["velocity_error_ric_km_s"], delta_v, atol=1e-15)
+    post_burn = state.copy()
+    post_burn[3:] += delta_v
+    arrival = ctrl._relative_dynamics.propagate(post_burn, ctrl.transfer_time_s)
+    np.testing.assert_allclose(arrival[:3], target[:3], rtol=0.0, atol=1e-12)
+    np.testing.assert_allclose(flags["planned_arrival_velocity_ric_km_s"], arrival[3:] - target[3:], atol=1e-15)

@@ -6,9 +6,10 @@ import csv
 import hashlib
 import json
 import math
+import struct
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 import numpy as np
 
@@ -236,6 +237,24 @@ def _finite_aggregate(values: Iterable[float], field_name: str) -> float:
     return result
 
 
+def _resource_guard(limit: float, initial: float, changes: tuple[float, ...]) -> float:
+    # Match tasking_search.rs. If inputs lie on the limit's binary grid,
+    # all feasible prefixes are exact and the first excess is at least one
+    # grid unit. This includes integer prefixes below 2**53 and e.g. 0.375.
+    if limit < 2**53 and initial.is_integer() and all(value.is_integer() for value in changes):
+        return 0.0
+    scale = max(limit, initial, *map(abs, changes))
+    if scale >= 2.0**1019:  # 32 * scale would overflow
+        return math.inf
+    spacing = math.ulp(limit)
+    if initial % spacing == 0.0 and all(value % spacing == 0.0 for value in changes):
+        return 0.0
+    # At most 24 additions and a bound subtraction. With M the largest
+    # magnitude, even the running rounded sums fit below 32*M. Allow one
+    # full ulp there per operation. An infinite guard forces the original sum.
+    return 32.0 * math.ulp(32.0 * scale)
+
+
 def optimize_coverage_tasking(
     config: CoverageTaskingConfig,
     opportunities: Iterable[TaskOpportunity],
@@ -290,13 +309,42 @@ def optimize_coverage_tasking(
     )
     suffix_value = np.zeros(len(candidates) + 1)
     for index in range(len(candidates) - 1, -1, -1):
-        suffix_value[index] = suffix_value[index + 1] + candidates[index].objective_value
+        suffix_value[index] = math.fsum(item.objective_value for item in candidates[index:])
     horizon_duration = config.constraints.horizon_end_s - config.constraints.horizon_start_s
     if not math.isfinite(horizon_duration):
         raise ValueError("Tasking horizon duration must be finite.")
+    # All partial sums of nonnegative integers below 2**53 are exact.
+    exact_integer_objective = suffix_value[0] < 2**53 and all(
+        candidate.objective_value.is_integer() for candidate in candidates
+    )
+    capacity = config.constraints.storage_capacity_bytes
+    initial = config.constraints.initial_storage_bytes
+    budget = config.constraints.energy_budget_wh
     best_value = -1.0
     best_selection: tuple[int, ...] = ()
     evaluated = 0
+
+    # Slew depends only on an ordered pair of pointings and these fixed
+    # constraints. Reuse it within this solve, including repeated windows
+    # for the same target. Keep the original calls when tiny components
+    # could trigger a caller's underflow warnings, callbacks or exceptions.
+    transition = _transition_required_s
+    if config.constraints.maximum_slew_rate_rad_s is not None and np.geterr()["under"] == "ignore":
+        pointing_keys = {
+            item.opportunity_id: struct.pack("=3d", *item.pointing_unit_eci)
+            for item in candidates if item.pointing_unit_eci is not None
+        }
+        durations: dict[tuple[bytes, bytes], float] = {}
+
+        def cached_transition(
+            previous: TaskOpportunity, following: TaskOpportunity, constraints: TaskingConstraints,
+        ) -> float:
+            key = (pointing_keys[previous.opportunity_id], pointing_keys[following.opportunity_id])
+            if key not in durations:
+                durations[key] = _transition_required_s(previous, following, constraints)
+            return durations[key]
+
+        transition = cached_transition
 
     def better(value: float, selection: tuple[int, ...]) -> bool:
         nonlocal best_value, best_selection
@@ -317,32 +365,71 @@ def optimize_coverage_tasking(
         observation_duration: float,
     ) -> None:
         nonlocal best_value, best_selection, evaluated
-        if value + suffix_value[index] < best_value:
-            return
-        if index == len(candidates):
-            evaluated += 1
-            if better(value, selection):
-                best_value = value
-                best_selection = selection
-            return
+        # The fast prefix/suffix estimate can round down. Confirm a prune
+        # and score each leaf with one sum over the individual objectives.
+        if index == len(candidates) or value + suffix_value[index] < best_value:
+            bound = float(value + suffix_value[index]) if exact_integer_objective else math.fsum(
+                candidates[i].objective_value for i in (*selection, *range(index, len(candidates)))
+            )
+            if bound < best_value:
+                return
+            if index == len(candidates):
+                evaluated += 1
+                if better(bound, selection):
+                    best_value = bound
+                    best_selection = selection
+                return
         visit(index + 1, selection, value, storage, energy, observation_duration)
         candidate = candidates[index]
         if selection:
             previous = candidates[selection[-1]]
             if candidate.start_s < previous.end_s - 1.0e-12:
                 return
-            if candidate.start_s - previous.end_s + 1.0e-12 < _transition_required_s(
+            if candidate.start_s - previous.end_s + 1.0e-12 < transition(
                 previous,
                 candidate,
                 config.constraints,
             ):
                 return
-        next_storage = storage + candidate.storage_delta_bytes
-        if next_storage < 0.0 or next_storage > config.constraints.storage_capacity_bytes:
-            return
-        next_energy = energy + candidate.energy_cost_wh
-        if next_energy > config.constraints.energy_budget_wh:
-            return
+        next_storage = storage
+        delta = candidate.storage_delta_bytes
+        if storage_guard == 0.0:
+            next_storage += delta
+            if next_storage < 0.0 or next_storage > capacity:
+                return
+        elif delta:
+            # Only one bound can be crossed. Near it, check the original
+            # terms bound-first, never a rounded prefix.
+            credit = delta > 0.0
+            excess = 0.0
+            if math.isfinite(storage_guard):
+                next_storage += delta
+                excess = next_storage - capacity if credit else -next_storage
+            if excess > storage_guard:
+                return
+            if excess >= -storage_guard:
+                changes = (candidates[i].storage_delta_bytes for i in selection)
+                if credit:
+                    if math.fsum((-capacity, initial, *changes, delta)) > 0.0:
+                        return
+                elif math.fsum((initial, *changes, delta)) < 0.0:
+                    return
+        next_energy = energy
+        if energy_guard == 0.0:
+            next_energy += candidate.energy_cost_wh
+            if next_energy > budget:
+                return
+        elif candidate.energy_cost_wh:
+            excess = 0.0
+            if math.isfinite(energy_guard):
+                next_energy += candidate.energy_cost_wh
+                excess = next_energy - budget
+            if excess > energy_guard:
+                return
+            if excess >= -energy_guard:
+                costs = (candidates[i].energy_cost_wh for i in selection)
+                if math.fsum((-budget, *costs, candidate.energy_cost_wh)) > 0.0:
+                    return
         next_observation_duration = observation_duration
         if candidate.kind == "observation":
             next_observation_duration += candidate.end_s - candidate.start_s
@@ -374,7 +461,7 @@ def optimize_coverage_tasking(
             )
         ]
         transitions = [
-            _transition_required_s(previous, candidate, config.constraints)
+            transition(previous, candidate, config.constraints)
             for previous in candidates for candidate in candidates
         ]
         native_result = try_tasking_exact_search(
@@ -386,6 +473,8 @@ def optimize_coverage_tasking(
             horizon_duration,
         )
     if native_result is None:
+        storage_guard = _resource_guard(capacity, initial, tuple(item.storage_delta_bytes for item in candidates))
+        energy_guard = _resource_guard(budget, 0.0, tuple(item.energy_cost_wh for item in candidates))
         visit(
             0,
             (),
@@ -405,8 +494,9 @@ def optimize_coverage_tasking(
     observation_duration = 0.0
     for sequence, candidate in enumerate(selected):
         duration = candidate.end_s - candidate.start_s
-        storage += candidate.storage_delta_bytes
-        energy += candidate.energy_cost_wh
+        prefix = selected[:sequence + 1]
+        storage = math.fsum((initial, *(item.storage_delta_bytes for item in prefix)))
+        energy = math.fsum(item.energy_cost_wh for item in prefix)
         if candidate.kind == "observation":
             observation_duration += duration
         if not all(math.isfinite(value) for value in (duration, storage, energy, observation_duration)):
@@ -428,7 +518,7 @@ def optimize_coverage_tasking(
         )
     selected_ids = tuple(value.opportunity_id for value in selected)
     rejected = {
-        candidate.opportunity_id: _rejection_reason(candidate, selected, config.constraints)
+        candidate.opportunity_id: _rejection_reason(candidate, selected, config.constraints, transition=transition)
         for candidate in candidates
         if candidate.opportunity_id not in selected_ids
     }
@@ -489,14 +579,18 @@ def _rejection_reason(
     candidate: TaskOpportunity,
     selected: tuple[TaskOpportunity, ...],
     constraints: TaskingConstraints,
+    *,
+    transition: Callable[[TaskOpportunity, TaskOpportunity, TaskingConstraints], float] | None = None,
 ) -> str:
+    if transition is None:
+        transition = _transition_required_s
     for chosen in selected:
         overlaps = candidate.start_s < chosen.end_s and chosen.start_s < candidate.end_s
         if overlaps:
             return f"conflicts_with:{chosen.opportunity_id}"
     ordered = tuple(sorted((*selected, candidate), key=lambda value: (value.start_s, value.end_s)))
     for previous, following in zip(ordered, ordered[1:]):
-        if following.start_s - previous.end_s + 1.0e-12 < _transition_required_s(
+        if following.start_s - previous.end_s + 1.0e-12 < transition(
             previous,
             following,
             constraints,

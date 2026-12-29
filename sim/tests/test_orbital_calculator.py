@@ -281,6 +281,11 @@ def test_entry_interface_estimate_reports_vacuum_speed_and_flight_path_angle() -
     assert "not a heating" in result.note
 
 
+def test_rocket_equation_reports_an_unrepresentable_mass_ratio():
+    with pytest.raises(ValueError, match="mass ratio"):
+        rocket_equation_mass_ratio(delta_v_m_s=8000.0, isp_s=1.0)
+
+
 def test_rocket_equation_delta_v_and_mass_ratio_are_inverses() -> None:
     delta_v = rocket_equation_delta_v(isp_s=300.0, mass_ratio=2.5)
     ratio = rocket_equation_mass_ratio(delta_v_m_s=delta_v.delta_v_m_s, isp_s=300.0)

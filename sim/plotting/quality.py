@@ -11,6 +11,7 @@ from __future__ import annotations
 import math
 import warnings
 from dataclasses import asdict, dataclass
+from itertools import combinations
 from typing import Any, Iterable, Literal
 
 import numpy as np
@@ -267,6 +268,13 @@ def apply_plot_quality_policy(
     if policy.auto_repair:
         repairs.extend(_repair_tick_collisions(fig, policy=policy))
         repairs.extend(_repair_legend_obstruction(fig, policy=policy))
+        if not repairs and decisions:
+            # A new formatter can widen tick labels beyond a previously fitted
+            # margin even when no two labels or legends overlap.
+            boxes = _collect_text_boxes(fig, fig.canvas.get_renderer())
+            axes_text = [box for box in boxes if box.kind in {"axis_label", "axis_offset", "x_tick", "y_tick"}]
+            if _canvas_issues(fig, axes_text, policy=policy):
+                repairs.append("reflowed layout for clipped axis text")
         if repairs:
             _apply_bounded_layout(fig, reserve_right=any("legend" in item for item in repairs))
             _draw_figure(fig)
@@ -478,39 +486,71 @@ def _canvas_issues(
     return issues
 
 
+def _text_overlap_candidates(
+    bounds: list[tuple[float, float, float, float]],
+    padding: float,
+) -> Iterable[tuple[int, int]]:
+    # A non-finite edge cannot be ordered reliably. Preserve the original
+    # left/right order (including Python min/max behavior with NaNs).
+    if len(bounds) < 32 or any(not math.isfinite(edge) for box in bounds for edge in box):
+        yield from combinations(range(len(bounds)), 2)
+        return
+
+    # Prefer the dimension with more distinct starts, so rows of x ticks
+    # and columns of y ticks both benefit. This only affects pruning cost.
+    axis = 0 if len({b[0] for b in bounds}) >= len({b[1] for b in bounds}) else 1
+    other = 1 - axis
+    order = sorted(range(len(bounds)), key=lambda i: bounds[i][axis])
+    for position, i in enumerate(order):
+        end = bounds[i][axis + 2]
+        low, high = bounds[i][other], bounds[i][other + 2]
+        for following in range(position + 1, len(order)):
+            j = order[following]
+            # This difference bounds the intersection with every remaining
+            # box. Subtract before comparing to match rounding at the cutoff.
+            if end - bounds[j][axis] <= padding:
+                break
+            if high <= bounds[j][other] or bounds[j][other + 2] <= low:
+                continue
+            yield (i, j) if i < j else (j, i)
+
+
 def _text_overlap_issues(
     boxes: list[_TextBox],
     *,
     policy: PlotQualityPolicy,
 ) -> list[PlotQualityIssue]:
-    issues: list[PlotQualityIssue] = []
     padding = float(policy.collision_padding_px)
-    # Renderer bounds stay fixed during this assessment. Read each edge once
-    # and visit pairs in display order so the reported issue order is stable.
     bounds = [
-        (box, float(box.bbox.x0), float(box.bbox.y0), float(box.bbox.x1), float(box.bbox.y1))
+        (float(box.bbox.x0), float(box.bbox.y0), float(box.bbox.x1), float(box.bbox.y1))
         for box in boxes
     ]
-    for index, (left, x0, y0, x1, y1) in enumerate(bounds):
-        for right, rx0, ry0, rx1, ry1 in bounds[index + 1 :]:
-            if _allowed_text_pair(left, right):
-                continue
-            width = min(x1, rx1) - max(x0, rx0)
-            if width <= padding:
-                continue
-            height = min(y1, ry1) - max(y0, ry0)
-            if height <= padding:
-                continue
-            issues.append(
-                PlotQualityIssue(
-                    check_id="text_overlap",
-                    severity="error",
-                    message=f"{left.key} overlaps {right.key}.",
-                    artists=(left.key, right.key),
-                    value={"overlap_width_px": width, "overlap_height_px": height},
-                )
-            )
-    return issues
+    overlaps: list[tuple[int, int, float, float]] = []
+    for i, j in _text_overlap_candidates(bounds, padding):
+        if _allowed_text_pair(boxes[i], boxes[j]):
+            continue
+        x0, y0, x1, y1 = bounds[i]
+        rx0, ry0, rx1, ry1 = bounds[j]
+        width = min(x1, rx1) - max(x0, rx0)
+        if width <= padding:
+            continue
+        height = min(y1, ry1) - max(y0, ry0)
+        if height <= padding:
+            continue
+        overlaps.append((i, j, width, height))
+
+    # Report in the original display order, independent of sweep direction.
+    overlaps.sort()
+    return [
+        PlotQualityIssue(
+            check_id="text_overlap",
+            severity="error",
+            message=f"{boxes[i].key} overlaps {boxes[j].key}.",
+            artists=(boxes[i].key, boxes[j].key),
+            value={"overlap_width_px": width, "overlap_height_px": height},
+        )
+        for i, j, width, height in overlaps
+    ]
 
 
 def _ambiguous_numeric_tick_label_issues(fig: Any) -> list[PlotQualityIssue]:

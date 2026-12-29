@@ -227,6 +227,13 @@ def test_earth_external_icgem_and_native_eop(tmp_path):
     np.testing.assert_allclose(
         a.native.stage(30.0, x.tolist())[0], field(x[:3] - b) - field(-b), atol=2.0e-18, rtol=1.0e-10
     )
+    cfg.simulator.planetary["assumed_tai_minus_utc_s"] = 37
+    assert prepare_additional_gravity(cfg).clock.assumed_tai_minus_utc_s == 37
+    original = eop.read_text()
+    eop.write_text(original.replace(" 37\n", " 36\n"))
+    with pytest.raises(ValueError, match="EOP disagrees"):
+        prepare_additional_gravity(cfg)
+    eop.write_text(original)
     gfc.write_text(gfc.read_text() + "gfct 2 0 0 0\n")
     with pytest.raises(ValueError, match="static"):
         prepare_additional_gravity(cfg)
@@ -458,3 +465,21 @@ def test_earth_run_review_evidence(tmp_path):
         provenance = json.loads(db.execute("SELECT provenance_json FROM additional_gravity_environment").fetchone()[0])
         assert provenance["sources"][0]["target_center_id"] == 301
         assert db.execute("SELECT count(*) FROM object_state").fetchone()[0] == 3
+
+
+def test_additional_gravity_uses_primary_assumed_clock(tmp_path):
+    from sim.dynamics.planetary.frames import prepare_rotation
+
+    raw = raw_scenario(tmp_path, origin="moon")
+    epoch = 2462502.5  # 2030-01-01, beyond packaged UTC, inside rotation coverage
+    raw["simulator"].update(initial_jd_utc=epoch, planetary={"assumed_tai_minus_utc_s": 37})
+    primary = prepare_rotation("moon", {"model": "iau2000"}, epoch, assumed_tai_minus_utc_s=37)
+    path = Path(raw["simulator"]["additional_gravity"]["ephemeris"]["data_path"])
+    data = json.loads(path.read_text())
+    data["tdb_seconds_past_j2000"] = [primary.elapsed_tdb_s(0), primary.elapsed_tdb_s(60)]
+    path.write_text(json.dumps(data))
+    environment = prepare_environment(scenario_config_from_dict(raw))
+    extra = environment.additional_gravity
+    assert extra.clock.initial_tt_s == environment.gravity_frame.initial_tt_s == primary.initial_tt_s
+    assert extra.sources[0]["gravity_frame"]["assumed_tai_minus_utc_s"] == 37
+    assert extra.components(60., np.zeros(6)) == {"additional_gravity_399": [0., 0., 0.]}

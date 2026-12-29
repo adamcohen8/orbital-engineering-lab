@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>OEL · Flight software bench</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#071420;color:#eef6ff;font:15px system-ui,sans-serif;font-variant-numeric:tabular-nums}
+main{max-width:1160px;margin:auto;padding:26px 4%}header,.row,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+header{border-bottom:1px solid #2c4458;padding-bottom:14px}b{letter-spacing:.13em;font-size:12px}b,em{color:#6de3d1;font-style:normal}
+small,footer,#meta{font-size:13px;color:#a5bdcf}h1{margin:14px 0 4px;font-weight:550;font-size:clamp(24px,3vw,36px);letter-spacing:-.04em}
+strong{font:500 25px ui-monospace,monospace}#state{background:#153142;border-radius:4px;padding:7px 11px}
+section{margin:16px 0;background:#0c2031;padding:18px;border:1px solid #203a50;border-radius:10px}
+.grid{display:grid;grid-template-columns:repeat(4,1fr);gap:14px}article{display:grid;gap:5px;overflow-wrap:anywhere}
+h2{font-size:17px;font-weight:550;margin:0}.gold{color:#ffc373}.blue{color:#7fd2ff}.bad{color:#ff957d}
+canvas{width:100%;height:182px;display:block;margin:8px 0}#timing{height:104px}
+input{flex:1;min-width:80px;accent-color:#6de3d1}button{background:#6de3d1;color:#071420;border:none;border-radius:5px;padding:8px 16px;cursor:pointer}
+[hidden]{display:none}#alarm{margin-top:12px}footer{line-height:1.6}#clock{font-size:20px}
+@media(max-width:700px){.grid{grid-template-columns:repeat(2,1fr)}section{padding:12px}main{padding:14px}strong{font-size:20px}}
+</style></head>
+<body><main>
+<header><b>OEL &nbsp; / &nbsp; RENDER IN THE LOOP</b><span id="state">Connecting</span></header>
+<div class="row"><h1>Flight software bench</h1><strong id="clock"></strong></div>
+<div id="meta"></div><div class="bad" id="alarm" role="status"></div>
+<section class="grid">
+<article><small>Input events</small><strong id="inputs"></strong></article>
+<article><small>Software calls</small><strong id="batches"></strong></article>
+<article><small>Command receipts</small><strong id="receipts"></strong></article>
+<article><small>Last command sequence</small><strong id="seq"></strong></article>
+</section>
+<section>
+<div class="row"><h2>Rotation from inertial alignment</h2><span><em class="blue">━ OEL model</em> &nbsp; <em class="gold" id="legend"></em></span></div>
+<canvas id="angle" aria-label="Rotation angle in degrees over simulation time"></canvas>
+<div class="row"><small id="att"></small><small id="gaps"></small></div>
+</section>
+<section>
+<div class="row"><h2>Host timing</h2><small id="budget"></small></div>
+<canvas id="timing" aria-label="Measured step duration in milliseconds"></canvas>
+<div class="row"><small id="host"></small><small id="fault"></small></div>
+</section>
+<div class="row" id="controls" hidden><button id="play">Play</button><input id="seek" aria-label="Simulation tick" type="range" min="0"><span id="tick"></span></div>
+<footer><span>Read only · Host times are approximate · No device control</span><span id="age"></span></footer>
+</main>
+<script>
+"use strict";
+const recording=null;
+const el=id=>document.getElementById(id), set=(id,s)=>el(id).textContent=s;
+const fmt=(n,unit="")=>n==null?"—":n.toFixed(2)+unit;
+const key=location.hash.slice(1);
+if(!recording)history.replaceState(null,"","/");
+function plot(id,rows,field,unit,cap){
+ const canvas=el(id), ctx=canvas.getContext("2d"), w=canvas.clientWidth, h=canvas.clientHeight;
+ const scale=window.devicePixelRatio||1;
+ canvas.width=w*scale;canvas.height=h*scale;ctx.scale(scale,scale);
+ const t0=rows[0].time_s, t1=rows.at(-1).time_s;
+ const x=t=>52+(w-77)*(t-t0)/(t1-t0||1);
+ let max=cap||0;
+ for(const r of rows)max=Math.max(max,r[field]||0,id==="angle"?r.measured_deg||0:0);
+ const top=Math.max(1,Math.ceil(max*1.06)),y=v=>h-26-v/top*(h-40);
+ ctx.font="12px system-ui";ctx.fillStyle="#a5bdcf";ctx.textAlign="right";
+ function line(x0,y0,x1,y1,c){ctx.beginPath();ctx.strokeStyle=c;ctx.moveTo(x0,y0);ctx.lineTo(x1,y1);ctx.stroke()}
+ for(const v of [0,top/2,top]){line(52,y(v),w-20,y(v),"#294356");ctx.fillText(v+unit,45,y(v)+4)}
+ ctx.textAlign="center";
+ const divisions=t1===t0?0:w<480?2:5;
+ for(let i=0;i<=divisions;i++){
+  const t=t0+i*(t1-t0)/(divisions||1);ctx.fillText(+t.toFixed(2)+" s",x(t),h-5);
+ }
+ if(cap)line(52,y(cap),w-20,y(cap),"#ffc373");
+ ctx.save();ctx.beginPath();ctx.rect(46,0,w-62,h-20);ctx.clip();ctx.lineWidth=2;
+ let prev=null;
+ for(const r of rows){
+  const a=x(r.time_s),v=r[field],b=y(v);
+  if(v!=null){
+   const c=id==="angle"?"#7fd2ff":cap&&v>cap?"#ff957d":"#6de3d1";
+   if(prev&&!r.skipped)line(...prev,a,b,c);
+   ctx.fillStyle=c;ctx.fillRect(a-1.5,b-1.5,3,3);prev=[a,b];
+  }else prev=null;
+ }
+ if(id==="angle")for(const r of rows)if(r.measured_deg!=null){
+  ctx.beginPath();ctx.arc(x(Number(r.sample_ns)/1e9),y(r.measured_deg),4,0,Math.PI*2);
+  ctx.fillStyle="#ffc373";ctx.fill();ctx.strokeStyle="#0c2031";ctx.stroke();
+ }
+ ctx.restore();
+}
+let latest;
+function draw(data,index=data.rows.length-1){
+ latest=[data,index];
+ const rows=data.rows.slice(0,index+1),r=rows.at(-1),f=r.release;
+ const cap=data.period_s*1000,end=index===data.rows.length-1;
+ const fail=end&&data.failure,live=!recording,stale=live&&data.status==="running"&&data.age_ms>2*(cap||1000);
+ const status=stale?"stale":end?data.status:"review";
+ set("state",(live?"LIVE":"REPLAY")+"  /  "+status.toUpperCase());
+ set("clock","T + "+fmt(r.time_s," s"));
+ const measured=rows.filter(v=>v.measured_deg!=null).length;
+ const source={simulated:measured?"Simulated star tracker":"No tracker readings",loopback:"Loopback telemetry",external:"External harness"}[data.source];
+ set("meta",data.object_id+"   /   "+source+"   /   Tick "+r.tick+"   /   "+(data.omitted?"Latest "+rows.length+" samples":rows.length+" samples"));
+ set("legend","● "+source);
+ for(const name of ["batches","inputs","receipts"])set(name,f?.[name]?.toLocaleString("en-US")??"—");
+ set("seq",f?.last_command_sequence??"—");
+ set("att","Model "+fmt(r.model_deg,"°")+"   /   New measurement "+fmt(r.measured_deg,"°"));
+ const lost=rows.reduce((a,v)=>a+v.lost+v.skipped,0);
+ set("gaps",measured+" readings · "+lost+" sequence or tick gaps");
+ set("budget",cap?"Step duration · "+fmt(cap," ms")+" period":"Step duration · Unpaced");
+ set("host","Step "+fmt(r.step_ms," ms")+"   /   Last call "+fmt(f?.host_execution_ns==null?null:Number(f.host_execution_ns)/1e6," ms")+"   /   Start offset "+fmt(r.late_ms," ms"));
+ set("fault","Vehicle fault · "+(r.vehicle_fault==null?"Unreported":r.vehicle_fault?"Reported":"Clear"));
+ const warnings=[];
+ if(fail)warnings.push(({timeout:"Bridge timeout",bridge:"Bridge failure",native_bridge:"Native bridge failure",owner_error:"Owner error"})[fail.kind]+(fail.sequence==null?"":" at packet "+fail.sequence)+" · Last successful sample shown");
+ if(stale)warnings.push("Waiting for a new owner sample");
+ if(["observer_error","truncated","detached"].includes(status))warnings.push("Incomplete display history");
+ if(cap){const n=rows.filter(v=>v.step_ms+(v.late_ms||0)>cap).length;if(n)warnings.push(n+" late completions in view")}
+ if(data.source!=="simulated"&&r.sequence==null&&index)warnings.push("No new harness reading");
+ if(rows.some(v=>v.vehicle_fault))warnings.push("Vehicle fault reported in view");
+ set("alarm",warnings.join("  /  "));
+ set("age",live?"Sample age ≈ "+Math.round(data.age_ms)+" ms":"Recorded samples · No simulation running");
+ set("tick","Tick "+r.tick);
+ plot("angle",rows,"model_deg","°",0);plot("timing",rows,"step_ms"," ms",cap);
+}
+window.addEventListener("resize",()=>{if(latest)draw(...latest)});
+if(recording){
+ const seek=el("seek"),button=el("play"),last=recording.rows.length-1;
+ el("controls").hidden=false;seek.max=last;seek.value=last;draw(recording);
+ let timer;
+ function stop(){clearTimeout(timer);timer=null;button.textContent="Play"}
+ function show(i){seek.value=i;draw(recording,i)}
+ function step(i){
+  show(i);if(i===last)return stop();
+  timer=setTimeout(()=>step(i+1),Math.max(30,250*(recording.rows[i+1].time_s-recording.rows[i].time_s)));
+ }
+ seek.oninput=()=>{stop();show(+seek.value)};
+ button.onclick=()=>{if(timer)return stop();button.textContent="Pause";step(+seek.value===last?0:+seek.value)};
+}else{
+ async function refresh(){
+  try{
+   const r=await fetch("/sample",{method:"POST",headers:{Authorization:"Bearer "+key},signal:AbortSignal.timeout(2000)});
+   if(!r.ok)throw Error();draw(await r.json());setTimeout(refresh,100);
+  }catch{set("state","DISCONNECTED");set("age","Display stopped · Last available sample")}
+ }
+ refresh();
+}
+</script></body></html>

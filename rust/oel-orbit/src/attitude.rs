@@ -69,21 +69,32 @@ fn nan_to_num_clamped(value: f64, limit: f64) -> f64 {
     }
 }
 
+// Lift tiny components by an exact power of two before taking products.
+// Even the smallest f64 becomes 2^-474, whose square is normal.
+fn rescale_tiny(value: [f64; 4]) -> [f64; 4] {
+    value.map(|v| v * 2.0_f64.powi(600))
+}
+
+fn checked_unit_quaternion(mut value: [f64; 4]) -> Option<[f64; 4]> {
+    if !finite4(&value) {
+        return None;
+    }
+    let mut norm_sq = value.iter().map(|item| item * item).sum::<f64>();
+    if norm_sq < f64::MIN_POSITIVE {
+        value = rescale_tiny(value);
+        norm_sq = value.iter().map(|item| item * item).sum::<f64>();
+    }
+    if norm_sq <= 0.0 || !norm_sq.is_finite() {
+        return None;
+    }
+    let norm = norm_sq.sqrt();
+    Some(value.map(|v| v / norm))
+}
+
 /// Normalize a scalar-first quaternion using the same identity fallback as
 /// the Python and Numba kernels.
 pub fn normalize_quaternion(value: [f64; 4]) -> [f64; 4] {
-    if !finite4(&value) {
-        return identity_quaternion();
-    }
-    let norm_sq = value.iter().map(|item| item * item).sum::<f64>();
-    if norm_sq <= 0.0 || !norm_sq.is_finite() {
-        return identity_quaternion();
-    }
-    let norm = norm_sq.sqrt();
-    if norm <= 0.0 || !norm.is_finite() {
-        return identity_quaternion();
-    }
-    std::array::from_fn(|index| value[index] / norm)
+    checked_unit_quaternion(value).unwrap_or_else(identity_quaternion)
 }
 
 pub fn quaternion_multiply(first: [f64; 4], second: [f64; 4]) -> [f64; 4] {
@@ -121,11 +132,10 @@ pub fn quaternion_delta_from_body_rate(omega: [f64; 3], dt_s: f64) -> [f64; 4] {
 }
 
 pub fn quaternion_to_dcm_bn(value: [f64; 4]) -> [[f64; 3]; 3] {
-    let q = normalize_quaternion(value);
-    let q0 = q[0];
-    let q1 = q[1];
-    let q2 = q[2];
-    let q3 = q[3];
+    unit_quaternion_to_dcm_bn(normalize_quaternion(value))
+}
+
+fn unit_quaternion_to_dcm_bn([q0, q1, q2, q3]: [f64; 4]) -> [[f64; 3]; 3] {
     [
         [
             1.0 - 2.0 * (q2 * q2 + q3 * q3),
@@ -143,6 +153,57 @@ pub fn quaternion_to_dcm_bn(value: [f64; 4]) -> [[f64; 3]; 3] {
             1.0 - 2.0 * (q1 * q1 + q2 * q2),
         ],
     ]
+}
+
+/// Choose sign representatives for a flattened quaternion history.
+///
+/// The sign rule intentionally follows the Python history contract.  Adjacent
+/// dots are evaluated on the original rows, a strictly negative dot toggles
+/// the cumulative sign, and a zero or non-finite dot leaves the sign unchanged.
+pub fn quaternion_history_sign_continuous(values: &[f64]) -> Result<Vec<f64>, &'static str> {
+    if values.len() % 4 != 0 {
+        return Err("attitude history must contain a multiple of four values");
+    }
+    let mut output = values.to_vec();
+    let mut sign = 1.0;
+    let mut previous = [0.0; 4];
+    for (index, row) in values.chunks_exact(4).enumerate() {
+        // Only rescale for the sign test. Preserve the original magnitudes.
+        let mut current: [f64; 4] = row.try_into().unwrap();
+        if row.iter().all(|v| v.abs() < f64::MIN_POSITIVE.sqrt()) {
+            current = rescale_tiny(current);
+        }
+        if index > 0 {
+            let dot = (0..4)
+                .map(|axis| previous[axis] * current[axis])
+                .sum::<f64>();
+            if dot < 0.0 {
+                sign = -sign;
+            }
+            for axis in 0..4 {
+                output[index * 4 + axis] = row[axis] * sign;
+            }
+        }
+        previous = current;
+    }
+    Ok(output)
+}
+
+/// Convert a flattened quaternion history to flattened body-from-navigation
+/// DCM rows.  Unlike the scalar conversion, the history contract rejects
+/// non-finite and zero-norm rows so a malformed batch cannot become identity
+/// attitudes silently.
+pub fn quaternion_to_dcm_bn_batch(values: &[f64]) -> Result<Vec<f64>, &'static str> {
+    if values.len() % 4 != 0 {
+        return Err("q_bn must contain a multiple of four values");
+    }
+    let mut output = Vec::with_capacity((values.len() / 4) * 9);
+    for row in values.chunks_exact(4) {
+        let q = checked_unit_quaternion(row.try_into().unwrap())
+            .ok_or("q_bn must contain finite, nonzero quaternion norms")?;
+        output.extend_from_slice(unit_quaternion_to_dcm_bn(q).as_flattened());
+    }
+    Ok(output)
 }
 
 fn determinant3(matrix: [[f64; 3]; 3]) -> f64 {
@@ -1087,6 +1148,41 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
         Ok((q_next.to_vec(), omega_next.to_vec(), stats.to_vec()))
     }
 
+    // Retain the sequence API for direct callers. Both wire formats share the kernels.
+    #[pyfunction]
+    fn attitude_quaternion_history_sign_continuous(values: Vec<f64>) -> PyResult<Vec<f64>> {
+        quaternion_history_sign_continuous(&values).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn attitude_quaternion_to_dcm_bn_batch(values: Vec<f64>) -> PyResult<Vec<f64>> {
+        quaternion_to_dcm_bn_batch(&values).map_err(PyValueError::new_err)
+    }
+
+    #[pyfunction]
+    fn attitude_quaternion_history_sign_continuous_bytes(
+        py: Python<'_>,
+        data: &[u8],
+    ) -> PyResult<Py<pyo3::types::PyBytes>> {
+        let values = crate::numeric_bytes::decode_f64_bytes(data)?;
+        let result = py
+            .detach(|| quaternion_history_sign_continuous(&values))
+            .map_err(PyValueError::new_err)?;
+        crate::numeric_bytes::output_bytes(py, &result)
+    }
+
+    #[pyfunction]
+    fn attitude_quaternion_to_dcm_bn_batch_bytes(
+        py: Python<'_>,
+        data: &[u8],
+    ) -> PyResult<Py<pyo3::types::PyBytes>> {
+        let values = crate::numeric_bytes::decode_f64_bytes(data)?;
+        let result = py
+            .detach(|| quaternion_to_dcm_bn_batch(&values))
+            .map_err(|message| PyValueError::new_err(format!("{message}.")))?;
+        crate::numeric_bytes::output_bytes(py, &result)
+    }
+
     #[allow(clippy::too_many_arguments)]
     #[pyfunction]
     fn attitude_builtin_disturbance_torque(
@@ -1306,6 +1402,22 @@ pub fn register(module: &pyo3::prelude::Bound<'_, pyo3::types::PyModule>) -> pyo
         module
     )?)?;
     module.add_function(wrap_pyfunction!(
+        attitude_quaternion_history_sign_continuous,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        attitude_quaternion_to_dcm_bn_batch,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        attitude_quaternion_history_sign_continuous_bytes,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
+        attitude_quaternion_to_dcm_bn_batch_bytes,
+        module
+    )?)?;
+    module.add_function(wrap_pyfunction!(
         attitude_builtin_disturbance_torque,
         module
     )?)?;
@@ -1471,6 +1583,54 @@ mod tests {
         assert!((q.iter().map(|item| item * item).sum::<f64>() - 1.0).abs() < 1.0e-14);
         assert_eq!(w, [0.0, 0.0, 0.1]);
         assert_eq!(stats, [0; 6]);
+    }
+
+    #[test]
+    fn quaternion_history_sign_rule_preserves_ties_and_nonfinite_dots() {
+        let values = [
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.0,
+            0.0,
+            0.0,
+            0.0,
+            -1.0,
+            0.0,
+            0.0,
+            0.0,
+            f64::NAN,
+            0.0,
+            0.0,
+            0.0,
+        ];
+        let result = quaternion_history_sign_continuous(&values).unwrap();
+        assert_eq!(&result[..8], &[1.0, 0.0, 0.0, 0.0, 1.0, -0.0, -0.0, -0.0]);
+        assert!(result[12].is_nan());
+    }
+
+    #[test]
+    fn tiny_quaternion_preserves_passive_quarter_turn() {
+        for scale in [1e-161, 1e-200, f64::from_bits(1)] {
+            let q = [scale, 0.0, 0.0, scale];
+            let expected = [0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+            let scalar = quaternion_to_dcm_bn(q);
+            let batch = quaternion_to_dcm_bn_batch(&q).unwrap();
+            assert_eq!(scalar.as_flattened(), batch.as_slice());
+            for (actual, reference) in batch.iter().zip(expected) {
+                assert!((actual - reference).abs() < 2e-15);
+            }
+        }
+    }
+
+    #[test]
+    fn quaternion_dcm_batch_rejects_bad_rows_and_returns_expected_identity() {
+        let result = quaternion_to_dcm_bn_batch(&[1.0, 0.0, 0.0, 0.0]).unwrap();
+        assert_eq!(result, vec![1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]);
+        assert!(quaternion_to_dcm_bn_batch(&[0.0; 4]).is_err());
+        assert!(quaternion_to_dcm_bn_batch(&[f64::NAN, 0.0, 0.0, 0.0]).is_err());
+        assert!(quaternion_to_dcm_bn_batch(&[1.0, 0.0, 0.0]).is_err());
     }
 
     #[test]

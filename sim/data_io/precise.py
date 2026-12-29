@@ -3,15 +3,35 @@
 from __future__ import annotations
 
 import math
+import re
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from numbers import Real
 
 import numpy as np
 
+from sim.frame_time import Epoch
+
 from .common import read_text, xml_root
 from .contracts import DataIOError, Trajectory
 from .time import at, format_time, parse_time
+
+# Hilla SP3-c/d P records, columns 61-80. Accuracy exponents precede
+# the E/P clock and M/P orbit flags. Omitted trailing columns are blanks.
+_SP3_POSITION_SUFFIX = re.compile(r" [ 0-9+-]{2} [ 0-9+-]{2} [ 0-9+-]{2} [ 0-9+-]{3} [ E][ P]  [ M][ P] *")
+
+
+def _validate_sp3_flags(flags, sample_count, discontinuities=()):
+    if not isinstance(flags, (list, tuple)) or len(flags) != sample_count:
+        raise DataIOError("SP3 requires one source flag string per sample.")
+    for flag in flags:
+        if not isinstance(flag, str) or not _SP3_POSITION_SUFFIX.fullmatch(flag.ljust(20)):
+            raise DataIOError("Invalid SP3 position accuracy or event flag columns.")
+    maneuvers = [i for i, flag in enumerate(flags) if flag[18:19] == "M"]
+    if not set(discontinuities).issubset(maneuvers):
+        raise DataIOError("SP3 cannot preserve a trajectory discontinuity without a matching source maneuver flag.")
+    return maneuvers
 
 
 def _sp3_missing_clock(field: str) -> bool:
@@ -89,45 +109,103 @@ def _sp3_calendar(epoch, time_system):
     return datetime.fromisoformat(stamp)
 
 
-def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=False) -> Trajectory:
-    lines = read_text(path).rstrip().splitlines()
-    if not lines or lines[0][:2] not in {"#c", "#d"} or lines[0][2:3] not in {"P", "V"}:
-        raise DataIOError("Expected an SP3-c/d position or PV file.")
-    if lines[-1] != "EOF":
-        raise DataIOError("Truncated SP3 file: missing EOF at the end.")
-    if any(line.rstrip() == "EOF" for line in lines[:-1]):
-        raise DataIOError("SP3 EOF must occur only at the end.")
+def _sp3_time_system(lines, *, compact):
+    # SP3-c/d: only columns 10-12 of the first %c record declare the scale.
+    # A supported token elsewhere cannot rescue an unsupported designation.
+    supported = {"UTC", "GPS", "TAI"}
     scale = None
     for line in lines:
+        if line.startswith("*"):
+            break
         if line.startswith("%c"):
-            candidates = [word for word in line.split() if word in {"UTC", "GPS", "TAI"}]
-            if candidates:
-                if scale and scale != candidates[0]:
-                    raise DataIOError("Conflicting SP3 time-system declarations.")
-                scale = candidates[0]
+            words = line.split()
+            field = words[3] if compact and len(words) >= 4 else line[9:12]
+            if scale is None:
+                if field not in supported:
+                    raise DataIOError("SP3 requires UTC, GPS, or TAI in its header.")
+                scale = field
+            elif field not in {"ccc", "   ", "", scale}:
+                raise DataIOError("Conflicting SP3 time-system declarations.")
+            if any(word in supported for word in words[4:]):
+                raise DataIOError("Conflicting SP3 time-system declarations.")
     if scale is None:
         raise DataIOError("SP3 requires UTC, GPS, or TAI in its header.")
+    return scale
+
+
+@dataclass(frozen=True)
+class _Sp3Samples:
+    object_id: str
+    scale: str
+    epochs: list[Epoch]
+    times: np.ndarray
+    positions: list[list[float]]
+    velocities: list[np.ndarray | None]
+    clocks: list[dict[str, float | None]]
+    flags: list[str]
+    breaks: list[int]
+
+
+def _sp3_rows(lines, object_id, scale, other_rows):
+    """Stream the first selection while grouping undecoded rows for later selections."""
+    current = None
+    for line in lines:
+        if line.startswith("*"):
+            current = _epoch(line[1:].split(), scale)
+            yield current, None
+        elif current is not None and line.startswith("%c"):
+            raise DataIOError("SP3 time-system declarations must precede the data.")
+        elif line[:1] in {"P", "V"}:
+            satellite = line[1:4]
+            if satellite == object_id:
+                yield current, line
+            elif other_rows and satellite in other_rows:
+                other_rows[satellite].append((current, line))
+        elif line.startswith(("EP", "EV")):
+            raise DataIOError("SP3 correlation records require a separately supported covariance profile.")
+
+
+def _sp3_samples(lines, object_id, *, compact=False, other_rows=None) -> _Sp3Samples:
+    """Decode native samples before trajectory or validation velocity policy.
+
+    Only the validation reader accepts headerless, space-delimited excerpts.
+    """
+    if not compact:
+        if not lines or lines[0][:2] not in {"#c", "#d"} or lines[0][2:3] not in {"P", "V"}:
+            raise DataIOError("Expected an SP3-c/d position or PV file.")
+        if lines[-1] != "EOF":
+            raise DataIOError("Truncated SP3 file: missing EOF at the end.")
+    if any(line.rstrip() == "EOF" for line in lines[:-1]):
+        raise DataIOError("SP3 EOF must occur only at the end.")
+    scale = _sp3_time_system(lines, compact=compact)
     if object_id is None:
         ids = sorted({line[1:4] for line in lines if line.startswith("P")})
         if len(ids) != 1:
             raise DataIOError(f"Select an SP3 satellite explicitly: {ids}.")
         object_id = ids[0]
-    epochs, positions, velocities, clocks, flags, breaks = [], [], [], [], [], []
-    current = None
+    rows = _sp3_rows(lines, object_id, scale, other_rows)
+    return _decode_sp3_samples(lines, object_id, scale, rows, compact=compact)
+
+
+def _decode_sp3_samples(lines, object_id, scale, rows, *, compact=False, epoch_count=0) -> _Sp3Samples:
+    epochs, positions, velocities, clocks, flags = [], [], [], [], []
     epoch_seen = set()
     velocity_seen = False
-    for line in lines:
-        if line.startswith("*"):
-            current = _epoch(line[1:].split(), scale)
-        elif line[:1] in {"P", "V"} and line[1:4] == object_id:
-            if current is None or len(line) < 60:
+    for current, line in rows:
+        if line is None:
+            epoch_count += 1
+        else:
+            if compact and len(line) < 60:
+                fields = line[4:].split()
+            else:
+                fields = [line[4:18], line[18:32], line[32:46], line[46:60]] if len(line) >= 60 else []
+            if current is None or len(fields) != 4:
                 raise DataIOError("SP3 record lacks epoch or required columns.")
-            fields = [line[4 + 14 * i : 18 + 14 * i] for i in range(4)]
             try:
                 values = [float(field) for field in fields]
             except (TypeError, ValueError, OverflowError) as exc:
                 raise DataIOError("SP3 state records require finite numeric fields.") from exc
-            if any(not math.isfinite(value) for value in values):
+            if not all(map(math.isfinite, values)):
                 raise DataIOError("SP3 state records require finite numeric fields.")
             if line[0] == "P":
                 if current.tai_seconds in epoch_seen:
@@ -146,8 +224,6 @@ def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=
                     }
                 )
                 flags.append(line[60:])
-                if len(line) > 78 and line[78:79] == "M":
-                    breaks.append(len(epochs) - 1)
             else:
                 if not epochs or epochs[-1].tai_seconds != current.tai_seconds or velocity_seen:
                     raise DataIOError("SP3 velocity must follow its unique position record.")
@@ -158,35 +234,82 @@ def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=
                 clocks[-1]["clock_rate_1e4_microseconds_s"] = (
                     None if _sp3_missing_clock(fields[3]) else values[3]
                 )
-        elif line.startswith(("EP", "EV")):
-            raise DataIOError("SP3 correlation records require a separately supported covariance profile.")
     if not epochs:
         raise DataIOError(f"No SP3 records for {object_id}.")
+    if len(epochs) != epoch_count:
+        raise DataIOError("SP3 requires a position for the selected satellite at every epoch.")
     times = np.asarray([e.tai_seconds - epochs[0].tai_seconds for e in epochs])
+    interval = times[1] if epoch_count > 1 else None
+    if not compact:
+        try:
+            count = int(lines[0][32:39])
+            if lines[1].startswith("##"):
+                interval = float(lines[1][24:38])
+        except ValueError as exc:
+            raise DataIOError("Invalid SP3 epoch count or interval.") from exc
+        if _epoch(lines[0][3:31].split(), scale).tai_seconds != epochs[0].tai_seconds:
+            raise DataIOError("SP3 first epoch differs from its header.")
+        if count != epoch_count:
+            raise DataIOError("SP3 epoch count differs from its header.")
+    if epoch_count > 1 and (
+        not math.isfinite(interval) or interval <= 0 or not np.allclose(np.diff(times), interval, rtol=0, atol=1e-6)
+    ):
+        raise DataIOError("SP3 samples do not follow a continuous epoch interval.")
+    breaks = _validate_sp3_flags(flags, len(epochs))
+    return _Sp3Samples(object_id, scale, epochs, times, positions, velocities, clocks, flags, breaks)
+
+
+def read_sp3(path, *, object_id: str | None = None, frame: str, derive_velocity=False) -> Trajectory:
+    lines = read_text(path).rstrip().splitlines()
+    data = _sp3_samples(lines, object_id)
+    return _sp3_trajectory(lines, data, frame, derive_velocity)
+
+
+def _read_sp3_tracks(path, object_ids, *, frame: str, derive_velocity=False) -> list[Trajectory]:
+    """Read a sequence of distinct, explicitly selected SP3 objects in caller order."""
+    if not object_ids:
+        return []
+    lines = read_text(path).rstrip().splitlines()
+    pending = {satellite: [] for satellite in object_ids[1:]}
+    first = _sp3_samples(lines, object_ids[0], other_rows=pending)
+    tracks = [_sp3_trajectory(lines, first, frame, derive_velocity)]
+    # The first track checked every epoch marker and the shared file structure.
+    # Decode remaining records in selection order so a malformed later satellite
+    # cannot mask an earlier error, even when its records came first on disk.
+    for satellite in object_ids[1:]:
+        data = _decode_sp3_samples(
+            lines, satellite, first.scale, pending.pop(satellite), epoch_count=len(first.epochs)
+        )
+        tracks.append(_sp3_trajectory(lines, data, frame, derive_velocity))
+    return tracks
+
+
+def _sp3_trajectory(lines, data, frame, derive_velocity) -> Trajectory:
+    velocities = data.velocities
     derived = False
     if any(v is None for v in velocities):
-        if not derive_velocity or len(epochs) < 3 or breaks:
+        if not derive_velocity or len(data.epochs) < 3 or data.breaks:
             raise DataIOError(
                 "SP3 lacks velocity: explicitly request finite-difference derivation on a continuous arc of at least three samples."
             )
         if any(v is not None for v in velocities):
             raise DataIOError("Mixed measured and derived SP3 velocities are not supported.")
-        velocities = np.gradient(np.asarray(positions), times, axis=0, edge_order=2)
+        velocities = np.gradient(np.asarray(data.positions), data.times, axis=0, edge_order=2)
         derived = True
     return Trajectory(
-        object_id,
+        data.object_id,
         "EARTH",
         frame,
-        epochs[0],
-        times,
-        np.hstack((positions, velocities)),
+        data.epochs[0],
+        data.times,
+        np.hstack((data.positions, velocities)),
         metadata={
             "sp3_version": lines[0][1],
-            "sp3_time_system": scale,
+            "sp3_time_system": data.scale,
             "sp3_header": lines[0],
-            "sp3_clock_records": clocks,
-            "sp3_flags": flags,
-            "discontinuity_sample_indices": breaks,
+            "sp3_clock_records": data.clocks,
+            "sp3_flags": data.flags,
+            "discontinuity_sample_indices": data.breaks,
             "velocities_derived": derived,
             "derivation": "three-point finite differences" if derived else None,
         },
@@ -207,11 +330,7 @@ def encode_sp3(trajectory: Trajectory, *, satellite_id: str, time_system="GPS", 
     if time_system not in {"UTC", "GPS", "TAI"}:
         raise DataIOError("SP3 output time system must be UTC, GPS, or TAI.")
     flags = t.metadata.get("sp3_flags", [])
-    if flags and (len(flags) != len(t.times_s) or not all(isinstance(flag, str) for flag in flags)):
-        raise DataIOError("SP3 requires one source flag string per sample.")
-    maneuver_indices = {i for i, flag in enumerate(flags) if flag[18:19] == "M"}
-    if any(index not in maneuver_indices for index in t.metadata.get("discontinuity_sample_indices", [])):
-        raise DataIOError("SP3 cannot preserve a trajectory discontinuity without a matching source maneuver flag.")
+    _validate_sp3_flags(flags, len(t.times_s) if flags else 0, t.metadata.get("discontinuity_sample_indices", ()))
     intervals = np.diff(t.times_s)
     if intervals.size and not np.allclose(intervals, intervals[0], atol=1e-6, rtol=0):
         raise DataIOError("SP3 output requires regular samples.")

@@ -41,10 +41,10 @@ def sample_apsis(
     on the evaluator's clock. Supply a bracket isolating at most one extremum.
     No bracketed crossing or two unresolved radial speeds returns None.
     """
-    lo, hi = map(float, bracket_s)
+    start, end = map(float, bracket_s)
     if kind not in {"periapse", "apoapse"}:
         raise ValueError("kind must be periapse or apoapse")
-    if not (isfinite(lo) and isfinite(hi) and lo < hi and isfinite(hi - lo)):
+    if not (isfinite(start) and isfinite(end) and start < end and isfinite(end - start)):
         raise ValueError("bracket_s must contain increasing finite times")
     if not (isfinite(time_tolerance_s) and time_tolerance_s > 0.0):
         raise ValueError("time_tolerance_s must be positive and finite")
@@ -68,25 +68,42 @@ def sample_apsis(
             raise ValueError("Apsis sampling requires a finite radial speed")
         return (radial_speed if kind == "periapse" else -radial_speed), state
 
-    before, _ = evaluate(lo)
-    after, state = evaluate(hi)
+    # Reconstructing checkpoint + elapsed time can shift a trial by one
+    # clock tick. Bound the crossing with the actual state timestamps.
+    before, state = evaluate(start)
+    lo = float(state.t_s)
+    after, state = evaluate(end)
+    hi = float(state.t_s)
     if not before < 0 <= after or max(abs(before), abs(after)) <= radial_noise_floor_km_s:
         return None
+    if lo >= hi:
+        raise ValueError("Apsis evaluation timestamps must increase across the bracket")
     if after == 0.0:
         lo = hi
     else:
+        hi_request = end
         while hi - lo > time_tolerance_s:
             mid = lo + (hi - lo) / 2
             if mid == lo or mid == hi:
                 raise ValueError("time_tolerance_s is below the clock resolution at the event")
             speed, state = evaluate(mid)
+            actual = float(state.t_s)
+            if not lo < actual < hi:
+                raise ValueError("time_tolerance_s is below the clock resolution at the event")
             if speed == 0.0:
-                lo = hi = mid
+                lo = hi = actual
             elif speed < 0:
-                lo = mid
+                lo = actual
             else:
-                hi = mid
+                hi, hi_request = actual, mid
         if lo != hi:
-            _, state = evaluate(lo + (hi - lo) / 2)
+            mid = lo + (hi - lo) / 2
+            # With adjacent ticks the midpoint can round to the excluded
+            # left endpoint. Replay the known right trial in that case.
+            _, state = evaluate(mid if lo < mid < hi else hi_request)
+            if state.t_s <= lo:
+                _, state = evaluate(hi_request)
+    if not (start <= lo <= state.t_s <= hi <= end and state.t_s > start):
+        raise ValueError("Apsis evaluation timestamp outside the requested bracket")
     residual = None if nominal_time_s is None else state.t_s - nominal_time_s
     return ApsisSample(kind, state.copy(), nominal_time_s, residual, (lo, hi))

@@ -324,7 +324,7 @@ def run_flagship_workflow(
         p837_map_set = resolve_p837_map_set(p837_maps)
         p837_result = evaluate_itu_p837_8_rainfall_rate(
             p837_map_set,
-            exceedance_percentage=(float(ka_profile.atmosphere.rain_exceedance_percentage),),
+            exceedance_percentage=(0.01,),
             latitude_deg=float(station["lat_deg"]),
             longitude_deg=float(station["lon_deg"]),
         )

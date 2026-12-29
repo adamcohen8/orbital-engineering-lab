@@ -290,3 +290,21 @@ def test_controller_bench_inspect_uses_sealed_snapshot_without_packet_write(tmp_
     assert inspected["result"]["status"] == "partial"
     assert inspected["evidence"]["complete"] is False
     assert not (output / "agent_evidence_packet.json").exists()
+
+
+def test_cancelled_campaign_and_bench_use_partial_mcp_status(tmp_path: Path) -> None:
+    from jsonschema import Draft202012Validator
+
+    output = tmp_path / "cancelled"
+    output.mkdir()
+    (output / "mcp_execution_manifest.json").write_text(
+        json.dumps({"status": "cancelled", "cancelled": True, "artifacts_complete": False}),
+        encoding="utf-8",
+    )
+    handler = _handler(Path(__file__).resolve().parents[2], tmp_path)
+    for tool_id in ("oel.inspect_campaign.v1", "oel.inspect_controller_bench.v1"):
+        result = handler.call(tool_id, {"output_dir": str(output), "handling": _handling()})
+        assert result["result"]["status"] == "cancelled"
+        assert result["status"] == result["audit"]["status"] == "partial"
+        assert result["evidence"]["complete"] is False
+        Draft202012Validator(handler.contracts[tool_id].mcp_definition()["outputSchema"]).validate(result)

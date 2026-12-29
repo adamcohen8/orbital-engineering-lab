@@ -10,7 +10,7 @@ import json
 from dataclasses import dataclass, replace
 from enum import Enum
 from hashlib import sha256
-from math import acos, isfinite, sqrt
+from math import acos, atan2, isfinite, sqrt
 from typing import Final
 
 import numpy as np
@@ -27,6 +27,7 @@ from sim.gnc.attitude_v2 import (
     SensorCalibration,
     SensorMounting,
     SmallAngleLqrTorqueController,
+    _quaternion_from_two_vectors,
 )
 from sim.gnc.contracts import AllocationResult, AllocationStatus, RequestedEffort, RequestedEffortKind
 from sim.gnc.executive_v2 import (
@@ -61,6 +62,7 @@ from sim.gnc.operations_v2 import (
 from sim.gnc.orbit_v2 import (
     TranslationAllocator,
     TranslationAllocatorConfig,
+    TranslationAllocatorKind,
     TranslationControlConfig,
     TranslationController,
     TranslationMode,
@@ -92,6 +94,7 @@ from .contracts import (
     StackIdentity,
     TaskReleaseRequest,
     TelemetryField,
+    ThrusterOnOffCommand,
     ValidityInterval,
 )
 from .loads import MissionLoadManager, MissionLoadResult, OnboardMissionConfigurationLoad
@@ -110,7 +113,7 @@ def _elapsed_seconds(start: ClockTag, end: ClockTag) -> float:
         end.reset_counter,
     ):
         raise ValueError("flight-software clocks must share a domain")
-    return (end.ticks - start.ticks) * start.tick_period_ns * 1.0e-9
+    return (end.ticks - start.ticks) * start.tick_period_ns / 1_000_000_000
 
 
 def _add_ticks(tag: ClockTag, ticks: int) -> ClockTag:
@@ -533,11 +536,18 @@ class PassiveFlightSoftwareStack(ReferenceStackBase):
         self._seen_packets: set[PacketId] = set()
         self._last_sequence_by_source: dict[tuple[str, str], int] = {}
         self._expected_sensor_frames = dict(config.expected_sensor_frames)
-        self._navigator = (
-            AttitudeNavigator(body_frame=config.body_frame, inertial_frame=config.inertial_frame)
-            if config.ideal_navigation and config.body_frame is not None and config.inertial_frame is not None
-            else None
-        )
+        self._navigator = None
+        if config.ideal_navigation and config.body_frame is not None and config.inertial_frame is not None:
+            navigator = AttitudeNavigator(
+                body_frame=config.body_frame,
+                inertial_frame=config.inertial_frame,
+                numeric_backend=self.numeric_backend,
+            )
+            if self._native_actuator_pipeline:
+                from .rust_game_backend import RustAttitudeNavigator
+
+                navigator = RustAttitudeNavigator.from_navigator(navigator)
+            self._navigator = navigator
 
     def _step(self, batch: FlightSoftwareInputBatch) -> FlightSoftwareOutput:
         self._event_count += len(batch.events)
@@ -586,7 +596,9 @@ class PassiveFlightSoftwareStack(ReferenceStackBase):
         solution = None
         if self._navigator is not None:
             self._navigator.ingest(tuple(navigation_events))
-            solution = self._navigator.solution(batch.invocation_time)
+            # Passive telemetry uses the control values only. Leave the growing
+            # packet history in the navigator for checkpoint and audit requests.
+            solution = self._navigator.control_solution(batch.invocation_time)
         fields = [
             TelemetryField("events_received_total", self._event_count),
             TelemetryField("events_received_batch", len(batch.events)),
@@ -675,7 +687,15 @@ class PassiveFlightSoftwareStack(ReferenceStackBase):
             raise ValueError("passive snapshot navigation state is invalid")
         if self.config.body_frame is None or self.config.inertial_frame is None:
             raise ValueError("passive navigation configuration is incomplete")
-        navigator = AttitudeNavigator(body_frame=self.config.body_frame, inertial_frame=self.config.inertial_frame)
+        navigator = AttitudeNavigator(
+            body_frame=self.config.body_frame,
+            inertial_frame=self.config.inertial_frame,
+            numeric_backend=self.numeric_backend,
+        )
+        if self._native_actuator_pipeline:
+            from .rust_game_backend import RustAttitudeNavigator
+
+            navigator = RustAttitudeNavigator.from_navigator(navigator)
         navigator.restore_state(navigation)
         return (counters, seen_packets, last_sequences, navigator)
 
@@ -708,8 +728,15 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
             inertial_frame=config.inertial_frame,
             mountings=config.sensor_mountings,
             calibrations=config.sensor_calibrations,
+            numeric_backend=self.numeric_backend,
         )
-        self._reference = AttitudeReferenceGenerator(config.reference, inertial_frame=config.inertial_frame)
+        if self._native_actuator_pipeline:
+            from .rust_game_backend import RustAttitudeNavigator
+
+            self._navigator = RustAttitudeNavigator.from_navigator(self._navigator)
+        self._reference = AttitudeReferenceGenerator(
+            config.reference, inertial_frame=config.inertial_frame, numeric_backend=self.numeric_backend
+        )
         self._controller = config.controller
         self._allocator = AttitudeAllocator(config.allocator)
         if self._native_actuator_pipeline:
@@ -730,13 +757,21 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
             stale_after_s=self.config.measurement_stale_after_s,
         )
         solution = self._navigator.solution(batch.invocation_time)
-        health = self._health.update(batch.invocation_time, batch.events)
+        health = self._health.update(
+            batch.invocation_time, batch.events, navigation_faults=solution.active_faults
+        )
         rate_norm = (
             None
             if solution.angular_rate_body_rad_s is None
             else float(np.linalg.norm(solution.angular_rate_body_rad_s))
         )
         reference_available = self._reference_available(solution, health.isolated_components)
+        reference = self._reference.generate(solution) if reference_available else None
+        # A valid attitude does not imply a usable pointing direction, e.g.
+        # when the target coincides with the vehicle. Preserve coarse Sun
+        # acquisition when inertial attitude itself is unavailable.
+        if solution.valid_for_control and reference is None:
+            reference_available = False
         adcs_mode = self._adcs.update(
             batch.events,
             angular_rate_norm_rad_s=rate_norm,
@@ -744,11 +779,8 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
             actuator_fault=self.config.allocator.actuator_id in health.isolated_components,
             reference_available=reference_available,
         )
-        reference = (
-            None
-            if adcs_mode is AdcsOperationalMode.COARSE_SUN or not reference_available
-            else self._reference.generate(solution)
-        )
+        if adcs_mode is AdcsOperationalMode.COARSE_SUN:
+            reference = None
         allocation = None
         effort = None
         if adcs_mode is AdcsOperationalMode.DETUMBLE:
@@ -779,6 +811,7 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
                 and effort is not None
                 and solution.magnetic_field_body_t is not None
                 and self.config.momentum_unload is not None
+                and self.config.momentum_unload.torquer_actuator_id is not None
             ):
                 fallback = AttitudeAllocator(
                     AttitudeAllocatorConfig(
@@ -792,7 +825,11 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
                 allocation = fallback.allocate(effort, solution, command_id=self._next_command_id())
                 commands.extend(allocation.proposed_commands)
         dipole = self._adcs.unload_dipole(solution.magnetic_field_body_t)
-        if dipole is not None and self.config.momentum_unload is not None:
+        if (
+            dipole is not None
+            and self.config.momentum_unload is not None
+            and self.config.momentum_unload.torquer_actuator_id is not None
+        ):
             validity = ValidityInterval(
                 batch.invocation_time,
                 _add_ticks(batch.invocation_time, self.config.momentum_unload.command_validity_ticks),
@@ -864,7 +901,14 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
                 fields.append(TelemetryField("allocation_status", allocation.status.value))
             telemetry = (DiagnosticTelemetry("fsw.attitude_reference.status", batch.invocation_time, tuple(fields)),)
         telemetry += navigation_telemetry(solution, self.config.inertial_frame)
-        return FlightSoftwareOutput(batch.satellite_id, batch.invocation_id, tuple(commands), telemetry)
+        next_release = self._commands.next_release_at
+        return FlightSoftwareOutput(
+            batch.satellite_id,
+            batch.invocation_id,
+            tuple(commands),
+            telemetry,
+            () if next_release is None else (TaskReleaseRequest("stored_ground_command", next_release),),
+        )
 
     def _detumble_effort(self, solution) -> RequestedEffort | None:
         if solution.angular_rate_body_rad_s is None:
@@ -909,6 +953,10 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
         if sun_norm <= 0.0 or boresight_norm <= 0.0:
             return None
         alignment_error = np.cross(boresight / boresight_norm, sun / sun_norm)
+        # At exact opposition the cross product vanishes despite a half-turn
+        # error. Use the same deterministic turn axis as fine pointing.
+        if not np.any(alignment_error) and boresight @ sun < 0.0:
+            alignment_error = _quaternion_from_two_vectors(sun, boresight)[1:]
         omega = (
             np.zeros(3)
             if solution.angular_rate_body_rad_s is None
@@ -940,10 +988,13 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
     def _reference_available(self, solution, isolated_components: tuple[str, ...]) -> bool:
         """Evaluate only onboard knowledge and explicit FDIR indications."""
 
-        if self.config.reference.mode is AttitudeReferenceMode.SUN:
-            return solution.sun_vector_body is not None and not any(
+        # Coarse acquisition depends on the Sun sensor even when the
+        # configured nominal reference uses a different source.
+        if self.config.reference.mode is AttitudeReferenceMode.SUN or not solution.valid_for_control:
+            if solution.sun_vector_body is None or any(
                 component in isolated_components for component in ("sun", "sun_sensor", "ideal_sun")
-            )
+            ):
+                return False
         if self.config.reference.mode is AttitudeReferenceMode.TARGET:
             return not any(
                 component in isolated_components for component in ("target", "target_sensor", "target_tracker")
@@ -971,6 +1022,7 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
             self._reference = AttitudeReferenceGenerator(
                 replace(self.config.reference, target_position_eci_m=target),
                 inertial_frame=self.config.inertial_frame,
+                numeric_backend=self.numeric_backend,
             )
             self._target_update_count += 1
 
@@ -994,7 +1046,12 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
             inertial_frame=self.config.inertial_frame,
             mountings=self.config.sensor_mountings,
             calibrations=self.config.sensor_calibrations,
+            numeric_backend=self.numeric_backend,
         )
+        if self._native_actuator_pipeline:
+            from .rust_game_backend import RustAttitudeNavigator
+
+            navigator = RustAttitudeNavigator.from_navigator(navigator)
         navigator.restore_state(navigation)
         health_state = state.get("health", {})
         adcs_state = state.get("adcs", {"mode": "nominal", "wheel_momentum": None})
@@ -1032,6 +1089,7 @@ class AttitudeReferenceFlightSoftwareStack(ReferenceStackBase):
             self._reference = AttitudeReferenceGenerator(
                 replace(self.config.reference, target_position_eci_m=self._target_position_eci_m),
                 inertial_frame=self.config.inertial_frame,
+                numeric_backend=self.numeric_backend,
             )
 
 
@@ -1050,9 +1108,11 @@ class _RestoredTranslationState:
     pending_plan_commands: dict[str, set[PacketId]]
     accepted_plan_commands: dict[str, set[PacketId]]
     plan_failures: dict[str, str]
+    hcw_off_commands: set[PacketId]
     scheduled_burn_pending: set[PacketId]
     scheduled_burn_had_accepted: bool
     scheduled_burn_failed: bool
+    scheduled_burns_emitted: int
 
 
 class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
@@ -1091,7 +1151,11 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         self._attitude_reference = (
             None
             if config.attitude_reference is None
-            else AttitudeReferenceGenerator(config.attitude_reference, inertial_frame=config.inertial_frame)
+            else AttitudeReferenceGenerator(
+                config.attitude_reference,
+                inertial_frame=config.inertial_frame,
+                numeric_backend=self.numeric_backend,
+            )
         )
         self._mission_manager = self._new_mission_manager()
         self._active_load: OnboardMissionConfigurationLoad | None = None
@@ -1105,9 +1169,11 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         self._pending_plan_commands: dict[str, set[PacketId]] = {}
         self._accepted_plan_commands: dict[str, set[PacketId]] = {}
         self._plan_failures: dict[str, str] = {}
+        self._hcw_off_commands: set[PacketId] = set()
         self._scheduled_burn_pending: set[PacketId] = set()
         self._scheduled_burn_had_accepted = False
         self._scheduled_burn_failed = False
+        self._scheduled_burns_emitted = 0
 
     def _step(self, batch: FlightSoftwareInputBatch) -> FlightSoftwareOutput:
         self._update_maneuver_receipts(batch.events)
@@ -1125,7 +1191,9 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
             else self._navigator.solution(batch.invocation_time)
         )
         solution = self._fresh_navigation_solution(solution, batch.invocation_time)
-        health = self._health.update(batch.invocation_time, batch.events)
+        health = self._health.update(
+            batch.invocation_time, batch.events, navigation_faults=solution.active_faults
+        )
         resources = self._resources.update(
             batch.events,
             mass_kg=solution.mass_kg,
@@ -1139,6 +1207,7 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
             goal_satisfied = bool(
                 goal_satisfied
                 and self._scheduled_burn_had_accepted
+                and self._scheduled_burns_emitted == len(self.config.control.scheduled_burns)
                 and not self._scheduled_burn_pending
                 and not self._scheduled_burn_failed
             )
@@ -1179,44 +1248,54 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         allocation = None
         pointing_allocation = None
         pointing_error_rad: float | None = None
-        pointing_compliant = self._attitude_allocator is None or not self.config.require_pointing_for_translation
+        pointing_required = self._attitude_allocator is not None and self.config.require_pointing_for_translation
+        pointing_compliant = not pointing_required
         commands = []
         mean_motion = self._relative_mean_motion(solution, track)
-        conjunction_plan = self._conjunction.assess(
+        # Each relative state is expressed in its own chief's rotating frame.
+        conjunction_plan = self._conjunction._assess_tracks(
             batch.invocation_time,
             solution,
-            mean_motion,
+            lambda candidate: self._relative_mean_motion(solution, candidate),
             completed_plan_ids=frozenset(self._executed_plans),
         )
-        if self._maneuver_plan is None and track is not None:
+        previous_plan = self._maneuver_plan
+        if previous_plan is None and track is not None:
             self._maneuver_plan = self._maneuver_planner.plan(batch.invocation_time, track, mean_motion)
         active_plan = conjunction_plan or self._maneuver_plan
-        plan_due = (
+        plan_waiting = (
             active_plan is not None
             and active_plan.plan_id not in self._executed_plans
             and active_plan.plan_id not in self._pending_plan_commands
-            and _elapsed_seconds(active_plan.execute_at, batch.invocation_time) >= 0.0
+            and self._plan_failures.get(active_plan.plan_id) != "partial_acceptance"
         )
-        if plan_due and resources.command_allowed:
-            effort = self._maneuver_effort(active_plan, solution, track)
-            if effort is not None:
-                allocation = self._allocator.allocate(
-                    effort,
-                    solution,
-                    next_command_id=self._next_command_id,
-                    unavailable_actuators=frozenset(faulted_components),
+        if plan_waiting and conjunction_plan is None:
+            # An immediate HCW solution is valid for the departure state used
+            # to target it. Preserve the plan identity through a delayed slew.
+            if track is None or track.target_id != active_plan.target_id or not solution.own_state_valid:
+                plan_waiting = False
+            elif previous_plan is not None:
+                active_plan = self._maneuver_planner._solve(
+                    batch.invocation_time, track, mean_motion, active_plan.plan_id, active_plan.created_at
                 )
-                commands.extend(allocation.proposed_commands)
-                if (
-                    allocation.status not in {AllocationStatus.INFEASIBLE, AllocationStatus.INVALID}
-                    and allocation.proposed_commands
-                ):
-                    command_ids = {command.command_id for command in allocation.proposed_commands}
-                    self._pending_plan_commands[active_plan.plan_id] = command_ids
-                    self._accepted_plan_commands[active_plan.plan_id] = set()
-                    self._plan_failures.pop(active_plan.plan_id, None)
+                self._maneuver_plan = active_plan
+        plan_due = plan_waiting and _elapsed_seconds(active_plan.execute_at, batch.invocation_time) >= 0.0
+        interlocks_ok = executive.constraints.command_interlocks_satisfied
+        translation_effort = None
+        direction_eci = None
+        if plan_waiting and resources.command_allowed and interlocks_ok and (plan_due or pointing_required):
+            # Use the lead time to slew, but only release a due maneuver for allocation.
+            # A conjunction plan may use a different chief than primary control.
+            # Resolve its fresh track for both lead-time pointing and the burn.
+            plan_track = solution.relative_track(active_plan.target_id)
+            maneuver = None if plan_track is None else self._maneuver_effort(active_plan, solution, plan_track)
+            if maneuver is not None and maneuver.force_n is not None and pointing_required:
+                if np.linalg.norm(maneuver.force_n) > 1.0e-15:
+                    direction_eci = maneuver.force_n
                 else:
-                    self._plan_failures[active_plan.plan_id] = allocation.status.value
+                    pointing_compliant = True  # Zero force has no thrust axis.
+            if plan_due:
+                translation_effort = maneuver
         elif (
             (active_plan is None or active_plan.plan_id in self._executed_plans)
             and conjunction_plan is None
@@ -1229,45 +1308,86 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
             except ValueError:
                 control = None
             if control is not None and control.effort is not None:
+                translation_effort = control.effort
+                direction_eci = control.pointing_direction_eci
+        if direction_eci is not None and pointing_required:
+            pointing_error_rad, pointing_allocation = self._point_thrust_axis(solution, direction_eci)
+            pointing_compliant = (
+                pointing_error_rad is not None and pointing_error_rad <= self.config.pointing_tolerance_rad
+            )
+            if pointing_allocation is not None:
+                commands.extend(pointing_allocation.proposed_commands)
+        if translation_effort is not None and pointing_compliant:
+            allocation = self._allocator.allocate(
+                translation_effort,
+                solution,
+                next_command_id=self._next_command_id,
+                unavailable_actuators=frozenset(faulted_components),
+            )
+            if (
+                pointing_error_rad is not None
+                and self.config.allocator.kind is TranslationAllocatorKind.CONTINUOUS_ENGINE
+                and allocation.status is AllocationStatus.SATURATED
+                # A throttle limit alone preserves direction. Reconstructing
+                # it can introduce roundoff even for an aligned axis at pi/2.
+                and not any(
+                    detail.name == "continuous_engine_gimbal_saturated" and detail.value is False
+                    for detail in allocation.status_details
+                )
+            ):
+                # A configured boresight can be aligned even when the engine
+                # cannot gimbal far enough. Check the allocated force in ECI.
+                requested = np.asarray(translation_effort.force_n, dtype=float)
+                achieved = requested - allocation.residual_force_n
+                allocated_error = atan2(
+                    float(np.linalg.norm(np.cross(requested, achieved))), float(requested @ achieved)
+                )
+                pointing_error_rad = max(pointing_error_rad, allocated_error)
+                pointing_compliant = pointing_error_rad <= self.config.pointing_tolerance_rad
+            if pointing_compliant:
+                commands.extend(allocation.proposed_commands)
+            if plan_due and pointing_compliant:
                 if (
-                    control.pointing_direction_eci is not None
-                    and self._attitude_allocator is not None
-                    and self.config.require_pointing_for_translation
+                    allocation.status not in {AllocationStatus.INFEASIBLE, AllocationStatus.INVALID}
+                    and allocation.proposed_commands
                 ):
-                    pointing_error_rad, pointing_allocation = self._point_thrust_axis(
-                        solution,
-                        control.pointing_direction_eci,
-                    )
-                    pointing_compliant = (
-                        pointing_error_rad is not None and pointing_error_rad <= self.config.pointing_tolerance_rad
-                    )
-                    if pointing_allocation is not None:
-                        commands.extend(pointing_allocation.proposed_commands)
-                if pointing_compliant:
-                    allocation = self._allocator.allocate(
-                        control.effort,
-                        solution,
-                        next_command_id=self._next_command_id,
-                        unavailable_actuators=frozenset(faulted_components),
-                    )
-                    commands.extend(allocation.proposed_commands)
+                    command_ids = {command.command_id for command in allocation.proposed_commands}
+                    self._pending_plan_commands[active_plan.plan_id] = command_ids
+                    self._accepted_plan_commands[active_plan.plan_id] = set()
+                    if active_plan is self._maneuver_plan:
+                        self._hcw_off_commands = {
+                            command.command_id for command in allocation.proposed_commands
+                            if isinstance(command.payload, ThrusterOnOffCommand) and not command.payload.enabled
+                        }
+                    self._plan_failures.pop(active_plan.plan_id, None)
+                else:
+                    self._plan_failures[active_plan.plan_id] = allocation.status.value
         if (
-            pointing_allocation is None
+            interlocks_ok
+            and pointing_allocation is None
             and self._attitude_allocator is not None
             and self._attitude_reference is not None
         ):
-            reference = self._attitude_reference.generate(solution.attitude)
+            # The attitude navigator can retain raw ideal packets. Use the
+            # orbit estimate after filtering and freshness checks, as in
+            # translation control and navigation telemetry.
+            pointing_state = replace(
+                solution.attitude,
+                position_eci_m=solution.position_eci_m,
+                velocity_eci_m_s=solution.velocity_eci_m_s,
+            )
+            reference = self._attitude_reference.generate(pointing_state)
             if reference is not None:
                 if self._native_actuator_pipeline:
                     effort, pointing_allocation = self._attitude_allocator.fused_control(
-                        solution.attitude, reference, self.config.attitude_controller, self._next_command_id
+                        pointing_state, reference, self.config.attitude_controller, self._next_command_id
                     )
                 else:
-                    effort = self.config.attitude_controller.control(solution.attitude, reference)
+                    effort = self.config.attitude_controller.control(pointing_state, reference)
                     if effort is not None:
                         pointing_allocation = self._attitude_allocator.allocate(
                             effort,
-                            solution.attitude,
+                            pointing_state,
                             command_id=self._next_command_id(),
                         )
                 if pointing_allocation is not None:
@@ -1285,8 +1405,16 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
                 if command.command_id in {item.command_id for item in allocation.proposed_commands}
             }
             if emitted_ids:
+                # A later command cannot undo a rejection earlier in this schedule.
                 self._scheduled_burn_pending.update(emitted_ids)
-                self._scheduled_burn_failed = False
+                # Only count the next ordered window. Multiple releases within
+                # one burn cannot stand in for a different, inhibited burn.
+                burns = self.config.control.scheduled_burns
+                if self._scheduled_burns_emitted < len(burns):
+                    burn = burns[self._scheduled_burns_emitted]
+                    now_ns = clock_tag_elapsed_ns(batch.invocation_time)
+                    if burn.start_time_ns <= now_ns < burn.start_time_ns + burn.duration_ns:
+                        self._scheduled_burns_emitted += 1
         telemetry = ()
         if self.config.emit_diagnostics:
             fields = [
@@ -1429,6 +1557,8 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
                             if active_plan.plan_id in self._executed_plans
                             else "awaiting_receipt"
                             if active_plan.plan_id in self._pending_plan_commands
+                            else "partial_acceptance"
+                            if self._plan_failures.get(active_plan.plan_id) == "partial_acceptance"
                             else "retrying"
                             if active_plan.plan_id in self._plan_failures
                             else "planned",
@@ -1443,6 +1573,21 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
             if next_command_release is None
             else (TaskReleaseRequest("stored_ground_command", next_command_release),)
         )
+        if conjunction_plan is not None and plan_waiting and not plan_due:
+            # Wake up to reassess the threat and interlocks at the planned tick.
+            requested_releases += (TaskReleaseRequest("conjunction_avoidance", conjunction_plan.execute_at),)
+        # A finite burn may begin and end between periodic task releases.
+        # Request its first representable tick. The command validity already
+        # bounds its end and the runtime coalesces simultaneous releases.
+        if self.config.control.scheduled_burns:
+            now = batch.invocation_time
+            now_ns = clock_tag_elapsed_ns(now)
+            for burn in self.config.control.scheduled_burns:
+                if burn.start_time_ns > now_ns:
+                    start_tick = (burn.start_time_ns + now.tick_period_ns - 1) // now.tick_period_ns
+                    release = replace(now, ticks=start_tick)
+                    requested_releases += (TaskReleaseRequest("scheduled_burn", release),)
+                    break
         return FlightSoftwareOutput(
             batch.satellite_id,
             batch.invocation_id,
@@ -1454,7 +1599,7 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
     def _update_maneuver_receipts(self, events: tuple[InputEvent, ...]) -> None:
         successful = {CommandDisposition.ACCEPTED, CommandDisposition.DUPLICATE}
         for event in events:
-            if event.kind is not InputKind.ACTUATOR_RECEIPT:
+            if event.kind is not InputKind.ACTUATOR_RECEIPT or event.has_invalid_envelope:
                 continue
             receipt = event.payload
             if not isinstance(receipt, ActuatorCommandReceipt):
@@ -1468,18 +1613,28 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
             for plan_id, pending in tuple(self._pending_plan_commands.items()):
                 if receipt.command_id not in pending:
                     continue
-                if receipt.disposition not in successful:
-                    self._plan_failures[plan_id] = receipt.disposition.value
-                    self._pending_plan_commands.pop(plan_id, None)
-                    self._accepted_plan_commands.pop(plan_id, None)
-                    break
                 accepted = self._accepted_plan_commands.setdefault(plan_id, set())
-                accepted.add(receipt.command_id)
+                if receipt.disposition in successful:
+                    accepted.add(receipt.command_id)
+                else:
+                    self._plan_failures[plan_id] = receipt.disposition.value
+                    if self._maneuver_plan is None or plan_id != self._maneuver_plan.plan_id:
+                        self._pending_plan_commands.pop(plan_id, None)
+                        self._accepted_plan_commands.pop(plan_id, None)
+                        break
+                    # Wait for every HCW device before considering a retry.
+                    pending.remove(receipt.command_id)
                 if accepted >= pending:
-                    self._executed_plans.add(plan_id)
+                    if plan_id not in self._plan_failures:
+                        self._executed_plans.add(plan_id)
+                    elif accepted and accepted != self._hcw_off_commands:
+                        # Retry only if all commands failed, or the only
+                        # successes were the complete set of OFF commands.
+                        self._plan_failures[plan_id] = "partial_acceptance"
+                    if self._maneuver_plan is not None and plan_id == self._maneuver_plan.plan_id:
+                        self._hcw_off_commands.clear()
                     self._pending_plan_commands.pop(plan_id, None)
                     self._accepted_plan_commands.pop(plan_id, None)
-                    self._plan_failures.pop(plan_id, None)
                 break
 
     def _snapshot_stack_state(self) -> dict[str, object]:
@@ -1503,12 +1658,16 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
                 for plan_id, command_ids in sorted(self._accepted_plan_commands.items())
             },
             "plan_failures": dict(sorted(self._plan_failures.items())),
+            **({"hcw_off_commands": [
+                to_primitive(command_id) for command_id in sorted(self._hcw_off_commands, key=_packet_key)
+            ]} if self._hcw_off_commands else {}),
             "scheduled_burn_pending": [
                 to_primitive(command_id)
                 for command_id in sorted(self._scheduled_burn_pending, key=_packet_key)
             ],
             "scheduled_burn_had_accepted": self._scheduled_burn_had_accepted,
             "scheduled_burn_failed": self._scheduled_burn_failed,
+            **({"scheduled_burns_emitted": self._scheduled_burns_emitted} if self._scheduled_burns_emitted else {}),
         }
 
     def _prepare_restored_stack_state(self, state: dict[str, object]) -> object:
@@ -1538,6 +1697,15 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         conjunction.restore_state(dict(state.get("conjunction", {"sequence": 0, "active_plan": None})))
         maneuver_primitive = state.get("maneuver_plan")
         maneuver_plan = None if maneuver_primitive is None else from_primitive(ManeuverPlan, maneuver_primitive)
+        # Older snapshots can only prove which burn was commanded in a
+        # single-window schedule. Never credit an unobserved window.
+        count = len(self.config.control.scheduled_burns)
+        legacy_emitted = count == 1 and bool(
+            state.get("scheduled_burn_pending") or state.get("scheduled_burn_had_accepted")
+        )
+        emitted = state.get("scheduled_burns_emitted", int(legacy_emitted))
+        if type(emitted) is not int or not 0 <= emitted <= count:
+            raise ValueError("invalid scheduled burn count in snapshot")
         return _RestoredTranslationState(
             navigator,
             controller,
@@ -1558,12 +1726,14 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
                 for plan_id, values in dict(state.get("accepted_plan_commands", {})).items()
             },
             {str(plan_id): str(reason) for plan_id, reason in dict(state.get("plan_failures", {})).items()},
+            {from_primitive(PacketId, value) for value in list(state.get("hcw_off_commands", []))},
             {
                 from_primitive(PacketId, value)
                 for value in list(state.get("scheduled_burn_pending", []))
             },
             bool(state.get("scheduled_burn_had_accepted", False)),
             bool(state.get("scheduled_burn_failed", False)),
+            emitted,
         )
 
     def _commit_restored_stack_state(self, state: object) -> None:
@@ -1589,9 +1759,11 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         self._pending_plan_commands = state.pending_plan_commands
         self._accepted_plan_commands = state.accepted_plan_commands
         self._plan_failures = state.plan_failures
+        self._hcw_off_commands = state.hcw_off_commands
         self._scheduled_burn_pending = state.scheduled_burn_pending
         self._scheduled_burn_had_accepted = state.scheduled_burn_had_accepted
         self._scheduled_burn_failed = state.scheduled_burn_failed
+        self._scheduled_burns_emitted = state.scheduled_burns_emitted
 
     def _active_load_identity(self) -> tuple[str | None, int | None]:
         if self._active_load is None:
@@ -1606,7 +1778,7 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         return manifest.load_id, manifest.revision
 
     def _new_navigator(self) -> OrbitNavigator:
-        return OrbitNavigator(
+        navigator = OrbitNavigator(
             initialization=self.config.navigation_initialization,
             body_frame=self.config.body_frame,
             inertial_frame=self.config.inertial_frame,
@@ -1624,7 +1796,13 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
             relative_mean_motion_rad_s=self.config.navigation_relative_mean_motion_rad_s,
             ekf_nis_limit=self.config.navigation_nis_limit,
             retain_full_provenance=not self._live_navigation_fast_path,
+            numeric_backend=self.numeric_backend,
         )
+        if self._native_actuator_pipeline:
+            from .rust_game_backend import RustOrbitNavigator
+
+            navigator = RustOrbitNavigator.from_navigator(navigator)
+        return navigator
 
     def _new_controller(self, config: TranslationControlConfig) -> TranslationController:
         return TranslationController(config)
@@ -1649,7 +1827,7 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
         for event in batch.events:
             if event.kind is not InputKind.MISSION_LOAD or not isinstance(
                 event.payload, OnboardMissionConfigurationLoad
-            ):
+            ) or event.has_invalid_envelope:
                 continue
             prepared: dict[str, object] = {}
 
@@ -1877,6 +2055,7 @@ class _TranslationReferenceFlightSoftwareStack(ReferenceStackBase):
                 validity_ticks=self.config.control.validity_ticks,
             ),
             inertial_frame=self.config.inertial_frame,
+            numeric_backend=self.numeric_backend,
         ).generate(attitude_solution)
         if reference is None:
             return None, None

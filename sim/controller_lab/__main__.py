@@ -15,8 +15,10 @@ from sim.controller_lab.agent import (
 from sim.controller_lab.engineering import analyze_completed_controller_bench, reduce_controller_bench_failure
 
 
-def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Agent-native controller-bench helper commands.")
+def _build_parser(
+    *, parser_class: type[argparse.ArgumentParser] = argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
+    parser = parser_class(description="Agent-native controller-bench helper commands.")
     sub = parser.add_subparsers(dest="command", required=True)
 
     list_parser = sub.add_parser("list", help="List controller-bench catalog entries.")
@@ -74,7 +76,11 @@ def main(argv: list[str] | None = None) -> int:
     reduce_parser.add_argument("--iterations", type=int, default=8)
     reduce_parser.add_argument("--json", action="store_true")
 
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(argv)
     try:
         if args.command == "list":
             payload = list_controller_bench_catalog()

@@ -236,49 +236,6 @@ def _member_from_mapping(value: Mapping[str, Any], member_id: str | None = None)
     return normalized
 
 
-def _ogp_elements(member: Mapping[str, Any], *, epoch_jd_utc: float) -> dict[str, Any]:
-    if "ogp_mean_elements" in member:
-        return deepcopy(dict(_map(member["ogp_mean_elements"], "ogp_mean_elements")))
-    position = [float(item) for item in member["position_eci_km"]]
-    velocity = [float(item) for item in member["velocity_eci_km_s"]]
-    radius = math.sqrt(sum(item * item for item in position))
-    if radius <= 0.0:
-        raise ImagingDesignSpaceError(f"Member {member['member_id']!r} has a zero-radius state.")
-    altitude = radius - EARTH_RADIUS_KM
-    # Circular generated members carry their classical angles explicitly.  A
-    # fixed ECI state may not, so recover the orientation from h = r x v and
-    # use a true/mean anomaly of zero when the input is not circular.  This is
-    # an explicit seed for OGP, not a claim that an arbitrary state was fit to
-    # a catalog element set.
-    h = (
-        position[1] * velocity[2] - position[2] * velocity[1],
-        position[2] * velocity[0] - position[0] * velocity[2],
-        position[0] * velocity[1] - position[1] * velocity[0],
-    )
-    h_norm = math.sqrt(sum(item * item for item in h))
-    inclination = math.degrees(math.acos(max(-1.0, min(1.0, h[2] / h_norm)))) if h_norm > 0.0 else 0.0
-    raan = float(member.get("raan_deg", 0.0)) % 360.0
-    if "raan_deg" not in member and h_norm > 0.0:
-        node_norm = math.hypot(h[0], h[1])
-        if node_norm > 0.0:
-            raan = math.degrees(math.atan2(h[0], -h[1])) % 360.0
-    mean_motion = math.sqrt(EARTH_MU_KM3_S2 / radius**3) * 86400.0 / (2.0 * math.pi)
-    return {
-        "epoch_jd_utc": epoch_jd_utc,
-        "inclination_deg": float(member.get("inclination_deg", inclination)),
-        "raan_deg": raan,
-        "eccentricity": 0.0,
-        "argp_deg": 0.0,
-        "mean_anomaly_deg": float(member.get("argument_of_latitude_deg", 0.0)) % 360.0,
-        "mean_motion_rev_per_day": mean_motion,
-        "mean_motion_derivative_rev_per_day2": 0.0,
-        "mean_motion_second_derivative_rev_per_day3": 0.0,
-        "bstar": 0.0,
-        "source": "circular_design_mean_elements.v1",
-        "altitude_km": altitude,
-    }
-
-
 def _direct_design_ogp_elements(member: Mapping[str, Any], *, epoch_jd_utc: float) -> dict[str, Any]:
     """Build OGP mean elements directly from the declared circular design.
 
@@ -290,8 +247,11 @@ def _direct_design_ogp_elements(member: Mapping[str, Any], *, epoch_jd_utc: floa
 
     if "ogp_mean_elements" in member:
         return deepcopy(dict(_map(member["ogp_mean_elements"], "ogp_mean_elements")))
-    if "altitude_km" not in member:
-        return _ogp_elements(member, epoch_jd_utc=epoch_jd_utc)
+    if member.get("identity_kind") != "generated" or "altitude_km" not in member:
+        raise ImagingDesignSpaceError(
+            f"Fixed OGP member {member['member_id']!r} requires mean elements or a TLE. "
+            "Use ONP for a Cartesian initial state."
+        )
     radius = EARTH_RADIUS_KM + _finite(member["altitude_km"], "member.altitude_km")
     if radius <= 0.0:
         raise ImagingDesignSpaceError(f"Member {member['member_id']!r} has invalid design altitude.")
@@ -324,6 +284,10 @@ def _propagation_inputs(members: Sequence[Mapping[str, Any]], problem: Mapping[s
             if "product" in member or "tle" in member:
                 payload.append({"member_id": member["member_id"], **({"product": member["product"]} if "product" in member else {"tle": deepcopy(member["tle"])} )})
                 continue
+            if "ogp_mean_elements" in member:
+                raise ImagingDesignSpaceError(
+                    f"Use OGP for member {member['member_id']!r} with supplied mean elements."
+                )
             payload.append(
                 {
                     "member_id": member["member_id"],
@@ -746,6 +710,14 @@ def expand_designs(problem: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _coupled(problem: Mapping[str, Any]) -> bool:
+    """Resolve the same coupling request for source isolation and native grouping."""
+    propagation = _propagation_mapping(problem)
+    execution = _map(problem.get("execution", {}), "execution")
+    nested = _map(propagation.get("execution", {}), "propagation.execution")
+    return any(src.get(key, False) for src in (propagation, execution, nested) for key in ("coupled", "onp_coupled"))
+
+
 def preparation_config(problem: Mapping[str, Any], candidates: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """Build a backend-neutral batch preparation packet for selected designs.
 
@@ -763,16 +735,11 @@ def preparation_config(problem: Mapping[str, Any], candidates: Sequence[Mapping[
         mode = _text(inputs.get("mode", "onp"), "candidate.propagation_inputs.mode").lower()
         epoch = _finite(inputs.get("epoch_jd_utc", 2451545.0), "candidate.propagation_inputs.epoch_jd_utc")
         settings = deepcopy(dict(_map(inputs.get("settings", {}), "candidate.propagation_inputs.settings")))
-        execution = _map(problem.get("execution", {}), "execution")
-        propagation = _propagation_mapping(problem)
         coupled = bool(
             candidate.get("coupled")
             or settings.get("coupled")
             or settings.get("onp_coupled")
-            or execution.get("coupled")
-            or execution.get("onp_coupled")
-            or propagation.get("coupled")
-            or propagation.get("onp_coupled")
+            or _coupled(problem)
         )
         candidate_id = str(candidate.get("design_id", ""))
         group_identity = {"mode": mode, "epoch_jd_utc": epoch, "settings": settings, "coupled": coupled}
@@ -802,6 +769,8 @@ def preparation_config(problem: Mapping[str, Any], candidates: Sequence[Mapping[
         for raw_member in _seq(inputs.get("members", []), "candidate.propagation_inputs.members"):
             member = deepcopy(dict(_map(raw_member, "candidate.propagation_inputs.member")))
             member_id = _text(member.get("member_id"), "candidate.propagation_inputs.member.member_id")
+            if candidate.get("pattern") == "fixed_catalog" and "ogp_mean_elements" in member:
+                member["identity_kind"] = "catalog"
             fingerprint = _digest(member)
             prior = fingerprints.get(member_id)
             if prior is not None and prior != fingerprint:

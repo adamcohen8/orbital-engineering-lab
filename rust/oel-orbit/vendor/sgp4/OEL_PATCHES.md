@@ -49,3 +49,16 @@ updates are retained. Propagation uses the epoch-dependent lunar and solar
 terms at a fixed epoch and records the active resonance, inclination and
 eccentricity branches. The improved-mode elapsed-time derivative acts on
 the final interpolation and periodic terms. This patch adds no dependency.
+
+For half-day resonance, the G520 quadratic includes eccentricity 0.715,
+matching Vallado's improved-mode SGP4 initialization. The upper cubic
+applies only above that value. The exact switch still withholds derivatives.
+
+Resonant deep-space propagation rejects nonpositive or non-finite interpolated
+mean motion before converting it to semimajor axis. Both scalar and dual
+paths return a propagation error (Vallado status 2 for nonpositive motion).
+
+Deep-space initialization keeps the lunar mean anomaly in Vallado's
+dscom evaluation order. Folding the perigee term into the coefficients
+changes the rounded phase, which can shift the propagated state near
+a perturbed inclination of π.

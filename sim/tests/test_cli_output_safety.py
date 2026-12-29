@@ -118,3 +118,34 @@ def test_cli_validation_reports_malformed_yaml(tmp_path: Path, mode: str) -> Non
     assert str(config) in result.stderr
     assert "line 2" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+def test_cli_admission_uses_selected_review_storage(tmp_path, passive_config, monkeypatch, capsys):
+    config = yaml.safe_load(passive_config.read_text())
+    config["simulator"].update(duration_s=86400, dt_s=1)
+    config["outputs"].update(review={"enabled": True, "detail": "standard"})
+    config["outputs"]["stats"] = {"save_full_log": False}
+    passive_config.write_text(yaml.safe_dump(config))
+    cfg = run_simulation.load_simulation_yaml(passive_config)
+    estimate = run_simulation._print_resource_estimate(cfg)
+    text = capsys.readouterr().out
+    assert "Est Wall Time" in text and "Est Output" in text
+    assert estimate.estimated_output_mb > 400
+    # The former 2 KiB/sample check would have accepted this volume.
+    usage = SimpleNamespace(free=300 * 1024**2)
+    monkeypatch.setattr(run_simulation, "shutil", SimpleNamespace(disk_usage=lambda _path: usage))
+    with pytest.raises(SystemExit, match="insufficient filesystem headroom"):
+        run_simulation._prepare_cli_output_directory(cfg, overwrite=False, allow_unsafe=False)
+    assert not (tmp_path / "run").exists()
+
+
+@pytest.mark.parametrize("workflow", ["--campaign", "--controller-bench"])
+@pytest.mark.parametrize("request_flag", ["--save-study", "--export-study", "--study-set", "--study-output"])
+def test_study_actions_cannot_start_a_batch_workflow(workflow, request_flag, tmp_path, monkeypatch, capsys) -> None:
+    value = "simulator.dt_s=1" if request_flag == "--study-set" else str(tmp_path / "study")
+    monkeypatch.setattr(sys, "argv", [str(CLI), workflow, str(tmp_path / "absent.yaml"), request_flag, value])
+    with pytest.raises(SystemExit) as stopped:
+        run_simulation.main()
+    assert stopped.value.code == 2
+    assert "study authoring" in capsys.readouterr().err
+    assert not list(tmp_path.iterdir())

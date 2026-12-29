@@ -64,6 +64,71 @@ def test_same_samples_independent_planes_cam_and_pixels(tmp_path):
         verify_plan(p, sources, expected_sha256=p["sha256"])
 
 
+@pytest.mark.parametrize("projection", ["orthographic", "perspective"])
+def test_batch_camera_preserves_scalar_projection_bytes(monkeypatch, projection):
+    from copy import deepcopy
+
+    from sim.review import spatial_camera as camera
+
+    rng = np.random.default_rng(712)
+    xyz = rng.normal(size=(257, 3))
+    xyz[0] = [-0., 0., -0.]
+    rows = [[i * 2, *p] for i, p in enumerate(xyz.tolist())]
+    item = dict(rows=rows, frame=FRAME, objects=["tip"] * len(rows))
+    series = [
+        dict(item, segments=[[r[0] for r in rows]]),
+        dict(item, endpoints=(xyz + 0.01).tolist()),
+        dict(item, segments=[[r[0] for r in rows]], color=["a"] * 128 + ["b"] * 129),
+    ]
+    panel = dict(
+        type="spatial_3d", aspect="equal", frame=FRAME["axes"],
+        camera=dict(
+            projection=projection, azimuth_deg=-43, elevation_deg=17, roll_deg=38,
+            focus_km=[0.1, -0.5, 0.2], distance_km=64, fov_deg=50,
+        ),
+    )
+    scalar = deepcopy(series)
+    state = camera.project(panel, series)
+    assert series[0]["drawn_paths"] == [list(range(0, 514, 2))]
+    assert series[2]["drawn_paths"] == [list(range(0, 256, 2)), list(range(256, 514, 2))]
+    with np.errstate(under="ignore"):
+        assert camera._visible_batch(state, rows, {}) is not None
+    monkeypatch.setattr(camera, "_visible_batch", lambda *args: None)
+    reference = camera.project(panel, scalar)
+    assert json.dumps([state, series]) == json.dumps([reference, scalar])
+
+
+def test_batch_camera_retains_missing_clipped_and_occluded_samples():
+    from sim.review import spatial_camera as camera
+
+    rows = [[i, 0., 0., 0.] for i in range(32)]
+    rows[2][1:] = [None] * 3
+    rows[3][1] = 11.
+    rows[4][2] = 12.
+    rows[5][1] = -2.
+    panel = dict(
+        type="spatial_3d", aspect="equal", frame=FRAME["axes"],
+        camera=dict(
+            projection="perspective", azimuth_deg=0, elevation_deg=0,
+            focus_km=[0, 0, 0], distance_km=10, fov_deg=60,
+        ),
+    )
+    item = dict(rows=rows, frame=FRAME)
+    camera.project(panel, [item])
+    assert item["visibility"][2:6] == ["missing", "clipped", "clipped", "visible"]
+    assert item["depth_km"][2:6] == [None, -1., 10., 12.]
+    body = dict(rows=[[0, -1., 0., 0.]], frame=FRAME, display_radius_km=0.5)
+    rows[2][1:] = [0., 0., 0.]
+    camera.project(panel, [item])
+    assert item["visibility"][3:5] == ["clipped", "clipped"]
+    rows[3][1] = 0.
+    camera.project(panel, [item])
+    assert item["visibility"][4] == "clipped"
+    rows[4][2] = 0.
+    camera.project(panel, [item, body])
+    assert item["visibility"][5] == "occluded"
+
+
 def test_perspective_clip_and_tracked_focus():
     packet = source([[0, 0, 0], [5, 1, 2], [9.8, 0, 0], [-3, 0, 0], [5, 8, 0]])
     spec = view(

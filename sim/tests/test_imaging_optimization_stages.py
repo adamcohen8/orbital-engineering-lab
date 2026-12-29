@@ -172,3 +172,22 @@ def test_invalid_refinement_is_rejected(tmp_path: Path):
     problem = {"refinement": {"stages": []}}
     with pytest.raises(OptimizationStagesError, match="non-empty"):
         run_refinement(problem, _summary(), base_dir=tmp_path, cache_dir=tmp_path / "cache", evaluate_stage=lambda *_: {})
+
+
+def test_stage_cache_rechecks_candidate_and_inherited_inputs(tmp_path: Path):
+    problem, summary = _problem(), _summary()
+
+    def evaluate(candidate, stage_plan):
+        return {
+            "lower_fraction": 0.97, "upper_fraction": 0.97, "count": candidate["count"],
+            "cost": candidate["cost"] + problem["cost_model"]["fixed_cost"],
+        }
+
+    for cost, fixed in [(1, 0), (2, 0), (2, 3)]:
+        problem["cost_model"] = {"fixed_cost": fixed}
+        for candidate in summary["candidates"]:
+            candidate["cost"] = cost
+        result = run_refinement(
+            problem, summary, base_dir=tmp_path, cache_dir=tmp_path / "cache", evaluate_stage=evaluate,
+        )
+        assert result["scores"]["a"]["cost"] == cost + fixed

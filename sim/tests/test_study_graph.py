@@ -6,6 +6,7 @@ import pytest
 
 from sim.analysis.study_graph import (
     CapabilityGraphError,
+    DependencyRule,
     capability_catalog,
     capability_outcome_class,
     validate_capability_graph,
@@ -26,6 +27,45 @@ def test_graph_orders_steps_and_accepts_declared_schedule_power_edge() -> None:
     catalog = capability_catalog()
     assert catalog["spacecraft_power"]["output_product_kinds"] == ["spacecraft_power"]
     assert catalog["mission_scheduling"]["output_product_kinds"] == ["mission_schedule"]
+
+
+def test_metric_graph_keeps_sorted_layers_with_shared_dependencies() -> None:
+    catalog = {"metric": {"dependency_rules": [DependencyRule("metric", "metric", "/digest", "/sources")]}}
+    parents = {
+        "a": ["c", "b"],
+        "c": ["y", "z"],
+        "b": ["z"],
+        "z": [],
+        "d": ["y"],
+        "y": [],
+    }
+    steps = [{"step_id": name, "capability": "metric", "depends_on": deps} for name, deps in parents.items()]
+    for sequence in (steps, steps[::-1]):
+        assert validate_capability_graph(sequence, contract_catalog=catalog) == ("y", "z", "b", "c", "d", "a")
+
+
+def test_graph_preserves_input_order_for_tied_custom_step_ids() -> None:
+    class Label(str):
+        def __lt__(self, other):
+            return self.casefold() < other.casefold()
+
+    catalog = {"metric": {"dependency_rules": [DependencyRule("metric", "metric", "/digest", "/sources")]}}
+    # Parent a unlocks z before parent b unlocks Z, opposite to their input order.
+    steps = [
+        {"step_id": Label(name), "capability": "metric", "depends_on": deps}
+        for name, deps in (("a", []), ("b", []), ("Z", ["b"]), ("z", ["a"]))
+    ]
+    assert validate_capability_graph(steps, contract_catalog=catalog) == ("a", "b", "Z", "z")
+
+
+def test_graph_reports_sorted_missing_ids_and_cycles_after_ready_steps() -> None:
+    with pytest.raises(CapabilityGraphError, match="unknown dependencies: alpha, zulu"):
+        validate_capability_graph(_steps(depends=("zulu", "schedule", "alpha")))
+    steps = _steps()
+    steps.append({"step_id": "extra", "capability": "mission_scheduling", "depends_on": []})
+    steps[0]["depends_on"] = ["power", "extra"]
+    with pytest.raises(CapabilityGraphError, match="dependencies contain a cycle"):
+        validate_capability_graph(steps)
 
 
 def test_graph_orders_scheduled_resources_after_mission_schedule() -> None:

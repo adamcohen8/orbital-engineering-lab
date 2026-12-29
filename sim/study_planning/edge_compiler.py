@@ -9,6 +9,7 @@ from typing import Any, Mapping, Sequence
 
 from .capabilities import CapabilityCatalog, CapabilityPort
 from .contracts import canonical_sha256
+from .resource_accounting import _RETAINED_BYTES_KEYS, _nonnegative_integer
 
 EDGE_COMPILATION_SCHEMA = "oel.study_edge_compilation.v1"
 
@@ -343,7 +344,11 @@ def _verify_port_references(
                 )
             elif any(
                 reference.get(key) != source.get(key)
-                for key in ("kind", "schema_id", "metadata")
+                for key in ("kind", "schema_id")
+            ) or canonical_sha256(reference.get("metadata")) != canonical_sha256(source.get("metadata")) or any(
+                # Byte counts must also be valid when both sides agree.
+                key in metadata and _nonnegative_integer(metadata[key]) is None
+                for key in _RETAINED_BYTES_KEYS
             ):
                 findings.append(
                     EdgeCompilationFinding(
@@ -364,6 +369,13 @@ def _verify_port_references(
                 "producer_operation_id": operation_id,
                 "semantic_role": port.semantic_role,
             }
+            # The standalone edge verifier also checks the size domain.
+            # Accounting enforces bounds across the complete set of outputs.
+            size_keys = metadata.keys() & set(_RETAINED_BYTES_KEYS)
+            if len(size_keys) == 1:
+                size_key = next(iter(size_keys))
+                if _nonnegative_integer(metadata[size_key]) is not None:
+                    expected_metadata[size_key] = metadata[size_key]
             if metadata != expected_metadata:
                 findings.append(
                     EdgeCompilationFinding(

@@ -20,7 +20,6 @@ from sim.plotting.output_helpers import (
 )
 from sim.plotting.style import save_oel_figure
 from sim.utils.figure_size import cap_figsize
-from sim.utils.ground_track import ground_track_from_eci_history
 
 FIGURE_IDS = (
     "rocket_ascent_diagnostics",
@@ -63,14 +62,31 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
         # default when the vehicle has a user-supplied object ID.
         cfg = replace(cfg, rocket=rockets[rocket_id])
 
+    downrange = "rocket_downrange_altitude" in figure_ids
+    if downrange or "rocket_ascent_diagnostics" in figure_ids or "rocket_mission_timeline" in figure_ids:
+        x = truth_hist[rocket_id]
+        alt_km = _rocket_metric_array(rocket_metrics, "altitude_km", t_s.size)
+        need_altitude = not np.any(np.isfinite(alt_km))
+        # Match rocket navigation's configured height convention on legacy histories.
+        if need_altitude and not (cfg.simulator.dynamics.get("rocket") or {}).get("use_wgs84_geodesy", True):
+            alt_km = np.linalg.norm(x[:, :3], axis=1) - EARTH_RADIUS_KM
+            need_altitude = False
+        if downrange or need_altitude:
+            from sim.rocket.navigation import _geodetic_state_from_eci
+
+            lat = np.full(t_s.size, np.nan)
+            lon = np.full(t_s.size, np.nan)
+            for i, (time, row) in enumerate(zip(t_s, x)):
+                lat[i], lon[i], height = _geodetic_state_from_eci(row[:3], time, frame_context=frame_context)
+                if need_altitude:
+                    alt_km[i] = height
+
     if "rocket_ascent_diagnostics" in figure_ids:
         import matplotlib.pyplot as plt
 
         x = truth_hist[rocket_id]
-        r = x[:, 0:3]
         v = x[:, 3:6]
         m = x[:, 13]
-        alt_km = np.linalg.norm(r, axis=1) - EARTH_RADIUS_KM
         speed_km_s = np.linalg.norm(v, axis=1)
         q_dyn = np.zeros_like(t_s)
         mach = np.zeros_like(t_s)
@@ -227,20 +243,24 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
     if "rocket_fuel_remaining" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist[rocket_id]
-        m = np.array(x[:, 13], dtype=float).reshape(-1)
-        stack = resolve_rocket_stack(dict(cfg.rocket.specs or {}))
-        payload_kg = float((cfg.rocket.specs or {}).get("payload_mass_kg", 150.0))
-        dry_total_kg = float(sum(float(s.dry_mass_kg) for s in stack.stages) + payload_kg)
-        prop0_kg = float(sum(float(s.propellant_mass_kg) for s in stack.stages))
-        if prop0_kg > 0.0:
-            fuel_rem_kg = np.clip(m - dry_total_kg, 0.0, prop0_kg)
-            fuel_pct = 100.0 * fuel_rem_kg / prop0_kg
-        else:
-            fuel_pct = np.zeros_like(m)
+        # Navigation tracks propellant independently of discarded stage dry mass.
+        fraction = _rocket_metric_array(rocket_metrics, "propellant_remaining_fraction", t_s.size)
+        if not np.any(np.isfinite(fraction)):
+            stack = resolve_rocket_stack(dict(cfg.rocket.specs or {}))
+            prop0_kg = float(sum(float(s.propellant_mass_kg) for s in stack.stages))
+            remaining = _rocket_metric_array(rocket_metrics, "propellant_remaining_kg", t_s.size)
+            if prop0_kg > 0.0 and np.any(np.isfinite(remaining)):
+                fraction = remaining / prop0_kg
+            elif prop0_kg > 0.0 and len(stack.stages) == 1:
+                payload_kg = float((cfg.rocket.specs or {}).get("payload_mass_kg", 150.0))
+                dry_kg = float(stack.stages[0].dry_mass_kg) + payload_kg
+                fraction = np.clip((truth_hist[rocket_id][:, 13] - dry_kg) / prop0_kg, 0.0, 1.0)
 
         fig, ax = plt.subplots(figsize=cap_figsize(10, 4.5))
-        ax.plot(t_s, fuel_pct, linewidth=1.6)
+        if np.any(np.isfinite(fraction)):
+            ax.plot(t_s, 100.0 * fraction, linewidth=1.6)
+        else:
+            ax.text(0.5, 0.5, "Propellant telemetry unavailable", transform=ax.transAxes, ha="center")
         ax.set_ylim(-1.0, 101.0)
         ax.set_ylabel("Fuel Remaining (%)")
         ax.set_xlabel("time (s)")
@@ -257,25 +277,28 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
     if "rocket_mission_timeline" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist[rocket_id]
         target_alt_km, alt_tol_km, ecc_max = _rocket_target_altitude_cfg(cfg)
-        alt_km = _rocket_metric_array(rocket_metrics, "altitude_km", t_s.size)
-        if not np.any(np.isfinite(alt_km)):
-            alt_km = np.linalg.norm(x[:, 0:3], axis=1) - EARTH_RADIUS_KM
         apo = _rocket_metric_array(rocket_metrics, "apoapsis_alt_km", t_s.size)
         peri = _rocket_metric_array(rocket_metrics, "periapsis_alt_km", t_s.size)
         ecc = _rocket_metric_array(rocket_metrics, "eccentricity", t_s.size)
         q_dyn = _rocket_metric_array(rocket_metrics, "q_dyn_pa", t_s.size, 0.0)
         stage = _rocket_metric_array(rocket_metrics, "stage_index", t_s.size, 0.0)
 
-        events: list[tuple[float, str, str]] = [(float(t_s[0]) if t_s.size else 0.0, "Liftoff", "tab:green")]
-        guidance = getattr(cfg.rocket, "base_guidance", None)
-        guidance_params = dict(getattr(guidance, "params", {}) or {})
-        for key, label in (("pitch_start_s", "Pitch start"), ("pitch_end_s", "Pitch complete")):
-            value = guidance_params.get(key)
-            if value is not None:
-                events.append((float(value), label, "tab:blue"))
-        finite_q = np.isfinite(q_dyn)
+        events: list[tuple[float, str, str]] = []
+        launch = _rocket_metric_array(rocket_metrics, "_launch_time_s", 1)[0]
+        if t_s.size and np.isfinite(launch):
+            if t_s[0] <= launch <= t_s[-1]:
+                events.append((float(launch), "Pad release", "tab:green"))
+            guidance = getattr(cfg.rocket, "base_guidance", None)
+            guidance_params = dict(getattr(guidance, "params", {}) or {})
+            for key, label in (("pitch_start_s", "Scheduled pitch start"), ("pitch_end_s", "Scheduled pitch end")):
+                offset = guidance_params.get(key)
+                if offset is None:
+                    continue
+                scheduled = float(launch) + float(offset)
+                if t_s[0] <= scheduled <= t_s[-1]:
+                    events.append((scheduled, label, "tab:blue"))
+        finite_q = np.isfinite(q_dyn) & (q_dyn > 0.0)
         if np.any(finite_q):
             i_q = int(np.nanargmax(np.where(finite_q, q_dyn, np.nan)))
             events.append((float(t_s[i_q]), "Max Q", "tab:red"))
@@ -297,11 +320,14 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
 
         fig, ax = plt.subplots(figsize=cap_figsize(11, 3.8))
         ax.axhline(0.0, color="0.3", linewidth=1.4)
+        # The pitch schedule, peak pressure and final sample can coincide.
+        offsets = (0.25, -0.25, 0.5, -0.5, 0.75, -0.75)
         for i, (event_t, label, color) in enumerate(sorted(events, key=lambda row: row[0])):
-            offset = 0.34 if i % 2 == 0 else -0.34
+            offset = offsets[i % len(offsets)]
             ax.vlines(event_t, 0.0, offset, color=color, linewidth=1.6)
             ax.scatter([event_t], [0.0], color=color, s=42, zorder=3)
-            ax.text(event_t, offset, label, ha="center", va="bottom" if offset > 0 else "top", fontsize=8)
+            ax.text(event_t, offset, label, ha="center", va="bottom" if offset > 0 else "top", fontsize=8,
+                    bbox={"facecolor": ax.get_facecolor(), "edgecolor": "none", "pad": 1})
         ax.set_xlabel("Time (s)")
         ax.set_yticks([])
         ax.set_ylim(-0.9, 0.9)
@@ -320,22 +346,12 @@ def render_rocket_outputs(context: PlotOutputContext) -> dict[str, str]:
     if "rocket_downrange_altitude" in figure_ids:
         import matplotlib.pyplot as plt
 
-        x = truth_hist[rocket_id]
         launch_site = _rocket_launch_site(cfg)
-        lat, lon, _ = ground_track_from_eci_history(
-            x[:, 0:3],
-            t_s=t_s[: x.shape[0]],
-            jd_utc_start=cfg.simulator.initial_jd_utc,
-            frame_context=frame_context,
-        )
         if launch_site is None:
             lat0, lon0 = float(lat[0]), float(lon[0])
         else:
             lat0, lon0 = launch_site
         downrange_km = _haversine_distance_km(lat0, lon0, lat, lon)
-        alt_km = _rocket_metric_array(rocket_metrics, "altitude_km", t_s.size)
-        if not np.any(np.isfinite(alt_km)):
-            alt_km = np.linalg.norm(x[:, 0:3], axis=1) - EARTH_RADIUS_KM
         speed = _rocket_metric_array(rocket_metrics, "speed_km_s", t_s.size)
 
         fig, ax = plt.subplots(figsize=cap_figsize(10, 5.5))

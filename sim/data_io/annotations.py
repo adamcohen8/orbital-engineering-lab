@@ -14,6 +14,7 @@ CONTEXT_KEYS = {
     "data_markings",
     "covariance_disposition",
     "object_specs",
+    "physical",
     "model_assumptions",
     "seed_simulator",
     "planetary_config",
@@ -34,9 +35,16 @@ def inherited_annotations(path):
     actual = source_receipt(path)
     if output.get("sha256") != actual["sha256"]:
         raise DataIOError("Input content no longer matches its IO receipt.")
+    keys = CONTEXT_KEYS
+    # Only inherit row-aligned mass where the file preserves the input grid.
+    # SPK can be resampled, and OPM carries one selected mass natively.
+    if receipt.get("format") in (
+        "stk-ephemeris", "oem-kvn", "oem-xml", "sp3", "trajectory-json", "trajectory-csv", "trajectory-parquet"
+    ):
+        keys = keys | {"mass_kg_by_sample"}
     context = {}
     for field in ("input_metadata", "source_annotations"):
         value = receipt.get(field)
         if isinstance(value, dict):
-            context.update({key: item for key, item in value.items() if key in CONTEXT_KEYS})
+            context.update({key: item for key, item in value.items() if key in keys})
     return context

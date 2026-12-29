@@ -3,6 +3,15 @@ from __future__ import annotations
 import numpy as np
 
 
+def validate_central_steps(values: np.ndarray, steps: np.ndarray) -> None:
+    """Require distinct finite trials on both sides of each nominal coordinate."""
+    with np.errstate(over="ignore"):
+        lower, upper = values - steps, values + steps
+    if not (np.isfinite(lower).all() and np.isfinite(upper).all()
+            and np.all(lower < values) and np.all(upper > values)):
+        raise ValueError("Central difference perturbation is not representable at the nominal value.")
+
+
 def singular_threshold(shape, largest, *, rank_rtol=0.0):
     """Keep covariance and reported rank on the same numerical resolution."""
     if not np.isfinite(rank_rtol) or not 0 <= rank_rtol < 1:
@@ -60,17 +69,37 @@ def validate_covariance(value: np.ndarray, dimension: int, *, name: str = "covar
     diagonal = np.diag(covariance)
     if np.any(diagonal < 0):
         raise ValueError(f"{name} must have nonnegative diagonal variances.")
+    # A finite diagonal matrix is PSD exactly when its diagonal is nonnegative.
+    if np.count_nonzero(covariance) == np.count_nonzero(diagonal):
+        return covariance
     positive = diagonal > 0
+    if positive.all():
+        scales = np.sqrt(diagonal)
+        _validate_normalized_covariance(covariance / np.outer(scales, scales), name)
+        return covariance
     if np.any(covariance[~positive, :] != 0) or np.any(covariance[:, ~positive] != 0):
         raise ValueError(f"{name} has a nonzero covariance with a zero-variance coordinate.")
     if np.any(positive):
         scales = np.sqrt(diagonal[positive])
         normalized = covariance[np.ix_(positive, positive)] / np.outer(scales, scales)
-        if np.max(np.abs(normalized - normalized.T)) > 1e-10 or np.linalg.eigvalsh(0.5 * (normalized + normalized.T))[
-            0
-        ] < -1e-10 * len(scales):
-            raise ValueError(f"{name} must be symmetric positive semidefinite in normalized coordinates.")
+        _validate_normalized_covariance(normalized, name)
     return covariance
+
+
+def _validate_normalized_covariance(normalized: np.ndarray, name: str) -> None:
+    """Apply the same PSD criterion to one positive-variance block or a stack of blocks."""
+    # Correlations have magnitude at most one. Use a loose bound before
+    # adding or subtracting the transpose so impossible entries cannot
+    # overflow and make the eigenvalue comparison silently accept NaN.
+    message = f"{name} must be symmetric positive semidefinite in normalized coordinates."
+    if not np.max(np.abs(normalized)) <= 2.0:
+        raise ValueError(message)
+    transpose = normalized.swapaxes(-1, -2)
+    if np.max(np.abs(normalized - transpose)) > 1e-10:
+        raise ValueError(message)
+    spectrum = np.linalg.eigvalsh(0.5 * (normalized + transpose))
+    if not np.isfinite(spectrum).all() or (spectrum[..., 0] < -1e-10 * normalized.shape[-1]).any():
+        raise ValueError(message)
 
 
 def is_well_conditioned_covariance(value: np.ndarray | None) -> bool:

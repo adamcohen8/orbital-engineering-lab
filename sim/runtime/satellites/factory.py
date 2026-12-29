@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+from dataclasses import replace
 from math import pi
 from typing import Any
 
@@ -75,6 +76,19 @@ from sim.runtime.satellites.flight_software_runtime import (
 )
 
 
+def _sensor_schedule(
+    knowledge: dict, task_period_s: float
+) -> tuple[int, KnowledgeConditionConfig | None]:
+    period_s = float(knowledge.get("refresh_rate_s", task_period_s) or task_period_s)
+    period_ns = max(1, int(round(period_s * 1.0e9)))
+    if not knowledge.get("conditions"):
+        return period_ns, None
+    conditions = KnowledgeConditionConfig.from_knowledge(knowledge, default_period_s=period_s)
+    # The access gate must use the same clock as the scheduler. At 30 Hz
+    # each 33,333,333 ns release is slightly early against the raw period.
+    return period_ns, replace(conditions, refresh_rate_s=period_ns / 1.0e9)
+
+
 def build_satellite_flight_software_runtime(
     *,
     object_id: str,
@@ -110,14 +124,8 @@ def build_satellite_flight_software_runtime(
     params = dict(section.params or {})
     initial_checkpoint = None if section.checkpoint is None else dict(section.checkpoint)
     knowledge = dict(getattr(agent_cfg, "knowledge", {}) or {})
-    sensor_period_s = float(knowledge.get("refresh_rate_s", task_period_s) or task_period_s)
-    sensor_period_ns = max(1, int(round(sensor_period_s * 1.0e9)))
+    sensor_period_ns, sensor_conditions = _sensor_schedule(knowledge, task_period_s)
     sensor_error = dict(knowledge.get("sensor_error", {}) or {})
-    sensor_conditions = (
-        KnowledgeConditionConfig.from_knowledge(knowledge, default_period_s=sensor_period_s)
-        if knowledge.get("conditions")
-        else None
-    )
     navigation_mode = NavigationInitializationMode(
         str(params.get("navigation_initialization", "cold" if knowledge else "ideal"))
     )
@@ -196,9 +204,6 @@ def build_satellite_flight_software_runtime(
             allocator_kind = AttitudeAllocatorKind.REACTION_WHEEL
             coordinate_limits = tuple(float(value) for value in params.get("wheel_max_torque_n_m", (max_torque,)))
             wheel_momentum_limits = tuple(float(value) for value in params.get("wheel_max_momentum_n_m_s", (1.0,)))
-            expanded_momentum_limits = (
-                wheel_momentum_limits * len(axes_body) if len(wheel_momentum_limits) == 1 else wheel_momentum_limits
-            )
             initial_wheel_momentum_raw = tuple(
                 float(value) for value in params.get("wheel_initial_momentum_n_m_s", (0.0,) * len(axes_body))
             )
@@ -218,7 +223,13 @@ def build_satellite_flight_software_runtime(
                 inertia_kg_m2=params.get("wheel_inertia_kg_m2"),
                 max_speed_rad_s=params.get("wheel_max_speed_rad_s"),
             )
-            if hardware_profile == "hardware.reaction_wheels_magnetorquer.v1":
+            if hardware_profile == "hardware.reaction_wheels.v1":
+                momentum_unload = MomentumUnloadConfig(
+                    torquer_actuator_id=None,
+                    wheel_max_momentum_n_m_s=tuple(model.max_momentum_n_m_s.tolist()),
+                    wheel_axes_body=axes_body,
+                )
+            else:
                 torquer_frame = FrameId(f"OEL/ACTUATOR/{object_id}/momentum_dump", "frames-v1")
                 max_dipole = float(params.get("momentum_dump_max_dipole_a_m2", 20.0))
                 torquer_device, torquer_model = magnetorquer_device(
@@ -233,7 +244,7 @@ def build_satellite_flight_software_runtime(
                 momentum_unload = MomentumUnloadConfig(
                     start_fraction=float(params.get("momentum_dump_start_fraction", 0.8)),
                     stop_fraction=float(params.get("momentum_dump_stop_fraction", 0.55)),
-                    wheel_max_momentum_n_m_s=expanded_momentum_limits,
+                    wheel_max_momentum_n_m_s=tuple(model.max_momentum_n_m_s.tolist()),
                     wheel_axes_body=axes_body,
                     gain=float(params.get("momentum_dump_gain", 0.25)),
                     max_dipole_a_m2=max_dipole,
@@ -291,6 +302,10 @@ def build_satellite_flight_software_runtime(
             ),
             validity_ticks=task_period_ns,
         )
+        mode_config = AdcsModeConfig(
+            detumble_entry_rate_rad_s=float(params.get("detumble_entry_rate_rad_s", 0.5)),
+            detumble_exit_rate_rad_s=float(params.get("detumble_exit_rate_rad_s", 0.02)),
+        )
         stack = AttitudeReferenceFlightSoftwareStack(
             AttitudeReferenceStackConfig(
                 object_id,
@@ -310,6 +325,7 @@ def build_satellite_flight_software_runtime(
                     kp=_gain3(params.get("kp", 0.25)),
                     kd=_gain3(params.get("kd", 1.0)),
                     max_torque_n_m=max_torque,
+                    detumble_rate_threshold_rad_s=mode_config.detumble_entry_rate_rad_s,
                 ),
                 measurement_stale_after_s=float(params.get("measurement_stale_after_s", 30.0)),
                 health=_health_config(
@@ -322,10 +338,7 @@ def build_satellite_flight_software_runtime(
                     isolate_on_saturation=False,
                 ),
                 momentum_unload=momentum_unload,
-                mode_config=AdcsModeConfig(
-                    detumble_entry_rate_rad_s=float(params.get("detumble_entry_rate_rad_s", 0.5)),
-                    detumble_exit_rate_rad_s=float(params.get("detumble_exit_rate_rad_s", 0.02)),
-                ),
+                mode_config=mode_config,
             ),
             numeric_backend=params.get("numeric_backend", "rust"),
         )
@@ -383,7 +396,7 @@ def build_satellite_flight_software_runtime(
             sensor_seed=sensor_seed,
             initial_checkpoint=initial_checkpoint,
             live_game_fast_path=bool(dict(getattr(scenario_cfg, "metadata", {}).get("game", {}) or {})),
-            game_numeric_backend=str(dict(getattr(scenario_cfg, "metadata", {}).get("game", {}) or {}).get("backend", "python")),
+            game_numeric_backend=str(dict(getattr(scenario_cfg, "metadata", {}).get("game", {}) or {}).get("backend", "rust")),
         )
     if stack_id == "fsw.game_pilot_reference":
         return build_game_flight_software_runtime(
@@ -402,6 +415,10 @@ def build_satellite_flight_software_runtime(
             initial_checkpoint=initial_checkpoint,
         )
     if section.module and section.class_name:
+        # The implicit "target" is a peer for other satellites, never an
+        # additional tracked-state sample of the observer itself.
+        if reference_object_id == object_id and not (params.get("reference_object_id") or knowledge.get("targets")):
+            reference_object_id = ""
         try:
             module = importlib.import_module(str(section.module))
             stack_type = getattr(module, str(section.class_name))
@@ -760,7 +777,10 @@ def _build_translation_runtime(
         "fsw.rpo_reference": (RpoReferenceStackConfig, RpoReferenceFlightSoftwareStack),
         "fsw.low_thrust_reference": (LowThrustReferenceStackConfig, LowThrustReferenceFlightSoftwareStack),
     }[stack_id]
-    if game_numeric_backend != "python":
+    # Trainer adapters support only a subset of flight software modes and
+    # allocators. Standalone stacks select native navigation and actuation
+    # independently through their own numeric_backend below.
+    if live_game_fast_path and game_numeric_backend != "python":
         from sim.flight_software.rust_game_stacks import game_stack_type
 
         stack_type = game_stack_type(stack_type, game_numeric_backend)
@@ -857,6 +877,8 @@ def _build_translation_runtime(
         devices = []
         hardware = {}
         for thruster, source_row in zip(rcs_beliefs, rcs_rows, strict=True):
+            # A null per-jet override must not disable shared propellant accounting.
+            jet_isp_s = source_row.get("isp_s")
             device, model = rcs_thruster_device(
                 object_id,
                 thruster.thruster_id,
@@ -864,7 +886,7 @@ def _build_translation_runtime(
                 direction_body=thruster.force_direction_body,
                 max_thrust_n=thruster.max_thrust_n,
                 position_body_m=tuple(float(value) for value in source_row.get("position_body_m", (0.0, 0.0, 0.0))),
-                specific_impulse_s=source_row.get("isp_s", specific_impulse_s),
+                specific_impulse_s=specific_impulse_s if jet_isp_s is None else jet_isp_s,
             )
             devices.append(device)
             hardware[thruster.thruster_id] = model
@@ -995,14 +1017,8 @@ def build_game_flight_software_runtime(
     task_period_s = _task_period_s(mode, scenario_cfg)
     task_period_ns = max(1, int(round(task_period_s * 1.0e9)))
     knowledge = dict(getattr(agent_cfg, "knowledge", {}) or {})
-    sensor_period_s = float(knowledge.get("refresh_rate_s", task_period_s) or task_period_s)
-    sensor_period_ns = max(1, int(round(sensor_period_s * 1.0e9)))
+    sensor_period_ns, sensor_conditions = _sensor_schedule(knowledge, task_period_s)
     sensor_error = dict(knowledge.get("sensor_error", {}) or {})
-    sensor_conditions = (
-        KnowledgeConditionConfig.from_knowledge(knowledge, default_period_s=sensor_period_s)
-        if knowledge.get("conditions")
-        else None
-    )
     sensor_seed = int(sensor_error.get("seed", 0) or 0)
     translation_allocator = TranslationAllocatorConfig(
         object_id,
@@ -1081,7 +1097,7 @@ def build_game_flight_software_runtime(
         else None
     )
     stack_type = GamePilotReferenceFlightSoftwareStack
-    backend = str(game.get("backend", "python"))
+    backend = str(game.get("backend", "rust"))
     if backend != "python":
         from sim.flight_software.rust_game_stacks import game_stack_type
 

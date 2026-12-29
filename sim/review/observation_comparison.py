@@ -33,6 +33,34 @@ def _check_value(value):
         raise ValueError("Use named scalar treatment fields with units and component labels.")
 
 
+def iter_residual_observations(stream):
+    """Yield Cartesian observations from an already authorized text stream."""
+    reader = csv.DictReader(stream, strict=True)
+    try:
+        columns = reader.fieldnames or []
+        if not {"observation_id", "partition"} <= set(columns):
+            raise ValueError("Expected a Cartesian residual CSV with observation_id and partition.")
+        if len(columns) != len(set(columns)):
+            raise ValueError("Duplicate residual CSV column names.")
+        for row in reader:
+            if None in row or None in row.values():
+                raise ValueError(f"Residual CSV row ending on line {reader.line_num} has the wrong column count.")
+            uncertainty = {}
+            for key in ("position_sigma_km", "velocity_sigma_km_s"):
+                if row.get(key):
+                    try:
+                        value = float(row[key])
+                    except ValueError as exc:
+                        raise ValueError(f"{key} must be finite.") from exc
+                    if not math.isfinite(value):
+                        raise ValueError(f"{key} must be finite.")
+                    uncertainty[key] = value
+            yield {"observation_id": row["observation_id"], "partition": row["partition"],
+                   "uncertainty": uncertainty}
+    except csv.Error as exc:
+        raise ValueError(f"Invalid residual CSV: {exc}") from exc
+
+
 def _csv_rows(path, files):
     """OEL Cartesian residual files have one row per observation and unit-bearing sigma fields."""
     if not isinstance(files, list) or not files:
@@ -44,14 +72,7 @@ def _csv_rows(path, files):
         if relative.is_absolute() or not target.is_relative_to(path.parent.resolve()):
             raise ValueError("A residual CSV must be relative to its manifest directory.")
         with target.open(encoding="utf-8", newline="") as stream:
-            reader = csv.DictReader(stream)
-            if not {"observation_id", "partition"} <= set(reader.fieldnames or []):
-                raise ValueError("Expected a Cartesian residual CSV with observation_id and partition.")
-            for row in reader:
-                uncertainty = {key: float(row[key]) for key in ("position_sigma_km", "velocity_sigma_km_s")
-                               if row.get(key)}
-                rows.append({"observation_id": row["observation_id"], "partition": row["partition"],
-                             "uncertainty": uncertainty})
+            rows.extend(iter_residual_observations(stream))
     return rows
 
 

@@ -55,7 +55,10 @@ def _covariance(matrix):
         raise ValueError("Covariance must be positive semidefinite")
     # Factor in correlation coordinates so a small variance in one unit
     # cannot be lost to a much larger variance in a different unit.
-    factor = std[:, None] * u * np.sqrt(np.maximum(eig, 0))
+    # The unit divisor on a fixed axis only protects the normalization.
+    # Restore its zero scale so roundoff in null eigenvectors cannot
+    # introduce uncertainty in that element.
+    factor = np.sqrt(diag)[:, None] * u * np.sqrt(np.maximum(eig, 0))
     return p / 2 + p.T / 2, factor, int(np.count_nonzero(eig > 1e-12))
 
 
@@ -129,7 +132,7 @@ class OGPSensitivities:
 
     def transport(self, covariance: dict, minutes: float, other_minutes: float | None = None) -> dict:
         """Joint linear transport from a single shared source, including cross-time terms."""
-        from sim.rust_ogp_backend import RustOGPContext
+        from sim.rust_ogp_backend import RustOGPContext, _validate_ogp_minutes
 
         expected = dict(schema="oel.ogp.mean_covariance.v1", **self._basis())
         if not isinstance(covariance, dict) or set(covariance) != set(expected) | {"source_id", "matrix"}:
@@ -148,7 +151,9 @@ class OGPSensitivities:
         center = np.array(self._native.values[1:])
         deltas = [sign * d for d in offsets if d.any() for sign in (-1, 1)]
         trials = [replace(self._elements, **dict(zip(FIELDS, center + d))) for d in deltas]
-        times = [float(minutes)] if other_minutes is None else [float(minutes), float(other_minutes)]
+        offsets_min = [minutes] if other_minutes is None else [minutes, other_minutes]
+        _validate_ogp_minutes(offsets_min)
+        times = [float(t) for t in offsets_min]
         maps, errors = [], []
         ordinary = None
         for t in times:

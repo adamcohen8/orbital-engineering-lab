@@ -7,7 +7,7 @@ import json
 from dataclasses import dataclass, replace
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import numpy as np
 from scipy.io import loadmat
@@ -24,10 +24,14 @@ P837_R001_HIGH_FILENAME = "_ITU-R_P0837-8_R001_map.mat"
 
 
 def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
     with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
+        return _stream_sha256(stream)
+
+
+def _stream_sha256(stream: BinaryIO) -> str:
+    digest = hashlib.sha256()
+    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+        digest.update(chunk)
     return digest.hexdigest()
 
 
@@ -87,8 +91,14 @@ def resolve_p837_map_set(root: str | Path, *, high_resolution: bool = False) -> 
 
 
 @lru_cache(maxsize=4)
-def _load_maps(monthly_path: str, r001_path: str) -> tuple[dict[str, Any], dict[str, Any]]:
-    return loadmat(monthly_path), loadmat(r001_path)
+def _load_map(path: Path, expected_sha256: str) -> dict[str, Any]:
+    # Cache by resolved content identity. On a miss, verify the same open
+    # file that SciPy will decode, including the first use after resolution.
+    with path.open("rb") as stream:
+        if _stream_sha256(stream) != expected_sha256:
+            raise ValueError(f"P.837 map changed after resolution: {path.name}")
+        stream.seek(0)
+        return loadmat(stream)
 
 
 def _bilinear(longitude: np.ndarray, latitude: np.ndarray, values: np.ndarray, lon: float, lat: float) -> float:
@@ -136,7 +146,8 @@ def evaluate_itu_p837_8_rainfall_rate(
     if not probabilities or any(not np.isfinite(value) or value <= 0.0 or value > 100.0 for value in probabilities):
         raise ValueError("exceedance_percentage values must be finite within (0, 100].")
 
-    monthly_maps, r001_maps = _load_maps(str(maps.monthly_maps), str(maps.r001_map))
+    monthly_maps = _load_map(maps.monthly_maps, maps.monthly_maps_sha256)
+    r001_maps = _load_map(maps.r001_map, maps.r001_map_sha256)
     rain_amount = np.asarray(
         [
             _bilinear(
@@ -242,13 +253,15 @@ def apply_p837_rainfall_rate(
     *,
     exceedance_percentage: float = 0.01,
 ) -> AtmosphericProfile:
-    """Return a source-documented atmospheric profile using one P.837-8 rate."""
+    """Bind the P.618 reference rain rate separately from the requested loss percentile."""
 
     if not isinstance(atmosphere, AtmosphericProfile) or not isinstance(result, P837RainfallRateResult):
         raise ValueError("atmosphere and result must be typed Pro communications products.")
+    # P.618 scales attenuation from R0.01 even when reporting a different percentage.
+    reference_percentage = 0.01 if atmosphere.rain_model == "itu-r-p.618-14-declared-r0.01" else exceedance_percentage
     return replace(
         atmosphere,
-        rainfall_rate_mm_h=result.rate_at(exceedance_percentage),
+        rainfall_rate_mm_h=result.rate_at(reference_percentage),
         station_latitude_deg=result.latitude_deg,
         rain_exceedance_percentage=float(exceedance_percentage),
         provenance=SourceProvenance(

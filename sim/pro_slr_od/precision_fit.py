@@ -133,7 +133,7 @@ def _bind_noise_epochs(problem: Any, rows: Sequence[Mapping[str, Any]]) -> list[
     """
     with tempfile.TemporaryDirectory(prefix="oel-precision-slr-crd-") as temp:
         path = Path(temp) / "arc.crd"
-        path.write_text(problem.crd_text, encoding="utf-8")
+        path.write_bytes(problem.crd_text.encode("utf-8"))
         packet = parse_ilrs_crd_v2_normal_points(path)
     if packet["source_sha256"] != problem.crd_sha256:
         raise ValueError("SLR source changed while binding precision session epochs")
@@ -287,6 +287,8 @@ def prepare_precision_rows(
     ``center_of_mass_offsets_km`` is a source-bound one-way-equivalent path
     correction keyed by station code.  A caller may use a target table to
     produce these values, but this function never invents a missing table.
+    The optional source_sha256 identifies that table. Inline offsets without
+    a source are bound to their canonical mapping independently of the CRD.
     """
     config = options or PrecisionSlrFitOptions()
     eop = Path(eop_path).expanduser().resolve()
@@ -297,7 +299,6 @@ def prepare_precision_rows(
     if problem.object_id not in _TARGETS:
         raise ValueError("precision SLR supports LAGEOS-1, LAGEOS-2 and LARES-1")
     rows, omitted = pooled._observations(problem)
-    identity_sha = source_sha256 or problem.crd_sha256
     environment = {
         "ephemeris_mode": "de440" if de440_path else "analytic_enhanced",
         "jd_utc_start": float(rows[0]["time_jd_utc"]),
@@ -324,7 +325,8 @@ def prepare_precision_rows(
     if config.include_session_drift and hasattr(problem, "crd_text"):
         rows = _bind_noise_epochs(problem, rows)
     offsets = {} if center_of_mass_offsets_km is None else dict(center_of_mass_offsets_km)
-    for row, correction in zip(rows, _correction_dispositions(rows, source_sha256=identity_sha), strict=True):
+    offset_sha = source_sha256 or (_digest(offsets) if offsets else None)
+    for row, correction in zip(rows, _correction_dispositions(rows, source_sha256=problem.crd_sha256), strict=True):
         station = str(row["station_id"])
         if station in offsets:
             value = offsets[station]
@@ -333,15 +335,11 @@ def prepare_precision_rows(
             correction["center_of_mass"] = {
                 "status": "model",
                 "one_way_equivalent_km": float(value),
-                "source_sha256": identity_sha,
+                "source_sha256": offset_sha,
                 "model_version": "source_bound_center_of_mass.v1",
             }
-        if config.apply_station_tides or config.apply_pole_tide or station_loading is not None:
-            correction["station_eccentricity"] = {
-                "status": "applied",
-                "source_sha256": _sha(eop),
-                "disposition": "already_in_station_ecef_coordinate",
-            }
+        # Tides and loading displace the station. Preserve the separate
+        # monument-to-instrument tie and its provenance, if supplied.
         row["corrections"] = correction
         row["precision_fit_policy"] = {
             "station_tide_system": config.station_tide_system,

@@ -224,6 +224,30 @@ def test_ground_station_access_keeps_inclusive_equality_and_grazing_boundaries()
     assert classify(station, inside_target) == (False, "line_of_sight")
 
 
+@pytest.mark.parametrize("azimuth_deg", [21.0, 48.0])
+def test_elevation_mask_agrees_for_live_history_and_measurement(azimuth_deg: float) -> None:
+    station = GroundStationSection(
+        id="site", lat_deg=40.0, lon_deg=-105.0, min_elevation_deg=10.0,
+        measurements={"enabled": True},
+    )
+    az, el = np.deg2rad([azimuth_deg, station.min_elevation_deg])
+    enu = 2000.0 * np.array([np.sin(az) * np.cos(el), np.cos(az) * np.cos(el), np.sin(el)])
+    # With no absolute epoch, ECI and ECEF coincide at t=0.
+    position = geodetic_to_ecef_km(station.lat_deg, station.lon_deg, 0.0) + (
+        enu_to_ecef_rotation(station.lat_deg, station.lon_deg) @ enu
+    )
+    states = np.tile(np.r_[position, np.zeros(3)], (2, 1))
+    inputs = dict(ground_stations=[station], t_s=np.arange(2.0), truth_hist={"sat": states})
+    history, _ = evaluate_ground_station_access(**inputs)
+    live, _ = evaluate_ground_station_access(
+        ground_stations=[station], t_s=np.array([0.0]), truth_hist={"sat": states[:1]},
+    )
+    rows = evaluate_ground_station_measurements(**inputs)["site"]["targets"]["sat"]["measurements"]
+    visible = live["site"]["targets"]["sat"]["access"][0]
+    assert history["site"]["targets"]["sat"]["access"][0] == visible
+    assert any(row["time_s"] == 0.0 for row in rows) == visible
+
+
 def test_ground_station_access_geometry_applies_los_elevation_and_range() -> None:
     station = GroundStationSection(
         id="equator_prime",
@@ -267,6 +291,29 @@ def test_ground_station_access_geometry_applies_los_elevation_and_range() -> Non
     )
     assert range_hist["equator_prime"]["targets"]["sat"]["access"] == [False]
     assert range_hist["equator_prime"]["targets"]["sat"]["reason"] == ["range"]
+
+
+def test_access_metric_histories_keep_missing_samples_and_independent_extrema() -> None:
+    station = GroundStationSection(id="site", lat_deg=0.0, lon_deg=0.0)
+    # A finite position can overflow the range norm while its elevation is valid.
+    mixed = np.zeros((5, 3))
+    mixed[:, 0] = [1e155, np.nan, -np.inf, np.inf, 7000.0]
+    with np.errstate(over="ignore"):
+        histories, summaries = evaluate_ground_station_access(
+            ground_stations=[station], t_s=np.arange(5.0),
+            truth_hist={"mixed": mixed, "inactive": np.full_like(mixed, np.nan)},
+        )
+    targets = histories["site"]["targets"]
+    summary = summaries["site"]
+    ranges = targets["mixed"]["range_km"]
+    elevations = targets["mixed"]["elevation_deg"]
+    assert ranges[:4] == [None] * 4
+    assert elevations[:4] == [90.0, None, None, None]
+    assert type(ranges[-1]) is float and type(elevations[-1]) is float
+    assert summary["mixed"]["min_range_km"] == ranges[-1]
+    assert summary["mixed"]["max_elevation_deg"] == 90.0
+    assert targets["inactive"]["range_km"] == targets["inactive"]["elevation_deg"] == [None] * 5
+    assert summary["inactive"]["min_range_km"] is summary["inactive"]["max_elevation_deg"] is None
 
 
 def test_midlatitude_ground_station_los_uses_wgs84_ellipsoid() -> None:
@@ -331,6 +378,31 @@ def test_ground_station_elevation_retains_near_zenith_angle() -> None:
         "truth_elevation_deg"
     ]
     assert actual_measurement_elevation == pytest.approx(expected_elevation_deg, abs=1.0e-12)
+
+
+def test_ground_measurement_streams_distinguish_colons_in_station_and_object_ids() -> None:
+    from sim.ground_stations import _measurement_seed
+
+    # Preserve prior draws for unambiguous station IDs, including namespaced targets.
+    assert _measurement_seed(42, "station", "one") == 962928936
+    assert _measurement_seed(42, "station", "net:one") == 152926780
+    stations = [
+        GroundStationSection(
+            id=name, lat_deg=0.0, lon_deg=0.0,
+            measurements={"enabled": True, "seed": 42, "range_sigma_km": 1.0},
+        )
+        for name in ("station", "station:net")
+    ]
+    states = np.tile([7000.0, 0.0, 100.0, 0.0, 0.0, 0.0], (3, 1))
+    payload = evaluate_ground_station_measurements(
+        ground_stations=stations,
+        t_s=np.arange(3.0),
+        truth_hist={"one": states, "net:one": states},
+    )
+    first = payload["station"]["targets"]["net:one"]["measurements"]
+    second = payload["station:net"]["targets"]["one"]["measurements"]
+    assert len(first) == len(second) == 3
+    assert [row["range_km"] for row in first] != [row["range_km"] for row in second]
 
 
 def test_ground_station_measurements_emit_access_limited_sensor_rows() -> None:
@@ -446,6 +518,25 @@ def test_ground_station_access_reports_use_configured_utc_epoch() -> None:
             "max_elevation_deg": 40.0,
         }
     ]
+
+
+def test_access_windows_normalize_custom_metrics_before_extracting_spans() -> None:
+    class IterableOnlyList(list):
+        def __getitem__(self, index):
+            raise AssertionError("custom metric lists must be materialized before slicing")
+
+    inputs = dict(t_s=np.arange(4.0), jd_utc_start=datetime_to_julian_date(DEFAULT_ACCESS_REPORT_EPOCH_UTC))
+    payload = {
+        "access": [True, False, True, True],
+        "range_km": [1000.0, 10.0, 900.0],
+        "elevation_deg": [40.0, 75.0, None, 23.0],
+    }
+    expected = extract_access_windows(**inputs, target_payload=payload)
+    assert [(w["min_range_km"], w["max_elevation_deg"]) for w in expected] == [(1000.0, 40.0), (900.0, 23.0)]
+    custom = dict(payload, range_km=IterableOnlyList(payload["range_km"]), elevation_deg=iter(payload["elevation_deg"]))
+    assert extract_access_windows(**inputs, target_payload=custom) == expected
+    with pytest.raises(TypeError):
+        extract_access_windows(**inputs, target_payload={"access": [False], "range_km": 1.0})
 
 
 def test_ground_station_access_report_views_support_both_orientations() -> None:

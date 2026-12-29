@@ -7,7 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from sim.data_io.common import digest, read_bytes
-from sim.data_io.time import parse_time
+from sim.data_io.time import format_time, parse_time
 from sim.data_io.tracking import parse_tracking
 from sim.estimation.radiometric import CONTRACT, validate_radio
 from sim.frame_time import TimeScale, epoch_julian_date, tai_minus_utc
@@ -20,7 +20,7 @@ def radio_tdm_rows(
     """Return sealed rows and one source receipt. Count sigma is in converted Hz."""
     file = Path(path).absolute()
     raw = read_bytes(file)
-    doc = parse_tracking(raw.decode("utf-8-sig"))
+    doc = parse_tracking(raw.decode("utf-8-sig"), integer_count_segment=segment_index)
     if type(segment_index) is not int or not 0 <= segment_index < len(doc.segments):
         raise ValueError("Select exactly one TDM radio segment")
     seg = doc.segments[segment_index]
@@ -28,8 +28,12 @@ def radio_tdm_rows(
     receipt = dict(path=str(file), sha256=digest(raw), bytes=len(raw), role="radio_tdm")
     base = parse_time(epoch_utc, "UTC")
 
-    def timestamp(text):
-        return datetime.fromisoformat(text.removesuffix("Z"))
+    def timestamp(epoch):
+        # Normalize CCSDS ordinal dates before doing exact microsecond
+        # subtraction in one UTC leap interval.
+        return datetime.fromisoformat(format_time(epoch, "UTC"))
+
+    origin = timestamp(base)
 
     rx, tx = link["receiver"], link["uplink"]
     participants = ([tx["id"]] if tx else []) + [target, rx["id"]]
@@ -68,7 +72,8 @@ def radio_tdm_rows(
         ep = parse_time(record["epoch"], "UTC")
         if tai_minus_utc(base) != tai_minus_utc(ep):
             raise ValueError("Split TDM radio passes at UTC leap boundaries")
-        t = (timestamp(record["epoch"]) - timestamp(epoch_utc)).total_seconds()
+        instant = timestamp(ep)
+        t = (instant - origin).total_seconds()
         if t < 0 and not (i == 0 and kinds == {"DOPPLER_COUNT"}):
             raise ValueError("Radio data precede problem origin")
         row = dict(
@@ -107,7 +112,7 @@ def radio_tdm_rows(
             if i == 0:
                 continue
             previous = records[i - 1]
-            dt = (timestamp(record["epoch"]) - timestamp(previous["epoch"])).total_seconds()
+            dt = (instant - timestamp(parse_time(previous["epoch"], "UTC"))).total_seconds()
             scale, bias = float(meta["DOPPLER_COUNT_SCALE"]), float(meta["DOPPLER_COUNT_BIAS"])
             if not 0 < abs(scale) < float("inf") or count < previous["value"] or dt <= 0:
                 raise ValueError("Invalid count scale, rollover or interval")

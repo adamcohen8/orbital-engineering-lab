@@ -9,15 +9,17 @@ import sys
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Mapping, Sequence
 
 import numpy as np
 
+from sim.data_io.common import join_kvn_lines
 from sim.data_io.common import read_bytes as read_bounded_bytes
 from sim.data_io.contracts import DataIOError
 from sim.data_io.time import require_continuous_review_utc_span
 from sim.dynamics.orbit.eop import EopSeries, load_iers_eop
 from sim.dynamics.orbit.epoch import julian_date_to_datetime
+from sim.estimation.covariance import validate_covariance
 from sim.frame_time import (
     FrameTimeError,
     FrameTransformContext,
@@ -154,6 +156,15 @@ class OemSegment:
     comments: tuple[str, ...] = ()
     covariances: tuple[OemCovariance, ...] = ()
 
+    @property
+    def has_interpolation_padding(self) -> bool:
+        """CCSDS 502.0-B-3 table 5-3 allows fictitious nodes outside the usable span."""
+        start = _parse_optional_epoch(self.metadata.usable_start_time, label="USEABLE_START_TIME")
+        stop = _parse_optional_epoch(self.metadata.usable_stop_time, label="USEABLE_STOP_TIME")
+        return (start is not None and _parse_epoch(self.states[0].epoch, label="state epoch") < start) or (
+            stop is not None and _parse_epoch(self.states[-1].epoch, label="state epoch") > stop
+        )
+
 
 @dataclass(frozen=True)
 class OemMessage:
@@ -169,6 +180,9 @@ def parse_oem_kvn(text: str, *, source_sha256: str | None = None) -> OemMessage:
         raise CcsdsOemError("OEM input must be Unicode text.")
     if "\x00" in text:
         raise CcsdsOemError("OEM input contains a NUL byte.")
+    # Other splitlines() separators can turn part of a COMMENT into a state.
+    if re.search(r"[\v\f\x1c-\x1e\x85\u2028\u2029]", text):
+        raise CcsdsOemError("OEM records require CR or LF line breaks.")
     lines = text.splitlines()
     if len(lines) > MAX_OEM_LINES:
         raise CcsdsOemError(f"OEM input exceeds the {MAX_OEM_LINES} line limit.")
@@ -399,8 +413,15 @@ def validate_oem(message: OemMessage) -> None:
     time_systems = {segment.metadata.time_system.upper() for segment in message.segments}
     if len(time_systems) != 1:
         raise CcsdsOemError("TIME_SYSTEM must remain fixed within an OEM.")
+    previous_stop = None
     for segment in message.segments:
-        _validate_segment(segment)
+        if segment.metadata.object_id != message.segments[0].metadata.object_id:
+            raise CcsdsOemError("OBJECT_ID must remain fixed within an OEM.")
+        usable_start, usable_stop = _validate_segment(segment)
+        # §5.2.4.4 permits overlapping padding and a shared usable endpoint.
+        if previous_stop is not None and usable_start < previous_stop:
+            raise CcsdsOemError("OEM usable spans must be ordered and must not overlap except at a shared endpoint.")
+        previous_stop = usable_stop
 
 
 def oel_profile_issues(message: OemMessage) -> list[dict[str, str]]:
@@ -419,9 +440,32 @@ def oel_profile_issues(message: OemMessage) -> list[dict[str, str]]:
             issues.append(
                 _issue(index, "time_system", f"OEL import requires TIME_SYSTEM {_OEL_PROFILE_TIME_SYSTEM}.")
             )
+        elif segment.states:
+            # Validated states are ordered. Both endpoints must fit the UTC
+            # coverage used by mission import, even for a future prediction.
+            for state_index in (0, len(segment.states) - 1):
+                try:
+                    parse_epoch(segment.states[state_index].epoch, TimeScale.UTC)
+                except FrameTimeError as exc:
+                    issues.append(
+                        {
+                            "path": f"segments[{index}].states[{state_index}].epoch",
+                            "code": "unsupported_utc_epoch",
+                            "message": f"State epoch is outside the bounded UTC frame-time contract. {exc}",
+                        }
+                    )
+                    break
         if metadata.ref_frame_epoch is not None:
             issues.append(
                 _issue(index, "ref_frame_epoch", "OEL EME2000 import does not accept REF_FRAME_EPOCH.")
+            )
+        if segment.has_interpolation_padding:
+            issues.append(
+                {
+                    "path": f"segments[{index}].metadata",
+                    "code": "interpolation_padding",
+                    "message": "OEM interpolation padding cannot seed mission samples. Supply an unpadded arc.",
+                }
             )
         for covariance_index, covariance in enumerate(segment.covariances):
             covariance_frame = str(covariance.ref_frame or metadata.ref_frame).upper()
@@ -444,8 +488,15 @@ def oel_profile_issues(message: OemMessage) -> list[dict[str, str]]:
     return issues
 
 
+def _validated_oem(message_or_path: OemMessage | str | Path) -> OemMessage:
+    if isinstance(message_or_path, OemMessage):
+        validate_oem(message_or_path)
+        return message_or_path
+    return read_oem_kvn(message_or_path)
+
+
 def inspect_oem(message_or_path: OemMessage | str | Path) -> dict[str, Any]:
-    message = read_oem_kvn(message_or_path) if not isinstance(message_or_path, OemMessage) else message_or_path
+    message = _validated_oem(message_or_path)
     profile_issues = oel_profile_issues(message)
     state_count = sum(len(segment.states) for segment in message.segments)
     covariance_count = sum(len(segment.covariances) for segment in message.segments)
@@ -471,6 +522,8 @@ def inspect_oem(message_or_path: OemMessage | str | Path) -> dict[str, Any]:
                 "time_system": segment.metadata.time_system,
                 "start_time": segment.metadata.start_time,
                 "stop_time": segment.metadata.stop_time,
+                "usable_start_time": segment.metadata.usable_start_time,
+                "usable_stop_time": segment.metadata.usable_stop_time,
                 "state_count": len(segment.states),
                 "covariance_count": len(segment.covariances),
                 "covariance_ref_frames": sorted(
@@ -537,7 +590,10 @@ def serialize_oem_kvn(message: OemMessage) -> str:
                 for row_index, row in enumerate(covariance.matrix):
                     lines.append(" ".join(_format_float(value) for value in row[: row_index + 1]))
             lines.append("COVARIANCE_STOP")
-    return "\n".join(lines) + "\n"
+    try:
+        return join_kvn_lines(lines)
+    except DataIOError as exc:
+        raise CcsdsOemError(str(exc)) from exc
 
 
 def write_oem_kvn(message: OemMessage, path: str | Path, *, overwrite: bool = False) -> Path:
@@ -560,7 +616,7 @@ def convert_oem(
 ) -> OemMessage:
     """Explicitly convert Earth-centered OEM states/covariances without executing a scenario."""
 
-    message = read_oem_kvn(message_or_path) if not isinstance(message_or_path, OemMessage) else message_or_path
+    message = _validated_oem(message_or_path)
     target = normalize_canonical_frame(target_frame)
     target_scale = TimeScale(str(target_time_system).upper())
     converted_segments: list[OemSegment] = []
@@ -568,6 +624,10 @@ def convert_oem(
         metadata = segment.metadata
         if metadata.center_name.upper() != "EARTH":
             raise CcsdsOemError(f"segment {segment_index}: explicit OEM conversion supports CENTER_NAME EARTH only.")
+        if metadata.ref_frame_epoch is not None:
+            raise CcsdsOemError(
+                f"segment {segment_index}: explicit OEM conversion does not support REF_FRAME_EPOCH."
+            )
         source = normalize_canonical_frame(metadata.ref_frame)
         source_scale = _frame_time_scale(metadata.time_system)
         frame_changes = source is not target
@@ -775,8 +835,8 @@ def compare_oem(
     covariance_absolute_tolerance: float = 1.0e-18,
     covariance_relative_tolerance: float = 1.0e-12,
 ) -> dict[str, Any]:
-    lhs = read_oem_kvn(left) if not isinstance(left, OemMessage) else left
-    rhs = read_oem_kvn(right) if not isinstance(right, OemMessage) else right
+    lhs = _validated_oem(left)
+    rhs = _validated_oem(right)
     position_tolerance = _nonnegative_finite(position_tolerance_km, "position_tolerance_km")
     velocity_tolerance = _nonnegative_finite(velocity_tolerance_km_s, "velocity_tolerance_km_s")
     acceleration_tolerance = _nonnegative_finite(
@@ -918,7 +978,7 @@ def compare_oem(
 
 
 def oem_to_mission_input_packet(message_or_path: OemMessage | str | Path) -> MissionInputPacket:
-    message = read_oem_kvn(message_or_path) if not isinstance(message_or_path, OemMessage) else message_or_path
+    message = _validated_oem(message_or_path)
     issues = oel_profile_issues(message)
     if issues:
         detail = "; ".join(f"{item['path']}: {item['message']}" for item in issues)
@@ -1552,7 +1612,7 @@ def _metadata_from_values(values: Mapping[str, str], comments: Sequence[str]) ->
     )
 
 
-def _validate_segment(segment: OemSegment) -> None:
+def _validate_segment(segment: OemSegment) -> tuple[datetime, datetime]:
     metadata = segment.metadata
     for label, value in (
         ("OBJECT_NAME", metadata.object_name),
@@ -1589,6 +1649,10 @@ def _validate_segment(segment: OemSegment) -> None:
         raise CcsdsOemError("OEM state epochs must be strictly increasing within a segment.")
     if state_epochs[0] < start or state_epochs[-1] > stop:
         raise CcsdsOemError("OEM state epochs must remain inside START_TIME and STOP_TIME.")
+    if usable_start is not None and not state_epochs[0] <= usable_start <= state_epochs[-1]:
+        raise CcsdsOemError("USEABLE_START_TIME must lie within the ephemeris state span.")
+    if usable_stop is not None and not state_epochs[0] <= usable_stop <= state_epochs[-1]:
+        raise CcsdsOemError("USEABLE_STOP_TIME must lie within the ephemeris state span.")
     covariance_epochs = [_parse_epoch(covariance.epoch, label="covariance EPOCH") for covariance in segment.covariances]
     if any(later <= earlier for earlier, later in zip(covariance_epochs, covariance_epochs[1:])):
         raise CcsdsOemError("OEM covariance epochs must be strictly increasing within a segment.")
@@ -1601,13 +1665,20 @@ def _validate_segment(segment: OemSegment) -> None:
     if len(acceleration_flags) != 1:
         raise CcsdsOemError("Acceleration components must be present on every state row or none.")
     for state in segment.states:
-        values: Iterable[float] = (*state.position_km, *state.velocity_km_s)
+        # Check each vector before flattening. A six-value row can still
+        # shift a velocity component into position if the split is wrong.
+        vectors = (state.position_km, state.velocity_km_s)
         if state.acceleration_km_s2 is not None:
-            values = (*values, *state.acceleration_km_s2)
-        if not all(math.isfinite(float(value)) for value in values):
-            raise CcsdsOemError("OEM state values must be finite.")
+            vectors = (*vectors, state.acceleration_km_s2)
+        try:
+            valid = all(len(vector) == 3 and all(math.isfinite(v) for v in vector) for vector in vectors)
+        except (TypeError, ValueError, OverflowError):
+            valid = False
+        if not valid:
+            raise CcsdsOemError("OEM state vectors must each contain three finite values.")
     for covariance in segment.covariances:
         _validate_covariance(covariance)
+    return usable_start or state_epochs[0], usable_stop or state_epochs[-1]
 
 
 def _validate_covariance(covariance: OemCovariance) -> None:
@@ -1629,6 +1700,12 @@ def _validate_covariance(covariance: OemCovariance) -> None:
         raise CcsdsOemError("OEM covariance diagonal variances must be non-negative.")
     if float(np.min(np.linalg.eigvalsh(symmetric))) < -tolerance:
         raise CcsdsOemError("OEM covariance must be positive semidefinite within the v0.2 tolerance.")
+    # A large position variance can mask an impossible velocity correlation
+    # under the native-unit tolerance. Also check the normalized matrix.
+    try:
+        validate_covariance(matrix, 6, name="OEM covariance")
+    except (ValueError, np.linalg.LinAlgError) as exc:
+        raise CcsdsOemError(str(exc)) from exc
 
 
 def _parse_assignment(line: str, *, line_number: int) -> tuple[str, str]:
@@ -1778,7 +1855,8 @@ def _fraction_to_microseconds(value: str | None) -> int:
 
 def _epoch_key(value: str) -> int:
     epoch = _parse_epoch(value, label="epoch")
-    return int(round(epoch.timestamp() * 1_000_000.0))
+    # Float timestamps lose microseconds for distant exchange epochs.
+    return (epoch - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1)
 
 
 def _format_utc_epoch(value: datetime) -> str:

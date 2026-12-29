@@ -414,6 +414,14 @@ class ApprovalGrantStore:
         grant.validate_resource_metrics(metrics)
 
 
+def _grant_id_revoked(store: ApprovalGrantStore, grant_id: str) -> bool:
+    """Consult current revocations without copying the set for every readiness check."""
+    if type(store) is ApprovalGrantStore:
+        return grant_id in store._revoked_ids
+    # Custom stores may supply their own revocation policy through the property.
+    return grant_id in store.revoked_ids
+
+
 def canonical_request_digest(tool_id: str, arguments: Mapping[str, Any]) -> str:
     """Hash exact request data while excluding mutable authorization metadata."""
 

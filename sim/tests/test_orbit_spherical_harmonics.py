@@ -381,6 +381,41 @@ class TestOrbitSphericalHarmonics(unittest.TestCase):
         self.assertNotIn(j3_plugin, propagator.plugins)
         self.assertNotIn(j4_plugin, propagator.plugins)
 
+    def test_file_gravity_inherits_scenario_rotation_unless_overridden(self):
+        from sim.dynamics.orbit.frames import FrameContext
+        from sim.single_run import _apply_frame_context_to_environment
+
+        state = np.array([7000., 200., 300., 0., 7.5, 1.])
+        ctx = OrbitContext(EARTH_MU_KM3_S2, 200.)
+        epoch = 2460400.5
+        coefficient = -4.841693259705e-4
+        with tempfile.TemporaryDirectory() as td:
+            eop = Path(td) / "eop.txt"
+            self._write_minimal_eop(eop)
+            for orientation in (dict(dat_s=37., xp_arcsec=0.1, yp_arcsec=0.2, dut1_s=0.3), dict(eop_path=str(eop))):
+                frame = FrameContext(model="iau76_80_eop", jd_utc_start=epoch, **orientation)
+
+                def evaluate(frame=frame, **selection):
+                    orbit = {"spherical_harmonics": dict(
+                        enabled=True, degree=2, order=0, reference_radius_km=6378.1363, **selection,
+                    )}
+                    env = configure_spherical_harmonics_env({"jd_utc_start": epoch}, orbit)
+                    env = _apply_frame_context_to_environment(env, frame_context=frame, orbit_cfg=orbit)
+                    return spherical_harmonics_plugin(0., state, env, ctx)
+
+                terms = [dict(n=2, m=0, c_nm=coefficient, normalized=True)]
+                expected = evaluate(terms=terms)
+                simple = evaluate(terms=terms, frame_model="simple")
+                self.assertGreater(np.linalg.norm(simple - expected), 1.e-8)
+                for source in ("icgem", "egm96", "hpop_ggm03"):
+                    with self.subTest(source=source, table="eop_path" in orientation):
+                        path = Path(td) / (source + ".txt")
+                        prefix = "" if source == "hpop_ggm03" else "gfc "
+                        path.write_text(f"{prefix}2 0 {coefficient} 0\n", encoding="utf-8")
+                        model = dict(source=source, coeff_path=str(path), allow_download=False)
+                        np.testing.assert_array_equal(evaluate(**model), expected)
+                        np.testing.assert_array_equal(evaluate(**model, frame_model="simple"), simple)
+
     def test_inline_terms_infer_degree_and_order(self):
         cfg = scenario_config_from_dict(
             {
@@ -412,6 +447,30 @@ class TestOrbitSphericalHarmonics(unittest.TestCase):
         self.assertEqual(sh["degree"], 4)
         self.assertEqual(sh["order"], 2)
         self.assertEqual([(term.n, term.m) for term in env["spherical_harmonics_terms"]], [(2, 0), (4, 2)])
+
+    def test_inline_normalization_default_and_term_overrides(self):
+        coefficient = -4.841693259705e-04
+
+        def field(terms, **options):
+            sh = dict(enabled=True, terms=terms, **options)
+            cfg = scenario_config_from_dict({
+                "simulator": {"duration_s": 1.0, "dt_s": 1.0, "dynamics": {"orbit": {"spherical_harmonics": sh}}}
+            })
+            return configure_spherical_harmonics_env({}, cfg.simulator.dynamics["orbit"])
+
+        zonal = dict(n=2, m=0, c_nm=coefficient)
+        expected = field([dict(zonal, normalized=True)])
+        inherited = field([zonal], normalized=True)
+        state = np.array([7000., 0., 0., 0., 7.5, 1.])
+        ctx = OrbitContext(EARTH_MU_KM3_S2, 200.)
+        np.testing.assert_array_equal(
+            spherical_harmonics_plugin(0., state, inherited, ctx),
+            spherical_harmonics_plugin(0., state, expected, ctx),
+        )
+        self.assertTrue(inherited["_compiled_spherical_harmonics_terms"].all_normalized)
+        self.assertFalse(field([zonal])["_compiled_spherical_harmonics_terms"].all_normalized)
+        mixed = field([zonal, dict(n=3, m=0, c_nm=2.5e-6, normalized=False)], normalized=True)
+        self.assertEqual([t.normalized for t in mixed["spherical_harmonics_terms"]], [True, False])
 
     def test_inline_terms_require_an_explicit_finite_coefficient(self):
         base = {
@@ -546,6 +605,32 @@ class TestOrbitSphericalHarmonics(unittest.TestCase):
 
         self.assertGreater(float(np.linalg.norm(acceleration)), 0.0)
 
+    def test_explicit_egm96_binds_coefficients_and_constants_from_one_file_version(self):
+        state = np.array([7000., 0., 0., 0., 7.5, 0.])
+        ctx = OrbitContext(EARTH_MU_KM3_S2, 100.)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.gfc"
+            options = dict(enabled=True, degree=2, order=0, coeff_path=str(path), allow_download=False)
+
+            def configure(source):
+                return configure_spherical_harmonics_env({}, {"spherical_harmonics": dict(options, source=source)})
+
+            def evaluate(env):
+                return spherical_harmonics_plugin(0., state, dict(env), ctx)
+
+            path.write_text("radius 6378136.3\nearth_gravity_constant 3.986004415e14\n"
+                            "norm fully_normalized\ngfc 2 0 -4.84e-4 0\n", encoding="utf-8")
+            original = configure("egm96")
+            expected = evaluate(configure("icgem"))
+            path.write_text("radius 6478136.3\nearth_gravity_constant 4.01e14\n"
+                            "norm fully_normalized\ngfc 2 0 -4.83e-4 0\n", encoding="utf-8")
+            # A new worker should see the same field as its parent even if
+            # the file is replaced between configuration and first evaluation.
+            np.testing.assert_array_equal(evaluate(original), expected)
+            replacement = evaluate(configure("egm96"))
+            np.testing.assert_array_equal(replacement, evaluate(configure("icgem")))
+            self.assertFalse(np.array_equal(replacement, expected))
+
     def test_file_backed_field_requires_explicit_degree(self):
         with self.assertRaisesRegex(ValueError, "File-backed.*requires degree >= 2"):
             scenario_config_from_dict(
@@ -652,6 +737,19 @@ class TestOrbitSphericalHarmonics(unittest.TestCase):
         self.assertEqual(env["spherical_harmonics_reference_radius_km"], 6378.0)
         self.assertEqual(env["spherical_harmonics_mu_km3_s2"], 398600.4415)
 
+    def test_icgem_preserves_signed_zero_and_subnormals_within_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "model.gfc"
+            path.write_text(
+                "norm unnormalized\ngfc 160 158 1D-339 0\ngfc 159 159 0 1e-339\n"
+                "gfc 158 158 -0.00D-339 5d-324\n",
+                encoding="utf-8",
+            )
+            term, = load_icgem_gfc_terms(path, max_degree=159, max_order=158)
+        self.assertTrue(np.signbit(term.c_nm))
+        self.assertEqual(term.c_nm, 0.0)
+        self.assertEqual(term.s_nm, 5e-324)
+
     def test_load_icgem_gfc_terms_normalized_flag(self):
         gfc_txt = "\n".join(
             [
@@ -684,6 +782,36 @@ class TestOrbitSphericalHarmonics(unittest.TestCase):
                 SphericalHarmonicTerm(3, 1, -0.5, 0.25),
             ])
             self.assertTrue(np.signbit(terms[0].s_nm))
+
+    def test_configured_ggm03_rejects_malformed_retained_coefficients(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "GGM03C.txt"
+            for normalized in (False, True):
+                sh = dict(enabled=True, degree=2, source="ggm03", coeff_path=str(path), normalized=normalized)
+                for row in (b"2 0", b"2 0 -4.8e-4", b"2 0 bad 0", b"2 0 -4.8e-4 bad", b"2 0 -4.\xff8e-4 0"):
+                    with self.subTest(normalized=normalized, row=row):
+                        path.write_bytes(b"header\n" + row + b"\n2 2 2.4e-6 -1.4e-6\n")
+                        with self.assertRaisesRegex(ValueError, r"GGM03 coefficient .*\(2, 0\).*GGM03C.txt:2"):
+                            configure_spherical_harmonics_env({}, {"spherical_harmonics": sh})
+
+    def test_configured_ggm03_ignores_malformed_coefficients_outside_selection(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "GGM03C.txt"
+            path.write_text("header\n3 0 bad 0\n2 2\n2 0 -4.8e-4 0\n", encoding="utf-8")
+            sh = dict(enabled=True, degree=2, order=0, source="ggm03", coeff_path=str(path))
+            env = configure_spherical_harmonics_env({}, {"spherical_harmonics": sh})
+            self.assertEqual(env["spherical_harmonics_terms"], [SphericalHarmonicTerm(2, 0, -4.8e-4, normalized=True)])
+
+    def test_configured_ggm03_rejects_duplicate_coefficients_for_both_conventions(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "GGM03C.txt"
+            path.write_text("2 0 -4.8e-4 0\n2 0 -2.4e-4 0\n", encoding="utf-8")
+            for normalized in (False, True):
+                with self.subTest(normalized=normalized):
+                    sh = dict(enabled=True, degree=2, order=0, source="ggm03",
+                              coeff_path=str(path), normalized=normalized)
+                    with self.assertRaisesRegex(ValueError, "Duplicate spherical harmonic coefficient"):
+                        configure_spherical_harmonics_env({}, {"spherical_harmonics": sh})
 
     def test_configure_env_loads_hpop_terms_and_radius_from_explicit_path(self):
         with tempfile.TemporaryDirectory() as td:

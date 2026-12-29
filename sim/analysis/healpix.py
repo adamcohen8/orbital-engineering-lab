@@ -289,13 +289,16 @@ def healpix_nested_cell_indices(
     shape = beta.shape
     beta_flat = np.clip(beta, -_HALF_PI, _HALF_PI).reshape(-1)
     z = np.sin(beta_flat)
-    za = np.abs(z)
     tt = (np.mod(phi, 2.0 * np.pi) / _HALF_PI).reshape(-1)
     face = np.empty(z.shape, dtype=np.int64)
     ix = np.empty(z.shape, dtype=np.int64)
     iy = np.empty(z.shape, dtype=np.int64)
 
-    equatorial = za <= (2.0 / 3.0)
+    # Include the junction in the caps, as in Astropy HEALPix xyztohp.
+    # The belt's jp tie rule can skip a face at a junction vertex and
+    # even produce face -1 at the prime meridian.
+    boundary = np.arcsin(2.0 / 3.0)
+    equatorial = np.abs(beta_flat) < boundary
     if np.any(equatorial):
         z_eq = z[equatorial]
         tt_eq = tt[equatorial]
@@ -305,6 +308,12 @@ def healpix_nested_cell_indices(
         # on platform-specific transcendental rounding at cardinal meridians.
         jp = np.floor(np.nextafter(jp_boundary, -np.inf)).astype(np.int64)
         jm = np.floor(nside * (0.5 + tt_eq + 0.75 * z_eq)).astype(np.int64)
+        # Just inside the northern boundary, rounding both edges to
+        # integers can also skip a face. The belt then ends in the
+        # northernmost cell of the intervening equatorial face.
+        skipped = (jm >> order_int) > (jp >> order_int) + 1
+        jp += skipped
+        jm -= skipped
         ifp = jp >> order_int
         ifm = jm >> order_int
         face_eq = np.where(
@@ -326,13 +335,17 @@ def healpix_nested_cell_indices(
         # order.  Express the same radial coordinate through the conditioned
         # half-angle identity instead.
         polar_half_sine = np.sin(0.5 * (_HALF_PI - np.abs(beta_pol)))
-        radial = nside * np.sqrt(6.0) * polar_half_sine
+        # At either junction the face coordinates are exactly
+        # (tp, 1-tp) * nside before flooring. Avoid rounding the
+        # radius below nside or reflecting an already floored tie.
+        junction = np.abs(beta_pol) == boundary
+        radial = np.where(junction, nside, nside * np.sqrt(6.0) * polar_half_sine)
         jp = np.minimum(nside - 1, np.floor(tp * radial).astype(np.int64))
         jm = np.minimum(nside - 1, np.floor((1.0 - tp) * radial).astype(np.int64))
         north = beta_pol >= 0.0
         face[polar] = np.where(north, ntt, ntt + 8)
-        ix[polar] = np.where(north, nside - jm - 1, jp)
-        iy[polar] = np.where(north, nside - jp - 1, jm)
+        ix[polar] = np.where(north & ~junction, nside - jm - 1, jp)
+        iy[polar] = np.where(north & ~junction, nside - jp - 1, jm)
 
     intra_face = np.zeros(z.shape, dtype=np.int64)
     for bit in range(order_int):

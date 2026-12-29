@@ -151,6 +151,19 @@ def test_tdm_adapter_matches_public_tracking_solver_evidence(tmp_path: Path) -> 
     assert result["direct_evidence"]["input"]["measurement_semantics"] == "reduced_geometric"
 
 
+def test_optical_receipt_without_a_solution_requires_review(tmp_path: Path) -> None:
+    source = (ROOT / "examples/tracking_od/synthetic_optical_holdout.json").resolve()
+    result = od_batch.run(
+        "optical_batch",
+        {"fit_observation_count": 4, "solver": {"max_refinement_nfev": 1}},
+        {"optical": source},
+        tmp_path / "out",
+    )
+    assert result["direct_evidence"]["iod_status"] == "insufficiently_constrained"
+    assert result["holdout"]["status"] == "not_evaluated"
+    assert result["evidence_status"] == "review_required"
+
+
 def test_optical_adapter_returns_fit_holdout_and_local_covariance(tmp_path: Path) -> None:
     source = (ROOT / "examples/tracking_od/synthetic_optical_holdout.json").resolve()
     result = od_batch.run(
@@ -168,6 +181,28 @@ def test_optical_adapter_returns_fit_holdout_and_local_covariance(tmp_path: Path
     assert result["holdout"]["metrics"]["count"] == 2
     assert result["covariance"] is not None
     assert result["observations"][4]["partition"] == "holdout"
+
+
+def test_optical_fit_only_respects_solver_settings(tmp_path: Path) -> None:
+    source = (ROOT / "examples/tracking_od/synthetic_optical_holdout.json").resolve()
+    sources = {"optical": source}
+    settings = {
+        "fit_only": True,
+        "solver": {"max_hypotheses_to_refine": 1, "max_refinement_nfev": 1, "ambiguity_score_delta": 0.1},
+    }
+    assert od_batch.resolve_settings("optical_batch", settings, sources)["fit_observation_count"] == 6
+    direct = od_batch.run("optical_batch", settings, sources, tmp_path / "out")["direct_evidence"]
+    assert direct["refinement_limit"] == 1
+    assert direct["ambiguity_policy"]["score_delta"] == 0.1
+    assert direct["observation_partition"]["fit_count"] == 6
+    assert [h["refinement"]["nfev"] for h in direct["hypotheses"]] == [1]
+
+
+@pytest.mark.parametrize("settings", [{"fit_only": "false"}, {"ambiguity_score_delta": -0.1}])
+def test_optical_receipt_rejects_invalid_selection_settings(settings) -> None:
+    source = (ROOT / "examples/tracking_od/synthetic_optical_holdout.json").resolve()
+    with pytest.raises(ValueError, match="fit_only|ambiguity_score_delta"):
+        od_batch.validate("optical_batch", settings, {"optical": source})
 
 
 def test_ogp_validation_rejects_mixed_frames(tmp_path: Path) -> None:

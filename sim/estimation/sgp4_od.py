@@ -5,7 +5,7 @@ import math
 from collections import OrderedDict
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 import numpy as np
 
@@ -674,6 +674,12 @@ def _near_earth_bounds(template: TLEElements) -> tuple[float, float]:
     return min(float(template.mean_motion_rev_per_day), float(threshold)), 18.0
 
 
+def _periodic_angle(name: str, seed: float) -> EstimatedParameter:
+    # Keep the optimizer continuous across the 0/360 degree boundary. The element
+    # conversion wraps the fitted value when building the propagation input.
+    return EstimatedParameter(name, seed, scale=1.0, lower=seed - 360.0, upper=seed + 360.0)
+
+
 def _sgp4_mean_element_parameters(
     seed_vector: np.ndarray,
     *,
@@ -685,10 +691,10 @@ def _sgp4_mean_element_parameters(
     return ParameterSet(
         [
             EstimatedParameter("inclination_deg", seed_vector[0], scale=1.0, lower=0.0, upper=180.0),
-            EstimatedParameter("raan_deg", seed_vector[1], scale=1.0, lower=0.0, upper=360.0),
+            _periodic_angle("raan_deg", seed_vector[1]),
             EstimatedParameter("eccentricity", seed_vector[2], scale=0.01, lower=1.0e-7, upper=0.999),
-            EstimatedParameter("argp_deg", seed_vector[3], scale=1.0, lower=0.0, upper=360.0),
-            EstimatedParameter("mean_anomaly_deg", seed_vector[4], scale=1.0, lower=0.0, upper=360.0),
+            _periodic_angle("argp_deg", seed_vector[3]),
+            _periodic_angle("mean_anomaly_deg", seed_vector[4]),
             EstimatedParameter(
                 "mean_motion_rev_per_day",
                 seed_vector[5],
@@ -934,6 +940,8 @@ def _sgp4_pv_residual_records(
             field_name=f"SGP4 observation {observation_index} covariance",
         )
         for component_index, (component, observed_values, errors, sigma, axis) in enumerate(components):
+            if covariance_blocks is not None:
+                sigma = math.sqrt(covariance[component_index, component_index])
             observed = float(observed_values[observation_index, axis])
             residual = float(errors[observation_index, axis])
             records.append(
@@ -990,8 +998,8 @@ def _sgp4_sensor_residual_vector(
         return np.zeros(0, dtype=float)
     epoch_jd_utc = float(rows[0]["time_jd_utc"]) - float(rows[0]["time_s"]) / 86400.0
     chunks: list[np.ndarray] = []
-    for index, row in enumerate(rows):
-        state = _sgp4_state_for_measurement(elements, row, frame_transform=frame_transform)
+    states = _sgp4_measurement_states(elements, rows, frame_transform=frame_transform)
+    for index, (row, state) in enumerate(zip(rows, states, strict=True)):
         pred = predict_ground_station_measurement(
             target_state_eci=state,
             station=dict(row["station"]),
@@ -1039,8 +1047,8 @@ def _sgp4_sensor_residual_rows(
     if not rows:
         return out
     epoch_jd_utc = float(rows[0]["time_jd_utc"]) - float(rows[0]["time_s"]) / 86400.0
-    for row in rows:
-        state = _sgp4_state_for_measurement(elements, row, frame_transform=frame_transform)
+    states = _sgp4_measurement_states(elements, rows, frame_transform=frame_transform)
+    for row, state in zip(rows, states, strict=True):
         pred = predict_ground_station_measurement(
             target_state_eci=state,
             station=dict(row["station"]),
@@ -1096,19 +1104,33 @@ def _sgp4_state_for_measurement(
     *,
     frame_transform: str,
 ) -> np.ndarray:
-    jd = float(row["time_jd_utc"])
-    tsince_min = (jd - float(elements.epoch_jd_utc)) * 1440.0
-    state = ogp_propagate_teme(elements, tsince_min)
-    if state.error:
-        raise ValueError(state.error)
-    pos_eci, vel_eci = transform_teme_to_output_frame(
-        state.position_teme_km,
-        state.velocity_teme_km_s,
-        jd_utc=jd,
-        output_frame="eci",
-        frame_transform=frame_transform,
-    )
-    return np.hstack((pos_eci, vel_eci))
+    return next(_sgp4_measurement_states(elements, [row], frame_transform=frame_transform))
+
+
+def _sgp4_measurement_states(
+    elements: TLEElements,
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    frame_transform: str,
+) -> Iterator[np.ndarray]:
+    """Initialize the native OGP record once per candidate and residual pass."""
+    from sim.rust_ogp_backend import RustOGPContext
+
+    if not rows:
+        return
+    # Recompute from the recorded Julian dates exactly as for scalar queries.
+    epochs = [float(row["time_jd_utc"]) for row in rows]
+    offsets = [(jd - float(elements.epoch_jd_utc)) * 1440.0 for jd in epochs]
+    try:
+        positions, velocities, errors = RustOGPContext(elements).propagate_many(offsets)
+    except RuntimeError as exc:
+        raise ValueError(str(exc)) from exc
+    for jd, position, velocity, error in zip(epochs, positions, velocities, errors, strict=True):
+        if error:
+            raise ValueError(str(error))
+        yield np.hstack(transform_teme_to_output_frame(
+            position, velocity, jd_utc=jd, output_frame="eci", frame_transform=frame_transform,
+        ))
 
 
 def _sgp4_sensor_quality_gates(report: Mapping[str, Any]) -> dict[str, Any]:

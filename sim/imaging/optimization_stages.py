@@ -330,7 +330,13 @@ def _candidate_stage_plan(plan: Mapping[str, Any], candidate: Mapping[str, Any],
             result[key] = _json(candidate[key], f"candidate {candidate_id}.{key}")
     result.update({"candidate_id": candidate_id, "base_dir": str(base_dir), "cache_dir": str(cache_dir), "holdout": holdout})
     result["member_products_sha256"] = _digest(_source_digest(result.get("member_products"), base_dir))
-    result["candidate_input_sha256"] = _digest({**{key: result.get(key) for key in ("stage_id", "input_sha256", "candidate_id", "propagation_overrides", "trajectory_overrides", "objective_sha256", "holdout")}, "member_products_sha256": result["member_products_sha256"]})
+    result["candidate_input_sha256"] = _digest({
+        "candidate": candidate,
+        **{key: result.get(key) for key in (
+            "stage_id", "input_sha256", "candidate_id", "propagation_overrides", "trajectory_overrides",
+            "objective_sha256", "holdout", "member_products_sha256", "parent_input_sha256",
+        )},
+    })
     return result
 
 
@@ -459,8 +465,18 @@ def run_refinement(
         "base_dir": str(base),
         "cache_dir": str(cache),
     }
+    # The same design ID can be reused with different pricing, spacecraft or
+    # sensor settings. Bind the parent inputs for both ordinary and holdout scores.
+    parent_digest = _digest({"problem": problem, "coarse_result": initial_summary.get("result_semantic_sha256")})
+
+    def bound_plan(plan, candidate, *, holdout):
+        return _candidate_stage_plan(
+            {**plan, "parent_input_sha256": parent_digest}, candidate,
+            base_dir=base, cache_dir=cache, holdout=holdout,
+        )
+
     def evaluate(candidate: Mapping[str, Any], stage: RefinementStage) -> Mapping[str, Any]:
-        plan = _candidate_stage_plan(plan_by_id[stage.stage_id], candidate, base_dir=base, cache_dir=cache, holdout=False)
+        plan = bound_plan(plan_by_id[stage.stage_id], candidate, holdout=False)
         return _cache_eval(evaluate_stage, candidate, plan, context, cache / "stages")
     result = refine_candidates(
         candidates,
@@ -531,7 +547,7 @@ def run_refinement(
         # ``run_refinement`` or the refinement selector recursively.
         for candidate in candidates:
             candidate_id = _candidate_id(candidate)
-            candidate_plan = _candidate_stage_plan(holdout_plan, candidate, base_dir=base, cache_dir=cache, holdout=True)
+            candidate_plan = bound_plan(holdout_plan, candidate, holdout=True)
             holdout_scores[candidate_id] = _cache_eval(evaluate_stage, candidate, candidate_plan, holdout_context, cache / "holdout")
         holdout_evidence: list[dict[str, Any]] = []
         for candidate_id, score in holdout_scores.items():

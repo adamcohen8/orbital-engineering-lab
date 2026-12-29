@@ -202,6 +202,31 @@ class MissionArchitectureMigrationTests(unittest.TestCase):
         self.assertTrue(np.allclose(attitude.belief_state[6:10], truth.attitude_quat_bn))
         self.assertTrue(np.allclose(attitude.belief_state[10:13], truth.angular_rate_body_rad_s))
 
+    def test_predictive_burn_zero_lead_refreshes_at_planning_period(self) -> None:
+        execution = PredictiveBurnExecution(lead_time_s=0.0, planning_period_s=2.0)
+        controller = _ConstantOrbitController([2.0e-5, 0.0, 0.0])
+        truth = _truth()
+        for t_s, expected in ((0.0, True), (1.0, True), (2.0, False)):
+            truth.t_s = t_s
+            output = execution.update(
+                intent={}, truth=truth, own_knowledge={}, orbit_controller=controller,
+                t_s=t_s, dt_s=1.0, env={"attitude_disabled": True},
+            )
+            self.assertEqual(output["mission_mode"]["fire"], expected)
+            controller.thrust[:] = 0.0
+
+    def test_predictive_burn_uses_elapsed_time_across_variable_intervals(self) -> None:
+        execution = PredictiveBurnExecution(lead_time_s=1.0)
+        controller = _ConstantOrbitController([2.0e-5, 0.0, 0.0])
+        truth = _truth()
+        for t_s, dt_s, expected in ((0.0, 0.1, False), (0.1, 0.9, False), (1.0, 0.05, True)):
+            truth.t_s = t_s
+            output = execution.update(
+                intent={}, truth=truth, own_knowledge={}, orbit_controller=controller,
+                t_s=t_s, dt_s=dt_s, env={"attitude_disabled": True},
+            )
+            self.assertEqual(output["mission_mode"]["fire"], expected)
+
     def test_predictive_burn_respects_positive_lead_time_at_step_boundary(self) -> None:
         execution = PredictiveBurnExecution(lead_time_s=1.0, alignment_tolerance_deg=180.0)
         controller = _ConstantOrbitController([2.0e-5, 0.0, 0.0])

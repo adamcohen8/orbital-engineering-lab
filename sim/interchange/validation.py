@@ -14,6 +14,7 @@ import numpy as np
 
 from sim.data_io.common import read_text, strict_json
 from sim.data_io.contracts import DataIOError
+from sim.estimation.covariance import validate_covariance
 
 from .contracts import (
     AGE_STATUSES,
@@ -446,12 +447,12 @@ def _validate_provenance(
             path,
             "Source fingerprint comparison was skipped; the product cannot be promoted from this validation result.",
         )
-    if verify_sources and integrity == "current" and artifacts and compared == 0:
+    if verify_sources and integrity == "current" and artifacts and compared < len(artifacts):
         _block(
             issues,
             "provenance.not_verifiable",
             path,
-            "Integrity is declared current, but no source artifact could be compared in this inspection context.",
+            "Integrity is declared current, but some source artifacts could not be compared in this inspection context.",
         )
 
 
@@ -900,6 +901,13 @@ def _validate_completed_run_state(
     selected_time = _finite_number(selection.get("time_s"), f"{selection_path}.time_s", issues)
     if selected_time is not None and selected_time < 0.0:
         _error(issues, "continuation.time_invalid", f"{selection_path}.time_s", "Selected time_s must be non-negative.")
+    if selector_kind in {"sample_index", "time_s"} and requested.get(selector_kind) != selection.get(selector_kind):
+        _error(
+            issues,
+            "continuation.request_mismatch",
+            f"{selection_path}.requested.{selector_kind}",
+            f"Requested {selector_kind} must exactly equal the selected {selector_kind}.",
+        )
     state_hash = _required_string(selection, "state_row_sha256", selection_path, issues)
     if state_hash and not _SHA256_RE.fullmatch(state_hash):
         _error(
@@ -935,7 +943,14 @@ def _validate_completed_run_state(
                 event_path,
                 issues,
             )
-            _required_string(associated_event, "event_id", event_path, issues)
+            event_id = _required_string(associated_event, "event_id", event_path, issues)
+            if str(requested.get("event_id", "")).strip() != event_id:
+                _error(
+                    issues,
+                    "continuation.request_mismatch",
+                    f"{selection_path}.requested.event_id",
+                    "Requested event_id must identify the associated event.",
+                )
             event_hash = _required_string(associated_event, "event_row_sha256", event_path, issues)
             if event_hash and not _SHA256_RE.fullmatch(event_hash):
                 _error(issues, "continuation.event_hash_invalid", f"{event_path}.event_row_sha256", "Expected 64 lowercase hex.")
@@ -1078,6 +1093,10 @@ def _validate_completed_run_snapshot(
         issues,
     )
     hashes = _required_mapping(selection, "state_rows_sha256", selection_path, issues)
+    # The state validator only reads nested fields. Project the shared selection
+    # once so each state binds its own hash without copying the entire hash table.
+    common_selection = dict(selection)
+    common_selection.pop("state_rows_sha256", None)
     object_ids: list[str] = []
     epochs: list[float] = []
     for index, item in enumerate(states):
@@ -1095,17 +1114,13 @@ def _validate_completed_run_snapshot(
         object_id = str(obj.get("object_id", "") or "")
         if object_id:
             object_ids.append(object_id)
-        state_hash = hashes.get(object_id)
-        fake_selection = deepcopy(dict(selection))
-        fake_selection.pop("state_rows_sha256", None)
-        fake_selection["state_row_sha256"] = state_hash
-        fake_payload = {
-            **deepcopy(dict(item)),
-            "source_run": deepcopy(dict(source_run)),
-            "selection": fake_selection,
+        state_payload = {
+            **item,
+            "source_run": source_run,
+            "selection": {**common_selection, "state_row_sha256": hashes.get(object_id)},
         }
         before = len(issues)
-        _validate_completed_run_state(fake_payload, provenance=provenance, issues=issues)
+        _validate_completed_run_state(state_payload, provenance=provenance, issues=issues)
         for issue_index in range(before, len(issues)):
             issue = issues[issue_index]
             if issue.path.startswith("$.payload"):
@@ -1118,9 +1133,10 @@ def _validate_completed_run_snapshot(
         epoch = dict(dict(item.get("state", {}) or {}).get("epoch", {}) or {}).get("value")
         if isinstance(epoch, (int, float)) and not isinstance(epoch, bool) and math.isfinite(float(epoch)):
             epochs.append(float(epoch))
-    if len(object_ids) != len(set(object_ids)):
+    unique_ids = set(object_ids)
+    if len(object_ids) != len(unique_ids):
         _error(issues, "snapshot.duplicate_object", f"{path}.states", "Snapshot object IDs must be unique.")
-    if set(hashes) != set(object_ids):
+    if set(hashes) != unique_ids:
         _error(issues, "snapshot.hash_binding_mismatch", f"{selection_path}.state_rows_sha256", "State-row hashes must bind exactly the snapshot object IDs.")
     for object_id, value in hashes.items():
         if not isinstance(object_id, str) or not isinstance(value, str) or not _SHA256_RE.fullmatch(value):
@@ -1143,7 +1159,7 @@ def _validate_completed_run_snapshot(
         _closed_mapping(item, expected_fields, pair_path, issues)
         deputy = _required_string(item, "deputy_id", pair_path, issues)
         chief = _required_string(item, "chief_id", pair_path, issues)
-        if deputy not in object_ids or chief not in object_ids or deputy == chief:
+        if deputy not in unique_ids or chief not in unique_ids or deputy == chief:
             _error(issues, "snapshot.relative_pair_unbound", pair_path, "Relative pair must bind two distinct snapshot objects.")
         key = (deputy, chief)
         if key in pair_keys:
@@ -1402,6 +1418,16 @@ def _validate_checkpoint_attitude(
             )
 
 
+def _valid_state_covariance(matrix: np.ndarray) -> bool:
+    # Keep the v1 absolute limit and also check each coordinate at its own
+    # scale. A small velocity block can hide an impossible correlation.
+    try:
+        validate_covariance(matrix, 6)
+        return float(np.min(np.linalg.eigvalsh(matrix))) >= -1.0e-12
+    except (ValueError, np.linalg.LinAlgError):
+        return False
+
+
 def _validate_covariance(
     value: Mapping[str, Any],
     *,
@@ -1453,7 +1479,7 @@ def _validate_covariance(
             _error(issues, "covariance.nonfinite", f"{path}.matrix", "Covariance matrix must contain finite numbers.")
         elif not np.allclose(array, array.T, rtol=0.0, atol=1.0e-12):
             _error(issues, "covariance.not_symmetric", f"{path}.matrix", "Covariance matrix must be symmetric.")
-        elif float(np.min(np.linalg.eigvalsh(array))) < -1.0e-12:
+        elif not _valid_state_covariance(array):
             _error(issues, "covariance.not_psd", f"{path}.matrix", "Covariance matrix must be positive semidefinite.")
     for field in ("mathematically_valid", "calibrated"):
         if not isinstance(value.get(field), bool):
@@ -1601,7 +1627,7 @@ def _validate_relative_covariance(
         _error(issues, "relative.covariance_nonfinite", f"{path}.matrix", "Relative covariance must be finite.")
     elif not np.allclose(matrix, matrix.T, rtol=0.0, atol=1.0e-12):
         _error(issues, "relative.covariance_not_symmetric", f"{path}.matrix", "Relative covariance must be symmetric.")
-    elif float(np.min(np.linalg.eigvalsh(matrix))) < -1.0e-12:
+    elif not _valid_state_covariance(matrix):
         _error(issues, "relative.covariance_not_psd", f"{path}.matrix", "Relative covariance must be positive semidefinite.")
     for field in ("mathematically_valid", "calibrated"):
         if not isinstance(value.get(field), bool):

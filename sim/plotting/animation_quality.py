@@ -322,33 +322,6 @@ def save_animation_with_quality(
         format_limits=format_limits or {},
     )
 
-    scan = _scan_animation_frames(
-        fig,
-        update=update,
-        frame_values=values,
-        camera_policy=camera_policy,
-        policy=policy,
-        capture_indices=(),
-    )
-    repairs = list(setup_repairs)
-    if scan["failed_frames"]:
-        first_failed = int(scan["failed_frames"][0]["frame_ordinal"])
-        update(values[first_failed])
-        repair_report = apply_plot_quality_policy(
-            fig,
-            policy=STRICT_AGENT_PLOT_QUALITY,
-            format_numeric_axes=False,
-        )
-        repairs.extend(item for item in repair_report.repairs if item not in repairs)
-        scan = _scan_animation_frames(
-            fig,
-            update=update,
-            frame_values=values,
-            camera_policy=camera_policy,
-            policy=policy,
-            capture_indices=(),
-        )
-
     contact_indices = select_contact_sheet_frames(
         len(values),
         key_frame_indices=key_frame_indices,
@@ -362,9 +335,29 @@ def save_animation_with_quality(
         policy=policy,
         capture_indices=contact_indices,
     )
+    repairs = list(setup_repairs)
+    if final_scan["failed_frames"]:
+        first_failed = int(final_scan["failed_frames"][0]["frame_ordinal"])
+        final_scan["captures"].clear()
+        update(values[first_failed])
+        repair_report = apply_plot_quality_policy(
+            fig,
+            policy=STRICT_AGENT_PLOT_QUALITY,
+            format_numeric_axes=False,
+        )
+        repairs.extend(item for item in repair_report.repairs if item not in repairs)
+        final_scan = _scan_animation_frames(
+            fig,
+            update=update,
+            frame_values=values,
+            camera_policy=camera_policy,
+            policy=policy,
+            capture_indices=contact_indices,
+        )
+
     contact_path = target.with_suffix(".contact-sheet.png")
     _write_contact_sheet(
-        final_scan["captures"],
+        final_scan.pop("captures"),
         contact_path,
         frame_times_s=times,
         thumbnail_width_px=policy.contact_sheet_thumbnail_width_px,
@@ -467,7 +460,12 @@ def verify_animation_encoding(
                                 f"GIF frame {frame_index} has dimensions {decoded.size}, "
                                 f"expected {(width, height)}."
                             )
-                        frame_durations_ms.append(float(image.info.get("duration", 1000.0 / expected_fps)))
+                        delay = image.info.get("duration")
+                        if delay is None or delay <= 0:
+                            raise ValueError(f"GIF frame {frame_index} has no positive delay.")
+                        if abs(1000.0 / delay - expected_fps) > _encoding_fps_tolerance(expected_fps):
+                            raise ValueError(f"GIF frame {frame_index} delay is outside the expected timing tolerance.")
+                        frame_durations_ms.append(float(delay))
                     total_duration_s = sum(frame_durations_ms) / 1000.0
                     actual_fps = frame_count / total_duration_s if total_duration_s > 0.0 else None
                     duration = total_duration_s if total_duration_s > 0.0 else None
@@ -750,9 +748,51 @@ def _capture_canvas(fig: Any) -> Any:
 def _encode_animation(animation_obj: Any, path: Path, *, fps: float) -> None:
     suffix = path.suffix.lower()
     if suffix == ".gif":
-        from matplotlib.animation import PillowWriter
+        from io import BytesIO
 
-        animation_obj.save(str(path), writer=PillowWriter(fps=fps))
+        from matplotlib.animation import AbstractMovieWriter
+        from PIL import GifImagePlugin, Image, ImageChops
+
+        class StreamingGifWriter(AbstractMovieWriter):
+            """Keep only the previous quantized canvas for GIF delta rectangles."""
+
+            def setup(self, fig, outfile, dpi=None):
+                super().setup(fig, outfile, dpi)
+                self.stream = Path(outfile).open("wb")
+                self.previous = None
+
+            def grab_frame(self, **savefig_kwargs):
+                # OEL review figures are opaque. Match Pillow's per-frame
+                # adaptive palette, then compare actual colors across palettes.
+                with BytesIO() as buf:
+                    self.fig.savefig(buf, format="rgba", dpi=self.dpi, **savefig_kwargs)
+                    canvas = Image.frombuffer("RGBA", self.frame_size, buf.getbuffer(), "raw", "RGBA", 0, 1)
+                    frame = canvas.convert("RGB").convert("P", palette=Image.Palette.ADAPTIVE)
+                    del canvas
+                current = frame.convert("RGB")
+                local_palette = self.previous is not None
+                offset = (0, 0)
+                if self.previous is None:
+                    self.stream.writelines(GifImagePlugin.getheader(frame, info={"loop": 0})[0])
+                else:
+                    # A one-pixel repeat preserves the timing and ordinal of
+                    # an unchanged frame, which Pillow save_all would merge.
+                    box = ImageChops.difference(current, self.previous).getbbox() or (0, 0, 1, 1)
+                    offset = box[:2]
+                    frame = frame.crop(box)
+                self.stream.writelines(GifImagePlugin.getdata(
+                    frame, offset=offset, include_color_table=local_palette, duration=int(1000 / self.fps),
+                ))
+                self.previous = current
+
+            def finish(self):
+                try:
+                    self.stream.write(b";")
+                finally:
+                    self.stream.close()
+                    self.previous = None
+
+        animation_obj.save(str(path), writer=StreamingGifWriter(fps=fps))
         return
     if suffix == ".mp4":
         import imageio_ffmpeg
@@ -763,7 +803,10 @@ def _encode_animation(animation_obj: Any, path: Path, *, fps: float) -> None:
         writer = FFMpegWriter(
             fps=fps,
             codec="libx264",
-            extra_args=["-pix_fmt", "yuv420p", "-movflags", "+faststart"],
+            extra_args=[
+                "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+            ],
         )
         animation_obj.save(str(path), writer=writer)
         return

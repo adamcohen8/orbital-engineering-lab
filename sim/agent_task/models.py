@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, fields
 from typing import Any
 
 AGENT_EVIDENCE_PACKET_VERSION = 1
@@ -164,4 +164,40 @@ class EvidencePacket:
     caveats: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
+        # Copy ordinary query rows without calling deepcopy on every scalar.
+        # Delegate the whole packet to asdict for extensions and custom values.
+        if type(self) is EvidencePacket:
+            try:
+                return {f.name: _copy_packet_data(getattr(self, f.name)) for f in fields(self)}
+            except _NeedsAsdict:
+                pass
         return asdict(self)
+
+
+class _NeedsAsdict(Exception):
+    """The packet requires the general dataclass conversion rules."""
+
+
+def _copy_packet_data(value: Any, depth: int = 0) -> Any:
+    """Copy plain containers per occurrence, including repeated references."""
+    if depth > 32:  # Leave unusually deep or cyclic inputs to asdict.
+        raise _NeedsAsdict
+    kind = type(value)
+    if kind is dict:
+        result = value.copy()
+        for key, item in value.items():
+            if type(key) is not str:
+                raise _NeedsAsdict
+            # SQLite rows are flat dictionaries of immutable values.
+            item_type = type(item)
+            if item_type is float or item_type is int or item_type is str or item is None:
+                continue
+            result[key] = _copy_packet_data(item, depth + 1)
+        return result
+    if kind is list:
+        return [_copy_packet_data(item, depth + 1) for item in value]
+    if kind is tuple:
+        return tuple(_copy_packet_data(item, depth + 1) for item in value)
+    if kind is str or kind is int or kind is float or kind is bool or kind is bytes or value is None:
+        return value
+    raise _NeedsAsdict

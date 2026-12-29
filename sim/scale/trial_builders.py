@@ -7,11 +7,11 @@ from typing import Any
 
 import numpy as np
 
-from sim.dynamics.orbit.sgp4 import sgp4_propagate_teme
-from sim.dynamics.orbit.tle import parse_tle_lines
+from sim.dynamics.orbit.ogp import ogp_propagate_teme, ogp_propagate_teme_batch_rust
+from sim.dynamics.orbit.sgp4 import sgp4_propagate_teme, sgp4_unsupported_reason
 from sim.scale.planner import ScalePlannerConfig
 from sim.scale.sgp4_fit import fit_state_to_sgp4_mean_elements
-from sim.scale.store import SensitivityTrialRecord, load_current_tle_states
+from sim.scale.store import SensitivityTrialRecord, current_ogp_elements, load_current_tle_states
 from sim.utils.frames import ric_rect_state_to_eci
 
 
@@ -41,10 +41,16 @@ def build_deployment_ric_state_product(
     if len(states) != 1:
         raise ValueError("deployment_ric_state builder requires one current deployer TLE state.")
     state = states[0]
-    elements = parse_tle_lines(state.line1, state.line2)
+    elements = current_ogp_elements(state)
     start_jd = float(cfg.start_jd_utc)
     tsince_min = (start_jd - float(elements.epoch_jd_utc)) * 1440.0
-    deployer = sgp4_propagate_teme(elements, tsince_min)
+    unsupported = sgp4_unsupported_reason(elements)
+    if unsupported:
+        raise ValueError(unsupported)
+    if cfg.propagation_backend not in {"rust", "scalar"}:
+        raise ValueError("Deployment propagation requires rust or scalar.")
+    deployer = (ogp_propagate_teme(elements, tsince_min) if cfg.propagation_backend == "rust"
+                else sgp4_propagate_teme(elements, tsince_min))
     if deployer.error:
         raise ValueError(deployer.error)
 
@@ -64,6 +70,7 @@ def build_deployment_ric_state_product(
     )
     fit_cfg = dict(cfg.monte_carlo_trial_builder.get("sgp4_fit", {}) or {})
     fit = fit_state_to_sgp4_mean_elements(
+        propagation_backend=cfg.propagation_backend,
         position_teme_km=deployed_state_teme[:3],
         velocity_teme_km_s=deployed_state_teme[3:],
         epoch_jd_utc=start_jd,
@@ -80,6 +87,7 @@ def build_deployment_ric_state_product(
     product = {
         "schema_version": 1,
         "product_type": "deployment_ric_initial_state",
+        "propagation_backend": cfg.propagation_backend,
         "builder_kind": "deployment_ric_state",
         "frame": {
             "native_frame": "teme",
@@ -112,6 +120,7 @@ def build_deployment_ric_state_product(
     if propagate_sgp4 and sgp4_status == "completed":
         propagation_summary = _propagate_fit_summary(
             deployer_elements=elements,
+            backend=cfg.propagation_backend,
             fit_elements_payload=dict(fit["estimated_elements"]),
             epoch_jd_utc=start_jd,
             duration_s=float(cfg.duration_s if propagation_duration_s is None else propagation_duration_s),
@@ -169,37 +178,50 @@ def build_deployment_ric_state_product(
 def _propagate_fit_summary(
     *,
     deployer_elements: Any,
+    backend: str = "rust",
     fit_elements_payload: dict[str, Any],
     epoch_jd_utc: float,
     duration_s: float,
     step_s: float,
 ) -> dict[str, Any]:
+    from sim.scale.windows import campaign_time_grid
+
     deployed_elements = _fit_payload_to_elements(deployer_elements, fit_elements_payload)
-    duration = max(float(duration_s), 0.0)
-    step = max(float(step_s), 1.0)
-    sample_count = int(np.floor(duration / step)) + 1
-    times_s = np.arange(sample_count, dtype=float) * step
-    if times_s[-1] < duration - 1.0e-9:
-        times_s = np.append(times_s, duration)
+    duration = float(duration_s)
+    step = float(step_s)
+    times_s = campaign_time_grid(duration_s=duration, step_s=step)
     separations_km: list[float] = []
     final_relative_teme_km: list[float] = []
-    for t_s in times_s:
-        jd = float(epoch_jd_utc) + float(t_s) / 86400.0
-        deployer = sgp4_propagate_teme(
-            deployer_elements,
-            (jd - float(deployer_elements.epoch_jd_utc)) * 1440.0,
-        )
-        deployed = sgp4_propagate_teme(
-            deployed_elements,
-            (jd - float(deployed_elements.epoch_jd_utc)) * 1440.0,
-        )
-        if deployer.error:
-            raise ValueError(deployer.error)
-        if deployed.error:
-            raise ValueError(deployed.error)
-        rel = np.array(deployed.position_teme_km, dtype=float) - np.array(deployer.position_teme_km, dtype=float)
-        separations_km.append(float(np.linalg.norm(rel)))
-        final_relative_teme_km = _vector(rel)
+    if backend == "rust":
+        jd_grid = epoch_jd_utc + times_s / 86400.0
+        pair = [deployer_elements, deployed_elements]
+        grid = np.asarray([(jd_grid - element.epoch_jd_utc) * 1440.0 for element in pair])
+        batch = ogp_propagate_teme_batch_rust(pair, grid, workers=1)
+        if not batch.success.all():
+            raise ValueError(str(batch.errors[~batch.success][0]))
+        relative = batch.position_teme_km[1] - batch.position_teme_km[0]
+        separations_km = np.linalg.norm(relative, axis=1).tolist()
+        final_relative_teme_km = _vector(relative[-1])
+    elif backend == "scalar":
+        for t_s in times_s:
+            jd = float(epoch_jd_utc) + float(t_s) / 86400.0
+            deployer = sgp4_propagate_teme(
+                deployer_elements,
+                (jd - float(deployer_elements.epoch_jd_utc)) * 1440.0,
+            )
+            deployed = sgp4_propagate_teme(
+                deployed_elements,
+                (jd - float(deployed_elements.epoch_jd_utc)) * 1440.0,
+            )
+            if deployer.error:
+                raise ValueError(deployer.error)
+            if deployed.error:
+                raise ValueError(deployed.error)
+            rel = np.array(deployed.position_teme_km, dtype=float) - np.array(deployer.position_teme_km, dtype=float)
+            separations_km.append(float(np.linalg.norm(rel)))
+            final_relative_teme_km = _vector(rel)
+    else:
+        raise ValueError("Deployment propagation requires rust or scalar.")
     separation_array = np.asarray(separations_km, dtype=float)
     min_index = int(np.argmin(separation_array))
     max_index = int(np.argmax(separation_array))
@@ -208,6 +230,7 @@ def _propagate_fit_summary(
         "product_type": "sgp4_trial_propagation_summary",
         "model": "sgp4",
         "backend": "serial",
+        "propagation_backend": backend,
         "frame": "teme",
         "epoch_jd_utc": float(epoch_jd_utc),
         "duration_s": duration,

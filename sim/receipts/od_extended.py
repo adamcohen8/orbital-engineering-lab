@@ -61,7 +61,7 @@ def _json_safe(value: Any) -> Any:
         return bool(value)
     if isinstance(value, (np.integer,)):
         return int(value)
-    if isinstance(value, (np.floating,)):
+    if isinstance(value, (float, np.floating)):
         result = float(value)
         if not np.isfinite(result):
             raise ValueError("extended OD evidence contains a non-finite numeric value")
@@ -1422,8 +1422,14 @@ def _earth_sequential(
     from sim.dynamics.orbit.accelerations import OrbitContext
     from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
     from sim.dynamics.orbit.propagator import OrbitPropagator
-    from sim.estimation.sequential_od import SequentialODConfig, SequentialProcessNoise, run_sequential_orbit_od
+    from sim.estimation.sequential_od import (
+        SequentialODConfig,
+        SequentialProcessNoise,
+        _measurement,
+        run_sequential_orbit_od,
+    )
     from sim.observations import observation_packet_from_dict
+    from sim.receipts.od_sequential import _forecast_records
 
     bundle = _bundle(resources)
     packet = _earth_packet(settings, resources, bundle)
@@ -1451,6 +1457,9 @@ def _earth_sequential(
     config = SequentialODConfig(
         estimator=str(_nested_setting(settings, "estimator", "filter", default="ekf")),
         process_noise=process_noise,
+        integration_substep_s=_nested_setting(
+            settings, "integration_substep_s", "propagation", "filter", default=SequentialODConfig.integration_substep_s
+        ),
         numeric_backend=str(_nested_setting(settings, "numeric_backend", "propagation", default="rust")),
         reinitialize_after_maneuver=False,
     )
@@ -1468,58 +1477,41 @@ def _earth_sequential(
         orbit_context=context,
         output_dir=output_dir,
     )
-    records = []
-    for index, row in enumerate(list(report.get("records", []) or [])):
-        source_row = fit_rows[index]
-        innovation = np.asarray(row.get("innovation", []), dtype=float)
-        sigma = np.r_[
-            np.repeat(float(source_row.get("position_sigma_km", 1.0) or 1.0), 3),
-            np.repeat(float(source_row.get("velocity_sigma_km_s", 1.0e-3) or 1.0e-3), 3),
-        ]
-        records.append(
-            {
-                "id": _row_id(source_row, index),
-                "partition": "fit",
-                "epoch_s": row.get("time_s", source_row.get("time_s", index)),
-                "kind": "eci_position_velocity" if "innovation" in row else "state",
-                "observed": row.get("observed_measurement", []),
-                "predicted": row.get("predicted_measurement", []),
-                "residual": (-innovation).tolist(),
-                "normalized_residual": (-innovation / sigma).tolist(),
-            }
+
+    def residual(row, sample, index, partition):
+        observed, _, noise = _measurement(row)
+        return _residual_record(
+            _row_id(row, index),
+            row,
+            observed,
+            sample["predicted_measurement"],
+            np.sqrt(np.diag(noise)),
+            partition,
+            kind="eci_position_velocity" if observed.size == 6 else "eci_position",
         )
-    final = list(report.get("records", []) or [])[-1] if report.get("records") else {}
+
+    records = [
+        residual(row, sample, index, "fit")
+        for row, sample, index in zip(fit_rows, report["records"], fit_indices, strict=True)
+    ]
+    final = report["records"][-1]
     final_cov = final.get("smoothed_covariance", final.get("filtered_covariance", final.get("covariance")))
-    holdout_records = []
     final_state = np.asarray(final.get("smoothed_state", final.get("filtered_state", initial_state)), dtype=float)
-    final_time = float(final.get("time_s", fit_rows[-1]["time_s"]))
-    for index, row in enumerate(holdout_rows):
-        epoch = _finite(row["time_s"], "holdout.time_s")
-        predicted_state = propagator.propagate(
-            final_state,
-            epoch - final_time,
-            final_time,
-            np.zeros(3),
-            {},
-            context,
-        )
-        observed = np.r_[row["position_eci_km"], row.get("velocity_eci_km_s", [])]
-        predicted = predicted_state if len(observed) == 6 else predicted_state[:3]
-        sigma = np.r_[
-            np.repeat(float(row.get("position_sigma_km", 1.0) or 1.0), 3),
-            np.repeat(float(row.get("velocity_sigma_km_s", 1.0e-3) or 1.0e-3), 3),
-        ][: len(observed)]
-        holdout_records.append(
-            _residual_record(
-                _row_id(row, index),
-                row,
-                observed,
-                predicted,
-                sigma,
-                "holdout",
-                kind="eci_position_velocity" if len(observed) == 6 else "eci_position",
-            )
-        )
+    # Use the same substepped EKF/UKF forecast as the standalone sequential
+    # receipt. A sparse holdout interval is not a single RK4 integration step.
+    forecasts = _forecast_records(
+        holdout_rows,
+        holdout_indices,
+        final,
+        config=config,
+        propagator=propagator,
+        context=context,
+        environment={},
+    )
+    holdout_records = [
+        residual(row, sample, index, "holdout")
+        for row, sample, index in zip(holdout_rows, forecasts, holdout_indices, strict=True)
+    ]
     handoff = dict(report.get("state_estimate_products_emission", {}) or {})
     if not handoff:
         handoff = {

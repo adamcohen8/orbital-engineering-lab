@@ -6,7 +6,13 @@ from dataclasses import replace
 
 import numpy as np
 
-from sim.frame_time import FrameTransformContext, transform_cartesian_state, transform_covariance
+from sim.frame_time import (
+    Epoch,
+    FrameTransformContext,
+    state_transform_matrix,
+    transform_cartesian_state,
+    transform_covariance,
+)
 from sim.trajectory import hermite_state
 
 from .contracts import DataIOError, Trajectory
@@ -51,19 +57,55 @@ class TrajectorySampler:
         return np.concatenate((position, velocity))
 
 
+_SCALAR_STATE_TRANSFORM = transform_cartesian_state
+
+
+def _static_bias_states(trajectory: Trajectory, target_frame: str) -> np.ndarray | None:
+    """Apply the epoch-independent GCRF/EME2000 frame bias to a validated PV history."""
+    if (
+        transform_cartesian_state is not _SCALAR_STATE_TRANSFORM
+        or type(trajectory) is not Trajectory
+        or type(target_frame) is not str
+        or type(trajectory.frame) is not str
+        or (trajectory.frame, target_frame) not in (("GCRF", "EME2000"), ("EME2000", "GCRF"))
+        or type(trajectory.epoch) is not Epoch
+        or type(trajectory.epoch.tai_seconds) is not float
+    ):
+        return None
+    times, states = trajectory.times_s, trajectory.states
+    if times.ndim != 1 or len(times) < 2 or states.shape != (len(times), 6):
+        return None
+    try:
+        with np.errstate(all="raise"):
+            # Check every shifted epoch and PV before using one canonical matrix.
+            if not np.isfinite(trajectory.epoch.tai_seconds + times).all() or not np.isfinite(states).all():
+                return None
+            context = FrameTransformContext(at(trajectory.epoch, times[0]))
+            matrix = state_transform_matrix(trajectory.frame, target_frame, context=context)
+            # Keep each matmul a 6x6 by contiguous 6-vector. A single dense
+            # states @ matrix.T can use a different floating-point reduction.
+            return (matrix @ np.ascontiguousarray(states)[..., None])[..., 0]
+    except FloatingPointError:
+        # Replay in order under the caller's own warning/exception policy.
+        return None
+
+
 def transform_trajectory(trajectory: Trajectory, target_frame: str, *, eop_series=None) -> Trajectory:
     if trajectory.center.upper() != "EARTH":
         raise DataIOError(
             "Earth frame transforms require Earth-centered data; use explicit SPICE center/frame conversion."
         )
-    states, matrices = [], []
-    for time, state in zip(trajectory.times_s, trajectory.states):
-        epoch = at(trajectory.epoch, time)
-        context = FrameTransformContext(
-            epoch, earth_orientation=None if eop_series is None else eop_series.sample(epoch)
-        )
-        r, v = transform_cartesian_state(state[:3], state[3:], trajectory.frame, target_frame, context=context)
-        states.append(np.concatenate((r, v)))
+    states = _static_bias_states(trajectory, target_frame) if eop_series is None else None
+    if states is None:
+        states = []
+        for time, state in zip(trajectory.times_s, trajectory.states):
+            epoch = at(trajectory.epoch, time)
+            context = FrameTransformContext(
+                epoch, earth_orientation=None if eop_series is None else eop_series.sample(epoch)
+            )
+            r, v = transform_cartesian_state(state[:3], state[3:], trajectory.frame, target_frame, context=context)
+            states.append(np.concatenate((r, v)))
+    matrices = []
     if trajectory.covariances is not None:
         for time, matrix in zip(trajectory.covariance_times_s, trajectory.covariances):
             epoch = at(trajectory.epoch, time)

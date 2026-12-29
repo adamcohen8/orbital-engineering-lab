@@ -280,3 +280,30 @@ def test_workflow_artifacts_are_contained_and_hashed(tmp_path: Path) -> None:
             status="partial",
             artifacts={"symlinked": str(symlinked)},
         )
+
+
+def test_relative_plots_and_movies_separate_ambiguous_pair_names():
+    from sim.review.animation_recipes import REVIEW_ANIMATION_RECIPES
+    from sim.review.animation_rendering import _group_ric_evidence
+    from sim.review.plotting import _grouped_plot_rows
+    from sim.review.workspace import ReviewQueryResult
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        connection.row_factory = sqlite3.Row
+        connection.execute(
+            "CREATE TABLE relative_state(time_s, deputy_id, chief_id, r_radial_km, i_intrack_km, c_crosstrack_km)"
+        )
+        connection.executemany("INSERT INTO relative_state VALUES (?, ?, ?, ?, 0, 0)", [
+            (0, "a:b", "c", 1), (0, "a", "b:c", 100), (0, "a", "b", 20),
+            (1, "a:b", "c", 2), (1, "a", "b:c", 101), (1, "a", "b", 21),
+        ])
+        sql = REVIEW_ANIMATION_RECIPES["relative_position_ric_2d"].sql
+        rows = [dict(row) for row in connection.execute(sql)]
+    result = ReviewQueryResult(columns=list(rows[0]), rows=rows, row_count=len(rows), truncated=False)
+    movie = _group_ric_evidence(result)
+    static = _grouped_plot_rows(rows, "pair_id")
+    assert set(movie) == set(static)
+    assert "a:b" in movie
+    assert sorted(values[:, 1].tolist() for values in movie.values()) == [[1, 2], [20, 21], [100, 101]]
+    for label, members in static.items():
+        assert [row["r_radial_km"] for row in members] == movie[label][:, 1].tolist()

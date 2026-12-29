@@ -162,8 +162,15 @@ def write_workflow_evidence(path: str | Path, payload: Mapping[str, Any]) -> Pat
     target, _exists, _digest = _artifact_state(path)
     normalized = dict(payload)
     _validate_workflow_evidence(normalized, verify_artifacts=True)
-    serialized = json.dumps(normalized, indent=2, sort_keys=True, allow_nan=False) + "\n"
     writer = current_output_writer()
+    for item in normalized["artifacts"]:
+        reference = _lexical_file_path(item["path"])
+        mapped = _writer_relative(reference, writer) if writer is not None else None
+        if mapped is not None:
+            reference = mapped[0]
+        if reference == target or (writer is None and reference.resolve() == target.resolve()):
+            raise ValueError("Workflow evidence cannot replace a referenced artifact.")
+    serialized = json.dumps(normalized, indent=2, sort_keys=True, allow_nan=False) + "\n"
     if writer is None:
         target.parent.mkdir(parents=True, exist_ok=True)
         # A fixed sibling .tmp can be an independent, referenced artifact.

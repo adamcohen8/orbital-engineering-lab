@@ -30,6 +30,8 @@ def _sampled_dwell_time_s(mask: np.ndarray, time_s: np.ndarray) -> float:
     if n < 2:
         return 0.0
     dt = np.diff(t[:n])
+    if not np.any(inside[: n - 1]):
+        return 0.0
     valid = np.isfinite(dt) & (dt > 0.0)
     if not np.any(valid):
         return 0.0

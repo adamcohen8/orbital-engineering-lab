@@ -11,6 +11,7 @@ from sim.pro_slr_od.media import two_way_optical_media_correction
 from sim.pro_slr_od.native import try_slr_context
 from sim.pro_slr_od.noise_estimation import estimate_session_noise
 from sim.pro_slr_od.pooled_forecast import _condition, _mask_reserved, _ranges
+from sim.slr_tracking import _require_single_slr_target
 
 
 def _noise(rows, residual, design, drift):
@@ -90,6 +91,7 @@ def fit_native_slr(
     state = np.array(initial, dtype=float, copy=True)
     if state.shape != (6,) or not np.isfinite(state).all():
         raise ValueError("Expected an initial six-state vector")
+    _require_single_slr_target(rows)
     require_complete_measurement_models(rows)
     blind = _mask_reserved(rows[:m], rows[m:])
     context = try_slr_context(

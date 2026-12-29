@@ -8,6 +8,7 @@ import numpy as np
 from scipy.stats import beta
 
 from sim.analysis.conjunction_geometry import refine_time_of_closest_approach
+from sim.numeric_backend import normalize_numeric_backend
 from sim.pro_conjunction.propagation import propagate
 
 
@@ -87,13 +88,18 @@ def _draw(rng, covariance):
     return scales * ((vectors * np.sqrt(np.maximum(values, 0))) @ rng.standard_normal(len(c)))
 
 
-def nonlinear_probability(problem, primary_obj, secondary_obj):
+def nonlinear_probability(problem, primary_obj, secondary_obj, *, numeric_backend="rust"):
     """Probability of any hard-body overlap in the declared finite time window.
 
     Initial errors are Gaussian in the declared ECI Cartesian coordinates;
     execution errors are independent Gaussian in commanded impulse coordinates.
     Neither distribution is empirically calibrated by this calculation.
     """
+    numeric_backend = normalize_numeric_backend(
+        numeric_backend,
+        field_name="numeric_backend",
+        error_message="numeric_backend must be python or rust.",
+    )
     spec = problem["monte_carlo"]
     rng = np.random.default_rng(spec["seed"])
     radius = (primary_obj["hard_body_radius_m"] + secondary_obj["hard_body_radius_m"]) / 1000
@@ -109,9 +115,9 @@ def nonlinear_probability(problem, primary_obj, secondary_obj):
             ).tolist()
         distances = []
         for settings in (problem, refined):
-            p = propagate(settings, primary_obj, burn=burn, covariance=False, state=xp)
-            s = propagate(settings, secondary_obj, covariance=False, state=xs)
-            ca = refine_time_of_closest_approach(p.history, s.history, numeric_backend="python")
+            p = propagate(settings, primary_obj, burn=burn, covariance=False, state=xp, numeric_backend=numeric_backend)
+            s = propagate(settings, secondary_obj, covariance=False, state=xs, numeric_backend=numeric_backend)
+            ca = refine_time_of_closest_approach(p.history, s.history, numeric_backend=numeric_backend)
             distances.append(ca["miss_distance_km"])
         collision = distances[1] <= radius
         hits += collision

@@ -11,6 +11,7 @@ import numpy as np
 from sim.game.training import RPOTrainingConfig
 from sim.platform_compat import open_folder
 from sim.plotting.style import OELArtifactMetadata, artifact_metadata, role_color, save_oel_figure
+from sim.utils.io import json_safe
 
 _AERODYNAMIC_REPLAY_FIELDS = (
     "aerodynamic_ballistic_coefficient_kg_m2",
@@ -114,7 +115,9 @@ def write_game_debrief(
     payload["artifacts"]["report_path"] = str(output)
     payload["artifacts"]["summary_path"] = str(summary_path)
     payload["artifacts"]["plot_paths"] = {key: str(path) for key, path in plot_paths.items()}
-    summary_path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    summary_path.write_text(
+        json.dumps(json_safe(payload), indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8"
+    )
     output.write_text(
         _markdown_report(
             payload,
@@ -139,7 +142,7 @@ def game_debrief_payload(
     replay_history: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     replay = replay_history or {}
-    replay_metrics = _replay_metrics(replay)
+    replay_metrics = _replay_metrics(replay, target_controlled=replay.get("controlled_object_id") == config.target_object_id)
     return {
         "schema_version": 1,
         "scenario_id": str(config.scenario_id or getattr(score, "scenario_id", "") or ""),
@@ -274,7 +277,8 @@ def write_game_debrief_plots(
         (output / "plot_error.txt").write_text(f"Could not create matplotlib plots: {exc}\n", encoding="utf-8")
         return {}
 
-    t, rel, thrust = _history_arrays_from_replay(replay_history)
+    target_controlled = replay_history.get("controlled_object_id") == config.target_object_id
+    t, rel, thrust = _history_arrays_from_replay(replay_history, target_controlled=target_controlled)
     if t.size == 0 or rel.shape[0] == 0:
         return {}
 
@@ -385,16 +389,17 @@ def write_game_debrief_plots(
         ylabel="Delta V (m/s)",
         metadata=metadata,
     )
+    axes_labels = ("ECI X", "ECI Y", "ECI Z") if target_controlled else ("R", "I", "C")
     paths["control_commands"] = _save_time_plot(
         plt,
         output / "control_commands_vs_time.png",
         t,
         [
-            (thrust_m_s2[:, 0], "R command", "#1f77b4"),
-            (thrust_m_s2[:, 1], "I command", "#ff7f0e"),
-            (thrust_m_s2[:, 2], "C command", "#2ca02c"),
+            (thrust_m_s2[:, 0], f"{axes_labels[0]} command", "#1f77b4"),
+            (thrust_m_s2[:, 1], f"{axes_labels[1]} command", "#ff7f0e"),
+            (thrust_m_s2[:, 2], f"{axes_labels[2]} command", "#2ca02c"),
         ],
-        title="Control Commands vs Time",
+        title="Target Control Commands vs Time" if target_controlled else "Control Commands vs Time",
         ylabel="Applied acceleration (m/s^2)",
         metadata=metadata,
     )
@@ -505,10 +510,13 @@ Outcome: **{outcome}**
 """
 
 
-def _history_arrays_from_replay(replay_history: dict[str, Any]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _history_arrays_from_replay(
+    replay_history: dict[str, Any], *, target_controlled: bool = False,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     t = np.array(replay_history.get("time_s", []), dtype=float).reshape(-1)
     rel = np.array(replay_history.get("relative_ric", []), dtype=float)
-    thrust = np.array(replay_history.get("chaser_thrust_ric_km_s2", []), dtype=float)
+    thrust_key = "target_thrust_eci_km_s2" if target_controlled else "chaser_thrust_ric_km_s2"
+    thrust = np.array(replay_history.get(thrust_key, []), dtype=float)
     if rel.size == 0:
         rel = np.zeros((0, 6), dtype=float)
     if rel.ndim == 1:
@@ -525,8 +533,10 @@ def _history_arrays_from_replay(replay_history: dict[str, Any]) -> tuple[np.ndar
     return t[:n], rel[:n, :6], thrust[:n, :3]
 
 
-def _replay_metrics(replay_history: dict[str, Any]) -> dict[str, float | int | None]:
-    t, rel, thrust = _history_arrays_from_replay(replay_history)
+def _replay_metrics(
+    replay_history: dict[str, Any], *, target_controlled: bool = False,
+) -> dict[str, float | int | None]:
+    t, rel, thrust = _history_arrays_from_replay(replay_history, target_controlled=target_controlled)
     aerodynamic = _aerodynamic_arrays_from_replay(replay_history, count=t.size)
     if t.size == 0 or rel.shape[0] == 0:
         return {
@@ -572,7 +582,9 @@ def _replay_metrics(replay_history: dict[str, Any]) -> dict[str, float | int | N
 
 
 def _event_timeline(*, config: RPOTrainingConfig, score: Any, replay_history: dict[str, Any]) -> list[dict[str, Any]]:
-    t, _, thrust = _history_arrays_from_replay(replay_history)
+    t, _, thrust = _history_arrays_from_replay(
+        replay_history, target_controlled=replay_history.get("controlled_object_id") == config.target_object_id,
+    )
     aerodynamic = _aerodynamic_arrays_from_replay(replay_history, count=t.size)
     events: list[dict[str, Any]] = []
     if t.size:

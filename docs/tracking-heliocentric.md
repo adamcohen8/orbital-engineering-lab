@@ -19,6 +19,13 @@ The adapter supports:
 - continuous closest-approach refinement with local covariance and nonlinear
   covariance samples propagated to each sample's own event time.
 
+`evaluate_range_hypotheses` uses two instantaneous optical directions
+(`light_time=False`) to initialize each branch at the first receive epoch.
+Supply at least one more direction at a later epoch. These scoring directions
+may use light time. Only observations
+after both initialization epochs contribute to the chi-square, maximum
+normalized error and acceptance decision. The result includes every branch.
+
 The example is reproducible from a source checkout:
 
 ```bash

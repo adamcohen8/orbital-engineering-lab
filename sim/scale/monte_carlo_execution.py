@@ -225,8 +225,8 @@ def _run_monte_carlo_execution(
     batch_backend = str(sgp4_batch_backend or "").strip().lower()
     if batch_backend and not propagate_sgp4:
         raise ValueError("SGP4 batch propagation parity requires propagate_sgp4=True.")
-    if batch_backend and batch_backend not in {"scalar_reference", "numba"}:
-        raise ValueError("SGP4 batch propagation parity currently supports backend: scalar_reference or numba.")
+    if batch_backend and batch_backend not in {"scalar_reference", "numba", "rust"}:
+        raise ValueError("SGP4 batch propagation parity currently supports backend: rust, scalar_reference or numba.")
     summary_backend = _normalize_propagation_summary_backend(
         propagate_sgp4=propagate_sgp4,
         propagation_summary_backend=propagation_summary_backend,
@@ -471,6 +471,8 @@ def _monte_carlo_run_id(
 ) -> str:
     effective_duration_s = cfg.duration_s if duration_s is None else float(duration_s)
     effective_step_s = cfg.step_s if step_s is None else float(step_s)
+    from sim.numeric_backend import orbit_binary_identity
+
     run_digest = _digest(
         {
             "workflow_name": cfg.name,
@@ -485,6 +487,9 @@ def _monte_carlo_run_id(
             "propagation_summary_backend": propagation_summary_backend,
             "chunk_duration_s": chunk_duration_s,
             "sgp4_batch_backend": sgp4_batch_backend,
+            "propagation_backend": cfg.propagation_backend,
+            "native_binary": orbit_binary_identity() if "rust" in
+                (cfg.propagation_backend, numeric_backend, sgp4_batch_backend) else None,
             "numeric_backend": str(numeric_backend).strip().lower(),
             "trial_ids": [trial.trial_id for trial in trials],
         }

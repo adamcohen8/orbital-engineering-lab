@@ -28,6 +28,17 @@ def _write(path: Path, value: object) -> Path:
     return path
 
 
+def test_extended_evidence_preserves_numbers_and_rejects_nonfinite_values():
+    from sim.receipts.od_extended import _json_safe
+
+    record = {"epoch": 1.5, "state": np.array([0.5, 7000.0]), "metric": np.float32(0.25)}
+    decoded = json.loads(json.dumps(_json_safe(record), allow_nan=False))
+    assert decoded == {"epoch": 1.5, "state": [0.5, 7000.0], "metric": 0.25}
+    for bad in (float("nan"), float("inf"), np.array([-np.inf])):
+        with pytest.raises(ValueError, match="non-finite"):
+            _json_safe({"metric": bad})
+
+
 def test_methods_are_unique_and_validation_is_non_executing(tmp_path):
     assert METHODS == tuple(dict.fromkeys(METHODS))
     source = _write(tmp_path / "observations.json", {"observations": [{"time_s": 0.0}]})
@@ -243,6 +254,55 @@ def test_cislunar_joint_and_sequential_keep_native_parameter_order_and_holdout(t
         "a.y",
         "a.z",
     ]
+
+
+@pytest.mark.parametrize("estimator", ["ekf", "ukf"])
+def test_earth_sequential_sparse_holdout_uses_owner_substeps(tmp_path, estimator):
+    from sim.dynamics.orbit.accelerations import OrbitContext
+    from sim.dynamics.orbit.environment import EARTH_MU_KM3_S2
+    from sim.dynamics.orbit.propagator import OrbitPropagator
+
+    prop = OrbitPropagator(integrator="rk4", numeric_backend="python")
+    ctx = OrbitContext(EARTH_MU_KM3_S2, 100.0)
+    state = np.array([7000.0, 0.0, 0.0, 0.0, 7.5, 0.0])
+    settings = dict(
+        initial_state=state.tolist(), numeric_backend="python", estimator=estimator,
+        integration_substep_s=20.0, fit_duration_s=40.0, initial_covariance=(np.eye(6) * 1e-10).tolist(),
+    )
+    rows = []
+    for i in range(93):
+        if i:
+            state = prop.propagate(state, 20.0, (i - 1) * 20.0, np.zeros(3), {}, ctx)
+        if i in (0, 1, 2, 92):
+            rows.append(dict(time_s=i * 20.0, position_eci_km=state[:3].tolist(), velocity_eci_km_s=state[3:].tolist()))
+    packet = ingest_observations(object_id="probe", observations=rows)
+    source = _write(tmp_path / "packet.json", packet.to_dict())
+    result = run("earth_sequential", settings, {"observations": source}, tmp_path / "out")
+    assert result["holdout"]["count"] == 1
+    residual = np.asarray(result["holdout"]["records"][0]["residual"], dtype=float)
+    np.testing.assert_allclose(residual[:3], 0.0, atol=2e-6)
+
+
+def test_earth_sequential_uses_measurement_dimension_and_supplied_sigmas(tmp_path):
+    rows = []
+    for i in range(4):
+        row = dict(time_s=float(i), position_eci_km=[7000.02, 7.5 * i, 0.0])
+        sigmas = [0.01, 0.02, 0.03]
+        if i == 1:
+            row["velocity_eci_km_s"] = [0.0, 7.5, 0.0]
+            sigmas += [2e-4] * 3
+        rows.append(dict(row, covariance=np.diag(np.square(sigmas)).tolist()))
+    packet = ingest_observations(object_id="probe", observations=rows)
+    source = _write(tmp_path / "packet.json", packet.to_dict())
+    settings = dict(initial_state=[7000., 0., 0., 0., 7.5, 0.], fit_duration_s=2., numeric_backend="python")
+    result = run("earth_sequential", settings, {"observations": source}, tmp_path / "out")
+    samples = result["fit"]["records"] + result["holdout"]["records"]
+    for row, sample in zip(rows, samples, strict=True):
+        sigma = np.sqrt(np.diag(row["covariance"]))
+        assert sample["kind"] == ("eci_position" if sigma.size == 3 else "eci_position_velocity")
+        np.testing.assert_allclose(
+            np.asarray(sample["normalized_residual"], dtype=float), np.asarray(sample["residual"], dtype=float) / sigma,
+        )
 
 
 def test_earth_batch_and_sequential_use_their_maintained_owners(tmp_path):

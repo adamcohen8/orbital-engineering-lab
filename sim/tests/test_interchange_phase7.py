@@ -14,6 +14,7 @@ from sim.api import SimulationWorkspace
 from sim.interchange.adapters.review_store import CompletedRunStateExportError
 from sim.interchange.cli import main as handoff_main
 from sim.interchange.materialization import materialize_onp
+from sim.interchange.provenance import compute_product_id
 from sim.interchange.validation import validate_document, validate_product
 from sim.review import ReviewWorkspace
 from sim.security.output_writes import staged_output
@@ -290,6 +291,17 @@ def test_sample_time_event_and_cli_selections_are_exact_and_reproducible(tmp_pat
     assert by_event["selection"]["sample_index"] == 1
     assert by_event["selection"]["associated_event"]["event_id"] == "analyst_marker:1"
     assert len({by_index["product_id"], by_time["product_id"], by_event["product_id"]}) == 3
+    for path, key, wrong in (
+        (by_index_path, "sample_index", 2),
+        (by_time_path, "time_s", 1.000000001),
+        (by_event_path, "event_id", "another_marker"),
+    ):
+        product = _load(path)
+        product["payload"]["selection"]["requested"][key] = wrong
+        product["product_id"] = compute_product_id(product)
+        report = validate_product(product, source_path=path)
+        assert not report.promotable
+        assert any(issue.code == "continuation.request_mismatch" for issue in report.errors)
 
     exit_code = handoff_main(
         [

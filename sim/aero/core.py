@@ -16,6 +16,7 @@ from sim.dynamics.orbit.frames import (
     eci_to_ecef_rotation_hpop_like,
     normalize_frame_model,
 )
+from sim.numeric_backend import normalize_numeric_backend
 
 
 @dataclass(frozen=True)
@@ -221,7 +222,7 @@ def atmosphere_relative_velocity_eci_km_s(
             return native
     if _prepared_frame is not None:
         rot = _prepared_frame.rotation(float(t_s))
-        if model == FRAME_MODEL_IAU76_80_EOP:
+        if model == FRAME_MODEL_IAU76_80_EOP and _prepared_frame.context.eop_rotation_available:
             return rot.T @ (rot @ v + _prepared_frame.derivative(float(t_s)) @ r)
         r_frame = rot @ r
         v_frame = rot @ v
@@ -313,19 +314,18 @@ def atmosphere_relative_velocity_eci_km_s(
                     ddeps_rad=ddeps_rad,
                     source="atmosphere_relative_velocity",
                 )
-                rot_dot = eci_to_ecef_rotation_derivative_context(float(t_s), context)
-            if frame_key is not None:
-                _frame_cache[frame_key] = (rot, rot_dot)
-                while len(_frame_cache) > 64:
-                    _frame_cache.pop(next(iter(_frame_cache)))
-            # A stationary atmosphere has zero ECEF velocity.  The canonical
-            # ECI->ECEF state transform therefore gives the complete relative
-            # velocity, including precession/nutation/polar-motion derivatives.
-            return rot.T @ (rot @ v + rot_dot @ r)
+                if context.eop_rotation_available:
+                    rot_dot = eci_to_ecef_rotation_derivative_context(float(t_s), context)
         if frame_key is not None:
-            _frame_cache[frame_key] = (rot, None)
+            _frame_cache[frame_key] = (rot, rot_dot)
             while len(_frame_cache) > 64:
                 _frame_cache.pop(next(iter(_frame_cache)))
+        if rot_dot is not None:
+            # A stationary atmosphere has zero ECEF velocity. The canonical
+            # transform includes precession/nutation/polar-motion derivatives.
+            return rot.T @ (rot @ v + rot_dot @ r)
+        # The no-EOP fallback uses simple GMST axes. As in the native
+        # ONP stage, the atmosphere then spins at the configured rate.
         r_frame = rot @ r
         v_frame = rot @ v
         v_atm_frame_km_s = np.array(
@@ -382,7 +382,20 @@ def sutton_graves_heat_rate_w_m2(
     speed_m_s: float,
     nose_radius_m: float,
     coefficient: float,
+    numeric_backend: str = "rust",
 ) -> float:
+    backend = normalize_numeric_backend(
+        numeric_backend, error_message="numeric_backend must be python or rust"
+    )
+    if backend == "rust":
+        from sim.rust_vehicle_backend import sutton_graves_heat_rate_w_m2 as rust_heat_rate
+
+        return rust_heat_rate(
+            density_kg_m3=density_kg_m3,
+            speed_m_s=speed_m_s,
+            nose_radius_m=nose_radius_m,
+            coefficient=coefficient,
+        )
     rho = max(float(density_kg_m3), 0.0)
     radius = max(float(nose_radius_m), 1e-9)
     return float(coefficient) * float(np.sqrt(rho / radius)) * max(float(speed_m_s), 0.0) ** 3

@@ -179,6 +179,23 @@ def _normalize_prediction_rows(records: Sequence[Mapping[str, Any]]) -> list[dic
     return rows
 
 
+def _receiver_horizons(values: Sequence[int]) -> tuple[int, ...]:
+    message = "horizon_days must contain distinct positive integers"
+    if isinstance(values, (str, bytes, bytearray)):
+        raise ValueError(message)
+    horizons = []
+    for value in values:
+        if isinstance(value, (float, np.floating)):
+            if not np.isfinite(value) or value != np.floor(value):
+                raise ValueError(message)
+        elif isinstance(value, (bool, np.bool_, np.timedelta64)) or not isinstance(value, (int, np.integer)):
+            raise ValueError(message)
+        horizons.append(int(value))
+    if not horizons or len(set(horizons)) != len(horizons) or min(horizons) <= 0:
+        raise ValueError(message)
+    return tuple(horizons)
+
+
 def build_matured_receiver_proxies(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -198,9 +215,7 @@ def build_matured_receiver_proxies(
     difference into RTN or another analyst-declared coordinate system.
     """
 
-    horizons = tuple(int(h) for h in horizon_days)
-    if not horizons or len(set(horizons)) != len(horizons) or any(h <= 0 for h in horizons):
-        raise ValueError("horizon_days must contain distinct positive integers")
+    horizons = _receiver_horizons(horizon_days)
     step = float(time_step_s)
     if not np.isfinite(step) or step <= 0.0:
         raise ValueError("time_step_s must be finite and positive")
@@ -241,6 +256,8 @@ def build_matured_receiver_proxies(
             if prior is None or horizon not in prior["forecasts"]:
                 break
             predicted = prior["forecasts"][horizon]
+            if transform is None and predicted.shape != current["state"].shape:
+                raise ValueError("matured forecast and current receiver state must have matching dimensions")
             piece = (
                 predicted - current["state"]
                 if transform is None
@@ -364,9 +381,7 @@ class CausalReceiverCalibrationModel:
         if gain.shape != (len(residual_mean), len(proxy_mean)) or not np.all(np.isfinite(gain)):
             raise ValueError("gain must match residual and proxy dimensions")
         residual_cov = _matrix(self.residual_covariance, len(residual_mean), "residual_covariance")
-        horizons = tuple(int(v) for v in self.horizon_days)
-        if not horizons or len(horizons) != len(set(horizons)) or any(v <= 0 for v in horizons):
-            raise ValueError("horizon_days must contain distinct positive integers")
+        horizons = _receiver_horizons(self.horizon_days)
         if self.schema_version != RECEIVER_CALIBRATION_SCHEMA_VERSION:
             raise ValueError("unsupported receiver calibration schema")
         if self.residual_estimator not in {"sample", "leave_one_issue_out", "purged"}:
@@ -473,6 +488,10 @@ class CausalReceiverCalibrationModel:
             # The current matured proxy is available at the issue time.  Sort
             # order ensures no later record can enter the current update.
             if row["proxy"] is not None:
+                if row["proxy"].shape != xmean.shape:
+                    raise ValueError(
+                        f"receiver proxy dimension for {row['issue_id']} must match the frozen model ({len(xmean)})"
+                    )
                 matured.append((row["issue_time_s"], row["proxy"]))
             recent = [proxy for issue_time, proxy in matured if row["issue_time_s"] - issue_time < history_window_s]
             if recent:
@@ -524,6 +543,7 @@ def fit_causal_receiver_calibration(
 ) -> CausalReceiverCalibrationModel:
     """Fit a causal receiver-history model on development records only."""
 
+    horizon_days = _receiver_horizons(horizon_days)
     rows = _normalize_proxy_rows(records, require_error=True)
     if len(rows) < max(int(minimum_records), 2):
         raise ValueError("insufficient independent receiver development records")
@@ -561,7 +581,7 @@ def fit_causal_receiver_calibration(
         residual_covariance=residual_cov,
         window_days=window_days,
         prior_count=prior_count,
-        horizon_days=tuple(int(v) for v in horizon_days),
+        horizon_days=horizon_days,
         time_step_s=time_step_s,
         residual_estimator=estimator,
         source=source,

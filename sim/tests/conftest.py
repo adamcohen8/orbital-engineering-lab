@@ -57,6 +57,7 @@ SMOKE_TEST_FILES = {
     "test_quickstart_5min.py",
     "test_orbit_integrators.py",
     "test_sensor_measurements.py",
+    "test_release_public_guards.py",
     "test_validation_release_workflow.py",
 }
 
@@ -78,6 +79,7 @@ PRODUCT_TEST_FILES = {
     "test_scenario_yaml_config.py",
     "test_sensor_measurements.py",
     "test_orbital_actuator.py",
+    "test_release_public_guards.py",
     "test_validation_release_workflow.py",
 }
 
@@ -93,6 +95,7 @@ VALIDATION_TEST_FILES = {
     "test_plugin_validation.py",
     "test_product_contracts.py",
     "test_sensor_measurements.py",
+    "test_release_public_guards.py",
     "test_validation_release_workflow.py",
 }
 
@@ -111,6 +114,7 @@ FAST_TEST_FILES = {
     "test_runtime_architecture.py",
     "test_supply_chain_evidence.py",
     "test_test_suite_architecture.py",
+    "test_release_public_guards.py",
     "test_validation_release_workflow.py",
 }
 
